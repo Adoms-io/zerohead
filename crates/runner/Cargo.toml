@@ -18,6 +18,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+which = "8"
 
 [dev-dependencies]
 zerohead-fake-agent.workspace = true

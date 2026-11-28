@@ -4,8 +4,11 @@
 
 mod claude_code;
 pub mod claude_stream;
+mod codex;
+mod codex_stream;
 pub mod platform;
 mod process;
+mod summary;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,6 +18,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 pub use claude_code::ClaudeCode;
+pub use codex::Codex;
 pub use zerohead_core::{AdapterKind, RunEvent, RunOutcome};
 
 /// Everything needed to start one run.
@@ -46,6 +50,9 @@ pub enum RunnerError {
     Unsupported(AdapterKind),
     #[error("invalid adapter config: {0}")]
     InvalidConfig(String),
+    /// The program is not on `PATH` (or the configured path does not exist).
+    #[error("could not find `{command}`. {hint}")]
+    MissingCommand { command: String, hint: String },
     #[error("could not start `{command}`: {source}")]
     Spawn {
         command: String,
@@ -94,6 +101,7 @@ impl CancelHandle {
 pub fn adapter(kind: AdapterKind) -> Result<Arc<dyn AgentAdapter>, RunnerError> {
     match kind {
         AdapterKind::ClaudeCode => Ok(Arc::new(ClaudeCode)),
+        AdapterKind::Codex => Ok(Arc::new(Codex)),
         other => Err(RunnerError::Unsupported(other)),
     }
 }
@@ -103,13 +111,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_claude_code_is_supported_so_far() {
+    fn claude_code_and_codex_are_supported() {
         assert_eq!(
             adapter(AdapterKind::ClaudeCode).unwrap().kind(),
             AdapterKind::ClaudeCode
         );
+        assert_eq!(
+            adapter(AdapterKind::Codex).unwrap().kind(),
+            AdapterKind::Codex
+        );
         for kind in [
-            AdapterKind::Codex,
             AdapterKind::Opencode,
             AdapterKind::Cursor,
             AdapterKind::Pi,

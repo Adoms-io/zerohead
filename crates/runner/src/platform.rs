@@ -8,7 +8,35 @@ use std::process::ExitStatus;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use tokio::process::Command;
 
+use crate::RunnerError;
+
 pub(crate) type Child = Box<dyn ChildWrapper>;
+
+/// Resolves `program` the way a shell would (`PATH`, and `PATHEXT` on Windows) and prepares a
+/// command that does not flash a console window.
+///
+/// `claude` and `codex` are usually `.cmd` shims on Windows. `Command::new("claude")` does not
+/// search `PATHEXT`, so the path comes from `which`. The shim is then started by path. Rust
+/// escapes batch arguments and rejects any it cannot escape, which is what stops argument
+/// injection: the arguments are never joined into one `cmd /c` string.
+pub(crate) fn command(program: &str, hint: &str) -> Result<Command, RunnerError> {
+    let path = which::which(program).map_err(|_| RunnerError::MissingCommand {
+        command: program.to_owned(),
+        hint: hint.to_owned(),
+    })?;
+    #[cfg(windows)]
+    let mut command = Command::new(path);
+    #[cfg(not(windows))]
+    let command = Command::new(path);
+    #[cfg(windows)]
+    {
+        // CREATE_NO_WINDOW: when the server has no console, a child console app would otherwise
+        // allocate one for every run.
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    Ok(command)
+}
 
 /// Starts the command so that it and everything it starts can be killed together.
 pub(crate) fn spawn(command: Command) -> io::Result<Child> {

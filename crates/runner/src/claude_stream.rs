@@ -1,16 +1,15 @@
 //! Parser for Claude Code's `--output-format stream-json` output: one JSON object per line.
 //!
-//! Written against the line shapes in the foundation brief. Anything it does not recognise is
-//! ignored.
+//! Written against `tests/fixtures/claude/stream`. Anything it does not recognise is ignored,
+//! including every `system` subtype other than `init`.
 
 use std::collections::HashMap;
 
 use serde_json::Value;
 
 use crate::RunEvent;
-
-/// Tool inputs and results are cut to this many characters in events.
-const SUMMARY_CHARS: usize = 300;
+use crate::process::StreamParser;
+use crate::summary::one_line;
 
 /// Turns output lines into events and remembers how the run ended.
 #[derive(Debug, Default)]
@@ -18,9 +17,11 @@ pub struct Parser {
     /// Names of the tools called so far, by `tool_use` id, to name their results.
     tools: HashMap<String, String>,
     /// The `result` line's text.
-    pub result_text: Option<String>,
+    result_text: Option<String>,
     /// The `result` line reported an error.
-    pub is_error: bool,
+    is_error: bool,
+    /// `system`/`init` is emitted once, even though `session_id` is on later lines too.
+    saw_session: bool,
 }
 
 impl Parser {
@@ -30,12 +31,24 @@ impl Parser {
             return Vec::new();
         };
         match message["type"].as_str() {
-            Some("system") if message["subtype"] == "init" => session(&message),
+            Some("system") if message["subtype"] == "init" => self.session(&message),
             Some("assistant") => self.assistant(&message),
             Some("user") => self.user(&message),
-            Some("result") => self.result(&message),
+            Some("rate_limit_event") => windows(&message),
+            Some("result") => self.result(line, &message),
             _ => Vec::new(),
         }
+    }
+
+    fn session(&mut self, message: &Value) -> Vec<RunEvent> {
+        if self.saw_session {
+            return Vec::new();
+        }
+        let Some(id) = message["session_id"].as_str() else {
+            return Vec::new();
+        };
+        self.saw_session = true;
+        vec![RunEvent::Session { id: id.to_owned() }]
     }
 
     fn assistant(&mut self, message: &Value) -> Vec<RunEvent> {
@@ -54,8 +67,10 @@ impl Parser {
                     if let Some(id) = block["id"].as_str() {
                         self.tools.insert(id.to_owned(), name.clone());
                     }
-                    let summary = shorten(&block["input"].to_string());
-                    events.push(RunEvent::ToolCall { name, summary });
+                    events.push(RunEvent::ToolCall {
+                        name,
+                        summary: one_line(&block["input"].to_string()),
+                    });
                 }
                 _ => {}
             }
@@ -77,13 +92,15 @@ impl Parser {
             events.push(RunEvent::ToolResult {
                 name,
                 ok: block["is_error"] != true,
-                summary: shorten(&content_text(&block["content"])),
+                summary: one_line(&content_text(&block["content"])),
             });
         }
         events
     }
 
-    fn result(&mut self, message: &Value) -> Vec<RunEvent> {
+    fn result(&mut self, line: &str, message: &Value) -> Vec<RunEvent> {
+        // `is_error` is the field the CLI sets. A non-success subtype (for example
+        // `error_max_turns`) is a failure even when that field is false.
         self.is_error = message["is_error"] == true
             || message["subtype"]
                 .as_str()
@@ -91,24 +108,154 @@ impl Parser {
         self.result_text = message["result"].as_str().map(str::to_owned);
 
         let usage = &message["usage"];
-        let cost = message["total_cost_usd"].as_f64();
-        if usage.is_null() && cost.is_none() {
+        let cost = cost_e7(line);
+        if !usage.is_object() && cost.is_none() {
             return Vec::new();
         }
         vec![RunEvent::Usage {
             input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
             output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
-            // dollars to units of $0.0000001; an absent price stays unknown
-            cost_e7: cost.map(|dollars| (dollars * 1e7).round() as i64),
+            cost_e7: cost,
         }]
     }
 }
 
-fn session(message: &Value) -> Vec<RunEvent> {
-    match message["session_id"].as_str() {
-        Some(id) => vec![RunEvent::Session { id: id.to_owned() }],
-        None => Vec::new(),
+impl StreamParser for Parser {
+    fn on_line(&mut self, line: &str) -> Vec<RunEvent> {
+        self.line(line)
     }
+
+    fn result_text(&self) -> Option<String> {
+        self.result_text.clone()
+    }
+
+    fn failure_message(&self) -> Option<String> {
+        if self.is_error {
+            self.result_text.clone()
+        } else {
+            None
+        }
+    }
+
+    fn zero_exit_succeeds(&self) -> bool {
+        !self.is_error
+    }
+}
+
+/// `unifiedWindows.five_hour` and `seven_day`. `utilization` is a fraction of the window;
+/// `used_pct` is that fraction in percent. `resetsAt` is unix seconds.
+fn windows(message: &Value) -> Vec<RunEvent> {
+    let unified = &message["rate_limit_info"]["unifiedWindows"];
+    let mut events = Vec::new();
+    for label in ["five_hour", "seven_day"] {
+        let window = &unified[label];
+        if !window.is_object() {
+            continue;
+        }
+        let utilization = window["utilization"].as_f64().unwrap_or(0.0);
+        events.push(RunEvent::UsageWindow {
+            label: label.to_owned(),
+            used_pct: ((utilization * 1000.0).round() / 10.0) as f32,
+            resets_at: window["resetsAt"]
+                .as_i64()
+                .map(|seconds| seconds.saturating_mul(1000)),
+        });
+    }
+    events
+}
+
+/// `total_cost_usd` converted to e7 units from the decimal text, so the value does not depend on
+/// whether the fraction survives a binary float.
+fn cost_e7(line: &str) -> Option<i64> {
+    decimal_to_e7(json_number(line, "total_cost_usd")?)
+}
+
+fn json_number<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let pattern = format!("\"{key}\"");
+    let mut search = line;
+    while let Some(index) = search.find(&pattern) {
+        let after_key = search[index + pattern.len()..].trim_start();
+        if let Some(after_colon) = after_key.strip_prefix(':') {
+            let value = after_colon.trim_start();
+            if let Some(rest) = value.strip_prefix("null") {
+                let boundary = rest
+                    .chars()
+                    .next()
+                    .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+                if boundary {
+                    return None;
+                }
+            }
+            let end = value
+                .find(|ch: char| !matches!(ch, '0'..='9' | '.' | '+' | '-' | 'e' | 'E'))
+                .unwrap_or(value.len());
+            if end > 0 {
+                return Some(&value[..end]);
+            }
+        }
+        search = &search[index + pattern.len()..];
+    }
+    None
+}
+
+fn decimal_to_e7(text: &str) -> Option<i64> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (negative, text) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (text, 0_i32),
+    };
+    if mantissa.is_empty() {
+        return None;
+    }
+    let (whole, frac) = match mantissa.split_once('.') {
+        Some((whole, frac)) => (whole, frac),
+        None => (mantissa, ""),
+    };
+    if !whole.chars().all(|ch| ch.is_ascii_digit()) || !frac.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    if whole.is_empty() && frac.is_empty() {
+        return None;
+    }
+    let digits = format!("{whole}{frac}");
+    let digits = digits.trim_start_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    let scale = exponent
+        .checked_sub(i32::try_from(frac.len()).ok()?)?
+        .checked_add(7)?;
+    let mut value: i128 = digits.parse().ok()?;
+    value = scale_units(value, scale)?;
+    if negative {
+        value = value.checked_neg()?;
+    }
+    i64::try_from(value).ok()
+}
+
+fn scale_units(mut value: i128, scale: i32) -> Option<i128> {
+    if scale >= 0 {
+        for _ in 0..scale {
+            value = value.checked_mul(10)?;
+        }
+        return Some(value);
+    }
+    let mut denom: i128 = 1;
+    for _ in 0..scale.checked_neg()? {
+        denom = denom.checked_mul(10)?;
+    }
+    let half = denom / 2;
+    let rounded = if value >= 0 {
+        value.checked_add(half)? / denom
+    } else {
+        value.checked_sub(half)? / denom
+    };
+    Some(rounded)
 }
 
 /// The content blocks of an `assistant` or `user` line.
@@ -132,19 +279,105 @@ fn content_text(content: &Value) -> String {
     }
 }
 
-fn shorten(text: &str) -> String {
-    match text.char_indices().nth(SUMMARY_CHARS) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text.to_owned(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::RunEvent;
+    use crate::process::StreamParser;
+    use crate::summary;
 
     fn text(text: &str) -> RunEvent {
         RunEvent::Text { text: text.into() }
+    }
+
+    fn parse_fixture(name: &str) -> Vec<RunEvent> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/claude/stream")
+            .join(name);
+        let file = std::fs::read_to_string(path).unwrap();
+        let mut parser = Parser::default();
+        let mut events = Vec::new();
+        for line in file.lines() {
+            events.extend(parser.line(line));
+        }
+        events
+    }
+
+    #[test]
+    fn the_text_fixture() {
+        assert_eq!(
+            parse_fixture("text.jsonl"),
+            [
+                RunEvent::Session {
+                    id: "ebfa163b-7a3d-4cc4-a767-ed15ab0febda".into()
+                },
+                text("ok"),
+                RunEvent::UsageWindow {
+                    label: "five_hour".into(),
+                    used_pct: 19.0,
+                    resets_at: Some(1_795_892_400_000),
+                },
+                RunEvent::UsageWindow {
+                    label: "seven_day".into(),
+                    used_pct: 2.0,
+                    resets_at: Some(1_796_490_000_000),
+                },
+                RunEvent::Usage {
+                    input_tokens: 2,
+                    output_tokens: 4,
+                    cost_e7: Some(299_439),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_tool_fixture() {
+        assert_eq!(
+            parse_fixture("tool.jsonl"),
+            [
+                RunEvent::Session {
+                    id: "dcfe83bf-d011-42c1-9ce1-97d203e2f2d5".into()
+                },
+                RunEvent::ToolCall {
+                    name: "Bash".into(),
+                    summary: r#"{"command":"echo hi","description":"Print hi"}"#.into(),
+                },
+                RunEvent::UsageWindow {
+                    label: "five_hour".into(),
+                    used_pct: 0.0,
+                    resets_at: Some(1_795_910_400_000),
+                },
+                RunEvent::UsageWindow {
+                    label: "seven_day".into(),
+                    used_pct: 2.0,
+                    resets_at: Some(1_796_490_000_000),
+                },
+                RunEvent::ToolResult {
+                    name: "Bash".into(),
+                    ok: true,
+                    summary: "hi".into(),
+                },
+                text("done"),
+                RunEvent::UsageWindow {
+                    label: "five_hour".into(),
+                    used_pct: 1.0,
+                    resets_at: Some(1_795_910_400_000),
+                },
+                RunEvent::UsageWindow {
+                    label: "seven_day".into(),
+                    used_pct: 2.0,
+                    resets_at: Some(1_796_490_000_000),
+                },
+                RunEvent::Usage {
+                    input_tokens: 4,
+                    output_tokens: 77,
+                    cost_e7: Some(1_393_071),
+                },
+            ]
+        );
     }
 
     #[test]
@@ -157,7 +390,7 @@ mod tests {
             ),
             (
                 "other system lines are ignored",
-                r#"{"type":"system","subtype":"compact_boundary","session_id":"s-1"}"#,
+                r#"{"type":"system","subtype":"commands_changed","commands":[{"name":"x","description":"a very large catalog"}]}"#,
                 vec![],
             ),
             (
@@ -186,7 +419,7 @@ mod tests {
                 vec![RunEvent::ToolResult {
                     name: String::new(),
                     ok: false,
-                    summary: "no\nway".into(),
+                    summary: "no way".into(),
                 }],
             ),
             (
@@ -208,6 +441,31 @@ mod tests {
                 }],
             ),
             (
+                "both rate-limit windows",
+                r#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":0.5,"resetsAt":1700000000},"seven_day":{"utilization":0.25,"resetsAt":1700003600}}}}"#,
+                vec![
+                    RunEvent::UsageWindow {
+                        label: "five_hour".into(),
+                        used_pct: 50.0,
+                        resets_at: Some(1_700_000_000_000),
+                    },
+                    RunEvent::UsageWindow {
+                        label: "seven_day".into(),
+                        used_pct: 25.0,
+                        resets_at: Some(1_700_003_600_000),
+                    },
+                ],
+            ),
+            (
+                "a window that is absent is skipped",
+                r#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"five_hour":{"utilization":1,"resetsAt":10}}}}"#,
+                vec![RunEvent::UsageWindow {
+                    label: "five_hour".into(),
+                    used_pct: 100.0,
+                    resets_at: Some(10_000),
+                }],
+            ),
+            (
                 "unknown type",
                 r#"{"type":"stream_event","event":{}}"#,
                 vec![],
@@ -225,6 +483,15 @@ mod tests {
         for (name, line, expected) in cases {
             assert_eq!(Parser::default().line(line), expected, "{name}");
         }
+    }
+
+    #[test]
+    fn the_session_id_is_reported_once() {
+        let mut parser = Parser::default();
+        let first = parser.line(r#"{"type":"system","subtype":"init","session_id":"s-1"}"#);
+        let second = parser.line(r#"{"type":"system","subtype":"init","session_id":"s-1"}"#);
+        assert_eq!(first, vec![RunEvent::Session { id: "s-1".into() }]);
+        assert!(second.is_empty());
     }
 
     #[test]
@@ -253,29 +520,77 @@ mod tests {
                 r#"{"type":"result","subtype":"success","is_error":false,"result":"Done."}"#,
                 false,
                 Some("Done."),
+                true,
             ),
             (
                 r#"{"type":"result","subtype":"success","is_error":true,"result":"Credit balance is too low"}"#,
                 true,
                 Some("Credit balance is too low"),
+                false,
             ),
             (
                 r#"{"type":"result","subtype":"error_max_turns","is_error":false}"#,
                 true,
                 None,
+                false,
             ),
         ];
-        for (line, is_error, result_text) in cases {
+        for (line, is_error, result_text, succeeds) in cases {
             let mut parser = Parser::default();
             parser.line(line);
             assert_eq!(parser.is_error, is_error, "{line}");
             assert_eq!(parser.result_text.as_deref(), result_text, "{line}");
+            assert_eq!(parser.failure_message().as_deref(), {
+                if is_error { result_text } else { None }
+            });
+            assert_eq!(parser.zero_exit_succeeds(), succeeds, "{line}");
         }
     }
 
     #[test]
+    fn a_missing_result_line_does_not_fail_a_zero_exit() {
+        let mut parser = Parser::default();
+        parser.line("not json");
+        parser.line(r#"{"type":"system","subtype":"hook_started"}"#);
+        assert!(parser.result_text.is_none());
+        assert!(!parser.is_error);
+        assert!(parser.zero_exit_succeeds());
+        assert!(parser.failure_message().is_none());
+    }
+
+    #[test]
+    fn cost_conversion_uses_the_decimal_text() {
+        let cases = [
+            ("0.0123", Some(123_000)),
+            ("0.0299439", Some(299_439)),
+            ("0.1393071", Some(1_393_071)),
+            ("1", Some(10_000_000)),
+            ("0", Some(0)),
+            ("1.23456789", Some(12_345_679)),
+            ("0.123456789012345", Some(1_234_568)),
+            ("1.5e-7", Some(2)),
+            ("-0.5", Some(-5_000_000)),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(decimal_to_e7(raw), expected, "{raw}");
+        }
+        let line = r#"{"type":"result","total_cost_usd":0.0299439,"usage":{"input_tokens":2,"output_tokens":4}}"#;
+        let events = Parser::default().line(line);
+        assert_eq!(
+            events,
+            vec![RunEvent::Usage {
+                input_tokens: 2,
+                output_tokens: 4,
+                cost_e7: Some(299_439),
+            }]
+        );
+        assert!(cost_e7(r#"{"total_cost_usd":null}"#).is_none());
+        assert!(cost_e7("{}").is_none());
+    }
+
+    #[test]
     fn long_summaries_are_cut_on_a_character_boundary() {
-        let long = "é".repeat(SUMMARY_CHARS + 50);
+        let long = "é".repeat(summary::LIMIT + 50);
         let line = serde_json::json!({
             "type": "user",
             "message": {"content": [{"type": "tool_result", "content": long}]}
@@ -284,7 +599,7 @@ mod tests {
         let RunEvent::ToolResult { summary, .. } = &events[0] else {
             panic!("expected a tool result");
         };
-        assert_eq!(summary.chars().count(), SUMMARY_CHARS + 1);
+        assert_eq!(summary.chars().count(), summary::LIMIT + 1);
         assert!(summary.ends_with('…'));
     }
 }

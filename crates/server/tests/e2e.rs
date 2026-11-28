@@ -220,3 +220,130 @@ async fn a_paired_device_gets_a_task_done_by_an_agent() {
 
     server.stop().await;
 }
+
+/// The same walk, with a Codex agent. The fake agent speaks Codex JSONL when its first argument
+/// is `exec`, which is how that adapter starts it.
+#[tokio::test]
+async fn a_paired_device_gets_a_task_done_by_a_codex_agent() {
+    let server = TestServer::start().await;
+    let token = server.pair("Laptop").await;
+    let mut client = server.connect().await;
+    client.ok("auth.login", json!({"token": token})).await;
+
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone();
+    let company_id = company["id"].as_str().unwrap();
+    client
+        .ok("events.subscribe", json!({"company_id": company_id}))
+        .await;
+
+    let agent = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": company_id,
+                "name": "Ada",
+                "title": "Engineer",
+                "adapter": "codex",
+                "adapter_config": fake_agent("complete_task"),
+            }),
+        )
+        .await["agent"]
+        .clone();
+    let task = client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": company_id,
+                "title": "Ship the walking skeleton",
+                "assignee_agent_id": agent["id"],
+            }),
+        )
+        .await["task"]
+        .clone();
+
+    let mut events = Vec::new();
+    loop {
+        let event = client.event().await;
+        let name = event["event"].as_str().unwrap().to_owned();
+        events.push(event);
+        if name == "run.finished" {
+            break;
+        }
+    }
+
+    let named = |name: &str| -> Vec<&Value> {
+        events
+            .iter()
+            .filter(|event| event["event"] == name)
+            .collect()
+    };
+    let run_id = named("run.started")[0]["data"]["run"]["id"]
+        .as_str()
+        .unwrap();
+    let stream: Vec<&Value> = named("run.event")
+        .iter()
+        .map(|event| &event["data"]["entry"])
+        .collect();
+    let kinds: Vec<&str> = stream
+        .iter()
+        .map(|entry| entry["event"]["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "started",
+            "session",
+            "text",
+            "tool_call",
+            "tool_result",
+            "tool_call",
+            "tool_result",
+            "text",
+            "usage",
+            "finished"
+        ]
+    );
+    assert_eq!(stream[3]["event"]["name"], "mcp__zerohead__task_comment");
+    assert_eq!(
+        stream[4]["event"],
+        json!({"type": "tool_result", "name": "mcp__zerohead__task_comment", "ok": true, "summary": "Comment added."})
+    );
+    assert_eq!(stream[6]["event"]["summary"], "Task #1 is now done.");
+    assert_eq!(stream[9]["event"]["outcome"], "succeeded");
+    assert_eq!(stream[8]["event"]["cost_e7"], Value::Null);
+
+    let params = json!({"company_id": company_id, "task_id": task["id"]});
+    let done = client.ok("tasks.get", params.clone()).await["task"].clone();
+    assert_eq!(done["status"], "done");
+    let comments = client.ok("tasks.comments", params).await["comments"].clone();
+    assert_eq!(comments[0]["body"], "Done by the fake agent.");
+
+    let run = &client
+        .ok("runs.list", json!({"company_id": company_id}))
+        .await["runs"][0];
+    assert_eq!(run["id"], run_id);
+    assert_eq!(run["status"], "succeeded");
+    assert_eq!(run["session_id"], "fake-session");
+    assert_eq!(run["result_text"], "Task completed.");
+    assert_eq!(
+        (run["input_tokens"].as_i64(), run["output_tokens"].as_i64()),
+        (Some(10), Some(5))
+    );
+    assert_eq!(run["cost_e7"], Value::Null);
+    assert_eq!(run["error"], Value::Null);
+
+    let log_file = server
+        .dir
+        .path()
+        .join("data")
+        .join("companies")
+        .join(company_id)
+        .join("runs")
+        .join(format!("{run_id}.ndjson"));
+    assert_eq!(
+        std::fs::read_to_string(log_file).unwrap().lines().count(),
+        10
+    );
+
+    server.stop().await;
+}

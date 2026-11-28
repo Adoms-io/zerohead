@@ -455,3 +455,100 @@ Not performed. **Proven by help text** (`help.txt` lines 136–187 and `auth-hel
 ## Cursor
 
 `cursor` 3.32.4 is installed. Help and version only: `tests/fixtures/cursor/help/`. `cursor --help` is the editor launcher (diff, goto, extensions, tunnel). It has no headless prompt and no JSON stdout mode. No live run.
+
+## Adapter command lines
+
+What `claude_code` and `codex` build now. The argv order is locked by tests. Per-run MCP for both CLIs is **unverified against the real CLIs**: the shapes below come from the captured help text and the docs cited above, and the fake agent accepts them. A later supervised run is what exercises a real CLI.
+
+### Claude Code
+
+The prompt is written to stdin and stdin is then closed. It is not an argument. Help lists `[prompt]` as optional and describes `-p` as useful for pipes (`help.txt`); it does **not** explicitly say an omitted prompt is read from stdin. That behavior is **unverified against the real CLI**. `--verbose` is kept because the captured runs used it; whether stream-json requires it is **from docs, unverified locally**. `--permission-prompts` is not passed (it is not an adapter config key).
+
+```
+claude -p \
+  --output-format stream-json \
+  --verbose \
+  --permission-mode <mode> \
+  [--model <model>] \
+  [--append-system-prompt <system_append>] \
+  [--resume <session id>] \
+  [--max-turns <n>] \
+  [--allowedTools <allowed_tools>] \
+  [--mcp-config <json>] \
+  [--strict-mcp-config] \
+  [user args...]
+```
+
+`<mode>` defaults to `bypassPermissions`. Accepted values, from the captured help: `acceptEdits`, `auto`, `bypassPermissions`, `manual`, `dontAsk`, `plan`. Unknown config keys are rejected.
+
+`--strict-mcp-config` is always passed unless `inherit_user_mcp` is true, including when there is no `--mcp-config`. The MCP JSON is `{"mcpServers":{"zerohead":{"type":"http","url":"<url>","headers":{"Authorization":"Bearer <token>"}}}}`. The token is on this command line because the CLI's HTTP header config has nowhere else to put it. It must not appear in an event, an error, or a log line. Spawn and missing-command errors name only the program.
+
+`--max-turns` is accepted by the CLI (the captured runs passed it) even though it is absent from the captured `--help`. `allowed_tools` is one string, passed as one `--allowedTools` argument (the spelling in the captured tool run).
+
+Working directory is the process cwd. There is no cwd flag.
+
+A `result` line's `total_cost_usd` is converted to e7 from the raw JSON decimal text (half away from zero), not via `f64`. Absent or null is `None`. `rate_limit_event` `utilization` is a 0–1 fraction; `used_pct` is that fraction in percent, rounded to one decimal (`((utilization * 1000).round() / 10)`). `resetsAt` is unix seconds and is stored as milliseconds. When `unifiedWindows` is present, the top-level `rateLimitType` window is not also emitted. Windows are `five_hour` then `seven_day`.
+
+Exit 0 with no `result` line is still success. A non-`success` subtype (`error_max_turns`) is a failure even when `is_error` is false. Non-zero exit with no result uses the last stderr line: `exited with code N: <line>`.
+
+### Codex
+
+Non-resume:
+
+```
+codex exec \
+  --json \
+  --color never \
+  --skip-git-repo-check \
+  -C <cwd> \
+  [-m <model>] \
+  [--sandbox <mode> | --dangerously-bypass-approvals-and-sandbox] \
+  [-c mcp_servers.zerohead.url="<toml basic string>"] \
+  [-c mcp_servers.zerohead.bearer_token_env_var="ZEROHEAD_MCP_TOKEN"] \
+  [user args...] \
+  -
+```
+
+Resume (`codex exec resume` help does not list `-C`, `--color`, or `--sandbox`; the failed `-a` run showed that unknown flags are rejected):
+
+```
+codex exec resume \
+  --json \
+  --skip-git-repo-check \
+  [-m <model>] \
+  [--dangerously-bypass-approvals-and-sandbox] \
+  [-c ...] \
+  [user args...] \
+  <session id> \
+  -
+```
+
+The process cwd is still the working directory on resume. There is no invented `-c sandbox=...` key. `--sandbox` is omitted on resume unless the bypass flag is set, and the bypass flag is passed because resume help lists `--dangerously-bypass-approvals-and-sandbox`.
+
+`<mode>` defaults to `workspace-write`. Also `read-only` and `danger-full-access`. When `bypass_approvals_and_sandbox` is true it replaces `--sandbox`, even if `sandbox` is also set (the sandbox value is still validated).
+
+The final argument is `-`. Exec help says instructions are read from stdin when the argument is omitted or is `-` (`exec-help.txt`). Resume help says the same for `-`. If a prompt argument and piped stdin are both set, stdin is appended as a `<stdin>` block, so the prompt text is never also an argument. Stdin is closed after the prompt is written.
+
+The stderr line `Reading additional input from stdin...` is ignored. It is not a `Stderr` event and it is not the failure text.
+
+Codex has no system-prompt flag. `system_append` is prepended to the prompt:
+
+```
+# Additional instructions
+
+<system_append>
+
+# Task
+
+<prompt>
+```
+
+The bearer token is the environment variable `ZEROHEAD_MCP_TOKEN`, set on the child after the user's env so it wins. It is never an argument. The URL is a TOML basic string (`\` and `"` escaped). Per-run `-c` MCP overrides are **unverified against the real CLI**.
+
+`turn.completed` becomes `Usage` with `cost_e7: None` (Codex reports no price). Success requires exit 0, a `turn.completed`, and no error event. Exit 0 without `turn.completed` is a failure: `the agent exited before it finished`. `type: error` and types ending in `.failed` supply the failure message and emit no event of their own. `result_text` is the last `agent_message`.
+
+### Shared
+
+Both adapters resolve the executable with the `which` crate (`PATH`, and `PATHEXT` on Windows). A missing program is `could not find \`<command>\`. <hint>`, and the hint says to install the CLI or set `command` to a full path. On Windows the child is started with `CREATE_NO_WINDOW` (`0x08000000`). A `.cmd` shim is started by passing the resolved path to `Command::new` and relying on Rust's batch-argument escaping (Rust 1.77+). Arguments are not joined into a `cmd /c` string. **None of the Windows behavior has been run**; this workspace is Linux.
+
+The prompt is stdin for both, so a prompt longer than the Windows command-line limit (~32,000 characters) is not an argument. A 40,000-character prompt is covered by the command-line tests.

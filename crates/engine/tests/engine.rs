@@ -742,7 +742,7 @@ async fn an_unsupported_adapter_fails_the_run_with_a_clear_error() {
     let h = harness_with(Mode::Succeed, |config| {
         config.adapters = Arc::new(zerohead_runner::adapter);
     });
-    let agent = h.agent_with("Cody", |new| new.adapter = AdapterKind::Codex);
+    let agent = h.agent_with("Cody", |new| new.adapter = AdapterKind::Opencode);
     let task = h.task("Ship it", Some(&agent));
 
     h.run_once().await;
@@ -750,7 +750,7 @@ async fn an_unsupported_adapter_fails_the_run_with_a_clear_error() {
     assert_eq!(run.status, RunStatus::Failed);
     assert_eq!(
         run.error.as_deref(),
-        Some("the codex adapter is not supported yet")
+        Some("the opencode adapter is not supported yet")
     );
     assert!(h.comments(&task)[0].1.contains("not supported yet"));
     let log = h.engine.read_run_log(&h.company.id, &run.id, 0).unwrap();

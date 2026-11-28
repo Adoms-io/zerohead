@@ -4,12 +4,11 @@
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio::process::Command;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+use tokio::process::{ChildStdin, Command};
 use tokio::sync::mpsc::{self, Sender};
 use tokio::task::JoinHandle;
 
-use crate::claude_stream::Parser;
 use crate::platform::{self, Child};
 use crate::{CancelHandle, RunEvent, RunHandle, RunOutcome, RunnerError};
 
@@ -17,19 +16,30 @@ use crate::{CancelHandle, RunEvent, RunHandle, RunOutcome, RunnerError};
 /// escaped the kill still holds the pipes open.
 const DRAIN: Duration = Duration::from_secs(2);
 
+/// What an adapter's parser must tell the supervisor, besides the events in each line.
+pub(crate) trait StreamParser: Send + 'static {
+    fn on_line(&mut self, line: &str) -> Vec<RunEvent>;
+    fn result_text(&self) -> Option<String>;
+    /// Why the stream itself says the run failed. `None` when the exit code should decide.
+    fn failure_message(&self) -> Option<String>;
+    /// An exit code of 0 is success only when the stream reached a normal end.
+    fn zero_exit_succeeds(&self) -> bool;
+}
+
 enum Ended {
     Exited(std::io::Result<ExitStatus>),
     Cancelled,
     TimedOut,
 }
 
-pub(crate) fn start(
+pub(crate) fn start<P: StreamParser + Default>(
     mut command: Command,
+    prompt: String,
     timeout: Duration,
-    parser: Parser,
+    parser: P,
 ) -> Result<RunHandle, RunnerError> {
     command
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let program = command
@@ -43,7 +53,14 @@ pub(crate) fn start(
     })?;
     let (events, receiver) = mpsc::channel(256);
     let cancel = CancelHandle::new();
-    tokio::spawn(supervise(child, events, cancel.clone(), timeout, parser));
+    tokio::spawn(supervise(
+        child,
+        events,
+        cancel.clone(),
+        timeout,
+        parser,
+        prompt,
+    ));
     Ok(RunHandle {
         events: receiver,
         cancel,
@@ -73,12 +90,13 @@ impl Drop for Tree {
     }
 }
 
-async fn supervise(
+async fn supervise<P: StreamParser + Default>(
     child: Child,
     events: Sender<RunEvent>,
     cancel: CancelHandle,
     timeout: Duration,
-    parser: Parser,
+    parser: P,
+    prompt: String,
 ) {
     let mut tree = Tree {
         child,
@@ -86,6 +104,8 @@ async fn supervise(
     };
     let pid = tree.child.id().unwrap_or_default();
     let _ = events.send(RunEvent::Started { pid }).await;
+    let stdin = tree.child.stdin().take();
+    let writer = tokio::spawn(write_prompt(stdin, prompt));
     let stdout = tree.child.stdout().take();
     let stdout = tokio::spawn(read_stdout(stdout, events.clone(), parser));
     let stderr = tree.child.stderr().take();
@@ -103,6 +123,7 @@ async fn supervise(
     if !matches!(ended, Ended::Exited(_)) {
         let _ = platform::wait(&mut tree.child).await;
     }
+    let _ = tokio::time::timeout(DRAIN, writer).await;
     let parser = drain(stdout).await.unwrap_or_default();
     let last_stderr = drain(stderr).await.flatten();
 
@@ -116,32 +137,52 @@ async fn supervise(
         Ended::Exited(Err(error)) => (RunOutcome::Failed, Some(error.to_string())),
         Ended::Exited(Ok(status)) => {
             exit_code = status.code();
-            if status.success() && !parser.is_error {
+            if status.success() && parser.zero_exit_succeeds() {
                 (RunOutcome::Succeeded, None)
             } else {
-                let error = if parser.is_error && parser.result_text.is_some() {
-                    parser.result_text.clone()
-                } else {
-                    let exit = match status.code() {
-                        Some(code) => format!("exited with code {code}"),
-                        None => "killed by a signal".to_owned(),
-                    };
-                    Some(match last_stderr {
-                        Some(line) => format!("{exit}: {line}"),
-                        None => exit,
-                    })
-                };
-                (RunOutcome::Failed, error)
+                (
+                    RunOutcome::Failed,
+                    Some(failure_text(&parser, &status, last_stderr)),
+                )
             }
         }
     };
     let finished = RunEvent::Finished {
         outcome,
         exit_code,
-        result_text: parser.result_text,
+        result_text: parser.result_text(),
         error,
     };
     let _ = events.send(finished).await;
+}
+
+/// The prompt is the whole of stdin. It is written and then the pipe is closed, so a CLI that
+/// reads "until EOF" cannot sit waiting, and the prompt never has to fit on the command line.
+async fn write_prompt(stdin: Option<ChildStdin>, prompt: String) {
+    let Some(mut stdin) = stdin else { return };
+    let _ = stdin.write_all(prompt.as_bytes()).await;
+    let _ = stdin.shutdown().await;
+}
+
+fn failure_text(
+    parser: &impl StreamParser,
+    status: &ExitStatus,
+    last_stderr: Option<String>,
+) -> String {
+    if let Some(message) = parser.failure_message() {
+        return message;
+    }
+    if status.success() {
+        return "the agent exited before it finished".to_owned();
+    }
+    let exit = match status.code() {
+        Some(code) => format!("exited with code {code}"),
+        None => "killed by a signal".to_owned(),
+    };
+    match last_stderr {
+        Some(line) => format!("{exit}: {line}"),
+        None => exit,
+    }
 }
 
 /// Waits for a reader to reach the end of its pipe, but not for long.
@@ -155,15 +196,15 @@ async fn drain<T>(mut reader: JoinHandle<T>) -> Option<T> {
     }
 }
 
-async fn read_stdout(
+async fn read_stdout<P: StreamParser>(
     stdout: Option<impl AsyncRead + Unpin>,
     events: Sender<RunEvent>,
-    mut parser: Parser,
-) -> Parser {
+    mut parser: P,
+) -> P {
     let Some(stdout) = stdout else { return parser };
     let mut lines = Lines::new(stdout);
     while let Some(line) = lines.next().await {
-        for event in parser.line(&line) {
+        for event in parser.on_line(&line) {
             let _ = events.send(event).await;
         }
     }
@@ -178,12 +219,20 @@ async fn read_stderr(
     let mut lines = Lines::new(stderr?);
     let mut last = None;
     while let Some(line) = lines.next().await {
+        if ignored_stderr(&line) {
+            continue;
+        }
         if !line.trim().is_empty() {
             last = Some(line.clone());
         }
         let _ = events.send(RunEvent::Stderr { line }).await;
     }
     last
+}
+
+/// Codex prints this on every run once stdin is closed, including successful ones.
+fn ignored_stderr(line: &str) -> bool {
+    line.trim() == "Reading additional input from stdin..."
 }
 
 /// Lines of a pipe. Bytes that are not UTF-8 are replaced rather than ending the stream.
