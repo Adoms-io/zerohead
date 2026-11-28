@@ -202,6 +202,26 @@ fn serve_warns_when_bound_beyond_loopback() {
     assert!(warning.contains("ZEROHEAD_ALLOWED_HOSTS"), "{warning}");
 }
 
+#[test]
+fn serve_reads_run_limits_from_environment() {
+    for (variable, option) in [
+        ("ZEROHEAD_RUNS_PER_HOUR", "--runs-per-hour"),
+        ("ZEROHEAD_RUN_TIMEOUT_S", "--run-timeout-s"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let output = zerohead(home.path(), &["--bind", "192.0.2.123", "serve"])
+            .env(variable, "not-a-number")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("invalid value") && stderr.contains(option),
+            "{variable} was not parsed as {option}: {stderr}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn serve_shuts_down_cleanly_on_sigterm() {
