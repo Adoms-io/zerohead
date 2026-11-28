@@ -3,13 +3,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use zerohead_core::{Company, CompanyId, Device, DeviceId, now_ms};
 
 use crate::company::CompanyDb;
 use crate::db::{self, get_id};
-use crate::{Result, StoreError};
+use crate::{Result, StoreError, secret};
 
 const MIGRATIONS: &[&str] = &[include_str!("../migrations/instance/0001_init.sql")];
 
@@ -112,28 +113,37 @@ impl Store {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    // Pairing codes and devices. Codes and tokens are stored as hashes only.
+    // Pairing codes and devices. Only hashes of codes and tokens are stored.
 
-    pub fn add_pairing_code(&self, code_hash: &str, expires_at: i64) -> Result<()> {
+    /// A new one-time pairing code, valid for `valid_for`.
+    pub fn create_pairing_code(&self, valid_for: Duration) -> Result<String> {
+        let code = secret::new_pairing_code();
+        let now = now_ms();
         self.conn().execute(
             "INSERT INTO pairing_codes (code_hash, expires_at, created_at) VALUES (?1, ?2, ?3)",
-            params![code_hash, expires_at, now_ms()],
+            params![
+                secret::hash_pairing_code(&code),
+                now + valid_for.as_millis() as i64,
+                now
+            ],
         )?;
-        Ok(())
+        Ok(code)
     }
 
     /// Uses a pairing code up. `false` if it is unknown, already used or expired.
-    pub fn redeem_pairing_code(&self, code_hash: &str) -> Result<bool> {
-        let now = now_ms();
+    pub fn redeem_pairing_code(&self, code: &str) -> Result<bool> {
         let redeemed = self.conn().execute(
             "UPDATE pairing_codes SET used_at = ?2
              WHERE code_hash = ?1 AND used_at IS NULL AND expires_at > ?2",
-            params![code_hash, now],
+            params![secret::hash_pairing_code(code), now_ms()],
         )?;
         Ok(redeemed == 1)
     }
 
-    pub fn add_device(&self, name: &str, token_hash: &str) -> Result<Device> {
+    /// Adds a device and returns it with its token. The token is not stored and cannot be read
+    /// back.
+    pub fn add_device(&self, name: &str) -> Result<(Device, String)> {
+        let token = secret::new_token();
         let device = Device {
             id: DeviceId::new(),
             name: name.to_owned(),
@@ -146,15 +156,16 @@ impl Store {
             params![
                 device.id.as_str(),
                 device.name,
-                token_hash,
+                secret::hash_token(&token),
                 device.created_at
             ],
         )?;
-        Ok(device)
+        Ok((device, token))
     }
 
     /// The device holding this token, marking it as seen now.
-    pub fn device_for_token(&self, token_hash: &str) -> Result<Option<Device>> {
+    pub fn device_for_token(&self, token: &str) -> Result<Option<Device>> {
+        let token_hash = secret::hash_token(token);
         let conn = self.conn();
         conn.execute(
             "UPDATE devices SET last_seen_at = ?2, updated_at = ?2 WHERE token_hash = ?1",
@@ -344,28 +355,51 @@ mod tests {
     #[test]
     fn a_pairing_code_works_once_and_not_after_it_expires() {
         let (_dir, store) = store();
-        store.add_pairing_code("fresh", now_ms() + 60_000).unwrap();
-        store.add_pairing_code("stale", now_ms() - 1).unwrap();
-        assert!(store.redeem_pairing_code("fresh").unwrap());
-        assert!(!store.redeem_pairing_code("fresh").unwrap());
-        assert!(!store.redeem_pairing_code("stale").unwrap());
-        assert!(!store.redeem_pairing_code("unknown").unwrap());
+        let fresh = store.create_pairing_code(Duration::from_secs(600)).unwrap();
+        let stale = store.create_pairing_code(Duration::ZERO).unwrap();
+        assert!(
+            !store.redeem_pairing_code("AAAA-AAAA").unwrap(),
+            "unknown code"
+        );
+        assert!(!store.redeem_pairing_code(&stale).unwrap(), "expired code");
+        assert!(store.redeem_pairing_code(&fresh.to_lowercase()).unwrap());
+        assert!(
+            !store.redeem_pairing_code(&fresh).unwrap(),
+            "a code works only once"
+        );
     }
 
     #[test]
-    fn devices_are_found_by_token_hash_until_deleted() {
+    fn devices_are_found_by_token_until_deleted() {
         let (_dir, store) = store();
-        let device = store.add_device("Laptop", "hash-1").unwrap();
-        let found = store.device_for_token("hash-1").unwrap().unwrap();
+        let (device, token) = store.add_device("Laptop").unwrap();
+        let found = store.device_for_token(&token).unwrap().unwrap();
         assert_eq!(found.id, device.id);
         assert!(found.last_seen_at.is_some());
-        assert!(store.device_for_token("hash-2").unwrap().is_none());
+        assert!(store.device_for_token("another token").unwrap().is_none());
         assert_eq!(store.list_devices().unwrap().len(), 1);
 
         assert!(store.delete_device(&device.id).unwrap());
         assert!(!store.delete_device(&device.id).unwrap());
         assert!(!store.device_exists(&device.id).unwrap());
-        assert!(store.device_for_token("hash-1").unwrap().is_none());
+        assert!(store.device_for_token(&token).unwrap().is_none());
+    }
+
+    #[test]
+    fn tokens_and_codes_are_not_stored_in_the_clear() {
+        let (_dir, store) = store();
+        let (_, token) = store.add_device("Laptop").unwrap();
+        let code = store.create_pairing_code(Duration::from_secs(600)).unwrap();
+        let conn = store.conn();
+        let token_hash: String = conn
+            .query_row("SELECT token_hash FROM devices", [], |row| row.get(0))
+            .unwrap();
+        let code_hash: String = conn
+            .query_row("SELECT code_hash FROM pairing_codes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(token_hash, secret::hash_token(&token));
+        assert_ne!(token_hash, token);
+        assert_ne!(code_hash, code);
     }
 
     #[test]

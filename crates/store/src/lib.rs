@@ -6,9 +6,11 @@
 mod company;
 mod db;
 mod instance;
+mod secret;
 
 pub use company::{CompanyDb, NewAgent, NewTask, RunFilter, RunFinish, TaskFilter, TaskPatch};
 pub use instance::Store;
+pub use secret::new_token;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {

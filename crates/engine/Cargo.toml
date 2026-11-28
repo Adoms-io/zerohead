@@ -10,3 +10,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+zerohead-core.workspace = true
+zerohead-runner.workspace = true
+zerohead-store.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+zerohead-fake-agent.workspace = true
+async-trait.workspace = true
+tempfile.workspace = true

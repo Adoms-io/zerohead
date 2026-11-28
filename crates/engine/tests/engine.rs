@@ -1,0 +1,1026 @@
+//! The engine rules of design section 7, driven tick by tick with a scripted adapter. Only the
+//! timeout test starts a real process (the fake agent).
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::json;
+use tokio::sync::mpsc;
+use zerohead_core::{
+    Actor, AdapterKind, Agent, AgentStatus, Company, Event, Run, RunEvent, RunId, RunOutcome,
+    RunStatus, Task, TaskId, TaskKind, TaskPriority, TaskStatus, WakeReason,
+};
+use zerohead_engine::{Engine, EngineConfig, EngineError, Published};
+use zerohead_runner::{AgentAdapter, CancelHandle, RunHandle, RunSpec, RunnerError};
+use zerohead_store::{CompanyDb, NewAgent, NewTask, RunFilter, Store, StoreError, TaskPatch};
+
+/// No test should ever wait longer than this for anything.
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// What the scripted adapter's runs do.
+#[derive(Clone, Copy)]
+enum Mode {
+    Succeed,
+    Fail,
+    /// Run until cancelled.
+    Hold,
+}
+
+type Hook = Arc<dyn Fn(&RunSpec) + Send + Sync>;
+
+/// An adapter that starts no process: it plays a script and records what it was asked to run.
+struct Stub {
+    mode: Mode,
+    specs: Mutex<Vec<RunSpec>>,
+    /// Called during each run, standing in for what the agent does through its tools.
+    during_run: Mutex<Option<Hook>>,
+}
+
+#[async_trait]
+impl AgentAdapter for Stub {
+    fn kind(&self) -> AdapterKind {
+        AdapterKind::ClaudeCode
+    }
+
+    async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError> {
+        self.specs.lock().unwrap().push(spec.clone());
+        let hook = self.during_run.lock().unwrap().clone();
+        let mode = self.mode;
+        let (sender, events) = mpsc::channel(16);
+        let cancel = CancelHandle::new();
+        let cancelled = cancel.clone();
+        tokio::spawn(async move {
+            let mut script = vec![RunEvent::Started { pid: 1 }];
+            if let Some(hook) = hook {
+                hook(&spec);
+            }
+            match mode {
+                Mode::Succeed => script.extend([
+                    RunEvent::Session {
+                        id: "stub-session".into(),
+                    },
+                    RunEvent::Text {
+                        text: "working".into(),
+                    },
+                    RunEvent::Usage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        cost_e7: Some(123_000),
+                    },
+                    finished(RunOutcome::Succeeded, Some(0), Some("all done"), None),
+                ]),
+                Mode::Fail => {
+                    script.push(finished(RunOutcome::Failed, Some(1), None, Some("boom")))
+                }
+                Mode::Hold => {
+                    let _ = sender.send(script.remove(0)).await;
+                    cancelled.cancelled().await;
+                    script.push(finished(
+                        RunOutcome::Cancelled,
+                        None,
+                        None,
+                        Some("cancelled"),
+                    ));
+                }
+            }
+            for event in script {
+                let _ = sender.send(event).await;
+            }
+        });
+        Ok(RunHandle { events, cancel })
+    }
+}
+
+fn finished(
+    outcome: RunOutcome,
+    exit_code: Option<i32>,
+    result_text: Option<&str>,
+    error: Option<&str>,
+) -> RunEvent {
+    RunEvent::Finished {
+        outcome,
+        exit_code,
+        result_text: result_text.map(str::to_owned),
+        error: error.map(str::to_owned),
+    }
+}
+
+struct Harness {
+    _dir: tempfile::TempDir,
+    store: Arc<Store>,
+    engine: Engine,
+    company: Company,
+    db: Arc<CompanyDb>,
+    stub: Arc<Stub>,
+}
+
+fn harness(mode: Mode) -> Harness {
+    harness_with(mode, |_| {})
+}
+
+fn harness_with(mode: Mode, configure: impl FnOnce(&mut EngineConfig)) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let company = store.create_company("Acme").unwrap();
+    let db = store.company(&company.id).unwrap();
+    let stub = Arc::new(Stub {
+        mode,
+        specs: Mutex::default(),
+        during_run: Mutex::default(),
+    });
+    let adapter = stub.clone();
+    let mut config = EngineConfig {
+        mcp_url: Some("http://127.0.0.1:9/mcp".into()),
+        adapters: Arc::new(move |_| Ok(adapter.clone() as Arc<dyn AgentAdapter>)),
+        ..EngineConfig::default()
+    };
+    configure(&mut config);
+    let engine = Engine::new(store.clone(), config);
+    Harness {
+        _dir: dir,
+        store,
+        engine,
+        company,
+        db,
+        stub,
+    }
+}
+
+impl Harness {
+    fn agent(&self, name: &str) -> Agent {
+        self.agent_with(name, |_| {})
+    }
+
+    fn agent_with(&self, name: &str, change: impl FnOnce(&mut NewAgent)) -> Agent {
+        let mut new = NewAgent {
+            name: name.to_owned(),
+            title: "Engineer".to_owned(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: json!({}),
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+        };
+        change(&mut new);
+        self.db.create_agent(new).unwrap()
+    }
+
+    /// A task created by the user.
+    fn task(&self, title: &str, assignee: Option<&Agent>) -> Task {
+        let new = new_task(title, assignee, Actor::User);
+        self.engine.create_task(&self.company.id, new).unwrap()
+    }
+
+    fn update(&self, actor: &Actor, task: &Task, patch: TaskPatch) -> Result<Task, EngineError> {
+        self.engine
+            .update_task(&self.company.id, actor, &task.id, patch)
+    }
+
+    fn comment(&self, actor: &Actor, task: &Task, body: &str) {
+        self.engine
+            .add_comment(&self.company.id, actor, &task.id, body)
+            .unwrap();
+    }
+
+    /// One scheduler pass, then wait for the runs it started.
+    async fn run_once(&self) {
+        self.engine.tick().await.unwrap();
+        tokio::time::timeout(PATIENCE, self.engine.idle())
+            .await
+            .expect("runs never finished");
+    }
+
+    /// Every run, oldest first.
+    fn runs(&self) -> Vec<Run> {
+        let mut runs = self.db.list_runs(&RunFilter::default(), 500).unwrap();
+        runs.reverse();
+        runs
+    }
+
+    fn pending(&self) -> Vec<(Option<TaskId>, WakeReason)> {
+        let wakeups = self.db.pending_wakeups().unwrap();
+        wakeups
+            .into_iter()
+            .map(|wakeup| (wakeup.task_id, wakeup.reason))
+            .collect()
+    }
+
+    fn comments(&self, task: &Task) -> Vec<(Actor, String)> {
+        let comments = self.db.list_comments(&task.id).unwrap();
+        comments
+            .into_iter()
+            .map(|comment| (comment.author, comment.body))
+            .collect()
+    }
+
+    fn spec(&self, index: usize) -> RunSpec {
+        self.stub.specs.lock().unwrap()[index].clone()
+    }
+
+    async fn shutdown(&self) {
+        tokio::time::timeout(PATIENCE, self.engine.shutdown())
+            .await
+            .expect("shutdown hung");
+    }
+}
+
+fn new_task(title: &str, assignee: Option<&Agent>, created_by: Actor) -> NewTask {
+    NewTask {
+        title: title.to_owned(),
+        description: String::new(),
+        status: TaskStatus::Todo,
+        kind: TaskKind::Work,
+        priority: TaskPriority::Medium,
+        project_id: None,
+        assignee_agent_id: assignee.map(|agent| agent.id.clone()),
+        parent_task_id: None,
+        created_by,
+        blocked_by: Vec::new(),
+    }
+}
+
+fn assign(agent: Option<&Agent>) -> TaskPatch {
+    TaskPatch {
+        assignee_agent_id: Some(agent.map(|agent| agent.id.clone())),
+        ..TaskPatch::default()
+    }
+}
+
+fn me(agent: &Agent) -> Actor {
+    Actor::Agent(agent.id.clone())
+}
+
+fn drain(events: &mut tokio::sync::broadcast::Receiver<Published>) -> Vec<Event> {
+    let mut seen = Vec::new();
+    while let Ok(published) = events.try_recv() {
+        seen.push(published.event);
+    }
+    seen
+}
+
+async fn eventually(what: &str, check: impl Fn() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !check() {
+        assert!(Instant::now() < deadline, "never happened: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn an_assigned_task_is_run_logged_and_announced() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let mut events = h.engine.subscribe();
+    let task = h.task("Ship it", Some(&agent));
+    assert_eq!(
+        h.pending(),
+        [(Some(task.id.clone()), WakeReason::Assignment)]
+    );
+
+    h.run_once().await;
+
+    let runs = h.runs();
+    assert_eq!(runs.len(), 1);
+    let run = &runs[0];
+    assert_eq!(run.status, RunStatus::Succeeded);
+    assert_eq!(
+        (run.agent_id.clone(), run.task_id.clone()),
+        (agent.id.clone(), Some(task.id.clone()))
+    );
+    assert_eq!(run.session_id.as_deref(), Some("stub-session"));
+    assert_eq!(
+        (run.input_tokens, run.output_tokens, run.cost_e7),
+        (Some(10), Some(5), Some(123_000))
+    );
+    assert_eq!(run.result_text.as_deref(), Some("all done"));
+    assert_eq!(run.exit_code, Some(0));
+    assert!(run.started_at.is_some() && run.finished_at.is_some());
+    assert_eq!(
+        h.db.get_task(&task.id).unwrap().checkout_run_id,
+        None,
+        "checkout released"
+    );
+    assert!(h.pending().is_empty());
+
+    // what the adapter was asked to run
+    let spec = h.spec(0);
+    assert_eq!(spec.run_id, run.id.to_string());
+    assert!(
+        spec.prompt.contains(&format!("Task ID: {}", task.id)),
+        "{}",
+        spec.prompt
+    );
+    assert!(spec.prompt.contains("You are Ada, Engineer"));
+    assert_eq!(
+        spec.timeout,
+        Duration::from_secs(30 * 60),
+        "runs are killed after 30 minutes"
+    );
+    let mcp = spec.mcp.expect("the run gets a tool endpoint");
+    assert_eq!(mcp.url, "http://127.0.0.1:9/mcp");
+    assert_eq!(mcp.token.len(), 64);
+    let agent_folder = h
+        .store
+        .company_dir(&h.company.id)
+        .join("agents")
+        .join(agent.id.as_str());
+    assert_eq!(spec.cwd, agent_folder);
+    assert!(agent_folder.is_dir());
+
+    // the NDJSON log, on disk and through the engine
+    let log_file = h
+        .store
+        .company_dir(&h.company.id)
+        .join("runs")
+        .join(format!("{}.ndjson", run.id));
+    assert_eq!(
+        std::fs::read_to_string(log_file).unwrap().lines().count(),
+        5
+    );
+    let log = h.engine.read_run_log(&h.company.id, &run.id, 0).unwrap();
+    let kinds: Vec<_> = log
+        .iter()
+        .map(|entry| (entry.seq, kind(&entry.event)))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (1, "started"),
+            (2, "session"),
+            (3, "text"),
+            (4, "usage"),
+            (5, "finished")
+        ]
+    );
+    assert_eq!(
+        h.engine
+            .read_run_log(&h.company.id, &run.id, 3)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // the events subscribers saw, in order
+    let seen: Vec<_> = drain(&mut events).iter().map(event_name).collect();
+    assert_eq!(
+        seen,
+        [
+            "task.created",
+            "run.started",
+            "task.updated", // checked out
+            "run.event",
+            "run.event",
+            "run.event",
+            "run.event",
+            "run.event",
+            "run.finished",
+            "task.updated", // released
+        ]
+    );
+}
+
+fn kind(event: &RunEvent) -> &'static str {
+    match event {
+        RunEvent::Started { .. } => "started",
+        RunEvent::Session { .. } => "session",
+        RunEvent::Text { .. } => "text",
+        RunEvent::Usage { .. } => "usage",
+        RunEvent::Finished { .. } => "finished",
+        _ => "other",
+    }
+}
+
+fn event_name(event: &Event) -> String {
+    serde_json::to_value(event).unwrap()["event"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test]
+async fn a_run_never_wakes_its_own_agent() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let task = h.task("Ship it", Some(&agent));
+
+    // During its run the agent comments on its task, finishes it and gives itself more work.
+    let (engine, company_id, actor) = (h.engine.clone(), h.company.id.clone(), me(&agent));
+    let (task_id, own_agent) = (task.id.clone(), agent.clone());
+    *h.stub.during_run.lock().unwrap() = Some(Arc::new(move |_| {
+        engine
+            .add_comment(&company_id, &actor, &task_id, "on it")
+            .unwrap();
+        let done = TaskPatch {
+            status: Some(TaskStatus::Done),
+            ..TaskPatch::default()
+        };
+        engine
+            .update_task(&company_id, &actor, &task_id, done)
+            .unwrap();
+        let follow_up = new_task("Follow up", Some(&own_agent), actor.clone());
+        engine.create_task(&company_id, follow_up).unwrap();
+    }));
+
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1);
+    assert_eq!(h.db.get_task(&task.id).unwrap().status, TaskStatus::Done);
+    assert_eq!(h.comments(&task), [(me(&agent), "on it".to_owned())]);
+    assert!(
+        h.pending().is_empty(),
+        "nothing the agent did, and not its finishing, woke it"
+    );
+
+    for _ in 0..3 {
+        h.run_once().await;
+    }
+    assert_eq!(h.runs().len(), 1, "no further run starts on its own");
+}
+
+#[tokio::test]
+async fn comments_wake_the_assignee_unless_it_or_zerohead_wrote_them() {
+    let h = harness(Mode::Succeed);
+    let (agent, colleague) = (h.agent("Ada"), h.agent("Bob"));
+    let task = h.task("Ship it", Some(&agent));
+    h.run_once().await;
+    assert!(h.pending().is_empty());
+
+    h.comment(&me(&agent), &task, "my own note");
+    h.comment(&Actor::System, &task, "Run failed: something");
+    assert!(
+        h.pending().is_empty(),
+        "own and system comments wake nobody"
+    );
+
+    h.comment(&Actor::User, &task, "please also do X");
+    h.comment(&Actor::User, &task, "and Y");
+    h.comment(&me(&colleague), &task, "and Z");
+    assert_eq!(
+        h.pending(),
+        [(Some(task.id.clone()), WakeReason::Comment)],
+        "three comments collapse into one wakeup"
+    );
+
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2);
+    assert!(
+        h.spec(1).prompt.contains("- user: please also do X"),
+        "the prompt has the comments"
+    );
+
+    let unassigned = h.task("Nobody's", None);
+    h.comment(&Actor::User, &unassigned, "anyone?");
+    assert!(
+        h.pending().is_empty(),
+        "a comment on an unassigned task wakes nobody"
+    );
+}
+
+#[tokio::test]
+async fn assignment_wakes_the_new_assignee_unless_it_assigned_itself() {
+    let h = harness(Mode::Succeed);
+    let (ada, bob) = (h.agent("Ada"), h.agent("Bob"));
+
+    let task = h.task("Ship it", None);
+    assert!(h.pending().is_empty(), "an unassigned task wakes nobody");
+    h.update(&Actor::User, &task, assign(Some(&ada))).unwrap();
+    assert_eq!(
+        h.pending(),
+        [(Some(task.id.clone()), WakeReason::Assignment)]
+    );
+
+    // Ada hands the task to Bob before she ever ran: her wakeup is stale and Bob's is new.
+    h.update(&me(&ada), &task, assign(Some(&bob))).unwrap();
+    assert_eq!(h.pending().len(), 2);
+    h.run_once().await;
+    let runs = h.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].agent_id, bob.id, "only the current assignee runs");
+    assert!(h.pending().is_empty(), "the stale wakeup was dropped");
+
+    // Taking or creating work for yourself is not a wakeup.
+    let other = h.task("Other", None);
+    h.update(&me(&bob), &other, assign(Some(&bob))).unwrap();
+    h.engine
+        .create_task(&h.company.id, new_task("Mine", Some(&bob), me(&bob)))
+        .unwrap();
+    assert!(h.pending().is_empty());
+
+    // Renaming a task wakes nobody either.
+    let rename = TaskPatch {
+        title: Some("Renamed".into()),
+        ..TaskPatch::default()
+    };
+    h.update(&Actor::User, &other, rename).unwrap();
+    assert!(h.pending().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_run_leaves_a_system_comment_and_is_not_retried() {
+    let h = harness(Mode::Fail);
+    let agent = h.agent("Ada");
+    let task = h.task("Ship it", Some(&agent));
+
+    h.run_once().await;
+    let runs = h.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, RunStatus::Failed);
+    assert_eq!(runs[0].error.as_deref(), Some("boom"));
+    assert_eq!(runs[0].exit_code, Some(1));
+    assert_eq!(
+        h.comments(&task),
+        [(
+            Actor::System,
+            "Run failed: boom. It will not be retried automatically.".to_owned()
+        )]
+    );
+    assert_eq!(h.db.get_task(&task.id).unwrap().checkout_run_id, None);
+    assert!(h.pending().is_empty());
+
+    for _ in 0..3 {
+        h.run_once().await;
+    }
+    assert_eq!(h.runs().len(), 1, "a failed run is never retried");
+}
+
+#[tokio::test]
+async fn the_thirteenth_run_in_an_hour_pauses_the_agent() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    for _ in 0..12 {
+        h.engine.run_now(&h.company.id, &agent.id, None).unwrap();
+        h.run_once().await;
+    }
+    assert_eq!(h.runs().len(), 12);
+    assert_eq!(
+        h.db.get_agent(&agent.id).unwrap().status,
+        AgentStatus::Active
+    );
+
+    let mut events = h.engine.subscribe();
+    h.engine.run_now(&h.company.id, &agent.id, None).unwrap();
+    h.run_once().await;
+
+    assert_eq!(h.runs().len(), 12, "the thirteenth run does not start");
+    assert_eq!(
+        h.db.get_agent(&agent.id).unwrap().status,
+        AgentStatus::Paused
+    );
+    let activity = h.db.list_activity(1).unwrap().remove(0);
+    assert_eq!(
+        (activity.actor, activity.action.as_str()),
+        (Actor::System, "agent.paused")
+    );
+    assert_eq!(activity.entity_id, agent.id.to_string());
+    assert_eq!(
+        activity.details,
+        json!({"reason": "run_cap", "runs_per_hour": 12})
+    );
+    let seen = drain(&mut events);
+    assert!(
+        matches!(&seen[..], [Event::AgentUpdated { agent }] if agent.status == AgentStatus::Paused),
+        "{seen:?}"
+    );
+    assert_eq!(
+        h.pending().len(),
+        1,
+        "the wakeup waits for the agent to be resumed"
+    );
+
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 12, "a paused agent does not run");
+    let run_paused = h.engine.run_now(&h.company.id, &agent.id, None);
+    assert!(matches!(run_paused, Err(EngineError::Conflict(_))));
+}
+
+#[tokio::test]
+async fn an_agent_has_one_run_at_a_time_and_the_limit_caps_them_all() {
+    let h = harness(Mode::Hold);
+    let (ada, bob, cy) = (h.agent("Ada"), h.agent("Bob"), h.agent("Cy"));
+    let first = h.task("Ada 1", Some(&ada));
+    let second = h.task("Ada 2", Some(&ada));
+    let bobs = h.task("Bob 1", Some(&bob));
+    h.task("Cy 1", Some(&cy));
+
+    h.engine.tick().await.unwrap();
+    h.engine.tick().await.unwrap();
+    let runs = h.runs();
+    let started: Vec<_> = runs
+        .iter()
+        .map(|run| (run.agent_id.clone(), run.task_id.clone()))
+        .collect();
+    assert_eq!(
+        started,
+        [
+            (ada.id.clone(), Some(first.id.clone())),
+            (bob.id.clone(), Some(bobs.id.clone())),
+        ],
+        "two runs at most, and Ada's second task waits for her first run"
+    );
+    assert_eq!(h.pending().len(), 2);
+
+    // When Ada's run ends, her next wakeup is the oldest one waiting.
+    h.engine.cancel_run(&h.company.id, &runs[0].id).unwrap();
+    eventually("Ada's run ends", || {
+        h.runs()[0].status == RunStatus::Cancelled
+    })
+    .await;
+    h.engine.tick().await.unwrap();
+    let runs = h.runs();
+    assert_eq!(runs.len(), 3);
+    assert_eq!(
+        (runs[2].agent_id.clone(), runs[2].task_id.clone()),
+        (ada.id, Some(second.id))
+    );
+    assert_eq!(h.pending().len(), 1, "Cy still waits for a free slot");
+
+    h.shutdown().await;
+    assert!(
+        h.runs()
+            .iter()
+            .all(|run| run.status == RunStatus::Cancelled)
+    );
+    assert!(
+        h.comments(&first).is_empty(),
+        "a cancelled run is not a failure"
+    );
+}
+
+#[tokio::test]
+async fn a_task_held_by_another_run_waits_for_it() {
+    let h = harness(Mode::Hold);
+    let (ada, bob) = (h.agent("Ada"), h.agent("Bob"));
+    let task = h.task("Ship it", Some(&ada));
+    h.engine.tick().await.unwrap();
+    let holder = h.runs().remove(0);
+    assert_eq!(
+        h.db.get_task(&task.id).unwrap().checkout_run_id,
+        Some(holder.id.clone())
+    );
+
+    // The user hands the task to Bob while Ada's run still has it checked out.
+    h.update(&Actor::User, &task, assign(Some(&bob))).unwrap();
+    h.engine.tick().await.unwrap();
+    assert_eq!(
+        h.runs().len(),
+        1,
+        "Bob does not start while Ada's run holds the task"
+    );
+    assert_eq!(h.pending().len(), 1);
+
+    h.engine.cancel_run(&h.company.id, &holder.id).unwrap();
+    eventually("Ada's run ends", || {
+        h.runs()[0].status == RunStatus::Cancelled
+    })
+    .await;
+    h.engine.tick().await.unwrap();
+    let runs = h.runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].agent_id, bob.id);
+    assert_eq!(
+        h.db.get_task(&task.id).unwrap().checkout_run_id,
+        Some(runs[1].id.clone())
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_run_can_be_cancelled_and_its_token_dies_with_it() {
+    let h = harness(Mode::Hold);
+    let agent = h.agent("Ada");
+    let task = h.task("Ship it", Some(&agent));
+    h.engine.tick().await.unwrap();
+    let run = h.runs().remove(0);
+    eventually("the run is marked running", || {
+        h.runs()[0].status == RunStatus::Running
+    })
+    .await;
+
+    let token = h.spec(0).mcp.unwrap().token;
+    let context = h
+        .engine
+        .run_for_token(&token)
+        .expect("the token works while the run is active");
+    assert_eq!(context.run_id, run.id);
+    assert_eq!(context.agent_id, agent.id);
+    assert_eq!(context.task_id, Some(task.id.clone()));
+    assert_eq!(context.company_id, h.company.id);
+    assert!(h.engine.run_for_token("not-a-token").is_none());
+
+    h.engine.cancel_run(&h.company.id, &run.id).unwrap();
+    tokio::time::timeout(PATIENCE, h.engine.idle())
+        .await
+        .unwrap();
+    let run = h.runs().remove(0);
+    assert_eq!(run.status, RunStatus::Cancelled);
+    assert_eq!(run.error.as_deref(), Some("cancelled"));
+    assert!(
+        h.engine.run_for_token(&token).is_none(),
+        "the token died with the run"
+    );
+    assert!(h.comments(&task).is_empty());
+
+    let again = h.engine.cancel_run(&h.company.id, &run.id);
+    assert!(matches!(again, Err(EngineError::Conflict(_))), "{again:?}");
+    let unknown = h.engine.cancel_run(&h.company.id, &RunId::new());
+    assert!(
+        matches!(unknown, Err(EngineError::Store(StoreError::NotFound(_)))),
+        "{unknown:?}"
+    );
+    let unknown_log = h
+        .engine
+        .read_run_log(&h.company.id, &RunId::from("../../etc"), 0);
+    assert!(matches!(
+        unknown_log,
+        Err(EngineError::Store(StoreError::NotFound(_)))
+    ));
+}
+
+#[tokio::test]
+async fn an_unsupported_adapter_fails_the_run_with_a_clear_error() {
+    let h = harness_with(Mode::Succeed, |config| {
+        config.adapters = Arc::new(zerohead_runner::adapter);
+    });
+    let agent = h.agent_with("Cody", |new| new.adapter = AdapterKind::Codex);
+    let task = h.task("Ship it", Some(&agent));
+
+    h.run_once().await;
+    let run = h.runs().remove(0);
+    assert_eq!(run.status, RunStatus::Failed);
+    assert_eq!(
+        run.error.as_deref(),
+        Some("the codex adapter is not supported yet")
+    );
+    assert!(h.comments(&task)[0].1.contains("not supported yet"));
+    let log = h.engine.read_run_log(&h.company.id, &run.id, 0).unwrap();
+    assert_eq!(log.len(), 1, "the failure is in the run log too");
+    assert!(h.engine.run_for_token("anything").is_none());
+}
+
+#[tokio::test]
+async fn a_task_in_a_project_runs_in_the_project_folder() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let folder = tempfile::tempdir().unwrap();
+    let project =
+        h.db.create_project("Site", &folder.path().to_string_lossy())
+            .unwrap();
+    let missing =
+        h.db.create_project("Gone", &folder.path().join("gone").to_string_lossy())
+            .unwrap();
+
+    let mut in_project = new_task("In project", Some(&agent), Actor::User);
+    in_project.project_id = Some(project.id);
+    h.engine.create_task(&h.company.id, in_project).unwrap();
+    h.run_once().await;
+    assert_eq!(h.spec(0).cwd, folder.path());
+
+    let mut in_missing = new_task("In missing project", Some(&agent), Actor::User);
+    in_missing.project_id = Some(missing.id);
+    h.engine.create_task(&h.company.id, in_missing).unwrap();
+    h.run_once().await;
+    let run = h.runs().remove(1);
+    assert_eq!(run.status, RunStatus::Failed);
+    assert!(run.error.unwrap().contains("does not exist"));
+    assert_eq!(
+        h.stub.specs.lock().unwrap().len(),
+        1,
+        "the agent was never started"
+    );
+}
+
+#[tokio::test]
+async fn restart_recovery_fails_orphans_and_keeps_pending_wakeups() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let task = h.task("Was running", Some(&agent));
+    let waiting = h.task("Was waiting", Some(&agent));
+
+    // A server that died mid-run leaves this behind: a running run holding its task.
+    let wakeup = h.db.pending_wakeups().unwrap().remove(0);
+    let orphan = h.db.claim_wakeup(&wakeup).unwrap().unwrap();
+    h.db.mark_run_running(&orphan.id).unwrap();
+    assert_eq!(
+        h.db.get_task(&task.id).unwrap().checkout_run_id,
+        Some(orphan.id.clone())
+    );
+
+    // The next server starts on the same data.
+    let mut events = h.engine.subscribe();
+    h.engine.recover().unwrap();
+
+    let run = h.db.get_run(&orphan.id).unwrap();
+    assert_eq!(run.status, RunStatus::Failed);
+    assert_eq!(run.error.as_deref(), Some("orphaned"));
+    assert_eq!(
+        h.db.get_task(&task.id).unwrap().checkout_run_id,
+        None,
+        "checkout released"
+    );
+    assert_eq!(
+        h.comments(&task),
+        [(
+            Actor::System,
+            "Run failed: orphaned. It will not be retried automatically.".to_owned()
+        )]
+    );
+    assert_eq!(
+        h.pending(),
+        [(Some(waiting.id.clone()), WakeReason::Assignment)],
+        "pending wakeups are kept"
+    );
+    let seen: Vec<_> = drain(&mut events).iter().map(event_name).collect();
+    assert_eq!(seen, ["run.finished", "comment.created"]);
+
+    // The kept wakeup runs; the orphaned task is not picked up again.
+    h.run_once().await;
+    h.run_once().await;
+    let runs = h.runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].task_id, Some(waiting.id));
+    assert_eq!(runs[1].status, RunStatus::Succeeded);
+}
+
+#[tokio::test]
+async fn a_heartbeat_wakes_an_agent_once_its_interval_has_passed() {
+    let h = harness(Mode::Succeed);
+    let hourly = h.agent_with("Hourly", |new| new.heartbeat_interval_s = Some(3600));
+    let fast = h.agent_with("Fast", |new| new.heartbeat_interval_s = Some(1));
+    h.agent("Only when woken");
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    h.run_once().await;
+
+    let runs = h.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        (runs[0].agent_id.clone(), runs[0].task_id.clone()),
+        (fast.id, None)
+    );
+    assert!(
+        h.spec(0).prompt.contains("task_list_mine"),
+        "a heartbeat run has no single task"
+    );
+    assert!(!h.db.has_active_run(&hourly.id).unwrap());
+    assert!(h.pending().is_empty());
+}
+
+#[tokio::test]
+async fn running_by_hand_needs_an_active_agent_and_one_of_its_tasks() {
+    let h = harness(Mode::Succeed);
+    let (ada, bob) = (h.agent("Ada"), h.agent("Bob"));
+    let bobs = h.task("Bob's", Some(&bob));
+    h.run_once().await;
+
+    let wrong_task = h.engine.run_now(&h.company.id, &ada.id, Some(&bobs.id));
+    assert!(
+        matches!(wrong_task, Err(EngineError::Invalid(_))),
+        "{wrong_task:?}"
+    );
+    let unknown = h
+        .engine
+        .run_now(&h.company.id, &zerohead_core::AgentId::new(), None);
+    assert!(matches!(
+        unknown,
+        Err(EngineError::Store(StoreError::NotFound(_)))
+    ));
+    assert!(h.pending().is_empty());
+
+    h.engine
+        .run_now(&h.company.id, &bob.id, Some(&bobs.id))
+        .unwrap();
+    h.engine
+        .run_now(&h.company.id, &bob.id, Some(&bobs.id))
+        .unwrap();
+    assert_eq!(
+        h.pending(),
+        [(Some(bobs.id.clone()), WakeReason::Manual)],
+        "asking twice is one wakeup"
+    );
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2);
+}
+
+#[tokio::test]
+async fn task_changes_are_checked() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let parent = h.task("Parent", None);
+    let mut child = new_task("Child", None, Actor::User);
+    child.parent_task_id = Some(parent.id.clone());
+    let child = h.engine.create_task(&h.company.id, child).unwrap();
+    let invalid =
+        |result: Result<Task, EngineError>| matches!(result, Err(EngineError::Invalid(_)));
+    let not_found = |result: Result<Task, EngineError>| {
+        matches!(result, Err(EngineError::Store(StoreError::NotFound(_))))
+    };
+
+    assert!(invalid(
+        h.engine
+            .create_task(&h.company.id, new_task("  ", None, Actor::User))
+    ));
+    let mut ghost_assignee = new_task("x", None, Actor::User);
+    ghost_assignee.assignee_agent_id = Some(zerohead_core::AgentId::new());
+    assert!(not_found(
+        h.engine.create_task(&h.company.id, ghost_assignee)
+    ));
+    let mut ghost_blocker = new_task("x", None, Actor::User);
+    ghost_blocker.blocked_by = vec![TaskId::new()];
+    assert!(not_found(
+        h.engine.create_task(&h.company.id, ghost_blocker)
+    ));
+
+    let patch = |change: fn(&mut TaskPatch, &Task, &Task)| {
+        let mut patch = TaskPatch::default();
+        change(&mut patch, &parent, &child);
+        patch
+    };
+    let own_parent = patch(|patch, parent, _| patch.parent_task_id = Some(Some(parent.id.clone())));
+    assert!(invalid(h.update(&Actor::User, &parent, own_parent)));
+    let cycle = patch(|patch, _, child| patch.parent_task_id = Some(Some(child.id.clone())));
+    assert!(
+        invalid(h.update(&Actor::User, &parent, cycle)),
+        "a child cannot become the parent's parent"
+    );
+    let self_block = patch(|patch, parent, _| patch.blocked_by = Some(vec![parent.id.clone()]));
+    assert!(invalid(h.update(&Actor::User, &parent, self_block)));
+    let blank = patch(|patch, _, _| patch.title = Some(String::new()));
+    assert!(invalid(h.update(&Actor::User, &parent, blank)));
+    let ghost_project =
+        patch(|patch, _, _| patch.project_id = Some(Some(zerohead_core::ProjectId::new())));
+    assert!(not_found(h.update(&Actor::User, &parent, ghost_project)));
+
+    let no_text = h
+        .engine
+        .add_comment(&h.company.id, &Actor::User, &parent.id, " \n");
+    assert!(matches!(no_text, Err(EngineError::Invalid(_))));
+    assert_eq!(
+        h.db.get_task(&parent.id).unwrap(),
+        parent,
+        "nothing was changed"
+    );
+
+    // and a valid change is recorded
+    let blocked = patch(|patch, _, child| patch.blocked_by = Some(vec![child.id.clone()]));
+    let updated = h.update(&me(&agent), &parent, blocked).unwrap();
+    assert_eq!(updated.blocked_by, vec![child.id.clone()]);
+    let activity = h.db.list_activity(1).unwrap().remove(0);
+    assert_eq!(
+        (activity.actor, activity.action.as_str()),
+        (me(&agent), "task.updated")
+    );
+}
+
+#[tokio::test]
+async fn the_scheduler_loop_runs_work_and_shutdown_cancels_it() {
+    let h = harness_with(Mode::Hold, |config| config.tick = Duration::from_millis(10));
+    let agent = h.agent("Ada");
+    h.engine.start();
+    h.task("Ship it", Some(&agent));
+
+    eventually("the loop starts the run", || {
+        h.runs()
+            .first()
+            .is_some_and(|run| run.status == RunStatus::Running)
+    })
+    .await;
+    h.shutdown().await;
+    assert_eq!(h.runs()[0].status, RunStatus::Cancelled);
+    assert!(!h.db.has_active_run(&agent.id).unwrap());
+}
+
+#[tokio::test]
+async fn a_hung_agent_is_killed_at_the_timeout() {
+    let fake_agent = zerohead_fake_agent::binary_path();
+    let h = harness_with(Mode::Succeed, |config| {
+        config.adapters = Arc::new(zerohead_runner::adapter);
+        config.run_timeout = Duration::from_secs(1);
+        config.mcp_url = None;
+    });
+    let agent = h.agent_with("Ada", |new| {
+        new.adapter_config = json!({
+            "command": fake_agent,
+            "env": {"ZEROHEAD_FAKE_SCENARIO": "hang"},
+        });
+    });
+    let task = h.task("Never ends", Some(&agent));
+
+    h.run_once().await;
+    let run = h.runs().remove(0);
+    assert_eq!(run.status, RunStatus::TimedOut);
+    assert_eq!(
+        run.session_id.as_deref(),
+        Some("fake-session"),
+        "the real parser ran"
+    );
+    assert_eq!(
+        h.comments(&task),
+        [(
+            Actor::System,
+            "Run timed out: timed out after 1 s. It will not be retried automatically.".to_owned()
+        )]
+    );
+    assert_eq!(h.db.get_task(&task.id).unwrap().checkout_run_id, None);
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1, "a timed-out run is not retried");
+}

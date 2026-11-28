@@ -1,0 +1,463 @@
+//! The scheduler: turns pending wakeups into runs, pumps each run's events to its log and to
+//! subscribers, and cleans up when a run ends. Also restart recovery.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use serde_json::json;
+use tokio::sync::mpsc::{self, Receiver};
+use zerohead_core::{
+    Actor, Agent, AgentId, AgentStatus, CompanyId, Event, Run, RunEvent, RunId, RunOutcome,
+    RunStatus, Task, WakeReason, now_ms,
+};
+use zerohead_runner::{CancelHandle, McpEndpoint, RunHandle, RunSpec};
+use zerohead_store::{CompanyDb, RunFinish, new_token};
+
+use crate::prompt::{self, TaskBrief};
+use crate::run_log::RunLog;
+use crate::{ActiveRun, Engine, EngineError, Result, RunContext, lock};
+
+const HOUR_MS: i64 = 60 * 60 * 1000;
+
+/// A run that has been claimed and is ready to start.
+struct Planned {
+    context: RunContext,
+    agent: Agent,
+    prompt: String,
+    /// Where the agent runs, or why it can't.
+    cwd: std::result::Result<PathBuf, String>,
+}
+
+impl Engine {
+    /// One scheduler pass: creates heartbeat wakeups that are due, then starts a run for each
+    /// active agent that has a pending wakeup and no run, up to the concurrent-run limit.
+    pub async fn tick(&self) -> Result<()> {
+        let _one_at_a_time = self.inner.tick_lock.lock().await;
+        let engine = self.clone();
+        let planned = tokio::task::spawn_blocking(move || engine.plan())
+            .await
+            .map_err(|error| EngineError::Internal(error.to_string()))??;
+        for run in planned {
+            self.launch(run).await;
+        }
+        Ok(())
+    }
+
+    /// Restart recovery. Call once before `start`: runs a previous server left `queued` or
+    /// `running` become `failed` with error `orphaned`, their checkouts are released, and their
+    /// tasks get a system comment. Pending wakeups are kept.
+    pub fn recover(&self) -> Result<()> {
+        for company in self.inner.store.list_companies()? {
+            let db = self.inner.store.company(&company.id)?;
+            for run in db.fail_orphaned_runs()? {
+                tracing::warn!(run = %run.id, "run was orphaned by a restart");
+                self.after_run(&company.id, &db, &run)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn plan(&self) -> Result<Vec<Planned>> {
+        let active = lock(&self.inner.active).len();
+        let mut free = self.inner.config.max_runs.saturating_sub(active);
+        let mut planned = Vec::new();
+        for company in self.inner.store.list_companies()? {
+            if free == 0 {
+                break;
+            }
+            let db = self.inner.store.company(&company.id)?;
+            self.plan_company(&company.id, &db, &mut free, &mut planned)?;
+        }
+        Ok(planned)
+    }
+
+    fn plan_company(
+        &self,
+        company_id: &CompanyId,
+        db: &CompanyDb,
+        free: &mut usize,
+        planned: &mut Vec<Planned>,
+    ) -> Result<()> {
+        let now = now_ms();
+        let mut agents: HashMap<AgentId, Agent> = HashMap::new();
+        for agent in db.list_agents()? {
+            if heartbeat_due(&agent, db.last_run_at(&agent.id)?, now) {
+                db.add_wakeup(&agent.id, None, WakeReason::Schedule)?;
+            }
+            agents.insert(agent.id.clone(), agent);
+        }
+
+        // One run per wakeup, oldest first. An agent's other wakeups wait for its next run.
+        for wakeup in db.pending_wakeups()? {
+            if *free == 0 {
+                break;
+            }
+            let Some(agent) = agents.get(&wakeup.agent_id).cloned() else {
+                continue;
+            };
+            if agent.status != AgentStatus::Active || db.has_active_run(&agent.id)? {
+                continue;
+            }
+            let task = match &wakeup.task_id {
+                Some(task_id) => Some(db.get_task(task_id)?),
+                None => None,
+            };
+            if let Some(task) = &task
+                && task.assignee_agent_id.as_ref() != Some(&agent.id)
+            {
+                // The task went to someone else before the agent got to it.
+                db.drop_wakeup(&wakeup.id)?;
+                continue;
+            }
+            let limit = i64::from(self.inner.config.runs_per_hour);
+            if db.count_runs_since(&agent.id, now - HOUR_MS)? >= limit {
+                let paused = db.set_agent_status(&agent.id, AgentStatus::Paused)?;
+                db.add_activity(
+                    &Actor::System,
+                    "agent.paused",
+                    "agent",
+                    agent.id.as_str(),
+                    json!({"reason": "run_cap", "runs_per_hour": limit}),
+                )?;
+                tracing::warn!(agent = %agent.id, "agent paused: too many runs in an hour");
+                self.publish(
+                    company_id,
+                    Event::AgentUpdated {
+                        agent: paused.clone(),
+                    },
+                );
+                agents.insert(paused.id.clone(), paused);
+                continue;
+            }
+            // Checks the task out. `None` means another run still holds it: try again later.
+            let Some(run) = db.claim_wakeup(&wakeup)? else {
+                continue;
+            };
+            *free -= 1;
+            let context = RunContext {
+                company_id: company_id.clone(),
+                run_id: run.id,
+                agent_id: agent.id.clone(),
+                task_id: wakeup.task_id,
+            };
+            match self.brief(company_id, db, &agent, task) {
+                Ok((prompt, cwd)) => planned.push(Planned {
+                    context,
+                    agent,
+                    prompt,
+                    cwd,
+                }),
+                // The run is already claimed, so it must not be left queued.
+                Err(error) => self.finish(&context, db, failed(error.to_string()))?,
+            }
+        }
+        Ok(())
+    }
+
+    /// The prompt and the working folder for a run.
+    fn brief(
+        &self,
+        company_id: &CompanyId,
+        db: &CompanyDb,
+        agent: &Agent,
+        task: Option<Task>,
+    ) -> Result<(String, std::result::Result<PathBuf, String>)> {
+        let project = match task.as_ref().and_then(|task| task.project_id.as_ref()) {
+            Some(project_id) => Some(db.get_project(project_id)?),
+            None => None,
+        };
+        let cwd = match project {
+            Some(project) => {
+                let folder = PathBuf::from(&project.path);
+                if folder.is_dir() {
+                    Ok(folder)
+                } else {
+                    Err(format!(
+                        "the project folder {} does not exist",
+                        project.path
+                    ))
+                }
+            }
+            // Without a project the agent works in its own folder.
+            None => {
+                let company_dir = self.inner.store.company_dir(company_id);
+                let folder = company_dir.join("agents").join(agent.id.as_str());
+                match std::fs::create_dir_all(&folder) {
+                    Ok(()) => Ok(folder),
+                    Err(error) => Err(format!("could not create {}: {error}", folder.display())),
+                }
+            }
+        };
+        let brief = match task {
+            Some(task) => Some(TaskBrief {
+                comments: db.list_comments(&task.id)?,
+                blockers: db.blockers_of(&task.id)?,
+                task,
+            }),
+            None => None,
+        };
+        Ok((prompt::build(agent, brief.as_ref()), cwd))
+    }
+
+    /// Starts the agent and a thread that pumps its events.
+    async fn launch(&self, planned: Planned) {
+        let Planned {
+            context,
+            agent,
+            prompt,
+            cwd,
+        } = planned;
+        // The token must work before the agent's first tool call, so the run is registered
+        // before the process starts.
+        let token = new_token();
+        let cancel = CancelHandle::new();
+        lock(&self.inner.active).insert(
+            context.run_id.clone(),
+            ActiveRun {
+                context: context.clone(),
+                token: token.clone(),
+                cancel: cancel.clone(),
+            },
+        );
+        let started = match cwd {
+            Ok(cwd) => {
+                self.start_adapter(&context.run_id, &agent, cwd, prompt, token)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        let events = match started {
+            Ok(run) => {
+                // Pass a cancel on to the adapter. `finish` also cancels, which ends this task.
+                let adapter_cancel = run.cancel;
+                tokio::spawn(async move {
+                    cancel.cancelled().await;
+                    adapter_cancel.cancel();
+                });
+                run.events
+            }
+            // The run never started: report that as its only event.
+            Err(error) => {
+                let (sender, events) = mpsc::channel(1);
+                let _ = sender.try_send(RunEvent::Finished {
+                    outcome: RunOutcome::Failed,
+                    exit_code: None,
+                    result_text: None,
+                    error: Some(error),
+                });
+                events
+            }
+        };
+        let engine = self.clone();
+        let pump = tokio::task::spawn_blocking(move || engine.pump(&context, events));
+        let mut pumps = lock(&self.inner.pumps);
+        pumps.retain(|pump| !pump.is_finished());
+        pumps.push(pump);
+    }
+
+    async fn start_adapter(
+        &self,
+        run_id: &RunId,
+        agent: &Agent,
+        cwd: PathBuf,
+        prompt: String,
+        token: String,
+    ) -> std::result::Result<RunHandle, String> {
+        let config = &self.inner.config;
+        let adapter = (config.adapters)(agent.adapter).map_err(|error| error.to_string())?;
+        let spec = RunSpec {
+            run_id: run_id.to_string(),
+            adapter: agent.adapter,
+            config: agent.adapter_config.clone(),
+            cwd,
+            prompt,
+            system_append: None,
+            mcp: config.mcp_url.clone().map(|url| McpEndpoint { url, token }),
+            env: Vec::new(),
+            resume_session: None,
+            timeout: config.run_timeout,
+        };
+        adapter.start(spec).await.map_err(|error| error.to_string())
+    }
+
+    /// Runs on a blocking thread for the life of the run.
+    fn pump(&self, context: &RunContext, events: Receiver<RunEvent>) {
+        let Ok(db) = self.inner.store.company(&context.company_id) else {
+            lock(&self.inner.active).remove(&context.run_id);
+            return;
+        };
+        let outcome = match self.pump_events(context, &db, events) {
+            Ok(finish) => self.finish(context, &db, finish),
+            // Dropping `events` above has already told the adapter to kill the process.
+            Err(error) => self.finish(context, &db, failed(error.to_string())),
+        };
+        if let Err(error) = outcome {
+            tracing::error!(run = %context.run_id, %error, "could not finish run");
+            lock(&self.inner.active).remove(&context.run_id);
+        }
+    }
+
+    /// Writes each event to the run's log, the database and subscribers until the run reports
+    /// how it ended.
+    fn pump_events(
+        &self,
+        context: &RunContext,
+        db: &CompanyDb,
+        mut events: Receiver<RunEvent>,
+    ) -> Result<RunFinish> {
+        let company_id = &context.company_id;
+        let run = db.mark_run_running(&context.run_id)?;
+        self.publish(company_id, Event::RunStarted { run });
+        self.publish_task(context, db)?;
+        let mut log = RunLog::create(&self.run_log_path(company_id, &context.run_id))?;
+
+        let mut finish = None;
+        while finish.is_none()
+            && let Some(event) = events.blocking_recv()
+        {
+            match &event {
+                RunEvent::Session { id } => db.set_run_session(&context.run_id, id)?,
+                RunEvent::Usage {
+                    input_tokens,
+                    output_tokens,
+                    cost_e7,
+                } => db.set_run_usage(
+                    &context.run_id,
+                    *input_tokens as i64,
+                    *output_tokens as i64,
+                    *cost_e7,
+                )?,
+                RunEvent::Finished {
+                    outcome,
+                    exit_code,
+                    result_text,
+                    error,
+                } => {
+                    finish = Some(RunFinish {
+                        status: (*outcome).into(),
+                        exit_code: *exit_code,
+                        error: error.clone(),
+                        result_text: result_text.clone(),
+                    });
+                }
+                _ => {}
+            }
+            let entry = log.append(event)?;
+            let run_id = context.run_id.clone();
+            self.publish(company_id, Event::RunEvent { run_id, entry });
+        }
+        Ok(finish.unwrap_or_else(|| failed("the agent stopped without reporting a result".into())))
+    }
+
+    /// Ends a run: its token stops working, its checkout is released and its wakeup is done.
+    /// Nothing here wakes the agent again.
+    fn finish(&self, context: &RunContext, db: &CompanyDb, finish: RunFinish) -> Result<()> {
+        if let Some(active) = lock(&self.inner.active).remove(&context.run_id) {
+            active.cancel.cancel();
+        }
+        let run = db.finish_run(&context.run_id, finish)?;
+        self.after_run(&context.company_id, db, &run)?;
+        self.publish_task(context, db)
+    }
+
+    /// What follows every ended run: an activity entry, the `run.finished` event and, when the
+    /// run failed, a system comment on its task. A failed run is never retried.
+    fn after_run(&self, company_id: &CompanyId, db: &CompanyDb, run: &Run) -> Result<()> {
+        db.add_activity(
+            &Actor::System,
+            "run.finished",
+            "run",
+            run.id.as_str(),
+            json!({"agent_id": run.agent_id, "status": run.status, "error": run.error}),
+        )?;
+        self.publish(company_id, Event::RunFinished { run: run.clone() });
+        let how = match run.status {
+            RunStatus::Failed => "failed",
+            RunStatus::TimedOut => "timed out",
+            _ => return Ok(()),
+        };
+        if let Some(task_id) = &run.task_id {
+            let error = run.error.as_deref().unwrap_or("no error was reported");
+            let body = format!("Run {how}: {error}. It will not be retried automatically.");
+            self.add_comment(company_id, &Actor::System, task_id, &body)?;
+        }
+        Ok(())
+    }
+
+    /// Tells subscribers the run's task changed (it was checked out or released).
+    fn publish_task(&self, context: &RunContext, db: &CompanyDb) -> Result<()> {
+        if let Some(task_id) = &context.task_id {
+            let task = db.get_task(task_id)?;
+            self.publish(&context.company_id, Event::TaskUpdated { task });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_log_path(&self, company_id: &CompanyId, run_id: &RunId) -> PathBuf {
+        let runs = self.inner.store.company_dir(company_id).join("runs");
+        runs.join(format!("{run_id}.ndjson"))
+    }
+}
+
+fn failed(error: String) -> RunFinish {
+    RunFinish {
+        status: RunStatus::Failed,
+        exit_code: None,
+        error: Some(error),
+        result_text: None,
+    }
+}
+
+/// Whether an active agent's heartbeat interval has passed since it last ran (or was created).
+fn heartbeat_due(agent: &Agent, last_run_at: Option<i64>, now: i64) -> bool {
+    let Some(interval_s) = agent.heartbeat_interval_s else {
+        return false;
+    };
+    let since = last_run_at.unwrap_or(agent.created_at);
+    agent.status == AgentStatus::Active && now - since >= interval_s * 1000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zerohead_core::AdapterKind;
+
+    #[test]
+    fn a_heartbeat_is_due_once_the_interval_has_passed() {
+        let mut agent = Agent {
+            id: AgentId::from("a1"),
+            name: "Ada".into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: json!({}),
+            status: AgentStatus::Active,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+            created_at: 1_000_000,
+            updated_at: 1_000_000,
+        };
+        assert!(
+            !heartbeat_due(&agent, None, i64::MAX),
+            "no interval, no heartbeat"
+        );
+
+        agent.heartbeat_interval_s = Some(60);
+        assert!(
+            !heartbeat_due(&agent, None, 1_059_999),
+            "counted from creation"
+        );
+        assert!(heartbeat_due(&agent, None, 1_060_000));
+        assert!(
+            !heartbeat_due(&agent, Some(2_000_000), 2_059_999),
+            "counted from the last run"
+        );
+        assert!(heartbeat_due(&agent, Some(2_000_000), 2_060_000));
+
+        agent.status = AgentStatus::Paused;
+        assert!(
+            !heartbeat_due(&agent, None, i64::MAX),
+            "paused agents have no heartbeat"
+        );
+    }
+}

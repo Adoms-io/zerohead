@@ -1,1 +1,233 @@
+//! Wakeups, the scheduler, task checkout and the run lifecycle (design section 7).
+//!
+//! Everything here is synchronous and meant for blocking threads, except [`Engine::tick`],
+//! [`Engine::start`] and [`Engine::shutdown`].
 
+mod prompt;
+mod run_log;
+mod scheduler;
+mod tasks;
+pub mod tree;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
+use zerohead_core::{AgentId, CompanyId, Event, RunId, RunLogEntry, TaskId};
+use zerohead_runner::{AdapterKind, AgentAdapter, CancelHandle, RunnerError};
+use zerohead_store::{Store, StoreError};
+
+/// Gives the engine the adapter for a kind of agent. Tests swap in their own.
+pub type AdapterSource = Arc<
+    dyn Fn(AdapterKind) -> std::result::Result<Arc<dyn AgentAdapter>, RunnerError> + Send + Sync,
+>;
+
+#[derive(Clone)]
+pub struct EngineConfig {
+    /// How often the scheduler looks for work.
+    pub tick: Duration,
+    /// How many runs may be active at once, across all companies.
+    pub max_runs: usize,
+    /// A run is killed after this long.
+    pub run_timeout: Duration,
+    /// An agent that tries to start more runs than this in an hour is paused.
+    pub runs_per_hour: u32,
+    /// The tool endpoint agents are given, such as `http://127.0.0.1:4747/mcp`.
+    pub mcp_url: Option<String>,
+    pub adapters: AdapterSource,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            tick: Duration::from_millis(2000),
+            max_runs: 2,
+            run_timeout: Duration::from_secs(30 * 60),
+            runs_per_hour: 12,
+            mcp_url: None,
+            adapters: Arc::new(zerohead_runner::adapter),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("file error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Internal(String),
+}
+
+pub type Result<T> = std::result::Result<T, EngineError>;
+
+/// An event on its way to subscribers.
+#[derive(Debug, Clone)]
+pub struct Published {
+    pub company_id: CompanyId,
+    pub event: Event,
+}
+
+/// The run behind a tool-endpoint token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunContext {
+    pub company_id: CompanyId,
+    pub run_id: RunId,
+    pub agent_id: AgentId,
+    pub task_id: Option<TaskId>,
+}
+
+struct ActiveRun {
+    context: RunContext,
+    /// The bearer token of the run's tool endpoint.
+    token: String,
+    cancel: CancelHandle,
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    store: Arc<Store>,
+    config: EngineConfig,
+    events: broadcast::Sender<Published>,
+    /// Runs from the moment they are claimed until they finish.
+    active: Mutex<HashMap<RunId, ActiveRun>>,
+    /// The threads pumping events of active runs.
+    pumps: Mutex<Vec<JoinHandle<()>>>,
+    /// One scheduler pass at a time.
+    tick_lock: tokio::sync::Mutex<()>,
+    ticker: Mutex<Option<JoinHandle<()>>>,
+    stop: CancellationToken,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Engine {
+    pub fn new(store: Arc<Store>, config: EngineConfig) -> Self {
+        let (events, _) = broadcast::channel(1024);
+        Self {
+            inner: Arc::new(Inner {
+                store,
+                config,
+                events,
+                active: Mutex::default(),
+                pumps: Mutex::default(),
+                tick_lock: tokio::sync::Mutex::default(),
+                ticker: Mutex::default(),
+                stop: CancellationToken::new(),
+            }),
+        }
+    }
+
+    pub fn store(&self) -> &Arc<Store> {
+        &self.inner.store
+    }
+
+    /// Every event from now on.
+    pub fn subscribe(&self) -> broadcast::Receiver<Published> {
+        self.inner.events.subscribe()
+    }
+
+    pub fn publish(&self, company_id: &CompanyId, event: Event) {
+        // An error only means nobody is subscribed.
+        let _ = self.inner.events.send(Published {
+            company_id: company_id.clone(),
+            event,
+        });
+    }
+
+    /// The active run this tool-endpoint token belongs to. A token stops working the moment its
+    /// run finishes.
+    pub fn run_for_token(&self, token: &str) -> Option<RunContext> {
+        lock(&self.inner.active)
+            .values()
+            .find(|run| run.token == token)
+            .map(|run| run.context.clone())
+    }
+
+    /// Stops a run: kills its process tree. The run then finishes as `cancelled`.
+    pub fn cancel_run(&self, company_id: &CompanyId, run_id: &RunId) -> Result<()> {
+        // Looked up first, so an unknown run is "not found" rather than "not running".
+        let run = self.inner.store.company(company_id)?.get_run(run_id)?;
+        match lock(&self.inner.active).get(run_id) {
+            Some(active) => {
+                active.cancel.cancel();
+                Ok(())
+            }
+            None => Err(EngineError::Conflict(format!(
+                "run {} is not running (it is {})",
+                run.id,
+                zerohead_core::enum_str(&run.status)
+            ))),
+        }
+    }
+
+    /// The run's log entries after `after_seq`, from its NDJSON file.
+    pub fn read_run_log(
+        &self,
+        company_id: &CompanyId,
+        run_id: &RunId,
+        after_seq: u64,
+    ) -> Result<Vec<RunLogEntry>> {
+        // Looked up first, so a path is never built from a run ID a client made up.
+        let run = self.inner.store.company(company_id)?.get_run(run_id)?;
+        Ok(run_log::read(
+            &self.run_log_path(company_id, &run.id),
+            after_seq,
+        )?)
+    }
+
+    /// Starts the scheduler loop.
+    pub fn start(&self) {
+        let engine = self.clone();
+        let ticker = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(engine.inner.config.tick);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    () = engine.inner.stop.cancelled() => break,
+                    _ = interval.tick() => {}
+                }
+                if let Err(error) = engine.tick().await {
+                    tracing::error!(%error, "scheduler tick failed");
+                }
+            }
+        });
+        *lock(&self.inner.ticker) = Some(ticker);
+    }
+
+    /// Waits until every run that has started so far has finished and been recorded.
+    pub async fn idle(&self) {
+        let pumps = std::mem::take(&mut *lock(&self.inner.pumps));
+        for pump in pumps {
+            let _ = pump.await;
+        }
+    }
+
+    /// Stops the scheduler loop, cancels every active run and waits for them to finish.
+    pub async fn shutdown(&self) {
+        self.inner.stop.cancel();
+        let ticker = lock(&self.inner.ticker).take();
+        if let Some(ticker) = ticker {
+            let _ = ticker.await;
+        }
+        for run in lock(&self.inner.active).values() {
+            run.cancel.cancel();
+        }
+        self.idle().await;
+    }
+}
