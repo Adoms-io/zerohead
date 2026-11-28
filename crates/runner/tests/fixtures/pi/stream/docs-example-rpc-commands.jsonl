@@ -1,0 +1,9 @@
+{"id": "req-1", "type": "prompt", "message": "Hello, world!"}
+{"type": "prompt", "message": "What's in this image?", "images": [{"type": "image", "data": "base64-encoded-data", "mimeType": "image/png"}]}
+{"type": "prompt", "message": "New instruction", "streamingBehavior": "steer"}
+{"id": "req-1", "type": "response", "command": "prompt", "success": true, "data": {"disposition": "started"}}
+{"type": "steer", "message": "Stop and do this instead"}
+{"type": "response", "command": "steer", "success": true, "data": {"disposition": "queued"}}
+{"type": "abort"}
+{"type": "response", "command": "abort", "success": true}
+{"type": "get_state"}
