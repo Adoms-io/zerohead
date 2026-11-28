@@ -1,0 +1,995 @@
+//! Plain HTTP, pairing, the socket's rules, and each group of client protocol methods.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Client, HoldingAdapter, TestServer, get, next_run, post, post_text};
+use serde_json::{Value, json};
+use zerohead_core::rpc::METHODS;
+
+/// A company plus a socket that is logged in and subscribed to it.
+async fn company(server: &TestServer) -> (Client, String) {
+    let mut client = server.client().await;
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await;
+    let company_id = company["company"]["id"].as_str().unwrap().to_owned();
+    client
+        .ok("events.subscribe", json!({"company_id": company_id}))
+        .await;
+    client.event_named("company.created").await;
+    (client, company_id)
+}
+
+async fn agent(
+    client: &mut Client,
+    company_id: &str,
+    name: &str,
+    reports_to: Option<&Value>,
+) -> Value {
+    let params = json!({
+        "company_id": company_id,
+        "name": name,
+        "title": "Engineer",
+        "adapter": "claude_code",
+        "reports_to": reports_to,
+    });
+    client.ok("agents.create", params).await["agent"].clone()
+}
+
+fn names(list: &Value, field: &str) -> Vec<String> {
+    let items = list.as_array().unwrap();
+    items
+        .iter()
+        .map(|item| item[field].as_str().unwrap().to_owned())
+        .collect()
+}
+
+// Plain HTTP
+
+#[tokio::test]
+async fn health_answers_and_unknown_api_routes_do_not() {
+    let server = TestServer::start().await;
+    let (status, body) = get(&server.url("/api/health")).await;
+    assert_eq!(status, 200);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["ok"], true);
+
+    let (status, body) = get(&server.url("/api/nope")).await;
+    assert_eq!(status, 404);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
+        "not_found"
+    );
+
+    let (status, _) = get(&server.url("/mcp")).await;
+    assert_eq!(status, 405, "the tool endpoint only takes POST");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn without_a_built_web_app_a_placeholder_page_is_served() {
+    let server = TestServer::start().await;
+    for path in ["/", "/pair", "/some/app/route"] {
+        let (status, body) = get(&server.url(path)).await;
+        assert_eq!(status, 200, "{path}");
+        assert!(body.contains("zerohead is running"), "{path}: {body}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_built_web_app_is_served_with_its_own_routes() {
+    let web = tempfile::tempdir().unwrap();
+    std::fs::write(web.path().join("index.html"), "<h1>the app</h1>").unwrap();
+    std::fs::create_dir(web.path().join("assets")).unwrap();
+    std::fs::write(
+        web.path().join("assets").join("app.js"),
+        "console.log('app')",
+    )
+    .unwrap();
+    let web_dir = web.path().to_owned();
+    let server = TestServer::start_with(move |config| config.web_dir = web_dir).await;
+
+    assert_eq!(
+        get(&server.url("/")).await,
+        (200, "<h1>the app</h1>".to_owned())
+    );
+    assert_eq!(
+        get(&server.url("/assets/app.js")).await,
+        (200, "console.log('app')".to_owned())
+    );
+    let (status, body) = get(&server.url("/pair")).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "<h1>the app</h1>"),
+        "app routes get index.html"
+    );
+    assert_eq!(
+        get(&server.url("/api/health")).await.0,
+        200,
+        "the API still answers"
+    );
+    server.stop().await;
+}
+
+// Pairing
+
+#[tokio::test]
+async fn a_pairing_code_works_exactly_once() {
+    let server = TestServer::start().await;
+    let code = server
+        .server
+        .store()
+        .create_pairing_code(Duration::from_secs(600))
+        .unwrap();
+    let body = json!({"code": code, "device_name": "Laptop"});
+
+    let (status, paired) = post(&server.url("/api/pair"), None, body.clone()).await;
+    assert_eq!(status, 200, "{paired}");
+    let token = paired["token"].as_str().unwrap();
+    assert_eq!(token.len(), 64);
+    assert!(paired["device_id"].is_string());
+
+    let (status, again) = post(&server.url("/api/pair"), None, body).await;
+    assert_eq!(status, 401, "a code is used up by its first use");
+    assert_eq!(again["error"]["code"], "unauthenticated");
+
+    let mut client = server.connect().await;
+    let login = client.ok("auth.login", json!({"token": token})).await;
+    assert_eq!(login["device"]["id"], paired["device_id"]);
+    assert_eq!(login["device"]["name"], "Laptop");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn expired_wrong_and_malformed_pairing_requests_are_refused() {
+    let server = TestServer::start().await;
+    let url = server.url("/api/pair");
+    let store = server.server.store();
+
+    let expired = store.create_pairing_code(Duration::ZERO).unwrap();
+    let (status, body) = post(
+        &url,
+        None,
+        json!({"code": expired, "device_name": "Laptop"}),
+    )
+    .await;
+    assert_eq!(
+        (status, &body["error"]["code"]),
+        (401, &json!("unauthenticated")),
+        "expired code"
+    );
+
+    let (status, _) = post(
+        &url,
+        None,
+        json!({"code": "AAAA-AAAA", "device_name": "Laptop"}),
+    )
+    .await;
+    assert_eq!(status, 401, "wrong code");
+
+    let (status, body) = post_text(&url, None, "not json".into()).await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = post(&url, None, json!({"code": "AAAA-AAAA"})).await;
+    assert_eq!(
+        (status, &body["error"]["code"]),
+        (400, &json!("invalid")),
+        "no device name"
+    );
+
+    // A request that is refused for its device name does not use the code up.
+    let code = store.create_pairing_code(Duration::from_secs(600)).unwrap();
+    let (status, _) = post(&url, None, json!({"code": code, "device_name": "  "})).await;
+    assert_eq!(status, 400);
+    let (status, _) = post(&url, None, json!({"code": code, "device_name": "Laptop"})).await;
+    assert_eq!(status, 200);
+    assert_eq!(store.list_devices().unwrap().len(), 1);
+    server.stop().await;
+}
+
+// The socket
+
+#[tokio::test]
+async fn the_first_request_must_be_auth_login() {
+    let server = TestServer::start().await;
+    let token = server.pair("Laptop").await;
+    let mut client = server.connect().await;
+
+    for method in [
+        "companies.list",
+        "events.subscribe",
+        "devices.list",
+        "no.such_method",
+    ] {
+        assert_eq!(
+            client.fails(method, json!({})).await,
+            "unauthenticated",
+            "{method}"
+        );
+    }
+    assert_eq!(
+        client.fails("auth.login", json!({"token": "wrong"})).await,
+        "unauthenticated"
+    );
+    assert_eq!(client.fails("auth.login", json!({})).await, "invalid");
+    assert_eq!(
+        client.fails("companies.list", json!({})).await,
+        "unauthenticated",
+        "still locked"
+    );
+
+    // Nothing is pushed to a socket that has not logged in.
+    let mut other = server.client().await;
+    other.ok("companies.create", json!({"name": "Acme"})).await;
+    assert!(client.no_event_within(Duration::from_millis(200)).await);
+
+    client.ok("auth.login", json!({"token": token})).await;
+    assert_eq!(
+        client.ok("companies.list", json!({})).await["companies"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        client.fails("auth.login", json!({"token": token})).await,
+        "invalid",
+        "only once"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn bad_frames_get_an_error_and_the_socket_stays_usable() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+
+    client.send_text("this is not json").await;
+    let frame = client.frame().await.unwrap();
+    assert_eq!(
+        (&frame["ok"], &frame["error"]["code"]),
+        (&json!(false), &json!("invalid"))
+    );
+
+    client.send_text(r#"{"id":"x9","params":{}}"#).await;
+    let frame = client.frame().await.unwrap();
+    assert_eq!(
+        frame["id"], "x9",
+        "the error is matched to the request when it has an ID"
+    );
+    assert_eq!(frame["error"]["code"], "invalid");
+
+    assert_eq!(client.fails("no.such_method", json!({})).await, "invalid");
+    assert_eq!(
+        client.fails("companies.create", json!({"name": 7})).await,
+        "invalid"
+    );
+    // params may be left out when a method takes none
+    client
+        .send_text(r#"{"id":"1","method":"companies.list"}"#)
+        .await;
+    assert_eq!(client.frame().await.unwrap()["ok"], true);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn every_method_in_the_design_is_implemented() {
+    let server = TestServer::start().await;
+    let mut client = server.connect().await;
+    let token = server.pair("Laptop").await;
+    for method in METHODS {
+        if method == "auth.login" {
+            client.ok(method, json!({"token": token})).await;
+            continue;
+        }
+        if let Err(error) = client.call(method, json!({})).await {
+            assert!(
+                !error.message.contains("unknown method"),
+                "{method} is not implemented"
+            );
+        }
+    }
+    assert_eq!(METHODS.len(), 28);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn events_reach_only_subscribers_and_count_up_per_connection() {
+    let server = TestServer::start().await;
+    let (mut subscriber, company_id) = company(&server).await;
+    let mut bystander = server.client().await;
+    let create = json!({"company_id": company_id, "title": "First"});
+
+    subscriber.ok("tasks.create", create.clone()).await;
+    let first = subscriber.event().await;
+    assert_eq!(
+        (&first["event"], &first["company_id"]),
+        (&json!("task.created"), &json!(company_id))
+    );
+    assert_eq!(first["data"]["task"]["title"], "First");
+    subscriber.ok("tasks.create", create.clone()).await;
+    let second = subscriber.event().await;
+    assert_eq!(
+        second["seq"].as_u64().unwrap(),
+        first["seq"].as_u64().unwrap() + 1
+    );
+    assert!(
+        bystander.no_event_within(Duration::from_millis(200)).await,
+        "not subscribed"
+    );
+
+    // Company events go to every logged-in connection, each with its own count from 1.
+    subscriber
+        .ok(
+            "companies.update",
+            json!({"company_id": company_id, "name": "Acme Ltd"}),
+        )
+        .await;
+    let update = bystander.event().await;
+    assert_eq!(
+        (&update["event"], update["seq"].as_u64()),
+        (&json!("company.updated"), Some(1))
+    );
+    assert_eq!(update["data"]["company"]["name"], "Acme Ltd");
+    subscriber.event_named("company.updated").await;
+
+    subscriber
+        .ok("events.unsubscribe", json!({"company_id": company_id}))
+        .await;
+    subscriber.ok("tasks.create", create).await;
+    assert!(
+        subscriber.no_event_within(Duration::from_millis(200)).await,
+        "unsubscribed"
+    );
+
+    let unknown = json!({"company_id": "00000000-0000-7000-8000-000000000000"});
+    assert_eq!(
+        subscriber.fails("events.subscribe", unknown).await,
+        "not_found"
+    );
+    server.stop().await;
+}
+
+// Session methods
+
+#[tokio::test]
+async fn devices_can_be_listed_and_revoked() {
+    let server = TestServer::start().await;
+    let phone_token = server.pair("Phone").await;
+    let mut phone = server.connect().await;
+    let phone_id =
+        phone.ok("auth.login", json!({"token": phone_token})).await["device"]["id"].clone();
+    let mut laptop = server.client().await;
+
+    let devices = laptop.ok("devices.list", json!({})).await["devices"].clone();
+    assert_eq!(names(&devices, "name"), ["Phone", "Test device"]);
+    assert!(devices[0]["last_seen_at"].is_number());
+    assert!(devices[0].get("token").is_none() && devices[0].get("token_hash").is_none());
+
+    laptop
+        .ok("devices.revoke", json!({"device_id": phone_id}))
+        .await;
+    assert_eq!(
+        phone.frame().await,
+        None,
+        "the revoked device's socket is closed"
+    );
+    let mut retry = server.connect().await;
+    assert_eq!(
+        retry
+            .fails("auth.login", json!({"token": phone_token}))
+            .await,
+        "unauthenticated"
+    );
+    let devices = laptop.ok("devices.list", json!({})).await["devices"].clone();
+    assert_eq!(names(&devices, "name"), ["Test device"]);
+    assert_eq!(
+        laptop
+            .fails("devices.revoke", json!({"device_id": phone_id}))
+            .await,
+        "not_found"
+    );
+    server.stop().await;
+}
+
+// Companies
+
+#[tokio::test]
+async fn companies_can_be_created_read_and_renamed() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+
+    let acme = client
+        .ok("companies.create", json!({"name": "  Acme "}))
+        .await["company"]
+        .clone();
+    assert_eq!(acme["name"], "Acme", "names are trimmed");
+    let created = client.event().await;
+    assert_eq!(
+        (&created["event"], &created["data"]["company"]),
+        (&json!("company.created"), &acme)
+    );
+    client
+        .ok("companies.create", json!({"name": "Other"}))
+        .await;
+
+    let listed = client.ok("companies.list", json!({})).await["companies"].clone();
+    assert_eq!(names(&listed, "name"), ["Acme", "Other"]);
+    let by_id = json!({"company_id": acme["id"]});
+    assert_eq!(
+        client.ok("companies.get", by_id.clone()).await["company"],
+        acme
+    );
+
+    let renamed = client
+        .ok(
+            "companies.update",
+            json!({"company_id": acme["id"], "name": "Acme Ltd"}),
+        )
+        .await;
+    assert_eq!(renamed["company"]["name"], "Acme Ltd");
+    assert_eq!(
+        client.ok("companies.get", by_id).await["company"]["name"],
+        "Acme Ltd"
+    );
+
+    assert_eq!(
+        client
+            .fails("companies.create", json!({"name": "  "}))
+            .await,
+        "invalid"
+    );
+    assert_eq!(
+        client
+            .fails(
+                "companies.update",
+                json!({"company_id": acme["id"], "name": ""})
+            )
+            .await,
+        "invalid"
+    );
+    assert_eq!(
+        client
+            .fails("companies.get", json!({"company_id": "../../etc"}))
+            .await,
+        "not_found"
+    );
+    assert_eq!(
+        client
+            .fails("tasks.list", json!({"company_id": "nope"}))
+            .await,
+        "not_found"
+    );
+    server.stop().await;
+}
+
+// Projects
+
+#[tokio::test]
+async fn projects_can_be_created_listed_and_updated() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+    let folder = server.dir.path().to_string_lossy().into_owned();
+
+    let params = json!({"company_id": company_id, "name": "Site", "path": folder});
+    let project = client.ok("projects.create", params).await["project"].clone();
+    assert_eq!(
+        (&project["name"], &project["path"]),
+        (&json!("Site"), &json!(folder))
+    );
+    assert_eq!(project["environment"], "local");
+    assert_eq!(client.event().await["event"], "project.created");
+
+    let update = json!({"company_id": company_id, "project_id": project["id"], "name": "Website"});
+    let updated = client.ok("projects.update", update).await["project"].clone();
+    assert_eq!(
+        (&updated["name"], &updated["path"]),
+        (&json!("Website"), &json!(folder))
+    );
+    assert_eq!(client.event().await["data"]["project"]["name"], "Website");
+    let listed = client
+        .ok("projects.list", json!({"company_id": company_id}))
+        .await["projects"]
+        .clone();
+    assert_eq!(listed, json!([updated]));
+
+    let relative = json!({"company_id": company_id, "name": "Rel", "path": "some/folder"});
+    assert_eq!(client.fails("projects.create", relative).await, "invalid");
+    let unnamed = json!({"company_id": company_id, "name": "", "path": folder});
+    assert_eq!(client.fails("projects.create", unnamed).await, "invalid");
+    let unknown = json!({"company_id": company_id, "project_id": "nope", "name": "x"});
+    assert_eq!(client.fails("projects.update", unknown).await, "not_found");
+    server.stop().await;
+}
+
+// Agents
+
+#[tokio::test]
+async fn agents_can_be_created_and_updated_and_stay_a_tree() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+
+    let boss = agent(&mut client, &company_id, "Boss", None).await;
+    assert_eq!(client.event().await["event"], "agent.created");
+    let worker = agent(&mut client, &company_id, "Worker", Some(&boss["id"])).await;
+    let junior = agent(&mut client, &company_id, "Junior", Some(&worker["id"])).await;
+    assert_eq!(worker["reports_to"], boss["id"]);
+    assert_eq!(
+        (&worker["status"], &worker["adapter_config"]),
+        (&json!("active"), &json!({}))
+    );
+    assert_eq!(worker["heartbeat_interval_s"], Value::Null);
+
+    let listed = client
+        .ok("agents.list", json!({"company_id": company_id}))
+        .await["agents"]
+        .clone();
+    assert_eq!(names(&listed, "name"), ["Boss", "Worker", "Junior"]);
+    let by_id = json!({"company_id": company_id, "agent_id": worker["id"]});
+    assert_eq!(
+        client.ok("agents.get", by_id.clone()).await["agent"],
+        worker
+    );
+
+    let update = |changes: Value| {
+        let mut params = by_id.clone();
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(changes.as_object().unwrap().clone());
+        params
+    };
+    let changed = client
+        .ok(
+            "agents.update",
+            update(json!({
+                "title": "Designer",
+                "status": "paused",
+                "heartbeat_interval_s": 600,
+                "instructions": "Be kind.",
+                "adapter_config": {"model": "opus"},
+            })),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(
+        (&changed["title"], &changed["status"]),
+        (&json!("Designer"), &json!("paused"))
+    );
+    assert_eq!(changed["heartbeat_interval_s"], 600);
+    assert_eq!(changed["adapter_config"], json!({"model": "opus"}));
+    assert_eq!(
+        changed["reports_to"], boss["id"],
+        "fields that were not sent are kept"
+    );
+
+    let cleared = client
+        .ok(
+            "agents.update",
+            update(json!({"heartbeat_interval_s": null, "reports_to": null})),
+        )
+        .await;
+    assert_eq!(cleared["agent"]["heartbeat_interval_s"], Value::Null);
+    assert_eq!(cleared["agent"]["reports_to"], Value::Null);
+    client
+        .ok("agents.update", update(json!({"reports_to": boss["id"]})))
+        .await;
+
+    // The tree stays a tree.
+    let boss_under = |under: &Value| json!({"company_id": company_id, "agent_id": boss["id"], "reports_to": under});
+    assert_eq!(
+        client.fails("agents.update", boss_under(&boss["id"])).await,
+        "invalid",
+        "itself"
+    );
+    assert_eq!(
+        client
+            .fails("agents.update", boss_under(&worker["id"]))
+            .await,
+        "invalid",
+        "a report"
+    );
+    assert_eq!(
+        client
+            .fails("agents.update", boss_under(&junior["id"]))
+            .await,
+        "invalid",
+        "a report's report"
+    );
+    assert_eq!(
+        client
+            .fails("agents.update", boss_under(&json!("nope")))
+            .await,
+        "invalid",
+        "nobody"
+    );
+
+    for bad in [
+        json!({"name": " "}),
+        json!({"heartbeat_interval_s": 0}),
+        json!({"adapter_config": "claude"}),
+        json!({"adapter": "telepathy"}),
+        json!({"status": "asleep"}),
+    ] {
+        assert_eq!(
+            client.fails("agents.update", update(bad.clone())).await,
+            "invalid",
+            "{bad}"
+        );
+    }
+    let unknown = json!({"company_id": company_id, "agent_id": "nope"});
+    assert_eq!(client.fails("agents.get", unknown).await, "not_found");
+    let orphan = json!({"company_id": company_id, "name": "X", "title": "Y", "adapter": "codex", "reports_to": "nope"});
+    assert_eq!(client.fails("agents.create", orphan).await, "invalid");
+    server.stop().await;
+}
+
+// Tasks
+
+#[tokio::test]
+async fn tasks_can_be_created_listed_updated_and_commented_on() {
+    let mut specs = None;
+    let server =
+        TestServer::start_with(|config| specs = Some(HoldingAdapter::install(config))).await;
+    let (mut client, company_id) = company(&server).await;
+    let ada = agent(&mut client, &company_id, "Ada", None).await;
+    client.event_named("agent.created").await;
+
+    let first = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company_id, "title": " Design it "}),
+        )
+        .await["task"]
+        .clone();
+    assert_eq!(first["title"], "Design it");
+    assert_eq!(
+        (&first["status"], &first["kind"], &first["priority"]),
+        (&json!("todo"), &json!("work"), &json!("medium"))
+    );
+    assert_eq!(
+        (&first["number"], &first["created_by"]),
+        (&json!(1), &json!("user"))
+    );
+    assert_eq!(client.event().await["event"], "task.created");
+
+    let second = client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": company_id,
+                "title": "Build it",
+                "description": "With care.",
+                "status": "backlog",
+                "priority": "urgent",
+                "parent_task_id": first["id"],
+                "blocked_by": [first["id"]],
+            }),
+        )
+        .await["task"]
+        .clone();
+    assert_eq!(
+        (&second["number"], &second["blocked_by"]),
+        (&json!(2), &json!([first["id"]]))
+    );
+    assert_eq!(second["parent_task_id"], first["id"]);
+
+    let list = |filter: Value| {
+        let mut params = json!({"company_id": company_id});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(filter.as_object().unwrap().clone());
+        params
+    };
+    let all = client.ok("tasks.list", list(json!({}))).await["tasks"].clone();
+    assert_eq!(names(&all, "title"), ["Design it", "Build it"]);
+    let backlog = client
+        .ok("tasks.list", list(json!({"status": "backlog"})))
+        .await["tasks"]
+        .clone();
+    assert_eq!(names(&backlog, "title"), ["Build it"]);
+
+    // Assigning wakes the agent: a run starts and checks the task out.
+    let by_id = json!({"company_id": company_id, "task_id": second["id"]});
+    let update = |changes: Value| {
+        let mut params = by_id.clone();
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(changes.as_object().unwrap().clone());
+        params
+    };
+    let assigned = client
+        .ok(
+            "tasks.update",
+            update(json!({"assignee_agent_id": ada["id"], "status": "todo"})),
+        )
+        .await["task"]
+        .clone();
+    assert_eq!(
+        (&assigned["assignee_agent_id"], &assigned["status_version"]),
+        (&ada["id"], &json!(1))
+    );
+    next_run(specs.as_mut().unwrap()).await;
+    let mine = client
+        .ok("tasks.list", list(json!({"assignee_agent_id": ada["id"]})))
+        .await["tasks"]
+        .clone();
+    assert_eq!(names(&mine, "title"), ["Build it"]);
+    let run_started = client.event_named("run.started").await;
+    let checked_out = client.event_named("task.updated").await;
+    assert_eq!(
+        checked_out["data"]["task"]["checkout_run_id"],
+        run_started["data"]["run"]["id"]
+    );
+
+    let unassigned = client
+        .ok(
+            "tasks.update",
+            update(json!({"assignee_agent_id": null, "blocked_by": [], "title": "Build it well"})),
+        )
+        .await["task"]
+        .clone();
+    assert_eq!(unassigned["assignee_agent_id"], Value::Null);
+    assert_eq!(
+        (&unassigned["blocked_by"], &unassigned["title"]),
+        (&json!([]), &json!("Build it well"))
+    );
+    assert_eq!(
+        client.ok("tasks.get", by_id.clone()).await["task"],
+        unassigned
+    );
+
+    let comment = client
+        .ok("tasks.comment", update(json!({"body": "Looks good"})))
+        .await["comment"]
+        .clone();
+    assert_eq!(
+        (&comment["author"], &comment["body"]),
+        (&json!("user"), &json!("Looks good"))
+    );
+    assert_eq!(
+        client.event_named("comment.created").await["data"]["comment"],
+        comment
+    );
+    assert_eq!(
+        client.ok("tasks.comments", by_id.clone()).await["comments"],
+        json!([comment])
+    );
+
+    assert_eq!(
+        client
+            .fails(
+                "tasks.create",
+                json!({"company_id": company_id, "title": "  "})
+            )
+            .await,
+        "invalid"
+    );
+    assert_eq!(
+        client
+            .fails(
+                "tasks.create",
+                json!({"company_id": company_id, "title": "x", "assignee_agent_id": "nope"})
+            )
+            .await,
+        "not_found"
+    );
+    assert_eq!(
+        client
+            .fails("tasks.update", update(json!({"status": "finished"})))
+            .await,
+        "invalid"
+    );
+    assert_eq!(
+        client
+            .fails(
+                "tasks.update",
+                update(json!({"parent_task_id": second["id"]}))
+            )
+            .await,
+        "invalid"
+    );
+    assert_eq!(
+        client
+            .fails("tasks.comment", update(json!({"body": ""})))
+            .await,
+        "invalid"
+    );
+    let unknown = json!({"company_id": company_id, "task_id": "nope"});
+    for method in ["tasks.get", "tasks.comments", "tasks.update"] {
+        assert_eq!(
+            client.fails(method, unknown.clone()).await,
+            "not_found",
+            "{method}"
+        );
+    }
+    server.stop().await;
+}
+
+// Runs and activity
+
+#[tokio::test]
+async fn runs_can_be_listed_read_followed_and_cancelled() {
+    let mut specs = None;
+    let server =
+        TestServer::start_with(|config| specs = Some(HoldingAdapter::install(config))).await;
+    let mut specs = specs.unwrap();
+    let (mut client, company_id) = company(&server).await;
+    let ada = agent(&mut client, &company_id, "Ada", None).await;
+    let task = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company_id, "title": "Hold on", "assignee_agent_id": ada["id"]}),
+        )
+        .await["task"]
+        .clone();
+
+    let spec = next_run(&mut specs).await;
+    let started = client.event_named("run.started").await["data"]["run"].clone();
+    assert_eq!(started["id"], spec.run_id.as_str());
+    let by_id = json!({"company_id": company_id, "run_id": started["id"]});
+
+    // The holding run has logged two events and is still running.
+    let first = client.event_named("run.event").await["data"]["entry"].clone();
+    let second = client.event_named("run.event").await["data"]["entry"].clone();
+    assert_eq!(
+        (first["seq"].as_u64(), second["seq"].as_u64()),
+        (Some(1), Some(2))
+    );
+    let run = client.ok("runs.get", by_id.clone()).await["run"].clone();
+    assert_eq!(
+        (&run["status"], &run["task_id"], &run["agent_id"]),
+        (&json!("running"), &task["id"], &ada["id"])
+    );
+    assert_eq!(
+        client.ok("runs.log", by_id.clone()).await["entries"],
+        json!([first, second])
+    );
+    let mut after_first = by_id.clone();
+    after_first["after_seq"] = json!(1);
+    assert_eq!(
+        client.ok("runs.log", after_first).await["entries"],
+        json!([second])
+    );
+
+    let list = |filter: Value| {
+        let mut params = json!({"company_id": company_id});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(filter.as_object().unwrap().clone());
+        params
+    };
+    for filter in [
+        json!({}),
+        json!({"agent_id": ada["id"]}),
+        json!({"task_id": task["id"]}),
+        json!({"limit": 1}),
+    ] {
+        let runs = client.ok("runs.list", list(filter.clone())).await["runs"].clone();
+        assert_eq!(names(&runs, "id"), [spec.run_id.as_str()], "{filter}");
+    }
+    let nobodys = client
+        .ok("runs.list", list(json!({"agent_id": "nobody"})))
+        .await["runs"]
+        .clone();
+    assert_eq!(nobodys, json!([]));
+
+    client.ok("runs.cancel", by_id.clone()).await;
+    let finished = client.event_named("run.finished").await["data"]["run"].clone();
+    assert_eq!(
+        (&finished["status"], &finished["error"]),
+        (&json!("cancelled"), &json!("cancelled"))
+    );
+    assert_eq!(
+        client.fails("runs.cancel", by_id.clone()).await,
+        "conflict",
+        "it is no longer running"
+    );
+    assert_eq!(
+        client.ok("runs.log", by_id).await["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let unknown = json!({"company_id": company_id, "run_id": "../nope"});
+    for method in ["runs.get", "runs.log", "runs.cancel"] {
+        assert_eq!(
+            client.fails(method, unknown.clone()).await,
+            "not_found",
+            "{method}"
+        );
+    }
+
+    // Running an agent by hand starts a run without a task.
+    client
+        .ok(
+            "agents.run_now",
+            json!({"company_id": company_id, "agent_id": ada["id"]}),
+        )
+        .await;
+    let manual = next_run(&mut specs).await;
+    assert!(manual.prompt.contains("task_list_mine"));
+    let runs = client.ok("runs.list", list(json!({}))).await["runs"].clone();
+    assert_eq!(
+        names(&runs, "id"),
+        [manual.run_id.as_str(), spec.run_id.as_str()],
+        "newest first"
+    );
+    assert_eq!(runs[0]["task_id"], Value::Null);
+
+    client
+        .ok(
+            "agents.update",
+            json!({"company_id": company_id, "agent_id": ada["id"], "status": "paused"}),
+        )
+        .await;
+    let run_paused = json!({"company_id": company_id, "agent_id": ada["id"]});
+    assert_eq!(client.fails("agents.run_now", run_paused).await, "conflict");
+    let wrong_task = json!({"company_id": company_id, "agent_id": "nope"});
+    assert_eq!(
+        client.fails("agents.run_now", wrong_task).await,
+        "not_found"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_activity_log_lists_what_happened_newest_first() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+    let ada = agent(&mut client, &company_id, "Ada", None).await;
+    let task = client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company_id, "title": "Do it"}),
+        )
+        .await["task"]
+        .clone();
+    client
+        .ok(
+            "tasks.comment",
+            json!({"company_id": company_id, "task_id": task["id"], "body": "hm"}),
+        )
+        .await;
+
+    let activity = client
+        .ok("activity.list", json!({"company_id": company_id}))
+        .await["activity"]
+        .clone();
+    assert_eq!(
+        names(&activity, "action"),
+        [
+            "comment.created",
+            "task.created",
+            "agent.created",
+            "company.created"
+        ]
+    );
+    assert_eq!(
+        (&activity[2]["entity_type"], &activity[2]["entity_id"]),
+        (&json!("agent"), &ada["id"])
+    );
+    assert!(
+        activity
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["actor"] == "user")
+    );
+
+    let latest = client
+        .ok(
+            "activity.list",
+            json!({"company_id": company_id, "limit": 2}),
+        )
+        .await["activity"]
+        .clone();
+    assert_eq!(
+        names(&latest, "action"),
+        ["comment.created", "task.created"]
+    );
+    server.stop().await;
+}
