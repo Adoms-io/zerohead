@@ -1,0 +1,334 @@
+//! Enums and records of the domain model (design section 4).
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::ids::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum TaskStatus {
+    Backlog,
+    Todo,
+    InProgress,
+    InReview,
+    Blocked,
+    Done,
+    Cancelled,
+}
+
+impl TaskStatus {
+    /// Done or cancelled: the task no longer blocks others.
+    pub fn is_closed(self) -> bool {
+        matches!(self, Self::Done | Self::Cancelled)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum TaskKind {
+    Work,
+    Chat,
+    RoutineRun,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum TaskPriority {
+    Low,
+    Medium,
+    High,
+    Urgent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RunStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    TimedOut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AdapterKind {
+    ClaudeCode,
+    Codex,
+    Opencode,
+    Cursor,
+    Pi,
+    Http,
+    Process,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AgentStatus {
+    Active,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum WakeReason {
+    Assignment,
+    Comment,
+    Schedule,
+    Manual,
+    Approval,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum WakeupStatus {
+    Pending,
+    Claimed,
+    Done,
+}
+
+/// Who did something: the user, zerohead itself, or an agent. On the wire and in the database it
+/// is the string `user`, `system` or `agent:<agent id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(into = "String", try_from = "String")]
+#[ts(export, type = "\"user\" | \"system\" | `agent:${string}`")]
+pub enum Actor {
+    User,
+    System,
+    Agent(AgentId),
+}
+
+impl Actor {
+    /// The agent, when the actor is one.
+    pub fn agent_id(&self) -> Option<&AgentId> {
+        match self {
+            Self::Agent(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Actor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::User => f.write_str("user"),
+            Self::System => f.write_str("system"),
+            Self::Agent(id) => write!(f, "agent:{id}"),
+        }
+    }
+}
+
+impl std::str::FromStr for Actor {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "user" => Ok(Self::User),
+            "system" => Ok(Self::System),
+            _ => match text.strip_prefix("agent:") {
+                Some(id) if !id.is_empty() => Ok(Self::Agent(AgentId::from(id))),
+                _ => Err(format!("unknown actor `{text}`")),
+            },
+        }
+    }
+}
+
+impl From<Actor> for String {
+    fn from(actor: Actor) -> Self {
+        actor.to_string()
+    }
+}
+
+impl TryFrom<String> for Actor {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Company {
+    pub id: CompanyId,
+    pub name: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// A paired device (a browser or phone holding a device token).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Device {
+    pub id: DeviceId,
+    pub name: String,
+    pub created_at: i64,
+    pub last_seen_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Project {
+    pub id: ProjectId,
+    pub name: String,
+    /// The working folder agents run in.
+    pub path: String,
+    /// Where agents run. Only `local` for now.
+    pub environment: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Agent {
+    pub id: AgentId,
+    pub name: String,
+    pub title: String,
+    pub reports_to: Option<AgentId>,
+    pub adapter: AdapterKind,
+    /// Adapter-specific settings, such as a `command` override.
+    pub adapter_config: serde_json::Value,
+    pub status: AgentStatus,
+    /// `null` means the agent only runs when woken.
+    pub heartbeat_interval_s: Option<i64>,
+    pub instructions: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Task {
+    pub id: TaskId,
+    /// 1, 2, 3 … per company.
+    pub number: i64,
+    pub title: String,
+    pub description: String,
+    pub status: TaskStatus,
+    pub kind: TaskKind,
+    pub priority: TaskPriority,
+    pub project_id: Option<ProjectId>,
+    pub assignee_agent_id: Option<AgentId>,
+    pub parent_task_id: Option<TaskId>,
+    pub created_by: Actor,
+    /// The run working on the task right now, if any.
+    pub checkout_run_id: Option<RunId>,
+    /// Goes up by one each time the status changes.
+    pub status_version: i64,
+    /// Tasks that must close before this one can be done.
+    pub blocked_by: Vec<TaskId>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TaskComment {
+    pub id: CommentId,
+    pub task_id: TaskId,
+    pub author: Actor,
+    pub body: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Wakeup {
+    pub id: WakeupId,
+    pub agent_id: AgentId,
+    pub task_id: Option<TaskId>,
+    pub reason: WakeReason,
+    pub status: WakeupStatus,
+    pub run_id: Option<RunId>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Run {
+    pub id: RunId,
+    pub agent_id: AgentId,
+    pub task_id: Option<TaskId>,
+    pub status: RunStatus,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub exit_code: Option<i32>,
+    pub error: Option<String>,
+    pub session_id: Option<String>,
+    pub result_text: Option<String>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    /// Cost in units of $0.0000001. `null` when the price is unknown.
+    pub cost_e7: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Activity {
+    pub id: ActivityId,
+    pub actor: Actor,
+    /// What happened, such as `task.created` or `tool.task_comment`.
+    pub action: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub details: serde_json::Value,
+    pub created_at: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{enum_str, parse_enum};
+
+    #[test]
+    fn enums_use_the_names_in_the_design() {
+        let cases = [
+            (enum_str(&TaskStatus::InProgress), "in_progress"),
+            (enum_str(&TaskStatus::InReview), "in_review"),
+            (enum_str(&TaskKind::RoutineRun), "routine_run"),
+            (enum_str(&RunStatus::TimedOut), "timed_out"),
+            (enum_str(&AdapterKind::ClaudeCode), "claude_code"),
+            (enum_str(&AdapterKind::Opencode), "opencode"),
+            (enum_str(&AgentStatus::Paused), "paused"),
+            (enum_str(&WakeReason::Assignment), "assignment"),
+        ];
+        for (actual, expected) in cases {
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(
+            parse_enum::<TaskStatus>("blocked"),
+            Some(TaskStatus::Blocked)
+        );
+        assert_eq!(parse_enum::<TaskStatus>("nope"), None);
+    }
+
+    #[test]
+    fn actor_round_trips_as_a_string() {
+        let agent = Actor::Agent(AgentId::from("a1"));
+        for (actor, text) in [
+            (Actor::User, "user"),
+            (Actor::System, "system"),
+            (agent, "agent:a1"),
+        ] {
+            assert_eq!(actor.to_string(), text);
+            assert_eq!(text.parse::<Actor>().unwrap(), actor);
+            assert_eq!(serde_json::to_value(&actor).unwrap(), text);
+        }
+        assert!("agent:".parse::<Actor>().is_err());
+        assert!(serde_json::from_str::<Actor>("\"robot\"").is_err());
+    }
+}

@@ -1,0 +1,686 @@
+//! The client protocol (design section 3): the envelope, error codes, and a params struct and a
+//! result struct for every method.
+
+use serde::{Deserialize, Deserializer, Serialize};
+use ts_rs::TS;
+
+use crate::ids::*;
+use crate::model::*;
+use crate::run_event::RunLogEntry;
+
+/// `{"id":"7","method":"tasks.create","params":{…}}`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Request {
+    pub id: String,
+    pub method: String,
+    #[serde(default)]
+    #[ts(optional)]
+    pub params: Option<serde_json::Value>,
+}
+
+/// `{"id":"7","ok":true,"result":{…}}` or `{"id":"7","ok":false,"error":{…}}`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(untagged)]
+#[ts(export)]
+pub enum Response {
+    Success {
+        id: String,
+        #[ts(type = "true")]
+        ok: bool,
+        result: serde_json::Value,
+    },
+    Failure {
+        id: String,
+        #[ts(type = "false")]
+        ok: bool,
+        error: RpcError,
+    },
+}
+
+impl Response {
+    pub fn success(id: String, result: serde_json::Value) -> Self {
+        Self::Success {
+            id,
+            ok: true,
+            result,
+        }
+    }
+
+    pub fn failure(id: String, error: RpcError) -> Self {
+        Self::Failure {
+            id,
+            ok: false,
+            error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ErrorCode {
+    Unauthenticated,
+    Forbidden,
+    NotFound,
+    Invalid,
+    Conflict,
+    BudgetExceeded,
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, thiserror::Error)]
+#[error("{message}")]
+#[ts(export)]
+pub struct RpcError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl RpcError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn unauthenticated(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unauthenticated, message)
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Forbidden, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::NotFound, message)
+    }
+
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Invalid, message)
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Conflict, message)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Internal, message)
+    }
+}
+
+/// Every method name, in the order of the design's table.
+pub const METHODS: [&str; 28] = [
+    "auth.login",
+    "events.subscribe",
+    "events.unsubscribe",
+    "devices.list",
+    "devices.revoke",
+    "companies.list",
+    "companies.create",
+    "companies.get",
+    "companies.update",
+    "projects.list",
+    "projects.create",
+    "projects.update",
+    "agents.list",
+    "agents.get",
+    "agents.create",
+    "agents.update",
+    "agents.run_now",
+    "tasks.list",
+    "tasks.get",
+    "tasks.create",
+    "tasks.update",
+    "tasks.comment",
+    "tasks.comments",
+    "runs.list",
+    "runs.get",
+    "runs.log",
+    "runs.cancel",
+    "activity.list",
+];
+
+/// For update params where a field can be left alone, cleared or set: a missing field is
+/// `None`, `null` is `Some(None)` and a value is `Some(Some(value))`.
+fn patch<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+/// Params or result with nothing in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Empty {}
+
+// Session
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AuthLoginParams {
+    /// The device token returned by `POST /api/pair`.
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AuthLoginResult {
+    pub device: Device,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct EventsSubscribeParams {
+    pub company_id: CompanyId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct EventsUnsubscribeParams {
+    pub company_id: CompanyId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DevicesListResult {
+    pub devices: Vec<Device>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DevicesRevokeParams {
+    pub device_id: DeviceId,
+}
+
+// Companies
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CompaniesListResult {
+    pub companies: Vec<Company>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CompaniesCreateParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CompaniesGetParams {
+    pub company_id: CompanyId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct CompaniesUpdateParams {
+    pub company_id: CompanyId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CompanyResult {
+    pub company: Company,
+}
+
+// Projects
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProjectsListParams {
+    pub company_id: CompanyId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProjectsListResult {
+    pub projects: Vec<Project>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProjectsCreateParams {
+    pub company_id: CompanyId,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ProjectsUpdateParams {
+    pub company_id: CompanyId,
+    pub project_id: ProjectId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProjectResult {
+    pub project: Project,
+}
+
+// Agents
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AgentsListParams {
+    pub company_id: CompanyId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AgentsListResult {
+    pub agents: Vec<Agent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AgentsGetParams {
+    pub company_id: CompanyId,
+    pub agent_id: AgentId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct AgentsCreateParams {
+    pub company_id: CompanyId,
+    pub name: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reports_to: Option<AgentId>,
+    pub adapter: AdapterKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_config: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_interval_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct AgentsUpdateParams {
+    pub company_id: CompanyId,
+    pub agent_id: AgentId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `null` moves the agent to the top of the tree.
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional, type = "AgentId | null")]
+    pub reports_to: Option<Option<AgentId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<AdapterKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_config: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AgentStatus>,
+    /// `null` turns the heartbeat off.
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional, type = "number | null")]
+    pub heartbeat_interval_s: Option<Option<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct AgentsRunNowParams {
+    pub company_id: CompanyId,
+    pub agent_id: AgentId,
+    /// The task to work on. Without one the agent looks at its own task list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AgentResult {
+    pub agent: Agent,
+}
+
+// Tasks
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct TasksListParams {
+    pub company_id: CompanyId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TaskStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_agent_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TasksListResult {
+    pub tasks: Vec<Task>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TasksGetParams {
+    pub company_id: CompanyId,
+    pub task_id: TaskId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct TasksCreateParams {
+    pub company_id: CompanyId,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Defaults to `todo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TaskStatus>,
+    /// Defaults to `work`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TaskKind>,
+    /// Defaults to `medium`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<TaskPriority>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee_agent_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<Vec<TaskId>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct TasksUpdateParams {
+    pub company_id: CompanyId,
+    pub task_id: TaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<TaskStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<TaskPriority>,
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional, type = "ProjectId | null")]
+    pub project_id: Option<Option<ProjectId>>,
+    /// `null` unassigns the task.
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional, type = "AgentId | null")]
+    pub assignee_agent_id: Option<Option<AgentId>>,
+    #[serde(
+        default,
+        deserialize_with = "patch",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional, type = "TaskId | null")]
+    pub parent_task_id: Option<Option<TaskId>>,
+    /// Replaces the whole list of blockers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<Vec<TaskId>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TaskResult {
+    pub task: Task,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TasksCommentParams {
+    pub company_id: CompanyId,
+    pub task_id: TaskId,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CommentResult {
+    pub comment: TaskComment,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TasksCommentsParams {
+    pub company_id: CompanyId,
+    pub task_id: TaskId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TasksCommentsResult {
+    pub comments: Vec<TaskComment>,
+}
+
+// Runs
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct RunsListParams {
+    pub company_id: CompanyId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    /// Newest first. Defaults to 50, at most 500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RunsListResult {
+    pub runs: Vec<Run>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RunsGetParams {
+    pub company_id: CompanyId,
+    pub run_id: RunId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RunResult {
+    pub run: Run,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct RunsLogParams {
+    pub company_id: CompanyId,
+    pub run_id: RunId,
+    /// Only entries after this `seq`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RunsLogResult {
+    pub entries: Vec<RunLogEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RunsCancelParams {
+    pub company_id: CompanyId,
+    pub run_id: RunId,
+}
+
+// Activity
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ActivityListParams {
+    pub company_id: CompanyId,
+    /// Newest first. Defaults to 50, at most 500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ActivityListResult {
+    pub activity: Vec<Activity>,
+}
+
+/// The params and result types of one method. Only used to give the web app a typed method
+/// table; see [`Methods`].
+#[derive(TS)]
+#[ts(export)]
+pub struct MethodDef<P, R> {
+    pub params: P,
+    pub result: R,
+}
+
+/// Every method with its params and result types, exported so the web app can type its client
+/// from the method name. Never built in Rust.
+#[derive(TS)]
+#[ts(export)]
+pub struct Methods {
+    #[ts(rename = "auth.login")]
+    pub auth_login: MethodDef<AuthLoginParams, AuthLoginResult>,
+    #[ts(rename = "events.subscribe")]
+    pub events_subscribe: MethodDef<EventsSubscribeParams, Empty>,
+    #[ts(rename = "events.unsubscribe")]
+    pub events_unsubscribe: MethodDef<EventsUnsubscribeParams, Empty>,
+    #[ts(rename = "devices.list")]
+    pub devices_list: MethodDef<Empty, DevicesListResult>,
+    #[ts(rename = "devices.revoke")]
+    pub devices_revoke: MethodDef<DevicesRevokeParams, Empty>,
+    #[ts(rename = "companies.list")]
+    pub companies_list: MethodDef<Empty, CompaniesListResult>,
+    #[ts(rename = "companies.create")]
+    pub companies_create: MethodDef<CompaniesCreateParams, CompanyResult>,
+    #[ts(rename = "companies.get")]
+    pub companies_get: MethodDef<CompaniesGetParams, CompanyResult>,
+    #[ts(rename = "companies.update")]
+    pub companies_update: MethodDef<CompaniesUpdateParams, CompanyResult>,
+    #[ts(rename = "projects.list")]
+    pub projects_list: MethodDef<ProjectsListParams, ProjectsListResult>,
+    #[ts(rename = "projects.create")]
+    pub projects_create: MethodDef<ProjectsCreateParams, ProjectResult>,
+    #[ts(rename = "projects.update")]
+    pub projects_update: MethodDef<ProjectsUpdateParams, ProjectResult>,
+    #[ts(rename = "agents.list")]
+    pub agents_list: MethodDef<AgentsListParams, AgentsListResult>,
+    #[ts(rename = "agents.get")]
+    pub agents_get: MethodDef<AgentsGetParams, AgentResult>,
+    #[ts(rename = "agents.create")]
+    pub agents_create: MethodDef<AgentsCreateParams, AgentResult>,
+    #[ts(rename = "agents.update")]
+    pub agents_update: MethodDef<AgentsUpdateParams, AgentResult>,
+    #[ts(rename = "agents.run_now")]
+    pub agents_run_now: MethodDef<AgentsRunNowParams, Empty>,
+    #[ts(rename = "tasks.list")]
+    pub tasks_list: MethodDef<TasksListParams, TasksListResult>,
+    #[ts(rename = "tasks.get")]
+    pub tasks_get: MethodDef<TasksGetParams, TaskResult>,
+    #[ts(rename = "tasks.create")]
+    pub tasks_create: MethodDef<TasksCreateParams, TaskResult>,
+    #[ts(rename = "tasks.update")]
+    pub tasks_update: MethodDef<TasksUpdateParams, TaskResult>,
+    #[ts(rename = "tasks.comment")]
+    pub tasks_comment: MethodDef<TasksCommentParams, CommentResult>,
+    #[ts(rename = "tasks.comments")]
+    pub tasks_comments: MethodDef<TasksCommentsParams, TasksCommentsResult>,
+    #[ts(rename = "runs.list")]
+    pub runs_list: MethodDef<RunsListParams, RunsListResult>,
+    #[ts(rename = "runs.get")]
+    pub runs_get: MethodDef<RunsGetParams, RunResult>,
+    #[ts(rename = "runs.log")]
+    pub runs_log: MethodDef<RunsLogParams, RunsLogResult>,
+    #[ts(rename = "runs.cancel")]
+    pub runs_cancel: MethodDef<RunsCancelParams, Empty>,
+    #[ts(rename = "activity.list")]
+    pub activity_list: MethodDef<ActivityListParams, ActivityListResult>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn responses_match_the_envelope_in_the_design() {
+        let success = Response::success("7".into(), json!({"a": 1}));
+        assert_eq!(
+            serde_json::to_value(&success).unwrap(),
+            json!({"id": "7", "ok": true, "result": {"a": 1}})
+        );
+        let failure = Response::failure("7".into(), RpcError::not_found("no such task"));
+        assert_eq!(
+            serde_json::to_value(&failure).unwrap(),
+            json!({"id": "7", "ok": false, "error": {"code": "not_found", "message": "no such task"}})
+        );
+        let request: Request = serde_json::from_value(json!({"id": "1", "method": "x"})).unwrap();
+        assert_eq!(request.params, None);
+    }
+
+    #[test]
+    fn update_params_tell_missing_from_null() {
+        let base = json!({"company_id": "c", "task_id": "t"});
+        let missing: TasksUpdateParams = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(missing.assignee_agent_id, None);
+
+        let mut cleared = base.clone();
+        cleared["assignee_agent_id"] = json!(null);
+        let cleared: TasksUpdateParams = serde_json::from_value(cleared).unwrap();
+        assert_eq!(cleared.assignee_agent_id, Some(None));
+
+        let mut set = base;
+        set["assignee_agent_id"] = json!("a");
+        let set: TasksUpdateParams = serde_json::from_value(set).unwrap();
+        assert_eq!(set.assignee_agent_id, Some(Some(AgentId::from("a"))));
+        // and the three forms survive a round trip
+        for params in [missing, cleared, set] {
+            let json = serde_json::to_value(&params).unwrap();
+            assert_eq!(
+                serde_json::from_value::<TasksUpdateParams>(json).unwrap(),
+                params
+            );
+        }
+    }
+
+    #[test]
+    fn method_list_has_no_duplicates() {
+        let mut names = METHODS.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), METHODS.len());
+    }
+}
