@@ -18,6 +18,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+getrandom.workspace = true
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 which = "8"
 
 [dev-dependencies]

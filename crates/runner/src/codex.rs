@@ -8,7 +8,8 @@ use serde_json::Value;
 
 use crate::codex_stream::Parser;
 use crate::platform;
-use crate::{AdapterKind, AgentAdapter, RunHandle, RunSpec, RunnerError, process};
+use crate::redact::for_run;
+use crate::{AdapterKind, AgentAdapter, RunHandle, RunSpec, RunnerError, guard, process};
 
 const HINT: &str = "Install the Codex CLI so `codex` is on PATH, or set `command` in the adapter \
 config to the full path of the executable";
@@ -32,10 +33,13 @@ struct Config {
     sandbox: Option<String>,
     /// When true, pass `--dangerously-bypass-approvals-and-sandbox` instead of `--sandbox`.
     bypass_approvals_and_sandbox: bool,
-    /// Extra arguments, added before the prompt marker.
+    /// Extra arguments, added before the prompt marker. They cannot override the sandbox,
+    /// the approval mode, or the MCP server.
     args: Vec<String>,
     /// Extra environment variables.
     env: BTreeMap<String, String>,
+    /// Redacted from output, in addition to the MCP token.
+    secrets: Vec<String>,
 }
 
 #[async_trait]
@@ -57,7 +61,15 @@ impl AgentAdapter for Codex {
             command.env(MCP_TOKEN_ENV, &mcp.token);
         }
         let prompt = prompt_text(&spec);
-        process::start(command, prompt, spec.timeout, Parser::default())
+        let secrets = for_run(&spec, &config.secrets);
+        process::start(
+            command,
+            prompt,
+            spec.timeout,
+            Parser::default(),
+            secrets,
+            None,
+        )
     }
 }
 
@@ -97,6 +109,7 @@ pub(crate) fn prompt_text(spec: &RunSpec) -> String {
 }
 
 fn arguments(spec: &RunSpec, config: &Config) -> Result<Vec<String>, RunnerError> {
+    guard::reject_codex(&config.args)?;
     let resume = spec.resume_session.as_deref();
     let mut args = vec!["exec".to_owned()];
     if resume.is_some() {
@@ -129,6 +142,16 @@ fn arguments(spec: &RunSpec, config: &Config) -> Result<Vec<String>, RunnerError
             format!(
                 "mcp_servers.zerohead.bearer_token_env_var={}",
                 toml_basic(MCP_TOKEN_ENV)
+            ),
+        ]);
+        // `codex exec` cannot ask for approval. Unannotated MCP tools are treated as needing
+        // it, so this server's tools are pre-approved. Shell commands stay in the sandbox above.
+        // `approve` means run without asking; it is not the "ask" mode.
+        args.extend([
+            "-c".to_owned(),
+            format!(
+                "mcp_servers.zerohead.default_tools_approval_mode={}",
+                toml_basic("approve")
             ),
         ]);
     }
@@ -295,6 +318,100 @@ mod tests {
         assert!(args.iter().any(|arg| {
             arg == "mcp_servers.zerohead.bearer_token_env_var=\"ZEROHEAD_MCP_TOKEN\""
         }));
+        assert!(
+            args.iter().any(|arg| {
+                arg == "mcp_servers.zerohead.default_tools_approval_mode=\"approve\""
+            })
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["--sandbox", "workspace-write"])
+        );
+        assert!(!args.iter().any(|arg| arg.contains("dangerously-bypass")));
+
+        spec.resume_session = Some("sess".into());
+        let resumed = line(&spec, serde_json::json!(null));
+        assert!(
+            resumed.iter().all(|arg| !arg.contains(token)),
+            "{resumed:?}"
+        );
+        assert!(
+            resumed.iter().any(|arg| {
+                arg == "mcp_servers.zerohead.default_tools_approval_mode=\"approve\""
+            })
+        );
+        assert!(!resumed.iter().any(|arg| arg == "--sandbox"));
+    }
+
+    #[test]
+    fn args_cannot_override_safety() {
+        let spec = spec();
+        let flags = [
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--sandbox",
+            "-s",
+            "--approve-for-me",
+            "--ask-for-approval",
+            "-a",
+            "--json",
+            "-C",
+            "--cd",
+            "--add-dir",
+            "--worktree",
+            "--ignore-user-config",
+            "-p",
+            "--profile",
+        ];
+        for flag in flags {
+            let error = rejected(&[flag, "value"]);
+            assert!(
+                error.contains(&format!("args cannot set `{flag}`")),
+                "{flag}: {error}"
+            );
+            let inline = format!("{flag}=value");
+            let error = rejected(&[&inline]);
+            assert!(
+                error.contains(&format!("args cannot set `{flag}`")),
+                "{flag}=: {error}"
+            );
+        }
+        for arg in [
+            "-c",
+            "-c mcp_servers.zerohead.url=\"http://x\"",
+            "-c sandbox=\"read-only\"",
+            "-c approval_policy=\"never\"",
+            "--config mcp_servers.zerohead.default_tools_approval_mode=\"prompt\"",
+        ] {
+            let error = if let Some((flag, value)) = arg.split_once(' ') {
+                rejected(&[flag, value])
+            } else {
+                rejected(&[arg])
+            };
+            assert!(error.contains("args cannot set"), "{arg}: {error}");
+            assert!(
+                error.contains(arg.split_once(' ').map(|(flag, _)| flag).unwrap_or(arg)),
+                "{arg}: {error}"
+            );
+        }
+        let error = rejected(&["-c"]);
+        assert!(
+            error.contains("args cannot set `-c` without a value"),
+            "{error}"
+        );
+        assert!(
+            line(
+                &spec,
+                serde_json::json!({"args": ["--ephemeral", "-c", "model=\"gpt-5\""]})
+            )
+            .windows(3)
+            .any(|window| window == ["--ephemeral", "-c", "model=\"gpt-5\""])
+        );
+    }
+
+    fn rejected(args: &[&str]) -> String {
+        let spec = spec();
+        let config = parse_config(&serde_json::json!({"args": args})).unwrap();
+        arguments(&spec, &config).unwrap_err().to_string()
     }
 
     #[test]

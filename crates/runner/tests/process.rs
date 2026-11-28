@@ -342,3 +342,316 @@ async fn a_secret_never_appears_in_events_or_errors() {
         );
     }
 }
+
+const EXTRA: &str = "extra-secret-value-9f3c";
+
+fn with_secret(kind: AdapterKind, scenario: &str, timeout: Duration) -> RunSpec {
+    let mut spec = spec(kind, scenario, timeout);
+    spec.mcp = Some(McpEndpoint {
+        url: "http://127.0.0.1:9/mcp".into(),
+        token: SENTINEL.into(),
+    });
+    spec.config["secrets"] = json!([EXTRA]);
+    spec.config["env"]["ZEROHEAD_FAKE_EXTRA"] = json!(EXTRA);
+    spec
+}
+
+fn assert_no_secret(events: &[RunEvent], kind: AdapterKind, scenario: &str) {
+    let rendered = format!("{events:?}");
+    assert!(
+        !rendered.contains(SENTINEL),
+        "{kind:?} {scenario}: {rendered}"
+    );
+    assert!(!rendered.contains(EXTRA), "{kind:?} {scenario}: {rendered}");
+}
+
+fn event_text_len(event: &RunEvent) -> usize {
+    match event {
+        RunEvent::Text { text } => text.len(),
+        RunEvent::Stderr { line } => line.len(),
+        RunEvent::ToolCall { name, summary } | RunEvent::ToolResult { name, summary, .. } => {
+            name.len() + summary.len()
+        }
+        RunEvent::Finished {
+            result_text, error, ..
+        } => {
+            result_text.as_ref().map(String::len).unwrap_or(0)
+                + error.as_ref().map(String::len).unwrap_or(0)
+        }
+        RunEvent::Session { id } => id.len(),
+        RunEvent::UsageWindow { label, .. } => label.len(),
+        _ => 0,
+    }
+}
+
+fn finished_count(events: &[RunEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| matches!(event, RunEvent::Finished { .. }))
+        .count()
+}
+
+#[tokio::test]
+async fn secrets_printed_by_the_agent_are_redacted() {
+    for kind in ADAPTERS {
+        for scenario in ["leak", "leak_fail"] {
+            let events = all_events(start(with_secret(kind, scenario, PATIENCE)).await).await;
+            assert_no_secret(&events, kind, scenario);
+            assert_eq!(finished_count(&events), 1, "{kind:?} {scenario}");
+            assert!(
+                events.iter().any(|event| {
+                    matches!(event, RunEvent::Text { text } if text.contains("[redacted]"))
+                }),
+                "{kind:?} {scenario} stdout: {events:?}"
+            );
+            assert!(
+                events.iter().any(|event| {
+                    matches!(event, RunEvent::Stderr { line } if line.contains("[redacted]"))
+                }),
+                "{kind:?} {scenario} stderr: {events:?}"
+            );
+            assert!(
+                events.iter().any(|event| {
+                    matches!(event, RunEvent::ToolCall { summary, .. } if summary.contains("[redacted]"))
+                }),
+                "{kind:?} {scenario} tool call: {events:?}"
+            );
+            assert!(
+                events.iter().any(|event| {
+                    matches!(event, RunEvent::ToolResult { summary, .. } if summary.contains("[redacted]"))
+                }),
+                "{kind:?} {scenario} tool result: {events:?}"
+            );
+            let RunEvent::Finished {
+                outcome,
+                result_text,
+                error,
+                ..
+            } = events.last().unwrap()
+            else {
+                panic!("{kind:?} {scenario}: {events:?}");
+            };
+            let result = result_text.as_deref().unwrap_or("");
+            assert!(
+                result.contains("[redacted]"),
+                "{kind:?} {scenario} {result}"
+            );
+            if scenario == "leak" {
+                assert_eq!(*outcome, RunOutcome::Succeeded, "{kind:?}");
+                assert!(error.is_none(), "{kind:?} {error:?}");
+            } else {
+                assert_eq!(*outcome, RunOutcome::Failed, "{kind:?}");
+                let error = error.as_deref().unwrap();
+                assert!(error.contains("[redacted]"), "{kind:?} {error}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_huge_line_is_truncated_and_memory_stays_bounded() {
+    for kind in ADAPTERS {
+        let before = rss_kib();
+        let events = all_events(start(spec(kind, "flood", PATIENCE)).await).await;
+        let after = rss_kib();
+        assert_eq!(finished_count(&events), 1, "{kind:?}");
+        for event in &events {
+            let length = event_text_len(event);
+            assert!(length <= 64 * 1024, "{kind:?} stored {length} bytes");
+        }
+        assert!(
+            events.iter().any(|event| {
+                matches!(event, RunEvent::Stderr { line } if line.ends_with("…[truncated]"))
+            }),
+            "{kind:?}: stderr was not marked truncated"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let grown = after.saturating_sub(before);
+            assert!(
+                grown < 8 * 1024,
+                "{kind:?}: the test process grew by {grown} KiB while reading 20 MiB of output"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn rss_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    status
+        .lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix("VmRSS:")?;
+            rest.split_whitespace().next()?.parse().ok()
+        })
+        .unwrap()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rss_kib() -> u64 {
+    0
+}
+
+#[tokio::test]
+async fn a_final_line_without_a_newline_is_parsed() {
+    for kind in ADAPTERS {
+        let events = all_events(start(spec(kind, "partial", PATIENCE)).await).await;
+        assert!(
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    RunEvent::Usage {
+                        input_tokens: 1,
+                        output_tokens: 2,
+                        ..
+                    }
+                )
+            }),
+            "{kind:?} {events:?}"
+        );
+        assert_eq!(finished_count(&events), 1, "{kind:?}");
+        if kind == AdapterKind::ClaudeCode {
+            assert!(
+                matches!(
+                    events.last(),
+                    Some(RunEvent::Finished {
+                        outcome: RunOutcome::Succeeded,
+                        result_text: Some(text),
+                        ..
+                    }) if text == "partial-ok"
+                ),
+                "{events:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_utf8_on_stderr_is_replaced_and_the_run_finishes() {
+    for kind in ADAPTERS {
+        let events = all_events(start(spec(kind, "invalid_utf8", PATIENCE)).await).await;
+        assert!(
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    RunEvent::Stderr { line }
+                        if line.contains('\u{FFFD}') && line.contains("pre") && line.contains("post")
+                )
+            }),
+            "{kind:?} {events:?}"
+        );
+        assert_eq!(finished_count(&events), 1, "{kind:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_mcp_config_file_is_private_and_removed_however_the_run_ends() {
+    let endings = [
+        ("text_only", PATIENCE, "success"),
+        ("fail", PATIENCE, "failure"),
+        ("hang", Duration::from_secs(2), "timeout"),
+        ("hang", PATIENCE, "cancel"),
+    ];
+    for (scenario, timeout, ending) in endings {
+        for kind in ADAPTERS {
+            let report = std::env::temp_dir().join(format!(
+                "zerohead-report-{}-{}-{ending}",
+                std::process::id(),
+                match kind {
+                    AdapterKind::ClaudeCode => "claude",
+                    AdapterKind::Codex => "codex",
+                    _ => "other",
+                }
+            ));
+            let _ = std::fs::remove_file(&report);
+            let mut spec = with_secret(kind, scenario, timeout);
+            spec.config["env"]["ZEROHEAD_FAKE_REPORT"] = json!(report);
+            let mut run = start(spec).await;
+            let info = wait_for_report(&report).await;
+            let raw = std::fs::read_to_string(&report).unwrap();
+            assert!(!raw.contains(SENTINEL), "{kind:?} {ending}: {raw}");
+            assert!(!raw.contains(EXTRA), "{kind:?} {ending}: {raw}");
+            assert_eq!(
+                info["argv_has_token"],
+                json!(false),
+                "{kind:?} {ending} {info}"
+            );
+
+            let started = next(&mut run).await.expect("started");
+            let RunEvent::Started { pid } = started else {
+                panic!("{kind:?} {ending}: {started:?}");
+            };
+            if scenario == "hang" {
+                #[cfg(target_os = "linux")]
+                assert!(
+                    !process_cmdline(pid).contains(SENTINEL),
+                    "{kind:?} cmdline still has the token"
+                );
+            }
+            if kind == AdapterKind::ClaudeCode {
+                assert_eq!(info["token_in_file"], json!(true), "{ending} {info}");
+                let mcp_path = std::path::PathBuf::from(info["mcp_config_path"].as_str().unwrap());
+                let dir = std::path::PathBuf::from(info["dir"].as_str().unwrap());
+                if scenario == "hang" {
+                    let text = std::fs::read_to_string(&mcp_path).unwrap();
+                    assert!(text.contains(SENTINEL), "{ending}");
+                    #[cfg(unix)]
+                    {
+                        assert_eq!(info["mode"], json!(0o600), "{info}");
+                        assert_eq!(info["dir_mode"], json!(0o700), "{info}");
+                    }
+                }
+                if ending == "cancel" {
+                    run.cancel.cancel();
+                }
+                let events = all_events(run).await;
+                assert_eq!(finished_count(&events), 1, "{kind:?} {ending}");
+                assert_no_secret(&events, kind, ending);
+                assert!(!mcp_path.exists(), "{kind:?} {ending}: config file remains");
+                assert!(!dir.exists(), "{kind:?} {ending}: config directory remains");
+                if scenario == "hang" {
+                    let port = events.iter().find_map(|event| match event {
+                        RunEvent::Text { text } => text.strip_prefix("leaf port "),
+                        _ => None,
+                    });
+                    if let Some(port) = port {
+                        assert_leaf_dies(port.parse().unwrap()).await;
+                    }
+                }
+            } else {
+                if ending == "cancel" {
+                    run.cancel.cancel();
+                }
+                let events = all_events(run).await;
+                assert_eq!(finished_count(&events), 1, "{kind:?} {ending}");
+                assert_no_secret(&events, kind, ending);
+            }
+            let _ = std::fs::remove_file(&report);
+        }
+    }
+}
+
+async fn wait_for_report(path: &std::path::Path) -> serde_json::Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+            && !value.is_null()
+        {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the fake agent wrote no report at {}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_cmdline(pid: u32) -> String {
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
