@@ -142,6 +142,42 @@ pub const METHODS: [&str; 28] = [
     "activity.list",
 ];
 
+// Plain HTTP: the routes a WebSocket can't serve.
+
+/// `GET /api/health`
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Health {
+    #[ts(type = "true")]
+    pub ok: bool,
+    pub version: String,
+}
+
+/// Body of `POST /api/pair`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PairRequest {
+    /// The one-time code printed by `zerohead pair`.
+    pub code: String,
+    /// What to call this device in the device list.
+    pub device_name: String,
+}
+
+/// Answer of `POST /api/pair`. The token is shown once and is what `auth.login` takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PairResponse {
+    pub token: String,
+    pub device_id: DeviceId,
+}
+
+/// Body of a failed HTTP request: `{"error":{"code":"…","message":"…"}}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ErrorBody {
+    pub error: RpcError,
+}
+
 /// For update params where a field can be left alone, cleared or set: a missing field is
 /// `None`, `null` is `Some(None)` and a value is `Some(Some(value))`.
 fn patch<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>

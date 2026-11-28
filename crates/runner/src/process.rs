@@ -50,29 +50,41 @@ pub(crate) fn start(
     })
 }
 
+/// Kills the process tree when dropped, so a run that is abandoned midway (its task dropped at
+/// shutdown, say) leaves nothing running.
+struct Tree(Child);
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        platform::kill_tree(&mut self.0);
+    }
+}
+
 async fn supervise(
-    mut child: Child,
+    child: Child,
     events: Sender<RunEvent>,
     cancel: CancelHandle,
     timeout: Duration,
     parser: Parser,
 ) {
+    let mut tree = Tree(child);
+    let child = &mut tree.0;
     let pid = child.id().unwrap_or_default();
     let _ = events.send(RunEvent::Started { pid }).await;
     let stdout = tokio::spawn(read_stdout(child.stdout().take(), events.clone(), parser));
     let stderr = tokio::spawn(read_stderr(child.stderr().take(), events.clone()));
 
     let ended = tokio::select! {
-        status = platform::wait(&mut child) => Ended::Exited(status),
+        status = platform::wait(child) => Ended::Exited(status),
         () = cancel.cancelled() => Ended::Cancelled,
         // nobody is listening any more
         () = events.closed() => Ended::Cancelled,
         () = tokio::time::sleep(timeout) => Ended::TimedOut,
     };
     // Always, so nothing the agent started outlives the run.
-    platform::kill_tree(&mut child);
+    platform::kill_tree(child);
     if !matches!(ended, Ended::Exited(_)) {
-        let _ = platform::wait(&mut child).await;
+        let _ = platform::wait(child).await;
     }
     let parser = drain(stdout).await.unwrap_or_default();
     let last_stderr = drain(stderr).await.flatten();

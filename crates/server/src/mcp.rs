@@ -1,0 +1,501 @@
+//! The agent tool endpoint (design section 6): MCP over HTTP, as JSON-RPC 2.0 by POST.
+//!
+//! Hand-written rather than built on `rmcp`: the endpoint keeps no session, answers every
+//! request with one JSON body and needs each request's bearer token inside the tool handlers,
+//! which is a few lines here.
+//!
+//! A request carries the bearer token minted for one run. It only works while that run is
+//! active, and everything a tool does is done as that run's agent.
+
+use std::collections::HashSet;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use zerohead_core::{
+    Actor, AgentId, Task, TaskId, TaskKind, TaskPriority, TaskStatus, enum_str, parse_enum,
+};
+use zerohead_engine::{RunContext, tree};
+use zerohead_store::{CompanyDb, NewTask, TaskFilter, TaskPatch};
+
+use crate::AppState;
+
+/// The protocol revisions this endpoint speaks, newest first.
+const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+
+pub(crate) async fn handle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let context = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(|token| state.engine.run_for_token(token));
+    let Some(context) = context else {
+        let message = "this endpoint needs the bearer token of a run that is still active";
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(WWW_AUTHENTICATE, "Bearer")],
+            message,
+        )
+            .into_response();
+    };
+
+    let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            failure(Value::Null, PARSE_ERROR, "not JSON"),
+        )
+            .into_response();
+    };
+    let Some(method) = message["method"].as_str().map(str::to_owned) else {
+        let id = message["id"].clone();
+        return (
+            StatusCode::BAD_REQUEST,
+            failure(id, INVALID_REQUEST, "no method"),
+        )
+            .into_response();
+    };
+    // A message without an ID is a notification: nothing to answer.
+    let Some(id) = message.get("id").filter(|id| !id.is_null()).cloned() else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let params = message["params"].clone();
+
+    match method.as_str() {
+        "initialize" => success(id, initialize(&params)).into_response(),
+        "ping" => success(id, json!({})).into_response(),
+        "tools/list" => success(id, json!({"tools": tool_list()})).into_response(),
+        "tools/call" => {
+            let Some(name) = params["name"].as_str().map(str::to_owned) else {
+                return failure(id, INVALID_PARAMS, "no tool name").into_response();
+            };
+            if !TOOLS.iter().any(|tool| tool.name == name) {
+                let message = format!("unknown tool `{name}`");
+                return failure(id, INVALID_PARAMS, &message).into_response();
+            }
+            let arguments = params["arguments"].clone();
+            let called =
+                tokio::task::spawn_blocking(move || call_tool(&state, &context, &name, arguments));
+            match called.await {
+                Ok(result) => success(id, result).into_response(),
+                Err(error) => {
+                    tracing::error!(%error, "a tool call panicked");
+                    success(id, tool_result(Err("internal error".into()))).into_response()
+                }
+            }
+        }
+        _ => failure(id, METHOD_NOT_FOUND, &format!("unknown method `{method}`")).into_response(),
+    }
+}
+
+fn success(id: Value, result: Value) -> Json<Value> {
+    Json(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+fn failure(id: Value, code: i64, message: &str) -> Json<Value> {
+    Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))
+}
+
+fn initialize(params: &Value) -> Value {
+    // Answer with the client's revision when we speak it, otherwise with our newest.
+    let version = params["protocolVersion"]
+        .as_str()
+        .and_then(|asked| PROTOCOL_VERSIONS.iter().find(|known| **known == asked))
+        .unwrap_or(&PROTOCOL_VERSIONS[0]);
+    json!({
+        "protocolVersion": version,
+        "capabilities": {"tools": {}},
+        "serverInfo": {"name": "zerohead", "version": env!("CARGO_PKG_VERSION")},
+    })
+}
+
+struct Tool {
+    name: &'static str,
+    description: &'static str,
+    /// JSON Schema properties of the arguments, as JSON text.
+    properties: &'static str,
+    required: &'static [&'static str],
+}
+
+const TOOLS: [Tool; 5] = [
+    Tool {
+        name: "task_get",
+        description: "Read a task with its comments and blockers. Only tasks assigned to you \
+                      or to agents below you.",
+        properties: r#"{"task_id": {"type": "string"}}"#,
+        required: &["task_id"],
+    },
+    Tool {
+        name: "task_list_mine",
+        description: "List the tasks assigned to you. Without a status, the ones that are not \
+                      done or cancelled.",
+        properties: r#"{"status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}}"#,
+        required: &[],
+    },
+    Tool {
+        name: "task_comment",
+        description: "Comment on a task: report progress, ask a question, or hand over results.",
+        properties: r#"{"task_id": {"type": "string"}, "body": {"type": "string"}}"#,
+        required: &["task_id", "body"],
+    },
+    Tool {
+        name: "task_set_status",
+        description: "Change a task's status. A task with open blockers cannot be set to done.",
+        properties: r#"{"task_id": {"type": "string"}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}}"#,
+        required: &["task_id", "status"],
+    },
+    Tool {
+        name: "task_create",
+        description: "Create a task for yourself (the default) or for an agent who reports \
+                      directly to you.",
+        properties: r#"{"title": {"type": "string"}, "description": {"type": "string"}, "assignee_agent_id": {"type": "string"}, "parent_task_id": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}}"#,
+        required: &["title"],
+    },
+];
+
+fn tool_list() -> Vec<Value> {
+    TOOLS
+        .iter()
+        .map(|tool| {
+            let properties: Value = serde_json::from_str(tool.properties).unwrap_or_default();
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": {"type": "object", "properties": properties, "required": tool.required},
+            })
+        })
+        .collect()
+}
+
+/// A tool's answer: text for the agent, or why the call was refused.
+type ToolOutcome = Result<String, String>;
+
+fn tool_result(outcome: ToolOutcome) -> Value {
+    let (text, is_error) = match outcome {
+        Ok(text) => (text, false),
+        Err(text) => (text, true),
+    };
+    json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+}
+
+/// Runs one tool as the run's agent and records the call in the activity log.
+fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Value) -> Value {
+    let db = match state.store.company(&context.company_id) {
+        Ok(db) => db,
+        Err(error) => return tool_result(Err(error.to_string())),
+    };
+    let caller = Caller {
+        state,
+        context,
+        db: &db,
+    };
+    let task_id = arguments["task_id"].as_str().map(str::to_owned);
+    let outcome = match name {
+        "task_get" => parse(arguments).and_then(|args| caller.task_get(args)),
+        "task_list_mine" => parse(arguments).and_then(|args| caller.task_list_mine(args)),
+        "task_comment" => parse(arguments).and_then(|args| caller.task_comment(args)),
+        "task_set_status" => parse(arguments).and_then(|args| caller.task_set_status(args)),
+        "task_create" => parse(arguments).and_then(|args| caller.task_create(args)),
+        _ => Err(format!("unknown tool `{name}`")),
+    };
+
+    // Model output is an untrusted claim, so every call is on the record, refused ones too.
+    let (entity_type, entity_id) = match &task_id {
+        Some(task_id) => ("task", task_id.as_str()),
+        None => ("agent", context.agent_id.as_str()),
+    };
+    let details = json!({
+        "run_id": context.run_id,
+        "ok": outcome.is_ok(),
+        "error": outcome.as_ref().err(),
+    });
+    let actor = Actor::Agent(context.agent_id.clone());
+    if let Err(error) = db.add_activity(
+        &actor,
+        &format!("tool.{name}"),
+        entity_type,
+        entity_id,
+        details,
+    ) {
+        tracing::error!(%error, "could not record a tool call");
+        return tool_result(Err("internal error".into()));
+    }
+    tool_result(outcome)
+}
+
+fn parse<A: for<'de> Deserialize<'de>>(arguments: Value) -> Result<A, String> {
+    let arguments = if arguments.is_null() {
+        json!({})
+    } else {
+        arguments
+    };
+    serde_json::from_value(arguments).map_err(|error| format!("bad arguments: {error}"))
+}
+
+#[derive(Deserialize)]
+struct TaskGet {
+    task_id: TaskId,
+}
+
+#[derive(Deserialize)]
+struct TaskListMine {
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TaskComment {
+    task_id: TaskId,
+    body: String,
+}
+
+#[derive(Deserialize)]
+struct TaskSetStatus {
+    task_id: TaskId,
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct TaskCreate {
+    title: String,
+    description: Option<String>,
+    assignee_agent_id: Option<AgentId>,
+    parent_task_id: Option<TaskId>,
+    priority: Option<String>,
+}
+
+/// The agent behind a tool call.
+struct Caller<'a> {
+    state: &'a AppState,
+    context: &'a RunContext,
+    db: &'a CompanyDb,
+}
+
+impl Caller<'_> {
+    fn actor(&self) -> Actor {
+        Actor::Agent(self.context.agent_id.clone())
+    }
+
+    /// The caller and every agent below it in the tree.
+    fn scope(&self) -> Result<HashSet<AgentId>, String> {
+        let agents = self.db.list_agents().map_err(|error| error.to_string())?;
+        Ok(tree::subtree(&agents, &self.context.agent_id))
+    }
+
+    /// A task the caller may read and change: one assigned to it or to an agent below it.
+    fn task_in_scope(&self, task_id: &TaskId) -> Result<Task, String> {
+        let task = self
+            .db
+            .get_task(task_id)
+            .map_err(|error| error.to_string())?;
+        let allowed = match &task.assignee_agent_id {
+            Some(assignee) => self.scope()?.contains(assignee),
+            None => false,
+        };
+        if !allowed {
+            return Err(format!(
+                "task {task_id} is not assigned to you or to an agent below you"
+            ));
+        }
+        Ok(task)
+    }
+
+    fn task_get(&self, args: TaskGet) -> ToolOutcome {
+        let task = self.task_in_scope(&args.task_id)?;
+        let comments = self
+            .db
+            .list_comments(&task.id)
+            .map_err(|error| error.to_string())?;
+        let blockers = self
+            .db
+            .blockers_of(&task.id)
+            .map_err(|error| error.to_string())?;
+        let blockers: Vec<Value> = blockers.iter().map(summary).collect();
+        Ok(json!({"task": task, "blocked_by": blockers, "comments": comments}).to_string())
+    }
+
+    fn task_list_mine(&self, args: TaskListMine) -> ToolOutcome {
+        let status = args.status.as_deref().map(parse_status).transpose()?;
+        let filter = TaskFilter {
+            status,
+            assignee_agent_id: Some(self.context.agent_id.clone()),
+            project_id: None,
+        };
+        let tasks = self
+            .db
+            .list_tasks(&filter)
+            .map_err(|error| error.to_string())?;
+        let tasks: Vec<Value> = tasks
+            .iter()
+            .filter(|task| status.is_some() || !task.status.is_closed())
+            .map(summary)
+            .collect();
+        Ok(Value::from(tasks).to_string())
+    }
+
+    fn task_comment(&self, args: TaskComment) -> ToolOutcome {
+        self.task_in_scope(&args.task_id)?;
+        let engine = &self.state.engine;
+        engine
+            .add_comment(
+                &self.context.company_id,
+                &self.actor(),
+                &args.task_id,
+                &args.body,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok("Comment added.".into())
+    }
+
+    fn task_set_status(&self, args: TaskSetStatus) -> ToolOutcome {
+        let status = parse_status(&args.status)?;
+        let task = self.task_in_scope(&args.task_id)?;
+        if status == TaskStatus::Done {
+            let blockers = self
+                .db
+                .blockers_of(&task.id)
+                .map_err(|error| error.to_string())?;
+            let open: Vec<String> = blockers
+                .iter()
+                .filter(|blocker| !blocker.status.is_closed())
+                .map(|blocker| format!("#{} {}", blocker.number, blocker.title))
+                .collect();
+            if !open.is_empty() {
+                return Err(format!(
+                    "task #{} cannot be done while it has open blockers: {}",
+                    task.number,
+                    open.join(", ")
+                ));
+            }
+        }
+        let patch = TaskPatch {
+            status: Some(status),
+            ..TaskPatch::default()
+        };
+        let engine = &self.state.engine;
+        engine
+            .update_task(&self.context.company_id, &self.actor(), &task.id, patch)
+            .map_err(|error| error.to_string())?;
+        Ok(format!(
+            "Task #{} is now {}.",
+            task.number,
+            enum_str(&status)
+        ))
+    }
+
+    fn task_create(&self, args: TaskCreate) -> ToolOutcome {
+        let me = &self.context.agent_id;
+        let assignee = args.assignee_agent_id.unwrap_or_else(|| me.clone());
+        if assignee != *me {
+            let reports_to_me = self
+                .db
+                .get_agent(&assignee)
+                .map(|agent| agent.reports_to.as_ref() == Some(me))
+                .map_err(|error| error.to_string())?;
+            if !reports_to_me {
+                return Err(
+                    "you can only assign tasks to yourself or to your direct reports".into(),
+                );
+            }
+        }
+        if let Some(parent) = &args.parent_task_id {
+            self.task_in_scope(parent)?;
+        }
+        let priority = match args.priority.as_deref() {
+            Some(name) => parse_enum(name).ok_or(format!("unknown priority `{name}`"))?,
+            None => TaskPriority::Medium,
+        };
+        let new = NewTask {
+            title: args.title.trim().to_owned(),
+            description: args.description.unwrap_or_default(),
+            status: TaskStatus::Todo,
+            kind: TaskKind::Work,
+            priority,
+            project_id: None,
+            assignee_agent_id: Some(assignee),
+            parent_task_id: args.parent_task_id,
+            created_by: self.actor(),
+            blocked_by: Vec::new(),
+        };
+        let engine = &self.state.engine;
+        let task = engine
+            .create_task(&self.context.company_id, new)
+            .map_err(|error| error.to_string())?;
+        Ok(summary(&task).to_string())
+    }
+}
+
+fn parse_status(name: &str) -> Result<TaskStatus, String> {
+    parse_enum(name).ok_or(format!("unknown status `{name}`"))
+}
+
+/// The few fields of a task an agent needs in a list.
+fn summary(task: &Task) -> Value {
+    json!({
+        "id": task.id,
+        "number": task.number,
+        "title": task.title,
+        "status": task.status,
+        "priority": task.priority,
+        "assignee_agent_id": task.assignee_agent_id,
+        "blocked_by": task.blocked_by,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initialize_answers_with_a_revision_it_speaks() {
+        let asked = initialize(&json!({"protocolVersion": "2025-03-26"}));
+        assert_eq!(asked["protocolVersion"], "2025-03-26");
+        let unknown = initialize(&json!({"protocolVersion": "2099-01-01"}));
+        assert_eq!(unknown["protocolVersion"], PROTOCOL_VERSIONS[0]);
+        assert_eq!(initialize(&json!({}))["serverInfo"]["name"], "zerohead");
+    }
+
+    #[test]
+    fn every_tool_has_a_valid_schema() {
+        let tools = tool_list();
+        let names: Vec<_> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "task_get",
+                "task_list_mine",
+                "task_comment",
+                "task_set_status",
+                "task_create"
+            ]
+        );
+        for tool in &tools {
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object");
+            let properties = schema["properties"]
+                .as_object()
+                .expect("properties parse as JSON");
+            for required in schema["required"].as_array().unwrap() {
+                assert!(
+                    properties.contains_key(required.as_str().unwrap()),
+                    "{tool}"
+                );
+            }
+        }
+    }
+}

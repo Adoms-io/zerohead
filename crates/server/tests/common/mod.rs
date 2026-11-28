@@ -1,0 +1,315 @@
+//! Shared by the server's integration tests: a server on a free port with a temp data directory,
+//! a WebSocket client for the client protocol, and a small HTTP client.
+#![allow(dead_code)]
+
+use std::collections::VecDeque;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use zerohead_core::{AdapterKind, RpcError, RunEvent, RunOutcome};
+use zerohead_engine::EngineConfig;
+use zerohead_runner::{AgentAdapter, CancelHandle, RunHandle, RunSpec, RunnerError};
+use zerohead_server::{Config, PAIRING_CODE_LIFETIME, Server};
+
+/// No test should ever wait longer than this for anything.
+pub const PATIENCE: Duration = Duration::from_secs(30);
+
+pub struct TestServer {
+    pub server: Server,
+    pub dir: tempfile::TempDir,
+}
+
+impl TestServer {
+    /// A server with the real adapters and a fast scheduler.
+    pub async fn start() -> Self {
+        Self::start_with(|_| {}).await
+    }
+
+    pub async fn start_with(configure: impl FnOnce(&mut Config)) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config {
+            home: dir.path().join("data"),
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 0,
+            web_dir: dir.path().join("no-web-app"),
+            engine: EngineConfig {
+                tick: Duration::from_millis(20),
+                ..EngineConfig::default()
+            },
+        };
+        configure(&mut config);
+        let server = Server::start(config).await.unwrap();
+        Self { server, dir }
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.server.address())
+    }
+
+    /// Pairs a new device the way the web app does and returns its token.
+    pub async fn pair(&self, device_name: &str) -> String {
+        let code = self
+            .server
+            .store()
+            .create_pairing_code(PAIRING_CODE_LIFETIME)
+            .unwrap();
+        let body = json!({"code": code, "device_name": device_name});
+        let (status, body) = post(&self.url("/api/pair"), None, body).await;
+        assert_eq!(status, 200, "{body}");
+        body["token"].as_str().unwrap().to_owned()
+    }
+
+    /// A socket that has not logged in.
+    pub async fn connect(&self) -> Client {
+        let url = format!("ws://{}/ws", self.server.address());
+        let (socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        Client {
+            socket,
+            next_id: 0,
+            events: VecDeque::new(),
+        }
+    }
+
+    /// A socket of a freshly paired device, logged in.
+    pub async fn client(&self) -> Client {
+        let token = self.pair("Test device").await;
+        let mut client = self.connect().await;
+        client.ok("auth.login", json!({"token": token})).await;
+        client
+    }
+
+    pub async fn stop(self) {
+        tokio::time::timeout(PATIENCE, self.server.shutdown())
+            .await
+            .expect("shutdown hung");
+    }
+}
+
+/// A client of the protocol in design section 3.
+pub struct Client {
+    socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    next_id: u64,
+    /// Events that arrived while waiting for a response.
+    events: VecDeque<Value>,
+}
+
+impl Client {
+    /// Sends a request and waits for its response.
+    pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.next_id += 1;
+        let id = self.next_id.to_string();
+        let request = json!({"id": id, "method": method, "params": params});
+        self.send_text(&request.to_string()).await;
+        loop {
+            let frame = self
+                .frame()
+                .await
+                .expect("the server closed the connection");
+            if frame.get("event").is_some() {
+                self.events.push_back(frame);
+                continue;
+            }
+            assert_eq!(
+                frame["id"],
+                id.as_str(),
+                "responses come back in order: {frame}"
+            );
+            return match frame["ok"].as_bool() {
+                Some(true) => Ok(frame["result"].clone()),
+                Some(false) => Err(serde_json::from_value(frame["error"].clone()).unwrap()),
+                None => panic!("not a response: {frame}"),
+            };
+        }
+    }
+
+    /// A call that must succeed.
+    pub async fn ok(&mut self, method: &str, params: Value) -> Value {
+        match self.call(method, params).await {
+            Ok(result) => result,
+            Err(error) => panic!("{method} failed: {error:?}"),
+        }
+    }
+
+    /// A call that must fail; returns the error code.
+    pub async fn fails(&mut self, method: &str, params: Value) -> String {
+        match self.call(method, params).await {
+            Ok(result) => panic!("{method} should have failed but returned {result}"),
+            Err(error) => zerohead_core::enum_str(&error.code),
+        }
+    }
+
+    pub async fn send_text(&mut self, text: &str) {
+        self.socket.send(Message::text(text)).await.unwrap();
+    }
+
+    /// The next JSON frame, or `None` once the server has closed the connection.
+    pub async fn frame(&mut self) -> Option<Value> {
+        loop {
+            let message = tokio::time::timeout(PATIENCE, self.socket.next())
+                .await
+                .expect("the server went quiet");
+            match message {
+                Some(Ok(Message::Text(text))) => {
+                    return Some(serde_json::from_str(text.as_str()).unwrap());
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
+    /// The next event frame.
+    pub async fn event(&mut self) -> Value {
+        if let Some(event) = self.events.pop_front() {
+            return event;
+        }
+        let frame = self
+            .frame()
+            .await
+            .expect("the server closed the connection");
+        assert!(
+            frame.get("event").is_some(),
+            "expected an event, got {frame}"
+        );
+        frame
+    }
+
+    /// Skips events until one with this name arrives.
+    pub async fn event_named(&mut self, name: &str) -> Value {
+        loop {
+            let event = self.event().await;
+            if event["event"] == name {
+                return event;
+            }
+        }
+    }
+
+    /// Whether any event is waiting right now.
+    pub async fn no_event_within(&mut self, wait: Duration) -> bool {
+        if !self.events.is_empty() {
+            return false;
+        }
+        tokio::time::timeout(wait, self.socket.next())
+            .await
+            .is_err()
+    }
+}
+
+pub async fn post(url: &str, bearer: Option<&str>, body: Value) -> (u16, Value) {
+    let (status, text) = post_text(url, bearer, body.to_string()).await;
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::String(text)),
+    )
+}
+
+/// POSTs a body and returns the status and the response text, whatever the status.
+pub async fn post_text(url: &str, bearer: Option<&str>, body: String) -> (u16, String) {
+    let url = url.to_owned();
+    let bearer = bearer.map(str::to_owned);
+    let request = move || {
+        let mut request = agent()
+            .post(&url)
+            .header("Content-Type", "application/json");
+        if let Some(bearer) = bearer {
+            request = request.header("Authorization", format!("Bearer {bearer}"));
+        }
+        let mut response = request.send(body).unwrap();
+        (
+            response.status().as_u16(),
+            response.body_mut().read_to_string().unwrap(),
+        )
+    };
+    tokio::task::spawn_blocking(request).await.unwrap()
+}
+
+pub async fn get(url: &str) -> (u16, String) {
+    let url = url.to_owned();
+    let request = move || {
+        let mut response = agent().get(&url).call().unwrap();
+        (
+            response.status().as_u16(),
+            response.body_mut().read_to_string().unwrap(),
+        )
+    };
+    tokio::task::spawn_blocking(request).await.unwrap()
+}
+
+fn agent() -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(PATIENCE))
+        .build();
+    config.new_agent()
+}
+
+/// The `adapter_config` that makes the real `claude_code` adapter run the fake agent.
+pub fn fake_agent(scenario: &str) -> Value {
+    json!({
+        "command": zerohead_fake_agent::binary_path(),
+        "env": {"ZEROHEAD_FAKE_SCENARIO": scenario},
+    })
+}
+
+/// An adapter that starts no process. Each run reports its `RunSpec` (with the run's tool
+/// endpoint token) and then stays active until it is cancelled.
+pub struct HoldingAdapter {
+    started: mpsc::UnboundedSender<RunSpec>,
+}
+
+impl HoldingAdapter {
+    /// Puts the adapter into a server's config and returns where its runs are reported.
+    pub fn install(config: &mut Config) -> mpsc::UnboundedReceiver<RunSpec> {
+        let (started, specs) = mpsc::unbounded_channel();
+        let adapter = Arc::new(Self { started });
+        config.engine.adapters = Arc::new(move |_| Ok(adapter.clone() as Arc<dyn AgentAdapter>));
+        specs
+    }
+}
+
+#[async_trait]
+impl AgentAdapter for HoldingAdapter {
+    fn kind(&self) -> AdapterKind {
+        AdapterKind::ClaudeCode
+    }
+
+    async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError> {
+        let _ = self.started.send(spec);
+        let (sender, events) = mpsc::channel(4);
+        let cancel = CancelHandle::new();
+        let cancelled = cancel.clone();
+        tokio::spawn(async move {
+            let _ = sender.send(RunEvent::Started { pid: 1 }).await;
+            let _ = sender
+                .send(RunEvent::Text {
+                    text: "holding".into(),
+                })
+                .await;
+            cancelled.cancelled().await;
+            let finished = RunEvent::Finished {
+                outcome: RunOutcome::Cancelled,
+                exit_code: None,
+                result_text: None,
+                error: Some("cancelled".into()),
+            };
+            let _ = sender.send(finished).await;
+        });
+        Ok(RunHandle { events, cancel })
+    }
+}
+
+/// Waits for the next run the holding adapter starts.
+pub async fn next_run(specs: &mut mpsc::UnboundedReceiver<RunSpec>) -> RunSpec {
+    tokio::time::timeout(PATIENCE, specs.recv())
+        .await
+        .expect("no run started")
+        .expect("the adapter is gone")
+}

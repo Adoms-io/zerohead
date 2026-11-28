@@ -1,0 +1,495 @@
+//! The methods of the client protocol. Everything here is synchronous and runs on a blocking
+//! thread; the three session methods that change a connection live in `ws`.
+
+use std::path::Path;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use zerohead_core::rpc::*;
+use zerohead_core::{
+    Actor, Agent, AgentId, CompanyId, Event, RpcError, TaskKind, TaskPriority, TaskStatus,
+};
+use zerohead_engine::{EngineError, tree};
+use zerohead_store::{CompanyDb, NewAgent, NewTask, RunFilter, StoreError, TaskFilter, TaskPatch};
+
+use crate::AppState;
+
+/// Why a request failed, as it goes back to the client.
+pub(crate) struct Failure(pub RpcError);
+
+impl From<RpcError> for Failure {
+    fn from(error: RpcError) -> Self {
+        Self(error)
+    }
+}
+
+impl From<StoreError> for Failure {
+    fn from(error: StoreError) -> Self {
+        Self(match error {
+            StoreError::NotFound(_) => RpcError::not_found(error.to_string()),
+            StoreError::Conflict(message) => RpcError::conflict(message),
+            other => {
+                // Details stay in the server's log.
+                tracing::error!(error = %other, "request failed");
+                RpcError::internal("internal error")
+            }
+        })
+    }
+}
+
+impl From<EngineError> for Failure {
+    fn from(error: EngineError) -> Self {
+        match error {
+            EngineError::Invalid(message) => Self(RpcError::invalid(message)),
+            EngineError::Conflict(message) => Self(RpcError::conflict(message)),
+            EngineError::Store(error) => error.into(),
+            other => {
+                tracing::error!(error = %other, "request failed");
+                Self(RpcError::internal("internal error"))
+            }
+        }
+    }
+}
+
+type Outcome<T> = Result<T, Failure>;
+
+/// Reads a method's params.
+pub(crate) fn params<P: DeserializeOwned>(raw: Value) -> Outcome<P> {
+    serde_json::from_value(raw)
+        .map_err(|error| RpcError::invalid(format!("bad params: {error}")).into())
+}
+
+/// Turns a method's result into JSON.
+pub(crate) fn result(value: impl Serialize) -> Outcome<Value> {
+    serde_json::to_value(value).map_err(|error| RpcError::internal(error.to_string()).into())
+}
+
+fn call<P: DeserializeOwned, R: Serialize>(
+    raw: Value,
+    method: impl FnOnce(P) -> Outcome<R>,
+) -> Outcome<Value> {
+    result(method(params(raw)?)?)
+}
+
+pub(crate) fn dispatch(state: &AppState, method: &str, raw: Value) -> Outcome<Value> {
+    match method {
+        "devices.list" => call(raw, |_: Empty| devices_list(state)),
+        "devices.revoke" => call(raw, |p| devices_revoke(state, p)),
+        "companies.list" => call(raw, |_: Empty| companies_list(state)),
+        "companies.create" => call(raw, |p| companies_create(state, p)),
+        "companies.get" => call(raw, |p| companies_get(state, p)),
+        "companies.update" => call(raw, |p| companies_update(state, p)),
+        "projects.list" => call(raw, |p| projects_list(state, p)),
+        "projects.create" => call(raw, |p| projects_create(state, p)),
+        "projects.update" => call(raw, |p| projects_update(state, p)),
+        "agents.list" => call(raw, |p| agents_list(state, p)),
+        "agents.get" => call(raw, |p| agents_get(state, p)),
+        "agents.create" => call(raw, |p| agents_create(state, p)),
+        "agents.update" => call(raw, |p| agents_update(state, p)),
+        "agents.run_now" => call(raw, |p| agents_run_now(state, p)),
+        "tasks.list" => call(raw, |p| tasks_list(state, p)),
+        "tasks.get" => call(raw, |p| tasks_get(state, p)),
+        "tasks.create" => call(raw, |p| tasks_create(state, p)),
+        "tasks.update" => call(raw, |p| tasks_update(state, p)),
+        "tasks.comment" => call(raw, |p| tasks_comment(state, p)),
+        "tasks.comments" => call(raw, |p| tasks_comments(state, p)),
+        "runs.list" => call(raw, |p| runs_list(state, p)),
+        "runs.get" => call(raw, |p| runs_get(state, p)),
+        "runs.log" => call(raw, |p| runs_log(state, p)),
+        "runs.cancel" => call(raw, |p| runs_cancel(state, p)),
+        "activity.list" => call(raw, |p| activity_list(state, p)),
+        _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
+    }
+}
+
+/// A name or title: trimmed, and not empty.
+fn required(text: &str, what: &str) -> Outcome<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(RpcError::invalid(format!("{what} must not be empty")).into());
+    }
+    Ok(text.to_owned())
+}
+
+/// How many rows a list returns: 50 unless asked, never more than 500.
+fn limit(requested: Option<u32>) -> u32 {
+    requested.unwrap_or(50).clamp(1, 500)
+}
+
+/// Records what the user did in the company's activity log.
+fn log(db: &CompanyDb, action: &str, entity_type: &str, entity_id: &str) -> Outcome<()> {
+    db.add_activity(&Actor::User, action, entity_type, entity_id, json!({}))?;
+    Ok(())
+}
+
+// Session
+
+fn devices_list(state: &AppState) -> Outcome<DevicesListResult> {
+    Ok(DevicesListResult {
+        devices: state.store.list_devices()?,
+    })
+}
+
+fn devices_revoke(state: &AppState, p: DevicesRevokeParams) -> Outcome<Empty> {
+    if !state.store.delete_device(&p.device_id)? {
+        return Err(RpcError::not_found(format!("device {} not found", p.device_id)).into());
+    }
+    // Closes the device's open connections. An error only means there are none.
+    let _ = state.revoked.send(p.device_id);
+    Ok(Empty {})
+}
+
+// Companies
+
+fn companies_list(state: &AppState) -> Outcome<CompaniesListResult> {
+    Ok(CompaniesListResult {
+        companies: state.store.list_companies()?,
+    })
+}
+
+fn companies_create(state: &AppState, p: CompaniesCreateParams) -> Outcome<CompanyResult> {
+    let company = state.store.create_company(&required(&p.name, "name")?)?;
+    let db = state.store.company(&company.id)?;
+    log(&db, "company.created", "company", company.id.as_str())?;
+    let event = Event::CompanyCreated {
+        company: company.clone(),
+    };
+    state.engine.publish(&company.id, event);
+    Ok(CompanyResult { company })
+}
+
+fn companies_get(state: &AppState, p: CompaniesGetParams) -> Outcome<CompanyResult> {
+    Ok(CompanyResult {
+        company: state.store.get_company(&p.company_id)?,
+    })
+}
+
+fn companies_update(state: &AppState, p: CompaniesUpdateParams) -> Outcome<CompanyResult> {
+    let db = state.store.company(&p.company_id)?;
+    let company = match &p.name {
+        Some(name) => state
+            .store
+            .rename_company(&p.company_id, &required(name, "name")?)?,
+        None => state.store.get_company(&p.company_id)?,
+    };
+    log(&db, "company.updated", "company", company.id.as_str())?;
+    let event = Event::CompanyUpdated {
+        company: company.clone(),
+    };
+    state.engine.publish(&company.id, event);
+    Ok(CompanyResult { company })
+}
+
+// Projects
+
+/// Agents run in a project's folder, so it must not depend on where the server was started.
+fn project_path(path: &str) -> Outcome<&str> {
+    if !Path::new(path).is_absolute() {
+        return Err(RpcError::invalid("path must be an absolute folder path").into());
+    }
+    Ok(path)
+}
+
+fn projects_list(state: &AppState, p: ProjectsListParams) -> Outcome<ProjectsListResult> {
+    Ok(ProjectsListResult {
+        projects: state.store.company(&p.company_id)?.list_projects()?,
+    })
+}
+
+fn projects_create(state: &AppState, p: ProjectsCreateParams) -> Outcome<ProjectResult> {
+    let db = state.store.company(&p.company_id)?;
+    let project = db.create_project(&required(&p.name, "name")?, project_path(&p.path)?)?;
+    log(&db, "project.created", "project", project.id.as_str())?;
+    let event = Event::ProjectCreated {
+        project: project.clone(),
+    };
+    state.engine.publish(&p.company_id, event);
+    Ok(ProjectResult { project })
+}
+
+fn projects_update(state: &AppState, p: ProjectsUpdateParams) -> Outcome<ProjectResult> {
+    let db = state.store.company(&p.company_id)?;
+    db.get_project(&p.project_id)?;
+    let name = p
+        .name
+        .as_deref()
+        .map(|name| required(name, "name"))
+        .transpose()?;
+    let path = p.path.as_deref().map(project_path).transpose()?;
+    let project = db.update_project(&p.project_id, name.as_deref(), path)?;
+    log(&db, "project.updated", "project", project.id.as_str())?;
+    let event = Event::ProjectUpdated {
+        project: project.clone(),
+    };
+    state.engine.publish(&p.company_id, event);
+    Ok(ProjectResult { project })
+}
+
+// Agents
+
+fn check_heartbeat(interval_s: Option<i64>) -> Outcome<()> {
+    match interval_s {
+        Some(seconds) if seconds <= 0 => {
+            Err(RpcError::invalid("heartbeat_interval_s must be more than 0").into())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_adapter_config(config: &Value) -> Outcome<()> {
+    if !config.is_object() {
+        return Err(RpcError::invalid("adapter_config must be an object").into());
+    }
+    Ok(())
+}
+
+/// The org tree must stay a tree: the boss exists and is not the agent itself or someone below
+/// it.
+fn check_boss(db: &CompanyDb, agent: Option<&AgentId>, boss: &AgentId) -> Outcome<()> {
+    let agents = db.list_agents()?;
+    if !agents.iter().any(|other| other.id == *boss) {
+        return Err(RpcError::invalid(format!("reports_to: agent {boss} does not exist")).into());
+    }
+    if let Some(agent) = agent
+        && tree::subtree(&agents, agent).contains(boss)
+    {
+        return Err(RpcError::invalid(
+            "reports_to: an agent cannot report to itself or to someone below it",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn announce_agent(
+    state: &AppState,
+    company_id: &CompanyId,
+    db: &CompanyDb,
+    agent: &Agent,
+    created: bool,
+) -> Outcome<()> {
+    let (action, event) = if created {
+        (
+            "agent.created",
+            Event::AgentCreated {
+                agent: agent.clone(),
+            },
+        )
+    } else {
+        (
+            "agent.updated",
+            Event::AgentUpdated {
+                agent: agent.clone(),
+            },
+        )
+    };
+    log(db, action, "agent", agent.id.as_str())?;
+    state.engine.publish(company_id, event);
+    Ok(())
+}
+
+fn agents_list(state: &AppState, p: AgentsListParams) -> Outcome<AgentsListResult> {
+    Ok(AgentsListResult {
+        agents: state.store.company(&p.company_id)?.list_agents()?,
+    })
+}
+
+fn agents_get(state: &AppState, p: AgentsGetParams) -> Outcome<AgentResult> {
+    Ok(AgentResult {
+        agent: state.store.company(&p.company_id)?.get_agent(&p.agent_id)?,
+    })
+}
+
+fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult> {
+    let db = state.store.company(&p.company_id)?;
+    let adapter_config = p.adapter_config.unwrap_or_else(|| json!({}));
+    check_adapter_config(&adapter_config)?;
+    check_heartbeat(p.heartbeat_interval_s)?;
+    if let Some(boss) = &p.reports_to {
+        check_boss(&db, None, boss)?;
+    }
+    let agent = db.create_agent(NewAgent {
+        name: required(&p.name, "name")?,
+        title: required(&p.title, "title")?,
+        reports_to: p.reports_to,
+        adapter: p.adapter,
+        adapter_config,
+        heartbeat_interval_s: p.heartbeat_interval_s,
+        instructions: p.instructions.unwrap_or_default(),
+    })?;
+    announce_agent(state, &p.company_id, &db, &agent, true)?;
+    Ok(AgentResult { agent })
+}
+
+fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult> {
+    let db = state.store.company(&p.company_id)?;
+    let mut agent = db.get_agent(&p.agent_id)?;
+    if let Some(name) = &p.name {
+        agent.name = required(name, "name")?;
+    }
+    if let Some(title) = &p.title {
+        agent.title = required(title, "title")?;
+    }
+    if let Some(reports_to) = p.reports_to {
+        if let Some(boss) = &reports_to {
+            check_boss(&db, Some(&agent.id), boss)?;
+        }
+        agent.reports_to = reports_to;
+    }
+    if let Some(adapter) = p.adapter {
+        agent.adapter = adapter;
+    }
+    if let Some(adapter_config) = p.adapter_config {
+        check_adapter_config(&adapter_config)?;
+        agent.adapter_config = adapter_config;
+    }
+    if let Some(status) = p.status {
+        agent.status = status;
+    }
+    if let Some(heartbeat_interval_s) = p.heartbeat_interval_s {
+        check_heartbeat(heartbeat_interval_s)?;
+        agent.heartbeat_interval_s = heartbeat_interval_s;
+    }
+    if let Some(instructions) = p.instructions {
+        agent.instructions = instructions;
+    }
+    let agent = db.save_agent(&agent)?;
+    announce_agent(state, &p.company_id, &db, &agent, false)?;
+    Ok(AgentResult { agent })
+}
+
+fn agents_run_now(state: &AppState, p: AgentsRunNowParams) -> Outcome<Empty> {
+    state
+        .engine
+        .run_now(&p.company_id, &p.agent_id, p.task_id.as_ref())?;
+    Ok(Empty {})
+}
+
+// Tasks
+
+fn tasks_list(state: &AppState, p: TasksListParams) -> Outcome<TasksListResult> {
+    let filter = TaskFilter {
+        status: p.status,
+        assignee_agent_id: p.assignee_agent_id,
+        project_id: p.project_id,
+    };
+    Ok(TasksListResult {
+        tasks: state.store.company(&p.company_id)?.list_tasks(&filter)?,
+    })
+}
+
+fn tasks_get(state: &AppState, p: TasksGetParams) -> Outcome<TaskResult> {
+    Ok(TaskResult {
+        task: state.store.company(&p.company_id)?.get_task(&p.task_id)?,
+    })
+}
+
+fn tasks_create(state: &AppState, p: TasksCreateParams) -> Outcome<TaskResult> {
+    let new = NewTask {
+        title: p.title.trim().to_owned(),
+        description: p.description.unwrap_or_default(),
+        status: p.status.unwrap_or(TaskStatus::Todo),
+        kind: p.kind.unwrap_or(TaskKind::Work),
+        priority: p.priority.unwrap_or(TaskPriority::Medium),
+        project_id: p.project_id,
+        assignee_agent_id: p.assignee_agent_id,
+        parent_task_id: p.parent_task_id,
+        created_by: Actor::User,
+        blocked_by: p.blocked_by.unwrap_or_default(),
+    };
+    Ok(TaskResult {
+        task: state.engine.create_task(&p.company_id, new)?,
+    })
+}
+
+fn tasks_update(state: &AppState, p: TasksUpdateParams) -> Outcome<TaskResult> {
+    let patch = TaskPatch {
+        title: p.title.map(|title| title.trim().to_owned()),
+        description: p.description,
+        status: p.status,
+        priority: p.priority,
+        project_id: p.project_id,
+        assignee_agent_id: p.assignee_agent_id,
+        parent_task_id: p.parent_task_id,
+        blocked_by: p.blocked_by,
+    };
+    let task = state
+        .engine
+        .update_task(&p.company_id, &Actor::User, &p.task_id, patch)?;
+    Ok(TaskResult { task })
+}
+
+fn tasks_comment(state: &AppState, p: TasksCommentParams) -> Outcome<CommentResult> {
+    let comment = state
+        .engine
+        .add_comment(&p.company_id, &Actor::User, &p.task_id, &p.body)?;
+    Ok(CommentResult { comment })
+}
+
+fn tasks_comments(state: &AppState, p: TasksCommentsParams) -> Outcome<TasksCommentsResult> {
+    let db = state.store.company(&p.company_id)?;
+    db.get_task(&p.task_id)?;
+    Ok(TasksCommentsResult {
+        comments: db.list_comments(&p.task_id)?,
+    })
+}
+
+// Runs
+
+fn runs_list(state: &AppState, p: RunsListParams) -> Outcome<RunsListResult> {
+    let filter = RunFilter {
+        agent_id: p.agent_id,
+        task_id: p.task_id,
+    };
+    Ok(RunsListResult {
+        runs: state
+            .store
+            .company(&p.company_id)?
+            .list_runs(&filter, limit(p.limit))?,
+    })
+}
+
+fn runs_get(state: &AppState, p: RunsGetParams) -> Outcome<RunResult> {
+    Ok(RunResult {
+        run: state.store.company(&p.company_id)?.get_run(&p.run_id)?,
+    })
+}
+
+fn runs_log(state: &AppState, p: RunsLogParams) -> Outcome<RunsLogResult> {
+    let after_seq = p.after_seq.unwrap_or(0);
+    Ok(RunsLogResult {
+        entries: state
+            .engine
+            .read_run_log(&p.company_id, &p.run_id, after_seq)?,
+    })
+}
+
+fn runs_cancel(state: &AppState, p: RunsCancelParams) -> Outcome<Empty> {
+    state.engine.cancel_run(&p.company_id, &p.run_id)?;
+    Ok(Empty {})
+}
+
+// Activity
+
+fn activity_list(state: &AppState, p: ActivityListParams) -> Outcome<ActivityListResult> {
+    Ok(ActivityListResult {
+        activity: state
+            .store
+            .company(&p.company_id)?
+            .list_activity(limit(p.limit))?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_limits_default_to_50_and_stop_at_500() {
+        assert_eq!(limit(None), 50);
+        assert_eq!(limit(Some(7)), 7);
+        assert_eq!(limit(Some(0)), 1);
+        assert_eq!(limit(Some(10_000)), 500);
+    }
+}
