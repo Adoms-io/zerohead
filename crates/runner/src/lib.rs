@@ -1,1 +1,124 @@
+//! Starts one agent process for one prompt and reports what happens (design section 5).
+//!
+//! The runner knows nothing about tasks or companies.
 
+mod claude_code;
+pub mod claude_stream;
+mod platform;
+mod process;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use tokio_util::sync::CancellationToken;
+
+pub use claude_code::ClaudeCode;
+pub use zerohead_core::{AdapterKind, RunEvent, RunOutcome};
+
+/// Everything needed to start one run.
+#[derive(Debug, Clone)]
+pub struct RunSpec {
+    pub run_id: String,
+    pub adapter: AdapterKind,
+    /// Adapter-specific: command override, model, extra args.
+    pub config: serde_json::Value,
+    pub cwd: PathBuf,
+    pub prompt: String,
+    pub system_append: Option<String>,
+    /// URL and bearer token of the tool endpoint for this run.
+    pub mcp: Option<McpEndpoint>,
+    pub env: Vec<(String, String)>,
+    pub resume_session: Option<String>,
+    pub timeout: Duration,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpEndpoint {
+    pub url: String,
+    pub token: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunnerError {
+    #[error("the {} adapter is not supported yet", zerohead_core::enum_str(.0))]
+    Unsupported(AdapterKind),
+    #[error("invalid adapter config: {0}")]
+    InvalidConfig(String),
+    #[error("could not start `{command}`: {source}")]
+    Spawn {
+        command: String,
+        source: std::io::Error,
+    },
+}
+
+#[async_trait]
+pub trait AgentAdapter: Send + Sync {
+    fn kind(&self) -> AdapterKind;
+    async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError>;
+}
+
+/// A started run.
+pub struct RunHandle {
+    /// Always ends with `Finished`.
+    pub events: tokio::sync::mpsc::Receiver<RunEvent>,
+    /// Kills the whole process tree.
+    pub cancel: CancelHandle,
+}
+
+/// Stops a run. Clones stop the same run.
+#[derive(Debug, Clone, Default)]
+pub struct CancelHandle(CancellationToken);
+
+impl CancelHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+
+    /// Completes once `cancel` has been called. For adapters.
+    pub async fn cancelled(&self) {
+        self.0.cancelled().await;
+    }
+}
+
+/// The adapter for a kind of agent, or `Unsupported` for the kinds that are not built yet.
+pub fn adapter(kind: AdapterKind) -> Result<Arc<dyn AgentAdapter>, RunnerError> {
+    match kind {
+        AdapterKind::ClaudeCode => Ok(Arc::new(ClaudeCode)),
+        other => Err(RunnerError::Unsupported(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_claude_code_is_supported_so_far() {
+        assert_eq!(
+            adapter(AdapterKind::ClaudeCode).unwrap().kind(),
+            AdapterKind::ClaudeCode
+        );
+        for kind in [
+            AdapterKind::Codex,
+            AdapterKind::Opencode,
+            AdapterKind::Cursor,
+            AdapterKind::Pi,
+            AdapterKind::Http,
+            AdapterKind::Process,
+        ] {
+            let error = adapter(kind).err().expect("unsupported").to_string();
+            assert!(error.contains("not supported yet"), "{error}");
+            assert!(error.contains(&zerohead_core::enum_str(&kind)), "{error}");
+        }
+    }
+}
