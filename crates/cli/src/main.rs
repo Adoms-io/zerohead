@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use etcetera::base_strategy::{BaseStrategy, choose_native_strategy};
 use zerohead_engine::EngineConfig;
 use zerohead_server::{Config, PAIRING_CODE_LIFETIME, Server};
 use zerohead_store::Store;
@@ -59,8 +60,9 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let home = match cli.home {
         Some(home) => home,
-        None => dirs::data_dir()
-            .context("this system has no data directory; set ZEROHEAD_HOME")?
+        None => choose_native_strategy()
+            .context("this system has no home directory; set ZEROHEAD_HOME")?
+            .data_dir()
             .join("zerohead"),
     };
     match cli.command {

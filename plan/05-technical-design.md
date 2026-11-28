@@ -56,7 +56,7 @@ Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `r
 
 | Setting | Env var | Default |
 |---|---|---|
-| Data directory | `ZEROHEAD_HOME` | The platform data directory + `zerohead` (`dirs::data_dir()`) |
+| Data directory | `ZEROHEAD_HOME` | The platform data directory + `zerohead`: `~/.local/share` (or `$XDG_DATA_HOME`) on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows. Found with the `etcetera` crate; `dirs` pulls in an MPL-2.0 dependency. |
 | Listen address | `ZEROHEAD_BIND` | `127.0.0.1` |
 | Port | `ZEROHEAD_PORT` | `4747` |
 | Scheduler tick | `ZEROHEAD_TICK_MS` | `2000` |
