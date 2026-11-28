@@ -727,3 +727,16 @@ fn minor_undo_of_unrepresented_commit_is_change_not_found() {
 
     assert!(matches!(r.undo(&id, &ada()), Err(MemoryError::ChangeNotFound(found)) if found == id));
 }
+
+#[test]
+fn leftover_page_temp_file_is_not_committed_as_an_outside_edit() {
+    let (dir, repo) = setup();
+    let stray = dir
+        .path()
+        .join("memory/knowledge/.page.md.zerohead-4242-7.tmp");
+    fs::write(&stray, "half-written").unwrap();
+
+    assert!(repo.sync_external().unwrap().is_none());
+    assert!(repo.changes(10, None).unwrap().is_empty());
+    assert!(repo.list(Some("knowledge")).unwrap().is_empty());
+}

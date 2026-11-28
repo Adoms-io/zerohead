@@ -16,6 +16,8 @@ use thiserror::Error;
 const MAX_PAGE_BYTES: usize = 256 * 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PAGE_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+/// Matches the names `atomic_write_page` gives its temporary files.
+const PAGE_TEMP_EXCLUDE: &str = ".*.zerohead-*.tmp\n";
 
 #[derive(Debug, Error)]
 pub enum MemoryError {
@@ -826,6 +828,10 @@ fn git_command(repo: &Path, args: &[&str]) -> Command {
 fn init_git_isolation_files(repo: &Path) -> Result<(), MemoryError> {
     fs::write(repo.join(".git/zerohead-empty-config"), [])?;
     fs::create_dir_all(repo.join(".git/zerohead-hooks"))?;
+    // A crash between creating a page's temporary file and renaming it leaves the
+    // temporary file behind. Git must never commit one as an outside edit.
+    fs::create_dir_all(repo.join(".git/info"))?;
+    fs::write(repo.join(".git/info/exclude"), PAGE_TEMP_EXCLUDE)?;
     Ok(())
 }
 fn git_text(repo: &Path, args: &[&str]) -> Result<String, MemoryError> {
