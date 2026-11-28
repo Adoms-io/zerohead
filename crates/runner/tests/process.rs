@@ -21,7 +21,7 @@ fn spec(scenario: &str, timeout: Duration) -> RunSpec {
             "command": zerohead_fake_agent::binary_path(),
             "env": {"ZEROHEAD_FAKE_SCENARIO": scenario},
         }),
-        cwd: std::env::temp_dir(),
+        cwd: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
         prompt: "Say hello".into(),
         system_append: None,
         mcp: None,

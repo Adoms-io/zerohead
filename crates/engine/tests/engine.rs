@@ -107,12 +107,13 @@ fn finished(
 }
 
 struct Harness {
-    _dir: tempfile::TempDir,
     store: Arc<Store>,
     engine: Engine,
     company: Company,
     db: Arc<CompanyDb>,
     stub: Arc<Stub>,
+    /// Last, so the databases are closed before their folder is removed.
+    _dir: tempfile::TempDir,
 }
 
 fn harness(mode: Mode) -> Harness {
