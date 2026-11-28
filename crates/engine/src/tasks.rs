@@ -4,7 +4,7 @@
 
 use serde_json::json;
 use zerohead_core::{
-    Actor, AgentId, AgentStatus, CompanyId, Event, Task, TaskComment, TaskId, WakeReason,
+    Actor, AgentId, AgentStatus, CompanyId, Event, RunId, Task, TaskComment, TaskId, WakeReason,
 };
 use zerohead_store::{CompanyDb, NewTask, TaskPatch};
 
@@ -13,6 +13,24 @@ use crate::{Engine, EngineError, Result};
 impl Engine {
     /// Creates a task and wakes its assignee.
     pub fn create_task(&self, company_id: &CompanyId, new: NewTask) -> Result<Task> {
+        self.create_task_inner(company_id, new, None)
+    }
+
+    pub fn create_task_for_tool(
+        &self,
+        company_id: &CompanyId,
+        new: NewTask,
+        run_id: &RunId,
+    ) -> Result<Task> {
+        self.create_task_inner(company_id, new, Some(run_id))
+    }
+
+    fn create_task_inner(
+        &self,
+        company_id: &CompanyId,
+        new: NewTask,
+        tool_run: Option<&RunId>,
+    ) -> Result<Task> {
         let db = self.inner.store.company(company_id)?;
         check_title(&new.title)?;
         if let Some(project_id) = &new.project_id {
@@ -27,19 +45,11 @@ impl Engine {
         for blocker in &new.blocked_by {
             db.get_task(blocker)?;
         }
-        let actor = new.created_by.clone();
-        let task = db.create_task(new)?;
-        db.add_activity(
-            &actor,
-            "task.created",
-            "task",
-            task.id.as_str(),
-            json!({"title": task.title, "assignee_agent_id": task.assignee_agent_id}),
-        )?;
+        let task = match tool_run {
+            Some(run_id) => db.create_task_with_tool_activity(new, run_id)?,
+            None => db.create_task_with_side_effects(new)?,
+        };
         self.publish(company_id, Event::TaskCreated { task: task.clone() });
-        if let Some(assignee) = &task.assignee_agent_id {
-            wake(&db, assignee, &task.id, WakeReason::Assignment, &actor)?;
-        }
         Ok(task)
     }
 
@@ -50,6 +60,28 @@ impl Engine {
         actor: &Actor,
         task_id: &TaskId,
         patch: TaskPatch,
+    ) -> Result<Task> {
+        self.update_task_inner(company_id, actor, task_id, patch, None)
+    }
+
+    pub fn update_task_for_tool(
+        &self,
+        company_id: &CompanyId,
+        actor: &Actor,
+        task_id: &TaskId,
+        patch: TaskPatch,
+        run_id: &RunId,
+    ) -> Result<Task> {
+        self.update_task_inner(company_id, actor, task_id, patch, Some(run_id))
+    }
+
+    fn update_task_inner(
+        &self,
+        company_id: &CompanyId,
+        actor: &Actor,
+        task_id: &TaskId,
+        patch: TaskPatch,
+        tool_run: Option<&RunId>,
     ) -> Result<Task> {
         let db = self.inner.store.company(company_id)?;
         if let Some(title) = &patch.title {
@@ -71,31 +103,11 @@ impl Engine {
             db.get_task(blocker)?;
         }
 
-        let (before, task) = db.update_task(task_id, patch)?;
-        let mut changes = serde_json::Map::new();
-        if before.status != task.status {
-            changes.insert(
-                "status".into(),
-                json!({"from": before.status, "to": task.status}),
-            );
-        }
-        if before.assignee_agent_id != task.assignee_agent_id {
-            let change = json!({"from": before.assignee_agent_id, "to": task.assignee_agent_id});
-            changes.insert("assignee_agent_id".into(), change);
-        }
-        db.add_activity(
-            actor,
-            "task.updated",
-            "task",
-            task.id.as_str(),
-            changes.into(),
-        )?;
+        let (_before, task) = match tool_run {
+            Some(run_id) => db.update_task_with_tool_activity(task_id, patch, actor, run_id)?,
+            None => db.update_task_with_side_effects(task_id, patch, actor)?,
+        };
         self.publish(company_id, Event::TaskUpdated { task: task.clone() });
-        if before.assignee_agent_id != task.assignee_agent_id
-            && let Some(assignee) = &task.assignee_agent_id
-        {
-            wake(&db, assignee, &task.id, WakeReason::Assignment, actor)?;
-        }
         Ok(task)
     }
 
@@ -108,31 +120,42 @@ impl Engine {
         task_id: &TaskId,
         body: &str,
     ) -> Result<TaskComment> {
+        self.add_comment_inner(company_id, actor, task_id, body, None)
+    }
+
+    pub fn add_comment_for_tool(
+        &self,
+        company_id: &CompanyId,
+        actor: &Actor,
+        task_id: &TaskId,
+        body: &str,
+        run_id: &RunId,
+    ) -> Result<TaskComment> {
+        self.add_comment_inner(company_id, actor, task_id, body, Some(run_id))
+    }
+
+    fn add_comment_inner(
+        &self,
+        company_id: &CompanyId,
+        actor: &Actor,
+        task_id: &TaskId,
+        body: &str,
+        tool_run: Option<&RunId>,
+    ) -> Result<TaskComment> {
         let db = self.inner.store.company(company_id)?;
         if body.trim().is_empty() {
             return Err(EngineError::Invalid("a comment needs some text".into()));
         }
-        let task = db.get_task(task_id)?;
-        let comment = db.add_comment(task_id, actor, body)?;
-        db.add_activity(
-            actor,
-            "comment.created",
-            "task",
-            task_id.as_str(),
-            json!({"comment_id": comment.id}),
-        )?;
+        let comment = match tool_run {
+            Some(run_id) => db.add_comment_with_tool_activity(task_id, actor, body, run_id)?,
+            None => db.add_comment_with_side_effects(task_id, actor, body)?,
+        };
         self.publish(
             company_id,
             Event::CommentCreated {
                 comment: comment.clone(),
             },
         );
-        // A system comment reports a failed run. Waking the agent for it would be a retry.
-        if let Some(assignee) = &task.assignee_agent_id
-            && *actor != Actor::System
-        {
-            wake(&db, assignee, task_id, WakeReason::Comment, actor)?;
-        }
         Ok(comment)
     }
 
@@ -169,21 +192,6 @@ impl Engine {
         )?;
         Ok(())
     }
-}
-
-/// Wakes `agent_id` about a task, unless the agent itself caused it: an agent's own changes
-/// never wake it.
-fn wake(
-    db: &CompanyDb,
-    agent_id: &AgentId,
-    task_id: &TaskId,
-    reason: WakeReason,
-    actor: &Actor,
-) -> Result<()> {
-    if actor.agent_id() != Some(agent_id) {
-        db.add_wakeup(agent_id, Some(task_id), reason)?;
-    }
-    Ok(())
 }
 
 fn check_title(title: &str) -> Result<()> {

@@ -6,8 +6,10 @@ use std::time::Duration;
 
 use common::{Client, HoldingAdapter, TestServer, get, next_run, post, post_text};
 use serde_json::{Value, json};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use zerohead_core::rpc::METHODS;
-use zerohead_core::{Actor, AdapterKind, TaskKind, TaskPriority, TaskStatus, WakeReason};
+use zerohead_core::{Actor, AdapterKind, DeviceId, TaskKind, TaskPriority, TaskStatus, WakeReason};
+use zerohead_server::PAIRING_CODE_LIFETIME;
 use zerohead_store::{NewAgent, NewTask, Store};
 
 /// A company plus a socket that is logged in and subscribed to it.
@@ -68,6 +70,128 @@ async fn health_answers_and_unknown_api_routes_do_not() {
 }
 
 #[tokio::test]
+async fn host_and_origin_must_be_allowed_before_request_handling() {
+    let server = TestServer::start_with(|config| {
+        config.allowed_hosts = vec!["desk.example".into()];
+    })
+    .await;
+    let url = server.url("/api/health");
+    let port = server.server.address().port();
+    let evil_host_url = url.clone();
+    let evil_host = tokio::task::spawn_blocking(move || {
+        ureq::get(&evil_host_url)
+            .header("Host", format!("evil.example:{port}"))
+            .call()
+            .unwrap_err()
+    })
+    .await
+    .unwrap();
+    assert!(matches!(evil_host, ureq::Error::StatusCode(403)));
+    let evil_origin_url = url.clone();
+    let evil_origin = tokio::task::spawn_blocking(move || {
+        ureq::get(&evil_origin_url)
+            .header("Origin", &format!("https://evil.example:{port}"))
+            .call()
+            .unwrap_err()
+    })
+    .await
+    .unwrap();
+    assert!(matches!(evil_origin, ureq::Error::StatusCode(403)));
+    let allowed_url = url.clone();
+    let allowed = tokio::task::spawn_blocking(move || {
+        ureq::get(&allowed_url)
+            .header("Host", format!("desk.example:{port}"))
+            .header("Origin", "https://desk.example")
+            .call()
+            .unwrap()
+            .status()
+            .as_u16()
+    })
+    .await
+    .unwrap();
+    assert_eq!(allowed, 200);
+
+    for (host, origin) in [
+        (format!("evil.example:{port}"), "https://desk.example"),
+        (format!("desk.example:{port}"), "https://evil.example"),
+    ] {
+        let mut request = format!("ws://{}/ws", server.server.address())
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            axum::http::header::HOST,
+            host.parse().expect("valid Host header"),
+        );
+        request.headers_mut().insert(
+            axum::http::header::ORIGIN,
+            origin.parse().expect("valid Origin header"),
+        );
+        let refused = tokio_tungstenite::connect_async(request).await.unwrap_err();
+        let tokio_tungstenite::tungstenite::Error::Http(response) = refused else {
+            panic!("expected an HTTP rejection, got {refused:?}");
+        };
+        assert_eq!(response.status(), 403);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn pairing_failures_are_rate_limited_server_wide() {
+    let server = TestServer::start().await;
+    for attempt in 0..10 {
+        let (status, _) = post(
+            &server.url("/api/pair"),
+            None,
+            json!({"code":"wrong", "device_name":"Phone"}),
+        )
+        .await;
+        assert_eq!(status, 401, "failure {attempt} is below the limit");
+    }
+    let (status, body) = post(
+        &server.url("/api/pair"),
+        None,
+        json!({"code":"wrong", "device_name":"Phone"}),
+    )
+    .await;
+    assert_eq!(status, 429, "the eleventh failure is refused: {body}");
+    let retry_url = server.url("/api/pair");
+    let retry_header = tokio::task::spawn_blocking(move || {
+        let client = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .new_agent();
+        let response = client
+            .post(&retry_url)
+            .header("Content-Type", "application/json")
+            .send(json!({"code":"wrong-again", "device_name":"Phone"}).to_string())
+            .unwrap();
+        response
+            .headers()
+            .get("retry-after")
+            .map(|header| header.to_str().unwrap().to_owned())
+    })
+    .await
+    .unwrap();
+    assert_eq!(retry_header.as_deref(), Some("60"));
+    let code = server
+        .server
+        .store()
+        .create_pairing_code(PAIRING_CODE_LIFETIME)
+        .unwrap();
+    let (status, body) = post(
+        &server.url("/api/pair"),
+        None,
+        json!({"code":code, "device_name":"Phone"}),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "a successful pairing is never throttled: {body}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn without_a_built_web_app_a_placeholder_page_is_served() {
     let server = TestServer::start().await;
     for path in ["/", "/pair", "/some/app/route"] {
@@ -110,6 +234,24 @@ async fn a_built_web_app_is_served_with_its_own_routes() {
         200,
         "the API still answers"
     );
+    server.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn static_files_cannot_escape_the_web_root_through_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let web = dir.path().join("web");
+    std::fs::create_dir(&web).unwrap();
+    std::fs::write(web.join("index.html"), "app").unwrap();
+    let outside = dir.path().join("secret.txt");
+    std::fs::write(&outside, "secret").unwrap();
+    symlink(&outside, web.join("leak")).unwrap();
+    let server = TestServer::start_with(|config| config.web_dir = web).await;
+    let (status, body) = get(&server.url("/leak")).await;
+    assert_eq!(status, 404, "outside file is never served: {body}");
     server.stop().await;
 }
 
@@ -241,6 +383,34 @@ async fn the_first_request_must_be_auth_login() {
 }
 
 #[tokio::test]
+async fn an_unauthenticated_socket_is_closed_after_ten_seconds() {
+    let server = TestServer::start().await;
+    let mut client = server.connect().await;
+    let frame = tokio::time::timeout(Duration::from_secs(12), client.frame())
+        .await
+        .expect("login timeout closed the socket");
+    assert!(frame.is_none(), "an idle unauthenticated socket is closed");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn unauthenticated_sockets_are_capped_at_sixty_four() {
+    let server = TestServer::start().await;
+    let mut sockets = Vec::new();
+    for _ in 0..64 {
+        sockets.push(server.connect().await);
+    }
+    let url = format!("ws://{}/ws", server.server.address());
+    let refused = tokio_tungstenite::connect_async(url).await.unwrap_err();
+    let tokio_tungstenite::tungstenite::Error::Http(response) = refused else {
+        panic!("expected an HTTP rejection, got {refused:?}");
+    };
+    assert_eq!(response.status(), 429);
+    drop(sockets);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn bad_frames_get_an_error_and_the_socket_stays_usable() {
     let server = TestServer::start().await;
     let mut client = server.client().await;
@@ -283,11 +453,27 @@ async fn every_method_in_the_design_is_implemented() {
             client.ok(method, json!({"token": token})).await;
             continue;
         }
-        if let Err(error) = client.call(method, json!({})).await {
-            assert!(
-                !error.message.contains("unknown method"),
-                "{method} is not implemented"
-            );
+        let expects_success = matches!(method, "devices.list" | "companies.list");
+        match client.call(method, json!({})).await {
+            Ok(_) => assert!(
+                expects_success,
+                "{method} unexpectedly accepts empty params"
+            ),
+            Err(error) => {
+                assert!(
+                    !expects_success,
+                    "{method} should succeed without params: {error:?}"
+                );
+                assert_eq!(
+                    error.code,
+                    zerohead_core::ErrorCode::Invalid,
+                    "{method}: {error:?}"
+                );
+                assert!(
+                    !error.message.contains("unknown method"),
+                    "{method} is not implemented"
+                );
+            }
         }
     }
     assert_eq!(METHODS.len(), 28);
@@ -390,6 +576,34 @@ async fn devices_can_be_listed_and_revoked() {
             .await,
         "not_found"
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_socket_closes_if_its_device_disappears_without_a_revoke_notice() {
+    let server = TestServer::start().await;
+    let token = server.pair("Phone").await;
+    let mut phone = server.connect().await;
+    let device_id = phone.ok("auth.login", json!({"token": token})).await["device"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Delete directly so this connection misses the normal broadcast notification.
+    assert!(
+        server
+            .server
+            .store()
+            .delete_device(&DeviceId::from(device_id))
+            .unwrap()
+    );
+    phone
+        .send_text(r#"{"id":"1","method":"companies.list"}"#)
+        .await;
+    let frame = tokio::time::timeout(Duration::from_secs(2), phone.frame())
+        .await
+        .expect("revoked socket closed promptly");
+    assert!(frame.is_none(), "a revoked device receives no response");
     server.stop().await;
 }
 

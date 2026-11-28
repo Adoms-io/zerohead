@@ -465,7 +465,7 @@ pub struct TasksUpdateParams {
         deserialize_with = "patch",
         skip_serializing_if = "Option::is_none"
     )]
-    #[ts(optional, type = "ProjectId | null")]
+    #[ts(optional)]
     pub project_id: Option<Option<ProjectId>>,
     /// `null` unassigns the task.
     #[serde(
@@ -473,14 +473,14 @@ pub struct TasksUpdateParams {
         deserialize_with = "patch",
         skip_serializing_if = "Option::is_none"
     )]
-    #[ts(optional, type = "AgentId | null")]
+    #[ts(optional)]
     pub assignee_agent_id: Option<Option<AgentId>>,
     #[serde(
         default,
         deserialize_with = "patch",
         skip_serializing_if = "Option::is_none"
     )]
-    #[ts(optional, type = "TaskId | null")]
+    #[ts(optional)]
     pub parent_task_id: Option<Option<TaskId>>,
     /// Replaces the whole list of blockers.
     #[serde(default, skip_serializing_if = "Option::is_none")]

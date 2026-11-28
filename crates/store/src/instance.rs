@@ -140,6 +140,41 @@ impl Store {
         Ok(redeemed == 1)
     }
 
+    /// Redeems a code and creates its device atomically. A storage failure cannot consume a
+    /// code without also creating the corresponding device.
+    pub fn pair_device(&self, code: &str, name: &str) -> Result<Option<(Device, String)>> {
+        let token = secret::new_token();
+        let now = now_ms();
+        let device = Device {
+            id: DeviceId::new(),
+            name: name.to_owned(),
+            created_at: now,
+            last_seen_at: None,
+        };
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let redeemed = tx.execute(
+            "UPDATE pairing_codes SET used_at = ?2
+             WHERE code_hash = ?1 AND used_at IS NULL AND expires_at > ?2",
+            params![secret::hash_pairing_code(code), now],
+        )?;
+        if redeemed != 1 {
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO devices (id, name, token_hash, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![
+                device.id.as_str(),
+                device.name,
+                secret::hash_token(&token),
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Some((device, token)))
+    }
+
     /// Adds a device and returns it with its token. The token is not stored and cannot be read
     /// back.
     pub fn add_device(&self, name: &str) -> Result<(Device, String)> {
@@ -366,6 +401,28 @@ mod tests {
         assert!(
             !store.redeem_pairing_code(&fresh).unwrap(),
             "a code works only once"
+        );
+    }
+
+    #[test]
+    fn pairing_rolls_back_code_redemption_when_device_creation_fails() {
+        let (_dir, store) = store();
+        let code = store.create_pairing_code(Duration::from_secs(600)).unwrap();
+        store
+            .conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_device_insert BEFORE INSERT ON devices
+             BEGIN SELECT RAISE(FAIL, 'injected device insert failure'); END;",
+            )
+            .unwrap();
+        assert!(store.pair_device(&code, "Laptop").is_err());
+        store
+            .conn()
+            .execute_batch("DROP TRIGGER fail_device_insert;")
+            .unwrap();
+        assert!(
+            store.redeem_pairing_code(&code).unwrap(),
+            "the transaction rolled back code redemption"
         );
     }
 

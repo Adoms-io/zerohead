@@ -1680,6 +1680,7 @@ name = "zerohead-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "rusqlite",
  "serde_json",
  "tempfile",
  "thiserror",

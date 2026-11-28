@@ -32,9 +32,15 @@ impl Engine {
     /// One scheduler pass: creates heartbeat wakeups that are due, then starts a run for each
     /// active agent that has a pending wakeup and no run, up to the concurrent-run limit.
     pub async fn tick(&self) -> Result<()> {
+        self.tick_at(now_ms()).await
+    }
+
+    /// Deterministic scheduler pass used by tests and administrative tooling that advances a
+    /// virtual clock. Production callers should use [`Engine::tick`].
+    pub async fn tick_at(&self, now: i64) -> Result<()> {
         let _one_at_a_time = self.inner.tick_lock.lock().await;
         let engine = self.clone();
-        let planned = tokio::task::spawn_blocking(move || engine.plan())
+        let planned = tokio::task::spawn_blocking(move || engine.plan(now))
             .await
             .map_err(|error| EngineError::Internal(error.to_string()))??;
         for run in planned {
@@ -57,7 +63,7 @@ impl Engine {
         Ok(())
     }
 
-    fn plan(&self) -> Result<Vec<Planned>> {
+    fn plan(&self, now: i64) -> Result<Vec<Planned>> {
         let active = lock(&self.inner.active).len();
         let mut free = self.inner.config.max_runs.saturating_sub(active);
         let mut planned = Vec::new();
@@ -66,7 +72,7 @@ impl Engine {
                 break;
             }
             let db = self.inner.store.company(&company.id)?;
-            self.plan_company(&company.id, &db, &mut free, &mut planned)?;
+            self.plan_company(&company.id, &db, now, &mut free, &mut planned)?;
         }
         Ok(planned)
     }
@@ -75,15 +81,51 @@ impl Engine {
         &self,
         company_id: &CompanyId,
         db: &CompanyDb,
+        now: i64,
         free: &mut usize,
         planned: &mut Vec<Planned>,
     ) -> Result<()> {
-        let now = now_ms();
         let mut agents: HashMap<AgentId, Agent> = HashMap::new();
-        for agent in db.list_agents()? {
+        for mut agent in db.list_agents()? {
+            let limit = i64::from(self.inner.config.runs_per_hour);
+            let run_count = db.count_runs_since(&agent.id, now - HOUR_MS)?;
+            if run_count >= limit {
+                let oldest = db
+                    .oldest_run_since(&agent.id, now - HOUR_MS)?
+                    .unwrap_or(now);
+                let until = oldest + HOUR_MS;
+                if agent.limited_until != Some(until) {
+                    agent = db.set_agent_limited_until(&agent.id, Some(until))?;
+                    db.add_activity(
+                        &Actor::System,
+                        "agent.rate_limited",
+                        "agent",
+                        agent.id.as_str(),
+                        json!({"runs_per_hour": limit, "limited_until": until}),
+                    )?;
+                    self.publish(
+                        company_id,
+                        Event::AgentUpdated {
+                            agent: agent.clone(),
+                        },
+                    );
+                }
+            } else if agent.limited_until.is_some() {
+                agent = db.set_agent_limited_until(&agent.id, None)?;
+                self.publish(
+                    company_id,
+                    Event::AgentUpdated {
+                        agent: agent.clone(),
+                    },
+                );
+            }
             // Never during a run: a run longer than the interval must not queue the next one.
-            if heartbeat_due(&agent, db.last_run_at(&agent.id)?, now)
-                && !db.has_active_run(&agent.id)?
+            if heartbeat_due(
+                &agent,
+                db.last_run_at(&agent.id)?,
+                db.heartbeat_set_at(&agent.id)?,
+                now,
+            ) && !db.has_active_run(&agent.id)?
             {
                 db.add_wakeup(&agent.id, None, WakeReason::Schedule)?;
             }
@@ -96,15 +138,29 @@ impl Engine {
                 break;
             }
             let Some(agent) = agents.get(&wakeup.agent_id).cloned() else {
+                db.drop_wakeup(&wakeup.id)?;
                 continue;
             };
-            if agent.status != AgentStatus::Active || db.has_active_run(&agent.id)? {
-                continue;
-            }
             let task = match &wakeup.task_id {
-                Some(task_id) => Some(db.get_task(task_id)?),
+                Some(task_id) => match db.get_task(task_id) {
+                    Ok(task) => Some(task),
+                    Err(zerohead_store::StoreError::NotFound(_)) => {
+                        db.drop_wakeup(&wakeup.id)?;
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                },
                 None => None,
             };
+            if task.as_ref().is_some_and(|task| {
+                matches!(
+                    task.status,
+                    zerohead_core::TaskStatus::Done | zerohead_core::TaskStatus::Cancelled
+                )
+            }) {
+                db.drop_wakeup(&wakeup.id)?;
+                continue;
+            }
             if let Some(task) = &task
                 && task.assignee_agent_id.as_ref() != Some(&agent.id)
             {
@@ -112,24 +168,10 @@ impl Engine {
                 db.drop_wakeup(&wakeup.id)?;
                 continue;
             }
-            let limit = i64::from(self.inner.config.runs_per_hour);
-            if db.count_runs_since(&agent.id, now - HOUR_MS)? >= limit {
-                let paused = db.set_agent_status(&agent.id, AgentStatus::Paused)?;
-                db.add_activity(
-                    &Actor::System,
-                    "agent.paused",
-                    "agent",
-                    agent.id.as_str(),
-                    json!({"reason": "run_cap", "runs_per_hour": limit}),
-                )?;
-                tracing::warn!(agent = %agent.id, "agent paused: too many runs in an hour");
-                self.publish(
-                    company_id,
-                    Event::AgentUpdated {
-                        agent: paused.clone(),
-                    },
-                );
-                agents.insert(paused.id.clone(), paused);
+            if agent.status != AgentStatus::Active || db.has_active_run(&agent.id)? {
+                continue;
+            }
+            if agent.limited_until.is_some_and(|until| now < until) {
                 continue;
             }
             // Checks the task out. `None` means another run still holds it: try again later.
@@ -224,8 +266,24 @@ impl Engine {
         );
         let started = match cwd {
             Ok(cwd) => {
-                self.start_adapter(&context.run_id, &agent, cwd, prompt, token)
-                    .await
+                let engine = self.clone();
+                let run_id = context.run_id.clone();
+                let start = tokio::spawn(async move {
+                    engine
+                        .start_adapter(&run_id, &agent, cwd, prompt, token)
+                        .await
+                })
+                .await;
+                match start {
+                    Ok(result) => result,
+                    Err(error) => {
+                        // A panicking adapter may have partially started work. Revoke the token
+                        // and run the normal durable failure path; the run's cancel handle is
+                        // also signalled below before the pump records completion.
+                        cancel.cancel();
+                        Err(format!("adapter panicked while starting: {error}"))
+                    }
+                }
             }
             Err(error) => Err(error),
         };
@@ -285,14 +343,33 @@ impl Engine {
 
     /// Runs on a blocking thread for the life of the run.
     fn pump(&self, context: &RunContext, events: Receiver<RunEvent>) {
-        let Ok(db) = self.inner.store.company(&context.company_id) else {
-            lock(&self.inner.active).remove(&context.run_id);
-            return;
+        let db = match self.inner.store.company(&context.company_id) {
+            Ok(db) => db,
+            Err(error) => {
+                if let Some(active) = lock(&self.inner.active).remove(&context.run_id) {
+                    active.cancel.cancel();
+                }
+                tracing::error!(run = %context.run_id, %error, "could not reopen company database to finish run");
+                return;
+            }
         };
-        let outcome = match self.pump_events(context, &db, events) {
-            Ok(finish) => self.finish(context, &db, finish),
-            // Dropping `events` above has already told the adapter to kill the process.
-            Err(error) => self.finish(context, &db, failed(error.to_string())),
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            match self.pump_events(context, &db, events) {
+                Ok(finish) => self.finish(context, &db, finish),
+                // Dropping `events` above has already told the adapter to kill the process.
+                Err(error) => self.finish(context, &db, failed(error.to_string())),
+            }
+        }));
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                // The ActiveRun remains installed until finish removes it, so cancellation kills
+                // the adapter tree and revokes the run token before recording the panic.
+                if let Some(active) = lock(&self.inner.active).get(&context.run_id) {
+                    active.cancel.cancel();
+                }
+                self.finish(context, &db, failed("run event pump panicked".into()))
+            }
         };
         if let Err(error) = outcome {
             tracing::error!(run = %context.run_id, %error, "could not finish run");
@@ -413,11 +490,13 @@ fn failed(error: String) -> RunFinish {
 
 /// Whether an active agent's heartbeat interval has passed since its last run ended (or since it
 /// was created).
-fn heartbeat_due(agent: &Agent, last_run_at: Option<i64>, now: i64) -> bool {
+fn heartbeat_due(agent: &Agent, last_run_at: Option<i64>, heartbeat_set_at: i64, now: i64) -> bool {
     let Some(interval_s) = agent.heartbeat_interval_s else {
         return false;
     };
-    let since = last_run_at.unwrap_or(agent.created_at);
+    let since = last_run_at
+        .unwrap_or(agent.created_at)
+        .max(heartbeat_set_at);
     agent.status == AgentStatus::Active && now - since >= interval_s * 1000
 }
 
@@ -437,30 +516,31 @@ mod tests {
             adapter_config: json!({}),
             status: AgentStatus::Active,
             heartbeat_interval_s: None,
+            limited_until: None,
             instructions: String::new(),
             created_at: 1_000_000,
             updated_at: 1_000_000,
         };
         assert!(
-            !heartbeat_due(&agent, None, i64::MAX),
+            !heartbeat_due(&agent, None, 1_000_000, i64::MAX),
             "no interval, no heartbeat"
         );
 
         agent.heartbeat_interval_s = Some(60);
         assert!(
-            !heartbeat_due(&agent, None, 1_059_999),
+            !heartbeat_due(&agent, None, 1_000_000, 1_059_999),
             "counted from creation"
         );
-        assert!(heartbeat_due(&agent, None, 1_060_000));
+        assert!(heartbeat_due(&agent, None, 1_000_000, 1_060_000));
         assert!(
-            !heartbeat_due(&agent, Some(2_000_000), 2_059_999),
+            !heartbeat_due(&agent, Some(2_000_000), 1_000_000, 2_059_999),
             "counted from the last run"
         );
-        assert!(heartbeat_due(&agent, Some(2_000_000), 2_060_000));
+        assert!(heartbeat_due(&agent, Some(2_000_000), 1_000_000, 2_060_000));
 
         agent.status = AgentStatus::Paused;
         assert!(
-            !heartbeat_due(&agent, None, i64::MAX),
+            !heartbeat_due(&agent, None, 1_000_000, i64::MAX),
             "paused agents have no heartbeat"
         );
     }

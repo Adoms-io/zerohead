@@ -86,6 +86,7 @@ pub enum WakeReason {
     Schedule,
     Manual,
     Approval,
+    Reopened,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -202,6 +203,8 @@ pub struct Agent {
     pub status: AgentStatus,
     /// `null` means the agent only runs when woken.
     pub heartbeat_interval_s: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limited_until: Option<i64>,
     pub instructions: String,
     pub created_at: i64,
     pub updated_at: i64,

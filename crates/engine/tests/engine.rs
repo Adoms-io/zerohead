@@ -5,11 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use rusqlite::Connection;
 use serde_json::json;
 use tokio::sync::mpsc;
 use zerohead_core::{
     Actor, AdapterKind, Agent, AgentStatus, Company, Event, Run, RunEvent, RunId, RunOutcome,
-    RunStatus, Task, TaskId, TaskKind, TaskPriority, TaskStatus, WakeReason,
+    RunStatus, Task, TaskId, TaskKind, TaskPriority, TaskStatus, WakeReason, WakeupStatus,
 };
 use zerohead_engine::{Engine, EngineConfig, EngineError, Published};
 use zerohead_runner::{AgentAdapter, CancelHandle, RunHandle, RunSpec, RunnerError};
@@ -35,6 +36,32 @@ struct Stub {
     specs: Mutex<Vec<RunSpec>>,
     /// Called during each run, standing in for what the agent does through its tools.
     during_run: Mutex<Option<Hook>>,
+}
+
+struct PanicAdapter {
+    on_start: bool,
+}
+
+#[async_trait]
+impl AgentAdapter for PanicAdapter {
+    fn kind(&self) -> AdapterKind {
+        AdapterKind::ClaudeCode
+    }
+
+    async fn start(&self, _spec: RunSpec) -> Result<RunHandle, RunnerError> {
+        if self.on_start {
+            panic!("injected adapter start panic");
+        }
+        let (sender, events) = mpsc::channel(4);
+        tokio::spawn(async move {
+            sender.send(RunEvent::Started { pid: 1 }).await.unwrap();
+            panic!("injected adapter stream panic");
+        });
+        Ok(RunHandle {
+            events,
+            cancel: CancelHandle::new(),
+        })
+    }
 }
 
 #[async_trait]
@@ -478,6 +505,59 @@ async fn comments_wake_the_assignee_unless_it_or_zerohead_wrote_them() {
 }
 
 #[tokio::test]
+async fn comments_on_done_or_cancelled_tasks_do_not_wake_the_assignee() {
+    for status in [TaskStatus::Done, TaskStatus::Cancelled] {
+        let h = harness(Mode::Succeed);
+        let agent = h.agent("Ada");
+        let task = h.task("Closed", Some(&agent));
+        h.run_once().await;
+        h.update(
+            &Actor::User,
+            &task,
+            TaskPatch {
+                status: Some(status),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        h.comment(&Actor::User, &task, "This is only a note.");
+        assert!(
+            h.pending().is_empty(),
+            "{status:?} tasks do not produce wakeups"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reopening_a_closed_task_wakes_its_assignee() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let task = h.task("Reopen me", Some(&agent));
+    h.run_once().await;
+    h.update(
+        &Actor::User,
+        &task,
+        TaskPatch {
+            status: Some(TaskStatus::Done),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    h.comment(&Actor::User, &task, "Closed tasks stay closed.");
+    assert!(h.pending().is_empty());
+    h.update(
+        &Actor::User,
+        &task,
+        TaskPatch {
+            status: Some(TaskStatus::Todo),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(h.pending(), [(Some(task.id), WakeReason::Reopened)]);
+}
+
+#[tokio::test]
 async fn assignment_wakes_the_new_assignee_unless_it_assigned_itself() {
     let h = harness(Mode::Succeed);
     let (ada, bob) = (h.agent("Ada"), h.agent("Bob"));
@@ -545,7 +625,7 @@ async fn a_failed_run_leaves_a_system_comment_and_is_not_retried() {
 }
 
 #[tokio::test]
-async fn the_thirteenth_run_in_an_hour_pauses_the_agent() {
+async fn the_thirteenth_run_is_delayed_until_the_oldest_run_leaves_the_window() {
     let h = harness(Mode::Succeed);
     let agent = h.agent("Ada");
     for _ in 0..12 {
@@ -560,38 +640,71 @@ async fn the_thirteenth_run_in_an_hour_pauses_the_agent() {
 
     let mut events = h.engine.subscribe();
     h.engine.run_now(&h.company.id, &agent.id, None).unwrap();
-    h.run_once().await;
+    let now = zerohead_core::now_ms();
+    h.engine.tick_at(now).await.unwrap();
+    h.engine.idle().await;
 
     assert_eq!(h.runs().len(), 12, "the thirteenth run does not start");
+    let limited = h.db.get_agent(&agent.id).unwrap();
+    assert_eq!(limited.status, AgentStatus::Active);
+    let oldest = h.runs()[0].created_at;
+    let until = oldest + 60 * 60 * 1000;
+    assert_eq!(limited.limited_until, Some(until));
+    let activities = h.db.list_activity(500).unwrap();
     assert_eq!(
-        h.db.get_agent(&agent.id).unwrap().status,
-        AgentStatus::Paused
+        activities
+            .iter()
+            .filter(|entry| entry.action == "agent.rate_limited")
+            .count(),
+        1
     );
-    let activity = h.db.list_activity(1).unwrap().remove(0);
-    assert_eq!(
-        (activity.actor, activity.action.as_str()),
-        (Actor::System, "agent.paused")
-    );
+    let activity = activities
+        .iter()
+        .find(|entry| entry.action == "agent.rate_limited")
+        .unwrap();
+    assert_eq!(activity.actor, Actor::System);
     assert_eq!(activity.entity_id, agent.id.to_string());
     assert_eq!(
         activity.details,
-        json!({"reason": "run_cap", "runs_per_hour": 12})
+        json!({"runs_per_hour": 12, "limited_until": until})
     );
     let seen = drain(&mut events);
     assert!(
-        matches!(&seen[..], [Event::AgentUpdated { agent }] if agent.status == AgentStatus::Paused),
+        matches!(&seen[..], [Event::AgentUpdated { agent }] if agent.limited_until == Some(until)),
         "{seen:?}"
     );
     assert_eq!(
         h.pending().len(),
         1,
-        "the wakeup waits for the agent to be resumed"
+        "the wakeup stays pending while the limit is active"
     );
 
-    h.run_once().await;
-    assert_eq!(h.runs().len(), 12, "a paused agent does not run");
-    let run_paused = h.engine.run_now(&h.company.id, &agent.id, None);
-    assert!(matches!(run_paused, Err(EngineError::Conflict(_))));
+    h.engine.tick_at(now + 1).await.unwrap();
+    assert!(
+        drain(&mut events).is_empty(),
+        "a tick does not repeat the transition event"
+    );
+    assert_eq!(
+        h.db.list_activity(500)
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.action == "agent.rate_limited")
+            .count(),
+        1
+    );
+    assert_eq!(h.runs().len(), 12);
+
+    h.engine.tick_at(until + 1).await.unwrap();
+    h.engine.idle().await;
+    assert_eq!(
+        h.runs().len(),
+        13,
+        "the pending wakeup runs when the rolling window frees"
+    );
+    assert_eq!(
+        h.db.get_agent(&agent.id).unwrap().status,
+        AgentStatus::Active
+    );
 }
 
 #[tokio::test]
@@ -686,6 +799,76 @@ async fn a_task_held_by_another_run_waits_for_it() {
 }
 
 #[tokio::test]
+async fn a_pending_wakeup_for_a_closed_task_is_dropped_without_a_run() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let task = h.task("Closed before scheduling", Some(&agent));
+    h.update(
+        &Actor::User,
+        &task,
+        TaskPatch {
+            status: Some(TaskStatus::Cancelled),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    h.engine.tick().await.unwrap();
+    h.engine.idle().await;
+    assert!(h.runs().is_empty());
+    assert!(h.pending().is_empty());
+}
+
+#[tokio::test]
+async fn wakeups_for_missing_agents_or_tasks_are_dropped_without_a_run() {
+    let h = harness(Mode::Succeed);
+    let agent = h.agent("Ada");
+    let task = h.task("Deleted before it could run", Some(&agent));
+    let orphaned_agent = h.agent("Deleted employee");
+    assert!(
+        h.db.add_wakeup(&orphaned_agent.id, None, WakeReason::Manual)
+            .unwrap()
+    );
+    let pending = h.db.pending_wakeups().unwrap();
+    let task_wakeup = pending
+        .iter()
+        .find(|wakeup| wakeup.task_id.as_ref() == Some(&task.id))
+        .unwrap()
+        .id
+        .clone();
+    let agent_wakeup = pending
+        .iter()
+        .find(|wakeup| wakeup.agent_id == orphaned_agent.id)
+        .unwrap()
+        .id
+        .clone();
+
+    // Simulate out-of-band database damage. Normal store operations enforce these foreign keys.
+    let path = h.store.company_dir(&h.company.id).join("company.sqlite");
+    let conn = Connection::open(path).unwrap();
+    conn.pragma_update(None, "foreign_keys", false).unwrap();
+    conn.execute("DELETE FROM tasks WHERE id = ?1", [task.id.as_str()])
+        .unwrap();
+    conn.execute(
+        "DELETE FROM agents WHERE id = ?1",
+        [orphaned_agent.id.as_str()],
+    )
+    .unwrap();
+    drop(conn);
+
+    h.engine.tick_at(zerohead_core::now_ms()).await.unwrap();
+    h.engine.idle().await;
+    assert!(h.runs().is_empty(), "neither stale wakeup starts a run");
+    assert_eq!(
+        h.db.get_wakeup(&task_wakeup).unwrap().status,
+        WakeupStatus::Done
+    );
+    assert_eq!(
+        h.db.get_wakeup(&agent_wakeup).unwrap().status,
+        WakeupStatus::Done
+    );
+}
+
+#[tokio::test]
 async fn a_run_can_be_cancelled_and_its_token_dies_with_it() {
     let h = harness(Mode::Hold);
     let agent = h.agent("Ada");
@@ -756,6 +939,39 @@ async fn an_unsupported_adapter_fails_the_run_with_a_clear_error() {
     let log = h.engine.read_run_log(&h.company.id, &run.id, 0).unwrap();
     assert_eq!(log.len(), 1, "the failure is in the run log too");
     assert!(h.engine.run_for_token("anything").is_none());
+}
+
+#[tokio::test]
+async fn adapter_panics_fail_the_run_and_release_its_checkout() {
+    for on_start in [true, false] {
+        let h = harness_with(Mode::Succeed, |config| {
+            let adapter = Arc::new(PanicAdapter { on_start });
+            config.adapters = Arc::new(move |_| Ok(adapter.clone() as Arc<dyn AgentAdapter>));
+        });
+        let agent = h.agent("Ada");
+        let task = h.task("Panic safely", Some(&agent));
+        h.run_once().await;
+        let runs = h.runs();
+        assert_eq!(runs.len(), 1, "a panic never starts a retry");
+        assert_eq!(runs[0].status, RunStatus::Failed);
+        let error = runs[0].error.as_deref().unwrap();
+        if on_start {
+            assert!(error.contains("panicked"), "{error}");
+        } else {
+            assert!(error.contains("without reporting a result"), "{error}");
+        }
+        assert_eq!(h.db.get_task(&task.id).unwrap().checkout_run_id, None);
+        assert!(h.pending().is_empty());
+        let other = h.agent("Grace");
+        h.task("The scheduler still moves on", Some(&other));
+        h.run_once().await;
+        assert_eq!(
+            h.runs().len(),
+            2,
+            "one adapter panic does not stop later runs"
+        );
+        assert!(h.runs().iter().all(|run| run.status == RunStatus::Failed));
+    }
 }
 
 #[tokio::test]
@@ -864,6 +1080,30 @@ async fn a_heartbeat_wakes_an_agent_once_its_interval_has_passed() {
     );
     assert!(!h.db.has_active_run(&hourly.id).unwrap());
     assert!(h.pending().is_empty());
+}
+
+#[tokio::test]
+async fn enabling_a_heartbeat_starts_its_interval_at_the_change() {
+    let h = harness(Mode::Succeed);
+    let created = h.agent("Ada");
+    let mut agent = h.db.get_agent(&created.id).unwrap();
+    agent.heartbeat_interval_s = Some(60);
+    h.db.save_agent(&agent).unwrap();
+    let changed_at = h.db.heartbeat_set_at(&agent.id).unwrap();
+
+    h.engine.tick_at(changed_at + 59_999).await.unwrap();
+    assert!(
+        h.pending().is_empty(),
+        "enabling the interval does not fire it immediately"
+    );
+
+    h.engine.tick_at(changed_at + 60_000).await.unwrap();
+    h.engine.idle().await;
+    assert_eq!(
+        h.runs().len(),
+        1,
+        "the heartbeat fires after the full interval"
+    );
 }
 
 #[tokio::test]

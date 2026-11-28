@@ -2,10 +2,13 @@
 //! companies a connection subscribed to.
 
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::response::Response;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::broadcast::error::RecvError;
@@ -18,8 +21,49 @@ use zerohead_engine::Published;
 use crate::AppState;
 use crate::rpc::{self, Failure, params};
 
+const MAX_UNAUTHENTICATED: usize = 64;
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub(crate) async fn upgrade(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
-    upgrade.on_upgrade(move |socket| serve(socket, state))
+    let reserved =
+        state
+            .unauthenticated_sockets
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_UNAUTHENTICATED).then_some(count + 1)
+            });
+    if reserved.is_err() {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    let guard = UnauthenticatedSocket {
+        state: state.clone(),
+        active: true,
+    };
+    upgrade
+        .max_message_size(2 * 1024 * 1024)
+        .max_frame_size(2 * 1024 * 1024)
+        .on_upgrade(move |socket| serve(socket, state, guard))
+}
+
+struct UnauthenticatedSocket {
+    state: AppState,
+    active: bool,
+}
+
+impl UnauthenticatedSocket {
+    fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            self.state
+                .unauthenticated_sockets
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for UnauthenticatedSocket {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// One connection's state.
@@ -40,16 +84,33 @@ impl Session {
     }
 }
 
-async fn serve(mut socket: WebSocket, state: AppState) {
+async fn serve(mut socket: WebSocket, state: AppState, mut unauthenticated: UnauthenticatedSocket) {
     let mut events = state.engine.subscribe();
     let mut revoked = state.revoked.subscribe();
     let mut session = Session::default();
+    let login_deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
+    let login_timeout = tokio::time::sleep_until(login_deadline);
+    tokio::pin!(login_timeout);
     loop {
         tokio::select! {
+            () = &mut login_timeout, if unauthenticated.active => break,
             message = socket.recv() => {
                 let Some(Ok(message)) = message else { break };
                 let Message::Text(text) = message else { continue };
+                if let Some(device) = &session.device
+                    && !device_exists(&state, device).await
+                {
+                    break;
+                }
                 let response = respond(&state, &mut session, text.as_str()).await;
+                if session.device.is_some() {
+                    unauthenticated.release();
+                }
+                if let Some(device) = &session.device
+                    && !device_exists(&state, device).await
+                {
+                    break;
+                }
                 if send(&mut socket, &response).await.is_err() {
                     break;
                 }
@@ -58,6 +119,11 @@ async fn serve(mut socket: WebSocket, state: AppState) {
                 Ok(published) => {
                     if !session.wants(&published) {
                         continue;
+                    }
+                    if let Some(device) = &session.device
+                        && !device_exists(&state, device).await
+                    {
+                        break;
                     }
                     session.seq += 1;
                     let frame = EventFrame {
@@ -73,14 +139,28 @@ async fn serve(mut socket: WebSocket, state: AppState) {
                 // reconnect and load fresh state.
                 Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => break,
             },
-            Ok(device) = revoked.recv() => {
-                if session.device == Some(device) {
-                    break;
-                }
-            }
+            device = revoked.recv() => match device {
+                Ok(device) if session.device.as_ref() == Some(&device) => break,
+                Ok(_) => {},
+                error if revoke_error_requires_close(&error) => break,
+                Err(_) => {},
+            },
             () = state.shutdown.cancelled() => break,
         }
     }
+}
+
+fn revoke_error_requires_close(error: &Result<DeviceId, RecvError>) -> bool {
+    matches!(error, Err(RecvError::Lagged(_)) | Err(RecvError::Closed))
+}
+
+async fn device_exists(state: &AppState, device: &DeviceId) -> bool {
+    let store = state.store.clone();
+    let device = device.clone();
+    matches!(
+        tokio::task::spawn_blocking(move || store.device_exists(&device)).await,
+        Ok(Ok(true))
+    )
 }
 
 async fn send(socket: &mut WebSocket, message: &impl Serialize) -> Result<(), ()> {
@@ -173,5 +253,17 @@ async fn blocking<T: Send + 'static>(
             tracing::error!(%error, "a request handler panicked");
             Err(RpcError::internal("internal error").into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lagged_or_closed_revoke_notifications_close_the_socket() {
+        assert!(revoke_error_requires_close(&Err(RecvError::Lagged(1))));
+        assert!(revoke_error_requires_close(&Err(RecvError::Closed)));
+        assert!(!revoke_error_requires_close(&Ok(DeviceId::from("other"))));
     }
 }

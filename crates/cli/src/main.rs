@@ -46,9 +46,18 @@ enum Command {
         /// How many agent runs may be active at once.
         #[arg(long, env = "ZEROHEAD_MAX_RUNS", default_value_t = 2)]
         max_runs: usize,
+        /// Maximum run starts per agent in a rolling hour.
+        #[arg(long, env = "ZEROHEAD_RUNS_PER_HOUR", default_value_t = 12)]
+        runs_per_hour: u32,
+        /// Maximum duration of one agent run, in seconds.
+        #[arg(long, env = "ZEROHEAD_RUN_TIMEOUT_S", default_value_t = 1800)]
+        run_timeout_s: u64,
         /// The built web app. A placeholder page is served when the folder is missing.
         #[arg(long, env = "ZEROHEAD_WEB_DIR", default_value = "web/dist")]
         web_dir: PathBuf,
+        /// Additional Host and Origin names accepted by the server, comma-separated.
+        #[arg(long, env = "ZEROHEAD_ALLOWED_HOSTS", value_delimiter = ',')]
+        allowed_hosts: Vec<String>,
     },
     /// Print a one-time pairing code and the pairing URL.
     Pair,
@@ -69,16 +78,22 @@ fn main() -> Result<()> {
         Command::Serve {
             tick_ms,
             max_runs,
+            runs_per_hour,
+            run_timeout_s,
             web_dir,
+            allowed_hosts,
         } => {
             let config = Config {
                 home,
                 bind: cli.bind,
                 port: cli.port,
                 web_dir,
+                allowed_hosts,
                 engine: EngineConfig {
                     tick: Duration::from_millis(tick_ms.max(1)),
                     max_runs,
+                    runs_per_hour,
+                    run_timeout: Duration::from_secs(run_timeout_s.max(1)),
                     ..EngineConfig::default()
                 },
             };
@@ -97,6 +112,11 @@ async fn serve(config: Config) -> Result<()> {
     let server = Server::start(config).await?;
     let address = server.local_address();
     println!("zerohead is listening on http://{address}");
+    if !server.address().ip().is_loopback() {
+        eprintln!(
+            "WARNING: zerohead is reachable from the network. Add the host name or address you will use to ZEROHEAD_ALLOWED_HOSTS."
+        );
+    }
     println!("Data directory: {}", home.display());
     if server.store().list_devices()?.is_empty() {
         println!("No device is paired yet.");
