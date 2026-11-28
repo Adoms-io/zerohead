@@ -65,6 +65,7 @@ Rather than building another LLM wrapper or general chatbot, Paperclip provides 
 |---|---|
 | [01 — Clean-Room Build Roadmap](plan/01-clean-room-build-roadmap.md) | 6-phase implementation roadmap from Day-1 MVP (single-user control plane + 2 adapters + budgets + approvals) through Runner, Sandboxes, MCP Governance, Channels, and Plugins — with milestones, architectural invariants, and real upstream failure modes to avoid from day one. |
 | [02 — Twist & Differentiation Guide](plan/02-twist-and-differentiation-guide.md) | Where Paperclip's accidental complexity lives, what to simplify (cut ~70% complexity while keeping ~95% value), clean architectural seams where you can plug in your own twist, and strategic differentiation axes. |
+| [03 — Delivery Architecture](plan/03-delivery-architecture.md) | zerohead's own delivery decisions: a native Rust server on Windows, macOS and Linux, PWA clients, per-project execution environments (this PC, WSL, SSH, cloud sandbox), Web Push, account-based remote access through our own relay (zerohead Connect), and the cloud product. |
 
 ---
 

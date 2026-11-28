@@ -37,13 +37,21 @@ Next: Phase 1 control-plane MVP from `plan/01-clean-room-build-roadmap.md`.
 | `docs/01`–`docs/11` | Feature-by-feature specs (architecture, data model, orchestration, runner, sandboxes, MCP, skills, security, API) |
 | `plan/01-clean-room-build-roadmap.md` | 6-phase build roadmap with milestones and exit criteria |
 | `plan/02-twist-and-differentiation-guide.md` | What to simplify or skip, and where zerohead can differ |
+| `plan/03-delivery-architecture.md` | How zerohead is installed, run and reached; wins over `plan/01` on stack, packaging and layout |
 
 ## Planned stack (not yet built)
 
-TypeScript monorepo: `packages/{shared,db,core,adapters,runner}` and
-`apps/{server,web,cli}`. PostgreSQL + Drizzle, Zod schemas shared across API,
-UI, and CLI, React 19 + Vite + Tailwind v4 for the web UI. See the roadmap for
-details. Replace this section with real commands once code lands.
+- **Server:** one Rust binary, built natively for Windows, macOS and Linux,
+  running as a per-user background service. No WSL requirement.
+- **Web UI:** React 19 + Vite + Tailwind v4, served by the server and
+  installable as a PWA. No desktop app for now.
+- **Connect service:** hosted accounts (Better Auth) and our own relay, in
+  TypeScript. Each computer keeps one outbound WebSocket to the relay, and
+  traffic is end-to-end encrypted. No Cloudflare Tunnels. Hosting is still open.
+- **Still open:** database (embedded Postgres or SQLite) and how API types are
+  shared with the web UI. See `plan/03` for these and the other open questions.
+
+Replace this section with real commands once code lands.
 
 ## Rules
 
@@ -55,4 +63,6 @@ details. Replace this section with real commands once code lands.
 - **License:** MIT (`LICENSE`). The GitHub repo is private for now but is
   meant to be cloned and forked later, so don't commit secrets, personal data,
   or anything that can't be released under MIT.
+- **Cross-platform from day one:** CI runs on Windows, macOS and Linux. Keep
+  OS-specific code in the runner's platform module (see `plan/03`).
 - Never commit `.env` files or credentials.
