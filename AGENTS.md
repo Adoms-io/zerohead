@@ -54,8 +54,10 @@ Next: Phase 1 control-plane MVP from `plan/01-clean-room-build-roadmap.md`.
   Workers (D1 for accounts, Durable Objects for the relay).
 - **Database:** SQLite everywhere; the cloud runs one server per customer.
 - **First agents:** Claude Code, Codex, OpenCode, and HTTP/script agents.
-- **Still open:** how API types are shared with the web UI. See `plan/03` for
-  this and the other open questions.
+- **First connectors:** GitHub, a generic MCP gateway, Slack, Google Workspace.
+- **API types:** Rust types are the source of truth; the web app's TypeScript
+  types are generated from them (e.g. ts-rs or specta).
+- **Still open:** paid tiers and domain names. See `plan/03`.
 
 Replace this section with real commands once code lands.
 
@@ -71,4 +73,6 @@ Replace this section with real commands once code lands.
   or anything that can't be released under MIT.
 - **Cross-platform from day one:** CI runs on Windows, macOS and Linux. Keep
   OS-specific code in the runner's platform module (see `plan/03`).
+- **Git workflow:** every change, docs included, goes on its own branch with a
+  pull request for the owner to review and merge. Never push to `main`.
 - Never commit `.env` files or credentials.

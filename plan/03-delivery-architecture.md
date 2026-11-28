@@ -13,7 +13,7 @@ How zerohead is installed, run and reached on every desktop OS, on phones, and i
 | How it runs | A per-user background service that starts at login. No admin rights, no reboot. |
 | Database | SQLite everywhere. The cloud runs one server per customer, each with its own SQLite file, so there is one engine to build and test. |
 | Clients | The web app, installable as a PWA. The server serves it on localhost; a hosted copy at `app.<domain>` is used for remote access. No desktop app for now. |
-| Remote access | zerohead Connect: sign in with a zerohead account on the computer and on the phone, with nothing else to set up. Free tier: 1 computer and 1 phone per account. |
+| Remote access | zerohead Connect: sign in with a zerohead account on the computer and on the phone, with nothing else to set up. Free tier: 1 computer and 1 other device per account. |
 | Connect transport | Our own relay. Each computer keeps one outbound WebSocket to it, and all traffic is end-to-end encrypted between the phone and the computer. No Cloudflare Tunnels. |
 | Connect hosting | Cloudflare Workers: D1 for the Better Auth accounts, Durable Objects for the relay. |
 | Accounts | Better Auth, in the hosted Connect service. The cloud product uses the same accounts. |
@@ -21,7 +21,9 @@ How zerohead is installed, run and reached on every desktop OS, on phones, and i
 | Where agents run | Chosen per project: this PC, a WSL distro, an SSH machine, or a cloud sandbox. WSL is optional. |
 | Notifications | Standard Web Push. |
 | Cloud product | The same server binary on Linux, one instance per customer, with accounts and billing in the Connect service. |
+| API types | Rust types are the source of truth. A build step generates the TypeScript types the web app uses (e.g. with ts-rs or specta). |
 | Testing | CI on Windows, macOS and Linux from the first commit. |
+| Licence | MIT for everything in this repo, the Connect service included. |
 
 ## Why the server does not live in WSL
 
@@ -166,12 +168,12 @@ T3 gives each computer its own Cloudflare Tunnel, and its relay only handles log
 | Who can read traffic | Cloudflare, because TLS ends at its edge | Only the phone and the computer |
 | Any HTTP service on the computer | Works through the tunnel (previews, downloads) | Needs HTTP forwarding over the socket |
 
-We chose the relay for fewer moving parts, no per-tunnel price, and end-to-end encryption. With 1 computer and 1 phone per free account, its traffic stays small. If HTTP forwarding for previews turns out to be too much work, tunnels can still be added later as a second transport for previews only.
+We chose the relay for fewer moving parts, no per-tunnel price, and end-to-end encryption. With 1 computer and 1 other device per free account, its traffic stays small. If HTTP forwarding for previews turns out to be too much work, tunnels can still be added later as a second transport for previews only.
 
 ### Free tier and limits
 
-- **Free:** 1 computer and 1 phone per account, enforced by the account service. Opening the app on the computer itself (localhost) doesn't count.
-- **Paid:** more computers and devices; tiers still open.
+- **Free:** 1 computer and 1 other device of any kind (a phone, a tablet, or a browser on another computer) per account, enforced by the account service. Opening the app on the computer itself (localhost) doesn't count.
+- **Paid:** more computers and devices. Prices and limits will be set once the free tier is in use.
 
 ### Version skew
 
@@ -193,11 +195,8 @@ connect/    Connect service: Better Auth accounts and the relay (TypeScript on C
 
 ## Open questions
 
-- **Free tier:** does a second desktop's browser count as the "phone"?
-- **Paid tiers:** how many computers and devices each allows.
-- **Shared types:** how to share API types between the Rust server and the TypeScript web app (OpenAPI, or generated TS types).
-- **Licence:** MIT lets anyone sell hosted zerohead; AGPL would make hosted forks publish their changes.
-- **Domains:** the product domain, `app.<domain>`, and the relay's address.
+- **Paid tiers:** prices and limits, once the free tier is in use.
+- **Domains:** none bought yet, so the docs use `<domain>` placeholders. Needed: the product domain, `app.<domain>`, and the relay's address.
 
 ## Sources
 

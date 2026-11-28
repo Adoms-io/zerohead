@@ -150,6 +150,6 @@ Before scaffolding the codebase, answer these 8 questions to lock in your produc
 | 3 | Core primitive | Tasks. Chats, routine runs and workflows are tasks too. |
 | 4 | Where does the Runner live? | On the user's own computer by default, with a WSL distro, an SSH machine or a cloud sandbox as per-project options (see `plan/03`). |
 | 5 | Unfair advantage | Living company memory. It remembers decisions and preferences (what was approved or rejected, and why), learned skills (how-tos written from finished tasks and updated when they fail), project knowledge (facts about each codebase, customer and document), and agent handoffs (what each agent was doing, so work resumes cleanly). |
-| 6 | How do agents talk? | Open. |
-| 7 | MVP adapters and connectors | Agents: Claude Code, Codex, OpenCode, and HTTP/script agents. Connectors: open. |
+| 6 | How do agents talk? | A strict org tree, like Paperclip: agents pass work up and down the reporting line through tasks and comments. |
+| 7 | MVP adapters and connectors | Agents: Claude Code, Codex, OpenCode, and HTTP/script agents. Connectors: GitHub, a generic MCP gateway, Slack, and Google Workspace. |
 | 8 | Self-hosted, cloud or hybrid? | Hybrid: free open-source self-hosting, plus zerohead Connect for remote access and a managed cloud with one server per customer (see `plan/03`). |
