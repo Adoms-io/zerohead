@@ -40,14 +40,17 @@ function makeAad(direction: number, seq: bigint): Uint8Array {
   return out;
 }
 
-describe("HPKE RFC 9180 E2EE Test Vectors", () => {
+describe("HPKE RFC 9180 Auth Mode (mode_auth) E2EE Test Vectors", () => {
   const suite = new CipherSuite({
     kem: new DhkemP256HkdfSha256(),
     kdf: new HkdfSha256(),
     aead: new Aes256Gcm(),
   });
 
-  it("reproduces deterministic key-generation.json vectors byte-for-byte", async () => {
+  it("reproduces deterministic key-generation.json vectors byte-for-byte in auth mode", async () => {
+    expect(keyGenVector.suite.mode).toBe("0x02");
+    expect(keyGenVector.suite.mode_name).toBe("mode_auth");
+
     for (const entry of [keyGenVector.computer_key, keyGenVector.device_key]) {
       const kp = await suite.kem.deriveKeyPair(toArrayBuffer(hexDecode(entry.ikm_hex)));
       const skRaw = new Uint8Array(await suite.kem.serializePrivateKey(kp.privateKey));
@@ -60,41 +63,66 @@ describe("HPKE RFC 9180 E2EE Test Vectors", () => {
     }
   });
 
-  it("round-trips session-roundtrip.json vectors in both directions and rejects tampering", async () => {
+  it("round-trips auth-mode session-roundtrip.json vectors in both directions and rejects tampering or wrong sender key", async () => {
+    expect(sessionVector.suite.mode).toBe("0x02");
+    expect(sessionVector.suite.mode_name).toBe("mode_auth");
+
     const skR = await suite.kem.deserializePrivateKey(
       toArrayBuffer(hexDecode(sessionVector.computer_private_key_hex)),
     );
-    const enc = hexDecode(sessionVector.enc_hex);
     const info = utf8Encode(sessionVector.info_utf8);
     expect(hexEncode(info)).toBe(sessionVector.info_hex);
 
+    // 1. Parse handshake message 0 wire frame: [0x01][enc: 65B][pkS: 65B][ct_0]
+    const hsWire = hexDecode(sessionVector.handshake_message_0.wire_frame_hex);
+    expect(hsWire.byteLength).toBeGreaterThanOrEqual(147);
+    expect(hsWire[0]).toBe(0x01);
+    const wireEnc = hsWire.subarray(1, 66);
+    const wirePkS = hsWire.subarray(66, 131);
+    const hsAad = hsWire.subarray(0, 131);
+    const hsCt = hsWire.subarray(131);
+
+    expect(hexEncode(wireEnc)).toBe(sessionVector.enc_hex);
+    expect(hexEncode(wirePkS)).toBe(sessionVector.device_public_key_hex);
+    expect(hexEncode(hsAad)).toBe(sessionVector.handshake_message_0.aad_hex);
+    expect(await sha256Base64Url(wirePkS)).toBe(
+      sessionVector.device_public_key_sha256_base64url,
+    );
+
+    const pkS = await suite.kem.deserializePublicKey(toArrayBuffer(wirePkS));
+
     const recipientCtx = await suite.createRecipientContext({
       recipientKey: skR,
-      enc: toArrayBuffer(enc),
+      enc: toArrayBuffer(wireEnc),
+      senderPublicKey: pkS,
       info: toArrayBuffer(info),
     });
 
-    // 1. Open handshake message 0 (wire frame: [0x01][enc: 65B][ct_0])
-    const hsWire = hexDecode(sessionVector.handshake_message_0.wire_frame_hex);
-    expect(hsWire[0]).toBe(0x01);
-    expect(hexEncode(hsWire.subarray(1, 66))).toBe(sessionVector.enc_hex);
-    const hsAad = hsWire.subarray(0, 66);
-    expect(hexEncode(hsAad)).toBe(sessionVector.handshake_message_0.aad_hex);
-
     const hsPlaintext = new Uint8Array(
-      await recipientCtx.open(
-        toArrayBuffer(hsWire.subarray(66)),
-        toArrayBuffer(hsAad),
-      ),
+      await recipientCtx.open(toArrayBuffer(hsCt), toArrayBuffer(hsAad)),
     );
     expect(new TextDecoder().decode(hsPlaintext)).toBe(
       sessionVector.handshake_message_0.plaintext_utf8,
     );
     const parsedHs = JSON.parse(new TextDecoder().decode(hsPlaintext)) as {
       access_pass: string;
-      device_public_key: string;
     };
-    expect(parsedHs.device_public_key).toBe(keyGenVector.device_key.public_key_base64url);
+    expect(typeof parsedHs.access_pass).toBe("string");
+    expect(parsedHs.access_pass.length).toBeGreaterThan(0);
+
+    // Opening the vector with a wrong senderPublicKey MUST fail
+    const wrongPkS = await suite.kem.deserializePublicKey(
+      toArrayBuffer(hexDecode(sessionVector.computer_public_key_hex)),
+    );
+    const wrongRecipientCtx = await suite.createRecipientContext({
+      recipientKey: skR,
+      enc: toArrayBuffer(wireEnc),
+      senderPublicKey: wrongPkS,
+      info: toArrayBuffer(info),
+    });
+    await expect(
+      wrongRecipientCtx.open(toArrayBuffer(hsCt), toArrayBuffer(hsAad)),
+    ).rejects.toThrow();
 
     // 2. Open two device -> computer messages (seq 1, 2)
     for (const msg of sessionVector.device_to_computer_messages) {
@@ -189,17 +217,35 @@ describe("HPKE RFC 9180 E2EE Test Vectors", () => {
     }
   });
 
-  it("completes a fresh live HPKE session with two messages in each direction", async () => {
+  it("completes a live auth-mode session with a non-extractable WebCrypto ECDH device key and rejects wrong sender keys", async () => {
     const computerKp = await suite.kem.generateKeyPair();
+    // Generate device key exactly as the web client MUST: non-extractable ECDH P-256
+    const deviceKp = (await crypto.subtle.generateKey(
+      { name: "ECDH", namedCurve: "P-256" },
+      false,
+      ["deriveBits"],
+    )) as CryptoKeyPair;
+    expect(deviceKp.privateKey.extractable).toBe(false);
+
+    // Public key exports cleanly as 65-byte uncompressed SEC1 point
+    const devicePkRaw = new Uint8Array(
+      await crypto.subtle.exportKey("raw", deviceKp.publicKey),
+    );
+    expect(devicePkRaw.byteLength).toBe(65);
+    expect(devicePkRaw[0]).toBe(0x04);
+
     const info = utf8Encode("zerohead-connect-e2ee-v1:live-test-computer");
 
+    // Pass full CryptoKeyPair as senderKey so non-extractable privateKey works
     const sender = await suite.createSenderContext({
       recipientPublicKey: computerKp.publicKey,
+      senderKey: deviceKp,
       info: toArrayBuffer(info),
     });
     const recipient = await suite.createRecipientContext({
       recipientKey: computerKp.privateKey,
       enc: sender.enc,
+      senderPublicKey: await suite.kem.deserializePublicKey(toArrayBuffer(devicePkRaw)),
       info: toArrayBuffer(info),
     });
 
@@ -251,5 +297,45 @@ describe("HPKE RFC 9180 E2EE Test Vectors", () => {
       );
       expect(new TextDecoder().decode(pt)).toBe(text);
     }
+
+    // Imposter opens a session with a DIFFERENT sender key -> recipient expecting deviceKp.publicKey rejects!
+    const imposterKp = await suite.kem.generateKeyPair();
+    const imposterSender = await suite.createSenderContext({
+      recipientPublicKey: computerKp.publicKey,
+      senderKey: imposterKp,
+      info: toArrayBuffer(info),
+    });
+    const imposterCt = await imposterSender.seal(
+      toArrayBuffer(utf8Encode('{"access_pass":"stolen"}')),
+      toArrayBuffer(makeAad(0x00, 0n)),
+    );
+    const recipientExpectingRegisteredDevice = await suite.createRecipientContext({
+      recipientKey: computerKp.privateKey,
+      enc: imposterSender.enc,
+      senderPublicKey: deviceKp.publicKey,
+      info: toArrayBuffer(info),
+    });
+    await expect(
+      recipientExpectingRegisteredDevice.open(imposterCt, toArrayBuffer(makeAad(0x00, 0n))),
+    ).rejects.toThrow();
+
+    // Base-mode sender (no senderKey) is also rejected by an auth-mode recipient!
+    const baseSender = await suite.createSenderContext({
+      recipientPublicKey: computerKp.publicKey,
+      info: toArrayBuffer(info),
+    });
+    const baseCt = await baseSender.seal(
+      toArrayBuffer(utf8Encode('{"access_pass":"stolen"}')),
+      toArrayBuffer(makeAad(0x00, 0n)),
+    );
+    const authRecipient = await suite.createRecipientContext({
+      recipientKey: computerKp.privateKey,
+      enc: baseSender.enc,
+      senderPublicKey: deviceKp.publicKey,
+      info: toArrayBuffer(info),
+    });
+    await expect(
+      authRecipient.open(baseCt, toArrayBuffer(makeAad(0x00, 0n))),
+    ).rejects.toThrow();
   });
 });

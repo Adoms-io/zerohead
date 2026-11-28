@@ -1,5 +1,5 @@
 {
-  "description": "RFC 9180 DHKEM(P-256, HKDF-SHA256) DeriveKeyPair vectors and public key encodings for zerohead Connect",
+  "description": "RFC 9180 DHKEM(P-256, HKDF-SHA256) DeriveKeyPair vectors and public key encodings for zerohead Connect (HPKE auth mode)",
   "suite": {
     "kem_id": "0x0010",
     "kem_name": "DHKEM(P-256, HKDF-SHA256)",
@@ -7,7 +7,8 @@
     "kdf_name": "HKDF-SHA256",
     "aead_id": "0x0002",
     "aead_name": "AES-256-GCM",
-    "mode": "0x00"
+    "mode": "0x02",
+    "mode_name": "mode_auth"
   },
   "computer_key": {
     "ikm_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",

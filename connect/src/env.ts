@@ -16,12 +16,20 @@ export interface Env {
   /** Optional override for RFC 8628 polling interval (e.g. "5s" in production). */
   DEVICE_AUTH_POLL_INTERVAL?: string;
 
+  /**
+   * Optional comma-separated list of extra allowed push service hostnames
+   * (exact host or `.suffix`) for local/automated testing only.
+   */
+  PUSH_ALLOWED_EXTRA_HOSTS?: string;
+
   /** Relay operational limits (stringified integers from Wrangler vars). */
   RELAY_MAX_DEVICES_PER_COMPUTER?: string;
   RELAY_DEVICE_RATE_LIMIT_MAX?: string;
   RELAY_DEVICE_RATE_LIMIT_WINDOW_MS?: string;
   RELAY_COMPUTER_RATE_LIMIT_MAX?: string;
   RELAY_COMPUTER_RATE_LIMIT_WINDOW_MS?: string;
+  /** Optional upper bound on relay conn_id allocation (default 0xffffffff; for testing exhaustion). */
+  RELAY_MAX_CONN_ID?: string;
 }
 
 export function getIssuer(env: Env): string {

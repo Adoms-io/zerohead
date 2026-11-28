@@ -6,8 +6,8 @@ import { verifyVapidAuthorizationHeader } from "../src/crypto/vapid.js";
 import type { PushFetch } from "../src/push/relay.js";
 import { apiFetch, BASE_URL, generateP256PublicKey, signUpUser } from "./helpers.js";
 
-describe("Push Relay (RFC 8291 forwarding + RFC 8292 VAPID)", () => {
-  it("forwards aes128gcm ciphertext with a valid VAPID ES256 signature and deletes gone (410/404) subscriptions", async () => {
+describe("Push Relay (RFC 8291 forwarding + RFC 8292 VAPID + SSRF allowlist)", () => {
+  it("enforces push endpoint allowlist at registration and send time, refuses redirects, signs VAPID, and deletes 410/404 subscriptions", async () => {
     const owner = await signUpUser(`push-${crypto.randomUUID()}@example.com`);
     const compKey = await generateP256PublicKey();
     const devKey = await generateP256PublicKey();
@@ -38,34 +38,61 @@ describe("Push Relay (RFC 8291 forwarding + RFC 8292 VAPID)", () => {
     };
     expect(expectedVapidPublicKey.length).toBe(87); // base64url(65 bytes)
 
-    // Store push subscription endpoint for device (never holds p256dh/auth)
-    const pushEndpoint = "https://push.vendor.example/v2/send/sub-abc-123";
-    const subRes = await apiFetch(`/v1/devices/${device.id}/push-subscription`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", Cookie: owner.cookie },
-      body: JSON.stringify({ endpoint: pushEndpoint }),
-    });
-    expect(subRes.status).toBe(200);
+    // Rejects arbitrary, loopback, private, non-https, non-443, credentialed, and lookalike endpoints
+    const disallowedEndpoints = [
+      "http://fcm.googleapis.com/fcm/send/insecure",
+      "https://evil.example/v2/send/sub-1",
+      "https://127.0.0.1/internal",
+      "https://169.254.169.254/latest/meta-data",
+      "https://evil-fcm.googleapis.com/fcm/send/sub-1",
+      "https://push.apple.com/bare-suffix-not-allowed",
+      "https://notify.windows.com/bare-suffix-not-allowed",
+      "https://fcm.googleapis.com:8443/fcm/send/custom-port",
+      "https://user:pass@fcm.googleapis.com/fcm/send/creds",
+    ];
+    for (const badEndpoint of disallowedEndpoints) {
+      const badRes = await apiFetch(`/v1/devices/${device.id}/push-subscription`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Cookie: owner.cookie },
+        body: JSON.stringify({ endpoint: badEndpoint }),
+      });
+      expect(badRes.status).toBe(400);
+      expect(((await badRes.json()) as { error: { code: string } }).error.code).toBe(
+        "invalid_push_endpoint",
+      );
+    }
 
-    // Rejects non-https push endpoint
-    const badSubRes = await apiFetch(`/v1/devices/${device.id}/push-subscription`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json", Cookie: owner.cookie },
-      body: JSON.stringify({ endpoint: "http://insecure.example/push" }),
-    });
-    expect(badSubRes.status).toBe(400);
+    // Accepts all recognized browser push service hosts
+    const allowedEndpoints = [
+      "https://updates.push.services.mozilla.com/wpush/v2/sub-moz-1",
+      "https://web.push.apple.com/Q_example_token_123",
+      "https://wns2-bl2p.notify.windows.com/w/?token=abc",
+      "https://fcm.googleapis.com/fcm/send/sub-abc-123",
+    ];
+    for (const allowedEndpoint of allowedEndpoints) {
+      const okRes = await apiFetch(`/v1/devices/${device.id}/push-subscription`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Cookie: owner.cookie },
+        body: JSON.stringify({ endpoint: allowedEndpoint }),
+      });
+      expect(okRes.status).toBe(200);
+    }
+
+    const pushEndpoint = allowedEndpoints[allowedEndpoints.length - 1]!;
 
     // Prepare injectable mock fetch
     const calls: Array<{
       url: string;
       method: string;
+      redirect: RequestRedirect | undefined;
       headers: Headers;
       body: Uint8Array;
     }> = [];
-    let nextStatus = 201;
+    let nextResponse = () => new Response(null, { status: 201 });
 
     const mockPushFetch: PushFetch = async (input, init) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       const bodyBytes =
         init?.body instanceof ArrayBuffer
           ? new Uint8Array(init.body)
@@ -75,10 +102,11 @@ describe("Push Relay (RFC 8291 forwarding + RFC 8292 VAPID)", () => {
       calls.push({
         url,
         method: init?.method ?? "GET",
+        redirect: init?.redirect,
         headers: new Headers(init?.headers),
         body: bodyBytes,
       });
-      return new Response(null, { status: nextStatus });
+      return nextResponse();
     };
 
     const appWithMockFetch = createApp({ pushFetch: mockPushFetch });
@@ -106,11 +134,12 @@ describe("Push Relay (RFC 8291 forwarding + RFC 8292 VAPID)", () => {
     expect(sendRes.status).toBe(200);
     expect(await sendRes.json()).toEqual({ delivered: true, status: 201 });
 
-    // Verify outbound request headers, body, and cryptographic VAPID ES256 signature
+    // Verify outbound request headers, redirect: "manual", body, and cryptographic VAPID ES256 signature
     expect(calls).toHaveLength(1);
     const call = calls[0]!;
     expect(call.url).toBe(pushEndpoint);
     expect(call.method).toBe("POST");
+    expect(call.redirect).toBe("manual");
     expect(call.headers.get("content-encoding")).toBe("aes128gcm");
     expect(call.headers.get("content-type")).toBe("application/octet-stream");
     expect(call.headers.get("ttl")).toBe("3600");
@@ -121,13 +150,44 @@ describe("Push Relay (RFC 8291 forwarding + RFC 8292 VAPID)", () => {
     expect(authHeader).toBeTruthy();
     const verifiedVapid = await verifyVapidAuthorizationHeader(
       authHeader!,
-      "https://push.vendor.example",
+      "https://fcm.googleapis.com",
     );
     expect(verifiedVapid.publicKey).toBe(expectedVapidPublicKey);
     expect(verifiedVapid.sub).toBe(env.VAPID_SUBJECT);
 
+    // Upstream returns 302 Redirect -> MUST NOT be followed and MUST count as failure (502)
+    nextResponse = () =>
+      new Response(null, {
+        status: 302,
+        headers: { Location: "https://evil.example/steal-vapid" },
+      });
+    const redirectRes = await appWithMockFetch.fetch(
+      new Request(`${BASE_URL}/v1/push/send`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${credential}`,
+        },
+        body: JSON.stringify({
+          device_id: device.id,
+          ciphertext: base64UrlEncode(fakeAes128GcmPayload),
+          ttl: 60,
+          urgency: "normal",
+        }),
+      }),
+      env,
+    );
+    expect(redirectRes.status).toBe(502);
+    const redirectBody = (await redirectRes.json()) as {
+      error: { code: string; details: { upstream_status: number } };
+    };
+    expect(redirectBody.error.code).toBe("push_delivery_failed");
+    expect(redirectBody.error.details.upstream_status).toBe(302);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.redirect).toBe("manual");
+
     // Upstream returns 410 Gone -> service deletes subscription and returns 410
-    nextStatus = 410;
+    nextResponse = () => new Response(null, { status: 410 });
     const goneRes = await appWithMockFetch.fetch(
       new Request(`${BASE_URL}/v1/push/send`, {
         method: "POST",
@@ -150,7 +210,7 @@ describe("Push Relay (RFC 8291 forwarding + RFC 8292 VAPID)", () => {
     };
     expect(goneBody.error.code).toBe("push_subscription_gone");
     expect(goneBody.error.details.upstream_status).toBe(410);
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(3);
 
     // Subsequent push attempt returns 404 push_subscription_not_found without calling fetch
     const afterGoneRes = await appWithMockFetch.fetch(
@@ -173,7 +233,7 @@ describe("Push Relay (RFC 8291 forwarding + RFC 8292 VAPID)", () => {
     expect(((await afterGoneRes.json()) as { error: { code: string } }).error.code).toBe(
       "push_subscription_not_found",
     );
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(3);
 
     // Also verify 404 from upstream push service deletes the subscription
     await apiFetch(`/v1/devices/${device.id}/push-subscription`, {
@@ -181,7 +241,7 @@ describe("Push Relay (RFC 8291 forwarding + RFC 8292 VAPID)", () => {
       headers: { "Content-Type": "application/json", Cookie: owner.cookie },
       body: JSON.stringify({ endpoint: pushEndpoint }),
     });
-    nextStatus = 404;
+    nextResponse = () => new Response(null, { status: 404 });
     const notFoundUpstream = await appWithMockFetch.fetch(
       new Request(`${BASE_URL}/v1/push/send`, {
         method: "POST",
@@ -202,6 +262,73 @@ describe("Push Relay (RFC 8291 forwarding + RFC 8292 VAPID)", () => {
     expect(
       ((await notFoundUpstream.json()) as { error: { code: string } }).error.code,
     ).toBe("push_subscription_gone");
+    expect(calls).toHaveLength(4);
+
+    // Directly inserted row with a disallowed host is refused at send time without calling fetch
+    const now = Date.now();
+    await env.DB.prepare(
+      `INSERT INTO push_subscriptions (device_id, user_id, endpoint, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(device_id) DO UPDATE SET endpoint = excluded.endpoint, updated_at = excluded.updated_at`,
+    )
+      .bind(device.id, owner.user.id, "https://127.0.0.1/ssrf-target", now, now)
+      .run();
+
+    const badStoredRes = await appWithMockFetch.fetch(
+      new Request(`${BASE_URL}/v1/push/send`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${credential}`,
+        },
+        body: JSON.stringify({
+          device_id: device.id,
+          ciphertext: base64UrlEncode(fakeAes128GcmPayload),
+          ttl: 60,
+          urgency: "normal",
+        }),
+      }),
+      env,
+    );
+    expect(badStoredRes.status).toBe(400);
+    expect(((await badStoredRes.json()) as { error: { code: string } }).error.code).toBe(
+      "invalid_push_endpoint",
+    );
+    expect(calls).toHaveLength(4); // outbound fetch was NEVER called
+
+    // Extra hosts env var allows a configured test host for registration and sending
+    const envWithExtra = { ...env, PUSH_ALLOWED_EXTRA_HOSTS: "push.test.local" };
+    const extraEndpoint = "https://push.test.local/sub/123";
+    const extraRegRes = await appWithMockFetch.fetch(
+      new Request(`${BASE_URL}/v1/devices/${device.id}/push-subscription`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", Cookie: owner.cookie },
+        body: JSON.stringify({ endpoint: extraEndpoint }),
+      }),
+      envWithExtra,
+    );
+    expect(extraRegRes.status).toBe(200);
+
+    nextResponse = () => new Response(null, { status: 201 });
+    const extraSendRes = await appWithMockFetch.fetch(
+      new Request(`${BASE_URL}/v1/push/send`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${credential}`,
+        },
+        body: JSON.stringify({
+          device_id: device.id,
+          ciphertext: base64UrlEncode(fakeAes128GcmPayload),
+          ttl: 60,
+          urgency: "normal",
+        }),
+      }),
+      envWithExtra,
+    );
+    expect(extraSendRes.status).toBe(200);
+    expect(calls).toHaveLength(5);
+    expect(calls[4]!.url).toBe(extraEndpoint);
 
     // Cross-account protection: another user's computer cannot push to owner's device
     const otherUser = await signUpUser(`push-other-${crypto.randomUUID()}@example.com`);

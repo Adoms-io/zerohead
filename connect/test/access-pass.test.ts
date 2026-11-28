@@ -8,7 +8,7 @@ import {
   parseAccessPassPrivateJwk,
   verifyAccessPassOffline,
 } from "../src/crypto/access-pass.js";
-import type { JwksDocument } from "../src/crypto/access-pass.js";
+import type { JwksDocument, VerifyAccessPassOptions } from "../src/crypto/access-pass.js";
 import { base64UrlEncode, toArrayBuffer, utf8Encode } from "../src/crypto/encoding.js";
 import { apiFetch, BASE_URL, generateP256PublicKey, signUpUser } from "./helpers.js";
 
@@ -38,7 +38,7 @@ async function mintCustomJwtWithSameKey(
 }
 
 describe("Access Passes & Offline JWKS Verification", () => {
-  it("publishes public-only JWKS, issues 60s access passes, and verifies offline", async () => {
+  it("publishes public-only JWKS, issues 60s access passes, enforces mandatory bindings and integer timestamps", async () => {
     const owner = await signUpUser(`pass-${crypto.randomUUID()}@example.com`);
     const compKey = await generateP256PublicKey();
     const devKey = await generateP256PublicKey();
@@ -93,14 +93,16 @@ describe("Access Passes & Offline JWKS Verification", () => {
     expect(passBody.computer_public_key).toBe(compKey.base64url);
     expect(passBody.device_id).toBe(device.id);
 
-    // Offline verification succeeds with exact claims
-    const verified = await verifyAccessPassOffline(passBody.token, jwks, {
+    const validOpts: VerifyAccessPassOptions = {
       expectedIssuer: BASE_URL,
       expectedComputerId: computer.id,
       expectedUserId: owner.user.id,
       expectedDeviceId: device.id,
       expectedDevicePubHash: devKey.hash,
-    });
+    };
+
+    // Offline verification succeeds with all required bindings
+    const verified = await verifyAccessPassOffline(passBody.token, jwks, validOpts);
     expect(verified.iss).toBe(BASE_URL);
     expect(verified.aud).toBe(computer.id);
     expect(verified.sub).toBe(owner.user.id);
@@ -109,11 +111,32 @@ describe("Access Passes & Offline JWKS Verification", () => {
     expect(verified.scope).toBe(ACCESS_PASS_SCOPE);
     expect(verified.exp - verified.iat).toBe(ACCESS_PASS_TTL_SECONDS);
 
+    // Runtime guard: omitting ANY required expected binding is rejected
+    const missingBindingCases: Array<Partial<VerifyAccessPassOptions>> = [
+      { ...validOpts, expectedIssuer: "" },
+      { ...validOpts, expectedComputerId: "" },
+      { ...validOpts, expectedUserId: undefined },
+      { ...validOpts, expectedDeviceId: undefined },
+      { ...validOpts, expectedDevicePubHash: undefined },
+      { ...validOpts, expectedDevicePubHash: "too-short" },
+    ];
+    for (const badOpts of missingBindingCases) {
+      await expect(
+        verifyAccessPassOffline(
+          passBody.token,
+          jwks,
+          badOpts as unknown as VerifyAccessPassOptions,
+        ),
+      ).rejects.toMatchObject({
+        name: "AccessPassVerificationError",
+        code: "missing_expected_binding",
+      });
+    }
+
     // Reject expired pass
     await expect(
       verifyAccessPassOffline(passBody.token, jwks, {
-        expectedIssuer: BASE_URL,
-        expectedComputerId: computer.id,
+        ...validOpts,
         nowSeconds: verified.exp + 1,
       }),
     ).rejects.toMatchObject({
@@ -124,7 +147,7 @@ describe("Access Passes & Offline JWKS Verification", () => {
     // Reject wrong audience
     await expect(
       verifyAccessPassOffline(passBody.token, jwks, {
-        expectedIssuer: BASE_URL,
+        ...validOpts,
         expectedComputerId: "00000000-0000-0000-0000-000000000999",
       }),
     ).rejects.toMatchObject({
@@ -135,19 +158,40 @@ describe("Access Passes & Offline JWKS Verification", () => {
     // Reject wrong issuer
     await expect(
       verifyAccessPassOffline(passBody.token, jwks, {
+        ...validOpts,
         expectedIssuer: "https://other.example",
-        expectedComputerId: computer.id,
       }),
     ).rejects.toMatchObject({
       name: "AccessPassVerificationError",
       code: "invalid_issuer",
     });
 
+    // Reject wrong subject (account user_id)
+    await expect(
+      verifyAccessPassOffline(passBody.token, jwks, {
+        ...validOpts,
+        expectedUserId: "different-user-id",
+      }),
+    ).rejects.toMatchObject({
+      name: "AccessPassVerificationError",
+      code: "invalid_subject",
+    });
+
+    // Reject wrong device_id
+    await expect(
+      verifyAccessPassOffline(passBody.token, jwks, {
+        ...validOpts,
+        expectedDeviceId: "00000000-0000-0000-0000-000000000888",
+      }),
+    ).rejects.toMatchObject({
+      name: "AccessPassVerificationError",
+      code: "invalid_device",
+    });
+
     // Reject wrong device_pub_hash
     await expect(
       verifyAccessPassOffline(passBody.token, jwks, {
-        expectedIssuer: BASE_URL,
-        expectedComputerId: computer.id,
+        ...validOpts,
         expectedDevicePubHash: compKey.hash,
       }),
     ).rejects.toMatchObject({
@@ -160,10 +204,7 @@ describe("Access Passes & Offline JWKS Verification", () => {
     const firstChar = parts[2]![0]!;
     const tamperedSig = (firstChar === "A" ? "B" : "A") + parts[2]!.slice(1);
     await expect(
-      verifyAccessPassOffline(`${parts[0]}.${parts[1]}.${tamperedSig}`, jwks, {
-        expectedIssuer: BASE_URL,
-        expectedComputerId: computer.id,
-      }),
+      verifyAccessPassOffline(`${parts[0]}.${parts[1]}.${tamperedSig}`, jwks, validOpts),
     ).rejects.toMatchObject({
       name: "AccessPassVerificationError",
       code: "invalid_signature",
@@ -171,37 +212,72 @@ describe("Access Passes & Offline JWKS Verification", () => {
 
     // Reject opaque Better Auth browser session token
     await expect(
-      verifyAccessPassOffline(owner.bearerToken, jwks, {
-        expectedIssuer: BASE_URL,
-        expectedComputerId: computer.id,
-      }),
+      verifyAccessPassOffline(owner.bearerToken, jwks, validOpts),
     ).rejects.toBeInstanceOf(AccessPassVerificationError);
 
     // Reject a browser-style session JWT (typ: "JWT" instead of "zerohead-access-pass+jwt")
     // even if signed with the exact same ES256 key!
     const now = Math.floor(Date.now() / 1000);
+    const validHeader = { alg: "ES256", typ: ACCESS_PASS_TYP, kid: jwks.keys[0]!.kid };
+    const baseClaims = {
+      iss: BASE_URL,
+      aud: computer.id,
+      sub: owner.user.id,
+      device_id: device.id,
+      device_pub_hash: devKey.hash,
+      scope: ACCESS_PASS_SCOPE,
+      jti: crypto.randomUUID(),
+      iat: now,
+      exp: now + 60,
+    };
+
     const sessionStyleJwt = await mintCustomJwtWithSameKey(
       { alg: "ES256", typ: "JWT", kid: jwks.keys[0]!.kid },
-      {
-        iss: BASE_URL,
-        aud: computer.id,
-        sub: owner.user.id,
-        device_id: device.id,
-        device_pub_hash: devKey.hash,
-        scope: ACCESS_PASS_SCOPE,
-        jti: crypto.randomUUID(),
-        iat: now,
-        exp: now + 60,
-      },
+      baseClaims,
     );
     await expect(
-      verifyAccessPassOffline(sessionStyleJwt, jwks, {
-        expectedIssuer: BASE_URL,
-        expectedComputerId: computer.id,
-      }),
+      verifyAccessPassOffline(sessionStyleJwt, jwks, validOpts),
     ).rejects.toMatchObject({
       name: "AccessPassVerificationError",
       code: "invalid_token_type",
+    });
+
+    // Reject fractional iat and fractional exp claims
+    const fractionalIatJwt = await mintCustomJwtWithSameKey(validHeader, {
+      ...baseClaims,
+      iat: now + 0.5,
+      exp: now + 60,
+    });
+    await expect(
+      verifyAccessPassOffline(fractionalIatJwt, jwks, { ...validOpts, nowSeconds: now + 1 }),
+    ).rejects.toMatchObject({
+      name: "AccessPassVerificationError",
+      code: "invalid_claims",
+    });
+
+    const fractionalExpJwt = await mintCustomJwtWithSameKey(validHeader, {
+      ...baseClaims,
+      iat: now,
+      exp: now + 60.25,
+    });
+    await expect(
+      verifyAccessPassOffline(fractionalExpJwt, jwks, { ...validOpts, nowSeconds: now + 1 }),
+    ).rejects.toMatchObject({
+      name: "AccessPassVerificationError",
+      code: "invalid_claims",
+    });
+
+    // Reject string iat/exp claims
+    const stringTimeJwt = await mintCustomJwtWithSameKey(validHeader, {
+      ...baseClaims,
+      iat: String(now),
+      exp: String(now + 60),
+    });
+    await expect(
+      verifyAccessPassOffline(stringTimeJwt, jwks, { ...validOpts, nowSeconds: now + 1 }),
+    ).rejects.toMatchObject({
+      name: "AccessPassVerificationError",
+      code: "invalid_claims",
     });
 
     // Confirm protected header on genuine pass has distinct typ

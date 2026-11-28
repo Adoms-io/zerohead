@@ -1,4 +1,4 @@
-import { evictDurableObject } from "cloudflare:test";
+import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { describe, expect, it } from "vitest";
 import { utf8Encode } from "../src/crypto/encoding.js";
@@ -7,7 +7,9 @@ import {
   decodeRelayFrame,
   encodeClosePayload,
   encodeRelayFrame,
+  findFreeConnId,
   RELAY_CLOSE,
+  RELAY_MAX_CONN_ID,
   RELAY_MAX_PAYLOAD_BYTES,
   RelayFrameType,
 } from "../src/relay/framing.js";
@@ -471,5 +473,121 @@ describe("WebSocket Relay (Durable Objects Hibernation)", () => {
       { headers: { Cookie: owner.cookie } },
     );
     expect(noUpgrade.status).toBe(426);
+  });
+
+  it("never reuses a live conn_id on wraparound and closes with 4010 when conn_ids are exhausted", async () => {
+    // 1. Pure allocator wraparound & exhaustion unit checks
+    expect(findFreeConnId(RELAY_MAX_CONN_ID, new Set([1]))).toEqual({
+      connId: RELAY_MAX_CONN_ID,
+      next: 1,
+    });
+    expect(findFreeConnId(1, new Set([1, RELAY_MAX_CONN_ID]))).toEqual({
+      connId: 2,
+      next: 3,
+    });
+    expect(findFreeConnId(1, new Set([1, 2]), 2)).toBeNull();
+    expect(findFreeConnId(1, new Set([1, 2]), 3)).toEqual({ connId: 3, next: 1 });
+
+    // 2. Live Durable Object wraparound: conn_id=1 stays open while counter wraps 0xffffffff -> 1
+    const { owner, computer, credential, devices } =
+      await setupAccountWithComputerAndDevices(1);
+    const dev = devices[0]!;
+
+    const comp = (
+      await connectTestWebSocket("/v1/relay/computer", {
+        Authorization: `Bearer ${credential}`,
+      })
+    ).socket!;
+
+    // First device gets conn_id = 1 and stays connected
+    const devA = (
+      await connectTestWebSocket(
+        `/v1/relay/device/${computer.id}?device_id=${dev.id}`,
+        { Cookie: owner.cookie },
+      )
+    ).socket!;
+    const openA = decodeRelayFrame((await comp.nextMessage()) as Uint8Array);
+    expect(openA.type).toBe(RelayFrameType.OPEN);
+    expect(openA.connId).toBe(1);
+
+    // Advance next_conn_id to 0xffffffff in DO SQLite
+    const stub = env.COMPUTER_RELAY.getByName(computer.id);
+    await runInDurableObject(stub, async (_instance, state) => {
+      state.storage.sql.exec(
+        `UPDATE relay_meta SET value = ? WHERE key = 'next_conn_id'`,
+        RELAY_MAX_CONN_ID,
+      );
+    });
+
+    // Second device gets 0xffffffff (wrapping next_conn_id to 1)
+    const devB = (
+      await connectTestWebSocket(
+        `/v1/relay/device/${computer.id}?device_id=${dev.id}`,
+        { Cookie: owner.cookie },
+      )
+    ).socket!;
+    const openB = decodeRelayFrame((await comp.nextMessage()) as Uint8Array);
+    expect(openB.type).toBe(RelayFrameType.OPEN);
+    expect(openB.connId).toBe(RELAY_MAX_CONN_ID);
+
+    // Third device MUST skip live conn_id=1 and receive conn_id=2
+    const devC = (
+      await connectTestWebSocket(
+        `/v1/relay/device/${computer.id}?device_id=${dev.id}`,
+        { Cookie: owner.cookie },
+      )
+    ).socket!;
+    const openC = decodeRelayFrame((await comp.nextMessage()) as Uint8Array);
+    expect(openC.type).toBe(RelayFrameType.OPEN);
+    expect(openC.connId).toBe(2);
+
+    // Verify zero crosstalk between devA (conn_id=1) and devC (conn_id=2)
+    comp.ws.send(encodeRelayFrame(RelayFrameType.DATA, openA.connId, utf8Encode("for-A")));
+    comp.ws.send(encodeRelayFrame(RelayFrameType.DATA, openC.connId, utf8Encode("for-C")));
+    expect(new TextDecoder().decode((await devA.nextMessage()) as Uint8Array)).toBe("for-A");
+    expect(new TextDecoder().decode((await devC.nextMessage()) as Uint8Array)).toBe("for-C");
+
+    // 3. Exhaustion in live DO: cap allocatable conn_ids to 2 while conn_ids 1 and 2 are both live
+    devB.close();
+    await comp.nextMessage(); // CLOSE for devB
+
+    await runInDurableObject(stub, async (instance) => {
+      const currentEnv = (instance as unknown as { env: Record<string, unknown> }).env;
+      Object.defineProperty(instance, "env", {
+        value: { ...currentEnv, RELAY_MAX_CONN_ID: "2" },
+        configurable: true,
+      });
+    });
+
+    // Next device connection MUST be closed immediately with 4010 conn_id_exhausted
+    const devExhausted = (
+      await connectTestWebSocket(
+        `/v1/relay/device/${computer.id}?device_id=${dev.id}`,
+        { Cookie: owner.cookie },
+      )
+    ).socket!;
+    const exhaustedClose = await devExhausted.waitForClose();
+    expect(exhaustedClose.code).toBe(RELAY_CLOSE.CONN_ID_EXHAUSTED.code);
+    expect(exhaustedClose.reason).toBe(RELAY_CLOSE.CONN_ID_EXHAUSTED.reason);
+
+    // Existing live sockets remain healthy; closing devA frees conn_id=1 for reuse
+    devA.close();
+    const closeA = decodeRelayFrame((await comp.nextMessage()) as Uint8Array);
+    expect(closeA.type).toBe(RelayFrameType.CLOSE);
+    expect(closeA.connId).toBe(1);
+
+    const devReused = (
+      await connectTestWebSocket(
+        `/v1/relay/device/${computer.id}?device_id=${dev.id}`,
+        { Cookie: owner.cookie },
+      )
+    ).socket!;
+    const openReused = decodeRelayFrame((await comp.nextMessage()) as Uint8Array);
+    expect(openReused.type).toBe(RelayFrameType.OPEN);
+    expect(openReused.connId).toBe(1);
+
+    devReused.close();
+    devC.close();
+    comp.close();
   });
 });

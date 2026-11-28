@@ -127,10 +127,11 @@ async function main() {
   const deviceKp = await suite.kem.deriveKeyPair(toArrayBuffer(hexDecode(deviceIkmHex)));
   const deviceSkRaw = new Uint8Array(await suite.kem.serializePrivateKey(deviceKp.privateKey));
   const devicePkRaw = new Uint8Array(await suite.kem.serializePublicKey(deviceKp.publicKey));
+  const devicePkHash = await sha256Base64Url(devicePkRaw);
 
   const keyGenVector = {
     description:
-      "RFC 9180 DHKEM(P-256, HKDF-SHA256) DeriveKeyPair vectors and public key encodings for zerohead Connect",
+      "RFC 9180 DHKEM(P-256, HKDF-SHA256) DeriveKeyPair vectors and public key encodings for zerohead Connect (HPKE auth mode)",
     suite: {
       kem_id: "0x0010",
       kem_name: "DHKEM(P-256, HKDF-SHA256)",
@@ -138,7 +139,8 @@ async function main() {
       kdf_name: "HKDF-SHA256",
       aead_id: "0x0002",
       aead_name: "AES-256-GCM",
-      mode: "0x00",
+      mode: "0x02",
+      mode_name: "mode_auth",
     },
     computer_key: {
       ikm_hex: computerIkmHex,
@@ -152,7 +154,7 @@ async function main() {
       private_key_hex: hexEncode(deviceSkRaw),
       public_key_hex: hexEncode(devicePkRaw),
       public_key_base64url: base64UrlEncode(devicePkRaw),
-      public_key_sha256_base64url: await sha256Base64Url(devicePkRaw),
+      public_key_sha256_base64url: devicePkHash,
     },
   };
 
@@ -162,13 +164,14 @@ async function main() {
     "utf8",
   );
 
-  // 2. Full session setup & bidirectional round-trip vector
+  // 2. Full HPKE Auth Mode (mode_auth = 0x02) session setup & bidirectional round-trip vector
   const computerId = "01950000-0000-7000-8000-000000000001";
   const infoStr = `${INFO_PREFIX}${computerId}`;
   const infoBytes = utf8Encode(infoStr);
 
   const senderCtx = await suite.createSenderContext({
     recipientPublicKey: computerKp.publicKey,
+    senderKey: deviceKp,
     info: toArrayBuffer(infoBytes),
   });
   const enc = new Uint8Array(senderCtx.enc);
@@ -176,6 +179,7 @@ async function main() {
   const recipientCtx = await suite.createRecipientContext({
     recipientKey: computerKp.privateKey,
     enc: toArrayBuffer(enc),
+    senderPublicKey: deviceKp.publicKey,
     info: toArrayBuffer(infoBytes),
   });
 
@@ -201,16 +205,18 @@ async function main() {
   }
 
   // Message 0 (Device -> Computer handshake, HPKE seq = 0)
+  // Wire frame: [version: 1B (0x01)][enc: 65B][pkS: 65B][ciphertext_0]
+  // AAD:        [version: 1B (0x01)][enc: 65B][pkS: 65B] (131 bytes)
   const initPlaintextJson = JSON.stringify({
-    access_pass: "eyJhbGciOiJFUzI1NiIsInR5cCI6Inplcm9oZWFkLWFjY2Vzcy1wYXNzK2p3dCIsImtpZCI6InZlY3Rvci1rZXkifQ.eyJpc3MiOiJodHRwczovL2Nvbm5lY3QuemVyb2hlYWQuZXhhbXBsZSIsImF1ZCI6IjAxOTUwMDAwLTAwMDAtNzAwMC04MDAwLTAwMDAwMDAwMDAwMSJ9.vector-placeholder-sig",
-    device_public_key: base64UrlEncode(devicePkRaw),
+    access_pass:
+      "eyJhbGciOiJFUzI1NiIsInR5cCI6Inplcm9oZWFkLWFjY2Vzcy1wYXNzK2p3dCIsImtpZCI6InZlY3Rvci1rZXkifQ.eyJpc3MiOiJodHRwczovL2Nvbm5lY3QuemVyb2hlYWQuZXhhbXBsZSIsImF1ZCI6IjAxOTUwMDAwLTAwMDAtNzAwMC04MDAwLTAwMDAwMDAwMDAwMSJ9.vector-placeholder-sig",
   });
   const initPlaintextBytes = utf8Encode(initPlaintextJson);
-  const initAad = concat(new Uint8Array([E2EE_VERSION]), enc);
+  const initAad = concat(new Uint8Array([E2EE_VERSION]), enc, devicePkRaw);
   const initCt = new Uint8Array(
     await senderCtx.seal(toArrayBuffer(initPlaintextBytes), toArrayBuffer(initAad)),
   );
-  const initWireFrame = concat(new Uint8Array([E2EE_VERSION]), enc, initCt);
+  const initWireFrame = concat(new Uint8Array([E2EE_VERSION]), enc, devicePkRaw, initCt);
 
   // Verify recipient opens message 0
   const openedInit = new Uint8Array(
@@ -220,10 +226,31 @@ async function main() {
     throw new Error("Message 0 round-trip mismatch");
   }
 
+  // Sanity-check: a wrong sender public key MUST fail to open message 0
+  const wrongRecipientCtx = await suite.createRecipientContext({
+    recipientKey: computerKp.privateKey,
+    enc: toArrayBuffer(enc),
+    senderPublicKey: computerKp.publicKey,
+    info: toArrayBuffer(infoBytes),
+  });
+  let wrongSenderRejected = false;
+  try {
+    await wrongRecipientCtx.open(toArrayBuffer(initCt), toArrayBuffer(initAad));
+  } catch {
+    wrongSenderRejected = true;
+  }
+  if (!wrongSenderRejected) {
+    throw new Error("Expected auth-mode open with wrong senderPublicKey to fail");
+  }
+
   // Device -> Computer message 1 & message 2 (HPKE seq = 1, 2)
   const d2cPayloads = [
     JSON.stringify({ id: "1", method: "companies.list", params: {} }),
-    JSON.stringify({ id: "2", method: "tasks.list", params: { company_id: "01950000-0000-7000-8000-0000000000aa" } }),
+    JSON.stringify({
+      id: "2",
+      method: "tasks.list",
+      params: { company_id: "01950000-0000-7000-8000-0000000000aa" },
+    }),
   ];
 
   const d2cMessages = [];
@@ -254,7 +281,12 @@ async function main() {
   // Computer -> Device message 0 & message 1 (exported key, seq = 0, 1)
   const c2dPayloads = [
     JSON.stringify({ id: "1", ok: true, result: { companies: [] } }),
-    JSON.stringify({ event: "task.updated", company_id: "01950000-0000-7000-8000-0000000000aa", seq: 1, data: { status: "in_progress" } }),
+    JSON.stringify({
+      event: "task.updated",
+      company_id: "01950000-0000-7000-8000-0000000000aa",
+      seq: 1,
+      data: { status: "in_progress" },
+    }),
   ];
 
   const c2dMessages = [];
@@ -267,13 +299,14 @@ async function main() {
 
   const sessionVector = {
     description:
-      "End-to-end HPKE session setup, handshake (seq 0), two device->computer messages (seq 1, 2), and two computer->device messages (seq 0, 1)",
+      "End-to-end HPKE Auth Mode (mode_auth = 0x02) session setup, handshake (seq 0), two device->computer messages (seq 1, 2), and two computer->device messages (seq 0, 1)",
     protocol_version: E2EE_VERSION,
     suite: {
       kem_id: "0x0010",
       kdf_id: "0x0001",
       aead_id: "0x0002",
-      mode: "0x00",
+      mode: "0x02",
+      mode_name: "mode_auth",
     },
     computer_id: computerId,
     info_utf8: infoStr,
@@ -281,6 +314,10 @@ async function main() {
     computer_private_key_hex: hexEncode(computerSkRaw),
     computer_public_key_hex: hexEncode(computerPkRaw),
     computer_public_key_base64url: base64UrlEncode(computerPkRaw),
+    device_private_key_hex: hexEncode(deviceSkRaw),
+    device_public_key_hex: hexEncode(devicePkRaw),
+    device_public_key_base64url: base64UrlEncode(devicePkRaw),
+    device_public_key_sha256_base64url: devicePkHash,
     enc_hex: hexEncode(enc),
     exporter: {
       c2d_key_label_utf8: EXPORTER_C2D_KEY_LABEL,
@@ -309,7 +346,7 @@ async function main() {
     "utf8",
   );
 
-  console.log("Generated HPKE vectors in protocol/vectors/");
+  console.log("Generated HPKE auth-mode vectors in protocol/vectors/");
 }
 
 main().catch((err) => {

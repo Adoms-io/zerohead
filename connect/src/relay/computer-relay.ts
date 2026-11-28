@@ -7,7 +7,9 @@ import {
   decodeRelayFrame,
   encodeClosePayload,
   encodeRelayFrame,
+  findFreeConnId,
   RELAY_CLOSE,
+  RELAY_MAX_CONN_ID,
   RELAY_MAX_FRAME_BYTES,
   RELAY_MAX_PAYLOAD_BYTES,
   RelayFrameType,
@@ -62,17 +64,42 @@ export class ComputerRelay extends DurableObject<Env> {
     });
   }
 
-  private allocateConnId(): number {
+  private allocateConnId(): number | null {
     const row = this.ctx.storage.sql
       .exec<{ value: number }>(`SELECT value FROM relay_meta WHERE key = 'next_conn_id'`)
       .one();
-    const current = row.value;
-    const next = current >= 0xffffffff ? 1 : current + 1;
-    this.ctx.storage.sql.exec(
-      `UPDATE relay_meta SET value = ? WHERE key = 'next_conn_id'`,
-      next,
+
+    const maxConnId = Math.min(
+      parsePositiveInt(this.env.RELAY_MAX_CONN_ID, RELAY_MAX_CONN_ID),
+      RELAY_MAX_CONN_ID,
     );
-    return current;
+
+    const liveIds = new Set<number>();
+    for (const devWs of this.ctx.getWebSockets("device")) {
+      const att = devWs.deserializeAttachment() as DeviceAttachment | null;
+      if (att?.role === "device" && Number.isInteger(att.connId) && att.connId >= 1) {
+        liveIds.add(att.connId);
+      }
+    }
+
+    let start = row.value;
+    while (true) {
+      const allocation = findFreeConnId(start, liveIds, maxConnId);
+      if (!allocation) {
+        return null;
+      }
+      // Double-check against tag lookup so we never collide with a socket tagged `conn:<id>`.
+      if (this.ctx.getWebSockets(`conn:${allocation.connId}`).length > 0) {
+        liveIds.add(allocation.connId);
+        start = allocation.next;
+        continue;
+      }
+      this.ctx.storage.sql.exec(
+        `UPDATE relay_meta SET value = ? WHERE key = 'next_conn_id'`,
+        allocation.next,
+      );
+      return allocation.connId;
+    }
   }
 
   private getActiveComputerSocket(): { ws: WebSocket; attachment: ComputerAttachment } | null {
@@ -216,6 +243,14 @@ export class ComputerRelay extends DurableObject<Env> {
     }
 
     const connId = this.allocateConnId();
+    if (connId === null) {
+      server.accept();
+      server.close(
+        RELAY_CLOSE.CONN_ID_EXHAUSTED.code,
+        RELAY_CLOSE.CONN_ID_EXHAUSTED.reason,
+      );
+      return new Response(null, { status: 101, webSocket: client });
+    }
     this.ctx.acceptWebSocket(server, ["device", `conn:${connId}`, `dev:${deviceId}`]);
     const attachment: DeviceAttachment = {
       role: "device",

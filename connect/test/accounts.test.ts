@@ -69,7 +69,7 @@ describe("Accounts, Device-Code Flow, Computers, Devices & Plan Limits", () => {
     expect(tokenEndpoint.status).toBe(404);
   });
 
-  it("completes the full RFC 8628 device-code sign-in flow and links a computer", async () => {
+  it("resists GET state-changes and cross-origin CSRF, and completes the full RFC 8628 device-code flow", async () => {
     const owner = await signUpUser(`device-flow-${crypto.randomUUID()}@example.com`);
 
     // 1. Unknown client_id rejected
@@ -100,15 +100,127 @@ describe("Accounts, Device-Code Flow, Computers, Devices & Plan Limits", () => {
     expect(codeBody.verification_uri).toBe("https://connect.test/device");
     expect(codeBody.verification_uri_complete).toContain(codeBody.user_code);
 
-    // 3. Approval HTML page renders with the user code prefilled
-    const pageRes = await apiFetch(`/device?user_code=${encodeURIComponent(codeBody.user_code)}`);
+    const readDeviceCodeRow = () =>
+      env.DB.prepare(`SELECT userId, status FROM deviceCode WHERE userCode = ?`)
+        .bind(codeBody.user_code)
+        .first<{ userId: string | null; status: string }>();
+
+    // 3. Loading GET /device (with or without user_code, even while signed in) changes NOTHING
+    //    and renders explicit confirmation + anti-phishing warning + Approve/Deny buttons
+    const barePageRes = await apiFetch("/device", { headers: { Cookie: owner.cookie } });
+    expect(barePageRes.status).toBe(200);
+    expect(await barePageRes.text()).toContain(
+      "Approve only a sign-in you started yourself on your own computer",
+    );
+    expect(await readDeviceCodeRow()).toEqual({ userId: null, status: "pending" });
+
+    const pageRes = await apiFetch(
+      `/device?user_code=${encodeURIComponent(codeBody.user_code)}`,
+      { headers: { Cookie: owner.cookie } },
+    );
     expect(pageRes.status).toBe(200);
     expect(pageRes.headers.get("content-type")).toContain("text/html");
     const html = await pageRes.text();
     expect(html).toContain(codeBody.user_code);
+    expect(html).toContain("Approve only a sign-in you started yourself on your own computer");
+    expect(html).toContain("never approve a code someone sent you");
     expect(html).toContain("/api/auth/device/approve");
+    expect(html).toContain("/api/auth/device/deny");
+    expect(html).not.toContain("/api/auth/device?user_code=");
 
-    // 4. Computer polls before approval -> authorization_pending
+    expect(await readDeviceCodeRow()).toEqual({ userId: null, status: "pending" });
+
+    // 4. Better Auth's GET /api/auth/device is blocked at the router and changes NOTHING
+    const blockedGet = await apiFetch(
+      `/api/auth/device?user_code=${encodeURIComponent(codeBody.user_code)}`,
+      { headers: { Cookie: owner.cookie } },
+    );
+    expect(blockedGet.status).toBe(405);
+    expect(((await blockedGet.json()) as { error: { code: string } }).error.code).toBe(
+      "method_not_allowed",
+    );
+    expect(await readDeviceCodeRow()).toEqual({ userId: null, status: "pending" });
+
+    // 5. Cross-origin and missing-Origin POSTs to verify/approve/deny are ALL rejected and change NOTHING
+    for (const path of [
+      "/api/auth/device/verify",
+      "/api/auth/device/approve",
+      "/api/auth/device/deny",
+    ]) {
+      const crossOriginRes = await apiFetch(path, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://evil.example",
+          Cookie: owner.cookie,
+        },
+        body: JSON.stringify({ userCode: codeBody.user_code }),
+      });
+      expect(crossOriginRes.status).toBe(403);
+      expect(((await crossOriginRes.json()) as { error: { code: string } }).error.code).toBe(
+        "invalid_origin",
+      );
+
+      const missingOriginRes = await apiFetch(path, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: owner.cookie,
+        },
+        body: JSON.stringify({ userCode: codeBody.user_code }),
+      });
+      expect(missingOriginRes.status).toBe(403);
+      expect(((await missingOriginRes.json()) as { error: { code: string } }).error.code).toBe(
+        "invalid_origin",
+      );
+
+      const crossSiteHeaderRes = await apiFetch(path, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: "https://connect.test",
+          "Sec-Fetch-Site": "cross-site",
+          Cookie: owner.cookie,
+        },
+        body: JSON.stringify({ userCode: codeBody.user_code }),
+      });
+      expect(crossSiteHeaderRes.status).toBe(403);
+    }
+    expect(await readDeviceCodeRow()).toEqual({ userId: null, status: "pending" });
+
+    // 6. Unauthenticated same-origin POST is rejected with 401
+    const unauthApprove = await apiFetch("/api/auth/device/approve", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://connect.test",
+      },
+      body: JSON.stringify({ userCode: codeBody.user_code }),
+    });
+    expect(unauthApprove.status).toBe(401);
+    expect(await readDeviceCodeRow()).toEqual({ userId: null, status: "pending" });
+
+    // 7. Read-only same-origin POST /api/auth/device/verify inspects metadata WITHOUT claiming
+    const verifyRes = await apiFetch("/api/auth/device/verify", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: "https://connect.test",
+        Cookie: owner.cookie,
+      },
+      body: JSON.stringify({ userCode: codeBody.user_code }),
+    });
+    expect(verifyRes.status).toBe(200);
+    expect(await verifyRes.json()).toEqual({
+      user_code: codeBody.user_code,
+      status: "pending",
+      client_id: "zerohead-server",
+      scope: "computer:link",
+    });
+    // Still unclaimed after read-only inspect!
+    expect(await readDeviceCodeRow()).toEqual({ userId: null, status: "pending" });
+
+    // 8. Computer polls before approval -> authorization_pending
     const pendingRes = await apiFetch("/api/auth/device/token", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -122,33 +234,24 @@ describe("Accounts, Device-Code Flow, Computers, Devices & Plan Limits", () => {
     const pendingBody = (await pendingRes.json()) as { error: string };
     expect(pendingBody.error).toBe("authorization_pending");
 
-    // 5. Signed-in owner verifies/claims the user_code via GET /api/auth/device
-    const verifyRes = await apiFetch(
-      `/api/auth/device?user_code=${encodeURIComponent(codeBody.user_code)}`,
-      { headers: { Cookie: owner.cookie } },
-    );
-    expect(verifyRes.status).toBe(200);
-    const verifyBody = (await verifyRes.json()) as {
-      status: string;
-      client_id: string;
-      user_code: string;
-    };
-    expect(verifyBody.status).toBe("pending");
-    expect(verifyBody.client_id).toBe("zerohead-server");
-
-    // 6. Owner approves the device code (browser sends Origin header with Cookie)
+    // 9. Same-origin authenticated POST /api/auth/device/approve claims AND approves atomically
     const approveRes = await apiFetch("/api/auth/device/approve", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Origin: "https://connect.test",
+        "Sec-Fetch-Site": "same-origin",
         Cookie: owner.cookie,
       },
       body: JSON.stringify({ userCode: codeBody.user_code }),
     });
     expect(approveRes.status).toBe(200);
+    expect(await readDeviceCodeRow()).toEqual({
+      userId: owner.user.id,
+      status: "approved",
+    });
 
-    // 7. Computer polls again -> receives bearer access_token (session token)
+    // 10. Computer polls again -> receives bearer access_token (session token)
     const tokenRes = await apiFetch("/api/auth/device/token", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -166,7 +269,7 @@ describe("Accounts, Device-Code Flow, Computers, Devices & Plan Limits", () => {
     expect(tokenBody.token_type).toBe("Bearer");
     expect(tokenBody.access_token).toBeTruthy();
 
-    // 8. Computer uses that bearer token to register itself
+    // 11. Computer uses that bearer token to register itself
     const compKey = await generateP256PublicKey();
     const linkRes = await apiFetch("/v1/computers", {
       method: "POST",
@@ -188,7 +291,7 @@ describe("Accounts, Device-Code Flow, Computers, Devices & Plan Limits", () => {
     expect(linkBody.computer.public_key).toBe(compKey.base64url);
     expect(linkBody.credential.startsWith("zhc_")).toBe(true);
 
-    // 9. Computer credential works for /v1/computers/me
+    // 12. Computer credential works for /v1/computers/me
     const compMe = await apiFetch("/v1/computers/me", {
       headers: { Authorization: `Bearer ${linkBody.credential}` },
     });
@@ -196,7 +299,7 @@ describe("Accounts, Device-Code Flow, Computers, Devices & Plan Limits", () => {
     const compMeBody = (await compMe.json()) as { computer: { id: string } };
     expect(compMeBody.computer.id).toBe(linkBody.computer.id);
 
-    // 10. Device denial flow works too
+    // 13. Same-origin POST /api/auth/device/deny claims AND denies directly (without any GET claim)
     const denyCodeRes = await apiFetch("/api/auth/device/code", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -206,9 +309,6 @@ describe("Accounts, Device-Code Flow, Computers, Devices & Plan Limits", () => {
       device_code: string;
       user_code: string;
     };
-    await apiFetch(`/api/auth/device?user_code=${encodeURIComponent(denyCode.user_code)}`, {
-      headers: { Cookie: owner.cookie },
-    });
     const denyRes = await apiFetch("/api/auth/device/deny", {
       method: "POST",
       headers: {
@@ -219,6 +319,7 @@ describe("Accounts, Device-Code Flow, Computers, Devices & Plan Limits", () => {
       body: JSON.stringify({ userCode: denyCode.user_code }),
     });
     expect(denyRes.status).toBe(200);
+
     const deniedPoll = await apiFetch("/api/auth/device/token", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -331,6 +432,142 @@ describe("Accounts, Device-Code Flow, Computers, Devices & Plan Limits", () => {
       headers: { Authorization: `Bearer ${c1.credential}` },
     });
     expect(oldCredRes.status).toBe(401);
+  });
+
+  it("allows unlinking a computer and linking a new one under the free plan", async () => {
+    const owner = await signUpUser(`relink-free-${crypto.randomUUID()}@example.com`);
+    const key1 = await generateP256PublicKey();
+    const key2 = await generateP256PublicKey();
+
+    // Link 1st computer under free plan
+    const c1Res = await apiFetch("/v1/computers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: owner.cookie },
+      body: JSON.stringify({ name: "Old Laptop", public_key: key1.base64url }),
+    });
+    expect(c1Res.status).toBe(201);
+    const c1 = (await c1Res.json()) as {
+      computer: { id: string };
+      credential: string;
+    };
+
+    // Attempting a 2nd computer while 1st is linked fails with 403
+    const blockedRes = await apiFetch("/v1/computers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: owner.cookie },
+      body: JSON.stringify({ name: "New Laptop", public_key: key2.base64url }),
+    });
+    expect(blockedRes.status).toBe(403);
+
+    // Unlink 1st computer (still on free plan)
+    const unlinkRes = await apiFetch(`/v1/computers/${c1.computer.id}`, {
+      method: "DELETE",
+      headers: { Cookie: owner.cookie },
+    });
+    expect(unlinkRes.status).toBe(200);
+
+    // Old credential is invalidated and free-plan usage is back to 0
+    const oldCredRes = await apiFetch("/v1/computers/me", {
+      headers: { Authorization: `Bearer ${c1.credential}` },
+    });
+    expect(oldCredRes.status).toBe(401);
+
+    const meAfterUnlink = (await (
+      await apiFetch("/v1/me", { headers: { Cookie: owner.cookie } })
+    ).json()) as { plan: { id: string; max_computers: number }; usage: { computers: number } };
+    expect(meAfterUnlink.plan.id).toBe("free");
+    expect(meAfterUnlink.plan.max_computers).toBe(1);
+    expect(meAfterUnlink.usage.computers).toBe(0);
+
+    // Linking a replacement computer under the free plan now succeeds
+    const c2Res = await apiFetch("/v1/computers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: owner.cookie },
+      body: JSON.stringify({ name: "New Laptop", public_key: key2.base64url }),
+    });
+    expect(c2Res.status).toBe(201);
+    const c2 = (await c2Res.json()) as {
+      computer: { id: string; name: string };
+      credential: string;
+    };
+    expect(c2.computer.id).not.toBe(c1.computer.id);
+    expect(c2.computer.name).toBe("New Laptop");
+
+    const newCredRes = await apiFetch("/v1/computers/me", {
+      headers: { Authorization: `Bearer ${c2.credential}` },
+    });
+    expect(newCredRes.status).toBe(200);
+    expect(((await newCredRes.json()) as { computer: { id: string } }).computer.id).toBe(
+      c2.computer.id,
+    );
+  });
+
+  it("allows only one registration when two concurrent requests race at the free-tier limit", async () => {
+    const owner = await signUpUser(`race-free-${crypto.randomUUID()}@example.com`);
+    const [ck1, ck2, dk1, dk2] = await Promise.all([
+      generateP256PublicKey(),
+      generateP256PublicKey(),
+      generateP256PublicKey(),
+      generateP256PublicKey(),
+    ]);
+
+    // Race two concurrent computer registrations at free-tier limit (max 1)
+    const compResponses = await Promise.all([
+      apiFetch("/v1/computers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: owner.cookie },
+        body: JSON.stringify({ name: "Race Mac A", public_key: ck1.base64url }),
+      }),
+      apiFetch("/v1/computers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: owner.cookie },
+        body: JSON.stringify({ name: "Race Mac B", public_key: ck2.base64url }),
+      }),
+    ]);
+
+    const compStatuses = compResponses.map((r) => r.status).sort((a, b) => a - b);
+    expect(compStatuses).toEqual([201, 403]);
+    const compRejected = compResponses.find((r) => r.status === 403)!;
+    const compErr = (await compRejected.json()) as {
+      error: { code: string; details: { resource: string; limit: number } };
+    };
+    expect(compErr.error.code).toBe("plan_limit_exceeded");
+    expect(compErr.error.details.resource).toBe("computer");
+    expect(compErr.error.details.limit).toBe(1);
+
+    const listedComputers = (await (
+      await apiFetch("/v1/computers", { headers: { Cookie: owner.cookie } })
+    ).json()) as { computers: unknown[] };
+    expect(listedComputers.computers).toHaveLength(1);
+
+    // Race two concurrent device registrations at free-tier limit (max 1)
+    const devResponses = await Promise.all([
+      apiFetch("/v1/devices", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: owner.cookie },
+        body: JSON.stringify({ name: "Race Phone A", public_key: dk1.base64url }),
+      }),
+      apiFetch("/v1/devices", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: owner.cookie },
+        body: JSON.stringify({ name: "Race Phone B", public_key: dk2.base64url }),
+      }),
+    ]);
+
+    const devStatuses = devResponses.map((r) => r.status).sort((a, b) => a - b);
+    expect(devStatuses).toEqual([201, 403]);
+    const devRejected = devResponses.find((r) => r.status === 403)!;
+    const devErr = (await devRejected.json()) as {
+      error: { code: string; details: { resource: string; limit: number } };
+    };
+    expect(devErr.error.code).toBe("plan_limit_exceeded");
+    expect(devErr.error.details.resource).toBe("device");
+    expect(devErr.error.details.limit).toBe(1);
+
+    const listedDevices = (await (
+      await apiFetch("/v1/devices", { headers: { Cookie: owner.cookie } })
+    ).json()) as { devices: unknown[] };
+    expect(listedDevices.devices).toHaveLength(1);
   });
 
   it("enforces the free-tier one-device limit, supports list/remove, and isolates accounts", async () => {

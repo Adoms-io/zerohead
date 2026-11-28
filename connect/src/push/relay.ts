@@ -6,6 +6,7 @@ import {
 } from "../db/repository.js";
 import type { Env } from "../env.js";
 import { ConnectError } from "../errors.js";
+import { validatePushEndpoint } from "./endpoint.js";
 
 export type PushFetch = (
   input: string | URL | Request,
@@ -105,15 +106,23 @@ export async function sendPushNotification(
     );
   }
 
+  // Re-validate the stored endpoint at send time to prevent SSRF via
+  // tampered or legacy database rows.
+  const validatedEndpoint = validatePushEndpoint(
+    sub.endpoint,
+    input.env.PUSH_ALLOWED_EXTRA_HOSTS,
+  );
+
   const { authorization } = await signVapidAuthorizationHeader({
     vapidPrivateKeyJwkJson: input.env.VAPID_PRIVATE_KEY_JWK,
     subject: input.env.VAPID_SUBJECT,
-    endpoint: sub.endpoint,
+    endpoint: validatedEndpoint,
   });
 
   const outboundFetch: PushFetch = input.pushFetch ?? ((req, init) => fetch(req, init));
-  const upstream = await outboundFetch(sub.endpoint, {
+  const upstream = await outboundFetch(validatedEndpoint, {
     method: "POST",
+    redirect: "manual",
     headers: {
       Authorization: authorization,
       "Content-Encoding": "aes128gcm",
@@ -123,6 +132,18 @@ export async function sendPushNotification(
     },
     body: toArrayBuffer(rawCiphertext),
   });
+
+  if (
+    upstream.type === "opaqueredirect" ||
+    (upstream.status >= 300 && upstream.status < 400)
+  ) {
+    throw new ConnectError(
+      502,
+      "push_delivery_failed",
+      `Push service returned redirect status ${upstream.status}; redirects are not followed`,
+      { upstream_status: upstream.status },
+    );
+  }
 
   if (upstream.status === 404 || upstream.status === 410) {
     await deletePushSubscription(input.env.DB, input.userId, input.deviceId);

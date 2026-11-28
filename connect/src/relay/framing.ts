@@ -9,6 +9,7 @@ export type RelayFrameTypeValue = (typeof RelayFrameType)[keyof typeof RelayFram
 export const RELAY_HEADER_BYTES = 5;
 export const RELAY_MAX_PAYLOAD_BYTES = 1024 * 1024; // 1 MiB
 export const RELAY_MAX_FRAME_BYTES = RELAY_HEADER_BYTES + RELAY_MAX_PAYLOAD_BYTES;
+export const RELAY_MAX_CONN_ID = 0xffffffff;
 
 export const RELAY_CLOSE = {
   NORMAL: { code: 1000, reason: "normal_closure" },
@@ -22,6 +23,7 @@ export const RELAY_CLOSE = {
   COMPUTER_RECONNECTED: { code: 4005, reason: "computer_reconnected" },
   TOO_MANY_CONNECTIONS: { code: 4008, reason: "too_many_connections" },
   RATE_LIMITED: { code: 4009, reason: "rate_limited" },
+  CONN_ID_EXHAUSTED: { code: 4010, reason: "conn_id_exhausted" },
   DECRYPTION_FAILED: { code: 4400, reason: "decryption_failed" },
   UNAUTHORIZED: { code: 4401, reason: "unauthorized" },
 } as const;
@@ -131,4 +133,32 @@ export function sanitizeCloseCode(code: number): number {
   if (ALLOWED_1XXX_CLOSE_CODES.has(code)) return code;
   if (code >= 3000 && code <= 4999) return code;
   return 1000;
+}
+
+/**
+ * Selects the next unused non-zero connection ID in `[1, maxConnId]` starting
+ * from `start` and wrapping around to `1`. Never returns an ID present in
+ * `liveIds`. Returns `null` when every ID in `[1, maxConnId]` is live.
+ */
+export function findFreeConnId(
+  start: number,
+  liveIds: ReadonlySet<number>,
+  maxConnId = RELAY_MAX_CONN_ID,
+): { connId: number; next: number } | null {
+  const bound = Math.min(Math.max(1, Math.trunc(maxConnId)), RELAY_MAX_CONN_ID);
+  if (liveIds.size >= bound) {
+    return null;
+  }
+
+  let candidate =
+    Number.isInteger(start) && start >= 1 && start <= bound ? start : 1;
+  const maxProbes = Math.min(bound, liveIds.size + 1);
+  for (let i = 0; i < maxProbes; i++) {
+    if (!liveIds.has(candidate)) {
+      const next = candidate >= bound ? 1 : candidate + 1;
+      return { connId: candidate, next };
+    }
+    candidate = candidate >= bound ? 1 : candidate + 1;
+  }
+  return null;
 }

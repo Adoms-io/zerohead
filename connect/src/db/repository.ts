@@ -6,6 +6,7 @@ import {
 } from "../crypto/encoding.js";
 import { validateP256PublicKey } from "../crypto/p256.js";
 import { ConnectError } from "../errors.js";
+import { validatePushEndpoint } from "../push/endpoint.js";
 
 export interface PlanRecord {
   id: string;
@@ -404,27 +405,18 @@ export async function deleteDevice(
   return true;
 }
 
-export function validatePushEndpoint(raw: unknown): string {
-  if (typeof raw !== "string" || raw.trim().length === 0 || raw.length > 2048) {
-    throw new ConnectError(400, "invalid_request", "endpoint must be a valid https URL");
-  }
-  let url: URL;
-  try {
-    url = new URL(raw);
-  } catch {
-    throw new ConnectError(400, "invalid_request", "endpoint must be a valid https URL");
-  }
-  if (url.protocol !== "https:") {
-    throw new ConnectError(400, "invalid_request", "Push subscription endpoint must use https");
-  }
-  return url.toString();
-}
+export { validatePushEndpoint };
 
 export async function upsertPushSubscription(
   db: D1Database,
-  input: { userId: string; deviceId: string; endpoint: unknown },
+  input: {
+    userId: string;
+    deviceId: string;
+    endpoint: unknown;
+    extraAllowedHosts?: string;
+  },
 ): Promise<PushSubscriptionRecord> {
-  const endpoint = validatePushEndpoint(input.endpoint);
+  const endpoint = validatePushEndpoint(input.endpoint, input.extraAllowedHosts);
   const device = await getDeviceForUser(db, input.userId, input.deviceId);
   if (!device) {
     throw new ConnectError(404, "device_not_found", "Device not found");
@@ -477,4 +469,42 @@ export async function deletePushSubscription(
     .run();
 
   return (res.meta.changes ?? 0) > 0;
+}
+
+export interface DeviceCodeLookupRecord {
+  id: string;
+  userCode: string;
+  userId: string | null;
+  expiresAt: string;
+  status: string;
+  clientId: string | null;
+  scope: string | null;
+}
+
+/**
+ * Read-only lookup of a Better Auth deviceCode row by userCode.
+ * Never mutates userId or status.
+ */
+export async function findDeviceCodeByUserCodeReadOnly(
+  db: D1Database,
+  rawUserCode: string,
+): Promise<DeviceCodeLookupRecord | null> {
+  const query = `SELECT id, userCode, userId, expiresAt, status, clientId, scope
+                 FROM deviceCode
+                 WHERE userCode = ?`;
+  const exact = await db
+    .prepare(query)
+    .bind(rawUserCode)
+    .first<DeviceCodeLookupRecord>();
+  if (exact) {
+    return exact;
+  }
+  const normalized = rawUserCode.replace(/[^a-zA-Z0-9]/g, "").toUpperCase();
+  if (normalized === rawUserCode || normalized.length === 0) {
+    return null;
+  }
+  return db
+    .prepare(query)
+    .bind(normalized)
+    .first<DeviceCodeLookupRecord>();
 }

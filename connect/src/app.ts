@@ -8,6 +8,7 @@ import {
   deleteComputer,
   deleteDevice,
   deletePushSubscription,
+  findDeviceCodeByUserCodeReadOnly,
   getAccountPlan,
   getAccountUsage,
   getComputerForUser,
@@ -90,6 +91,85 @@ async function parseJsonBody(c: Context): Promise<Record<string, unknown>> {
   return body as Record<string, unknown>;
 }
 
+function requireSameOrigin(c: Context<{ Bindings: Env }>): string {
+  const expectedOrigin = new URL(getIssuer(c.env)).origin;
+  const origin = c.req.header("origin");
+  if (!origin || origin !== expectedOrigin) {
+    throw new ConnectError(
+      403,
+      "invalid_origin",
+      "Request Origin must match the Connect service origin",
+    );
+  }
+  const secFetchSite = c.req.header("sec-fetch-site");
+  if (secFetchSite && secFetchSite !== "same-origin") {
+    throw new ConnectError(
+      403,
+      "invalid_origin",
+      "Cross-site requests are not allowed for device authorization",
+    );
+  }
+  return expectedOrigin;
+}
+
+function forwardSessionHeaders(req: Request): Headers {
+  const headers = new Headers();
+  const cookie = req.headers.get("cookie");
+  if (cookie) headers.set("cookie", cookie);
+  const authorization = req.headers.get("authorization");
+  if (authorization) headers.set("authorization", authorization);
+  return headers;
+}
+
+function parseStoredTimestampMs(raw: string | number): number {
+  if (typeof raw === "number") return raw;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  return Date.parse(raw);
+}
+
+async function handleDeviceDecision(
+  c: Context<{ Bindings: Env }>,
+  action: "approve" | "deny",
+): Promise<Response> {
+  const expectedOrigin = requireSameOrigin(c);
+  await requireUserSession(c);
+  const body = await parseJsonBody(c);
+  const userCode = body["userCode"];
+  if (typeof userCode !== "string" || userCode.trim().length === 0) {
+    throw new ConnectError(400, "invalid_request", "userCode is required");
+  }
+  const trimmedCode = userCode.trim();
+
+  const auth = createAuth(c.env);
+  const issuer = getIssuer(c.env);
+
+  // Claim the pending device code only inside this CSRF-protected, authenticated POST handler.
+  const claimRes = await auth.handler(
+    new Request(
+      `${issuer}/api/auth/device?user_code=${encodeURIComponent(trimmedCode)}`,
+      {
+        method: "GET",
+        headers: forwardSessionHeaders(c.req.raw),
+      },
+    ),
+  );
+  if (!claimRes.ok) {
+    return claimRes;
+  }
+
+  const actionHeaders = forwardSessionHeaders(c.req.raw);
+  actionHeaders.set("content-type", "application/json");
+  actionHeaders.set("origin", expectedOrigin);
+
+  return auth.handler(
+    new Request(`${issuer}/api/auth/device/${action}`, {
+      method: "POST",
+      headers: actionHeaders,
+      body: JSON.stringify({ userCode: trimmedCode }),
+    }),
+  );
+}
+
 export function createApp(options: AppOptions = {}) {
   const app = new Hono<{ Bindings: Env }>();
 
@@ -132,9 +212,80 @@ export function createApp(options: AppOptions = {}) {
     });
   });
 
+  // --- Device-code CSRF protection & read-only/POST handlers ---
+  // Block Better Auth's GET /api/auth/device route which claims a pending code
+  // on GET (without CSRF origin protection). Claiming happens exclusively inside
+  // the same-origin, session-checked POST /approve and /deny handlers below.
+
+  const rejectDirectDeviceEndpoint = () =>
+    errorResponse(
+      new ConnectError(
+        405,
+        "method_not_allowed",
+        "Direct access to /api/auth/device is disabled; use same-origin POST /api/auth/device/verify, /approve, or /deny",
+      ),
+    );
+
+  app.all("/api/auth/device", rejectDirectDeviceEndpoint);
+  app.all("/api/auth/device/", rejectDirectDeviceEndpoint);
+
+  app.post("/api/auth/device/verify", async (c) => {
+    requireSameOrigin(c);
+    const user = await requireUserSession(c);
+    const body = await parseJsonBody(c);
+    const userCode = body["userCode"];
+    if (typeof userCode !== "string" || userCode.trim().length === 0) {
+      throw new ConnectError(400, "invalid_request", "userCode is required");
+    }
+
+    const row = await findDeviceCodeByUserCodeReadOnly(c.env.DB, userCode.trim());
+    if (!row) {
+      return c.json(
+        { error: "invalid_request", error_description: "Invalid user code" },
+        400,
+        { "Cache-Control": "no-store" },
+      );
+    }
+    if (parseStoredTimestampMs(row.expiresAt) < Date.now()) {
+      return c.json(
+        { error: "expired_token", error_description: "Device code has expired" },
+        400,
+        { "Cache-Control": "no-store" },
+      );
+    }
+    if (row.userId !== null && row.userId !== user.id) {
+      return c.json(
+        {
+          error: "access_denied",
+          error_description: "You are not authorized to inspect this device code",
+        },
+        403,
+        { "Cache-Control": "no-store" },
+      );
+    }
+
+    return c.json(
+      {
+        user_code: row.userCode,
+        status: row.status,
+        client_id: row.clientId,
+        scope: row.scope,
+      },
+      200,
+      { "Cache-Control": "no-store" },
+    );
+  });
+
+  app.post("/api/auth/device/approve", (c) => handleDeviceDecision(c, "approve"));
+  app.post("/api/auth/device/deny", (c) => handleDeviceDecision(c, "deny"));
+
   // --- Better Auth routes ---
 
   app.all("/api/auth/*", (c) => {
+    const normalizedPath = new URL(c.req.url).pathname.replace(/\/+$/, "");
+    if (normalizedPath === "/api/auth/device") {
+      return rejectDirectDeviceEndpoint();
+    }
     const auth = createAuth(c.env);
     return auth.handler(c.req.raw);
   });
@@ -311,6 +462,7 @@ export function createApp(options: AppOptions = {}) {
       userId: user.id,
       deviceId,
       endpoint: body["endpoint"],
+      extraAllowedHosts: c.env.PUSH_ALLOWED_EXTRA_HOSTS,
     });
     return c.json({
       device_id: subscription.device_id,

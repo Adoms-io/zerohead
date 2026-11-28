@@ -55,9 +55,9 @@ export interface SignAccessPassParams {
 export interface VerifyAccessPassOptions {
   expectedIssuer: string;
   expectedComputerId: string;
-  expectedUserId?: string;
-  expectedDeviceId?: string;
-  expectedDevicePubHash?: string;
+  expectedUserId: string;
+  expectedDeviceId: string;
+  expectedDevicePubHash: string;
   nowSeconds?: number;
   clockSkewSeconds?: number;
 }
@@ -227,6 +227,49 @@ export async function verifyAccessPassOffline(
   jwks: JwksDocument,
   options: VerifyAccessPassOptions,
 ): Promise<AccessPassClaims> {
+  if (!options || typeof options !== "object") {
+    throw new AccessPassVerificationError(
+      "missing_expected_binding",
+      "Verification options with all expected identity bindings are required",
+    );
+  }
+  if (typeof options.expectedIssuer !== "string" || options.expectedIssuer.length === 0) {
+    throw new AccessPassVerificationError(
+      "missing_expected_binding",
+      "expectedIssuer is required",
+    );
+  }
+  if (
+    typeof options.expectedComputerId !== "string" ||
+    options.expectedComputerId.length === 0
+  ) {
+    throw new AccessPassVerificationError(
+      "missing_expected_binding",
+      "expectedComputerId is required",
+    );
+  }
+  if (typeof options.expectedUserId !== "string" || options.expectedUserId.length === 0) {
+    throw new AccessPassVerificationError(
+      "missing_expected_binding",
+      "expectedUserId is required",
+    );
+  }
+  if (typeof options.expectedDeviceId !== "string" || options.expectedDeviceId.length === 0) {
+    throw new AccessPassVerificationError(
+      "missing_expected_binding",
+      "expectedDeviceId is required",
+    );
+  }
+  if (
+    typeof options.expectedDevicePubHash !== "string" ||
+    options.expectedDevicePubHash.length !== 43
+  ) {
+    throw new AccessPassVerificationError(
+      "missing_expected_binding",
+      "expectedDevicePubHash must be a 43-character base64url SHA-256 hash",
+    );
+  }
+
   if (typeof token !== "string" || token.length === 0) {
     throw new AccessPassVerificationError("malformed_token", "Token must be a non-empty string");
   }
@@ -331,16 +374,13 @@ export async function verifyAccessPassOffline(
   if (typeof payload["sub"] !== "string" || payload["sub"].length === 0) {
     throw new AccessPassVerificationError("invalid_claims", "Missing sub claim");
   }
-  if (options.expectedUserId !== undefined && payload["sub"] !== options.expectedUserId) {
+  if (payload["sub"] !== options.expectedUserId) {
     throw new AccessPassVerificationError("invalid_subject", "Token subject does not match");
   }
   if (typeof payload["device_id"] !== "string" || payload["device_id"].length === 0) {
     throw new AccessPassVerificationError("invalid_claims", "Missing device_id claim");
   }
-  if (
-    options.expectedDeviceId !== undefined &&
-    payload["device_id"] !== options.expectedDeviceId
-  ) {
+  if (payload["device_id"] !== options.expectedDeviceId) {
     throw new AccessPassVerificationError("invalid_device", "Token device_id does not match");
   }
   if (
@@ -349,10 +389,7 @@ export async function verifyAccessPassOffline(
   ) {
     throw new AccessPassVerificationError("invalid_claims", "Missing or invalid device_pub_hash");
   }
-  if (
-    options.expectedDevicePubHash !== undefined &&
-    payload["device_pub_hash"] !== options.expectedDevicePubHash
-  ) {
+  if (payload["device_pub_hash"] !== options.expectedDevicePubHash) {
     throw new AccessPassVerificationError(
       "invalid_device_key",
       "Token device_pub_hash does not match",
@@ -370,10 +407,13 @@ export async function verifyAccessPassOffline(
   if (
     typeof payload["iat"] !== "number" ||
     typeof payload["exp"] !== "number" ||
-    !Number.isFinite(payload["iat"]) ||
-    !Number.isFinite(payload["exp"])
+    !Number.isSafeInteger(payload["iat"]) ||
+    !Number.isSafeInteger(payload["exp"])
   ) {
-    throw new AccessPassVerificationError("invalid_claims", "Missing numeric iat/exp claims");
+    throw new AccessPassVerificationError(
+      "invalid_claims",
+      "iat and exp claims must be finite integers",
+    );
   }
 
   const now = options.nowSeconds ?? Math.floor(Date.now() / 1000);

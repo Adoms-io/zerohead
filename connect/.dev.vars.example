@@ -18,3 +18,6 @@ VAPID_PRIVATE_KEY_JWK={"kty":"EC","crv":"P-256","x":"REPLACE","y":"REPLACE","d":
 
 # Contact URI for VAPID `sub` claim (mailto: or https:)
 VAPID_SUBJECT=mailto:push@zerohead.example
+
+# Optional comma-separated extra push service hosts (exact or .suffix) for local testing only
+# PUSH_ALLOWED_EXTRA_HOSTS=push.test.local
