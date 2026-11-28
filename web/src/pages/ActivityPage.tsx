@@ -14,8 +14,10 @@ import {
   EmptyState,
   ErrorState,
   LoadingState,
+  OfflineState,
   PageHeader,
 } from "../components/ui";
+import { formatErrorMessage } from "../lib/errors";
 import {
   formatActor,
   formatRelativeTime,
@@ -36,7 +38,7 @@ function formatDetails(details: Activity["details"]): string | null {
 }
 
 export function ActivityPage() {
-  const { activeCompanyId } = useApi();
+  const { activeCompanyId, connection, reconnectNow } = useApi();
   const [limit, setLimit] = useState(50);
 
   const activityQuery = useActivity(activeCompanyId, limit);
@@ -58,6 +60,10 @@ export function ActivityPage() {
   );
 
   const items = activityQuery.data ?? [];
+  const isOfflineUnloaded =
+    activityQuery.data === undefined &&
+    !activityQuery.isError &&
+    connection.state !== "connected";
 
   function renderEntityLink(entry: Activity) {
     if (entry.entity_type === "task") {
@@ -119,13 +125,14 @@ export function ActivityPage() {
 
       {activityQuery.isLoading ? (
         <LoadingState label="Loading activity…" />
+      ) : isOfflineUnloaded ? (
+        <OfflineState resource="activity" onReconnect={reconnectNow} />
       ) : activityQuery.isError ? (
         <ErrorState
-          message={
-            activityQuery.error instanceof Error
-              ? activityQuery.error.message
-              : "Could not load activity."
-          }
+          message={formatErrorMessage(
+            activityQuery.error,
+            "Could not load activity.",
+          )}
           onRetry={() => void activityQuery.refetch()}
         />
       ) : items.length === 0 ? (
@@ -133,6 +140,11 @@ export function ActivityPage() {
           icon={<ActivityIcon className="h-5 w-5" aria-hidden="true" />}
           title="No activity yet"
           description="Actions taken by you, zerohead and your agents will show up here in real time."
+          action={
+            <Link to="/tasks">
+              <Button variant="primary">Go to tasks</Button>
+            </Link>
+          }
         />
       ) : (
         <div className="space-y-4">
@@ -172,7 +184,7 @@ export function ActivityPage() {
                       <code className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-secondary)]">
                         {entry.action}
                       </code>
-                      <span className="min-w-0 truncate">
+                      <span className="min-w-0 break-words">
                         {renderEntityLink(entry)}
                       </span>
                     </div>
@@ -201,9 +213,10 @@ export function ActivityPage() {
               <Button
                 variant="secondary"
                 size="sm"
+                disabled={activityQuery.isPlaceholderData}
                 onClick={() => setLimit((prev) => Math.min(500, prev + 100))}
               >
-                Load more
+                {activityQuery.isPlaceholderData ? "Loading more…" : "Load more"}
               </Button>
             </div>
           ) : null}

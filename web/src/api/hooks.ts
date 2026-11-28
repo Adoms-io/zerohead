@@ -1,4 +1,9 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  keepPreviousData,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import { mergeRunLogEntries, queryKeys } from "./events";
 import { fetchHealth } from "./http";
 import { useApi } from "./provider";
@@ -306,14 +311,17 @@ export function useAddTaskComment() {
     mutationFn: async (params: TasksCommentParams) =>
       (await client.rpc("tasks.comment", params)).comment,
     onSuccess: (comment, params) => {
-      queryClient.setQueryData<TaskComment[]>(
-        queryKeys.taskComments(params.company_id, params.task_id),
-        (prev) => {
-          if (!prev) return [comment];
+      const key = queryKeys.taskComments(params.company_id, params.task_id);
+      const existing = queryClient.getQueryData<TaskComment[]>(key);
+      if (existing) {
+        queryClient.setQueryData<TaskComment[]>(key, (prev) => {
+          if (!prev) return prev;
           if (prev.some((c) => c.id === comment.id)) return prev;
           return [...prev, comment];
-        },
-      );
+        });
+      } else {
+        void queryClient.invalidateQueries({ queryKey: key });
+      }
     },
   });
 }
@@ -354,6 +362,15 @@ export function useRun(companyId: CompanyId | null, runId: RunId | null) {
   });
 }
 
+function isContiguousLog(entries: RunLogEntry[]): boolean {
+  for (let i = 1; i < entries.length; i += 1) {
+    if (entries[i]!.seq !== entries[i - 1]!.seq + 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function useRunLog(companyId: CompanyId | null, runId: RunId | null) {
   const { client } = useApi();
   const queryClient = useQueryClient();
@@ -362,15 +379,39 @@ export function useRunLog(companyId: CompanyId | null, runId: RunId | null) {
     queryKey:
       companyId && runId ? queryKeys.runLog(companyId, runId) : ["run-log", "none"],
     queryFn: async () => {
-      const result = await client.rpc("runs.log", {
-        company_id: companyId!,
-        run_id: runId!,
+      const key = queryKeys.runLog(companyId!, runId!);
+      const before = queryClient.getQueryData<RunLogEntry[]>(key);
+      const afterSeq =
+        before && before.length > 0 && isContiguousLog(before)
+          ? before[before.length - 1]!.seq
+          : undefined;
+
+      // Buffer any live run.event frames that arrive while runs.log is in flight
+      const buffered: RunLogEntry[] = [];
+      const offEvent = client.onEvent((frame) => {
+        if (
+          frame.event === "run.event" &&
+          frame.company_id === companyId &&
+          frame.data.run_id === runId
+        ) {
+          buffered.push(frame.data.entry);
+        }
       });
-      // Merge with any live run.event frames that arrived while this fetch was in flight
-      const current = queryClient.getQueryData<RunLogEntry[]>(
-        queryKeys.runLog(companyId!, runId!),
-      );
-      return mergeRunLogEntries(current, result.entries);
+
+      try {
+        const result = await client.rpc("runs.log", {
+          company_id: companyId!,
+          run_id: runId!,
+          ...(afterSeq !== undefined ? { after_seq: afterSeq } : {}),
+        });
+        const current = queryClient.getQueryData<RunLogEntry[]>(key);
+        return mergeRunLogEntries(current ?? before, [
+          ...result.entries,
+          ...buffered,
+        ]);
+      } finally {
+        offEvent();
+      }
     },
     enabled: connected && Boolean(companyId) && Boolean(runId),
   });
@@ -402,6 +443,7 @@ export function useActivity(companyId: CompanyId | null, limit = 50) {
       : ["activity", "none"],
     queryFn: async () =>
       (await client.rpc("activity.list", { company_id: companyId!, limit })).activity,
+    placeholderData: keepPreviousData,
     enabled: connected && Boolean(companyId),
   });
 }

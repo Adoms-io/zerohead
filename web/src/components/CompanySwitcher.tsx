@@ -2,20 +2,32 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Building2, Check, ChevronsUpDown, Pencil, Plus } from "lucide-react";
+import { useLocation, useNavigate } from "react-router";
 import { useCreateCompany, useUpdateCompany } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { Company } from "../api/types";
+import type { Company, CompanyId } from "../api/types";
+import { formatErrorMessage } from "../lib/errors";
 import { Sheet } from "./Sheet";
 import { Button, Field, Input } from "./ui";
+
+function listRouteForDetailPath(pathname: string): string | null {
+  if (pathname.startsWith("/tasks/")) return "/tasks";
+  if (pathname.startsWith("/agents/")) return "/agents";
+  if (pathname.startsWith("/runs/")) return "/runs";
+  return null;
+}
 
 export function CompanySwitcher({ companies }: { companies: Company[] }) {
   const { activeCompanyId, setActiveCompanyId } = useApi();
   const createCompany = useCreateCompany();
   const updateCompany = useUpdateCompany();
+  const location = useLocation();
+  const navigate = useNavigate();
 
   const active =
     companies.find((c) => c.id === activeCompanyId) ?? companies[0] ?? null;
 
+  const [menuOpen, setMenuOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState("");
   const [createError, setCreateError] = useState<string | null>(null);
@@ -23,6 +35,15 @@ export function CompanySwitcher({ companies }: { companies: Company[] }) {
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameValue, setRenameValue] = useState("");
   const [renameError, setRenameError] = useState<string | null>(null);
+
+  function selectCompany(companyId: CompanyId) {
+    if (companyId === activeCompanyId) return;
+    setActiveCompanyId(companyId);
+    const listRoute = listRouteForDetailPath(location.pathname);
+    if (listRoute) {
+      navigate(listRoute);
+    }
+  }
 
   async function handleCreate(e: FormEvent) {
     e.preventDefault();
@@ -35,10 +56,14 @@ export function CompanySwitcher({ companies }: { companies: Company[] }) {
     try {
       const company = await createCompany.mutateAsync({ name: trimmed });
       setActiveCompanyId(company.id);
+      const listRoute = listRouteForDetailPath(location.pathname);
+      if (listRoute) {
+        navigate(listRoute);
+      }
       setNewName("");
       setCreateOpen(false);
     } catch (error) {
-      setCreateError(error instanceof Error ? error.message : "Could not create company.");
+      setCreateError(formatErrorMessage(error, "Could not create company."));
     }
   }
 
@@ -55,18 +80,22 @@ export function CompanySwitcher({ companies }: { companies: Company[] }) {
       await updateCompany.mutateAsync({ company_id: active.id, name: trimmed });
       setRenameOpen(false);
     } catch (error) {
-      setRenameError(error instanceof Error ? error.message : "Could not rename company.");
+      setRenameError(formatErrorMessage(error, "Could not rename company."));
     }
   }
 
   return (
     <>
-      <DropdownMenu.Root>
+      <DropdownMenu.Root
+        open={menuOpen}
+        onOpenChange={setMenuOpen}
+        modal={false}
+      >
         <DropdownMenu.Trigger asChild>
           <button
             type="button"
             aria-label="Switch company"
-            className="flex min-h-9 max-w-[200px] items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 py-1.5 text-left text-sm font-medium text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer sm:max-w-full sm:w-full"
+            className="flex min-h-11 w-full max-w-[220px] items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 py-1.5 text-left text-sm font-medium text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer sm:max-w-full"
           >
             <Building2
               className="h-4 w-4 shrink-0 text-[var(--accent)]"
@@ -96,8 +125,8 @@ export function CompanySwitcher({ companies }: { companies: Company[] }) {
               return (
                 <DropdownMenu.Item
                   key={company.id}
-                  onSelect={() => setActiveCompanyId(company.id)}
-                  className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-sm text-[var(--text)] outline-none hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] cursor-pointer"
+                  onSelect={() => selectCompany(company.id)}
+                  className="flex min-h-10 items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-sm text-[var(--text)] outline-none hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] cursor-pointer"
                 >
                   <span className="truncate">{company.name}</span>
                   {selected ? (
@@ -115,11 +144,12 @@ export function CompanySwitcher({ companies }: { companies: Company[] }) {
             {active ? (
               <DropdownMenu.Item
                 onSelect={() => {
+                  setMenuOpen(false);
                   setRenameValue(active.name);
                   setRenameError(null);
                   setRenameOpen(true);
                 }}
-                className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-sm text-[var(--text-secondary)] outline-none hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] cursor-pointer"
+                className="flex min-h-10 items-center gap-2 rounded-lg px-2.5 py-2 text-sm text-[var(--text-secondary)] outline-none hover:bg-[var(--surface-hover)] focus:bg-[var(--surface-hover)] cursor-pointer"
               >
                 <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                 Rename company
@@ -128,11 +158,12 @@ export function CompanySwitcher({ companies }: { companies: Company[] }) {
 
             <DropdownMenu.Item
               onSelect={() => {
+                setMenuOpen(false);
                 setNewName("");
                 setCreateError(null);
                 setCreateOpen(true);
               }}
-              className="flex items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium text-[var(--accent-text)] outline-none hover:bg-[var(--accent-soft)] focus:bg-[var(--accent-soft)] cursor-pointer"
+              className="flex min-h-10 items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium text-[var(--accent-text)] outline-none hover:bg-[var(--accent-soft)] focus:bg-[var(--accent-soft)] cursor-pointer"
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
               New company

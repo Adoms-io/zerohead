@@ -1,9 +1,10 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
-import { Building2, ArrowRight } from "lucide-react";
+import { ArrowRight, Building2 } from "lucide-react";
 import { useCreateCompany } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { Button, Card, Field, Input } from "../components/ui";
+import { formatErrorMessage } from "../lib/errors";
 
 export function FirstCompanyPage() {
   const { setActiveCompanyId, connection } = useApi();
@@ -23,9 +24,7 @@ export function FirstCompanyPage() {
       const company = await createCompany.mutateAsync({ name: trimmed });
       setActiveCompanyId(company.id);
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Could not create the company.",
-      );
+      setError(formatErrorMessage(err, "Could not create the company."));
     }
   }
 
@@ -33,7 +32,7 @@ export function FirstCompanyPage() {
     <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] px-4 py-8">
       <div className="w-full max-w-md space-y-4">
         <div className="flex items-center gap-2.5">
-          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-base font-bold text-white">
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent-solid)] text-base font-bold text-white">
             z
           </span>
           <div>
@@ -50,7 +49,7 @@ export function FirstCompanyPage() {
 
         <Card className="p-5">
           <div className="mb-4 flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)]">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-soft)] text-[var(--accent-text)]">
               <Building2 className="h-5 w-5" aria-hidden="true" />
             </div>
             <div>

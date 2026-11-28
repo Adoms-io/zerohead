@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { useLocation, useNavigate } from "react-router";
-import { KeyRound, Loader2, ShieldAlert, Terminal } from "lucide-react";
+import { ArrowRight, KeyRound, Loader2, ShieldAlert, Terminal } from "lucide-react";
 import { useApi } from "../api/provider";
 import { getDefaultDeviceName } from "../api/storage";
-import { Button, Card, Field, Input } from "../components/ui";
+import { Button, Card, Field, InlineAlert, Input } from "../components/ui";
+import { formatErrorMessage } from "../lib/errors";
 
 function extractCodeFromLocation(hash: string, search: string): string | null {
   const hashClean = hash.startsWith("#") ? hash.slice(1) : hash;
@@ -19,48 +20,72 @@ function extractCodeFromLocation(hash: string, search: string): string | null {
 }
 
 export function PairPage() {
-  const { pairWithCode, connection } = useApi();
+  const { pairWithCode, connection, token } = useApi();
   const location = useLocation();
   const navigate = useNavigate();
 
-  const initialCode = extractCodeFromLocation(location.hash, location.search);
-  const [code, setCode] = useState(initialCode ?? "");
+  const alreadyPaired = Boolean(token) && connection.state !== "revoked";
+  const urlCode = extractCodeFromLocation(location.hash, location.search);
+
+  const [code, setCode] = useState(urlCode ?? "");
   const [deviceName, setDeviceName] = useState(() => getDefaultDeviceName());
   const [submitting, setSubmitting] = useState(false);
+  const [autoPairing, setAutoPairing] = useState(false);
+  const [pendingConfirmCode, setPendingConfirmCode] = useState<string | null>(
+    null,
+  );
   const [error, setError] = useState<string | null>(null);
-  const autoAttemptedRef = useRef(false);
+
+  const handledUrlCodeRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    if (!initialCode || autoAttemptedRef.current) return;
-    autoAttemptedRef.current = true;
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
-    let cancelled = false;
+  useEffect(() => {
+    if (!urlCode || handledUrlCodeRef.current === urlCode) return;
+    handledUrlCodeRef.current = urlCode;
+
+    // Remove the one-time code from the URL immediately so reloads or history
+    // navigation never re-expose or re-submit it.
+    navigate(location.pathname, { replace: true });
+
+    // If this browser is already paired, do not silently create a duplicate
+    // device and replace the existing token — ask the user to confirm.
+    if (alreadyPaired) {
+      setCode(urlCode);
+      setPendingConfirmCode(urlCode);
+      return;
+    }
+
+    setAutoPairing(true);
     setSubmitting(true);
     setError(null);
 
     pairWithCode({
-      code: initialCode,
+      code: urlCode,
       device_name: getDefaultDeviceName(),
     })
       .then(() => {
-        if (cancelled) return;
-        // Clear the pairing code from the URL hash and enter the app
+        if (!mountedRef.current) return;
         navigate("/tasks", { replace: true });
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (!mountedRef.current) return;
         setError(
-          err instanceof Error
-            ? err.message
-            : "Pairing failed. Check the code and try again.",
+          formatErrorMessage(
+            err,
+            "Pairing failed. Check the code and try again.",
+          ),
         );
+        setAutoPairing(false);
         setSubmitting(false);
       });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [initialCode, navigate, pairWithCode]);
+  }, [urlCode, alreadyPaired, location.pathname, navigate, pairWithCode]);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -79,12 +104,14 @@ export function PairPage() {
     setError(null);
     try {
       await pairWithCode({ code: trimmedCode, device_name: trimmedName });
+      setPendingConfirmCode(null);
       navigate("/tasks", { replace: true });
     } catch (err) {
       setError(
-        err instanceof Error
-          ? err.message
-          : "Could not pair this device. Make sure the server is reachable.",
+        formatErrorMessage(
+          err,
+          "Could not pair this device. Make sure the server is reachable.",
+        ),
       );
       setSubmitting(false);
     }
@@ -94,7 +121,7 @@ export function PairPage() {
     <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] px-4 py-8">
       <div className="w-full max-w-md space-y-4">
         <div className="flex items-center gap-2.5">
-          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent)] text-base font-bold text-white">
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent-solid)] text-base font-bold text-white">
             z
           </span>
           <div>
@@ -123,8 +150,34 @@ export function PairPage() {
           </div>
         ) : null}
 
+        {alreadyPaired && !autoPairing ? (
+          <div
+            role="status"
+            className="space-y-2.5 rounded-xl border border-[var(--warning)]/35 bg-[var(--warning-soft)] p-3.5 text-sm"
+          >
+            <p className="font-medium text-[var(--text)]">
+              This browser is already paired
+            </p>
+            <p className="text-xs text-[var(--text-secondary)]">
+              {pendingConfirmCode
+                ? "A pairing link was opened, but this browser already has a device session. Pairing again will create a new device entry and replace the current local token."
+                : "You are already signed in to zerohead. Return to your workspace, or pair again below to replace this device's local session."}
+            </p>
+            <div>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => navigate("/tasks", { replace: true })}
+              >
+                Return to workspace
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         <Card className="p-5">
-          {submitting && initialCode && !error ? (
+          {autoPairing && submitting && !error ? (
             <div className="flex flex-col items-center gap-3 py-6 text-center">
               <Loader2
                 className="h-6 w-6 animate-spin text-[var(--accent)]"
@@ -147,9 +200,12 @@ export function PairPage() {
                   How to get a pairing code
                 </div>
                 <p className="mt-1">
-                  Run <code className="rounded bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[var(--text)]">zerohead pair</code> on
-                  the machine running zerohead, or open the link it printed on first
-                  start. Codes work once for 10 minutes.
+                  Run{" "}
+                  <code className="rounded bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[var(--text)]">
+                    zerohead pair
+                  </code>{" "}
+                  on the machine running zerohead, or open the link it printed on
+                  first start. Codes work once for 10 minutes.
                 </p>
               </div>
 
@@ -187,14 +243,7 @@ export function PairPage() {
                 />
               </Field>
 
-              {error ? (
-                <p
-                  role="alert"
-                  className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
-                >
-                  {error}
-                </p>
-              ) : null}
+              {error ? <InlineAlert>{error}</InlineAlert> : null}
 
               <Button
                 type="submit"
@@ -210,7 +259,7 @@ export function PairPage() {
                 ) : (
                   <>
                     <KeyRound className="h-4 w-4" aria-hidden="true" />
-                    Pair device
+                    {alreadyPaired ? "Replace pairing & connect" : "Pair device"}
                   </>
                 )}
               </Button>

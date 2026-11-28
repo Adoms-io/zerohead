@@ -17,7 +17,7 @@ import {
   useTasks,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { AgentId, ProjectId, Task, TaskStatus } from "../api/types";
+import type { Task, TaskStatus } from "../api/types";
 import { PriorityBadge, TaskStatusIcon } from "../components/Badges";
 import { Sheet } from "../components/Sheet";
 import { TaskCreateForm } from "../components/TaskCreateForm";
@@ -26,13 +26,15 @@ import {
   EmptyState,
   ErrorState,
   LoadingState,
+  OfflineState,
   PageHeader,
   Select,
 } from "../components/ui";
+import { formatErrorMessage } from "../lib/errors";
 import { TASK_STATUS_LABELS, TASK_STATUS_ORDER } from "../lib/format";
 
 export function TasksPage() {
-  const { activeCompanyId } = useApi();
+  const { activeCompanyId, connection, reconnectNow } = useApi();
   const [statusFilter, setStatusFilter] = useState<string>("");
   const [assigneeFilter, setAssigneeFilter] = useState<string>("");
   const [projectFilter, setProjectFilter] = useState<string>("");
@@ -42,10 +44,10 @@ export function TasksPage() {
     () => ({
       ...(statusFilter ? { status: statusFilter as TaskStatus } : {}),
       ...(assigneeFilter && assigneeFilter !== "__unassigned__"
-        ? { assignee_agent_id: assigneeFilter as AgentId }
+        ? { assignee_agent_id: assigneeFilter }
         : {}),
       ...(projectFilter && projectFilter !== "__none__"
-        ? { project_id: projectFilter as ProjectId }
+        ? { project_id: projectFilter }
         : {}),
     }),
     [statusFilter, assigneeFilter, projectFilter],
@@ -107,6 +109,10 @@ export function TasksPage() {
   }, [filteredTasks]);
 
   const hasFilters = Boolean(statusFilter || assigneeFilter || projectFilter);
+  const isOfflineUnloaded =
+    tasksQuery.data === undefined &&
+    !tasksQuery.isError &&
+    connection.state !== "connected";
 
   return (
     <div>
@@ -210,13 +216,11 @@ export function TasksPage() {
 
       {tasksQuery.isLoading ? (
         <LoadingState label="Loading tasks…" />
+      ) : isOfflineUnloaded ? (
+        <OfflineState resource="tasks" onReconnect={reconnectNow} />
       ) : tasksQuery.isError ? (
         <ErrorState
-          message={
-            tasksQuery.error instanceof Error
-              ? tasksQuery.error.message
-              : "Could not load tasks."
-          }
+          message={formatErrorMessage(tasksQuery.error, "Could not load tasks.")}
           onRetry={() => void tasksQuery.refetch()}
         />
       ) : grouped.length === 0 ? (

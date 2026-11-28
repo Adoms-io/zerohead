@@ -29,12 +29,21 @@ export const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
   cancelled: "Cancelled",
 };
 
+export const TASK_PRIORITY_ORDER: TaskPriority[] = [
+  "urgent",
+  "high",
+  "medium",
+  "low",
+];
+
 export const TASK_PRIORITY_LABELS: Record<TaskPriority, string> = {
   urgent: "Urgent",
   high: "High",
   medium: "Medium",
   low: "Low",
 };
+
+export const TASK_KIND_ORDER: TaskKind[] = ["work", "chat", "routine_run"];
 
 export const TASK_KIND_LABELS: Record<TaskKind, string> = {
   work: "Work",
@@ -100,9 +109,10 @@ export function formatTimestamp(timestampMs: number | null | undefined): string 
 export function formatDuration(
   startedAt: number | null | undefined,
   finishedAt: number | null | undefined,
+  nowMs?: number,
 ): string {
   if (!startedAt) return "—";
-  const end = finishedAt ?? Date.now();
+  const end = finishedAt ?? nowMs ?? Date.now();
   const totalSec = Math.max(0, Math.round((end - startedAt) / 1000));
   if (totalSec < 60) return `${totalSec}s`;
   const min = Math.floor(totalSec / 60);
@@ -168,20 +178,29 @@ export function getAdapterConfigRecord(
   return {};
 }
 
-export function getAgentSubtreeIds(
-  agents: Agent[],
-  rootId: AgentId,
-): Set<AgentId> {
-  const result = new Set<AgentId>([rootId]);
+export function getSubtreeIds<T extends { id: string }>(
+  items: readonly T[],
+  rootId: string,
+  getParentId: (item: T) => string | null,
+): Set<string> {
+  const result = new Set<string>([rootId]);
   let added = true;
   while (added) {
     added = false;
-    for (const agent of agents) {
-      if (agent.reports_to && result.has(agent.reports_to) && !result.has(agent.id)) {
-        result.add(agent.id);
+    for (const item of items) {
+      const parentId = getParentId(item);
+      if (parentId && result.has(parentId) && !result.has(item.id)) {
+        result.add(item.id);
         added = true;
       }
     }
   }
   return result;
+}
+
+export function getAgentSubtreeIds(
+  agents: Agent[],
+  rootId: AgentId,
+): Set<AgentId> {
+  return getSubtreeIds(agents, rootId, (agent) => agent.reports_to);
 }

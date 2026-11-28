@@ -9,10 +9,22 @@ const apiTarget =
 
 export default defineConfig({
   plugins: [
+    // Relax inline script CSP only in the Vite dev server (React Fast Refresh injects a preamble)
+    {
+      name: "zerohead-dev-csp",
+      apply: "serve",
+      transformIndexHtml(html) {
+        return html.replace(
+          "script-src 'self';",
+          "script-src 'self' 'unsafe-inline';",
+        );
+      },
+    },
     react(),
     tailwindcss(),
     VitePWA({
-      registerType: "autoUpdate",
+      registerType: "prompt",
+      injectRegister: null,
       includeAssets: [
         "favicon.svg",
         "icons/icon-192.png",
@@ -28,7 +40,7 @@ export default defineConfig({
         scope: "/",
         display: "standalone",
         background_color: "#f8fafc",
-        theme_color: "#2563eb",
+        theme_color: "#f8fafc",
         icons: [
           {
             src: "icons/icon-192.png",
@@ -85,5 +97,6 @@ export default defineConfig({
     setupFiles: ["./src/test/setup.ts"],
     globals: true,
     css: false,
+    exclude: ["e2e/**", "node_modules/**", "dist/**"],
   },
 });

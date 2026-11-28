@@ -1,5 +1,11 @@
-import type { ButtonHTMLAttributes, InputHTMLAttributes, ReactNode, SelectHTMLAttributes, TextareaHTMLAttributes } from "react";
-import { AlertCircle, Loader2, RefreshCw } from "lucide-react";
+import type {
+  ButtonHTMLAttributes,
+  InputHTMLAttributes,
+  ReactNode,
+  SelectHTMLAttributes,
+  TextareaHTMLAttributes,
+} from "react";
+import { AlertCircle, Loader2, RefreshCw, WifiOff } from "lucide-react";
 
 type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
 type ButtonSize = "sm" | "md";
@@ -11,18 +17,18 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const variantClasses: Record<ButtonVariant, string> = {
   primary:
-    "bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] border border-transparent",
+    "bg-[var(--accent-solid)] text-white hover:bg-[var(--accent-solid-hover)] border border-transparent",
   secondary:
     "bg-[var(--surface)] text-[var(--text)] hover:bg-[var(--surface-hover)] border border-[var(--border-strong)]",
   ghost:
     "bg-transparent text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] border border-transparent",
   danger:
-    "bg-[var(--danger-soft)] text-[var(--danger)] hover:opacity-90 border border-[var(--danger)]/30",
+    "bg-[var(--danger-soft)] text-[var(--danger)] hover:opacity-90 border border-[var(--danger)]/35",
 };
 
 const sizeClasses: Record<ButtonSize, string> = {
-  sm: "h-9 px-3 text-sm gap-1.5",
-  md: "min-h-10 px-3.5 py-2 text-sm gap-2",
+  sm: "min-h-11 sm:min-h-9 px-3 py-1.5 text-sm gap-1.5",
+  md: "min-h-11 px-3.5 py-2 text-sm gap-2",
 };
 
 export function Button({
@@ -42,20 +48,20 @@ export function Button({
 }
 
 const controlBase =
-  "w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-base text-[var(--text)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] disabled:opacity-60";
+  "w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 py-2 text-base text-[var(--text)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] disabled:opacity-60";
 
 export function Input({
   className = "",
   ...props
 }: InputHTMLAttributes<HTMLInputElement>) {
-  return <input className={`${controlBase} min-h-10 ${className}`} {...props} />;
+  return <input className={`${controlBase} min-h-11 ${className}`} {...props} />;
 }
 
 export function Select({
   className = "",
   ...props
 }: SelectHTMLAttributes<HTMLSelectElement>) {
-  return <select className={`${controlBase} min-h-10 ${className}`} {...props} />;
+  return <select className={`${controlBase} min-h-11 ${className}`} {...props} />;
 }
 
 export function Textarea({
@@ -115,6 +121,31 @@ export function Card({
   );
 }
 
+export function InlineAlert({
+  tone = "error",
+  className = "",
+  children,
+}: {
+  tone?: "error" | "success" | "warning";
+  className?: string;
+  children: ReactNode;
+}) {
+  const styles =
+    tone === "success"
+      ? "border-[var(--success)]/35 bg-[var(--success-soft)] text-[var(--success)]"
+      : tone === "warning"
+        ? "border-[var(--warning)]/35 bg-[var(--warning-soft)] text-[var(--warning)]"
+        : "border-[var(--danger)]/35 bg-[var(--danger-soft)] text-[var(--danger)]";
+  return (
+    <div
+      role={tone === "error" ? "alert" : "status"}
+      className={`rounded-lg border px-3 py-2 text-xs break-words ${styles} ${className}`}
+    >
+      {children}
+    </div>
+  );
+}
+
 export function LoadingState({ label = "Loading…" }: { label?: string }) {
   return (
     <div
@@ -124,6 +155,39 @@ export function LoadingState({ label = "Loading…" }: { label?: string }) {
     >
       <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" aria-hidden="true" />
       <span>{label}</span>
+    </div>
+  );
+}
+
+export function OfflineState({
+  resource,
+  onReconnect,
+}: {
+  resource: string;
+  onReconnect?: () => void;
+}) {
+  return (
+    <div
+      role="status"
+      className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface)] px-5 py-12 text-center"
+    >
+      <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-[var(--warning-soft)] text-[var(--warning)]">
+        <WifiOff className="h-5 w-5" aria-hidden="true" />
+      </div>
+      <h2 className="text-base font-semibold text-[var(--text)]">
+        Offline — cannot load {resource}
+      </h2>
+      <p className="mt-1 max-w-sm text-sm text-[var(--text-muted)]">
+        Reconnect to the zerohead server to fetch the latest {resource}.
+      </p>
+      {onReconnect ? (
+        <div className="mt-4">
+          <Button variant="secondary" onClick={onReconnect}>
+            <RefreshCw className="h-4 w-4" aria-hidden="true" />
+            Reconnect
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -165,7 +229,7 @@ export function ErrorState({
   return (
     <div
       role="alert"
-      className="rounded-xl border border-[var(--danger)]/30 bg-[var(--danger-soft)] p-4 text-sm"
+      className="rounded-xl border border-[var(--danger)]/35 bg-[var(--danger-soft)] p-4 text-sm"
     >
       <div className="flex items-start gap-2.5">
         <AlertCircle

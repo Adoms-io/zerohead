@@ -15,18 +15,22 @@ import {
   Button,
   Card,
   ErrorState,
+  InlineAlert,
   LoadingState,
+  OfflineState,
 } from "../components/ui";
+import { formatErrorMessage } from "../lib/errors";
 import {
   formatCostE7,
   formatDuration,
   formatTimestamp,
   formatTokens,
 } from "../lib/format";
+import { useNow } from "../lib/useNow";
 
 export function RunDetailPage() {
   const { runId } = useParams<{ runId: string }>();
-  const { activeCompanyId } = useApi();
+  const { activeCompanyId, connection, reconnectNow } = useApi();
 
   const runQuery = useRun(activeCompanyId, runId ?? null);
   const logQuery = useRunLog(activeCompanyId, runId ?? null);
@@ -37,8 +41,27 @@ export function RunDetailPage() {
   const agentQuery = useAgent(activeCompanyId, run?.agent_id ?? null);
   const taskQuery = useTask(activeCompanyId, run?.task_id ?? null);
 
+  const isActive =
+    run?.status === "running" || run?.status === "queued";
+  const now = useNow(Boolean(run && isActive && run.finished_at === null));
+
   if (runQuery.isLoading) {
     return <LoadingState label="Loading run…" />;
+  }
+
+  if (!run && !runQuery.isError && connection.state !== "connected") {
+    return (
+      <div className="space-y-4">
+        <Link
+          to="/runs"
+          className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
+        >
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          Back to runs
+        </Link>
+        <OfflineState resource="this run" onReconnect={reconnectNow} />
+      </div>
+    );
   }
 
   if (runQuery.isError || !run || !activeCompanyId) {
@@ -46,25 +69,23 @@ export function RunDetailPage() {
       <div className="space-y-4">
         <Link
           to="/runs"
-          className="inline-flex items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
+          className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
           Back to runs
         </Link>
         <ErrorState
           title="Could not load run"
-          message={
-            runQuery.error instanceof Error
-              ? runQuery.error.message
-              : "This run may not exist."
-          }
+          message={formatErrorMessage(runQuery.error, "This run may not exist.")}
           onRetry={() => void runQuery.refetch()}
         />
       </div>
     );
   }
 
-  const isRunning = run.status === "running" || run.status === "queued";
+  // The server only cancels actively running runs (not queued runs)
+  const canCancel = run.status === "running";
+  const isStreaming = run.status === "running" || run.status === "queued";
   const tokens = formatTokens(run.input_tokens, run.output_tokens);
   const cost = formatCostE7(run.cost_e7);
   const agent = agentQuery.data;
@@ -79,9 +100,7 @@ export function RunDetailPage() {
         run_id: run.id,
       });
     } catch (err) {
-      setCancelError(
-        err instanceof Error ? err.message : "Could not cancel the run.",
-      );
+      setCancelError(formatErrorMessage(err, "Could not cancel the run."));
     }
   }
 
@@ -90,7 +109,7 @@ export function RunDetailPage() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Link
           to="/runs"
-          className="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
+          className="inline-flex min-h-10 items-center gap-1.5 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
           Runs
@@ -98,7 +117,7 @@ export function RunDetailPage() {
 
         <div className="flex items-center gap-2">
           <RunStatusBadge status={run.status} />
-          {isRunning ? (
+          {canCancel ? (
             <Button
               size="sm"
               variant="danger"
@@ -112,16 +131,9 @@ export function RunDetailPage() {
         </div>
       </div>
 
-      {cancelError ? (
-        <div
-          role="alert"
-          className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
-        >
-          {cancelError}
-        </div>
-      ) : null}
+      {cancelError ? <InlineAlert>{cancelError}</InlineAlert> : null}
 
-      <Card className="p-4 space-y-3">
+      <Card className="space-y-3 p-4">
         <div className="flex flex-wrap items-center gap-3 text-sm">
           <Link
             to={`/agents/${run.agent_id}`}
@@ -134,10 +146,12 @@ export function RunDetailPage() {
           {run.task_id ? (
             <Link
               to={`/tasks/${run.task_id}`}
-              className="inline-flex items-center gap-1.5 text-[var(--accent-text)] hover:underline"
+              className="inline-flex min-w-0 items-center gap-1.5 text-[var(--accent-text)] hover:underline break-words"
             >
-              <CheckSquare className="h-4 w-4" aria-hidden="true" />
-              {task ? `#${task.number} ${task.title}` : `Task ${run.task_id.slice(0, 8)}`}
+              <CheckSquare className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span className="break-words">
+                {task ? `#${task.number} ${task.title}` : `Task ${run.task_id.slice(0, 8)}`}
+              </span>
             </Link>
           ) : (
             <span className="text-xs text-[var(--text-muted)]">
@@ -156,7 +170,7 @@ export function RunDetailPage() {
           <div>
             <dt className="text-[var(--text-muted)]">Duration</dt>
             <dd className="mt-0.5 font-medium text-[var(--text)] tabular-nums">
-              {formatDuration(run.started_at, run.finished_at)}
+              {formatDuration(run.started_at, run.finished_at, now)}
             </dd>
           </div>
           <div>
@@ -178,7 +192,7 @@ export function RunDetailPage() {
             <span>Run {run.id.slice(0, 8)}</span>
             {run.exit_code !== null ? <span>exit {run.exit_code}</span> : null}
             {run.session_id ? (
-              <span className="truncate">session {run.session_id}</span>
+              <span className="break-all">session {run.session_id}</span>
             ) : null}
           </div>
         ) : null}
@@ -197,7 +211,7 @@ export function RunDetailPage() {
         {run.error ? (
           <div
             role="alert"
-            className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-3 py-2 font-mono text-xs text-[var(--danger)]"
+            className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-3 py-2 font-mono text-xs text-[var(--danger)] break-words"
           >
             {run.error}
           </div>
@@ -215,17 +229,13 @@ export function RunDetailPage() {
 
         {logQuery.isError ? (
           <ErrorState
-            message={
-              logQuery.error instanceof Error
-                ? logQuery.error.message
-                : "Could not load run log."
-            }
+            message={formatErrorMessage(logQuery.error, "Could not load run log.")}
             onRetry={() => void logQuery.refetch()}
           />
         ) : (
           <RunLogView
             entries={logQuery.data ?? []}
-            isRunning={isRunning}
+            isRunning={isStreaming}
             loading={logQuery.isLoading}
           />
         )}

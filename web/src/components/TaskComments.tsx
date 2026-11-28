@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { Bot, MessageSquare, Send, Terminal, User } from "lucide-react";
 import type { Agent, AgentId, TaskComment } from "../api/types";
+import { formatErrorMessage } from "../lib/errors";
 import { formatActor, formatRelativeTime, formatTimestamp } from "../lib/format";
 import { Button, Textarea } from "./ui";
 
@@ -24,6 +25,7 @@ export function TaskComments({
   const [error, setError] = useState<string | null>(null);
 
   async function submitComment() {
+    if (submitting) return;
     const trimmed = body.trim();
     if (!trimmed) {
       setError("Write a comment before sending.");
@@ -34,7 +36,7 @@ export function TaskComments({
       await onAddComment(trimmed);
       setBody("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not post comment.");
+      setError(formatErrorMessage(err, "Could not post comment."));
     }
   }
 
@@ -65,7 +67,7 @@ export function TaskComments({
       {loading ? (
         <p className="text-sm text-[var(--text-muted)]">Loading comments…</p>
       ) : comments.length === 0 ? (
-        <p className="rounded-lg border border-dashed border-[var(--border)] px-3.5 py-4 text-sm text-[var(--text-muted)]">
+        <p className="rounded-lg border border-dashed border-[var(--border-strong)] px-3.5 py-4 text-sm text-[var(--text-muted)]">
           No comments yet. Commenting on an assigned task wakes the agent.
         </p>
       ) : (
@@ -132,14 +134,15 @@ export function TaskComments({
           value={body}
           onChange={(e) => setBody(e.target.value)}
           onKeyDown={handleKeyDown}
-          disabled={submitting}
+          readOnly={submitting}
+          aria-busy={submitting}
         />
         {error ? (
           <p role="alert" className="text-xs text-[var(--danger)]">
             {error}
           </p>
         ) : null}
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-xs text-[var(--text-muted)]">
             Commenting wakes the assigned agent
           </span>

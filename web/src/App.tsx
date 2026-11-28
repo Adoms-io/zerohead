@@ -1,20 +1,44 @@
-import { useEffect } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { Navigate, Route, Routes } from "react-router";
 import { useCompanies } from "./api/hooks";
 import { useApi } from "./api/provider";
 import { AppShell } from "./components/AppShell";
 import { Button, ErrorState, LoadingState } from "./components/ui";
-import { ActivityPage } from "./pages/ActivityPage";
-import { AgentDetailPage } from "./pages/AgentDetailPage";
-import { AgentsPage } from "./pages/AgentsPage";
+import { formatErrorMessage } from "./lib/errors";
 import { FirstCompanyPage } from "./pages/FirstCompanyPage";
 import { PairPage } from "./pages/PairPage";
-import { ProjectsPage } from "./pages/ProjectsPage";
-import { RunDetailPage } from "./pages/RunDetailPage";
-import { RunsPage } from "./pages/RunsPage";
-import { SettingsPage } from "./pages/SettingsPage";
-import { TaskDetailPage } from "./pages/TaskDetailPage";
-import { TasksPage } from "./pages/TasksPage";
+
+const TasksPage = lazy(() =>
+  import("./pages/TasksPage").then((m) => ({ default: m.TasksPage })),
+);
+const TaskDetailPage = lazy(() =>
+  import("./pages/TaskDetailPage").then((m) => ({ default: m.TaskDetailPage })),
+);
+const AgentsPage = lazy(() =>
+  import("./pages/AgentsPage").then((m) => ({ default: m.AgentsPage })),
+);
+const AgentDetailPage = lazy(() =>
+  import("./pages/AgentDetailPage").then((m) => ({ default: m.AgentDetailPage })),
+);
+const RunsPage = lazy(() =>
+  import("./pages/RunsPage").then((m) => ({ default: m.RunsPage })),
+);
+const RunDetailPage = lazy(() =>
+  import("./pages/RunDetailPage").then((m) => ({ default: m.RunDetailPage })),
+);
+const ProjectsPage = lazy(() =>
+  import("./pages/ProjectsPage").then((m) => ({ default: m.ProjectsPage })),
+);
+const ActivityPage = lazy(() =>
+  import("./pages/ActivityPage").then((m) => ({ default: m.ActivityPage })),
+);
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
+
+function RouteFallback() {
+  return <LoadingState label="Loading screen…" />;
+}
 
 function AuthenticatedWorkspace() {
   const {
@@ -38,9 +62,11 @@ function AuthenticatedWorkspace() {
     }
   }, [companies, activeCompanyId, setActiveCompanyId]);
 
+  // Only show full-screen loading on first connect before companies are loaded;
+  // subsequent reconnects keep the shell and active screen mounted.
   if (
-    connection.state === "connecting" ||
-    connection.state === "authenticating"
+    !companies &&
+    (connection.state === "connecting" || connection.state === "authenticating")
   ) {
     return (
       <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] px-4">
@@ -96,11 +122,10 @@ function AuthenticatedWorkspace() {
         <div className="w-full max-w-md">
           <ErrorState
             title="Could not load companies"
-            message={
-              companiesQuery.error instanceof Error
-                ? companiesQuery.error.message
-                : "Unexpected error while loading companies."
-            }
+            message={formatErrorMessage(
+              companiesQuery.error,
+              "Unexpected error while loading companies.",
+            )}
             onRetry={() => void companiesQuery.refetch()}
           />
         </div>
@@ -116,15 +141,78 @@ function AuthenticatedWorkspace() {
     <Routes>
       <Route element={<AppShell companies={companies ?? []} />}>
         <Route index element={<Navigate to="/tasks" replace />} />
-        <Route path="tasks" element={<TasksPage />} />
-        <Route path="tasks/:taskId" element={<TaskDetailPage />} />
-        <Route path="agents" element={<AgentsPage />} />
-        <Route path="agents/:agentId" element={<AgentDetailPage />} />
-        <Route path="runs" element={<RunsPage />} />
-        <Route path="runs/:runId" element={<RunDetailPage />} />
-        <Route path="projects" element={<ProjectsPage />} />
-        <Route path="activity" element={<ActivityPage />} />
-        <Route path="settings" element={<SettingsPage />} />
+        <Route
+          path="tasks"
+          element={
+            <Suspense fallback={<RouteFallback />}>
+              <TasksPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="tasks/:taskId"
+          element={
+            <Suspense fallback={<RouteFallback />}>
+              <TaskDetailPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="agents"
+          element={
+            <Suspense fallback={<RouteFallback />}>
+              <AgentsPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="agents/:agentId"
+          element={
+            <Suspense fallback={<RouteFallback />}>
+              <AgentDetailPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="runs"
+          element={
+            <Suspense fallback={<RouteFallback />}>
+              <RunsPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="runs/:runId"
+          element={
+            <Suspense fallback={<RouteFallback />}>
+              <RunDetailPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="projects"
+          element={
+            <Suspense fallback={<RouteFallback />}>
+              <ProjectsPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="activity"
+          element={
+            <Suspense fallback={<RouteFallback />}>
+              <ActivityPage />
+            </Suspense>
+          }
+        />
+        <Route
+          path="settings"
+          element={
+            <Suspense fallback={<RouteFallback />}>
+              <SettingsPage />
+            </Suspense>
+          }
+        />
         <Route path="*" element={<Navigate to="/tasks" replace />} />
       </Route>
     </Routes>

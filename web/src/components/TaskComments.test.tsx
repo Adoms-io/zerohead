@@ -61,4 +61,35 @@ describe("TaskComments", () => {
     expect(onAddComment).toHaveBeenCalledWith("Please add a unit test too.");
     expect(input).toHaveValue("");
   });
+
+  it("keeps comment text on failed submission and uses readOnly instead of disabled while submitting (I3 & M9)", async () => {
+    const user = userEvent.setup();
+    const onAddComment = vi.fn().mockRejectedValue(new Error("Connection lost"));
+
+    const { rerender } = render(
+      <TaskComments
+        comments={[]}
+        agentsById={new Map()}
+        onAddComment={onAddComment}
+      />,
+    );
+
+    const input = screen.getByLabelText("Add a comment");
+    await user.type(input, "Important draft");
+    await user.click(screen.getByRole("button", { name: "Comment" }));
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Connection lost");
+    expect(input).toHaveValue("Important draft");
+
+    rerender(
+      <TaskComments
+        comments={[]}
+        agentsById={new Map()}
+        submitting={true}
+        onAddComment={onAddComment}
+      />,
+    );
+    expect(input).not.toBeDisabled();
+    expect(input).toHaveAttribute("readonly");
+  });
 });

@@ -15,6 +15,12 @@ import type {
   TaskStatus,
 } from "./types";
 
+export interface RunsFilter {
+  agent_id?: AgentId;
+  task_id?: TaskId;
+  limit?: number;
+}
+
 export const queryKeys = {
   health: () => ["health"] as const,
   devices: () => ["devices"] as const,
@@ -38,10 +44,8 @@ export const queryKeys = {
   taskComments: (companyId: CompanyId, taskId: TaskId) =>
     ["task-comments", companyId, taskId] as const,
   runsAll: (companyId: CompanyId) => ["runs", companyId] as const,
-  runs: (
-    companyId: CompanyId,
-    filter?: { agent_id?: AgentId; task_id?: TaskId; limit?: number },
-  ) => ["runs", companyId, filter ?? {}] as const,
+  runs: (companyId: CompanyId, filter?: RunsFilter) =>
+    ["runs", companyId, filter ?? {}] as const,
   run: (companyId: CompanyId, runId: RunId) => ["run", companyId, runId] as const,
   runLog: (companyId: CompanyId, runId: RunId) =>
     ["run-log", companyId, runId] as const,
@@ -50,12 +54,17 @@ export const queryKeys = {
     ["activity", companyId, limit ?? 50] as const,
 };
 
-function upsertById<T extends { id: string }>(
+/**
+ * Upserts an item into an already-loaded list cache.
+ * Returns `undefined` when `list` has not been loaded yet so live events
+ * never create partial list caches that suppress the initial fetch.
+ */
+function upsertIfLoaded<T extends { id: string }>(
   list: T[] | undefined,
   item: T,
   prepend = false,
-): T[] {
-  if (!list) return [item];
+): T[] | undefined {
+  if (!list) return undefined;
   const idx = list.findIndex((existing) => existing.id === item.id);
   if (idx !== -1) {
     const next = list.slice();
@@ -70,7 +79,11 @@ export function mergeRunLogEntries(
   incoming: RunLogEntry[],
 ): RunLogEntry[] {
   if (!existing || existing.length === 0) {
-    return incoming.slice().sort((a, b) => a.seq - b.seq);
+    const bySeq = new Map<number, RunLogEntry>();
+    for (const entry of incoming) {
+      bySeq.set(entry.seq, entry);
+    }
+    return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
   }
   const bySeq = new Map<number, RunLogEntry>();
   for (const entry of existing) {
@@ -80,6 +93,38 @@ export function mergeRunLogEntries(
     bySeq.set(entry.seq, entry);
   }
   return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+}
+
+export function invalidateCompanyQueries(
+  queryClient: QueryClient,
+  companyId: CompanyId,
+): Promise<void> {
+  return queryClient.invalidateQueries({
+    predicate: (query) => query.queryKey[1] === companyId,
+  });
+}
+
+function updateLoadedRunLists(
+  queryClient: QueryClient,
+  companyId: CompanyId,
+  run: Run,
+): void {
+  const cached = queryClient.getQueriesData<Run[]>({
+    queryKey: queryKeys.runsAll(companyId),
+  });
+  for (const [key, prev] of cached) {
+    if (!prev) continue;
+    const filter = (key[2] as RunsFilter | undefined) ?? {};
+    if (filter.agent_id && filter.agent_id !== run.agent_id) continue;
+    if (filter.task_id && filter.task_id !== run.task_id) continue;
+    const updated = upsertIfLoaded(prev, run, true);
+    if (!updated) continue;
+    const capped =
+      typeof filter.limit === "number" && updated.length > filter.limit
+        ? updated.slice(0, filter.limit)
+        : updated;
+    queryClient.setQueryData<Run[]>(key, capped);
+  }
 }
 
 export function applyEventToQueryCache(
@@ -93,7 +138,7 @@ export function applyEventToQueryCache(
     case "company.updated": {
       const company: Company = frame.data.company;
       queryClient.setQueryData<Company[]>(queryKeys.companies(), (prev) =>
-        upsertById(prev, company),
+        upsertIfLoaded(prev, company),
       );
       queryClient.setQueryData<Company>(queryKeys.company(company.id), company);
       return;
@@ -103,7 +148,7 @@ export function applyEventToQueryCache(
     case "project.updated": {
       const project: Project = frame.data.project;
       queryClient.setQueryData<Project[]>(queryKeys.projects(companyId), (prev) =>
-        upsertById(prev, project),
+        upsertIfLoaded(prev, project),
       );
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       return;
@@ -113,7 +158,7 @@ export function applyEventToQueryCache(
     case "agent.updated": {
       const agent: Agent = frame.data.agent;
       queryClient.setQueryData<Agent[]>(queryKeys.agents(companyId), (prev) =>
-        upsertById(prev, agent),
+        upsertIfLoaded(prev, agent),
       );
       queryClient.setQueryData<Agent>(queryKeys.agent(companyId, agent.id), agent);
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
@@ -124,9 +169,9 @@ export function applyEventToQueryCache(
     case "task.updated": {
       const task: Task = frame.data.task;
       queryClient.setQueryData<Task>(queryKeys.task(companyId, task.id), task);
-      // Update unfiltered task list immediately and invalidate filtered lists so filter matches stay accurate
+      // Update loaded unfiltered task list immediately and invalidate all task lists
       queryClient.setQueryData<Task[]>(queryKeys.tasks(companyId, {}), (prev) =>
-        prev ? upsertById(prev, task) : prev,
+        upsertIfLoaded(prev, task),
       );
       void queryClient.invalidateQueries({ queryKey: queryKeys.tasksAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
@@ -137,7 +182,7 @@ export function applyEventToQueryCache(
       const comment: TaskComment = frame.data.comment;
       queryClient.setQueryData<TaskComment[]>(
         queryKeys.taskComments(companyId, comment.task_id),
-        (prev) => (prev ? upsertById(prev, comment) : [comment]),
+        (prev) => upsertIfLoaded(prev, comment),
       );
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       return;
@@ -147,9 +192,7 @@ export function applyEventToQueryCache(
     case "run.finished": {
       const run: Run = frame.data.run;
       queryClient.setQueryData<Run>(queryKeys.run(companyId, run.id), run);
-      queryClient.setQueryData<Run[]>(queryKeys.runs(companyId, {}), (prev) =>
-        prev ? upsertById(prev, run, true) : prev,
-      );
+      updateLoadedRunLists(queryClient, companyId, run);
       void queryClient.invalidateQueries({ queryKey: queryKeys.runsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       return;
@@ -159,7 +202,7 @@ export function applyEventToQueryCache(
       const { run_id, entry } = frame.data;
       queryClient.setQueryData<RunLogEntry[]>(
         queryKeys.runLog(companyId, run_id),
-        (prev) => mergeRunLogEntries(prev, [entry]),
+        (prev) => (prev ? mergeRunLogEntries(prev, [entry]) : prev),
       );
       if (entry.event.type === "usage") {
         const usage = entry.event;

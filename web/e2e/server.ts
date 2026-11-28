@@ -1,0 +1,199 @@
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const WEB_DIR = path.resolve(__dirname, "..");
+export const REPO_ROOT = path.resolve(WEB_DIR, "..");
+export const WEB_DIST_DIR = path.join(WEB_DIR, "dist");
+
+const EXE_SUFFIX = process.platform === "win32" ? ".exe" : "";
+export const ZEROHEAD_BIN = path.join(
+  REPO_ROOT,
+  "target",
+  "debug",
+  `zerohead${EXE_SUFFIX}`,
+);
+export const FAKE_AGENT_BIN = path.join(
+  REPO_ROOT,
+  "target",
+  "debug",
+  `zerohead-fake-agent${EXE_SUFFIX}`,
+);
+
+export function ensureBinariesBuilt(): void {
+  if (!fs.existsSync(WEB_DIST_DIR) || !fs.existsSync(path.join(WEB_DIST_DIR, "index.html"))) {
+    throw new Error(
+      `Missing built web app at ${WEB_DIST_DIR}. Run "pnpm build" before "pnpm e2e".`,
+    );
+  }
+  if (!fs.existsSync(ZEROHEAD_BIN) || !fs.existsSync(FAKE_AGENT_BIN)) {
+    execFileSync(
+      "cargo",
+      ["build", "-p", "zerohead", "-p", "zerohead-fake-agent"],
+      {
+        cwd: REPO_ROOT,
+        stdio: "inherit",
+        env: { ...process.env, CARGO_BUILD_JOBS: "4" },
+      },
+    );
+  }
+}
+
+export interface RunningServer {
+  baseUrl: string;
+  pairingCode: string;
+  homeDir: string;
+  projectDir: string;
+  stop: () => Promise<void>;
+  cleanup: () => void;
+}
+
+export async function startZeroheadServer(): Promise<RunningServer> {
+  ensureBinariesBuilt();
+
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zerohead-web-e2e-"));
+  const homeDir = path.join(tempRoot, "home");
+  const projectDir = path.join(tempRoot, "repo");
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(projectDir, { recursive: true });
+
+  const child: ChildProcess = spawn(
+    ZEROHEAD_BIN,
+    [
+      "--home",
+      homeDir,
+      "--bind",
+      "127.0.0.1",
+      "--port",
+      "0",
+      "serve",
+      "--tick-ms",
+      "100",
+      "--web-dir",
+      WEB_DIST_DIR,
+    ],
+    {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        ZEROHEAD_FAKE_SCENARIO: "complete_task",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+
+  let stopped = false;
+  let cleaned = false;
+
+  const stop = async (): Promise<void> => {
+    if (stopped) return;
+    stopped = true;
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    await new Promise<void>((resolve) => {
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        resolve();
+      }, 5_000);
+      child.once("exit", () => {
+        clearTimeout(killTimer);
+        resolve();
+      });
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        clearTimeout(killTimer);
+        resolve();
+      }
+    });
+  };
+
+  const cleanup = (): void => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+  };
+
+  try {
+    const { baseUrl, pairingCode } = await new Promise<{
+      baseUrl: string;
+      pairingCode: string;
+    }>((resolve, reject) => {
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      let foundUrl: string | null = null;
+      let foundCode: string | null = null;
+
+      const timer = setTimeout(() => {
+        reject(
+          new Error(
+            `Timed out waiting for zerohead server to start.\nSTDOUT:\n${stdoutBuf}\nSTDERR:\n${stderrBuf}`,
+          ),
+        );
+      }, 20_000);
+
+      const maybeResolve = () => {
+        if (foundUrl && foundCode) {
+          clearTimeout(timer);
+          resolve({ baseUrl: foundUrl, pairingCode: foundCode });
+        }
+      };
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        if (!foundUrl) {
+          const urlMatch = stdoutBuf.match(
+            /zerohead is listening on (http:\/\/[^\s]+)/,
+          );
+          if (urlMatch?.[1]) {
+            foundUrl = urlMatch[1];
+          }
+        }
+        if (!foundCode) {
+          const codeMatch = stdoutBuf.match(/Pairing code:\s*([A-Z0-9-]+)/);
+          if (codeMatch?.[1]) {
+            foundCode = codeMatch[1];
+          }
+        }
+        maybeResolve();
+      });
+
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderrBuf += chunk.toString("utf8");
+      });
+
+      child.once("exit", (code, signal) => {
+        if (!foundUrl || !foundCode) {
+          clearTimeout(timer);
+          reject(
+            new Error(
+              `zerohead exited early (code=${code}, signal=${signal}).\nSTDOUT:\n${stdoutBuf}\nSTDERR:\n${stderrBuf}`,
+            ),
+          );
+        }
+      });
+    });
+
+    // Wait until /api/health returns 200
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    if (!healthRes.ok) {
+      throw new Error(`Health check failed with ${healthRes.status}`);
+    }
+
+    return { baseUrl, pairingCode, homeDir, projectDir, stop, cleanup };
+  } catch (err) {
+    await stop();
+    cleanup();
+    throw err;
+  }
+}

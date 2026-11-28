@@ -4,7 +4,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter } from "react-router";
 import { ApiProvider } from "./api/provider";
 import { App } from "./App";
+import { registerServiceWorker } from "./lib/pwa";
 import "./styles/app.css";
+
+registerServiceWorker();
 
 const queryClient = new QueryClient({
   defaultOptions: {

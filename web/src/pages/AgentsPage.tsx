@@ -15,9 +15,12 @@ import {
   Button,
   EmptyState,
   ErrorState,
+  InlineAlert,
   LoadingState,
+  OfflineState,
   PageHeader,
 } from "../components/ui";
+import { formatErrorMessage } from "../lib/errors";
 import {
   ADAPTER_LABELS,
   formatHeartbeat,
@@ -46,7 +49,7 @@ function buildOrgTree(agents: Agent[]): OrgNode[] {
 }
 
 export function AgentsPage() {
-  const { activeCompanyId } = useApi();
+  const { activeCompanyId, connection, reconnectNow } = useApi();
   const agentsQuery = useAgents(activeCompanyId);
   const createAgent = useCreateAgent();
   const runAgentNow = useRunAgentNow();
@@ -57,6 +60,11 @@ export function AgentsPage() {
 
   const agents = agentsQuery.data ?? [];
   const tree = useMemo(() => buildOrgTree(agents), [agents]);
+
+  const isOfflineUnloaded =
+    agentsQuery.data === undefined &&
+    !agentsQuery.isError &&
+    connection.state !== "connected";
 
   async function handleRunNow(agent: Agent) {
     if (!activeCompanyId) return;
@@ -69,9 +77,7 @@ export function AgentsPage() {
       });
       setNotice(`Wakeup queued for ${agent.name}.`);
     } catch (err) {
-      setRunError(
-        err instanceof Error ? err.message : `Could not start ${agent.name}.`,
-      );
+      setRunError(formatErrorMessage(err, `Could not start ${agent.name}.`));
     }
   }
 
@@ -93,10 +99,10 @@ export function AgentsPage() {
             className="min-w-0 flex-1 space-y-1 hover:opacity-90"
           >
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-semibold text-[var(--text)]">
+              <span className="text-sm font-semibold text-[var(--text)] break-words">
                 {agent.name}
               </span>
-              <span className="text-xs text-[var(--text-muted)]">
+              <span className="text-xs text-[var(--text-muted)] break-words">
                 {agent.title}
               </span>
               <AgentStatusBadge status={agent.status} />
@@ -165,32 +171,20 @@ export function AgentsPage() {
       />
 
       {notice ? (
-        <div
-          role="status"
-          className="mb-3 rounded-lg border border-[var(--success)]/30 bg-[var(--success-soft)] px-3 py-2 text-xs text-[var(--success)]"
-        >
+        <InlineAlert tone="success" className="mb-3">
           {notice}
-        </div>
+        </InlineAlert>
       ) : null}
 
-      {runError ? (
-        <div
-          role="alert"
-          className="mb-3 rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
-        >
-          {runError}
-        </div>
-      ) : null}
+      {runError ? <InlineAlert className="mb-3">{runError}</InlineAlert> : null}
 
       {agentsQuery.isLoading ? (
         <LoadingState label="Loading agents…" />
+      ) : isOfflineUnloaded ? (
+        <OfflineState resource="agents" onReconnect={reconnectNow} />
       ) : agentsQuery.isError ? (
         <ErrorState
-          message={
-            agentsQuery.error instanceof Error
-              ? agentsQuery.error.message
-              : "Could not load agents."
-          }
+          message={formatErrorMessage(agentsQuery.error, "Could not load agents.")}
           onRetry={() => void agentsQuery.refetch()}
         />
       ) : tree.length === 0 ? (

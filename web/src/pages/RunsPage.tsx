@@ -3,32 +3,34 @@ import { Link } from "react-router";
 import { Bot, Play, X } from "lucide-react";
 import { useAgents, useRuns, useTasks } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { AgentId, TaskId } from "../api/types";
 import { RunStatusBadge } from "../components/Badges";
 import {
   Button,
   EmptyState,
   ErrorState,
   LoadingState,
+  OfflineState,
   PageHeader,
   Select,
 } from "../components/ui";
+import { formatErrorMessage } from "../lib/errors";
 import {
   formatCostE7,
   formatDuration,
   formatRelativeTime,
   formatTokens,
 } from "../lib/format";
+import { useNow } from "../lib/useNow";
 
 export function RunsPage() {
-  const { activeCompanyId } = useApi();
+  const { activeCompanyId, connection, reconnectNow } = useApi();
   const [agentFilter, setAgentFilter] = useState<string>("");
   const [taskFilter, setTaskFilter] = useState<string>("");
 
   const filter = useMemo(
     () => ({
-      ...(agentFilter ? { agent_id: agentFilter as AgentId } : {}),
-      ...(taskFilter ? { task_id: taskFilter as TaskId } : {}),
+      ...(agentFilter ? { agent_id: agentFilter } : {}),
+      ...(taskFilter ? { task_id: taskFilter } : {}),
       limit: 100,
     }),
     [agentFilter, taskFilter],
@@ -42,6 +44,11 @@ export function RunsPage() {
   const tasks = tasksQuery.data ?? [];
   const runs = runsQuery.data ?? [];
 
+  const hasActiveRun = runs.some(
+    (run) => run.status === "running" && run.finished_at === null,
+  );
+  const now = useNow(hasActiveRun);
+
   const agentsById = useMemo(
     () => new Map(agents.map((a) => [a.id, a])),
     [agents],
@@ -52,6 +59,10 @@ export function RunsPage() {
   );
 
   const hasFilters = Boolean(agentFilter || taskFilter);
+  const isOfflineUnloaded =
+    runsQuery.data === undefined &&
+    !runsQuery.isError &&
+    connection.state !== "connected";
 
   return (
     <div>
@@ -122,13 +133,11 @@ export function RunsPage() {
 
       {runsQuery.isLoading ? (
         <LoadingState label="Loading runs…" />
+      ) : isOfflineUnloaded ? (
+        <OfflineState resource="runs" onReconnect={reconnectNow} />
       ) : runsQuery.isError ? (
         <ErrorState
-          message={
-            runsQuery.error instanceof Error
-              ? runsQuery.error.message
-              : "Could not load runs."
-          }
+          message={formatErrorMessage(runsQuery.error, "Could not load runs.")}
           onRetry={() => void runsQuery.refetch()}
         />
       ) : runs.length === 0 ? (
@@ -202,9 +211,13 @@ export function RunsPage() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-muted)] tabular-nums sm:shrink-0">
-                  <span>{formatDuration(run.started_at, run.finished_at)}</span>
+                  <span>{formatDuration(run.started_at, run.finished_at, now)}</span>
                   {tokens ? <span>{tokens}</span> : null}
-                  {cost ? <span className="font-medium text-[var(--text-secondary)]">{cost}</span> : null}
+                  {cost ? (
+                    <span className="font-medium text-[var(--text-secondary)]">
+                      {cost}
+                    </span>
+                  ) : null}
                   <span>{formatRelativeTime(run.started_at ?? run.created_at)}</span>
                 </div>
               </Link>

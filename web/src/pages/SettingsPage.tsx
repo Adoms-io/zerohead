@@ -16,9 +16,12 @@ import {
   Button,
   Card,
   ErrorState,
+  InlineAlert,
   LoadingState,
+  OfflineState,
   PageHeader,
 } from "../components/ui";
+import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
 
 export function SettingsPage() {
@@ -37,6 +40,11 @@ export function SettingsPage() {
     devices.find((d) => d.id === currentDeviceId) ??
     null;
 
+  const isOfflineUnloaded =
+    devicesQuery.data === undefined &&
+    !devicesQuery.isError &&
+    connection.state !== "connected";
+
   async function handleRevoke(device: Device) {
     setRevokeError(null);
     try {
@@ -46,9 +54,7 @@ export function SettingsPage() {
         unpairLocal();
       }
     } catch (err) {
-      setRevokeError(
-        err instanceof Error ? err.message : "Could not revoke device.",
-      );
+      setRevokeError(formatErrorMessage(err, "Could not revoke device."));
     }
   }
 
@@ -60,7 +66,7 @@ export function SettingsPage() {
       />
 
       {/* Connection card */}
-      <Card className="p-4 space-y-3">
+      <Card className="space-y-3 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
             <Wifi className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
@@ -111,7 +117,7 @@ export function SettingsPage() {
       </Card>
 
       {/* This device */}
-      <Card className="p-4 space-y-3">
+      <Card className="space-y-3 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
             <Smartphone className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
@@ -152,7 +158,7 @@ export function SettingsPage() {
       </Card>
 
       {/* Paired devices list */}
-      <Card className="p-4 space-y-3">
+      <Card className="space-y-3 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
             <Shield className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
@@ -172,24 +178,18 @@ export function SettingsPage() {
           server and open the printed link on your phone or browser.
         </div>
 
-        {revokeError ? (
-          <p
-            role="alert"
-            className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
-          >
-            {revokeError}
-          </p>
-        ) : null}
+        {revokeError ? <InlineAlert>{revokeError}</InlineAlert> : null}
 
         {devicesQuery.isLoading ? (
           <LoadingState label="Loading paired devices…" />
+        ) : isOfflineUnloaded ? (
+          <OfflineState resource="paired devices" onReconnect={reconnectNow} />
         ) : devicesQuery.isError ? (
           <ErrorState
-            message={
-              devicesQuery.error instanceof Error
-                ? devicesQuery.error.message
-                : "Could not load paired devices."
-            }
+            message={formatErrorMessage(
+              devicesQuery.error,
+              "Could not load paired devices.",
+            )}
             onRetry={() => void devicesQuery.refetch()}
           />
         ) : (
@@ -205,7 +205,7 @@ export function SettingsPage() {
                 >
                   <div className="min-w-0 space-y-0.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-medium text-[var(--text)]">
+                      <span className="text-sm font-medium text-[var(--text)] break-words">
                         {device.name}
                       </span>
                       {isCurrent ? (

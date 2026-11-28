@@ -5,7 +5,6 @@ import type {
   AgentId,
   CompanyId,
   Project,
-  ProjectId,
   Task,
   TaskId,
   TaskKind,
@@ -13,9 +12,12 @@ import type {
   TaskStatus,
   TasksCreateParams,
 } from "../api/types";
+import { formatErrorMessage } from "../lib/errors";
 import {
   TASK_KIND_LABELS,
+  TASK_KIND_ORDER,
   TASK_PRIORITY_LABELS,
+  TASK_PRIORITY_ORDER,
   TASK_STATUS_LABELS,
   TASK_STATUS_ORDER,
 } from "../lib/format";
@@ -78,16 +80,16 @@ export function TaskCreateForm({
       priority,
       kind,
       ...(description.trim() ? { description } : {}),
-      ...(assigneeId ? { assignee_agent_id: assigneeId as AgentId } : {}),
-      ...(projectId ? { project_id: projectId as ProjectId } : {}),
-      ...(parentTaskId ? { parent_task_id: parentTaskId as TaskId } : {}),
+      ...(assigneeId ? { assignee_agent_id: assigneeId } : {}),
+      ...(projectId ? { project_id: projectId } : {}),
+      ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
       ...(blockedBy.length > 0 ? { blocked_by: blockedBy } : {}),
     };
 
     try {
       await onSubmit(params);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not create task.");
+      setError(formatErrorMessage(err, "Could not create task."));
     }
   }
 
@@ -138,7 +140,7 @@ export function TaskCreateForm({
             onChange={(e) => setPriority(e.target.value as TaskPriority)}
             disabled={submitting}
           >
-            {(["urgent", "high", "medium", "low"] as TaskPriority[]).map((p) => (
+            {TASK_PRIORITY_ORDER.map((p) => (
               <option key={p} value={p}>
                 {TASK_PRIORITY_LABELS[p]}
               </option>
@@ -153,7 +155,7 @@ export function TaskCreateForm({
             onChange={(e) => setKind(e.target.value as TaskKind)}
             disabled={submitting}
           >
-            {(["work", "chat", "routine_run"] as TaskKind[]).map((k) => (
+            {TASK_KIND_ORDER.map((k) => (
               <option key={k} value={k}>
                 {TASK_KIND_LABELS[k]}
               </option>
@@ -229,13 +231,13 @@ export function TaskCreateForm({
                 return (
                   <label
                     key={t.id}
-                    className="flex items-center gap-2 rounded px-1.5 py-1 text-sm text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                    className="flex min-h-9 items-center gap-2 rounded px-1.5 py-1 text-sm text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
                   >
                     <input
                       type="checkbox"
                       checked={checked}
                       onChange={() => toggleBlocker(t.id)}
-                      className="h-4 w-4 rounded accent-[var(--accent)]"
+                      className="h-4 w-4 rounded accent-[var(--accent-solid)]"
                     />
                     <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
                       #{t.number}

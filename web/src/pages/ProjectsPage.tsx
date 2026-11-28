@@ -14,14 +14,17 @@ import {
   EmptyState,
   ErrorState,
   Field,
+  InlineAlert,
   Input,
   LoadingState,
+  OfflineState,
   PageHeader,
 } from "../components/ui";
+import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime } from "../lib/format";
 
 export function ProjectsPage() {
-  const { activeCompanyId } = useApi();
+  const { activeCompanyId, connection, reconnectNow } = useApi();
   const projectsQuery = useProjects(activeCompanyId);
   const createProject = useCreateProject();
   const updateProject = useUpdateProject();
@@ -33,6 +36,10 @@ export function ProjectsPage() {
   const [formError, setFormError] = useState<string | null>(null);
 
   const projects = projectsQuery.data ?? [];
+  const isOfflineUnloaded =
+    projectsQuery.data === undefined &&
+    !projectsQuery.isError &&
+    connection.state !== "connected";
 
   function openCreate() {
     setEditing(null);
@@ -81,9 +88,7 @@ export function ProjectsPage() {
       }
       setSheetOpen(false);
     } catch (err) {
-      setFormError(
-        err instanceof Error ? err.message : "Could not save project.",
-      );
+      setFormError(formatErrorMessage(err, "Could not save project."));
     }
   }
 
@@ -104,13 +109,14 @@ export function ProjectsPage() {
 
       {projectsQuery.isLoading ? (
         <LoadingState label="Loading projects…" />
+      ) : isOfflineUnloaded ? (
+        <OfflineState resource="projects" onReconnect={reconnectNow} />
       ) : projectsQuery.isError ? (
         <ErrorState
-          message={
-            projectsQuery.error instanceof Error
-              ? projectsQuery.error.message
-              : "Could not load projects."
-          }
+          message={formatErrorMessage(
+            projectsQuery.error,
+            "Could not load projects.",
+          )}
           onRetry={() => void projectsQuery.refetch()}
         />
       ) : projects.length === 0 ? (
@@ -134,7 +140,7 @@ export function ProjectsPage() {
             >
               <div className="min-w-0 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-semibold text-[var(--text)]">
+                  <span className="text-sm font-semibold text-[var(--text)] break-words">
                     {project.name}
                   </span>
                   <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs text-[var(--text-muted)]">
@@ -197,14 +203,7 @@ export function ProjectsPage() {
             />
           </Field>
 
-          {formError ? (
-            <p
-              role="alert"
-              className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
-            >
-              {formError}
-            </p>
-          ) : null}
+          {formError ? <InlineAlert>{formError}</InlineAlert> : null}
 
           <div className="flex justify-end gap-2 pt-2">
             <Button

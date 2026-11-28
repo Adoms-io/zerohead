@@ -1,42 +1,47 @@
 @import "tailwindcss";
 
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --bg: #f8fafc;
   --surface: #ffffff;
   --surface-subtle: #f1f5f9;
   --surface-hover: #f1f5f9;
   --border: #e2e8f0;
-  --border-strong: #cbd5e1;
+  --border-strong: #8493a8;
   --text: #0f172a;
   --text-secondary: #475569;
-  --text-muted: #64748b;
+  --text-muted: #526074;
   --accent: #2563eb;
+  --accent-solid: #2563eb;
+  --accent-solid-hover: #1d4ed8;
   --accent-hover: #1d4ed8;
   --accent-soft: #eff6ff;
   --accent-text: #1d4ed8;
-  --danger: #dc2626;
+  --danger: #b91c1c;
   --danger-soft: #fef2f2;
-  --warning: #d97706;
+  --warning: #a14907;
   --warning-soft: #fffbeb;
-  --success: #16a34a;
+  --success: #15803d;
   --success-soft: #f0fdf4;
   --overlay: rgba(15, 23, 42, 0.45);
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
+    color-scheme: dark;
     --bg: #0b0f17;
     --surface: #111827;
     --surface-subtle: #172033;
     --surface-hover: #1e293b;
     --border: #1f2937;
-    --border-strong: #334155;
+    --border-strong: #5b6c84;
     --text: #f1f5f9;
     --text-secondary: #cbd5e1;
     --text-muted: #94a3b8;
-    --accent: #3b82f6;
-    --accent-hover: #2563eb;
+    --accent: #60a5fa;
+    --accent-solid: #2563eb;
+    --accent-solid-hover: #1d4ed8;
+    --accent-hover: #1d4ed8;
     --accent-soft: rgba(59, 130, 246, 0.16);
     --accent-text: #93c5fd;
     --danger: #f87171;
@@ -63,7 +68,6 @@ body {
     Arial, sans-serif;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
-  overflow-x: hidden;
 }
 
 code,
@@ -104,4 +108,15 @@ textarea,
 
 .animate-pulse-dot {
   animation: pulse-dot 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

@@ -9,7 +9,7 @@ import {
 } from "react";
 import type { ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { applyEventToQueryCache } from "./events";
+import { applyEventToQueryCache, invalidateCompanyQueries } from "./events";
 import { pairDevice } from "./http";
 import {
   clearStoredCredentials,
@@ -64,7 +64,7 @@ export function ApiProvider({ children, client: providedClient }: ApiProviderPro
     setActiveCompanyIdState(companyId);
   }, []);
 
-  // Wire client state, live events, and reconnect invalidation
+  // Wire client state, live events, reconnect invalidation, and resume/liveness checks
   useEffect(() => {
     const offState = client.onStateChange((snap) => {
       setConnection(snap);
@@ -87,18 +87,40 @@ export function ApiProvider({ children, client: providedClient }: ApiProviderPro
     });
 
     const onOnline = () => {
-      const snap = client.getSnapshot();
-      if (snap.state === "reconnecting" || snap.state === "disconnected") {
-        client.reconnectNow();
+      void client.checkLiveness();
+    };
+
+    const onOffline = () => {
+      if (client.getSnapshot().state === "connected") {
+        void client.checkLiveness(2_000);
       }
     };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void client.checkLiveness();
+      }
+    };
+
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        void client.checkLiveness();
+      }
+    };
+
     window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pageshow", onPageShow);
 
     return () => {
       offState();
       offEvent();
       offReconnect();
       window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pageshow", onPageShow);
     };
   }, [client, queryClient]);
 
@@ -114,14 +136,15 @@ export function ApiProvider({ children, client: providedClient }: ApiProviderPro
     };
   }, [client, token]);
 
-  // Subscribe to the active company's events
+  // Subscribe to the active company's events and reload any data missed while unsubscribed
   useEffect(() => {
     if (!activeCompanyId) return;
     client.subscribeCompany(activeCompanyId);
+    void invalidateCompanyQueries(queryClient, activeCompanyId);
     return () => {
       client.unsubscribeCompany(activeCompanyId);
     };
-  }, [client, activeCompanyId]);
+  }, [client, queryClient, activeCompanyId]);
 
   const pairWithCode = useCallback(
     async (request: PairRequest) => {

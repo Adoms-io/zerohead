@@ -4,13 +4,13 @@ import type {
   ConnectionState,
   Device,
   EventFrame,
+  JsonValue,
   MethodName,
   MethodParams,
   MethodResult,
   NoParamMethod,
   Request as RpcRequest,
   Response as RpcResponse,
-  JsonValue,
 } from "./types";
 
 export interface WebSocketLike {
@@ -31,6 +31,10 @@ export interface ZeroheadClientOptions {
   baseReconnectMs?: number;
   maxReconnectMs?: number;
   requestTimeoutMs?: number;
+  livenessTimeoutMs?: number;
+  stableConnectionMs?: number;
+  jitterRatio?: number;
+  random?: () => number;
 }
 
 export interface ConnectionSnapshot {
@@ -58,6 +62,52 @@ interface QueuedCall {
 
 const WS_OPEN = 1;
 
+const MUTATING_METHODS = new Set<string>([
+  "companies.create",
+  "companies.update",
+  "projects.create",
+  "projects.update",
+  "agents.create",
+  "agents.update",
+  "agents.run_now",
+  "tasks.create",
+  "tasks.update",
+  "tasks.comment",
+  "runs.cancel",
+  "devices.revoke",
+]);
+
+function isMutatingMethod(method: string): boolean {
+  return MUTATING_METHODS.has(method);
+}
+
+function buildSocketLossError(method: string, reason: string): ApiError {
+  if (isMutatingMethod(method)) {
+    return new ApiError({
+      code: "internal",
+      message:
+        "Connection lost while sending your request. Your change may have been saved — check the latest state before retrying.",
+    });
+  }
+  return new ApiError({
+    code: "internal",
+    message: `Connection lost (${reason}).`,
+  });
+}
+
+function buildTimeoutError(method: string): ApiError {
+  if (isMutatingMethod(method)) {
+    return new ApiError({
+      code: "internal",
+      message: `Request ${method} timed out. Your change may have been saved — check the latest state before retrying.`,
+    });
+  }
+  return new ApiError({
+    code: "internal",
+    message: `Request ${method} timed out.`,
+  });
+}
+
 export function defaultWebSocketUrl(): string {
   if (typeof window === "undefined") {
     return "ws://127.0.0.1:4747/ws";
@@ -72,11 +122,17 @@ export class ZeroheadClient {
   private readonly baseReconnectMs: number;
   private readonly maxReconnectMs: number;
   private readonly requestTimeoutMs: number;
+  private readonly livenessTimeoutMs: number;
+  private readonly stableConnectionMs: number;
+  private readonly jitterRatio: number;
+  private readonly random: () => number;
 
   private token: string | null = null;
   private socket: WebSocketLike | null = null;
   private shouldReconnect = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private stableTimer: ReturnType<typeof setTimeout> | null = null;
+  private livenessCheckPromise: Promise<boolean> | null = null;
   private nextId = 0;
 
   private pending = new Map<string, PendingCall>();
@@ -87,6 +143,7 @@ export class ZeroheadClient {
   private eventListeners = new Set<(frame: EventFrame) => void>();
   private reconnectListeners = new Set<() => void>();
   private hasConnectedOnce = false;
+  private currentReconnectAttempt = 0;
 
   private snapshot: ConnectionSnapshot = {
     state: "unpaired",
@@ -104,6 +161,10 @@ export class ZeroheadClient {
     this.baseReconnectMs = options.baseReconnectMs ?? 500;
     this.maxReconnectMs = options.maxReconnectMs ?? 15_000;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 20_000;
+    this.livenessTimeoutMs = options.livenessTimeoutMs ?? 3_000;
+    this.stableConnectionMs = options.stableConnectionMs ?? 5_000;
+    this.jitterRatio = options.jitterRatio ?? 0.25;
+    this.random = options.random ?? Math.random;
   }
 
   getSnapshot(): ConnectionSnapshot {
@@ -138,7 +199,9 @@ export class ZeroheadClient {
   connect(token: string): void {
     this.token = token;
     this.shouldReconnect = true;
+    this.currentReconnectAttempt = 0;
     this.clearReconnectTimer();
+    this.clearStableTimer();
     this.closeSocketOnly();
     this.updateSnapshot({
       state: "connecting",
@@ -150,7 +213,9 @@ export class ZeroheadClient {
 
   disconnect(nextState: "unpaired" | "disconnected" = "disconnected"): void {
     this.shouldReconnect = false;
+    this.currentReconnectAttempt = 0;
     this.clearReconnectTimer();
+    this.clearStableTimer();
     if (nextState === "unpaired") {
       this.token = null;
       this.subscribedCompanies.clear();
@@ -159,8 +224,8 @@ export class ZeroheadClient {
     this.closeSocketOnly();
     const reason =
       nextState === "unpaired"
-        ? new ApiError({ code: "unauthenticated", message: "Device is not paired" })
-        : new ApiError({ code: "internal", message: "Disconnected from server" });
+        ? new ApiError({ code: "unauthenticated", message: "Device is not paired." })
+        : new ApiError({ code: "internal", message: "Disconnected from server." });
     this.rejectAllInFlight(reason);
     this.updateSnapshot({
       state: nextState,
@@ -173,14 +238,68 @@ export class ZeroheadClient {
   reconnectNow(): void {
     if (!this.token) return;
     this.shouldReconnect = true;
+    this.currentReconnectAttempt = 0;
     this.clearReconnectTimer();
+    this.clearStableTimer();
     this.closeSocketOnly();
+    this.rejectPendingOnLoss("Reconnecting");
     this.updateSnapshot({
       state: "connecting",
       lastError: null,
       reconnectAttempt: 0,
     });
     this.openSocket();
+  }
+
+  /**
+   * Probes whether the active connection can still answer a cheap RPC.
+   * Reconnects immediately if disconnected or unresponsive.
+   */
+  checkLiveness(timeoutMs = this.livenessTimeoutMs): Promise<boolean> {
+    if (!this.token) return Promise.resolve(false);
+    const { state } = this.snapshot;
+    if (state === "unpaired" || state === "revoked") {
+      return Promise.resolve(false);
+    }
+    if (state === "reconnecting" || state === "disconnected") {
+      this.reconnectNow();
+      return Promise.resolve(false);
+    }
+    if (state !== "connected") {
+      return Promise.resolve(false);
+    }
+
+    const ws = this.socket;
+    if (!ws || ws.readyState !== WS_OPEN) {
+      this.reconnectNow();
+      return Promise.resolve(false);
+    }
+
+    if (this.livenessCheckPromise) {
+      return this.livenessCheckPromise;
+    }
+
+    const probe = this.sendFrame("devices.list", undefined, ws, timeoutMs)
+      .then(() => this.socket === ws && this.snapshot.state === "connected")
+      .catch(() => {
+        if (this.socket === ws) {
+          const currentState = this.snapshot.state;
+          if (currentState !== "revoked" && currentState !== "unpaired") {
+            this.closeSocketOnly();
+            this.rejectPendingOnLoss("Connection unresponsive");
+            this.reconnectNow();
+          }
+        }
+        return false;
+      })
+      .finally(() => {
+        if (this.livenessCheckPromise === probe) {
+          this.livenessCheckPromise = null;
+        }
+      });
+
+    this.livenessCheckPromise = probe;
+    return probe;
   }
 
   subscribeCompany(companyId: CompanyId): void {
@@ -237,7 +356,7 @@ export class ZeroheadClient {
         reject(
           new ApiError({
             code: "internal",
-            message: `Timed out waiting to send ${method}`,
+            message: `Could not reach the server in time to send ${method}. Your request was not sent.`,
           }),
         );
       }, this.requestTimeoutMs);
@@ -300,9 +419,20 @@ export class ZeroheadClient {
           state: "connected",
           device: login.device,
           lastError: null,
-          reconnectAttempt: 0,
           lastConnectedAt: Date.now(),
         });
+
+        // Only reset the reconnect backoff counter once the socket stays healthy
+        this.clearStableTimer();
+        if (this.currentReconnectAttempt > 0) {
+          this.stableTimer = setTimeout(() => {
+            this.stableTimer = null;
+            if (this.socket === ws && this.snapshot.state === "connected") {
+              this.currentReconnectAttempt = 0;
+              this.updateSnapshot({ reconnectAttempt: 0 });
+            }
+          }, this.stableConnectionMs);
+        }
 
         // Re-subscribe to all active companies first
         const subscriptions = Array.from(this.subscribedCompanies);
@@ -343,11 +473,12 @@ export class ZeroheadClient {
     method: string,
     params?: unknown,
     explicitSocket?: WebSocketLike,
+    timeoutMs?: number,
   ): Promise<unknown> {
     const ws = explicitSocket ?? this.socket;
     if (!ws || ws.readyState !== WS_OPEN) {
       return Promise.reject(
-        new ApiError({ code: "internal", message: "Socket is not open" }),
+        new ApiError({ code: "internal", message: "Socket is not open." }),
       );
     }
 
@@ -361,13 +492,8 @@ export class ZeroheadClient {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(
-          new ApiError({
-            code: "internal",
-            message: `Request ${method} timed out`,
-          }),
-        );
-      }, this.requestTimeoutMs);
+        reject(buildTimeoutError(method));
+      }, timeoutMs ?? this.requestTimeoutMs);
 
       this.pending.set(id, { resolve, reject, timer, method });
       try {
@@ -378,7 +504,7 @@ export class ZeroheadClient {
         reject(
           new ApiError({
             code: "internal",
-            message: error instanceof Error ? error.message : "Failed to send request",
+            message: error instanceof Error ? error.message : "Failed to send request.",
           }),
         );
       }
@@ -423,7 +549,9 @@ export class ZeroheadClient {
 
   private handleRevoked(message: string): void {
     this.shouldReconnect = false;
+    this.currentReconnectAttempt = 0;
     this.clearReconnectTimer();
+    this.clearStableTimer();
     this.closeSocketOnly();
     const error = new ApiError({ code: "unauthenticated", message });
     this.rejectAllInFlight(error);
@@ -436,16 +564,9 @@ export class ZeroheadClient {
   }
 
   private handleSocketLoss(reason: string): void {
+    this.clearStableTimer();
     // Reject requests that were already sent over the dead socket
-    const error = new ApiError({
-      code: "internal",
-      message: `Connection lost (${reason})`,
-    });
-    for (const [id, pending] of this.pending.entries()) {
-      clearTimeout(pending.timer);
-      this.pending.delete(id);
-      pending.reject(error);
-    }
+    this.rejectPendingOnLoss(reason);
 
     if (!this.shouldReconnect || !this.token) {
       if (this.snapshot.state !== "unpaired" && this.snapshot.state !== "revoked") {
@@ -454,11 +575,14 @@ export class ZeroheadClient {
       return;
     }
 
-    const attempt = this.snapshot.reconnectAttempt + 1;
-    const delay = Math.min(
+    const attempt = this.currentReconnectAttempt + 1;
+    this.currentReconnectAttempt = attempt;
+    const baseDelay = Math.min(
       this.baseReconnectMs * Math.pow(2, attempt - 1),
       this.maxReconnectMs,
     );
+    const jitter = baseDelay * this.jitterRatio * this.random();
+    const delay = Math.max(0, Math.round(baseDelay - jitter));
 
     this.updateSnapshot({
       state: "reconnecting",
@@ -473,6 +597,14 @@ export class ZeroheadClient {
       this.updateSnapshot({ state: "connecting" });
       this.openSocket();
     }, delay);
+  }
+
+  private rejectPendingOnLoss(reason: string): void {
+    for (const [id, pending] of this.pending.entries()) {
+      clearTimeout(pending.timer);
+      this.pending.delete(id);
+      pending.reject(buildSocketLossError(pending.method, reason));
+    }
   }
 
   private closeSocketOnly(): void {
@@ -507,6 +639,13 @@ export class ZeroheadClient {
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+  }
+
+  private clearStableTimer(): void {
+    if (this.stableTimer !== null) {
+      clearTimeout(this.stableTimer);
+      this.stableTimer = null;
     }
   }
 

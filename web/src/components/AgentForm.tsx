@@ -3,20 +3,20 @@ import type { FormEvent } from "react";
 import type {
   AdapterKind,
   Agent,
-  AgentId,
   AgentStatus,
   AgentsCreateParams,
   AgentsUpdateParams,
   CompanyId,
   JsonValue,
 } from "../api/types";
+import { formatErrorMessage } from "../lib/errors";
 import {
   ADAPTER_KINDS,
   ADAPTER_LABELS,
   getAdapterConfigRecord,
   getAgentSubtreeIds,
 } from "../lib/format";
-import { Button, Field, Input, Select, Textarea } from "./ui";
+import { Button, Field, InlineAlert, Input, Select, Textarea } from "./ui";
 
 export interface AgentFormProps {
   companyId: CompanyId;
@@ -105,7 +105,7 @@ export function AgentForm({
           agent_id: agent.id,
           name: trimmedName,
           title: trimmedTitle,
-          reports_to: reportsTo ? (reportsTo as AgentId) : null,
+          reports_to: reportsTo || null,
           adapter,
           adapter_config: nextConfig,
           status,
@@ -117,7 +117,7 @@ export function AgentForm({
           company_id: companyId,
           name: trimmedName,
           title: trimmedTitle,
-          ...(reportsTo ? { reports_to: reportsTo as AgentId } : {}),
+          ...(reportsTo ? { reports_to: reportsTo } : {}),
           adapter,
           adapter_config: nextConfig,
           ...(parsedHeartbeat != null
@@ -127,7 +127,7 @@ export function AgentForm({
         });
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not save agent.");
+      setError(formatErrorMessage(err, "Could not save agent."));
     }
   }
 
@@ -268,14 +268,7 @@ export function AgentForm({
         />
       </Field>
 
-      {error ? (
-        <p
-          role="alert"
-          className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
-        >
-          {error}
-        </p>
-      ) : null}
+      {error ? <InlineAlert>{error}</InlineAlert> : null}
 
       <div className="flex justify-end gap-2 pt-2">
         {onCancel ? (

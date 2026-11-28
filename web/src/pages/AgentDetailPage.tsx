@@ -7,7 +7,6 @@ import {
   Pencil,
   Play,
   PlayCircle,
-  Plus,
 } from "lucide-react";
 import {
   useAgent,
@@ -21,33 +20,29 @@ import {
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { AgentForm } from "../components/AgentForm";
-import {
-  AgentStatusBadge,
-  PriorityBadge,
-  RunStatusBadge,
-  TaskStatusIcon,
-} from "../components/Badges";
+import { AgentStatusBadge } from "../components/Badges";
 import { Sheet } from "../components/Sheet";
 import { TaskCreateForm } from "../components/TaskCreateForm";
+import { AgentRunsCard } from "../components/agent/AgentRunsCard";
+import { AgentTasksCard } from "../components/agent/AgentTasksCard";
 import {
   Button,
   Card,
   ErrorState,
+  InlineAlert,
   LoadingState,
+  OfflineState,
 } from "../components/ui";
+import { formatErrorMessage } from "../lib/errors";
 import {
   ADAPTER_LABELS,
-  formatCostE7,
-  formatDuration,
   formatHeartbeat,
-  formatRelativeTime,
-  formatTokens,
   getAdapterConfigRecord,
 } from "../lib/format";
 
 export function AgentDetailPage() {
   const { agentId } = useParams<{ agentId: string }>();
-  const { activeCompanyId } = useApi();
+  const { activeCompanyId, connection, reconnectNow } = useApi();
 
   const agentQuery = useAgent(activeCompanyId, agentId ?? null);
   const agentsQuery = useAgents(activeCompanyId);
@@ -84,23 +79,35 @@ export function AgentDetailPage() {
   }
 
   const agent = agentQuery.data;
+
+  if (!agent && !agentQuery.isError && connection.state !== "connected") {
+    return (
+      <div className="space-y-4">
+        <Link
+          to="/agents"
+          className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
+        >
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          Back to agents
+        </Link>
+        <OfflineState resource="this agent" onReconnect={reconnectNow} />
+      </div>
+    );
+  }
+
   if (agentQuery.isError || !agent || !activeCompanyId) {
     return (
       <div className="space-y-4">
         <Link
           to="/agents"
-          className="inline-flex items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
+          className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
           Back to agents
         </Link>
         <ErrorState
           title="Could not load agent"
-          message={
-            agentQuery.error instanceof Error
-              ? agentQuery.error.message
-              : "This agent may not exist."
-          }
+          message={formatErrorMessage(agentQuery.error, "This agent may not exist.")}
           onRetry={() => void agentQuery.refetch()}
         />
       </div>
@@ -129,9 +136,7 @@ export function AgentDetailPage() {
         status: next,
       });
     } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : "Could not update agent status.",
-      );
+      setActionError(formatErrorMessage(err, "Could not update agent status."));
     }
   }
 
@@ -146,9 +151,7 @@ export function AgentDetailPage() {
       });
       setNotice(`Wakeup queued for ${agent.name}.`);
     } catch (err) {
-      setActionError(
-        err instanceof Error ? err.message : "Could not run agent.",
-      );
+      setActionError(formatErrorMessage(err, "Could not run agent."));
     }
   }
 
@@ -157,7 +160,7 @@ export function AgentDetailPage() {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <Link
           to="/agents"
-          className="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
+          className="inline-flex min-h-10 items-center gap-1.5 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
           Agents
@@ -204,30 +207,17 @@ export function AgentDetailPage() {
         </div>
       </div>
 
-      {notice ? (
-        <div
-          role="status"
-          className="rounded-lg border border-[var(--success)]/30 bg-[var(--success-soft)] px-3 py-2 text-xs text-[var(--success)]"
-        >
-          {notice}
-        </div>
-      ) : null}
+      {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
+      {actionError ? <InlineAlert>{actionError}</InlineAlert> : null}
 
-      {actionError ? (
-        <div
-          role="alert"
-          className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
-        >
-          {actionError}
-        </div>
-      ) : null}
-
-      <Card className="p-4 space-y-3">
+      <Card className="space-y-3 p-4">
         <div className="flex flex-wrap items-center gap-2">
-          <h1 className="text-lg font-semibold text-[var(--text)]">
+          <h1 className="text-lg font-semibold text-[var(--text)] break-words">
             {agent.name}
           </h1>
-          <span className="text-sm text-[var(--text-muted)]">{agent.title}</span>
+          <span className="text-sm text-[var(--text-muted)] break-words">
+            {agent.title}
+          </span>
           <AgentStatusBadge status={agent.status} />
         </div>
 
@@ -292,7 +282,7 @@ export function AgentDetailPage() {
                 <Link
                   key={child.id}
                   to={`/agents/${child.id}`}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-hover)]"
+                  className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-hover)]"
                 >
                   {child.name}
                   <span className="text-[var(--text-muted)]">{child.title}</span>
@@ -304,102 +294,19 @@ export function AgentDetailPage() {
       </Card>
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        {/* Agent's tasks */}
-        <Card className="p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold text-[var(--text)]">
-              Assigned tasks ({assignedTasks.length})
-            </h2>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => setTaskOpen(true)}
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              Assign task
-            </Button>
-          </div>
+        <AgentTasksCard
+          agentName={agent.name}
+          tasks={assignedTasks}
+          loading={tasksQuery.isLoading}
+          onAssignTask={() => setTaskOpen(true)}
+        />
 
-          {tasksQuery.isLoading ? (
-            <p className="text-xs text-[var(--text-muted)]">Loading tasks…</p>
-          ) : assignedTasks.length === 0 ? (
-            <p className="text-xs text-[var(--text-muted)]">
-              No tasks are currently assigned to {agent.name}.
-            </p>
-          ) : (
-            <ul className="divide-y divide-[var(--border)] rounded-lg border border-[var(--border)]">
-              {assignedTasks.map((task) => (
-                <li key={task.id}>
-                  <Link
-                    to={`/tasks/${task.id}`}
-                    className="flex items-center justify-between gap-2 px-3 py-2.5 text-sm hover:bg-[var(--surface-hover)]"
-                  >
-                    <span className="flex min-w-0 items-center gap-2">
-                      <TaskStatusIcon status={task.status} className="h-4 w-4 shrink-0" />
-                      <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
-                        #{task.number}
-                      </span>
-                      <span className="truncate text-[var(--text)]">
-                        {task.title}
-                      </span>
-                    </span>
-                    <PriorityBadge priority={task.priority} />
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Card>
-
-        {/* Agent's runs */}
-        <Card className="p-4 space-y-3">
-          <h2 className="text-sm font-semibold text-[var(--text)]">
-            Recent runs ({runs.length})
-          </h2>
-
-          {runsQuery.isLoading ? (
-            <p className="text-xs text-[var(--text-muted)]">Loading runs…</p>
-          ) : runs.length === 0 ? (
-            <p className="text-xs text-[var(--text-muted)]">
-              {agent.name} has not run yet.
-            </p>
-          ) : (
-            <ul className="space-y-2">
-              {runs.map((run) => {
-                const task = run.task_id ? tasksById.get(run.task_id) : null;
-                const cost = formatCostE7(run.cost_e7);
-                const tokens = formatTokens(run.input_tokens, run.output_tokens);
-                return (
-                  <li key={run.id}>
-                    <Link
-                      to={`/runs/${run.id}`}
-                      className="block rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 text-xs transition-colors hover:bg-[var(--surface-hover)]"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <RunStatusBadge status={run.status} />
-                        <span className="text-[var(--text-muted)] tabular-nums">
-                          {formatRelativeTime(run.started_at ?? run.created_at)}
-                        </span>
-                      </div>
-                      <p className="mt-1.5 truncate text-sm font-medium text-[var(--text)]">
-                        {task
-                          ? `#${task.number} ${task.title}`
-                          : run.task_id
-                            ? `Task ${run.task_id.slice(0, 8)}`
-                            : "General wakeup"}
-                      </p>
-                      <div className="mt-1 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[var(--text-muted)] tabular-nums">
-                        <span>{formatDuration(run.started_at, run.finished_at)}</span>
-                        {tokens ? <span>{tokens}</span> : null}
-                        {cost ? <span>{cost}</span> : null}
-                      </div>
-                    </Link>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-        </Card>
+        <AgentRunsCard
+          agentName={agent.name}
+          runs={runs}
+          tasksById={tasksById}
+          loading={runsQuery.isLoading}
+        />
       </div>
 
       <Sheet
