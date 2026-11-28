@@ -1,6 +1,6 @@
 # 01 — Clean-Room Build Roadmap
 
-> **zerohead note (2026-11-28):** where this roadmap conflicts with `plan/03` (stack, database, packaging, layout) or with zerohead's answers in `plan/02` §4 (product focus, first agents and connectors), those win. In particular: a Rust server instead of the TypeScript monorepo below, SQLite instead of Postgres, four first agents (Claude Code, Codex, OpenCode, HTTP/script), and four first connectors (GitHub, a generic MCP gateway, Slack, Google Workspace).
+> **zerohead note (2026-11-28):** where this roadmap conflicts with `plan/03` (stack, database, packaging, layout), `plan/04` (first-build scope, order, agents and connectors) or zerohead's answers in `plan/02` §4, those win. In particular: a Rust server instead of the TypeScript monorepo below, and SQLite instead of Postgres.
 
 This roadmap turns the full Paperclip architecture specification (`docs/01`–`docs/11`) into a pragmatic, **6-phase clean-room implementation plan**. It preserves every core invariant that makes Paperclip reliable while avoiding upstream legacy bloat and real production defects discovered in Paperclip's issue history.
 

@@ -30,7 +30,7 @@ day one, and its main edge is living company memory (see `plan/02` §4).
 ## Status
 
 **Phase 0: planning.** No code yet. The repo holds only specs and plans.
-Next: Phase 1 control-plane MVP from `plan/01-clean-room-build-roadmap.md`.
+Next: milestone 1 of the first build in `plan/04-first-build.md`.
 
 ## Repo layout
 
@@ -38,9 +38,10 @@ Next: Phase 1 control-plane MVP from `plan/01-clean-room-build-roadmap.md`.
 |---|---|
 | `README.md` | Architecture blueprint of the reference system and index of the docs |
 | `docs/01`–`docs/11` | Feature-by-feature specs (architecture, data model, orchestration, runner, sandboxes, MCP, skills, security, API) |
-| `plan/01-clean-room-build-roadmap.md` | 6-phase build roadmap with milestones and exit criteria; `plan/03` and `plan/02` §4 win where they conflict |
+| `plan/01-clean-room-build-roadmap.md` | 6-phase build roadmap with milestones and exit criteria; `plan/02` §4, `plan/03` and `plan/04` win where they conflict |
 | `plan/02-twist-and-differentiation-guide.md` | What to simplify or skip, where zerohead can differ, and zerohead's worksheet answers (§4) |
 | `plan/03-delivery-architecture.md` | How zerohead is installed, run and reached; wins over `plan/01` on stack, packaging and layout |
+| `plan/04-first-build.md` | Scope and order of the first build, per-company storage, company memory, budgets, and how each agent is driven |
 
 ## Planned stack (not yet built)
 
@@ -52,8 +53,11 @@ Next: Phase 1 control-plane MVP from `plan/01-clean-room-build-roadmap.md`.
   TypeScript. Each computer keeps one outbound WebSocket to the relay, and
   traffic is end-to-end encrypted. No Cloudflare Tunnels. Runs on Cloudflare
   Workers (D1 for accounts, Durable Objects for the relay).
-- **Database:** SQLite everywhere; the cloud runs one server per customer.
-- **First agents:** Claude Code, Codex, OpenCode, and HTTP/script agents.
+- **Database:** SQLite everywhere: one file per company plus one for the
+  install. The cloud runs one server per customer.
+- **Company memory:** Markdown pages in a git repo per company.
+- **First agents:** Claude Code, Codex, OpenCode (CLIs), Cursor (TypeScript SDK
+  in a sidecar), Pi (SDK or RPC mode), and HTTP/script agents.
 - **First connectors:** GitHub, a generic MCP gateway, Slack, Google Workspace.
 - **API types:** Rust types are the source of truth; the web app's TypeScript
   types are generated from them (e.g. ts-rs or specta).

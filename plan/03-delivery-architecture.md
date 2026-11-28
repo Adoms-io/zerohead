@@ -11,7 +11,7 @@ How zerohead is installed, run and reached on every desktop OS, on phones, and i
 |---|---|
 | Server | One Rust binary, built natively for Windows, macOS and Linux. Headless: its only UI is the web app it serves. |
 | How it runs | A per-user background service that starts at login. No admin rights, no reboot. |
-| Database | SQLite everywhere. The cloud runs one server per customer, each with its own SQLite file, so there is one engine to build and test. |
+| Database | SQLite everywhere: one file per company plus one for the install (`plan/04`). The cloud runs one server per customer, so there is one engine to build and test. |
 | Clients | The web app, installable as a PWA. The server serves it on localhost; a hosted copy at `app.<domain>` is used for remote access. No desktop app for now. |
 | Remote access | zerohead Connect: sign in with a zerohead account on the computer and on the phone, with nothing else to set up. Free tier: 1 computer and 1 other device per account. |
 | Connect transport | Our own relay. Each computer keeps one outbound WebSocket to it, and all traffic is end-to-end encrypted between the phone and the computer. No Cloudflare Tunnels. |
@@ -46,7 +46,7 @@ WSL stays useful as a place for agents to run (see below), not as the server's h
 - **Per-user service.** It starts at login for the current user on Windows, as a LaunchAgent on macOS, and as a `systemd --user` service on Linux. Agents run as that user, so they use the user's own git config, SSH keys and CLI logins.
 - **Listens on `127.0.0.1` by default.** Remote access goes through Connect, Tailscale or an explicit LAN bind, never by default.
 - **Serves the web app** at `/`, so the local UI always matches the server version.
-- **Stores everything in SQLite** (WAL mode), owned by the one server process. Postgres-specific patterns in `plan/01` translate: transactions plus in-process locks instead of row locks and `SKIP LOCKED`, and money as integer units of $0.0000001 instead of `numeric(24,7)`.
+- **Stores everything in SQLite** (WAL mode): one file per company plus one for the install, all owned by the one server process. Postgres-specific patterns in `plan/01` translate: transactions plus in-process locks instead of row locks and `SKIP LOCKED`, and money as integer units of $0.0000001 instead of `numeric(24,7)`.
 - **Updates itself** with backup and rollback, like the reference system's managed installs (`docs/11`).
 
 ## Installers
