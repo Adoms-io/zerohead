@@ -403,11 +403,16 @@ The verifier **MUST** perform every step below in order and reject the pass on t
 9. **Device ID check:** `device_id` MUST be a non-empty string strictly equal to `expected_device_id`.
 10. **Device public-key hash check:** `device_pub_hash` MUST be a 43-character string strictly equal to `expected_device_pub_hash`.
 11. **Scope check:** `scope` MUST strictly equal `"computer:connect"`.
-12. **Token ID (`jti`) check:** `jti` MUST be a non-empty string. Computers SHOULD track seen `jti` values until `exp` to reject replays within the 60-second window.
-13. **Integer timestamp checks:** `iat` and `exp` MUST BOTH be JSON numbers that are **finite integers** (reject floats/fractional numbers such as `1764350000.5`, strings, `NaN`, or infinities), with `exp > iat` and `exp - iat <= 300`.
-14. **Validity window checks:** With `now = current_unix_seconds` and `clock_skew` (default `0`, recommended maximum `30` seconds):
+12. **Integer timestamp checks:** `iat` and `exp` MUST BOTH be JSON numbers that are **finite integers** (reject floats/fractional numbers such as `1764350000.5`, strings, `NaN`, or infinities), with `exp > iat` and `exp - iat <= 300`.
+13. **Validity window checks:** With `now = current_unix_seconds` and `clock_skew` (default `0`, recommended maximum `30` seconds):
     - Require `now < exp + clock_skew` (otherwise reject as expired).
     - Require `iat <= now + clock_skew` (otherwise reject as not yet valid).
+14. **Token ID (`jti`) check and replay cache (do this last):** `jti` MUST be a non-empty string. The computer MUST keep a replay cache of the `jti` values it has accepted and MUST reject a pass whose `jti` is already in it.
+    - Run this check only after every other rule in this list has passed, as one atomic check-and-insert, so two connections racing with the same pass cannot both succeed.
+    - Keep each `jti` until `exp + clock_skew` has passed. After that the pass is rejected as expired anyway.
+    - The cache may live in memory only. To stay safe across a restart, the computer MUST also reject any pass whose `iat` is earlier than the start time of its current process minus `clock_skew`. The device then requests a fresh pass and retries.
+    - This is REQUIRED, not optional: without it a relay can replay a recorded Message 0 (§7.3) on a second connection, which recreates the same HPKE context there.
+    - The stateless reference verifier in `connect/src/crypto/access-pass.ts` implements rules 1–13 only; the replay cache belongs to the computer.
 
 ---
 
@@ -618,7 +623,7 @@ Before receiving Message 0, the computer has already received `OPEN(conn_id, UTF
      - `expected_user_id = this computer's linked account user_id`
      - `expected_device_id = relay_device_id` (from the relay `OPEN` frame for this `conn_id`)
      - `expected_device_pub_hash = computed_device_pub_hash`
-   - Reject if `jti` was already seen and not yet expired.
+   - The verifier's last rule is the mandatory `jti` replay cache (§5.2 rule 14): the `jti` is reserved atomically at this point, and a pass whose `jti` was already accepted is rejected. Without it, a relay could replay the whole of Message 0 on another connection.
    - **On ANY failure (including `device_pub_hash` mismatch when an attacker uses their own `skS`/`pkS` with another device's pass, or `device_id` mismatch with the relay `OPEN` frame):** Abort immediately, discard/zeroize `recipient_ctx`, and send relay `CLOSE(conn_id, 4401, "unauthorized")`.
 4. **Local device-key consistency check:**
    - If the computer already has a pinned `pkS` stored locally for `relay_device_id`, require `pkS` to match byte-for-byte. (Re-registering a device on Connect assigns a new `device_id`.)
@@ -674,12 +679,13 @@ Before receiving Message 0, the computer has already received `OPEN(conn_id, UTF
 **Protected:**
 - **Confidentiality & integrity against the relay and network observers:** Once the computer's public key `pkR` is pinned, neither the Connect relay nor passive/active network attackers can read or modify application messages.
 - **Cryptographic proof of device key possession:** Because HPKE `mode_auth` mixes `DH(skS, pkR)` into the KEM shared secret and the computer verifies `SHA-256(pkS) == access_pass.device_pub_hash`, an attacker who steals an access pass (or an account session token) cannot impersonate an existing registered device without possessing its private key `skS`.
-- **Direction & replay protection:** Separate keys and direction bytes in AAD prevent cross-direction reflection; strictly monotonic `seq` bound in AAD prevents replay, drop, or reorder within a connection; `jti` tracking prevents access-pass replay across connections.
+- **Direction & replay protection:** Separate keys and direction bytes in AAD prevent cross-direction reflection; strictly monotonic `seq` bound in AAD prevents replay, drop, or reorder within a connection; the computer's mandatory `jti` replay cache (§5.2 rule 14) stops a recorded Message 0 from being replayed on another connection.
 - **Audience & identity binding:** Access passes are bound to `iss`, `computer_id` (`aud`), `user_id` (`sub`), `device_id`, and `device_pub_hash`, and `info` binds `computer_id`, preventing cross-computer or cross-device confusion.
 
 **NOT protected (known limitations):**
 - **Still no forward secrecy if the computer's long-lived private key `skR` leaks:** In RFC 9180 HPKE `mode_auth`, both DH operations (`DH(skE, pkR)` and `DH(skS, pkR)`) rely on the computer's static private key `skR`, while `enc` and `pkS` are sent in the Message 0 header. An adversary who records relay ciphertext and later compromises `skR` can recompute `SetupAuthR` and decrypt all past recorded sessions.
 - **What a stolen computer private key `skR` allows:** Decrypting all past recorded sessions and all future sessions for that computer, and impersonating the computer to devices (if combined with relay or network control). Additionally, as a standard property of RFC 9180 `mode_auth`, `skR` does not provide third-party non-repudiation (the holder of `skR` can compute the same shared secret as the sender).
+- **Device impersonation after the computer's key leaks (key-compromise impersonation):** In `mode_auth` the sender-authentication term is `DH(skS, pkR)`, and the holder of the computer's private key can compute the same value as `DH(skR, pkS)`. An attacker who has stolen `skR` can therefore build a Message 0 that claims any registered device's `pkS` without knowing that device's `skS`. The access pass still limits this: the attacker also needs a currently valid pass bound to that device and this computer that the computer has not yet accepted, for example one taken from a Message 0 they intercepted and withheld (which `skR` lets them decrypt). So `mode_auth` proves possession of the device key only to a computer whose own key has not leaked. If `skR` may have leaked, unlink and re-link the computer to create a new key pair.
 - **What a stolen device private key `skS` allows:** Impersonating that registered device to the computer **if** the attacker also obtains a valid access pass (e.g., via a stolen account session or a stolen 60-second pass). On its own, `skS` does **not** decrypt past recorded sessions from that device (each session uses a fresh ephemeral key `skE`, and `skS` alone cannot compute `DH(skE, pkR)`), and does not bypass Connect account authentication required to mint new access passes.
 - **Account compromise (registering a new device):** An attacker with the account's password/session cannot impersonate an *existing* registered device (no `skS`), but can register a *new* attacker-controlled device with their own key pair (if plan quota allows, or after deleting an existing device, which immediately disconnects it with `4004` and is visible in the device list).
 - **Trust in the Connect service for first-use key distribution and hosted PWA code:** The phone learns `computer_public_key` from the Connect API on first link (pinning detects later substitution, not initial MITM), and the hosted PWA JavaScript is served by zerohead.
