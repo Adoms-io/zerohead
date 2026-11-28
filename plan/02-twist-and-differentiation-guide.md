@@ -138,3 +138,18 @@ Before scaffolding the codebase, answer these 8 questions to lock in your produc
 6. **How do agents talk to each other?** *(Strict tree like Paperclip, or bounded budget-capped multi-agent war rooms / review councils?)*
 7. **Which 2 adapters & 3 connectors launch in MVP?** *(e.g., Claude Code + Codex via unified Runner; GitHub + Slack + generic MCP Gateway.)*
 8. **Open-source self-hosted, managed cloud, or hybrid?** *(Determines whether Phase 1 starts with `local_trusted` + embedded PG or multi-tenant Auth + Postgres from day one.)*
+
+---
+
+## 4. zerohead's Answers (2026-11-28)
+
+| # | Question | zerohead's answer |
+|---|---|---|
+| 1 | Who is User #1? | A solo technical founder: one developer running agents on their own computer and checking in from their phone. |
+| 2 | Horizontal or vertical? | Horizontal: a general AI company platform from day one. |
+| 3 | Core primitive | Tasks. Chats, routine runs and workflows are tasks too. |
+| 4 | Where does the Runner live? | On the user's own computer by default, with a WSL distro, an SSH machine or a cloud sandbox as per-project options (see `plan/03`). |
+| 5 | Unfair advantage | Living company memory. It remembers decisions and preferences (what was approved or rejected, and why), learned skills (how-tos written from finished tasks and updated when they fail), project knowledge (facts about each codebase, customer and document), and agent handoffs (what each agent was doing, so work resumes cleanly). |
+| 6 | How do agents talk? | Open. |
+| 7 | MVP adapters and connectors | Agents: Claude Code, Codex, OpenCode, and HTTP/script agents. Connectors: open. |
+| 8 | Self-hosted, cloud or hybrid? | Hybrid: free open-source self-hosting, plus zerohead Connect for remote access and a managed cloud with one server per customer (see `plan/03`). |

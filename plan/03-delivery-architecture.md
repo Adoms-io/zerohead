@@ -11,14 +11,16 @@ How zerohead is installed, run and reached on every desktop OS, on phones, and i
 |---|---|
 | Server | One Rust binary, built natively for Windows, macOS and Linux. Headless: its only UI is the web app it serves. |
 | How it runs | A per-user background service that starts at login. No admin rights, no reboot. |
+| Database | SQLite everywhere. The cloud runs one server per customer, each with its own SQLite file, so there is one engine to build and test. |
 | Clients | The web app, installable as a PWA. The server serves it on localhost; a hosted copy at `app.<domain>` is used for remote access. No desktop app for now. |
 | Remote access | zerohead Connect: sign in with a zerohead account on the computer and on the phone, with nothing else to set up. Free tier: 1 computer and 1 phone per account. |
 | Connect transport | Our own relay. Each computer keeps one outbound WebSocket to it, and all traffic is end-to-end encrypted between the phone and the computer. No Cloudflare Tunnels. |
+| Connect hosting | Cloudflare Workers: D1 for the Better Auth accounts, Durable Objects for the relay. |
 | Accounts | Better Auth, in the hosted Connect service. The cloud product uses the same accounts. |
 | Without an account | LAN or Tailscale, with QR-code pairing, keeps working and doesn't depend on us. |
 | Where agents run | Chosen per project: this PC, a WSL distro, an SSH machine, or a cloud sandbox. WSL is optional. |
 | Notifications | Standard Web Push. |
-| Cloud product | The same server binary on Linux, plus accounts and billing. |
+| Cloud product | The same server binary on Linux, one instance per customer, with accounts and billing in the Connect service. |
 | Testing | CI on Windows, macOS and Linux from the first commit. |
 
 ## Why the server does not live in WSL
@@ -42,6 +44,7 @@ WSL stays useful as a place for agents to run (see below), not as the server's h
 - **Per-user service.** It starts at login for the current user on Windows, as a LaunchAgent on macOS, and as a `systemd --user` service on Linux. Agents run as that user, so they use the user's own git config, SSH keys and CLI logins.
 - **Listens on `127.0.0.1` by default.** Remote access goes through Connect, Tailscale or an explicit LAN bind, never by default.
 - **Serves the web app** at `/`, so the local UI always matches the server version.
+- **Stores everything in SQLite** (WAL mode), owned by the one server process. Postgres-specific patterns in `plan/01` translate: transactions plus in-process locks instead of row locks and `SKIP LOCKED`, and money as integer units of $0.0000001 instead of `numeric(24,7)`.
 - **Updates itself** with backup and rollback, like the reference system's managed installs (`docs/11`).
 
 ## Installers
@@ -147,7 +150,7 @@ No names to pick, no QR codes, no VPN app, no domain.
 - **Offline computers:** the phone shows the computer as offline. The relay doesn't queue app traffic.
 - **Inbound webhooks** (routines, GitHub, Slack) arrive at a stable relay URL and are forwarded to the computer. Holding them while it's offline can be opt-in, as T3 does.
 - **Previews** of dev servers running on the computer need HTTP forwarding through the relay. Build it when previews ship.
-- **Hosting (Proposed): Cloudflare Workers + Durable Objects.** One Durable Object per computer holds the computer's socket and the phone's socket. Pricing, read 2026-11-28: the free plan allows 100,000 requests a day; the paid plan includes 1 million a month, then $0.15 per million. Incoming WebSocket messages count 20:1, outgoing messages are free, and idle objects that can hibernate aren't billed for duration.
+- **Hosting: Cloudflare Workers + Durable Objects.** One Durable Object per computer holds the computer's socket and the phone's socket. Pricing, read 2026-11-28: the free plan allows 100,000 requests a day; the paid plan includes 1 million a month, then $0.15 per million. Incoming WebSocket messages count 20:1, outgoing messages are free, and idle objects that can hibernate aren't billed for duration.
 - Keep the transport behind one interface in the server, so another transport could be added later without changing the user experience.
 
 ### Why not a Cloudflare Tunnel per computer
@@ -176,7 +179,8 @@ The hosted app is always the latest version, but computers update on their own s
 
 ## Cloud product
 
-- The same server binary on Linux, plus multi-tenant accounts and billing. It uses the same Better Auth accounts as Connect.
+- The same server binary on Linux, with one isolated instance per customer and its SQLite file on a persistent volume, backed up continuously to object storage (for example with Litestream).
+- Accounts and billing live in the Connect service, with the same Better Auth accounts.
 - Agents run in cloud sandboxes, or on the user's own machine through `zerohead runner`, which dials out to the cloud server, so no tunnel is needed.
 
 ## Repo layout (Proposed)
@@ -184,15 +188,13 @@ The hosted app is always the latest version, but computers update on their own s
 ```text
 crates/     Rust workspace that builds the single `zerohead` binary (server, runner, CLI)
 web/        React PWA: served by the server, and deployed as the hosted app
-connect/    Connect service: Better Auth accounts and the relay (TypeScript)
+connect/    Connect service: Better Auth accounts and the relay (TypeScript on Cloudflare Workers)
 ```
 
 ## Open questions
 
-- **Connect hosting:** Cloudflare Workers (with D1, which Better Auth supports natively, and Durable Objects for the relay) or elsewhere.
 - **Free tier:** does a second desktop's browser count as the "phone"?
 - **Paid tiers:** how many computers and devices each allows.
-- **Database for self-hosting:** embedded Postgres, as `plan/01` assumes, or SQLite with Postgres in the cloud.
 - **Shared types:** how to share API types between the Rust server and the TypeScript web app (OpenAPI, or generated TS types).
 - **Licence:** MIT lets anyone sell hosted zerohead; AGPL would make hosted forks publish their changes.
 - **Domains:** the product domain, `app.<domain>`, and the relay's address.

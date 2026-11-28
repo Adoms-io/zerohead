@@ -24,6 +24,9 @@ employees in an org tree, pick up durable tasks, run in finite heartbeats, and
 stay inside budgets and human approval gates. It is inspired by Paperclip AI
 (`paperclipai/paperclip`, MIT), studied in `docs/`.
 
+First user: a solo technical founder. It's a general platform (any role) from
+day one, and its main edge is living company memory (see `plan/02` §4).
+
 ## Status
 
 **Phase 0: planning.** No code yet. The repo holds only specs and plans.
@@ -35,8 +38,8 @@ Next: Phase 1 control-plane MVP from `plan/01-clean-room-build-roadmap.md`.
 |---|---|
 | `README.md` | Architecture blueprint of the reference system and index of the docs |
 | `docs/01`–`docs/11` | Feature-by-feature specs (architecture, data model, orchestration, runner, sandboxes, MCP, skills, security, API) |
-| `plan/01-clean-room-build-roadmap.md` | 6-phase build roadmap with milestones and exit criteria |
-| `plan/02-twist-and-differentiation-guide.md` | What to simplify or skip, and where zerohead can differ |
+| `plan/01-clean-room-build-roadmap.md` | 6-phase build roadmap with milestones and exit criteria; `plan/03` and `plan/02` §4 win where they conflict |
+| `plan/02-twist-and-differentiation-guide.md` | What to simplify or skip, where zerohead can differ, and zerohead's worksheet answers (§4) |
 | `plan/03-delivery-architecture.md` | How zerohead is installed, run and reached; wins over `plan/01` on stack, packaging and layout |
 
 ## Planned stack (not yet built)
@@ -47,9 +50,12 @@ Next: Phase 1 control-plane MVP from `plan/01-clean-room-build-roadmap.md`.
   installable as a PWA. No desktop app for now.
 - **Connect service:** hosted accounts (Better Auth) and our own relay, in
   TypeScript. Each computer keeps one outbound WebSocket to the relay, and
-  traffic is end-to-end encrypted. No Cloudflare Tunnels. Hosting is still open.
-- **Still open:** database (embedded Postgres or SQLite) and how API types are
-  shared with the web UI. See `plan/03` for these and the other open questions.
+  traffic is end-to-end encrypted. No Cloudflare Tunnels. Runs on Cloudflare
+  Workers (D1 for accounts, Durable Objects for the relay).
+- **Database:** SQLite everywhere; the cloud runs one server per customer.
+- **First agents:** Claude Code, Codex, OpenCode, and HTTP/script agents.
+- **Still open:** how API types are shared with the web UI. See `plan/03` for
+  this and the other open questions.
 
 Replace this section with real commands once code lands.
 
