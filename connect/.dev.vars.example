@@ -1,0 +1,20 @@
+# Copy to .dev.vars for local `wrangler dev`. Never commit .dev.vars.
+# Generate secrets locally with: pnpm run generate-dev-vars
+
+# Random 32+ byte secret for Better Auth session signing
+BETTER_AUTH_SECRET=replace-with-at-least-32-random-bytes-hex
+
+# Public base URL of this Connect service (used for Better Auth and JWT iss)
+BETTER_AUTH_URL=http://127.0.0.1:8787
+
+# ES256 private JWK JSON string (including kid, kty, crv, x, y, d) used to sign 60s access passes
+ACCESS_PASS_PRIVATE_KEY_JWK={"kty":"EC","crv":"P-256","kid":"dev-key-1","x":"REPLACE","y":"REPLACE","d":"REPLACE"}
+
+# Optional comma-separated or JSON array of additional public JWKs for zero-downtime key rotation
+# ACCESS_PASS_EXTRA_PUBLIC_JWKS=[]
+
+# ES256 private JWK JSON string (kty, crv, x, y, d) used for RFC 8292 VAPID push signing
+VAPID_PRIVATE_KEY_JWK={"kty":"EC","crv":"P-256","x":"REPLACE","y":"REPLACE","d":"REPLACE"}
+
+# Contact URI for VAPID `sub` claim (mailto: or https:)
+VAPID_SUBJECT=mailto:push@zerohead.example

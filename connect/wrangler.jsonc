@@ -1,0 +1,44 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "zerohead-connect",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-28",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "zerohead-connect",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "COMPUTER_RELAY",
+        "class_name": "ComputerRelay"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ComputerRelay"]
+    }
+  ],
+  "vars": {
+    "BETTER_AUTH_URL": "http://127.0.0.1:8787",
+    "VAPID_SUBJECT": "mailto:push@zerohead.example",
+    "RELAY_MAX_DEVICES_PER_COMPUTER": "16",
+    "RELAY_DEVICE_RATE_LIMIT_MAX": "120",
+    "RELAY_DEVICE_RATE_LIMIT_WINDOW_MS": "10000",
+    "RELAY_COMPUTER_RATE_LIMIT_MAX": "600",
+    "RELAY_COMPUTER_RATE_LIMIT_WINDOW_MS": "10000"
+  }
+}
