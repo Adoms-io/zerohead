@@ -1,5 +1,4 @@
 import {
-  keepPreviousData,
   useMutation,
   useQuery,
   useQueryClient,
@@ -443,7 +442,13 @@ export function useActivity(companyId: CompanyId | null, limit = 50) {
       : ["activity", "none"],
     queryFn: async () =>
       (await client.rpc("activity.list", { company_id: companyId!, limit })).activity,
-    placeholderData: keepPreviousData,
+    placeholderData: (previousData, previousQuery) => {
+      if (!companyId || !previousQuery) return undefined;
+      return previousQuery.queryKey[0] === "activity" &&
+        previousQuery.queryKey[1] === companyId
+        ? previousData
+        : undefined;
+    },
     enabled: connected && Boolean(companyId),
   });
 }

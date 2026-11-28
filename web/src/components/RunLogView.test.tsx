@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
@@ -8,6 +8,7 @@ import type { Agent, Run, RunLogEntry } from "../api/types";
 import { ZeroheadClient } from "../api/ws";
 import { RunDetailPage } from "../pages/RunDetailPage";
 import { FakeWebSocket, SAMPLE_DEVICE } from "../test/fakeSocket";
+import { DEFAULT_VISIBLE_LOG_ENTRIES, RunLogView } from "./RunLogView";
 
 const RUNNING_RUN: Run = {
   id: "run-1",
@@ -365,5 +366,48 @@ describe("RunDetailPage live log", () => {
       expect(screen.getByText("Could not load run")).toBeInTheDocument();
       expect(screen.getByText("run missing-run not found")).toBeInTheDocument();
     });
+  });
+
+  it("bounds rendered DOM rows for large logs and lets the user expand or collapse earlier entries (M7)", async () => {
+    const user = userEvent.setup();
+    const total = DEFAULT_VISIBLE_LOG_ENTRIES + 150;
+    const entries: RunLogEntry[] = Array.from({ length: total }, (_, idx) => ({
+      seq: idx + 1,
+      at: 10_000 + idx,
+      event: { type: "text", text: `Log message #${idx + 1}` },
+    }));
+
+    const { rerender } = render(<RunLogView entries={entries} isRunning={true} />);
+    const log = within(screen.getByRole("log", { name: "Run live log" }));
+
+    // Only the latest DEFAULT_VISIBLE_LOG_ENTRIES rows are mounted initially
+    expect(
+      log.getByText(`Showing latest ${DEFAULT_VISIBLE_LOG_ENTRIES} of ${total} events`),
+    ).toBeInTheDocument();
+    expect(log.queryByText("Log message #1")).not.toBeInTheDocument();
+    expect(log.queryByText("Log message #150")).not.toBeInTheDocument();
+    expect(log.getByText("Log message #151")).toBeInTheDocument();
+    expect(log.getByText(`Log message #${total}`)).toBeInTheDocument();
+
+    // Streaming another entry slides the bounded window forward without growing DOM row count
+    const streamed: RunLogEntry[] = [
+      ...entries,
+      { seq: total + 1, at: 20_000, event: { type: "text", text: `Log message #${total + 1}` } },
+    ];
+    rerender(<RunLogView entries={streamed} isRunning={true} />);
+    expect(log.queryByText("Log message #151")).not.toBeInTheDocument();
+    expect(log.getByText("Log message #152")).toBeInTheDocument();
+    expect(log.getByText(`Log message #${total + 1}`)).toBeInTheDocument();
+
+    // User can reveal earlier entries on demand and collapse back to the bounded tail
+    await user.click(log.getByRole("button", { name: "Show 151 earlier" }));
+    expect(log.getByText("Log message #1")).toBeInTheDocument();
+    expect(log.getByText(`Log message #${total + 1}`)).toBeInTheDocument();
+
+    await user.click(
+      log.getByRole("button", { name: `Show latest ${DEFAULT_VISIBLE_LOG_ENTRIES}` }),
+    );
+    expect(log.queryByText("Log message #1")).not.toBeInTheDocument();
+    expect(log.getByText(`Log message #${total + 1}`)).toBeInTheDocument();
   });
 });

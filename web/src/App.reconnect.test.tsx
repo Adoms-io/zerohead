@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiProvider } from "./api/provider";
-import type { Company, Task } from "./api/types";
+import type { Activity, Agent, Company, Project, Run, Task } from "./api/types";
 import { ZeroheadClient } from "./api/ws";
 import { App } from "./App";
 import { FakeWebSocket, SAMPLE_DEVICE, type SentFrame } from "./test/fakeSocket";
@@ -318,5 +318,198 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
       expect(screen.getByText("This device was revoked")).toBeInTheDocument();
     });
     expect(window.localStorage.getItem("zerohead.device_token")).toBeNull();
+  });
+
+  it("never shows the previous company's data on any list screen after switching companies while disconnected (N1 regression)", async () => {
+    const user = userEvent.setup();
+    const COMP_C: Company = { id: "comp-c", name: "Gamma", created_at: 3, updated_at: 3 };
+
+    const AGENT_A: Agent = {
+      id: "agent-a1",
+      name: "Alpha Agent",
+      title: "Engineer",
+      reports_to: null,
+      adapter: "claude_code",
+      adapter_config: {},
+      status: "active",
+      heartbeat_interval_s: null,
+      instructions: "",
+      created_at: 1,
+      updated_at: 1,
+    };
+    const PROJECT_A: Project = {
+      id: "proj-a1",
+      name: "Alpha Repo",
+      path: "/tmp/alpha",
+      environment: "local",
+      created_at: 1,
+      updated_at: 1,
+    };
+    const RUN_A: Run = {
+      id: "run-a1",
+      agent_id: "agent-a1",
+      task_id: "task-a1",
+      status: "succeeded",
+      started_at: 1000,
+      finished_at: 2000,
+      exit_code: 0,
+      error: null,
+      session_id: null,
+      result_text: "Alpha run output",
+      input_tokens: 10,
+      output_tokens: 5,
+      cost_e7: null,
+      created_at: 1000,
+      updated_at: 2000,
+    };
+    const ACTIVITY_A: Activity = {
+      id: "act-a1",
+      actor: "user",
+      action: "alpha.audit.event",
+      entity_type: "task",
+      entity_id: "task-a1",
+      details: null,
+      created_at: 2000,
+    };
+    const TASK_C: Task = {
+      ...TASK_A,
+      id: "task-c1",
+      title: "Gamma cached task",
+    };
+    const ACTIVITY_C: Activity = {
+      id: "act-c1",
+      actor: "user",
+      action: "gamma.cached.event",
+      entity_type: "task",
+      entity_id: "task-c1",
+      details: null,
+      created_at: 3000,
+    };
+
+    const { sockets } = mountApp(
+      "/tasks",
+      defaultHandler((frame, ws) => {
+        switch (frame.method) {
+          case "companies.list":
+            ws.replyOk(frame.id, { companies: [COMP_A, COMP_B, COMP_C] });
+            return true;
+          case "tasks.list": {
+            const cid = frame.params?.company_id;
+            ws.replyOk(frame.id, {
+              tasks: cid === COMP_A.id ? [TASK_A] : cid === COMP_C.id ? [TASK_C] : [TASK_B],
+            });
+            return true;
+          }
+          case "agents.list": {
+            const cid = frame.params?.company_id;
+            ws.replyOk(frame.id, { agents: cid === COMP_A.id ? [AGENT_A] : [] });
+            return true;
+          }
+          case "projects.list": {
+            const cid = frame.params?.company_id;
+            ws.replyOk(frame.id, { projects: cid === COMP_A.id ? [PROJECT_A] : [] });
+            return true;
+          }
+          case "runs.list": {
+            const cid = frame.params?.company_id;
+            ws.replyOk(frame.id, { runs: cid === COMP_A.id ? [RUN_A] : [] });
+            return true;
+          }
+          case "activity.list": {
+            const cid = frame.params?.company_id;
+            ws.replyOk(frame.id, {
+              activity:
+                cid === COMP_A.id
+                  ? [ACTIVITY_A]
+                  : cid === COMP_C.id
+                    ? [ACTIVITY_C]
+                    : [],
+            });
+            return true;
+          }
+          default:
+            return false;
+        }
+      }),
+      { baseReconnectMs: 60_000, maxReconnectMs: 60_000 },
+    );
+
+    await act(async () => {
+      sockets[0]!.triggerOpen();
+    });
+
+    // Load all 5 list screens for Alpha (Company A) while connected
+    expect(await screen.findByText("Alpha task")).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("link", { name: "Agents" })[0]!);
+    expect(await screen.findByText("Alpha Agent")).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("link", { name: "Runs" })[0]!);
+    expect(await screen.findByText("Alpha run output")).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("link", { name: "Projects" })[0]!);
+    expect(await screen.findByText("Alpha Repo")).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("link", { name: "Activity" })[0]!);
+    expect(await screen.findByText("alpha.audit.event")).toBeInTheDocument();
+
+    // Also pre-load Gamma (Company C) on Activity & Tasks, then return to Alpha on Activity
+    await user.click(screen.getAllByRole("button", { name: "Switch company" })[0]!);
+    await user.click(await screen.findByRole("menuitem", { name: "Gamma" }));
+    expect(await screen.findByText("gamma.cached.event")).toBeInTheDocument();
+    await user.click(screen.getAllByRole("link", { name: "Tasks" })[0]!);
+    expect(await screen.findByText("Gamma cached task")).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("button", { name: "Switch company" })[0]!);
+    await user.click(await screen.findByRole("menuitem", { name: "Alpha" }));
+    await user.click(screen.getAllByRole("link", { name: "Activity" })[0]!);
+    expect(await screen.findByText("alpha.audit.event")).toBeInTheDocument();
+
+    // Disconnect socket (no reconnect will fire within this test)
+    await act(async () => {
+      sockets[0]!.triggerClose();
+    });
+    expect(screen.getByText(/Cached data may be out of date/i)).toBeInTheDocument();
+
+    // Switch Alpha -> Beta (unloaded) while disconnected
+    await user.click(screen.getAllByRole("button", { name: "Switch company" })[0]!);
+    await user.click(await screen.findByRole("menuitem", { name: "Beta" }));
+
+    // 1. Activity screen: MUST NOT show Alpha's activity; shows offline state
+    expect(screen.queryByText("alpha.audit.event")).not.toBeInTheDocument();
+    expect(screen.getByText(/Offline — cannot load activity/i)).toBeInTheDocument();
+
+    // 2. Tasks screen: MUST NOT show Alpha's task; shows offline state
+    await user.click(screen.getAllByRole("link", { name: "Tasks" })[0]!);
+    expect(await screen.findByText(/Offline — cannot load tasks/i)).toBeInTheDocument();
+    expect(screen.queryByText("Alpha task")).not.toBeInTheDocument();
+
+    // 3. Agents screen: MUST NOT show Alpha's agent; shows offline state
+    await user.click(screen.getAllByRole("link", { name: "Agents" })[0]!);
+    expect(await screen.findByText(/Offline — cannot load agents/i)).toBeInTheDocument();
+    expect(screen.queryByText("Alpha Agent")).not.toBeInTheDocument();
+
+    // 4. Runs screen: MUST NOT show Alpha's run; shows offline state
+    await user.click(screen.getAllByRole("link", { name: "Runs" })[0]!);
+    expect(await screen.findByText(/Offline — cannot load runs/i)).toBeInTheDocument();
+    expect(screen.queryByText("Alpha run output")).not.toBeInTheDocument();
+
+    // 5. Projects screen: MUST NOT show Alpha's project; shows offline state
+    await user.click(screen.getAllByRole("link", { name: "Projects" })[0]!);
+    expect(await screen.findByText(/Offline — cannot load projects/i)).toBeInTheDocument();
+    expect(screen.queryByText("Alpha Repo")).not.toBeInTheDocument();
+
+    // Now switch Beta -> Gamma (cached) while still disconnected:
+    // Gamma's cached data MUST be shown (nothing from Alpha) with the out-of-date banner
+    await user.click(screen.getAllByRole("link", { name: "Activity" })[0]!);
+    await user.click(screen.getAllByRole("button", { name: "Switch company" })[0]!);
+    await user.click(await screen.findByRole("menuitem", { name: "Gamma" }));
+    expect(await screen.findByText("gamma.cached.event")).toBeInTheDocument();
+    expect(screen.queryByText("alpha.audit.event")).not.toBeInTheDocument();
+    expect(screen.getByText(/Cached data may be out of date/i)).toBeInTheDocument();
+
+    await user.click(screen.getAllByRole("link", { name: "Tasks" })[0]!);
+    expect(await screen.findByText("Gamma cached task")).toBeInTheDocument();
+    expect(screen.queryByText("Alpha task")).not.toBeInTheDocument();
   });
 });

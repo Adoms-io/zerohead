@@ -74,25 +74,25 @@ function upsertIfLoaded<T extends { id: string }>(
   return prepend ? [item, ...list] : [...list, item];
 }
 
+export const MAX_RETAINED_RUN_LOG_ENTRIES = 2_000;
+
 export function mergeRunLogEntries(
   existing: RunLogEntry[] | undefined,
   incoming: RunLogEntry[],
 ): RunLogEntry[] {
-  if (!existing || existing.length === 0) {
-    const bySeq = new Map<number, RunLogEntry>();
-    for (const entry of incoming) {
+  const bySeq = new Map<number, RunLogEntry>();
+  if (existing && existing.length > 0) {
+    for (const entry of existing) {
       bySeq.set(entry.seq, entry);
     }
-    return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
-  }
-  const bySeq = new Map<number, RunLogEntry>();
-  for (const entry of existing) {
-    bySeq.set(entry.seq, entry);
   }
   for (const entry of incoming) {
     bySeq.set(entry.seq, entry);
   }
-  return Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+  const sorted = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+  return sorted.length > MAX_RETAINED_RUN_LOG_ENTRIES
+    ? sorted.slice(-MAX_RETAINED_RUN_LOG_ENTRIES)
+    : sorted;
 }
 
 export function invalidateCompanyQueries(

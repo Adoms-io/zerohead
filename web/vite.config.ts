@@ -39,6 +39,9 @@ export default defineConfig({
         start_url: "/",
         scope: "/",
         display: "standalone",
+        // W3C Web App Manifest allows only one scalar theme_color/background_color;
+        // matches the light theme here, while index.html supplies prefers-color-scheme
+        // <meta name="theme-color"> overrides for both light (#f8fafc) and dark (#0b0f17).
         background_color: "#f8fafc",
         theme_color: "#f8fafc",
         icons: [

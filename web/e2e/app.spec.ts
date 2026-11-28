@@ -186,7 +186,7 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByText("Create your first company")).toBeVisible();
       expect(page.url()).not.toContain(server.pairingCode);
 
-      // Verify manifest & icons load with 200
+      // Verify manifest, theme-color metas & icons load with 200
       const manifestCheck = await page.evaluate(async () => {
         const link = document.querySelector<HTMLLinkElement>('link[rel="manifest"]');
         if (!link) return { ok: false, reason: "missing manifest link" };
@@ -195,8 +195,19 @@ for (const vp of VIEWPORTS) {
         const json = (await res.json()) as {
           name?: string;
           display?: string;
+          theme_color?: string;
           icons?: Array<{ src: string }>;
         };
+        const lightThemeMeta = document
+          .querySelector<HTMLMetaElement>(
+            'meta[name="theme-color"][media="(prefers-color-scheme: light)"]',
+          )
+          ?.getAttribute("content");
+        const darkThemeMeta = document
+          .querySelector<HTMLMetaElement>(
+            'meta[name="theme-color"][media="(prefers-color-scheme: dark)"]',
+          )
+          ?.getAttribute("content");
         const iconStatuses: Array<{ src: string; status: number }> = [];
         for (const icon of json.icons ?? []) {
           const iconUrl = new URL(icon.src, link.href).toString();
@@ -207,12 +218,18 @@ for (const vp of VIEWPORTS) {
           ok: true,
           name: json.name,
           display: json.display,
+          themeColor: json.theme_color,
+          lightThemeMeta,
+          darkThemeMeta,
           iconStatuses,
         };
       });
       expect(manifestCheck.ok).toBe(true);
       expect(manifestCheck.name).toBe("zerohead");
       expect(manifestCheck.display).toBe("standalone");
+      expect(manifestCheck.themeColor).toBe("#f8fafc");
+      expect(manifestCheck.lightThemeMeta).toBe("#f8fafc");
+      expect(manifestCheck.darkThemeMeta).toBe("#0b0f17");
       expect(manifestCheck.iconStatuses?.length).toBeGreaterThanOrEqual(3);
       for (const icon of manifestCheck.iconStatuses ?? []) {
         expect(icon.status, `manifest icon ${icon.src}`).toBe(200);
@@ -414,6 +431,42 @@ for (const vp of VIEWPORTS) {
       // Confirm zero console errors and zero failed requests across the entire live session
       expect(consoleErrors, `console errors: ${consoleErrors.join("; ")}`).toEqual([]);
       expect(failedRequests, `failed requests: ${failedRequests.join("; ")}`).toEqual([]);
+
+      // 11b. Exercise the live PWA update prompt in Chromium (M11):
+      // Reload once so the active SW controls the page, mutate the real served sw.js
+      // on disk, call registration.update(), assert the update banner appears, click
+      // Reload, and verify SKIP_WAITING -> controllerchange reloads cleanly.
+      await page.reload();
+      await expect(
+        page.getByRole("heading", { name: "Settings", exact: true }),
+      ).toBeVisible({ timeout: 15_000 });
+      const isControlled = await page.evaluate(
+        () => Boolean(navigator.serviceWorker.controller),
+      );
+      expect(isControlled).toBe(true);
+
+      const swPath = path.join(server.webDir, "sw.js");
+      fs.appendFileSync(swPath, "\n// e2e-pwa-update-check\n");
+
+      await page.evaluate(async () => {
+        const reg = await navigator.serviceWorker.ready;
+        await reg.update();
+      });
+
+      await expect(
+        page.getByText("A new version of zerohead is ready."),
+      ).toBeVisible({ timeout: 15_000 });
+
+      const reloaded = page.waitForEvent("load", { timeout: 15_000 });
+      await page.getByRole("button", { name: "Reload" }).click();
+      await reloaded;
+
+      await expect(
+        page.getByRole("heading", { name: "Settings", exact: true }),
+      ).toBeVisible({ timeout: 15_000 });
+      await expect(
+        page.getByText("A new version of zerohead is ready."),
+      ).toBeHidden();
 
       // 12. Stop the server and verify the shell stays mounted with disconnected/reconnecting state
       allowNetworkErrors = true;

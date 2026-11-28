@@ -35,6 +35,16 @@ export function dismissPwaUpdate(): void {
   emit();
 }
 
+export function resetPwaUpdateState(): void {
+  currentState = {
+    needRefresh: false,
+    applyUpdate: async () => {
+      window.location.reload();
+    },
+  };
+  emit();
+}
+
 export function subscribePwaUpdate(listener: Listener): () => void {
   listeners.add(listener);
   return () => {
@@ -42,25 +52,34 @@ export function subscribePwaUpdate(listener: Listener): () => void {
   };
 }
 
+export interface RegisterServiceWorkerOptions {
+  force?: boolean;
+  reload?: () => void;
+}
+
 /**
  * Registers the generated Workbox service worker in production and surfaces
  * a reload prompt whenever an updated worker is waiting to activate.
  */
-export function registerServiceWorker(): void {
+export function registerServiceWorker(
+  options: RegisterServiceWorkerOptions = {},
+): () => void {
   if (
-    !import.meta.env.PROD ||
+    (!options.force && !import.meta.env.PROD) ||
     typeof window === "undefined" ||
     !("serviceWorker" in navigator)
   ) {
-    return;
+    return () => {};
   }
 
+  const reloadPage = options.reload ?? (() => window.location.reload());
   let reloading = false;
-  navigator.serviceWorker.addEventListener("controllerchange", () => {
+  const onControllerChange = () => {
     if (reloading) return;
     reloading = true;
-    window.location.reload();
-  });
+    reloadPage();
+  };
+  navigator.serviceWorker.addEventListener("controllerchange", onControllerChange);
 
   const promptForWaiting = (registration: ServiceWorkerRegistration) => {
     const waiting = registration.waiting;
@@ -70,7 +89,7 @@ export function registerServiceWorker(): void {
     });
   };
 
-  window.addEventListener("load", () => {
+  const register = () => {
     void navigator.serviceWorker
       .register("/sw.js", { scope: "/" })
       .then((registration) => {
@@ -93,5 +112,24 @@ export function registerServiceWorker(): void {
       .catch(() => {
         // Ignore registration failures in unsupported/restricted contexts
       });
-  });
+  };
+
+  if (document.readyState === "complete") {
+    register();
+    return () => {
+      navigator.serviceWorker.removeEventListener(
+        "controllerchange",
+        onControllerChange,
+      );
+    };
+  }
+
+  window.addEventListener("load", register, { once: true });
+  return () => {
+    window.removeEventListener("load", register);
+    navigator.serviceWorker.removeEventListener(
+      "controllerchange",
+      onControllerChange,
+    );
+  };
 }

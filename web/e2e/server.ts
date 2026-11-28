@@ -47,6 +47,7 @@ export interface RunningServer {
   pairingCode: string;
   homeDir: string;
   projectDir: string;
+  webDir: string;
   stop: () => Promise<void>;
   cleanup: () => void;
 }
@@ -57,8 +58,10 @@ export async function startZeroheadServer(): Promise<RunningServer> {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zerohead-web-e2e-"));
   const homeDir = path.join(tempRoot, "home");
   const projectDir = path.join(tempRoot, "repo");
+  const webDir = path.join(tempRoot, "web");
   fs.mkdirSync(homeDir, { recursive: true });
   fs.mkdirSync(projectDir, { recursive: true });
+  fs.cpSync(WEB_DIST_DIR, webDir, { recursive: true });
 
   const child: ChildProcess = spawn(
     ZEROHEAD_BIN,
@@ -73,7 +76,7 @@ export async function startZeroheadServer(): Promise<RunningServer> {
       "--tick-ms",
       "100",
       "--web-dir",
-      WEB_DIST_DIR,
+      webDir,
     ],
     {
       cwd: REPO_ROOT,
@@ -190,7 +193,7 @@ export async function startZeroheadServer(): Promise<RunningServer> {
       throw new Error(`Health check failed with ${healthRes.status}`);
     }
 
-    return { baseUrl, pairingCode, homeDir, projectDir, stop, cleanup };
+    return { baseUrl, pairingCode, homeDir, projectDir, webDir, stop, cleanup };
   } catch (err) {
     await stop();
     cleanup();

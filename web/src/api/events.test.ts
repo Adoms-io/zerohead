@@ -1,6 +1,11 @@
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
-import { applyEventToQueryCache, mergeRunLogEntries, queryKeys } from "./events";
+import {
+  applyEventToQueryCache,
+  MAX_RETAINED_RUN_LOG_ENTRIES,
+  mergeRunLogEntries,
+  queryKeys,
+} from "./events";
 import type { Agent, Company, Project, Run, RunLogEntry, Task, TaskComment } from "./types";
 
 const SAMPLE_RUN: Run = {
@@ -272,5 +277,18 @@ describe("applyEventToQueryCache", () => {
       { seq: 2, at: 2, event: { type: "text", text: "Hello" } },
     ];
     expect(mergeRunLogEntries(existing, incoming)).toHaveLength(2);
+  });
+
+  it("caps retained run log entries to MAX_RETAINED_RUN_LOG_ENTRIES keeping the latest seqs (M7)", () => {
+    const total = MAX_RETAINED_RUN_LOG_ENTRIES + 125;
+    const incoming: RunLogEntry[] = Array.from({ length: total }, (_, idx) => ({
+      seq: idx + 1,
+      at: 1000 + idx,
+      event: { type: "text", text: `Line ${idx + 1}` },
+    }));
+    const merged = mergeRunLogEntries(undefined, incoming);
+    expect(merged).toHaveLength(MAX_RETAINED_RUN_LOG_ENTRIES);
+    expect(merged[0]?.seq).toBe(126);
+    expect(merged[merged.length - 1]?.seq).toBe(total);
   });
 });

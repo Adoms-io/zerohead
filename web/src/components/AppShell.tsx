@@ -33,7 +33,7 @@ const NAV_ITEMS = [
 ];
 
 export function AppShell({ companies }: { companies: Company[] }) {
-  const { connection, reconnectNow } = useApi();
+  const { activeCompanyId, connection, reconnectNow } = useApi();
   const [pwaUpdate, setPwaUpdate] = useState(() => getPwaUpdateState());
 
   useEffect(() => subscribePwaUpdate(setPwaUpdate), []);
@@ -49,12 +49,12 @@ export function AppShell({ companies }: { companies: Company[] }) {
 
   const bannerMessage =
     connection.state === "reconnecting"
-      ? `Connection lost. Reconnecting (attempt ${connection.reconnectAttempt})…`
+      ? `Connection lost. Reconnecting (attempt ${connection.reconnectAttempt})… Cached data may be out of date.`
       : connection.state === "connecting"
-        ? "Reconnecting to zerohead…"
+        ? "Reconnecting to zerohead… Cached data may be out of date."
         : connection.state === "authenticating"
-          ? "Signing in to zerohead…"
-          : "Disconnected from the zerohead server.";
+          ? "Signing in to zerohead… Cached data may be out of date."
+          : "Disconnected from the zerohead server. Cached data may be out of date.";
 
   return (
     <div className="flex min-h-dvh flex-col bg-[var(--bg)] md:flex-row">
@@ -202,7 +202,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
         ) : null}
 
         <main className="mx-auto w-full max-w-5xl flex-1 px-3 py-4 pb-6 sm:px-5 md:px-6 md:py-6 md:pb-8">
-          <Outlet />
+          <Outlet key={activeCompanyId ?? "none"} />
         </main>
       </div>
 

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
 import { Activity as ActivityIcon, Bot, Terminal, User } from "lucide-react";
 import {
@@ -40,6 +40,10 @@ function formatDetails(details: Activity["details"]): string | null {
 export function ActivityPage() {
   const { activeCompanyId, connection, reconnectNow } = useApi();
   const [limit, setLimit] = useState(50);
+
+  useEffect(() => {
+    setLimit(50);
+  }, [activeCompanyId]);
 
   const activityQuery = useActivity(activeCompanyId, limit);
   const agentsQuery = useAgents(activeCompanyId);
@@ -208,12 +212,16 @@ export function ActivityPage() {
             })}
           </ol>
 
-          {items.length >= limit && limit < 500 ? (
+          {activityQuery.isPlaceholderData ||
+          (items.length >= limit && limit < 500) ? (
             <div className="flex justify-center">
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={activityQuery.isPlaceholderData}
+                disabled={
+                  activityQuery.isPlaceholderData ||
+                  connection.state !== "connected"
+                }
                 onClick={() => setLimit((prev) => Math.min(500, prev + 100))}
               >
                 {activityQuery.isPlaceholderData ? "Loading more…" : "Load more"}

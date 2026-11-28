@@ -14,10 +14,14 @@ import type { RunLogEntry } from "../api/types";
 import { formatCostE7, formatTimestamp, formatTokens } from "../lib/format";
 import { Button } from "./ui";
 
+export const DEFAULT_VISIBLE_LOG_ENTRIES = 300;
+export const LOG_PAGE_STEP = 300;
+
 export interface RunLogViewProps {
   entries: RunLogEntry[];
   isRunning: boolean;
   loading?: boolean;
+  initialVisibleCount?: number;
 }
 
 function formatToolName(name: string): string {
@@ -232,9 +236,15 @@ export function RunLogView({
   entries,
   isRunning,
   loading = false,
+  initialVisibleCount = DEFAULT_VISIBLE_LOG_ENTRIES,
 }: RunLogViewProps) {
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const [followTail, setFollowTail] = useState(true);
+  const [visibleCount, setVisibleCount] = useState(initialVisibleCount);
+
+  useEffect(() => {
+    setVisibleCount(initialVisibleCount);
+  }, [initialVisibleCount]);
 
   useEffect(() => {
     const onScroll = () => {
@@ -276,6 +286,12 @@ export function RunLogView({
     );
   }
 
+  const effectiveVisibleCount = Math.max(1, visibleCount);
+  const startIndex = Math.max(0, entries.length - effectiveVisibleCount);
+  const visibleEntries =
+    startIndex > 0 ? entries.slice(startIndex) : entries;
+  const hiddenCount = startIndex;
+  const isExpanded = effectiveVisibleCount > initialVisibleCount && entries.length > initialVisibleCount;
   const latest = entries[entries.length - 1];
 
   return (
@@ -285,7 +301,39 @@ export function RunLogView({
         aria-label="Run live log"
         className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 sm:p-4"
       >
-        {entries.map((entry) => (
+        {hiddenCount > 0 || isExpanded ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+            <span className="tabular-nums">
+              Showing latest {visibleEntries.length} of {entries.length} events
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {hiddenCount > 0 ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() =>
+                    setVisibleCount((prev) =>
+                      Math.min(entries.length, prev + LOG_PAGE_STEP),
+                    )
+                  }
+                >
+                  Show {Math.min(hiddenCount, LOG_PAGE_STEP)} earlier
+                </Button>
+              ) : null}
+              {isExpanded ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => setVisibleCount(initialVisibleCount)}
+                >
+                  Show latest {initialVisibleCount}
+                </Button>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {visibleEntries.map((entry) => (
           <RunLogRow key={entry.seq} entry={entry} />
         ))}
 
