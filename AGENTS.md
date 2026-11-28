@@ -42,6 +42,8 @@ Next: milestone 1 of the first build in `plan/04-first-build.md`.
 | `plan/02-twist-and-differentiation-guide.md` | What to simplify or skip, where zerohead can differ, and zerohead's worksheet answers (§4) |
 | `plan/03-delivery-architecture.md` | How zerohead is installed, run and reached; wins over `plan/01` on stack, packaging and layout |
 | `plan/04-first-build.md` | Scope and order of the first build, per-company storage, company memory, budgets, and how each agent is driven |
+| `plan/05-technical-design.md` | The contract code is built against: layout, conventions, client protocol, schema, adapter interface, engine rules |
+| `plan/06-build-log.md` | Status of each layer, decisions made during the build, and what isn't verified live |
 
 ## Planned stack (not yet built)
 

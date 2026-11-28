@@ -67,6 +67,8 @@ Rather than building another LLM wrapper or general chatbot, Paperclip provides 
 | [02 — Twist & Differentiation Guide](plan/02-twist-and-differentiation-guide.md) | Where Paperclip's accidental complexity lives, what to simplify (cut ~70% complexity while keeping ~95% value), clean architectural seams where you can plug in your own twist, and strategic differentiation axes, plus zerohead's answers to the pre-build worksheet. |
 | [03 — Delivery Architecture](plan/03-delivery-architecture.md) | zerohead's own delivery decisions: a native Rust server on Windows, macOS and Linux, PWA clients, per-project execution environments (this PC, WSL, SSH, cloud sandbox), Web Push, account-based remote access through our own relay (zerohead Connect), and the cloud product. |
 | [04 — First Build](plan/04-first-build.md) | Scope and proposed order of zerohead's first usable build, per-company storage, the company memory design, budgets, and how each first agent is driven. |
+| [05 — Technical Design](plan/05-technical-design.md) | The contract the code is built against: repository layout, conventions, the client protocol, the storage schema, the agent adapter interface and the engine's rules. |
+| [06 — Build Log](plan/06-build-log.md) | Status of each layer of the first build, the decisions made while building it, and what has not been verified live. |
 
 ---
 
