@@ -1,0 +1,121 @@
+export type { Activity } from "./generated/Activity";
+export type { ActivityId } from "./generated/ActivityId";
+export type { ActivityListParams } from "./generated/ActivityListParams";
+export type { ActivityListResult } from "./generated/ActivityListResult";
+export type { Actor } from "./generated/Actor";
+export type { AdapterKind } from "./generated/AdapterKind";
+export type { Agent } from "./generated/Agent";
+export type { AgentId } from "./generated/AgentId";
+export type { AgentResult } from "./generated/AgentResult";
+export type { AgentStatus } from "./generated/AgentStatus";
+export type { AgentsCreateParams } from "./generated/AgentsCreateParams";
+export type { AgentsGetParams } from "./generated/AgentsGetParams";
+export type { AgentsListParams } from "./generated/AgentsListParams";
+export type { AgentsListResult } from "./generated/AgentsListResult";
+export type { AgentsRunNowParams } from "./generated/AgentsRunNowParams";
+export type { AgentsUpdateParams } from "./generated/AgentsUpdateParams";
+export type { AuthLoginParams } from "./generated/AuthLoginParams";
+export type { AuthLoginResult } from "./generated/AuthLoginResult";
+export type { CommentId } from "./generated/CommentId";
+export type { CommentResult } from "./generated/CommentResult";
+export type { CompaniesCreateParams } from "./generated/CompaniesCreateParams";
+export type { CompaniesGetParams } from "./generated/CompaniesGetParams";
+export type { CompaniesListResult } from "./generated/CompaniesListResult";
+export type { CompaniesUpdateParams } from "./generated/CompaniesUpdateParams";
+export type { Company } from "./generated/Company";
+export type { CompanyId } from "./generated/CompanyId";
+export type { CompanyResult } from "./generated/CompanyResult";
+export type { Device } from "./generated/Device";
+export type { DeviceId } from "./generated/DeviceId";
+export type { DevicesListResult } from "./generated/DevicesListResult";
+export type { DevicesRevokeParams } from "./generated/DevicesRevokeParams";
+export type { Empty } from "./generated/Empty";
+export type { ErrorBody } from "./generated/ErrorBody";
+export type { ErrorCode } from "./generated/ErrorCode";
+export type { Event } from "./generated/Event";
+export type { EventFrame } from "./generated/EventFrame";
+export type { EventsSubscribeParams } from "./generated/EventsSubscribeParams";
+export type { EventsUnsubscribeParams } from "./generated/EventsUnsubscribeParams";
+export type { Health } from "./generated/Health";
+export type { MethodDef } from "./generated/MethodDef";
+export type { Methods } from "./generated/Methods";
+export type { PairRequest } from "./generated/PairRequest";
+export type { PairResponse } from "./generated/PairResponse";
+export type { Project } from "./generated/Project";
+export type { ProjectId } from "./generated/ProjectId";
+export type { ProjectResult } from "./generated/ProjectResult";
+export type { ProjectsCreateParams } from "./generated/ProjectsCreateParams";
+export type { ProjectsListParams } from "./generated/ProjectsListParams";
+export type { ProjectsListResult } from "./generated/ProjectsListResult";
+export type { ProjectsUpdateParams } from "./generated/ProjectsUpdateParams";
+export type { Request } from "./generated/Request";
+export type { Response } from "./generated/Response";
+export type { RpcError } from "./generated/RpcError";
+export type { Run } from "./generated/Run";
+export type { RunEvent } from "./generated/RunEvent";
+export type { RunId } from "./generated/RunId";
+export type { RunLogEntry } from "./generated/RunLogEntry";
+export type { RunOutcome } from "./generated/RunOutcome";
+export type { RunResult } from "./generated/RunResult";
+export type { RunStatus } from "./generated/RunStatus";
+export type { RunsCancelParams } from "./generated/RunsCancelParams";
+export type { RunsGetParams } from "./generated/RunsGetParams";
+export type { RunsListParams } from "./generated/RunsListParams";
+export type { RunsListResult } from "./generated/RunsListResult";
+export type { RunsLogParams } from "./generated/RunsLogParams";
+export type { RunsLogResult } from "./generated/RunsLogResult";
+export type { Task } from "./generated/Task";
+export type { TaskComment } from "./generated/TaskComment";
+export type { TaskId } from "./generated/TaskId";
+export type { TaskKind } from "./generated/TaskKind";
+export type { TaskPriority } from "./generated/TaskPriority";
+export type { TaskResult } from "./generated/TaskResult";
+export type { TaskStatus } from "./generated/TaskStatus";
+export type { TasksCommentParams } from "./generated/TasksCommentParams";
+export type { TasksCommentsParams } from "./generated/TasksCommentsParams";
+export type { TasksCommentsResult } from "./generated/TasksCommentsResult";
+export type { TasksCreateParams } from "./generated/TasksCreateParams";
+export type { TasksGetParams } from "./generated/TasksGetParams";
+export type { TasksListParams } from "./generated/TasksListParams";
+export type { TasksListResult } from "./generated/TasksListResult";
+export type { TasksUpdateParams } from "./generated/TasksUpdateParams";
+export type { WakeReason } from "./generated/WakeReason";
+export type { Wakeup } from "./generated/Wakeup";
+export type { WakeupId } from "./generated/WakeupId";
+export type { WakeupStatus } from "./generated/WakeupStatus";
+export type { JsonValue } from "./generated/serde_json/JsonValue";
+
+import type { ErrorCode } from "./generated/ErrorCode";
+import type { Methods } from "./generated/Methods";
+import type { RpcError } from "./generated/RpcError";
+
+export type MethodName = keyof Methods;
+export type MethodParams<M extends MethodName> = Methods[M]["params"];
+export type MethodResult<M extends MethodName> = Methods[M]["result"];
+
+export type NoParamMethod = {
+  [K in MethodName]: symbol extends keyof Methods[K]["params"] ? K : never;
+}[MethodName];
+
+export type ConnectionState =
+  | "unpaired"
+  | "connecting"
+  | "authenticating"
+  | "connected"
+  | "reconnecting"
+  | "disconnected"
+  | "revoked";
+
+export class ApiError extends Error {
+  readonly code: ErrorCode;
+
+  constructor(error: RpcError) {
+    super(error.message);
+    this.name = "ApiError";
+    this.code = error.code;
+  }
+}
+
+export function isApiError(error: unknown): error is ApiError {
+  return error instanceof ApiError;
+}
