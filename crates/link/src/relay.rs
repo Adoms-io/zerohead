@@ -1,13 +1,15 @@
 use crate::{
     ComputerKeys, ComputerLink, ConnectConfig, DevicePins, LinkError,
-    crypto::{AccessPassVerifier, Jwk, PendingSecureChannel, SecureChannel},
+    crypto::{AccessPassVerifier, Jwk, OpenedHandshake, SecureChannel, parse_jwks_document},
     framing::{CloseFrame, Frame, FrameType, MAX_RELAY_PAYLOAD},
+    http::{MAX_HTTP_RESPONSE_BYTES, read_bounded_body},
 };
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -23,6 +25,13 @@ use tokio_tungstenite::{
         protocol::{CloseFrame as WsCloseFrame, Message, frame::coding::CloseCode},
     },
 };
+use zeroize::Zeroize;
+
+pub(crate) const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+/// Connect issues 36-byte hyphenated lowercase UUIDs for device IDs.
+pub(crate) const MAX_DEVICE_ID_BYTES: usize = 36;
+const MAX_BACKOFF_SECS: u64 = 60;
+const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkStatus {
@@ -30,7 +39,9 @@ pub enum LinkStatus {
     Online,
     Offline { retry_in: Duration },
     Unlinked,
+    Replaced,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Urgency {
     VeryLow,
@@ -88,12 +99,11 @@ impl Link {
             sessions_rx,
         )
     }
+
     pub fn status(&self) -> LinkStatus {
-        self.status
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or(LinkStatus::Unlinked)
+        read_status(&self.status)
     }
+
     pub async fn shutdown(mut self) {
         let _ = self.stop.send(true);
         if let Some(task) = self.task.take() {
@@ -102,10 +112,6 @@ impl Link {
     }
 }
 
-#[derive(Clone, Deserialize)]
-struct JwksDoc {
-    keys: Vec<Jwk>,
-}
 #[derive(Deserialize)]
 struct MeDoc {
     computer: MeComputer,
@@ -114,13 +120,88 @@ struct MeDoc {
 struct MeComputer {
     user_id: String,
 }
+
+#[derive(Deserialize)]
+pub(crate) struct HandshakePayload {
+    pub(crate) access_pass: String,
+}
+impl Drop for HandshakePayload {
+    fn drop(&mut self) {
+        self.access_pass.zeroize();
+    }
+}
+
 struct LiveSession {
+    session_id: u64,
     secure: SecureChannel,
     incoming: mpsc::Sender<Vec<u8>>,
+    bridge_task: JoinHandle<()>,
 }
+impl Drop for LiveSession {
+    fn drop(&mut self) {
+        self.bridge_task.abort();
+    }
+}
+
 enum Outbound {
-    Data(u32, Vec<u8>),
-    Close(u32),
+    Data {
+        conn_id: u32,
+        session_id: u64,
+        payload: Vec<u8>,
+    },
+    Close {
+        conn_id: u32,
+        session_id: u64,
+    },
+}
+
+enum ConnectEnd {
+    Stopped,
+    Unlinked,
+    Replaced,
+    Retryable { was_online: bool },
+}
+
+pub(crate) fn backoff_delay_with_rng(backoff_secs: u64, rng: &mut impl Rng) -> Duration {
+    let capped_ms = backoff_secs.clamp(1, MAX_BACKOFF_SECS) * 1000;
+    let min_ms = (capped_ms * 3) / 4;
+    let delay_ms = rng.gen_range(min_ms..=capped_ms);
+    Duration::from_millis(delay_ms)
+}
+
+pub(crate) fn read_status(status: &Arc<Mutex<LinkStatus>>) -> LinkStatus {
+    status
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+pub(crate) fn set_status(status: &Arc<Mutex<LinkStatus>>, next: LinkStatus) {
+    let mut guard = status
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = next;
+}
+
+async fn cancellable<F, T>(stop: &mut watch::Receiver<bool>, fut: F) -> Option<T>
+where
+    F: Future<Output = T>,
+{
+    if *stop.borrow() {
+        return None;
+    }
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    return None;
+                }
+            }
+            out = &mut fut => return Some(out),
+        }
+    }
 }
 
 async fn link_loop(
@@ -135,7 +216,7 @@ async fn link_loop(
     let verifier = AccessPassVerifier::new();
     let mut backoff = 1u64;
     let mut jwks_refresh_at: Option<Instant> = None;
-    let mut cached_jwks: Option<JwksDoc> = None;
+    let mut cached_jwks: Option<Vec<Jwk>> = None;
     let mut jwks_fetched_at: Option<Instant> = None;
     loop {
         if *stop.borrow() {
@@ -157,29 +238,33 @@ async fn link_loop(
         )
         .await
         {
-            Ok(()) => {
-                if *stop.borrow() {
-                    break;
-                }
-                backoff = 1;
-            }
-            Err(LinkError::Unlinked) => {
+            ConnectEnd::Stopped => break,
+            ConnectEnd::Unlinked => {
                 set_status(&status, LinkStatus::Unlinked);
                 break;
             }
-            Err(_) => {
-                let jitter = rand::thread_rng().gen_range(0..=(backoff / 4).max(1));
-                let delay = Duration::from_secs((backoff + jitter).min(60));
+            ConnectEnd::Replaced => {
+                set_status(&status, LinkStatus::Replaced);
+                break;
+            }
+            ConnectEnd::Retryable { was_online } => {
+                if *stop.borrow() {
+                    break;
+                }
+                if was_online {
+                    backoff = 1;
+                }
+                let delay = backoff_delay_with_rng(backoff, &mut rand::thread_rng());
                 set_status(&status, LinkStatus::Offline { retry_in: delay });
-                tokio::select! {_ = tokio::time::sleep(delay)=>{}, r=stop.changed()=>{if r.is_err()||*stop.borrow(){break}}}
-                backoff = (backoff.saturating_mul(2)).min(60);
+                if cancellable(&mut stop, tokio::time::sleep(delay))
+                    .await
+                    .is_none()
+                {
+                    break;
+                }
+                backoff = backoff.saturating_mul(2).min(MAX_BACKOFF_SECS);
             }
         }
-    }
-}
-fn set_status(status: &Arc<Mutex<LinkStatus>>, next: LinkStatus) {
-    if let Ok(mut s) = status.lock() {
-        *s = next
     }
 }
 
@@ -192,162 +277,264 @@ async fn connect_once(
     sessions_tx: &mpsc::Sender<Session>,
     verifier: &AccessPassVerifier,
     status: &Arc<Mutex<LinkStatus>>,
-    cached_jwks: &mut Option<JwksDoc>,
+    cached_jwks: &mut Option<Vec<Jwk>>,
     jwks_fetched_at: &mut Option<Instant>,
     jwks_refresh_at: &mut Option<Instant>,
     stop: &mut watch::Receiver<bool>,
-) -> Result<(), LinkError> {
-    let me_url = cfg.endpoint("v1/computers/me")?;
-    let me = cfg
-        .client
-        .get(me_url)
-        .bearer_auth(&link.credential)
-        .send()
-        .await
-        .map_err(|_| LinkError::Request)?;
+) -> ConnectEnd {
+    let Ok(me_url) = cfg.endpoint("v1/computers/me") else {
+        return ConnectEnd::Retryable { was_online: false };
+    };
+    let Some(me_res) = cancellable(
+        stop,
+        cfg.client.get(me_url).bearer_auth(&link.credential).send(),
+    )
+    .await
+    else {
+        return ConnectEnd::Stopped;
+    };
+    let Ok(me) = me_res else {
+        return ConnectEnd::Retryable { was_online: false };
+    };
+    if me.status().is_redirection() {
+        return ConnectEnd::Retryable { was_online: false };
+    }
     if me.status().as_u16() == 401 || me.status().as_u16() == 404 {
-        return Err(LinkError::Unlinked);
+        return ConnectEnd::Unlinked;
     }
     if !me.status().is_success() {
-        return Err(LinkError::Request);
+        return ConnectEnd::Retryable { was_online: false };
     }
-    let me: MeDoc = me.json().await.map_err(|_| LinkError::InvalidResponse)?;
-    if me.computer.user_id != link.user_id {
-        return Err(LinkError::Unlinked);
+    let Some(me_body) = cancellable(stop, read_bounded_body(me, MAX_HTTP_RESPONSE_BYTES)).await
+    else {
+        return ConnectEnd::Stopped;
+    };
+    let Ok(me_bytes) = me_body else {
+        return ConnectEnd::Retryable { was_online: false };
+    };
+    let Ok(me_doc) = serde_json::from_slice::<MeDoc>(&me_bytes) else {
+        return ConnectEnd::Retryable { was_online: false };
+    };
+    if me_doc.computer.user_id != link.user_id {
+        return ConnectEnd::Unlinked;
     }
+
     if cached_jwks.is_none()
         || jwks_fetched_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(300))
     {
-        let jwks_url = cfg.endpoint(".well-known/jwks.json")?;
-        let response = cfg
-            .client
-            .get(jwks_url)
-            .send()
-            .await
-            .map_err(|_| LinkError::Request)?;
-        if !response.status().is_success() {
-            return Err(LinkError::Request);
+        let Ok(jwks_url) = cfg.endpoint(".well-known/jwks.json") else {
+            return ConnectEnd::Retryable { was_online: false };
+        };
+        let Some(resp_res) = cancellable(stop, cfg.client.get(jwks_url).send()).await else {
+            return ConnectEnd::Stopped;
+        };
+        let Ok(response) = resp_res else {
+            return ConnectEnd::Retryable { was_online: false };
+        };
+        if response.status().is_redirection() || !response.status().is_success() {
+            return ConnectEnd::Retryable { was_online: false };
         }
-        *cached_jwks = Some(
-            response
-                .json()
-                .await
-                .map_err(|_| LinkError::InvalidResponse)?,
-        );
+        let Some(jwks_body) =
+            cancellable(stop, read_bounded_body(response, MAX_HTTP_RESPONSE_BYTES)).await
+        else {
+            return ConnectEnd::Stopped;
+        };
+        let Ok(jwks_bytes) = jwks_body else {
+            return ConnectEnd::Retryable { was_online: false };
+        };
+        let Ok(parsed_keys) = parse_jwks_document(&jwks_bytes) else {
+            return ConnectEnd::Retryable { was_online: false };
+        };
+        *cached_jwks = Some(parsed_keys);
         *jwks_fetched_at = Some(Instant::now());
     }
-    let mut jwks = cached_jwks.clone().ok_or(LinkError::InvalidResponse)?;
-    let mut ws_url = cfg.endpoint("v1/relay/computer")?;
-    match ws_url.scheme() {
-        "https" => ws_url
-            .set_scheme("wss")
-            .map_err(|_| LinkError::InvalidConfiguration)?,
-        "http" => ws_url
-            .set_scheme("ws")
-            .map_err(|_| LinkError::InvalidConfiguration)?,
-        _ => return Err(LinkError::InvalidConfiguration),
-    }
-    let mut req = ws_url
-        .as_str()
-        .into_client_request()
-        .map_err(|_| LinkError::InvalidConfiguration)?;
-    req.headers_mut().insert(
-        "authorization",
-        format!("Bearer {}", link.credential)
-            .parse()
-            .map_err(|_| LinkError::InvalidConfiguration)?,
-    );
-    let (socket, _) = match connect_async(req).await {
-        Ok(v) => v,
-        Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 401 => {
-            return Err(LinkError::Unlinked);
-        }
-        Err(_) => return Err(LinkError::Request),
+    let Some(mut jwks) = cached_jwks.clone() else {
+        return ConnectEnd::Retryable { was_online: false };
     };
+
+    let Ok(mut ws_url) = cfg.endpoint("v1/relay/computer") else {
+        return ConnectEnd::Retryable { was_online: false };
+    };
+    match ws_url.scheme() {
+        "https" => {
+            if ws_url.set_scheme("wss").is_err() {
+                return ConnectEnd::Retryable { was_online: false };
+            }
+        }
+        "http" => {
+            if ws_url.set_scheme("ws").is_err() {
+                return ConnectEnd::Retryable { was_online: false };
+            }
+        }
+        _ => return ConnectEnd::Retryable { was_online: false },
+    }
+    let Ok(mut req) = ws_url.as_str().into_client_request() else {
+        return ConnectEnd::Retryable { was_online: false };
+    };
+    let Ok(auth_value) = format!("Bearer {}", link.credential).parse() else {
+        return ConnectEnd::Retryable { was_online: false };
+    };
+    req.headers_mut().insert("authorization", auth_value);
+
+    let Some(connect_res) = cancellable(
+        stop,
+        tokio::time::timeout(cfg.ws_connect_timeout, connect_async(req)),
+    )
+    .await
+    else {
+        return ConnectEnd::Stopped;
+    };
+    let (socket, _) = match connect_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response)))
+            if response.status() == 401 =>
+        {
+            return ConnectEnd::Unlinked;
+        }
+        Ok(Err(_)) | Err(_) => return ConnectEnd::Retryable { was_online: false },
+    };
+
     let (mut sink, mut stream) = socket.split();
     set_status(status, LinkStatus::Online);
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(64);
     let mut live: HashMap<u32, LiveSession> = HashMap::new();
     let mut expect_open: HashMap<u32, String> = HashMap::new();
+    let mut next_session_id = 1u64;
+
     loop {
+        if *stop.borrow() {
+            let close = WsCloseFrame {
+                code: CloseCode::Normal,
+                reason: "normal_closure".into(),
+            };
+            let _ = tokio::time::timeout(
+                SHUTDOWN_CLOSE_TIMEOUT,
+                sink.send(Message::Close(Some(close))),
+            )
+            .await;
+            return ConnectEnd::Stopped;
+        }
         tokio::select! {
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
-                    let close = WsCloseFrame { code: CloseCode::Normal, reason: "normal_closure".into() };
-                    let _ = sink.send(Message::Close(Some(close))).await;
-                    return Ok(());
+                    let close = WsCloseFrame {
+                        code: CloseCode::Normal,
+                        reason: "normal_closure".into(),
+                    };
+                    let _ = tokio::time::timeout(
+                        SHUTDOWN_CLOSE_TIMEOUT,
+                        sink.send(Message::Close(Some(close))),
+                    )
+                    .await;
+                    return ConnectEnd::Stopped;
                 }
             }
             outbound = out_rx.recv() => {
                 if let Some(command) = outbound {
                     match command {
-                        Outbound::Data(conn, payload) => {
-                            if let Some(session) = live.get_mut(&conn) {
+                        Outbound::Data { conn_id, session_id, payload } => {
+                            if let Some(session) = live.get_mut(&conn_id)
+                                && session.session_id == session_id
+                            {
                                 match session.secure.seal_computer_message(&payload) {
                                     Ok(encrypted) => {
-                                        let frame = Frame { kind: FrameType::Data, conn_id: conn, payload: encrypted };
-                                        sink.send(Message::Binary(frame.encode()?.into())).await.map_err(|_| LinkError::Request)?;
+                                        let frame = Frame {
+                                            kind: FrameType::Data,
+                                            conn_id,
+                                            payload: encrypted,
+                                        };
+                                        let Ok(encoded) = frame.encode() else {
+                                            live.remove(&conn_id);
+                                            if send_close(&mut sink, conn_id, 4400, "decryption_failed").await.is_err() {
+                                                return ConnectEnd::Retryable { was_online: true };
+                                            }
+                                            continue;
+                                        };
+                                        if sink.send(Message::Binary(encoded.into())).await.is_err() {
+                                            return ConnectEnd::Retryable { was_online: true };
+                                        }
                                     }
                                     Err(_) => {
-                                        send_close(&mut sink, conn, 4400, "decryption_failed").await?;
-                                        live.remove(&conn);
+                                        live.remove(&conn_id);
+                                        if send_close(&mut sink, conn_id, 4400, "decryption_failed").await.is_err() {
+                                            return ConnectEnd::Retryable { was_online: true };
+                                        }
                                     }
                                 }
                             }
                         }
-                        Outbound::Close(conn) => {
-                            if live.remove(&conn).is_some() {
-                                send_close(&mut sink, conn, 1000, "normal_closure").await?;
+                        Outbound::Close { conn_id, session_id } => {
+                            if live.get(&conn_id).is_some_and(|s| s.session_id == session_id) {
+                                live.remove(&conn_id);
+                                if send_close(&mut sink, conn_id, 1000, "normal_closure").await.is_err() {
+                                    return ConnectEnd::Retryable { was_online: true };
+                                }
                             }
                         }
                     }
                 }
             }
             incoming = stream.next() => {
-                let Some(message) = incoming else { return Err(LinkError::Request) };
-                let message = message.map_err(|_| LinkError::Request)?;
+                let Some(message) = incoming else {
+                    return ConnectEnd::Retryable { was_online: true };
+                };
+                let Ok(message) = message else {
+                    return ConnectEnd::Retryable { was_online: true };
+                };
                 match message {
                     Message::Text(text) if text == "ping" => {
-                        sink.send(Message::Text("pong".into())).await.map_err(|_| LinkError::Request)?;
+                        if sink.send(Message::Text("pong".into())).await.is_err() {
+                            return ConnectEnd::Retryable { was_online: true };
+                        }
                     }
                     Message::Text(_) => {
-                        close_ws(&mut sink, 1003, "unsupported_data").await?;
-                        return Err(LinkError::Protocol);
+                        let _ = close_ws(&mut sink, 1003, "unsupported_data").await;
+                        return ConnectEnd::Retryable { was_online: true };
                     }
                     Message::Ping(payload) => {
-                        sink.send(Message::Pong(payload)).await.map_err(|_| LinkError::Request)?;
+                        if sink.send(Message::Pong(payload)).await.is_err() {
+                            return ConnectEnd::Retryable { was_online: true };
+                        }
                     }
                     Message::Close(frame) => {
-                        if frame.is_some_and(|frame| u16::from(frame.code) == 4003 || u16::from(frame.code) == 1008) {
-                            return Err(LinkError::Unlinked);
-                        }
-                        return Err(LinkError::Request);
+                        return match frame.map(|frame| u16::from(frame.code)) {
+                            Some(4003) => ConnectEnd::Unlinked,
+                            Some(4001) => ConnectEnd::Replaced,
+                            _ => ConnectEnd::Retryable { was_online: true },
+                        };
                     }
                     Message::Binary(bytes) => {
                         if bytes.len() > 5 + MAX_RELAY_PAYLOAD {
-                            close_ws(&mut sink, 1009, "message_too_big").await?;
-                            return Err(LinkError::Protocol);
+                            let _ = close_ws(&mut sink, 1009, "message_too_big").await;
+                            return ConnectEnd::Retryable { was_online: true };
                         }
                         let frame = match Frame::decode(&bytes) {
                             Ok(frame) => frame,
                             Err(_) => {
-                                close_ws(&mut sink, 1002, "protocol_error").await?;
-                                return Err(LinkError::Protocol);
+                                let _ = close_ws(&mut sink, 1002, "protocol_error").await;
+                                return ConnectEnd::Retryable { was_online: true };
                             }
                         };
                         match frame.kind {
                             FrameType::Open => {
                                 if live.contains_key(&frame.conn_id) || expect_open.contains_key(&frame.conn_id) {
-                                    close_ws(&mut sink, 1002, "protocol_error").await?;
-                                    return Err(LinkError::Protocol);
+                                    let _ = close_ws(&mut sink, 1002, "protocol_error").await;
+                                    return ConnectEnd::Retryable { was_online: true };
                                 }
-                                let device_id = match String::from_utf8(frame.payload) {
-                                    Ok(id) if !id.is_empty() => id,
-                                    _ => {
-                                        close_ws(&mut sink, 1002, "protocol_error").await?;
-                                        return Err(LinkError::Protocol);
-                                    }
+                                if frame.payload.is_empty() || frame.payload.len() > MAX_DEVICE_ID_BYTES {
+                                    let _ = close_ws(&mut sink, 1002, "protocol_error").await;
+                                    return ConnectEnd::Retryable { was_online: true };
+                                }
+                                let Ok(device_id) = String::from_utf8(frame.payload) else {
+                                    let _ = close_ws(&mut sink, 1002, "protocol_error").await;
+                                    return ConnectEnd::Retryable { was_online: true };
                                 };
+                                if live.len() + expect_open.len() >= MAX_CONCURRENT_CONNECTIONS {
+                                    if send_close(&mut sink, frame.conn_id, 4008, "too_many_connections").await.is_err() {
+                                        return ConnectEnd::Retryable { was_online: true };
+                                    }
+                                    continue;
+                                }
                                 expect_open.insert(frame.conn_id, device_id);
                             }
                             FrameType::Close => {
@@ -357,87 +544,194 @@ async fn connect_once(
                             FrameType::Data => {
                                 if !live.contains_key(&frame.conn_id) {
                                     let Some(device_id) = expect_open.remove(&frame.conn_id) else {
-                                        close_ws(&mut sink, 1002, "protocol_error").await?;
-                                        return Err(LinkError::Protocol);
+                                        // Ignore stale or unsolicited DATA frames for unknown/already-closed conn_id
+                                        // rather than tearing down the entire computer socket and all live devices.
+                                        continue;
                                     };
-                                    match establish(&frame.payload, &device_id, cfg, link, keys, pins, verifier).await {
-                                        Ok((pending, plaintext, public_key)) => {
-                                            let parsed: serde_json::Value = match serde_json::from_slice(&plaintext) {
+                                    match establish(&frame.payload, link, keys) {
+                                        Ok(OpenedHandshake {
+                                            pending,
+                                            plaintext,
+                                            public_key,
+                                            device_pub_hash,
+                                        }) => {
+                                            let payload: HandshakePayload = match serde_json::from_slice(&plaintext) {
                                                 Ok(value) => value,
                                                 Err(_) => {
-                                                    send_close(&mut sink, frame.conn_id, 4401, "unauthorized").await?;
+                                                    if send_close(&mut sink, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                                        return ConnectEnd::Retryable { was_online: true };
+                                                    }
                                                     continue;
                                                 }
                                             };
-                                            let Some(pass) = parsed["access_pass"].as_str().filter(|pass| !pass.is_empty()) else {
-                                                send_close(&mut sink, frame.conn_id, 4401, "unauthorized").await?;
+                                            drop(plaintext);
+                                            if payload.access_pass.is_empty() {
+                                                if send_close(&mut sink, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                                    return ConnectEnd::Retryable { was_online: true };
+                                                }
                                                 continue;
-                                            };
-                                            let device_hash = crate::crypto::hash_b64(&public_key);
+                                            }
                                             let bindings = crate::AccessPassBindings {
                                                 expected_issuer: cfg.base_url.as_str().trim_end_matches('/'),
                                                 expected_computer_id: &link.computer_id,
                                                 expected_user_id: &link.user_id,
                                                 expected_device_id: &device_id,
-                                                expected_device_pub_hash: &device_hash,
+                                                expected_device_pub_hash: &device_pub_hash,
                                             };
-                                            if unknown_kid(pass, &jwks.keys) && jwks_refresh_at.is_none_or(|time| time.elapsed() >= Duration::from_secs(60)) {
+                                            if unknown_kid(&payload.access_pass, &jwks)
+                                                && jwks_refresh_at.is_none_or(|time| time.elapsed() >= Duration::from_secs(60))
+                                            {
                                                 *jwks_refresh_at = Some(Instant::now());
-                                                let refresh_url = cfg.endpoint(".well-known/jwks.json")?;
-                                                if let Ok(response) = cfg.client.get(refresh_url).send().await
-                                                    && response.status().is_success()
-                                                    && let Ok(updated) = response.json::<JwksDoc>().await
-                                                {
-                                                    jwks = updated.clone();
-                                                    *cached_jwks = Some(updated);
-                                                    *jwks_fetched_at = Some(Instant::now());
+                                                if let Ok(refresh_url) = cfg.endpoint(".well-known/jwks.json") {
+                                                    let Some(resp_res) = cancellable(stop, cfg.client.get(refresh_url).send()).await else {
+                                                        return ConnectEnd::Stopped;
+                                                    };
+                                                    if let Ok(response) = resp_res
+                                                        && !response.status().is_redirection()
+                                                        && response.status().is_success()
+                                                    {
+                                                        let Some(body_res) = cancellable(
+                                                            stop,
+                                                            read_bounded_body(response, MAX_HTTP_RESPONSE_BYTES),
+                                                        )
+                                                        .await
+                                                        else {
+                                                            return ConnectEnd::Stopped;
+                                                        };
+                                                        if let Ok(bytes) = body_res
+                                                            && let Ok(updated) = parse_jwks_document(&bytes)
+                                                        {
+                                                            jwks = updated.clone();
+                                                            *cached_jwks = Some(updated);
+                                                            *jwks_fetched_at = Some(Instant::now());
+                                                        }
+                                                    }
                                                 }
                                             }
-                                            if verifier.verify(pass, &jwks.keys, &bindings, unix_now(), 0).is_err() {
-                                                send_close(&mut sink, frame.conn_id, 4401, "unauthorized").await?;
-                                                continue;
-                                            }
-                                            if pins.get(&device_id).is_some_and(|pinned| pinned != public_key) {
-                                                send_close(&mut sink, frame.conn_id, 4401, "unauthorized").await?;
-                                                continue;
-                                            }
-                                            if pins.get(&device_id).is_none() {
-                                                pins.pin(&device_id, &public_key);
-                                            }
-                                            let secure = match pending.finish() {
-                                                Ok(secure) => secure,
+                                            let jti = match verifier.verify_returning_jti(
+                                                &payload.access_pass,
+                                                &jwks,
+                                                &bindings,
+                                                unix_now(),
+                                                0,
+                                            ) {
+                                                Ok(jti) => jti,
                                                 Err(_) => {
-                                                    send_close(&mut sink, frame.conn_id, 4400, "decryption_failed").await?;
+                                                    if send_close(&mut sink, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                                        return ConnectEnd::Retryable { was_online: true };
+                                                    }
                                                     continue;
                                                 }
                                             };
+                                            drop(payload);
+
+                                            // Step 4 (§7.3): Local device-key consistency check before exporter.
+                                            let existing_pin = pins.get(&device_id);
+                                            if existing_pin.as_ref().is_some_and(|pinned| pinned != &public_key) {
+                                                if send_close(&mut sink, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                                    return ConnectEnd::Retryable { was_online: true };
+                                                }
+                                                continue;
+                                            }
+
+                                            // Step 5 (§7.3): Export reply keys; roll back jti and do not pin on error.
+                                            let secure = match pending.finish() {
+                                                Ok(secure) => secure,
+                                                Err(_) => {
+                                                    verifier.rollback_jti(&jti);
+                                                    if send_close(&mut sink, frame.conn_id, 4400, "decryption_failed").await.is_err() {
+                                                        return ConnectEnd::Retryable { was_online: true };
+                                                    }
+                                                    continue;
+                                                }
+                                            };
+
                                             let (incoming_tx, incoming_rx) = mpsc::channel(32);
                                             let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(32);
-                                            let bridge = out_tx.clone();
-                                            let conn = frame.conn_id;
-                                            tokio::spawn(async move {
-                                                while let Some(data) = outgoing_rx.recv().await {
-                                                    if bridge.send(Outbound::Data(conn, data)).await.is_err() { return; }
+                                            let session = crate::Session {
+                                                device_id: device_id.clone(),
+                                                incoming: incoming_rx,
+                                                outgoing: outgoing_tx,
+                                            };
+                                            match sessions_tx.try_send(session) {
+                                                Ok(()) => {
+                                                    if existing_pin.is_none() {
+                                                        pins.pin(&device_id, &public_key);
+                                                    }
+                                                    let session_id = next_session_id;
+                                                    next_session_id = next_session_id.wrapping_add(1);
+                                                    let bridge = out_tx.clone();
+                                                    let conn_id = frame.conn_id;
+                                                    let bridge_task = tokio::spawn(async move {
+                                                        while let Some(payload) = outgoing_rx.recv().await {
+                                                            if bridge
+                                                                .send(Outbound::Data {
+                                                                    conn_id,
+                                                                    session_id,
+                                                                    payload,
+                                                                })
+                                                                .await
+                                                                .is_err()
+                                                            {
+                                                                return;
+                                                            }
+                                                        }
+                                                        let _ = bridge
+                                                            .send(Outbound::Close { conn_id, session_id })
+                                                            .await;
+                                                    });
+                                                    live.insert(
+                                                        frame.conn_id,
+                                                        LiveSession {
+                                                            session_id,
+                                                            secure,
+                                                            incoming: incoming_tx,
+                                                            bridge_task,
+                                                        },
+                                                    );
                                                 }
-                                                let _ = bridge.send(Outbound::Close(conn)).await;
-                                            });
-                                            let session = crate::Session { device_id: device_id.clone(), incoming: incoming_rx, outgoing: outgoing_tx };
-                                            let _ = sessions_tx.send(session).await;
-                                            live.insert(frame.conn_id, LiveSession { secure, incoming: incoming_tx });
+                                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                                    if send_close(&mut sink, frame.conn_id, 4008, "too_many_connections").await.is_err() {
+                                                        return ConnectEnd::Retryable { was_online: true };
+                                                    }
+                                                }
+                                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                    if send_close(&mut sink, frame.conn_id, 1000, "normal_closure").await.is_err() {
+                                                        return ConnectEnd::Retryable { was_online: true };
+                                                    }
+                                                }
+                                            }
                                         }
-                                        Err(_) => send_close(&mut sink, frame.conn_id, 4400, "decryption_failed").await?,
+                                        Err(_) => {
+                                            if send_close(&mut sink, frame.conn_id, 4400, "decryption_failed").await.is_err() {
+                                                return ConnectEnd::Retryable { was_online: true };
+                                            }
+                                        }
                                     }
                                 } else if let Some(session) = live.get_mut(&frame.conn_id) {
                                     match session.secure.open_device_message(&frame.payload) {
                                         Ok(plaintext) => {
-                                            if session.incoming.send(plaintext).await.is_err() {
-                                                send_close(&mut sink, frame.conn_id, 1000, "normal_closure").await?;
-                                                live.remove(&frame.conn_id);
+                                            match session.incoming.try_send(plaintext) {
+                                                Ok(()) => {}
+                                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                                    live.remove(&frame.conn_id);
+                                                    if send_close(&mut sink, frame.conn_id, 4009, "rate_limited").await.is_err() {
+                                                        return ConnectEnd::Retryable { was_online: true };
+                                                    }
+                                                }
+                                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                    live.remove(&frame.conn_id);
+                                                    if send_close(&mut sink, frame.conn_id, 1000, "normal_closure").await.is_err() {
+                                                        return ConnectEnd::Retryable { was_online: true };
+                                                    }
+                                                }
                                             }
                                         }
                                         Err(_) => {
-                                            send_close(&mut sink, frame.conn_id, 4400, "decryption_failed").await?;
                                             live.remove(&frame.conn_id);
+                                            if send_close(&mut sink, frame.conn_id, 4400, "decryption_failed").await.is_err() {
+                                                return ConnectEnd::Retryable { was_online: true };
+                                            }
                                         }
                                     }
                                 }
@@ -451,18 +745,14 @@ async fn connect_once(
     }
 }
 
-async fn establish(
+fn establish(
     frame: &[u8],
-    device_id: &str,
-    cfg: &ConnectConfig,
     link: &ComputerLink,
     keys: &ComputerKeys,
-    pins: &dyn DevicePins,
-    _verifier: &AccessPassVerifier,
-) -> Result<(PendingSecureChannel, Vec<u8>, Vec<u8>), LinkError> {
-    let _ = (device_id, cfg, pins);
+) -> Result<OpenedHandshake, LinkError> {
     SecureChannel::open_handshake(keys, &link.computer_id, frame)
 }
+
 async fn send_close<S>(sink: &mut S, conn: u32, code: u16, reason: &str) -> Result<(), LinkError>
 where
     S: futures_util::Sink<Message> + Unpin,
@@ -480,6 +770,7 @@ where
         .await
         .map_err(|_| LinkError::Request)
 }
+
 async fn close_ws<S>(sink: &mut S, code: u16, reason: &str) -> Result<(), LinkError>
 where
     S: futures_util::Sink<Message> + Unpin,
@@ -498,25 +789,44 @@ where
     .await
     .map_err(|_| LinkError::Request)
 }
+
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
 }
+
 fn unknown_kid(token: &str, keys: &[Jwk]) -> bool {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    let Some(header) = token.split('.').next() else {
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return false;
     };
+    if header.is_empty() || payload.is_empty() || sig.is_empty() {
+        return false;
+    }
     let Ok(bytes) = URL_SAFE_NO_PAD.decode(header) else {
         return false;
     };
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return false;
     };
-    let Some(kid) = v["kid"].as_str() else {
+    if v["alg"] != "ES256" || v["typ"] != "zerohead-access-pass+jwt" || v.get("crit").is_some() {
+        return false;
+    }
+    let Some(kid) = v["kid"].as_str().filter(|k| !k.is_empty()) else {
         return false;
     };
-    !keys.iter().any(|key| key.kid == kid)
+    !keys.iter().any(|key| {
+        key.kid == kid
+            && key.kty == "EC"
+            && key.crv == "P-256"
+            && !key.x.is_empty()
+            && !key.y.is_empty()
+            && key.use_.as_deref().is_none_or(|u| u == "sig")
+            && key.alg.as_deref().is_none_or(|a| a == "ES256")
+    })
 }

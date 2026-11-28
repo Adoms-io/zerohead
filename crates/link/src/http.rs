@@ -6,6 +6,46 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use web_push_native::{Auth, encrypt as encrypt_web_push, p256::PublicKey};
 
+pub(crate) const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024;
+
+pub(crate) async fn read_bounded_body(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, LinkError> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(LinkError::InvalidResponse);
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| LinkError::Request)? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(LinkError::InvalidResponse);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn percent_encode_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    let dot_segment = segment == "." || segment == "..";
+    for &byte in segment.as_bytes() {
+        let is_unreserved = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'~')
+            || (byte == b'.' && !dot_segment);
+        if is_unreserved {
+            encoded.push(byte as char);
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            encoded.push('%');
+            encoded.push(HEX[(byte >> 4) as usize] as char);
+            encoded.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    encoded
+}
+
 #[derive(Deserialize)]
 struct StartResponse {
     device_code: String,
@@ -23,10 +63,13 @@ fn parse_code(raw: &[u8]) -> Option<String> {
         .or_else(|| value["error"]["code"].as_str().map(str::to_owned))
 }
 fn map_error(status: u16, raw: &[u8]) -> LinkError {
+    if status >= 500 || (300..400).contains(&status) {
+        return LinkError::Request;
+    }
     match parse_code(raw).as_deref() {
         Some("plan_limit_exceeded") => LinkError::PlanLimit,
         Some(_) => LinkError::Rejected,
-        None if status == 403 => LinkError::Rejected,
+        None if (400..500).contains(&status) => LinkError::Rejected,
         _ => LinkError::Request,
     }
 }
@@ -41,7 +84,10 @@ pub async fn start_device_login(cfg: &ConnectConfig) -> Result<DeviceLogin, Link
         .await
         .map_err(|_| LinkError::Request)?;
     let status = res.status();
-    let bytes = res.bytes().await.map_err(|_| LinkError::Request)?;
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    let bytes = read_bounded_body(res, MAX_HTTP_RESPONSE_BYTES).await?;
     if !status.is_success() {
         return Err(map_error(status.as_u16(), &bytes));
     }
@@ -75,21 +121,36 @@ pub async fn poll_device_login(
 ) -> Result<LoginPoll, LinkError> {
     let mut timing = login.poll_state.lock().await;
     if timing.interval == 0 {
-        timing.interval = login.interval.max(1)
+        timing.interval = login.interval.max(1);
     }
-    let permitted = timing.next_poll.unwrap_or_else(|| {
-        tokio::time::Instant::now() + std::time::Duration::from_secs(timing.interval)
-    });
-    tokio::time::sleep_until(permitted).await;
+    if let Some(permitted) = timing.next_poll {
+        tokio::time::sleep_until(permitted).await;
+    }
     timing.next_poll =
         Some(tokio::time::Instant::now() + std::time::Duration::from_secs(timing.interval));
     let url = cfg.endpoint("api/auth/device/token")?;
-    let response=cfg.client.post(url).json(&serde_json::json!({"grant_type":"urn:ietf:params:oauth:grant-type:device_code","device_code":login.device_code,"client_id":"zerohead-server"})).send().await.map_err(|_|LinkError::Request)?;
+    let response = cfg
+        .client
+        .post(url)
+        .json(&serde_json::json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+            "device_code": login.device_code,
+            "client_id": "zerohead-server",
+        }))
+        .send()
+        .await
+        .map_err(|_| LinkError::Request)?;
     let status = response.status();
-    let bytes = response.bytes().await.map_err(|_| LinkError::Request)?;
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    let bytes = read_bounded_body(response, MAX_HTTP_RESPONSE_BYTES).await?;
     if status.is_success() {
         let token: TokenResponse =
             serde_json::from_slice(&bytes).map_err(|_| LinkError::InvalidResponse)?;
+        if token.access_token.trim().is_empty() {
+            return Err(LinkError::InvalidResponse);
+        }
         return Ok(LoginPoll::Approved(AccountSession {
             token: token.access_token,
             expires_in: token.expires_in,
@@ -135,7 +196,10 @@ pub async fn register_computer(
         .await
         .map_err(|_| LinkError::Request)?;
     let status = res.status();
-    let bytes = res.bytes().await.map_err(|_| LinkError::Request)?;
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    let bytes = read_bounded_body(res, MAX_HTTP_RESPONSE_BYTES).await?;
     if !status.is_success() {
         return Err(map_error(status.as_u16(), &bytes));
     }
@@ -156,7 +220,11 @@ pub async fn unlink_computer(
     session: &AccountSession,
     link: &ComputerLink,
 ) -> Result<(), LinkError> {
-    let url = cfg.endpoint(&format!("v1/computers/{}", link.computer_id))?;
+    if link.computer_id.is_empty() {
+        return Err(LinkError::InvalidConfiguration);
+    }
+    let encoded_id = percent_encode_path_segment(&link.computer_id);
+    let url = cfg.endpoint(&format!("v1/computers/{encoded_id}"))?;
     let res = cfg
         .client
         .delete(url)
@@ -165,7 +233,10 @@ pub async fn unlink_computer(
         .await
         .map_err(|_| LinkError::Request)?;
     let status = res.status();
-    let bytes = res.bytes().await.map_err(|_| LinkError::Request)?;
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    let bytes = read_bounded_body(res, MAX_HTTP_RESPONSE_BYTES).await?;
     if status.is_success() {
         Ok(())
     } else {
@@ -198,6 +269,9 @@ pub async fn send_push(
     let auth = URL_SAFE_NO_PAD
         .decode(&subscription.auth)
         .map_err(|_| LinkError::Crypto)?;
+    if auth.len() != 16 {
+        return Err(LinkError::Crypto);
+    }
     let public = PublicKey::from_sec1_bytes(&p256dh).map_err(|_| LinkError::Crypto)?;
     let auth = Auth::clone_from_slice(&auth);
     let encrypted =
@@ -221,7 +295,10 @@ pub async fn send_push(
         .await
         .map_err(|_| LinkError::Request)?;
     let status = response.status();
-    let bytes = response.bytes().await.map_err(|_| LinkError::Request)?;
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    let bytes = read_bounded_body(response, MAX_HTTP_RESPONSE_BYTES).await?;
     if status.is_success() {
         let v: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| LinkError::InvalidResponse)?;
@@ -229,10 +306,19 @@ pub async fn send_push(
             status: v["status"].as_u64().unwrap_or(status.as_u16() as u64) as u16,
         });
     }
-    match parse_code(&bytes).as_deref() {
+    let code = parse_code(&bytes);
+    if status.as_u16() == 401 || code.as_deref() == Some("unauthenticated") {
+        return Err(LinkError::Unlinked);
+    }
+    match code.as_deref() {
         Some("push_subscription_gone") => Ok(PushOutcome::SubscriptionGone),
-        Some("push_subscription_not_found") => Ok(PushOutcome::Rejected),
-        _ if status.is_client_error() => Ok(PushOutcome::Rejected),
-        _ => Err(map_error(status.as_u16(), &bytes)),
+        Some("push_subscription_not_found") | Some("invalid_push_endpoint") => {
+            Ok(PushOutcome::Rejected)
+        }
+        Some("push_delivery_failed") => Err(LinkError::DeliveryFailed),
+        _ if status.as_u16() == 410 => Ok(PushOutcome::SubscriptionGone),
+        _ if status.as_u16() == 502 => Err(LinkError::DeliveryFailed),
+        _ if status.is_client_error() => Err(LinkError::Rejected),
+        _ => Err(LinkError::Request),
     }
 }

@@ -21,13 +21,30 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 type KemSuite = DhP256HkdfSha256;
 type HpkeReceiver = hpke::aead::AeadCtxR<AesGcm256, HkdfSha256, KemSuite>;
+
+/// Maximum allowed clock skew in seconds for access-pass verification.
+pub const MAX_CLOCK_SKEW_SECS: u64 = 30;
+
+struct ProcessReplayState {
+    started_at: u64,
+    replay: Mutex<HashMap<String, u64>>,
+}
+
+static PROCESS_REPLAY: OnceLock<ProcessReplayState> = OnceLock::new();
+
+fn process_replay_state() -> &'static ProcessReplayState {
+    PROCESS_REPLAY.get_or_init(|| ProcessReplayState {
+        started_at: now_secs(),
+        replay: Mutex::new(HashMap::new()),
+    })
+}
 
 pub fn generate_computer_keys() -> ComputerKeys {
     let (sk, pk) = KemSuite::gen_keypair(&mut OsRng);
@@ -55,10 +72,24 @@ pub struct SecureChannel {
     next_c2d_seq: u64,
     failed: bool,
 }
+
 pub(crate) struct PendingSecureChannel {
     receiver: Option<HpkeReceiver>,
 }
+
+pub(crate) struct OpenedHandshake {
+    pub pending: PendingSecureChannel,
+    pub plaintext: Zeroizing<Vec<u8>>,
+    pub public_key: Vec<u8>,
+    pub device_pub_hash: String,
+}
+
 impl PendingSecureChannel {
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        Self { receiver: None }
+    }
+
     pub(crate) fn finish(mut self) -> Result<SecureChannel, LinkError> {
         let receiver = self.receiver.take().ok_or(LinkError::Crypto)?;
         let mut key = [0u8; 32];
@@ -95,7 +126,8 @@ impl SecureChannel {
         keys: &ComputerKeys,
         computer_id: &str,
         frame: &[u8],
-    ) -> Result<(PendingSecureChannel, Vec<u8>, Vec<u8>), LinkError> {
+    ) -> Result<OpenedHandshake, LinkError> {
+        // Step 1 (§7.3): frame & key structure check, including SHA-256(pkS) before decryption.
         if frame.len() < 147 || frame[0] != 1 {
             return Err(LinkError::Crypto);
         }
@@ -108,6 +140,9 @@ impl SecureChannel {
             <KemSuite as Kem>::PublicKey::from_bytes(pk_s_bytes).map_err(|_| LinkError::Crypto)?;
         let enc_key =
             <KemSuite as Kem>::EncappedKey::from_bytes(enc).map_err(|_| LinkError::Crypto)?;
+        let device_pub_hash = hash_b64(pk_s_bytes);
+
+        // Step 2 (§7.3): HPKE mode_auth setup & decryption.
         let sk_r = <KemSuite as Kem>::PrivateKey::from_bytes(keys.private_key_bytes())
             .map_err(|_| LinkError::Crypto)?;
         let info = format!("zerohead-connect-e2ee-v1:{computer_id}");
@@ -118,23 +153,28 @@ impl SecureChannel {
             info.as_bytes(),
         )
         .map_err(|_| LinkError::Crypto)?;
-        let pt = ctx
-            .open(&frame[131..], &frame[..131])
-            .map_err(|_| LinkError::Crypto)?;
-        Ok((
-            PendingSecureChannel {
+        let pt = Zeroizing::new(
+            ctx.open(&frame[131..], &frame[..131])
+                .map_err(|_| LinkError::Crypto)?,
+        );
+        Ok(OpenedHandshake {
+            pending: PendingSecureChannel {
                 receiver: Some(ctx),
             },
-            pt,
-            pk_s_bytes.to_vec(),
-        ))
+            plaintext: pt,
+            public_key: pk_s_bytes.to_vec(),
+            device_pub_hash,
+        })
     }
 
     pub fn open_device_message(&mut self, frame: &[u8]) -> Result<Vec<u8>, LinkError> {
         if self.failed || frame.len() < 24 || frame.len() > 1_048_576 {
             return self.fail();
         }
-        let seq = u64::from_be_bytes(frame[..8].try_into().map_err(|_| LinkError::Crypto)?);
+        let Ok(seq_bytes) = frame[..8].try_into() else {
+            return self.fail();
+        };
+        let seq = u64::from_be_bytes(seq_bytes);
         if seq != self.expected_d2c_seq {
             return self.fail();
         }
@@ -142,12 +182,10 @@ impl SecureChannel {
         aad[0] = 1;
         aad[1] = 0;
         aad[2..].copy_from_slice(&frame[..8]);
-        let opened = self
-            .receiver
-            .as_mut()
-            .ok_or(LinkError::Crypto)?
-            .open(&frame[8..], &aad);
-        match opened {
+        let Some(receiver) = self.receiver.as_mut() else {
+            return self.fail();
+        };
+        match receiver.open(&frame[8..], &aad) {
             Ok(mut pt) => {
                 let Some(next_seq) = self.expected_d2c_seq.checked_add(1) else {
                     pt.zeroize();
@@ -177,16 +215,21 @@ impl SecureChannel {
         aad[0] = 1;
         aad[1] = 1;
         aad[2..].copy_from_slice(&seq_bytes);
-        let cipher = Aes256Gcm::new_from_slice(&self.c2d_key).map_err(|_| LinkError::Crypto)?;
-        let ct = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: plaintext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| LinkError::Crypto)?;
+        let Ok(cipher) = Aes256Gcm::new_from_slice(&self.c2d_key) else {
+            nonce.zeroize();
+            return self.fail();
+        };
+        let Ok(ct) = cipher.encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        ) else {
+            nonce.zeroize();
+            return self.fail();
+        };
+        nonce.zeroize();
         self.next_c2d_seq = next_seq;
         let mut out = Vec::with_capacity(8 + ct.len());
         out.extend_from_slice(&seq_bytes);
@@ -207,6 +250,14 @@ impl SecureChannel {
         self.expected_d2c_seq = d2c;
         self.next_c2d_seq = c2d;
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_wiped_for_test(&self) -> bool {
+        self.failed
+            && self.receiver.is_none()
+            && self.c2d_key == [0u8; 32]
+            && self.c2d_nonce == [0u8; 12]
+    }
 }
 impl Drop for SecureChannel {
     fn drop(&mut self) {
@@ -225,21 +276,30 @@ pub struct AccessPassBindings<'a> {
     pub expected_device_pub_hash: &'a str,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct Jwk {
+    #[serde(default)]
     pub kty: String,
+    #[serde(default)]
     pub crv: String,
+    #[serde(default)]
     pub kid: String,
+    #[serde(default)]
     pub x: String,
+    #[serde(default)]
     pub y: String,
     pub alg: Option<String>,
     #[serde(rename = "use")]
     pub use_: Option<String>,
 }
 
+/// Offline verifier for Connect access passes.
+///
+/// The `jti` replay cache and process start timestamp are shared process-wide
+/// across all `AccessPassVerifier` and `Link` instances, implementing §5.2 rule
+/// 14 and §7.3 step 3.
 pub struct AccessPassVerifier {
-    process_started: u64,
-    replay: Mutex<HashMap<String, u64>>,
+    state: &'static ProcessReplayState,
 }
 impl Default for AccessPassVerifier {
     fn default() -> Self {
@@ -249,10 +309,20 @@ impl Default for AccessPassVerifier {
 impl AccessPassVerifier {
     pub fn new() -> Self {
         Self {
-            process_started: now_secs(),
-            replay: Mutex::new(HashMap::new()),
+            state: process_replay_state(),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn process_started_secs() -> u64 {
+        process_replay_state().started_at
+    }
+
+    /// Verify an access pass against all 14 mandatory rules.
+    ///
+    /// `skew` is clamped to [`MAX_CLOCK_SKEW_SECS`] (30 seconds) so callers
+    /// cannot accidentally disable expiry, not-yet-valid, or process-start
+    /// checks.
     pub fn verify(
         &self,
         token: &str,
@@ -261,6 +331,19 @@ impl AccessPassVerifier {
         now: u64,
         skew: u64,
     ) -> Result<(), LinkError> {
+        self.verify_returning_jti(token, jwks, bindings, now, skew)
+            .map(|_| ())
+    }
+
+    pub(crate) fn verify_returning_jti(
+        &self,
+        token: &str,
+        jwks: &[Jwk],
+        bindings: &AccessPassBindings<'_>,
+        now: u64,
+        skew: u64,
+    ) -> Result<String, LinkError> {
+        let skew = skew.min(MAX_CLOCK_SKEW_SECS);
         if bindings.expected_issuer.is_empty()
             || bindings.expected_computer_id.is_empty()
             || bindings.expected_user_id.is_empty()
@@ -273,15 +356,20 @@ impl AccessPassVerifier {
         if pieces.len() != 3 || pieces.iter().any(|x| x.is_empty()) {
             return Err(LinkError::Rejected);
         }
+        let header_bytes = Zeroizing::new(decode(pieces[0])?);
+        let claims_bytes = Zeroizing::new(decode(pieces[1])?);
         let header: Value =
-            serde_json::from_slice(&decode(pieces[0])?).map_err(|_| LinkError::Rejected)?;
+            serde_json::from_slice(&header_bytes).map_err(|_| LinkError::Rejected)?;
         let claims: Value =
-            serde_json::from_slice(&decode(pieces[1])?).map_err(|_| LinkError::Rejected)?;
+            serde_json::from_slice(&claims_bytes).map_err(|_| LinkError::Rejected)?;
         if !header.is_object() || !claims.is_object() {
             return Err(LinkError::Rejected);
         }
         let sig = decode(pieces[2])?;
         if sig.len() != 64 {
+            return Err(LinkError::Rejected);
+        }
+        if header.get("crit").is_some() {
             return Err(LinkError::Rejected);
         }
         if header["alg"] != "ES256" || header["typ"] != "zerohead-access-pass+jwt" {
@@ -297,6 +385,8 @@ impl AccessPassVerifier {
                 k.kid == kid
                     && k.kty == "EC"
                     && k.crv == "P-256"
+                    && !k.x.is_empty()
+                    && !k.y.is_empty()
                     && k.use_.as_deref().is_none_or(|v| v == "sig")
                     && k.alg.as_deref().is_none_or(|v| v == "ES256")
             })
@@ -337,7 +427,7 @@ impl AccessPassVerifier {
             || exp - iat > 300
             || now >= exp.saturating_add(skew)
             || iat > now.saturating_add(skew)
-            || iat < self.process_started.saturating_sub(skew)
+            || iat < self.state.started_at.saturating_sub(skew)
         {
             return Err(LinkError::Rejected);
         }
@@ -345,14 +435,48 @@ impl AccessPassVerifier {
             .as_str()
             .filter(|x| !x.is_empty())
             .ok_or(LinkError::Rejected)?;
-        let mut replay = self.replay.lock().map_err(|_| LinkError::Crypto)?;
-        replay.retain(|_, expiry| *expiry > now);
+        let mut replay = self.state.replay.lock().map_err(|_| LinkError::Crypto)?;
+        let prune_before = now.min(now_secs());
+        replay.retain(|_, expiry| *expiry > prune_before);
         if replay.contains_key(jti) {
             return Err(LinkError::Rejected);
         }
         replay.insert(jti.to_owned(), exp.saturating_add(skew));
-        Ok(())
+        Ok(jti.to_owned())
     }
+
+    pub(crate) fn rollback_jti(&self, jti: &str) {
+        if let Ok(mut replay) = self.state.replay.lock() {
+            replay.remove(jti);
+        }
+    }
+}
+
+pub(crate) fn parse_jwks_document(raw: &[u8]) -> Result<Vec<Jwk>, LinkError> {
+    #[derive(Deserialize)]
+    struct RawJwksDoc {
+        keys: Vec<Value>,
+    }
+    let doc: RawJwksDoc = serde_json::from_slice(raw).map_err(|_| LinkError::InvalidResponse)?;
+    let mut keys = Vec::new();
+    for entry in doc.keys {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        if obj.get("kty").and_then(Value::as_str) != Some("EC")
+            || obj.get("crv").and_then(Value::as_str) != Some("P-256")
+        {
+            continue;
+        }
+        if let Ok(jwk) = serde_json::from_value::<Jwk>(entry)
+            && !jwk.kid.is_empty()
+            && !jwk.x.is_empty()
+            && !jwk.y.is_empty()
+        {
+            keys.push(jwk);
+        }
+    }
+    Ok(keys)
 }
 
 fn now_secs() -> u64 {

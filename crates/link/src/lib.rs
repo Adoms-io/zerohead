@@ -16,33 +16,54 @@ mod framing;
 mod http;
 mod relay;
 
-pub use crypto::{AccessPassBindings, AccessPassVerifier, Jwk as AccessPassJwk};
+pub use crypto::{
+    AccessPassBindings, AccessPassVerifier, Jwk as AccessPassJwk, MAX_CLOCK_SKEW_SECS,
+};
 pub use framing::{CloseFrame, Frame, FrameType};
 pub use http::{
     poll_device_login, register_computer, send_push, start_device_login, unlink_computer,
 };
 pub use relay::{Link, LinkStatus, Session, Urgency};
 
+const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[derive(Clone, Debug)]
 pub struct ConnectConfig {
     pub base_url: Url,
     pub(crate) client: reqwest::Client,
+    pub(crate) ws_connect_timeout: Duration,
 }
 
 impl ConnectConfig {
-    pub fn new(base_url: Url) -> Self {
-        Self {
-            base_url,
-            client: reqwest::Client::builder()
-                .timeout(Duration::from_secs(30))
-                .build()
-                .expect("reqwest rustls client"),
+    pub fn new(base_url: Url) -> Result<Self, LinkError> {
+        if !matches!(base_url.scheme(), "http" | "https") || base_url.host_str().is_none() {
+            return Err(LinkError::InvalidConfiguration);
         }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(DEFAULT_HTTP_CONNECT_TIMEOUT)
+            .timeout(DEFAULT_HTTP_TIMEOUT)
+            .build()
+            .map_err(|_| LinkError::InvalidConfiguration)?;
+        Ok(Self {
+            base_url,
+            client,
+            ws_connect_timeout: DEFAULT_WS_CONNECT_TIMEOUT,
+        })
     }
+
     pub(crate) fn endpoint(&self, path: &str) -> Result<Url, LinkError> {
         self.base_url
             .join(path)
             .map_err(|_| LinkError::InvalidConfiguration)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ws_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.ws_connect_timeout = timeout;
+        self
     }
 }
 
@@ -64,8 +85,20 @@ pub enum LinkError {
     Protocol,
     #[error("link was unlinked")]
     Unlinked,
+    #[error("push delivery failed")]
+    DeliveryFailed,
 }
 
+/// Device-code login state returned by [`start_device_login`].
+///
+/// # Secret handling
+///
+/// Serializing this type writes `device_code`, `user_code`, and
+/// `verification_uri_complete` in plaintext. The caller is responsible for
+/// storing any serialized representation securely (for example with 0600 file
+/// permissions or in an OS keychain). [`fmt::Debug`] redacts secret fields
+/// (`verification_uri` is printed because it is the public approval page URL),
+/// and [`Drop`] zeroizes secrets in memory.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DeviceLogin {
     pub device_code: String,
@@ -110,6 +143,14 @@ impl Drop for DeviceLogin {
     }
 }
 
+/// Account session token returned after device-code approval.
+///
+/// # Secret handling
+///
+/// Serializing this type writes `token` in plaintext. The caller is
+/// responsible for storing any serialized representation securely and
+/// discarding the session once registration completes. [`fmt::Debug`] redacts
+/// `token`, and [`Drop`] zeroizes it in memory.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccountSession {
     pub token: String,
@@ -129,6 +170,14 @@ impl Drop for AccountSession {
     }
 }
 
+/// Long-lived P-256 HPKE key pair for this computer.
+///
+/// # Secret handling
+///
+/// Serializing this type writes `private_key` in plaintext. The caller is
+/// responsible for storing any serialized representation securely (OS keychain
+/// or 0600-permissioned file). [`fmt::Debug`] redacts key material, and
+/// [`Drop`] zeroizes `private_key` in memory.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ComputerKeys {
     private_key: Vec<u8>,
@@ -153,6 +202,13 @@ impl Drop for ComputerKeys {
     }
 }
 
+/// Registered computer identity and long-lived relay/push credential.
+///
+/// # Secret handling
+///
+/// Serializing this type writes `credential` in plaintext. The caller is
+/// responsible for storing any serialized representation securely. [`fmt::Debug`]
+/// redacts `credential`, and [`Drop`] zeroizes it in memory.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ComputerLink {
     pub computer_id: String,
@@ -174,6 +230,14 @@ impl Drop for ComputerLink {
     }
 }
 
+/// Device Web Push subscription keys received over the E2EE channel.
+///
+/// # Secret handling
+///
+/// Serializing this type writes `endpoint`, `p256dh`, and `auth` in plaintext.
+/// The caller is responsible for storing any serialized representation
+/// securely. [`fmt::Debug`] redacts all fields, and [`Drop`] zeroizes key
+/// material in memory.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct PushKeys {
     pub endpoint: Url,

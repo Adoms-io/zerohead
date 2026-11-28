@@ -109,6 +109,43 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn codec_handles_unknown_types_high_conn_id_and_payload_cap() {
+        for bad_type in [0u8, 4u8, 0xffu8] {
+            assert!(Frame::decode(&[bad_type, 0, 0, 0, 1]).is_err());
+        }
+
+        let max_conn = Frame {
+            kind: FrameType::Data,
+            conn_id: u32::MAX,
+            payload: vec![0xaa, 0xbb],
+        };
+        assert_eq!(
+            Frame::decode(&max_conn.encode().unwrap()).unwrap(),
+            max_conn
+        );
+
+        let max_payload = Frame {
+            kind: FrameType::Data,
+            conn_id: 1,
+            payload: vec![0x55; MAX_RELAY_PAYLOAD],
+        };
+        let encoded = max_payload.encode().unwrap();
+        assert_eq!(encoded.len(), 5 + MAX_RELAY_PAYLOAD);
+        assert_eq!(Frame::decode(&encoded).unwrap(), max_payload);
+
+        let oversized = Frame {
+            kind: FrameType::Data,
+            conn_id: 1,
+            payload: vec![0x55; MAX_RELAY_PAYLOAD + 1],
+        };
+        assert!(oversized.encode().is_err());
+        let mut raw_oversized = vec![FrameType::Data as u8, 0, 0, 0, 1];
+        raw_oversized.extend(std::iter::repeat_n(0x55, MAX_RELAY_PAYLOAD + 1));
+        assert!(Frame::decode(&raw_oversized).is_err());
+    }
+
     #[test]
     fn close_defaults_and_roundtrips() {
         assert_eq!(CloseFrame::decode(&[]).unwrap().code, 1000);
@@ -124,6 +161,15 @@ mod tests {
             CloseFrame {
                 code: 1000,
                 reason: "a".repeat(124),
+            }
+            .encode()
+            .is_err()
+        );
+        assert!(
+            Frame {
+                kind: FrameType::Close,
+                conn_id: 1,
+                payload: vec![0],
             }
             .encode()
             .is_err()
