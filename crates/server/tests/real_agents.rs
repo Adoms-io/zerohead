@@ -145,8 +145,10 @@ async fn a_real_agent_finishes_a_task(adapter: &str) {
             .as_array()
             .unwrap()
             .iter()
-            .any(|comment| comment["body"].as_str().unwrap().contains(GREETING)
-                && comment["author"] == format!("agent:{}", agent["id"].as_str().unwrap())),
+            .any(
+                |comment| comment["body"].as_str().unwrap().contains(GREETING)
+                    && comment["author"] == format!("agent:{}", agent["id"].as_str().unwrap())
+            ),
         "the agent commented through /mcp: {comments}"
     );
     assert!(
