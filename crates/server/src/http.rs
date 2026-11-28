@@ -2,12 +2,13 @@
 
 use std::path::Path;
 
+use axum::body::Body;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
+use axum::http::{Uri, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::{Json, Router};
-use tower_http::services::{ServeDir, ServeFile};
 use zerohead_core::rpc::{ErrorBody, Health, PairRequest, PairResponse};
 use zerohead_core::{ErrorCode, RpcError};
 
@@ -36,21 +37,31 @@ pub(crate) async fn pair(
     if device_name.is_empty() || device_name.chars().count() > 100 {
         return error(RpcError::invalid("device_name must be 1 to 100 characters"));
     }
-    let paired = tokio::task::spawn_blocking(move || {
-        if !state.store.redeem_pairing_code(&request.code)? {
-            return Ok(None);
-        }
-        state.store.add_device(&device_name).map(Some)
-    })
-    .await;
+    let store = state.store.clone();
+    let paired =
+        tokio::task::spawn_blocking(move || store.pair_device(&request.code, &device_name)).await;
     match paired {
         Ok(Ok(Some((device, token)))) => {
+            state.pairing_failures.lock().await.succeeded();
             let device_id = device.id;
             Json(PairResponse { token, device_id }).into_response()
         }
-        Ok(Ok(None)) => error(RpcError::unauthenticated(
-            "the pairing code is wrong, already used or expired",
-        )),
+        Ok(Ok(None)) => {
+            let now = std::time::Instant::now();
+            let mut failures = state.pairing_failures.lock().await;
+            if failures.failed(now) {
+                let mut response = error(RpcError::invalid("too many failed pairing attempts"));
+                *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                response
+                    .headers_mut()
+                    .insert("retry-after", axum::http::HeaderValue::from_static("60"));
+                response
+            } else {
+                error(RpcError::unauthenticated(
+                    "the pairing code is wrong, already used or expired",
+                ))
+            }
+        }
         Ok(Err(failure)) => {
             tracing::error!(error = %failure, "pairing failed");
             error(RpcError::internal("pairing failed"))
@@ -84,9 +95,63 @@ pub(crate) fn error(error: RpcError) -> Response {
 /// files so the app's own routes (such as `/pair`) work. Without a built app, a placeholder.
 pub(crate) fn with_web_app(api: Router, web_dir: &Path) -> Router {
     if web_dir.join("index.html").is_file() {
-        let index = ServeFile::new(web_dir.join("index.html"));
-        api.fallback_service(ServeDir::new(web_dir).fallback(index))
+        let web_dir = web_dir.to_path_buf();
+        api.fallback(axum::routing::any(move |uri: Uri| {
+            let web_dir = web_dir.clone();
+            async move { serve_web_file(&web_dir, uri).await }
+        }))
     } else {
         api.fallback(|| async { Html(PLACEHOLDER) })
+    }
+}
+
+async fn serve_web_file(web_dir: &Path, uri: Uri) -> Response {
+    let Ok(root) = tokio::fs::canonicalize(web_dir).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut relative = Path::new(uri.path().trim_start_matches('/')).to_path_buf();
+    if relative
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut target = web_dir.join(&relative);
+    let canonical = tokio::fs::canonicalize(&target).await;
+    let resolved = match canonical {
+        Ok(path) if path.starts_with(&root) && path.is_file() => path,
+        Ok(path) if !path.starts_with(&root) => return StatusCode::NOT_FOUND.into_response(),
+        Ok(_) => {
+            relative = Path::new("index.html").to_path_buf();
+            target = web_dir.join(relative);
+            match tokio::fs::canonicalize(target).await {
+                Ok(path) if path.starts_with(&root) && path.is_file() => path,
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        Err(_) => {
+            relative = Path::new("index.html").to_path_buf();
+            target = web_dir.join(relative);
+            match tokio::fs::canonicalize(target).await {
+                Ok(path) if path.starts_with(&root) && path.is_file() => path,
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    };
+    match tokio::fs::read(&resolved).await {
+        Ok(bytes) => {
+            let content_type = match resolved.extension().and_then(|ext| ext.to_str()) {
+                Some("html") => "text/html; charset=utf-8",
+                Some("js") => "text/javascript; charset=utf-8",
+                Some("css") => "text/css; charset=utf-8",
+                Some("json") => "application/json",
+                Some("svg") => "image/svg+xml",
+                Some("png") => "image/png",
+                Some("ico") => "image/x-icon",
+                _ => "application/octet-stream",
+            };
+            ([(header::CONTENT_TYPE, content_type)], Body::from(bytes)).into_response()
+        }
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
     }
 }

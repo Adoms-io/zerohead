@@ -18,7 +18,8 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zerohead_core::{
-    Actor, AgentId, Task, TaskId, TaskKind, TaskPriority, TaskStatus, enum_str, parse_enum,
+    Actor, AgentId, RpcError, Task, TaskId, TaskKind, TaskPriority, TaskStatus, enum_str,
+    parse_enum,
 };
 use zerohead_engine::{RunContext, tree};
 use zerohead_store::{CompanyDb, NewTask, TaskFilter, TaskPatch};
@@ -45,12 +46,12 @@ pub(crate) async fn handle(
         .and_then(|token| state.engine.run_for_token(token));
     let Some(context) = context else {
         let message = "this endpoint needs the bearer token of a run that is still active";
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(WWW_AUTHENTICATE, "Bearer")],
-            message,
-        )
-            .into_response();
+        let mut response = crate::http::error(RpcError::unauthenticated(message));
+        response.headers_mut().insert(
+            WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static("Bearer"),
+        );
+        return response;
     };
 
     let Ok(message) = serde_json::from_slice::<Value>(&body) else {
@@ -223,13 +224,17 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "error": outcome.as_ref().err(),
     });
     let actor = Actor::Agent(context.agent_id.clone());
-    if let Err(error) = db.add_activity(
-        &actor,
-        &format!("tool.{name}"),
-        entity_type,
-        entity_id,
-        details,
-    ) {
+    let committed_with_mutation =
+        outcome.is_ok() && matches!(name, "task_comment" | "task_set_status" | "task_create");
+    if !committed_with_mutation
+        && let Err(error) = db.add_activity(
+            &actor,
+            &format!("tool.{name}"),
+            entity_type,
+            entity_id,
+            details,
+        )
+    {
         tracing::error!(%error, "could not record a tool call");
         return tool_result(Err("internal error".into()));
     }
@@ -349,11 +354,12 @@ impl Caller<'_> {
         self.task_in_scope(&args.task_id)?;
         let engine = &self.state.engine;
         engine
-            .add_comment(
+            .add_comment_for_tool(
                 &self.context.company_id,
                 &self.actor(),
                 &args.task_id,
                 &args.body,
+                &self.context.run_id,
             )
             .map_err(|error| error.to_string())?;
         Ok("Comment added.".into())
@@ -386,7 +392,13 @@ impl Caller<'_> {
         };
         let engine = &self.state.engine;
         engine
-            .update_task(&self.context.company_id, &self.actor(), &task.id, patch)
+            .update_task_for_tool(
+                &self.context.company_id,
+                &self.actor(),
+                &task.id,
+                patch,
+                &self.context.run_id,
+            )
             .map_err(|error| error.to_string())?;
         Ok(format!(
             "Task #{} is now {}.",
@@ -431,7 +443,7 @@ impl Caller<'_> {
         };
         let engine = &self.state.engine;
         let task = engine
-            .create_task(&self.context.company_id, new)
+            .create_task_for_tool(&self.context.company_id, new, &self.context.run_id)
             .map_err(|error| error.to_string())?;
         Ok(summary(&task).to_string())
     }

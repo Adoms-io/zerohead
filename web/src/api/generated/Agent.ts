@@ -12,4 +12,4 @@ adapter_config: JsonValue, status: AgentStatus,
 /**
  * `null` means the agent only runs when woken.
  */
-heartbeat_interval_s: number | null, instructions: string, created_at: number, updated_at: number, };
+heartbeat_interval_s: number | null, limited_until?: number | null, instructions: string, created_at: number, updated_at: number, };

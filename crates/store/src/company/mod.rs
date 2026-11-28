@@ -19,7 +19,11 @@ use crate::{Result, StoreError};
 pub use runs::{RunFilter, RunFinish};
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
 
-const MIGRATIONS: &[&str] = &[include_str!("../../migrations/company/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../../migrations/company/0001_init.sql"),
+    include_str!("../../migrations/company/0002_pending_wakeups_index.sql"),
+    include_str!("../../migrations/company/0003_agent_limits_and_heartbeat.sql"),
+];
 
 pub struct CompanyDb {
     conn: Mutex<Connection>,
@@ -99,10 +103,11 @@ impl CompanyDb {
 
     pub fn create_agent(&self, new: NewAgent) -> Result<Agent> {
         let id = AgentId::new();
+        let now = now_ms();
         self.conn().execute(
             "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config,
-                 heartbeat_interval_s, instructions, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                 heartbeat_interval_s, instructions, created_at, updated_at, heartbeat_set_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9)",
             params![
                 id.as_str(),
                 new.name,
@@ -112,7 +117,7 @@ impl CompanyDb {
                 new.adapter_config.to_string(),
                 new.heartbeat_interval_s,
                 new.instructions,
-                now_ms(),
+                now,
             ],
         )?;
         self.get_agent(&id)
@@ -141,7 +146,8 @@ impl CompanyDb {
         self.conn().execute(
             "UPDATE agents SET name = ?2, title = ?3, reports_to = ?4, adapter = ?5,
                  adapter_config = ?6, status = ?7, heartbeat_interval_s = ?8, instructions = ?9,
-                 updated_at = ?10
+                 updated_at = ?10,
+                 heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?8 THEN ?10 ELSE heartbeat_set_at END
              WHERE id = ?1",
             params![
                 agent.id.as_str(),
@@ -165,6 +171,22 @@ impl CompanyDb {
             params![id.as_str(), enum_str(&status), now_ms()],
         )?;
         self.get_agent(id)
+    }
+
+    pub fn set_agent_limited_until(&self, id: &AgentId, until: Option<i64>) -> Result<Agent> {
+        self.conn().execute(
+            "UPDATE agents SET limited_until = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id.as_str(), until, now_ms()],
+        )?;
+        self.get_agent(id)
+    }
+
+    pub fn heartbeat_set_at(&self, id: &AgentId) -> Result<i64> {
+        Ok(self.conn().query_row(
+            "SELECT heartbeat_set_at FROM agents WHERE id = ?1",
+            [id.as_str()],
+            |row| row.get(0),
+        )?)
     }
 
     // Activity
@@ -238,6 +260,7 @@ fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         adapter_config: get_json(row, "adapter_config")?,
         status: get_enum(row, "status")?,
         heartbeat_interval_s: row.get("heartbeat_interval_s")?,
+        limited_until: row.get("limited_until")?,
         instructions: row.get("instructions")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
@@ -296,6 +319,34 @@ pub(crate) mod tests {
             db.get_project(&ProjectId::from("nope")),
             Err(StoreError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn pending_wakeups_have_a_partial_scheduler_index() {
+        let (_dir, db) = company_db();
+        let sql: String = db
+            .conn()
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'wakeups_pending'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains("WHERE status = 'pending'"), "{sql}");
+    }
+
+    #[test]
+    fn an_agent_rate_limit_is_visible_after_reopening_the_company_database() {
+        let (dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let until = now_ms() + 3_600_000;
+        db.set_agent_limited_until(&agent.id, Some(until)).unwrap();
+        drop(db);
+        let reopened = CompanyDb::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.get_agent(&agent.id).unwrap().limited_until,
+            Some(until)
+        );
     }
 
     #[test]

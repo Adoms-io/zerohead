@@ -7,6 +7,17 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 use zerohead_runner::RunSpec;
 
+#[tokio::test]
+async fn missing_mcp_bearer_uses_the_http_error_envelope() {
+    let server = TestServer::start().await;
+    let (status, body) = post_text(&server.url("/mcp"), None, "{}".into()).await;
+    assert_eq!(status, 401);
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["error"]["code"], "unauthenticated");
+    assert!(value["error"]["message"].as_str().is_some());
+    server.stop().await;
+}
+
 /// A company with this org tree, each agent in a held run with its own task:
 ///
 /// ```text

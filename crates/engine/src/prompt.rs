@@ -103,6 +103,7 @@ mod tests {
             adapter_config: serde_json::json!({}),
             status: AgentStatus::Active,
             heartbeat_interval_s: None,
+            limited_until: None,
             instructions: "Write tests first.".into(),
             created_at: 0,
             updated_at: 0,

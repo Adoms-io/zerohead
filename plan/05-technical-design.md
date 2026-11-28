@@ -59,11 +59,14 @@ Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `r
 | Data directory | `ZEROHEAD_HOME` | The platform data directory + `zerohead`: `~/.local/share` (or `$XDG_DATA_HOME`) on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows. Found with the `etcetera` crate; `dirs` pulls in an MPL-2.0 dependency. |
 | Listen address | `ZEROHEAD_BIND` | `127.0.0.1` |
 | Port | `ZEROHEAD_PORT` | `4747` |
+| Allowed Host and Origin names | `ZEROHEAD_ALLOWED_HOSTS` | empty (loopback names only) |
 | Scheduler tick | `ZEROHEAD_TICK_MS` | `2000` |
 | Concurrent runs | `ZEROHEAD_MAX_RUNS` | `2` |
+| Runs per agent per hour | `ZEROHEAD_RUNS_PER_HOUR` | `12` |
+| Run timeout | `ZEROHEAD_RUN_TIMEOUT_S` | `1800` |
 | Built web app | `ZEROHEAD_WEB_DIR` | `web/dist` under the working directory |
 
-Each setting is also a flag of `zerohead` (`--home`, `--bind`, `--port`, and for `serve` `--tick-ms`, `--max-runs`, `--web-dir`).
+Each setting is also a flag of `zerohead` (`--home`, `--bind`, `--port`, and for `serve` `--allowed-hosts`, `--tick-ms`, `--max-runs`, `--runs-per-hour`, `--run-timeout-s`, `--web-dir`).
 
 Data directory layout:
 
@@ -90,7 +93,7 @@ event      {"event":"task.updated","company_id":"…","seq":42,"data":{…}}
 ```
 
 - `id` is a string. `params` may be left out when a method takes none.
-- The first request must be `auth.login {token}`. Anything else first fails with `unauthenticated`. A second `auth.login` on the same connection is `invalid`.
+- The first request must be `auth.login {token}` within 10 seconds. Anything else first fails with `unauthenticated`. A second `auth.login` on the same connection is `invalid`. At most 64 unauthenticated sockets are open at once.
 - Methods are `noun.verb`. Each has a params struct and a result struct in `core::rpc`. The generated `Methods` type maps every method name to its params and result, so the web app can type its client from the name.
 - Events arrive after `events.subscribe {company_id}`. `seq` increases by one per event on a connection. `company.created` and `company.updated` go to every logged-in connection, because nobody can be subscribed to a company that does not exist yet.
 - `data` is an object named after what changed: `{company}`, `{project}`, `{agent}`, `{task}`, `{comment}`, `{run}`, and for `run.event` `{run_id, entry}` where `entry` is one line of the run's log (`{seq, at, event}`).
@@ -107,14 +110,16 @@ Plain HTTP is only for what a WebSocket can't do:
 | `POST /mcp` | Tool endpoint for running agents (section 6) |
 | `GET /*` | The web app |
 
-A failed HTTP request answers `{"error":{"code":"…","message":"…"}}` with the matching status (400 `invalid`, 401 `unauthenticated`, 404 `not_found`, …).
+Every HTTP and WebSocket request must have an allowed `Host`: `localhost`, `127.0.0.1` or `[::1]` with the server port, or a name in `ZEROHEAD_ALLOWED_HOSTS`. If `Origin` is present, its host must also be allowed. Others receive 403 before route handling. Binding beyond loopback is allowed and prints a network reachability warning.
 
-The web app is served from `ZEROHEAD_WEB_DIR` when that folder has an `index.html`, with `index.html` for paths that are not files, so the app's own routes such as `/pair` work. Otherwise a small built-in placeholder page is served. Building the app into the binary, which `plan/03` wants in the end, is left to the layer that builds the app.
+A failed HTTP request answers `{"error":{"code":"…","message":"…"}}` with the matching status (400 `invalid`, 401 `unauthenticated`, 404 `not_found`, …); `/mcp` uses this same HTTP error envelope. Failed pairing attempts are limited to 10 per minute across the server; further failed attempts return 429 and `Retry-After: 60`, while valid pairings remain available.
+
+The web app is served from `ZEROHEAD_WEB_DIR` when that folder has an `index.html`, with `index.html` for paths that are not files, so the app's own routes such as `/pair` work. A static file is served only when its canonical path is inside the web folder. Otherwise a small built-in placeholder page is served. Building the app into the binary, which `plan/03` wants in the end, is left to the layer that builds the app.
 
 ### Pairing
 
 - `zerohead pair` (and first start, while no device is paired) prints a one-time code, valid for 10 minutes, and a URL `http://localhost:<port>/pair#code=<code>`. A code looks like `K7QF-2MXW`; case, spaces and the dash don't matter when typing it.
-- The app posts the code to `/api/pair` and stores the returned device token. The server stores only a SHA-256 hash of the token, and of the code.
+- The app posts the code to `/api/pair` and stores the returned device token. Redeeming the code and creating the device are one transaction. The server stores only a SHA-256 hash of the token, and of the code.
 - `zerohead pair` writes the code straight into `instance.sqlite`, so it works whether or not the server is running.
 - Devices can be listed and revoked. Revoking deletes the device and closes its open connections.
 
@@ -144,7 +149,7 @@ Enums:
 | `RunStatus` | `queued`, `running`, `succeeded`, `failed`, `cancelled`, `timed_out` |
 | `AdapterKind` | `claude_code`, `codex`, `opencode`, `cursor`, `pi`, `http`, `process` |
 | `AgentStatus` | `active`, `paused` |
-| `WakeReason` | `assignment`, `comment`, `schedule`, `manual`, `approval` |
+| `WakeReason` | `assignment`, `comment`, `schedule`, `manual`, `approval`, `reopened` |
 | `WakeupStatus` | `pending`, `claimed`, `done` |
 | `Actor` | `user`, `system`, or `agent:<agent id>` |
 
@@ -162,7 +167,7 @@ Company database (`company.sqlite`), one per company, so no table has a company 
 | Table | Key columns |
 |---|---|
 | `projects` | `id`, `name`, `path` (working folder), `environment` (`local` for now) |
-| `agents` | `id`, `name`, `title`, `reports_to` (agent id or null), `adapter` (kind), `adapter_config` (JSON), `status`, `heartbeat_interval_s` (null = only when woken), `instructions` |
+| `agents` | `id`, `name`, `title`, `reports_to` (agent id or null), `adapter` (kind), `adapter_config` (JSON), `status`, `heartbeat_interval_s` (null = only when woken), `heartbeat_set_at`, `limited_until`, `instructions` |
 | `tasks` | `id`, `number` (1, 2, 3 … per company), `title`, `description`, `status`, `kind`, `priority`, `project_id`, `assignee_agent_id`, `parent_task_id`, `created_by` (actor), `checkout_run_id`, `status_version` |
 | `task_blockers` | `task_id`, `blocked_by_task_id` |
 | `task_comments` | `id`, `task_id`, `author` (actor), `body` |
@@ -244,6 +249,7 @@ Rules the server enforces, because model output is an untrusted claim:
 - `task_create` may assign only to itself (the default) or a direct report. A parent task must be one the agent may reach.
 - `task_set_status` to `done` fails while the task has open blockers. This binds agents only: the user may close a blocked task with `tasks.update`.
 - Every tool call is written to `activity` with the run's ID, refused calls included: action `tool.<name>`, actor `agent:<id>`, details `{run_id, ok, error}`.
+- A successful tool mutation and its `tool.<name>` activity row commit in one company-database transaction. A refused call has no mutation and is still recorded.
 
 Later layers add `memory_search`, `memory_read`, `memory_write`, `memory_list` and `approval_request`.
 
@@ -259,8 +265,8 @@ Later layers add `memory_search`, `memory_read`, `memory_write`, `memory_list` a
 
 Pending wakeups for the same agent and task collapse into one; "no task" counts as a task of its own.
 
-- Assignment and comment wakeups are not created when the agent itself was the actor. A `system` comment wakes nobody, because it reports a failed run and waking for it would be a retry.
-- A heartbeat is due when the interval has passed since the agent's last run ended, whatever woke it, or since it was created. None is queued while the agent is running, so runs longer than the interval do not chain back to back.
+- Assignment and comment wakeups are not created when the agent itself was the actor. Reopening a done or cancelled task by the user wakes its assignee with reason `reopened`. A `system` comment wakes nobody, because it reports a failed run and waking for it would be a retry.
+- A heartbeat is due when the interval has passed since the later of the agent's last run ending and the time its heartbeat interval was last set or changed (or creation when neither applies). None is queued while the agent is running, so runs longer than the interval do not chain back to back.
 - Running by hand (`agents.run_now`) needs an active agent and, when a task is named, one assigned to that agent.
 
 **Scheduler.** Every tick: for each active agent with pending wakeups and no running run, while fewer than the concurrent-run limit are active, claim its oldest wakeup, create a run, check the task out, build the prompt, start the adapter, and pump events to the run's NDJSON log and to subscribers.
@@ -276,8 +282,10 @@ Pending wakeups for the same agent and task collapse into one; "no task" counts 
 
 - A finished run never wakes its own agent. An agent's own comments and status changes create no wakeup for itself.
 - A failed run is not retried automatically. It leaves a `system` comment on the task. So does a timed-out run. A cancelled run leaves none. A run that cannot start (unsupported adapter, missing command or folder) is a failed run.
-- Each agent may start at most 12 runs per hour. Past that the agent is paused and the pause is written to `activity` (`agent.paused`, reason `run_cap`).
-- A run is killed after 30 minutes by default (`timed_out`).
+- Each agent may start at most 12 runs per rolling hour by default. At the limit the agent remains active, its wakeups stay pending, and no run starts until the oldest counted run is an hour old. The transition to limited writes one `agent.rate_limited` activity entry and one `agent.updated` event with `limited_until`; the limit survives restart because it is derived from persisted runs and `limited_until` is stored.
+- A run is killed after 30 minutes by default (`timed_out`). The hourly run limit and timeout are configurable with `ZEROHEAD_RUNS_PER_HOUR` and `ZEROHEAD_RUN_TIMEOUT_S`.
+- Comments on `done` or `cancelled` tasks do not wake the assignee. Reopening a task is an owner status change.
+- Pending wakeups whose agent or task no longer exists, or whose task is `done` or `cancelled`, are marked done without a run.
 
 **Restart recovery.** On start, runs still marked `queued` or `running` become `failed` with error `orphaned`, their checkouts are released, and pending wakeups are kept. The orphaned runs' own wakeups are marked done and their tasks get the `system` comment of a failed run.
 

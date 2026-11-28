@@ -60,6 +60,17 @@ impl CompanyDb {
         Ok(wakeups.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn get_wakeup(&self, id: &WakeupId) -> Result<Wakeup> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM wakeups WHERE id = ?1",
+                [id.as_str()],
+                wakeup_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("wakeup {id}")))
+    }
+
     /// Marks a pending wakeup done without running anything.
     pub fn drop_wakeup(&self, id: &WakeupId) -> Result<()> {
         self.conn().execute(
@@ -203,6 +214,14 @@ impl CompanyDb {
     pub fn count_runs_since(&self, agent_id: &AgentId, since: i64) -> Result<i64> {
         Ok(self.conn().query_row(
             "SELECT COUNT(*) FROM runs WHERE agent_id = ?1 AND created_at > ?2",
+            params![agent_id.as_str(), since],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn oldest_run_since(&self, agent_id: &AgentId, since: i64) -> Result<Option<i64>> {
+        Ok(self.conn().query_row(
+            "SELECT MIN(created_at) FROM runs WHERE agent_id = ?1 AND created_at > ?2",
             params![agent_id.as_str(), since],
             |row| row.get(0),
         )?)
@@ -505,6 +524,28 @@ mod tests {
         assert!(
             db.fail_orphaned_runs().unwrap().is_empty(),
             "nothing left to recover"
+        );
+    }
+
+    #[test]
+    fn restart_recovery_closes_the_claimed_but_not_started_crash_window() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let task = db.create_task(new_task("queued", Some(&agent.id))).unwrap();
+        db.add_wakeup(&agent.id, Some(&task.id), WakeReason::Assignment)
+            .unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Queued);
+
+        let orphans = db.fail_orphaned_runs().unwrap();
+        assert_eq!(orphans.len(), 1);
+        assert_eq!(orphans[0].status, RunStatus::Failed);
+        assert_eq!(db.get_task(&task.id).unwrap().checkout_run_id, None);
+        assert!(db.pending_wakeups().unwrap().is_empty());
+        assert_eq!(
+            db.get_wakeup(&wakeup.id).unwrap().status,
+            WakeupStatus::Done
         );
     }
 
