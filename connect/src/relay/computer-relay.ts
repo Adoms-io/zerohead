@@ -32,6 +32,7 @@ interface DeviceAttachment {
   connectedAt: number;
   rateWindowStart: number;
   rateCount: number;
+  closeNotified?: boolean;
 }
 
 type SocketAttachment = ComputerAttachment | DeviceAttachment;
@@ -256,8 +257,8 @@ export class ComputerRelay extends DurableObject<Env> {
     if (!this.checkRateLimit(ws, att)) {
       if (att.role === "device") {
         this.notifyComputerDeviceClosed(
-          att.computerSessionId,
-          att.connId,
+          ws,
+          att,
           RELAY_CLOSE.RATE_LIMITED.code,
           RELAY_CLOSE.RATE_LIMITED.reason,
         );
@@ -277,8 +278,8 @@ export class ComputerRelay extends DurableObject<Env> {
       // Any other text frame violates the binary relay protocol.
       if (att.role === "device") {
         this.notifyComputerDeviceClosed(
-          att.computerSessionId,
-          att.connId,
+          ws,
+          att,
           RELAY_CLOSE.UNSUPPORTED_DATA.code,
           RELAY_CLOSE.UNSUPPORTED_DATA.reason,
         );
@@ -311,8 +312,8 @@ export class ComputerRelay extends DurableObject<Env> {
   ): void {
     if (message.byteLength > RELAY_MAX_PAYLOAD_BYTES) {
       this.notifyComputerDeviceClosed(
-        att.computerSessionId,
-        att.connId,
+        ws,
+        att,
         RELAY_CLOSE.MESSAGE_TOO_BIG.code,
         RELAY_CLOSE.MESSAGE_TOO_BIG.reason,
       );
@@ -416,21 +417,31 @@ export class ComputerRelay extends DurableObject<Env> {
       }
     } else if (frame.type === RelayFrameType.CLOSE) {
       const { code, reason } = decodeClosePayload(frame.payload);
+      // Computer initiated this close; mark notified so webSocketClose does not echo CLOSE back.
+      deviceAtt.closeNotified = true;
+      deviceWs.serializeAttachment(deviceAtt);
       this.safeClose(deviceWs, code, reason);
     }
   }
 
   private notifyComputerDeviceClosed(
-    computerSessionId: string,
-    connId: number,
+    deviceWs: WebSocket,
+    att: DeviceAttachment,
     code: number,
     reason: string,
   ): void {
-    const computerWs = this.getComputerSocketBySession(computerSessionId);
+    if (att.closeNotified) return;
+    att.closeNotified = true;
+    try {
+      deviceWs.serializeAttachment(att);
+    } catch {
+      // Socket may already be closed.
+    }
+    const computerWs = this.getComputerSocketBySession(att.computerSessionId);
     if (!computerWs) return;
     try {
       computerWs.send(
-        encodeRelayFrame(RelayFrameType.CLOSE, connId, encodeClosePayload(code, reason)),
+        encodeRelayFrame(RelayFrameType.CLOSE, att.connId, encodeClosePayload(code, reason)),
       );
     } catch {
       // Computer socket already closing.
@@ -452,8 +463,8 @@ export class ComputerRelay extends DurableObject<Env> {
       );
     } else if (att?.role === "device") {
       this.notifyComputerDeviceClosed(
-        att.computerSessionId,
-        att.connId,
+        ws,
+        att,
         code || 1000,
         reason || "",
       );
@@ -471,8 +482,8 @@ export class ComputerRelay extends DurableObject<Env> {
       );
     } else if (att?.role === "device") {
       this.notifyComputerDeviceClosed(
-        att.computerSessionId,
-        att.connId,
+        ws,
+        att,
         1011,
         "socket_error",
       );
@@ -529,8 +540,8 @@ export class ComputerRelay extends DurableObject<Env> {
       const att = devWs.deserializeAttachment() as DeviceAttachment | null;
       if (att?.role === "device") {
         this.notifyComputerDeviceClosed(
-          att.computerSessionId,
-          att.connId,
+          devWs,
+          att,
           RELAY_CLOSE.DEVICE_REMOVED.code,
           RELAY_CLOSE.DEVICE_REMOVED.reason,
         );

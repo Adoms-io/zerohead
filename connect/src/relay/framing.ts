@@ -119,12 +119,16 @@ export function decodeClosePayload(payload: Uint8Array): { code: number; reason:
   return { code, reason };
 }
 
+const ALLOWED_1XXX_CLOSE_CODES = new Set([
+  1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011,
+]);
+
 /**
  * Sanitizes a WebSocket close code before calling ws.close(code, reason) in workerd.
- * RFC 6455 forbids sending 1005, 1006, 1015, etc.
+ * RFC 6455 forbids sending 1004, 1005, 1006, 1015, etc. on the wire.
  */
 export function sanitizeCloseCode(code: number): number {
-  if (code === 1000) return 1000;
+  if (ALLOWED_1XXX_CLOSE_CODES.has(code)) return code;
   if (code >= 3000 && code <= 4999) return code;
   return 1000;
 }
