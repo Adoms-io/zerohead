@@ -1,0 +1,322 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ApiProvider } from "./api/provider";
+import type { Company, Task } from "./api/types";
+import { ZeroheadClient } from "./api/ws";
+import { App } from "./App";
+import { FakeWebSocket, SAMPLE_DEVICE, type SentFrame } from "./test/fakeSocket";
+
+const COMP_A: Company = { id: "comp-a", name: "Alpha", created_at: 1, updated_at: 1 };
+const COMP_B: Company = { id: "comp-b", name: "Beta", created_at: 2, updated_at: 2 };
+
+const TASK_A: Task = {
+  id: "task-a1",
+  number: 1,
+  title: "Alpha task",
+  description: "",
+  status: "todo",
+  kind: "work",
+  priority: "medium",
+  project_id: null,
+  assignee_agent_id: null,
+  parent_task_id: null,
+  created_by: "user",
+  checkout_run_id: null,
+  status_version: 0,
+  blocked_by: [],
+  created_at: 1,
+  updated_at: 1,
+};
+
+const TASK_B: Task = {
+  ...TASK_A,
+  id: "task-b1",
+  title: "Beta task",
+};
+
+describe("App resilience: reconnects, company switch, resume, and revocation", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    window.localStorage.clear();
+  });
+
+  function mountApp(
+    initialEntry: string,
+    handler: (frame: SentFrame, ws: FakeWebSocket) => void,
+    clientOverrides: Partial<ConstructorParameters<typeof ZeroheadClient>[0]> = {},
+  ) {
+    window.localStorage.setItem("zerohead.device_token", "tok-live");
+    window.localStorage.setItem("zerohead.active_company_id", COMP_A.id);
+
+    const sockets: FakeWebSocket[] = [];
+    const client = new ZeroheadClient({
+      baseReconnectMs: 50,
+      maxReconnectMs: 200,
+      jitterRatio: 0,
+      createSocket: () => {
+        const ws = new FakeWebSocket();
+        ws.onSend = handler;
+        sockets.push(ws);
+        return ws;
+      },
+      ...clientOverrides,
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { staleTime: 30_000, retry: false, refetchOnWindowFocus: false },
+      },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ApiProvider client={client}>
+          <MemoryRouter initialEntries={[initialEntry]}>
+            <App />
+          </MemoryRouter>
+        </ApiProvider>
+      </QueryClientProvider>,
+    );
+
+    return { sockets, client, queryClient };
+  }
+
+  function defaultHandler(
+    extra?: (frame: SentFrame, ws: FakeWebSocket) => boolean | void,
+  ) {
+    return (frame: SentFrame, ws: FakeWebSocket) => {
+      if (extra?.(frame, ws)) return;
+      switch (frame.method) {
+        case "auth.login":
+          ws.replyOk(frame.id, { device: SAMPLE_DEVICE });
+          break;
+        case "companies.list":
+          ws.replyOk(frame.id, { companies: [COMP_A, COMP_B] });
+          break;
+        case "events.subscribe":
+        case "events.unsubscribe":
+          ws.replyOk(frame.id, {});
+          break;
+        case "tasks.list": {
+          const cid = frame.params?.company_id;
+          ws.replyOk(frame.id, { tasks: cid === COMP_B.id ? [TASK_B] : [TASK_A] });
+          break;
+        }
+        case "tasks.get":
+          ws.replyOk(frame.id, { task: TASK_A });
+          break;
+        case "tasks.comments":
+          ws.replyOk(frame.id, { comments: [] });
+          break;
+        case "agents.list":
+          ws.replyOk(frame.id, { agents: [] });
+          break;
+        case "projects.list":
+          ws.replyOk(frame.id, { projects: [] });
+          break;
+        case "runs.list":
+          ws.replyOk(frame.id, { runs: [] });
+          break;
+        case "devices.list":
+          ws.replyOk(frame.id, { devices: [SAMPLE_DEVICE] });
+          break;
+      }
+    };
+  }
+
+  it("keeps the app shell and unsaved comment draft mounted across a reconnect cycle (I2 regression)", async () => {
+    const user = userEvent.setup();
+    const { sockets } = mountApp("/tasks/task-a1", defaultHandler());
+
+    await act(async () => {
+      sockets[0]!.triggerOpen();
+    });
+
+    const commentBox = await screen.findByLabelText("Add a comment");
+    await user.type(commentBox, "Half-written comment draft");
+    expect(commentBox).toHaveValue("Half-written comment draft");
+
+    // Drop the socket -> enters reconnecting -> connecting -> authenticating -> connected
+    await act(async () => {
+      sockets[0]!.triggerClose();
+    });
+
+    expect(screen.getByText(/Connection lost\. Reconnecting/i)).toBeInTheDocument();
+    // Comment box MUST STILL BE MOUNTED with the user's draft text!
+    expect(screen.getByLabelText("Add a comment")).toHaveValue(
+      "Half-written comment draft",
+    );
+
+    // Wait for reconnect timer to open a second socket (state = "connecting")
+    await waitFor(() => {
+      expect(sockets.length).toBeGreaterThanOrEqual(2);
+    });
+    expect(screen.getByText(/Reconnecting to zerohead/i)).toBeInTheDocument();
+    expect(screen.getByLabelText("Add a comment")).toHaveValue(
+      "Half-written comment draft",
+    );
+
+    // Complete reconnect
+    await act(async () => {
+      sockets[1]!.triggerOpen();
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText(/Reconnecting/i)).not.toBeInTheDocument();
+    });
+    expect(screen.getByLabelText("Add a comment")).toHaveValue(
+      "Half-written comment draft",
+    );
+  });
+
+  it("invalidates and refetches company data when switching A -> B -> A within staleTime and leaves detail route (I4 & M9 regression)", async () => {
+    const user = userEvent.setup();
+    let alphaTaskListCount = 0;
+
+    const { sockets } = mountApp(
+      "/tasks/task-a1",
+      defaultHandler((frame, ws) => {
+        if (frame.method === "tasks.list" && frame.params?.company_id === COMP_A.id) {
+          alphaTaskListCount += 1;
+          const title =
+            alphaTaskListCount >= 2 ? "Alpha task updated while away" : TASK_A.title;
+          ws.replyOk(frame.id, { tasks: [{ ...TASK_A, title }] });
+          return true;
+        }
+        return false;
+      }),
+    );
+
+    await act(async () => {
+      sockets[0]!.triggerOpen();
+    });
+
+    await screen.findByDisplayValue("Alpha task");
+    const countAfterFirstLoad = alphaTaskListCount;
+
+    // Switch Alpha -> Beta from the company switcher (desktop or mobile button)
+    const switchers = screen.getAllByRole("button", { name: "Switch company" });
+    await user.click(switchers[0]!);
+    await user.click(await screen.findByRole("menuitem", { name: "Beta" }));
+
+    // Should leave the Alpha detail page and show Beta's tasks list (M9)
+    await waitFor(() => {
+      expect(screen.getByText("Beta task")).toBeInTheDocument();
+    });
+
+    // Switch Beta -> Alpha within staleTime (30s): MUST refetch Alpha tasks (I4)
+    const switchers2 = screen.getAllByRole("button", { name: "Switch company" });
+    await user.click(switchers2[0]!);
+    await user.click(await screen.findByRole("menuitem", { name: "Alpha" }));
+
+    await waitFor(() => {
+      expect(alphaTaskListCount).toBeGreaterThan(countAfterFirstLoad);
+      expect(screen.getByText("Alpha task updated while away")).toBeInTheDocument();
+    });
+  });
+
+  it("probes socket liveness on visibilitychange and reconnects when dead (I5 regression)", async () => {
+    let dropDevicesList = false;
+    const { sockets, client } = mountApp(
+      "/tasks",
+      defaultHandler((frame) => {
+        if (frame.method === "devices.list" && dropDevicesList) {
+          // Simulate a half-open dead mobile socket that never answers
+          return true;
+        }
+        return false;
+      }),
+      { livenessTimeoutMs: 60 },
+    );
+
+    await act(async () => {
+      sockets[0]!.triggerOpen();
+    });
+    await screen.findByText("Alpha task");
+    expect(client.getSnapshot().state).toBe("connected");
+
+    dropDevicesList = true;
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      value: "visible",
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+
+    // After livenessTimeoutMs, dead socket must be closed and replaced, never staying "connected"
+    await waitFor(() => {
+      expect(sockets[0]!.closed).toBe(true);
+      expect(sockets.length).toBeGreaterThanOrEqual(2);
+      expect(client.getSnapshot().state).toBe("connecting");
+    });
+    expect(screen.getByText(/Reconnecting to zerohead/i)).toBeInTheDocument();
+  });
+
+  it("creates a task through TasksPage and useCreateTask hook (I7)", async () => {
+    const user = userEvent.setup();
+    const created: Array<Record<string, unknown> | undefined> = [];
+    const tasks: Task[] = [TASK_A];
+
+    const { sockets } = mountApp(
+      "/tasks",
+      defaultHandler((frame, ws) => {
+        if (frame.method === "tasks.list") {
+          ws.replyOk(frame.id, { tasks: [...tasks] });
+          return true;
+        }
+        if (frame.method === "tasks.create") {
+          created.push(frame.params);
+          const next: Task = {
+            ...TASK_A,
+            id: "task-created",
+            number: 2,
+            title: String(frame.params?.title ?? ""),
+          };
+          tasks.push(next);
+          ws.replyOk(frame.id, { task: next });
+          return true;
+        }
+        return false;
+      }),
+    );
+
+    await act(async () => {
+      sockets[0]!.triggerOpen();
+    });
+    await screen.findByText("Alpha task");
+
+    await user.click(screen.getByRole("button", { name: "New task" }));
+    await user.type(screen.getByLabelText("Title"), "Wired via hook");
+    await user.click(screen.getByRole("button", { name: "Create task" }));
+
+    await waitFor(() => {
+      expect(created).toContainEqual(
+        expect.objectContaining({ company_id: COMP_A.id, title: "Wired via hook" }),
+      );
+      expect(screen.getByText("Wired via hook")).toBeInTheDocument();
+    });
+  });
+
+  it("clears credentials and displays revoked state on PairPage when device is revoked (I7)", async () => {
+    const { sockets } = mountApp(
+      "/tasks",
+      defaultHandler((frame, ws) => {
+        if (frame.method === "auth.login") {
+          ws.replyError(frame.id, "unauthenticated", "device token revoked");
+          return true;
+        }
+        return false;
+      }),
+    );
+
+    await act(async () => {
+      sockets[0]!.triggerOpen();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("This device was revoked")).toBeInTheDocument();
+    });
+    expect(window.localStorage.getItem("zerohead.device_token")).toBeNull();
+  });
+});

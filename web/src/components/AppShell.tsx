@@ -1,0 +1,233 @@
+import { useEffect, useState } from "react";
+import {
+  Activity,
+  Bot,
+  CheckSquare,
+  Download,
+  FolderGit2,
+  Loader2,
+  Play,
+  RefreshCw,
+  Settings,
+  WifiOff,
+  X,
+} from "lucide-react";
+import { Link, NavLink, Outlet } from "react-router";
+import { useApi } from "../api/provider";
+import type { Company } from "../api/types";
+import {
+  dismissPwaUpdate,
+  getPwaUpdateState,
+  subscribePwaUpdate,
+} from "../lib/pwa";
+import { ConnectionPill } from "./Badges";
+import { CompanySwitcher } from "./CompanySwitcher";
+import { Button } from "./ui";
+
+const NAV_ITEMS = [
+  { to: "/tasks", label: "Tasks", icon: CheckSquare },
+  { to: "/agents", label: "Agents", icon: Bot },
+  { to: "/runs", label: "Runs", icon: Play },
+  { to: "/projects", label: "Projects", icon: FolderGit2 },
+  { to: "/activity", label: "Activity", icon: Activity },
+];
+
+export function AppShell({ companies }: { companies: Company[] }) {
+  const { connection, reconnectNow } = useApi();
+  const [pwaUpdate, setPwaUpdate] = useState(() => getPwaUpdateState());
+
+  useEffect(() => subscribePwaUpdate(setPwaUpdate), []);
+
+  const showConnectionBanner =
+    connection.state === "reconnecting" ||
+    connection.state === "disconnected" ||
+    connection.state === "connecting" ||
+    connection.state === "authenticating";
+
+  const isConnecting =
+    connection.state === "connecting" || connection.state === "authenticating";
+
+  const bannerMessage =
+    connection.state === "reconnecting"
+      ? `Connection lost. Reconnecting (attempt ${connection.reconnectAttempt})…`
+      : connection.state === "connecting"
+        ? "Reconnecting to zerohead…"
+        : connection.state === "authenticating"
+          ? "Signing in to zerohead…"
+          : "Disconnected from the zerohead server.";
+
+  return (
+    <div className="flex min-h-dvh flex-col bg-[var(--bg)] md:flex-row">
+      {/* Desktop sidebar */}
+      <aside className="hidden md:sticky md:top-0 md:flex md:h-dvh md:w-60 md:shrink-0 md:flex-col md:border-r md:border-[var(--border)] md:bg-[var(--surface)]">
+        <div className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-3.5">
+          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-solid)] text-sm font-bold text-white">
+            z
+          </span>
+          <span className="text-sm font-semibold tracking-tight text-[var(--text)]">
+            zerohead
+          </span>
+        </div>
+
+        <div className="p-3">
+          <CompanySwitcher companies={companies} />
+        </div>
+
+        <nav aria-label="Main navigation" className="flex-1 space-y-0.5 px-2 py-1">
+          {NAV_ITEMS.map(({ to, label, icon: Icon }) => (
+            <NavLink
+              key={to}
+              to={to}
+              className={({ isActive }) =>
+                `flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                  isActive
+                    ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+                }`
+              }
+            >
+              <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{label}</span>
+            </NavLink>
+          ))}
+          <NavLink
+            to="/settings"
+            className={({ isActive }) =>
+              `flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                isActive
+                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+              }`
+            }
+          >
+            <Settings className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>Settings</span>
+          </NavLink>
+        </nav>
+
+        <div className="border-t border-[var(--border)] px-4 py-3">
+          <Link
+            to="/settings"
+            className="flex items-center justify-between rounded-lg py-0.5 hover:opacity-80"
+          >
+            <ConnectionPill state={connection.state} />
+            {connection.device ? (
+              <span className="max-w-[110px] truncate text-xs text-[var(--text-muted)]">
+                {connection.device.name}
+              </span>
+            ) : null}
+          </Link>
+        </div>
+      </aside>
+
+      {/* Mobile top header */}
+      <header className="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 backdrop-blur md:hidden">
+        <div className="min-w-0 flex-1">
+          <CompanySwitcher companies={companies} />
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Link
+            to="/settings"
+            aria-label={`Connection: ${connection.state}. Open settings`}
+            className="flex min-h-11 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-xs font-medium text-[var(--text-secondary)]"
+          >
+            <ConnectionPill state={connection.state} compact />
+            <Settings className="h-4 w-4" aria-hidden="true" />
+          </Link>
+        </div>
+      </header>
+
+      {/* Main content area */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {showConnectionBanner ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--warning)]/30 bg-[var(--warning-soft)] px-4 py-2 text-xs text-[var(--text)]"
+          >
+            <div className="flex items-center gap-2">
+              {isConnecting ? (
+                <Loader2
+                  className="h-4 w-4 shrink-0 animate-spin text-[var(--warning)]"
+                  aria-hidden="true"
+                />
+              ) : (
+                <WifiOff
+                  className="h-4 w-4 shrink-0 text-[var(--warning)]"
+                  aria-hidden="true"
+                />
+              )}
+              <span>{bannerMessage}</span>
+            </div>
+            {!isConnecting ? (
+              <Button size="sm" variant="secondary" onClick={reconnectNow}>
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                Reconnect
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {pwaUpdate.needRefresh ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--accent)]/30 bg-[var(--accent-soft)] px-4 py-2 text-xs text-[var(--text)]"
+          >
+            <div className="flex items-center gap-2">
+              <Download
+                className="h-4 w-4 shrink-0 text-[var(--accent-text)]"
+                aria-hidden="true"
+              />
+              <span>A new version of zerohead is ready.</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => void pwaUpdate.applyUpdate()}
+              >
+                Reload
+              </Button>
+              <button
+                type="button"
+                aria-label="Dismiss update notice"
+                onClick={dismissPwaUpdate}
+                className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        <main className="mx-auto w-full max-w-5xl flex-1 px-3 py-4 pb-6 sm:px-5 md:px-6 md:py-6 md:pb-8">
+          <Outlet />
+        </main>
+      </div>
+
+      {/* Mobile bottom navigation */}
+      <nav
+        aria-label="Primary navigation"
+        className="sticky bottom-0 z-30 grid grid-cols-5 border-t border-[var(--border)] bg-[var(--surface)]/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden"
+      >
+        {NAV_ITEMS.map(({ to, label, icon: Icon }) => (
+          <NavLink
+            key={to}
+            to={to}
+            className={({ isActive }) =>
+              `flex min-h-14 flex-col items-center justify-center gap-1 py-2 text-[11px] font-medium transition-colors ${
+                isActive
+                  ? "text-[var(--accent-text)]"
+                  : "text-[var(--text-muted)]"
+              }`
+            }
+          >
+            <Icon className="h-5 w-5" aria-hidden="true" />
+            <span>{label}</span>
+          </NavLink>
+        ))}
+      </nav>
+    </div>
+  );
+}

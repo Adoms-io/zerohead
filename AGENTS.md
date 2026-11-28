@@ -87,6 +87,9 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Run the server | `cargo run -p zerohead -- serve` (settings: `plan/05` §2) |
 | Pair a device | `cargo run -p zerohead -- pair` |
 | Is it running? | `cargo run -p zerohead -- status` |
+| Web dev server | `pnpm --dir web dev` (proxies `/ws` and `/api` to the server) |
+| Web check & test | `pnpm --dir web typecheck && pnpm --dir web test` |
+| Web build | `pnpm --dir web build` (outputs `web/dist`) |
 
 - The end-to-end gate is `crates/server/tests/e2e.rs`. Every change must keep it green.
 - Tests never run a real agent CLI. They use `zerohead-fake-agent`

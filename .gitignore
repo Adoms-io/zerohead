@@ -5,3 +5,6 @@ node_modules/
 dist/
 .DS_Store
 target/
+web/e2e/screenshots/
+web/playwright-report/
+web/test-results/
