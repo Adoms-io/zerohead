@@ -342,16 +342,12 @@ fn critical_symlinks_are_skipped_and_refused() {
         let (d, r) = setup();
         let outside = d.path().join("outside.md");
         fs::write(&outside, "secret").unwrap();
-        symlink(&outside, d.path().join("memory/knowledge/linked.md")).unwrap();
+        let linked_page = d.path().join("memory/knowledge/linked.md");
+        symlink(&outside, &linked_page).unwrap();
         assert!(matches!(
             r.read("knowledge/linked.md"),
             Err(MemoryError::InvalidPath(_))
         ));
-        assert!(matches!(
-            r.write("knowledge/linked.md", "overwrite", &ada(), "x"),
-            Err(MemoryError::InvalidPath(_))
-        ));
-        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
         let outside_dir = d.path().join("outside-dir");
         fs::create_dir_all(&outside_dir).unwrap();
         fs::write(outside_dir.join("secret.md"), "secret").unwrap();
@@ -363,6 +359,19 @@ fn critical_symlinks_are_skipped_and_refused() {
                 .iter()
                 .any(|p| p.path.contains("linked"))
         );
+        r.write("knowledge/linked.md", "overwrite", &ada(), "x")
+            .unwrap();
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+        assert_eq!(
+            fs::read_to_string(d.path().join("memory/knowledge/linked.md")).unwrap(),
+            "overwrite"
+        );
+        fs::remove_file(&linked_page).unwrap();
+        symlink(&outside, &linked_page).unwrap();
+        assert!(matches!(
+            r.delete("knowledge/linked.md", &ada(), "x"),
+            Err(MemoryError::InvalidPath(_))
+        ));
         assert!(matches!(
             r.write("knowledge/linked-dir/new.md", "blocked", &ada(), "x"),
             Err(MemoryError::InvalidPath(_))
@@ -602,4 +611,119 @@ fn minor_merge_commit_cannot_be_undone() {
         .trim()
         .to_owned();
     assert!(matches!(r.undo(&id, &ada()), Err(MemoryError::CannotUndo)));
+}
+
+#[cfg(unix)]
+fn symlink_file(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(source, target)
+}
+#[cfg(windows)]
+fn symlink_file(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(source, target)
+}
+#[cfg(unix)]
+fn symlink_dir(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(source, target)
+}
+#[cfg(windows)]
+fn symlink_dir(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_dir(source, target)
+}
+
+#[test]
+fn important_write_replaces_page_symlink_without_touching_outside_file() {
+    let (d, r) = setup();
+    let outside = d.path().join("outside.md");
+    fs::write(&outside, "outside secret").unwrap();
+    let page = d.path().join("memory/knowledge/link.md");
+    if symlink_file(&outside, &page).is_err() {
+        return;
+    }
+
+    r.write("knowledge/link.md", "new page", &ada(), "replace link")
+        .unwrap();
+
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "outside secret");
+    assert_eq!(fs::read_to_string(&page).unwrap(), "new page");
+    assert!(
+        !fs::symlink_metadata(&page)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn important_write_replaces_page_hard_link_without_touching_outside_file() {
+    let (d, r) = setup();
+    let outside = d.path().join("outside.md");
+    fs::write(&outside, "outside secret").unwrap();
+    let page = d.path().join("memory/knowledge/hard.md");
+    fs::hard_link(&outside, &page).unwrap();
+
+    r.write("knowledge/hard.md", "new page", &ada(), "replace hard link")
+        .unwrap();
+
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "outside secret");
+    assert_eq!(fs::read_to_string(&page).unwrap(), "new page");
+}
+
+#[test]
+fn important_list_and_reindex_reject_symlinked_memory_root_without_changing_index() {
+    let (d, r) = setup();
+    r.write("knowledge/indexed.md", "inside sentinel", &ada(), "inside")
+        .unwrap();
+    let outside = d.path().join("outside-memory");
+    fs::create_dir_all(outside.join("knowledge")).unwrap();
+    fs::write(
+        outside.join("knowledge/secret.md"),
+        "# LeakedTitle\noutside body",
+    )
+    .unwrap();
+    let root = d.path().join("memory");
+    let moved = d.path().join("memory-original");
+    fs::rename(&root, &moved).unwrap();
+    if symlink_dir(&outside, &root).is_err() {
+        fs::rename(&moved, &root).unwrap();
+        return;
+    }
+
+    assert!(matches!(r.list(None), Err(MemoryError::InvalidPath(_))));
+    assert!(matches!(r.reindex(), Err(MemoryError::InvalidPath(_))));
+    assert_eq!(r.search("sentinel", 5).unwrap().len(), 1);
+    assert!(r.search("LeakedTitle", 5).unwrap().is_empty());
+}
+
+#[test]
+fn minor_undo_of_unrepresented_commit_is_change_not_found() {
+    let (d, r) = setup();
+    let repo = d.path().join("memory");
+    let output = std::process::Command::new("git")
+        .args([
+            "-C",
+            repo.to_str().unwrap(),
+            "commit",
+            "--allow-empty",
+            "-m",
+            "empty",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let id = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["-C", repo.to_str().unwrap(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+
+    assert!(matches!(r.undo(&id, &ada()), Err(MemoryError::ChangeNotFound(found)) if found == id));
 }

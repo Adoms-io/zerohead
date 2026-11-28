@@ -15,6 +15,7 @@ use thiserror::Error;
 
 const MAX_PAGE_BYTES: usize = 256 * 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_PAGE_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Error)]
 pub enum MemoryError {
@@ -193,6 +194,7 @@ impl MemoryRepo {
 
     pub fn list(&self, folder: Option<&str>) -> Result<Vec<PageInfo>, MemoryError> {
         let _guard = self.lock()?;
+        ensure_repo_root(&self.repo)?;
         let mut pages = Vec::new();
         let folders: Vec<PathBuf> = match folder {
             Some(f) => {
@@ -227,8 +229,7 @@ impl MemoryRepo {
         validate_message(message)?;
         let _guard = self.lock()?;
         let full = self.repo.join(&path);
-        ensure_repo_root(&self.repo)?;
-        ensure_no_symlink(&self.repo, &full)?;
+        ensure_page_parent_no_symlink(&self.repo, &full)?;
         self.sync_external_locked()?;
         if git_output(&self.repo, &["show", &format!("HEAD:{path}")], None)
             .ok()
@@ -237,10 +238,7 @@ impl MemoryRepo {
         {
             return self.no_change(author, message, &path);
         }
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&full, content)?;
+        atomic_write_page(&self.repo, &path, content.as_bytes())?;
         self.commit_paths(author, message, &[path])
     }
 
@@ -304,17 +302,15 @@ impl MemoryRepo {
         if parents.split_whitespace().count() != 2 {
             return Err(MemoryError::CannotUndo);
         }
-        let original = self
-            .get_change(change_id)
-            .map_err(|_| MemoryError::CannotUndo)?;
+        let original = self.get_change(change_id)?;
         let revert = git_output(
             &self.repo,
             &["revert", "--no-edit", "--no-commit", change_id],
             Some(author),
         );
         if let Err(error) = revert {
+            let conflict = self.repo.join(".git/REVERT_HEAD").exists();
             let _ = git_run(&self.repo, &["revert", "--abort"], None);
-            let conflict = matches!(&error, MemoryError::Git(message) if message.to_ascii_lowercase().contains("conflict"));
             return if conflict {
                 Err(MemoryError::Conflict)
             } else {
@@ -476,12 +472,15 @@ impl MemoryRepo {
         validate_message(&proposal.message)?;
         self.sync_external_locked()?;
         let file = self.repo.join(&proposal_path);
-        ensure_no_symlink(&self.repo, &file)?;
-        let previous = fs::read(&file).ok();
-        if let Some(parent) = file.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&file, &proposal.content)?;
+        ensure_page_parent_no_symlink(&self.repo, &file)?;
+        let previous = git_output(
+            &self.repo,
+            &["show", &format!("HEAD:{proposal_path}")],
+            None,
+        )
+        .ok()
+        .map(|output| output.stdout);
+        atomic_write_page(&self.repo, &proposal_path, proposal.content.as_bytes())?;
         let message = format!(
             "{}\n\nApproved by {} ({})",
             proposal.message, approver.name, approver.id
@@ -494,7 +493,7 @@ impl MemoryRepo {
             Ok(change) => change,
             Err(error) => {
                 if let Some(bytes) = previous {
-                    let _ = fs::write(&file, bytes);
+                    let _ = atomic_write_page(&self.repo, &proposal_path, &bytes);
                     let _ = git_run(&self.repo, &["add", "--", &proposal_path], None);
                 } else {
                     let _ = fs::remove_file(&file);
@@ -579,24 +578,27 @@ impl MemoryRepo {
         Ok(())
     }
     fn reindex_locked(&self) -> Result<(), MemoryError> {
-        let conn = Connection::open(&self.index)?;
-        conn.execute("DELETE FROM pages", [])?;
+        ensure_repo_root(&self.repo)?;
+        let mut conn = Connection::open(&self.index)?;
+        let transaction = conn.transaction()?;
+        transaction.execute("DELETE FROM pages", [])?;
         let mut pages = Vec::new();
         for folder in ["decisions", "skills", "knowledge", "handoffs"] {
             collect_pages(&self.repo, &self.repo.join(folder), &mut pages)?;
         }
         for p in pages {
             let content = fs::read_to_string(self.repo.join(&p.path))?;
-            conn.execute(
+            transaction.execute(
                 "INSERT INTO pages(path,title,body) VALUES(?1,?2,?3)",
                 params![p.path, p.title, content],
             )?;
         }
         let head = git_text(&self.repo, &["rev-parse", "HEAD"])?;
-        conn.execute(
+        transaction.execute(
             "INSERT OR REPLACE INTO metadata(key,value) VALUES('head',?1)",
             [head.trim()],
         )?;
+        transaction.commit()?;
         Ok(())
     }
     fn commit_paths(
@@ -815,6 +817,8 @@ fn git_command(repo: &Path, args: &[&str]) -> Command {
         ])
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LC_ALL", "C")
+        .env("LANGUAGE", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", repo.join(".git/zerohead-empty-config"));
     cmd
@@ -886,6 +890,92 @@ fn ensure_no_symlink(repo: &Path, full: &Path) -> Result<(), MemoryError> {
         }
     }
     Ok(())
+}
+fn ensure_page_parent_no_symlink(repo: &Path, full: &Path) -> Result<(), MemoryError> {
+    ensure_repo_root(repo)?;
+    let relative = full
+        .strip_prefix(repo)
+        .map_err(|_| MemoryError::InvalidPath(full.display().to_string()))?;
+    let mut parent = repo.to_path_buf();
+    for component in relative.parent().into_iter().flat_map(Path::components) {
+        parent.push(component.as_os_str());
+        match fs::symlink_metadata(&parent) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(MemoryError::InvalidPath(
+                    relative.to_string_lossy().into_owned(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(MemoryError::Io(e)),
+        }
+    }
+    Ok(())
+}
+fn atomic_write_page(repo: &Path, path: &str, bytes: &[u8]) -> Result<(), MemoryError> {
+    let full = repo.join(path);
+    let parent = full
+        .parent()
+        .ok_or_else(|| MemoryError::InvalidPath(path.into()))?;
+    fs::create_dir_all(parent)?;
+    ensure_page_parent_no_symlink(repo, &full)?;
+
+    let file_name = full
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| MemoryError::InvalidPath(path.into()))?;
+    let mut temporary_path = None;
+    let mut temporary = None;
+    for _ in 0..128 {
+        let id = NEXT_PAGE_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{file_name}.zerohead-{}-{id}.tmp",
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                temporary_path = Some(candidate);
+                temporary = Some(file);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let temporary_path = temporary_path.ok_or_else(|| {
+        MemoryError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "could not create a unique page temporary file",
+        ))
+    })?;
+    let result = (|| {
+        let mut file = temporary.expect("temporary file is set with its path");
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+
+        // Recheck the containing directories and inspect the destination immediately
+        // before rename. Rename replaces a leaf symlink or hard link without following it.
+        ensure_page_parent_no_symlink(repo, &full)?;
+        match fs::symlink_metadata(&full) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                return Err(MemoryError::InvalidPath(path.into()));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        fs::rename(&temporary_path, &full)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary_path);
+    }
+    result
 }
 fn ensure_repo_root(repo: &Path) -> Result<(), MemoryError> {
     if fs::symlink_metadata(repo)?.file_type().is_symlink() {
@@ -1154,11 +1244,12 @@ mod command_tests {
             "GIT_CONFIG_NOSYSTEM",
             "GIT_CONFIG_GLOBAL",
         ] {
-            assert!(
-                envs.iter()
-                    .any(|(key, value)| *key == std::ffi::OsStr::new(required) && value.is_some()),
-                "{required}"
-            );
+            let value = envs
+                .iter()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(required))
+                .and_then(|(_, value)| *value)
+                .unwrap_or_else(|| panic!("{required} is not set"));
+            assert!(value != std::ffi::OsStr::new(""), "{required}");
         }
         let args: Vec<_> = command
             .get_args()
@@ -1175,5 +1266,18 @@ mod command_tests {
             assert!(args.iter().any(|a| a == flag), "{flag}");
         }
         assert!(args.contains(&"status".into()));
+    }
+
+    #[test]
+    fn git_command_builder_sets_c_locale() {
+        let command = git_command(Path::new("memory"), &["status"]);
+        let envs: Vec<_> = command.get_envs().collect();
+        for name in ["LC_ALL", "LANGUAGE"] {
+            let value = envs
+                .iter()
+                .find(|(key, _)| *key == std::ffi::OsStr::new(name))
+                .and_then(|(_, value)| *value);
+            assert_eq!(value, Some(std::ffi::OsStr::new("C")), "{name}");
+        }
     }
 }
