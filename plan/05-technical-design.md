@@ -260,7 +260,7 @@ Later layers add `memory_search`, `memory_read`, `memory_write`, `memory_list` a
 Pending wakeups for the same agent and task collapse into one; "no task" counts as a task of its own.
 
 - Assignment and comment wakeups are not created when the agent itself was the actor. A `system` comment wakes nobody, because it reports a failed run and waking for it would be a retry.
-- A heartbeat is due when the interval has passed since the agent last ran for any reason, or since it was created.
+- A heartbeat is due when the interval has passed since the agent's last run ended, whatever woke it, or since it was created. None is queued while the agent is running, so runs longer than the interval do not chain back to back.
 - Running by hand (`agents.run_now`) needs an active agent and, when a task is named, one assigned to that agent.
 
 **Scheduler.** Every tick: for each active agent with pending wakeups and no running run, while fewer than the concurrent-run limit are active, claim its oldest wakeup, create a run, check the task out, build the prompt, start the adapter, and pump events to the run's NDJSON log and to subscribers.

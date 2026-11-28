@@ -81,7 +81,10 @@ impl Engine {
         let now = now_ms();
         let mut agents: HashMap<AgentId, Agent> = HashMap::new();
         for agent in db.list_agents()? {
-            if heartbeat_due(&agent, db.last_run_at(&agent.id)?, now) {
+            // Never during a run: a run longer than the interval must not queue the next one.
+            if heartbeat_due(&agent, db.last_run_at(&agent.id)?, now)
+                && !db.has_active_run(&agent.id)?
+            {
                 db.add_wakeup(&agent.id, None, WakeReason::Schedule)?;
             }
             agents.insert(agent.id.clone(), agent);
@@ -408,7 +411,8 @@ fn failed(error: String) -> RunFinish {
     }
 }
 
-/// Whether an active agent's heartbeat interval has passed since it last ran (or was created).
+/// Whether an active agent's heartbeat interval has passed since its last run ended (or since it
+/// was created).
 fn heartbeat_due(agent: &Agent, last_run_at: Option<i64>, now: i64) -> bool {
     let Some(interval_s) = agent.heartbeat_interval_s else {
         return false;

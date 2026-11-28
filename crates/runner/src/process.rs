@@ -50,13 +50,26 @@ pub(crate) fn start(
     })
 }
 
-/// Kills the process tree when dropped, so a run that is abandoned midway (its task dropped at
-/// shutdown, say) leaves nothing running.
-struct Tree(Child);
+/// The agent's process tree. It is killed exactly once: when the run ends, or on drop if the
+/// run is abandoned midway (its task dropped at shutdown, say), so nothing is left running.
+struct Tree {
+    child: Child,
+    killed: bool,
+}
+
+impl Tree {
+    fn kill(&mut self) {
+        // Only once: after the process is reaped, its group ID is free for the OS to reuse.
+        if !self.killed {
+            self.killed = true;
+            platform::kill_tree(&mut self.child);
+        }
+    }
+}
 
 impl Drop for Tree {
     fn drop(&mut self) {
-        platform::kill_tree(&mut self.0);
+        self.kill();
     }
 }
 
@@ -67,24 +80,28 @@ async fn supervise(
     timeout: Duration,
     parser: Parser,
 ) {
-    let mut tree = Tree(child);
-    let child = &mut tree.0;
-    let pid = child.id().unwrap_or_default();
+    let mut tree = Tree {
+        child,
+        killed: false,
+    };
+    let pid = tree.child.id().unwrap_or_default();
     let _ = events.send(RunEvent::Started { pid }).await;
-    let stdout = tokio::spawn(read_stdout(child.stdout().take(), events.clone(), parser));
-    let stderr = tokio::spawn(read_stderr(child.stderr().take(), events.clone()));
+    let stdout = tree.child.stdout().take();
+    let stdout = tokio::spawn(read_stdout(stdout, events.clone(), parser));
+    let stderr = tree.child.stderr().take();
+    let stderr = tokio::spawn(read_stderr(stderr, events.clone()));
 
     let ended = tokio::select! {
-        status = platform::wait(child) => Ended::Exited(status),
+        status = platform::wait(&mut tree.child) => Ended::Exited(status),
         () = cancel.cancelled() => Ended::Cancelled,
         // nobody is listening any more
         () = events.closed() => Ended::Cancelled,
         () = tokio::time::sleep(timeout) => Ended::TimedOut,
     };
     // Always, so nothing the agent started outlives the run.
-    platform::kill_tree(child);
+    tree.kill();
     if !matches!(ended, Ended::Exited(_)) {
-        let _ = platform::wait(child).await;
+        let _ = platform::wait(&mut tree.child).await;
     }
     let parser = drain(stdout).await.unwrap_or_default();
     let last_stderr = drain(stderr).await.flatten();

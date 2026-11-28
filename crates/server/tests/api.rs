@@ -7,6 +7,8 @@ use std::time::Duration;
 use common::{Client, HoldingAdapter, TestServer, get, next_run, post, post_text};
 use serde_json::{Value, json};
 use zerohead_core::rpc::METHODS;
+use zerohead_core::{Actor, AdapterKind, TaskKind, TaskPriority, TaskStatus, WakeReason};
+use zerohead_store::{NewAgent, NewTask, Store};
 
 /// A company plus a socket that is logged in and subscribed to it.
 async fn company(server: &TestServer) -> (Client, String) {
@@ -991,5 +993,106 @@ async fn the_activity_log_lists_what_happened_newest_first() {
         names(&latest, "action"),
         ["comment.created", "task.created"]
     );
+    server.stop().await;
+}
+
+// Restart
+
+#[tokio::test]
+async fn a_starting_server_fails_the_runs_the_last_one_left_behind() {
+    // What a server that died mid-run leaves in its data directory: a running run that holds
+    // its task, and a wakeup that had not been picked up yet.
+    let home = tempfile::tempdir().unwrap();
+    let (company_id, run_id, task_id, waiting_id) = {
+        let store = Store::open(home.path()).unwrap();
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let agent = db
+            .create_agent(NewAgent {
+                name: "Ada".into(),
+                title: "Engineer".into(),
+                reports_to: None,
+                adapter: AdapterKind::ClaudeCode,
+                adapter_config: json!({}),
+                heartbeat_interval_s: None,
+                instructions: String::new(),
+            })
+            .unwrap();
+        let new_task = |title: &str| NewTask {
+            title: title.into(),
+            description: String::new(),
+            status: TaskStatus::InProgress,
+            kind: TaskKind::Work,
+            priority: TaskPriority::Medium,
+            project_id: None,
+            assignee_agent_id: Some(agent.id.clone()),
+            parent_task_id: None,
+            created_by: Actor::User,
+            blocked_by: Vec::new(),
+        };
+        let task = db.create_task(new_task("Was running")).unwrap();
+        let waiting = db.create_task(new_task("Was waiting")).unwrap();
+        db.add_wakeup(&agent.id, Some(&task.id), WakeReason::Assignment)
+            .unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        db.mark_run_running(&run.id).unwrap();
+        db.add_wakeup(&agent.id, Some(&waiting.id), WakeReason::Assignment)
+            .unwrap();
+        (
+            company.id.to_string(),
+            run.id.to_string(),
+            task.id.to_string(),
+            waiting.id.to_string(),
+        )
+    };
+
+    // The next server starts on that directory.
+    let mut specs = None;
+    let data = home.path().to_owned();
+    let server = TestServer::start_with(|config| {
+        config.home = data;
+        specs = Some(HoldingAdapter::install(config));
+    })
+    .await;
+    let mut client = server.client().await;
+
+    let run = client
+        .ok(
+            "runs.get",
+            json!({"company_id": company_id, "run_id": run_id}),
+        )
+        .await["run"]
+        .clone();
+    assert_eq!(
+        (&run["status"], &run["error"]),
+        (&json!("failed"), &json!("orphaned"))
+    );
+    assert!(run["finished_at"].is_number());
+    let by_task = json!({"company_id": company_id, "task_id": task_id});
+    let task = client.ok("tasks.get", by_task.clone()).await["task"].clone();
+    assert_eq!(
+        task["checkout_run_id"],
+        Value::Null,
+        "the dead run's checkout is released"
+    );
+    let comments = client.ok("tasks.comments", by_task).await["comments"].clone();
+    assert_eq!(comments.as_array().unwrap().len(), 1);
+    assert_eq!(comments[0]["author"], "system");
+    assert!(comments[0]["body"].as_str().unwrap().contains("orphaned"));
+
+    // The wakeup that was still pending survived the restart and runs now. The orphaned task
+    // is not picked up again.
+    let resumed = next_run(specs.as_mut().unwrap()).await;
+    assert!(
+        resumed.prompt.contains(&format!("Task ID: {waiting_id}")),
+        "{}",
+        resumed.prompt
+    );
+    let runs = client
+        .ok("runs.list", json!({"company_id": company_id}))
+        .await["runs"]
+        .clone();
+    assert_eq!(runs.as_array().unwrap().len(), 2);
     server.stop().await;
 }

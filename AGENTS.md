@@ -70,7 +70,7 @@ company memory, the other agents and the connectors are planned.
   in a sidecar), Pi (SDK or RPC mode), and HTTP/script agents.
 - **First connectors:** GitHub, a generic MCP gateway, Slack, Google Workspace.
 - **API types:** Rust types are the source of truth; the web app's TypeScript
-  types are generated from them (e.g. ts-rs or specta).
+  types are generated from them with ts-rs.
 - **Still open:** paid tiers and domain names. See `plan/03`.
 
 ## Commands

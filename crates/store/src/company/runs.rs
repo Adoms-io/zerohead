@@ -208,10 +208,10 @@ impl CompanyDb {
         )?)
     }
 
-    /// When the agent's newest run was created.
+    /// When the agent last ran: the end of its latest run, or the start of one still going.
     pub fn last_run_at(&self, agent_id: &AgentId) -> Result<Option<i64>> {
         Ok(self.conn().query_row(
-            "SELECT MAX(created_at) FROM runs WHERE agent_id = ?1",
+            "SELECT MAX(COALESCE(finished_at, created_at)) FROM runs WHERE agent_id = ?1",
             [agent_id.as_str()],
             |row| row.get(0),
         )?)
@@ -464,7 +464,18 @@ mod tests {
         assert_eq!(db.list_runs(&by_agent, 10).unwrap().len(), 2);
         assert_eq!(db.count_runs_since(&agent.id, 0).unwrap(), 2);
         assert_eq!(db.count_runs_since(&agent.id, now_ms() + 1000).unwrap(), 0);
-        assert!(db.last_run_at(&agent.id).unwrap().is_some());
+        let newest = &db.list_runs(&by_agent, 1).unwrap()[0];
+        assert_eq!(
+            db.last_run_at(&agent.id).unwrap(),
+            newest.finished_at,
+            "when it ended"
+        );
+
+        // A run that is still going counts from its start.
+        db.add_wakeup(&other.id, None, WakeReason::Manual).unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let going = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        assert_eq!(db.last_run_at(&other.id).unwrap(), Some(going.created_at));
     }
 
     #[test]

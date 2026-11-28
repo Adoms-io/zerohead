@@ -867,6 +867,37 @@ async fn a_heartbeat_wakes_an_agent_once_its_interval_has_passed() {
 }
 
 #[tokio::test]
+async fn heartbeats_wait_for_the_run_to_end_and_count_from_there() {
+    let h = harness(Mode::Hold);
+    let agent = h.agent_with("Steady", |new| new.heartbeat_interval_s = Some(2));
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    h.engine.tick().await.unwrap();
+    assert_eq!(h.runs().len(), 1);
+
+    // The run has now been going for longer than the interval.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    h.engine.tick().await.unwrap();
+    assert!(
+        h.pending().is_empty(),
+        "no heartbeat is queued behind a run that is still going"
+    );
+
+    // When it ends, the next heartbeat is a full interval away, not immediate.
+    let run_id = h.runs()[0].id.clone();
+    h.engine.cancel_run(&h.company.id, &run_id).unwrap();
+    tokio::time::timeout(PATIENCE, h.engine.idle())
+        .await
+        .unwrap();
+    h.run_once().await;
+    assert_eq!(
+        h.runs().len(),
+        1,
+        "runs longer than the interval do not chain back to back"
+    );
+    assert!(!h.db.has_active_run(&agent.id).unwrap());
+}
+
+#[tokio::test]
 async fn running_by_hand_needs_an_active_agent_and_one_of_its_tasks() {
     let h = harness(Mode::Succeed);
     let (ada, bob) = (h.agent("Ada"), h.agent("Bob"));
