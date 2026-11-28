@@ -4,7 +4,7 @@
 
 mod claude_code;
 pub mod claude_stream;
-mod platform;
+pub mod platform;
 mod process;
 
 use std::path::PathBuf;

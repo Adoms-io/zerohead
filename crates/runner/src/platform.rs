@@ -1,5 +1,6 @@
-//! The OS differences: starting a process as the root of its own tree, and killing that tree.
-//! Process groups on macOS and Linux, a Job Object on Windows, both through `process-wrap`.
+//! The OS differences: starting a process as the root of its own tree and killing that tree
+//! (process groups on macOS and Linux, a Job Object on Windows, both through `process-wrap`),
+//! and the signals that ask zerohead itself to stop.
 
 use std::io;
 use std::process::ExitStatus;
@@ -30,4 +31,22 @@ pub(crate) fn kill_tree(child: &mut Child) {
 /// Waits for the process itself, not for the processes it started.
 pub(crate) async fn wait(child: &mut Child) -> io::Result<ExitStatus> {
     child.inner_mut().wait().await
+}
+
+/// Completes when zerohead is asked to stop: Ctrl-C on every OS, and also SIGTERM on macOS and
+/// Linux, which is what service managers send.
+pub async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            },
+            Err(_) => drop(tokio::signal::ctrl_c().await),
+        }
+    }
+    #[cfg(not(unix))]
+    drop(tokio::signal::ctrl_c().await);
 }

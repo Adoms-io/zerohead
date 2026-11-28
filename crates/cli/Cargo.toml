@@ -5,8 +5,23 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+description = "A control plane for autonomous AI companies"
 
 [lints]
 workspace = true
 
 [dependencies]
+zerohead-engine.workspace = true
+zerohead-runner.workspace = true
+zerohead-server.workspace = true
+zerohead-store.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+dirs.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
