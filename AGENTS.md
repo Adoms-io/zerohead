@@ -29,8 +29,9 @@ day one, and its main edge is living company memory (see `plan/02` §4).
 
 ## Status
 
-**Phase 0: planning.** No code yet. The repo holds only specs and plans.
-Next: milestone 1 of the first build in `plan/04-first-build.md`.
+**Phase 1: building. Foundation layer exists.** The Rust workspace runs the
+core loop end to end against a fake agent. Next: the rest of the first build in
+`plan/04-first-build.md`; `plan/06-build-log.md` tracks each layer.
 
 ## Repo layout
 
@@ -44,8 +45,15 @@ Next: milestone 1 of the first build in `plan/04-first-build.md`.
 | `plan/04-first-build.md` | Scope and order of the first build, per-company storage, company memory, budgets, and how each agent is driven |
 | `plan/05-technical-design.md` | The contract code is built against: layout, conventions, client protocol, schema, adapter interface, engine rules |
 | `plan/06-build-log.md` | Status of each layer, decisions made during the build, and what isn't verified live |
+| `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `engine`, `server`, `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
+| `web/src/api/generated/` | TypeScript types generated from `crates/core`. Never edit by hand |
+| `.cargo/config.toml` | Where and how the TypeScript types are generated |
+| `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux |
 
-## Planned stack (not yet built)
+## Stack
+
+Built so far: the Rust server (`crates/`). The web UI, the Connect service,
+company memory, the other agents and the connectors are planned.
 
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,
   running as a per-user background service. No WSL requirement.
@@ -65,7 +73,26 @@ Next: milestone 1 of the first build in `plan/04-first-build.md`.
   types are generated from them (e.g. ts-rs or specta).
 - **Still open:** paid tiers and domain names. See `plan/03`.
 
-Replace this section with real commands once code lands.
+## Commands
+
+Needs stable Rust 1.89 or newer. Run from the repo root.
+
+| Do | Command |
+|---|---|
+| Build | `cargo build --workspace` |
+| Test | `cargo test --workspace` (one crate: `cargo test -p zerohead-server`) |
+| Lint | `cargo clippy --workspace --all-targets -- -D warnings` |
+| Format | `cargo fmt --all` (CI runs `cargo fmt --all --check`) |
+| Regenerate TypeScript types | `cargo test -p zerohead-core`, then commit `web/src/api/generated/` |
+| Run the server | `cargo run -p zerohead -- serve` (settings: `plan/05` §2) |
+| Pair a device | `cargo run -p zerohead -- pair` |
+| Is it running? | `cargo run -p zerohead -- status` |
+
+- The end-to-end gate is `crates/server/tests/e2e.rs`. Every change must keep it green.
+- Tests never run a real agent CLI. They use `zerohead-fake-agent`
+  (`crates/fake-agent`), found through `zerohead_fake_agent::binary_path()`.
+- Changing a type in `crates/core` changes the generated TypeScript. CI fails if
+  the committed files are stale.
 
 ## Rules
 

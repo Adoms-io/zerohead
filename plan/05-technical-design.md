@@ -9,7 +9,7 @@ If you need to deviate, change this file in the same commit and say why in `plan
 ```text
 Cargo.toml          workspace, members = ["crates/*"]
 crates/
-  core/             zerohead-core        domain types, IDs, errors, RPC and event types. No IO.
+  core/             zerohead-core        domain types, IDs, errors, RPC and event types, the run event stream. No IO.
   store/            zerohead-store       SQLite: install database, per-company databases, migrations, queries
   runner/           zerohead-runner      process spawning, platform module, agent adapters, run event stream
   memory/           zerohead-memory      company memory: Markdown in git, search index, change feed, undo
@@ -17,13 +17,13 @@ crates/
   server/           zerohead-server      HTTP + WebSocket API, agent tool endpoint (MCP), pairing, static web app
   link/             zerohead-link        zerohead Connect client: relay socket and end-to-end encryption
   cli/              zerohead             the binary: serve, pair, status, connect
-  fake-agent/       zerohead-fake-agent  test-only fake agent CLI
+  fake-agent/       zerohead-fake-agent  test-only fake agent CLI, and a library that finds its built binary
 web/                React PWA (pnpm)
 connect/            Connect service: accounts and relay (TypeScript, Cloudflare Workers)
 sidecar/            TypeScript sidecar for SDK-only agents (Cursor)
 ```
 
-Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `runner`, `memory` and `link` depend on nothing in the workspace except, optionally, `core`. `engine` uses `store`, `runner` and `memory`.
+Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `runner`, `memory` and `link` depend on nothing in the workspace except, optionally, `core`. `engine` uses `store`, `runner` and `memory`. `fake-agent` depends on nothing in the workspace and is only a dev-dependency.
 
 ## 2. Conventions
 
@@ -40,14 +40,16 @@ Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `r
 | Paths | Never built by string concatenation. Use `Path`/`PathBuf`. |
 | Dependencies | Permissive licences only (MIT, Apache-2.0, BSD, ISC, Zlib). |
 | Naming | The product is `zerohead`. No Paperclip names anywhere. |
-| TypeScript types | Generated from `core` with `ts-rs` into `web/src/api/generated/`, and committed. CI fails if they are stale. |
+| TypeScript types | Generated from `core` with `ts-rs` into `web/src/api/generated/` by `cargo test -p zerohead-core`, and committed. `i64` and `u64` become `number`. CI fails if they are stale. `.cargo/config.toml` holds the settings. |
+| Secrets | Device tokens and pairing codes are made in `store` and stored only as SHA-256 hashes. A run's tool token lives in memory only. |
 | Web | pnpm, React 19, Vite, Tailwind v4, TypeScript strict, vitest. |
 
 ### Tests
 
 - Unit tests sit next to the code; integration tests in `crates/<name>/tests/`.
 - The end-to-end gate is `crates/server/tests/e2e.rs`: start the server on a random port with a temp data directory, pair a device, create a company, an agent and a task, let a heartbeat run the fake agent, read the streamed run log, and see the task finish. Every layer of the stack must keep it green.
-- **No test may run a real agent CLI or touch the network.** Tests use `zerohead-fake-agent`.
+- **No test may run a real agent CLI or touch the network.** Tests use `zerohead-fake-agent`. A test in any crate gets the binary's path from `zerohead_fake_agent::binary_path()`, which asks cargo to build it and reads the path from cargo's own output, so `cargo test -p <one crate>` works alone. Cargo only tells a package's own tests where its binaries are, hence the library.
+- `ZEROHEAD_FAKE_SCENARIO` picks what the fake agent does: `text_only`, `complete_task`, `fail` or `hang`.
 - No test or dev script may leave a server or agent process running.
 
 ### Configuration
@@ -59,6 +61,9 @@ Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `r
 | Port | `ZEROHEAD_PORT` | `4747` |
 | Scheduler tick | `ZEROHEAD_TICK_MS` | `2000` |
 | Concurrent runs | `ZEROHEAD_MAX_RUNS` | `2` |
+| Built web app | `ZEROHEAD_WEB_DIR` | `web/dist` under the working directory |
+
+Each setting is also a flag of `zerohead` (`--home`, `--bind`, `--port`, and for `serve` `--tick-ms`, `--max-runs`, `--web-dir`).
 
 Data directory layout:
 
@@ -70,6 +75,7 @@ Data directory layout:
     memory/                 git repo of Markdown pages
     memory-index.sqlite     search index, rebuilt from memory/
     runs/<run-id>.ndjson    one run's event log
+    agents/<agent-id>/      where the agent runs when its task has no project
 ```
 
 ## 3. Client protocol
@@ -83,10 +89,14 @@ failure    {"id":"7","ok":false,"error":{"code":"not_found","message":"…"}}
 event      {"event":"task.updated","company_id":"…","seq":42,"data":{…}}
 ```
 
-- The first request must be `auth.login {token}`. Anything else first fails with `unauthenticated`.
-- Methods are `noun.verb`. Each has a params struct and a result struct in `core::rpc`.
-- Events arrive after `events.subscribe {company_id}`. `seq` increases per connection.
+- `id` is a string. `params` may be left out when a method takes none.
+- The first request must be `auth.login {token}`. Anything else first fails with `unauthenticated`. A second `auth.login` on the same connection is `invalid`.
+- Methods are `noun.verb`. Each has a params struct and a result struct in `core::rpc`. The generated `Methods` type maps every method name to its params and result, so the web app can type its client from the name.
+- Events arrive after `events.subscribe {company_id}`. `seq` increases by one per event on a connection. `company.created` and `company.updated` go to every logged-in connection, because nobody can be subscribed to a company that does not exist yet.
+- `data` is an object named after what changed: `{company}`, `{project}`, `{agent}`, `{task}`, `{comment}`, `{run}`, and for `run.event` `{run_id, entry}` where `entry` is one line of the run's log (`{seq, at, event}`).
+- A connection that falls too far behind to receive every event is closed, so the client reconnects and reloads.
 - Error codes: `unauthenticated`, `forbidden`, `not_found`, `invalid`, `conflict`, `budget_exceeded`, `internal`.
+- Lists that take `limit` return the newest 50 by default and at most 500.
 
 Plain HTTP is only for what a WebSocket can't do:
 
@@ -97,11 +107,16 @@ Plain HTTP is only for what a WebSocket can't do:
 | `POST /mcp` | Tool endpoint for running agents (section 6) |
 | `GET /*` | The web app |
 
+A failed HTTP request answers `{"error":{"code":"…","message":"…"}}` with the matching status (400 `invalid`, 401 `unauthenticated`, 404 `not_found`, …).
+
+The web app is served from `ZEROHEAD_WEB_DIR` when that folder has an `index.html`, with `index.html` for paths that are not files, so the app's own routes such as `/pair` work. Otherwise a small built-in placeholder page is served. Building the app into the binary, which `plan/03` wants in the end, is left to the layer that builds the app.
+
 ### Pairing
 
-- `zerohead pair` (and first start) prints a one-time code, valid for 10 minutes, and a URL `http://localhost:<port>/pair#code=<code>`.
-- The app posts the code to `/api/pair` and stores the returned device token. The server stores only a SHA-256 hash of the token.
-- Devices can be listed and revoked.
+- `zerohead pair` (and first start, while no device is paired) prints a one-time code, valid for 10 minutes, and a URL `http://localhost:<port>/pair#code=<code>`. A code looks like `K7QF-2MXW`; case, spaces and the dash don't matter when typing it.
+- The app posts the code to `/api/pair` and stores the returned device token. The server stores only a SHA-256 hash of the token, and of the code.
+- `zerohead pair` writes the code straight into `instance.sqlite`, so it works whether or not the server is running.
+- Devices can be listed and revoked. Revoking deletes the device and closes its open connections.
 
 ### Methods in the core loop
 
@@ -125,13 +140,22 @@ Enums:
 |---|---|
 | `TaskStatus` | `backlog`, `todo`, `in_progress`, `in_review`, `blocked`, `done`, `cancelled` |
 | `TaskKind` | `work`, `chat`, `routine_run` |
+| `TaskPriority` | `low`, `medium`, `high`, `urgent` |
 | `RunStatus` | `queued`, `running`, `succeeded`, `failed`, `cancelled`, `timed_out` |
 | `AdapterKind` | `claude_code`, `codex`, `opencode`, `cursor`, `pi`, `http`, `process` |
 | `AgentStatus` | `active`, `paused` |
 | `WakeReason` | `assignment`, `comment`, `schedule`, `manual`, `approval` |
+| `WakeupStatus` | `pending`, `claimed`, `done` |
 | `Actor` | `user`, `system`, or `agent:<agent id>` |
 
-Install database (`instance.sqlite`): `companies`, `devices`, `pairing_codes`, `settings`.
+Install database (`instance.sqlite`):
+
+| Table | Key columns |
+|---|---|
+| `companies` | `id`, `name` |
+| `devices` | `id`, `name`, `token_hash`, `last_seen_at` |
+| `pairing_codes` | `code_hash`, `expires_at`, `used_at` |
+| `settings` | `key`, `value` |
 
 Company database (`company.sqlite`), one per company, so no table has a company ID column:
 
@@ -146,7 +170,13 @@ Company database (`company.sqlite`), one per company, so no table has a company 
 | `runs` | `id`, `agent_id`, `task_id` (or null), `status`, `started_at`, `finished_at`, `exit_code`, `error`, `session_id`, `result_text`, `input_tokens`, `output_tokens`, `cost_e7` |
 | `activity` | `id`, `actor`, `action`, `entity_type`, `entity_id`, `details` (JSON) |
 
-Every table also has `created_at`, and `updated_at` where rows change. Agents form a strict tree through `reports_to`. Migrations are numbered SQL files applied in order, tracked with `PRAGMA user_version`. Later layers add tables with new migrations; nobody edits a migration that has shipped in an earlier layer.
+Every table also has `created_at`, and `updated_at` where rows change. Agents form a strict tree through `reports_to`: an agent cannot report to itself or to anyone below it. A task cannot be its own parent or ancestor, or block itself.
+
+- `tasks.status_version` goes up by one each time the status changes.
+- The API's `Task` carries its blockers as `blocked_by` (task IDs).
+- A company's database is only opened for an ID listed in `companies`, so no path is ever built from an ID a client made up. The same goes for run logs and `runs`.
+- A unique index on pending `wakeups` by agent and task is what collapses duplicates.
+- Migrations live in `crates/store/migrations/{instance,company}/NNNN_name.sql`. Migrations are numbered SQL files applied in order, tracked with `PRAGMA user_version`. Later layers add tables with new migrations; nobody edits a migration that has shipped in an earlier layer.
 
 ## 5. Agent adapters (`runner`)
 
@@ -192,23 +222,28 @@ pub struct RunHandle {
 }
 ```
 
+- `RunEvent` and `RunOutcome` are defined in `core` and re-exported by `runner`, so the run log, the `run.event` payload and the TypeScript types are one type. `runner` also has `McpEndpoint { url, token }`, `CancelHandle`, `RunnerError`, and `adapter(kind)`, which returns the adapter or a "not supported yet" error.
+- The `claude_code` adapter runs `<command> -p <prompt> --output-format stream-json --verbose`, plus `--mcp-config <json>` for the tool endpoint, `--append-system-prompt`, `--resume` and `--model` when set, then `config.args`. Its `config` keys are `command` (default `claude`), `model`, `args` and `env`. The stream parser is `runner::claude_stream`.
 - Every adapter accepts a `command` override in `config`. Tests point the `claude_code` adapter at `zerohead-fake-agent`, which speaks Claude Code's stream format, so the real parser is exercised without a real agent.
 - `runner::platform` owns the OS differences: killing a process tree (Job Objects on Windows, process groups elsewhere), and finding a shell (Git Bash if installed, otherwise PowerShell, on Windows). Prefer the `process-wrap` crate over hand-written code.
-- A timeout or cancel kills the whole tree and still ends the stream with `Finished`.
+- A timeout or cancel kills the whole tree and still ends the stream with `Finished`. When the agent exits on its own, whatever it left running is killed too, and so is the tree of a run whose stream is dropped.
+- `runner::platform` also has `stop_signal()`: Ctrl-C everywhere and SIGTERM on macOS and Linux. Finding a shell is not built yet, because nothing needs one.
 - `crates/runner/ADAPTER-NOTES.md` and `crates/runner/tests/fixtures/` hold the real CLI flags and captured output the parsers are written against.
 
 ## 6. Agent tools (`/mcp`)
 
 Running agents reach zerohead through one MCP endpoint, `POST /mcp`, with a bearer token minted for that run and valid only while it runs. Agents never get the device token.
 
-Core-loop tools: `task_get`, `task_list_mine`, `task_comment`, `task_set_status`, `task_create`.
+The endpoint is a small hand-written handler, not the `rmcp` crate: it keeps no session and answers each JSON-RPC 2.0 request (`initialize`, `ping`, `tools/list`, `tools/call`) with one JSON body, and a notification with 202 and no body. It speaks protocol revisions `2025-06-18`, `2025-03-26` and `2024-11-05`. A missing, unknown or expired token is HTTP 401. A tool call that breaks a rule is a normal result with `isError: true`; JSON-RPC errors are kept for protocol faults such as an unknown method or tool.
+
+Core-loop tools: `task_get {task_id}`, `task_list_mine {status?}` (open tasks unless a status is given), `task_comment {task_id, body}`, `task_set_status {task_id, status}`, `task_create {title, description?, assignee_agent_id?, parent_task_id?, priority?}`.
 
 Rules the server enforces, because model output is an untrusted claim:
 
-- An agent may read and change only tasks assigned to itself or to agents below it in the tree.
-- `task_create` may assign only to itself or a direct report.
-- `task_set_status` to `done` fails while the task has open blockers.
-- Every tool call is written to `activity` with the run's ID.
+- An agent may read and change only tasks assigned to itself or to agents below it in the tree. An unassigned task is nobody's.
+- `task_create` may assign only to itself (the default) or a direct report. A parent task must be one the agent may reach.
+- `task_set_status` to `done` fails while the task has open blockers. This binds agents only: the user may close a blocked task with `tasks.update`.
+- Every tool call is written to `activity` with the run's ID, refused calls included: action `tool.<name>`, actor `agent:<id>`, details `{run_id, ok, error}`.
 
 Later layers add `memory_search`, `memory_read`, `memory_write`, `memory_list` and `approval_request`.
 
@@ -222,20 +257,31 @@ Later layers add `memory_search`, `memory_read`, `memory_write`, `memory_list` a
 - its heartbeat interval elapses (`schedule`);
 - an approval it was waiting on is decided (`approval`).
 
-Pending wakeups for the same agent and task collapse into one.
+Pending wakeups for the same agent and task collapse into one; "no task" counts as a task of its own.
 
-**Scheduler.** Every tick: for each active agent with pending wakeups and no running run, while fewer than the concurrent-run limit are active, claim its wakeups, create a run, check the task out, build the prompt, start the adapter, and pump events to the run's NDJSON log and to subscribers.
+- Assignment and comment wakeups are not created when the agent itself was the actor. A `system` comment wakes nobody, because it reports a failed run and waking for it would be a retry.
+- A heartbeat is due when the interval has passed since the agent last ran for any reason, or since it was created.
+- Running by hand (`agents.run_now`) needs an active agent and, when a task is named, one assigned to that agent.
 
-**Checkout.** A task is checked out with one atomic update that succeeds only if `checkout_run_id` is null. The checkout is released when the run finishes, whatever the outcome.
+**Scheduler.** Every tick: for each active agent with pending wakeups and no running run, while fewer than the concurrent-run limit are active, claim its oldest wakeup, create a run, check the task out, build the prompt, start the adapter, and pump events to the run's NDJSON log and to subscribers.
+
+- One run per wakeup: a run has one task (or none), so an agent's other wakeups wait for its next run. An agent given 13 tasks at once therefore hits the hourly limit below.
+- A wakeup whose task has since been given to another agent is dropped.
+- A paused agent keeps its pending wakeups until it is resumed.
+- The run works in its task's project folder, or in `agents/<agent-id>/` when the task has no project. A project folder that does not exist fails the run.
+
+**Checkout.** A task is checked out with one atomic update that succeeds only if `checkout_run_id` is null. The checkout is released when the run finishes, whatever the outcome. While another run holds the task, the wakeup stays pending and is tried again on later ticks. Checking out and releasing each send `task.updated`.
 
 **Runaway protection.** These rules exist so a bug can never burn a user's subscription overnight:
 
 - A finished run never wakes its own agent. An agent's own comments and status changes create no wakeup for itself.
-- A failed run is not retried automatically. It leaves a `system` comment on the task.
-- Each agent may start at most 12 runs per hour. Past that the agent is paused and the pause is written to `activity`.
+- A failed run is not retried automatically. It leaves a `system` comment on the task. So does a timed-out run. A cancelled run leaves none. A run that cannot start (unsupported adapter, missing command or folder) is a failed run.
+- Each agent may start at most 12 runs per hour. Past that the agent is paused and the pause is written to `activity` (`agent.paused`, reason `run_cap`).
 - A run is killed after 30 minutes by default (`timed_out`).
 
-**Restart recovery.** On start, runs still marked `queued` or `running` become `failed` with error `orphaned`, their checkouts are released, and pending wakeups are kept.
+**Restart recovery.** On start, runs still marked `queued` or `running` become `failed` with error `orphaned`, their checkouts are released, and pending wakeups are kept. The orphaned runs' own wakeups are marked done and their tasks get the `system` comment of a failed run.
+
+**Run token.** Each run gets a random token for the tool endpoint. It works from before the agent starts until the moment the run finishes.
 
 **Prompt.** Built from the agent's title and instructions, the task (title, description, recent comments, blockers), and how to use the tools. Later layers add the memory summary.
 
