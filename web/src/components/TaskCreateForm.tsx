@@ -1,0 +1,264 @@
+import { useState } from "react";
+import type { FormEvent } from "react";
+import type {
+  Agent,
+  AgentId,
+  CompanyId,
+  Project,
+  ProjectId,
+  Task,
+  TaskId,
+  TaskKind,
+  TaskPriority,
+  TaskStatus,
+  TasksCreateParams,
+} from "../api/types";
+import {
+  TASK_KIND_LABELS,
+  TASK_PRIORITY_LABELS,
+  TASK_STATUS_LABELS,
+  TASK_STATUS_ORDER,
+} from "../lib/format";
+import { Button, Field, Input, Select, Textarea } from "./ui";
+
+export interface TaskCreateFormProps {
+  companyId: CompanyId;
+  agents: Agent[];
+  projects: Project[];
+  tasks: Task[];
+  defaultParentTaskId?: TaskId;
+  defaultAssigneeId?: AgentId;
+  submitting?: boolean;
+  onSubmit: (params: TasksCreateParams) => Promise<void> | void;
+  onCancel?: () => void;
+}
+
+export function TaskCreateForm({
+  companyId,
+  agents,
+  projects,
+  tasks,
+  defaultParentTaskId,
+  defaultAssigneeId,
+  submitting = false,
+  onSubmit,
+  onCancel,
+}: TaskCreateFormProps) {
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [status, setStatus] = useState<TaskStatus>("todo");
+  const [priority, setPriority] = useState<TaskPriority>("medium");
+  const [kind, setKind] = useState<TaskKind>("work");
+  const [assigneeId, setAssigneeId] = useState<string>(defaultAssigneeId ?? "");
+  const [projectId, setProjectId] = useState<string>("");
+  const [parentTaskId, setParentTaskId] = useState<string>(
+    defaultParentTaskId ?? "",
+  );
+  const [blockedBy, setBlockedBy] = useState<TaskId[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  function toggleBlocker(id: TaskId) {
+    setBlockedBy((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  }
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    const trimmed = title.trim();
+    if (!trimmed) {
+      setError("Title is required.");
+      return;
+    }
+    setError(null);
+    const params: TasksCreateParams = {
+      company_id: companyId,
+      title: trimmed,
+      status,
+      priority,
+      kind,
+      ...(description.trim() ? { description } : {}),
+      ...(assigneeId ? { assignee_agent_id: assigneeId as AgentId } : {}),
+      ...(projectId ? { project_id: projectId as ProjectId } : {}),
+      ...(parentTaskId ? { parent_task_id: parentTaskId as TaskId } : {}),
+      ...(blockedBy.length > 0 ? { blocked_by: blockedBy } : {}),
+    };
+
+    try {
+      await onSubmit(params);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not create task.");
+    }
+  }
+
+  return (
+    <form onSubmit={handleSubmit} className="space-y-4">
+      <Field label="Title" htmlFor="task-create-title" error={error}>
+        <Input
+          id="task-create-title"
+          placeholder="Implement API health check"
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          disabled={submitting}
+          autoFocus
+        />
+      </Field>
+
+      <Field label="Description" htmlFor="task-create-description">
+        <Textarea
+          id="task-create-description"
+          rows={3}
+          placeholder="Context, acceptance criteria, links…"
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          disabled={submitting}
+        />
+      </Field>
+
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        <Field label="Status" htmlFor="task-create-status">
+          <Select
+            id="task-create-status"
+            value={status}
+            onChange={(e) => setStatus(e.target.value as TaskStatus)}
+            disabled={submitting}
+          >
+            {TASK_STATUS_ORDER.map((s) => (
+              <option key={s} value={s}>
+                {TASK_STATUS_LABELS[s]}
+              </option>
+            ))}
+          </Select>
+        </Field>
+
+        <Field label="Priority" htmlFor="task-create-priority">
+          <Select
+            id="task-create-priority"
+            value={priority}
+            onChange={(e) => setPriority(e.target.value as TaskPriority)}
+            disabled={submitting}
+          >
+            {(["urgent", "high", "medium", "low"] as TaskPriority[]).map((p) => (
+              <option key={p} value={p}>
+                {TASK_PRIORITY_LABELS[p]}
+              </option>
+            ))}
+          </Select>
+        </Field>
+
+        <Field label="Kind" htmlFor="task-create-kind">
+          <Select
+            id="task-create-kind"
+            value={kind}
+            onChange={(e) => setKind(e.target.value as TaskKind)}
+            disabled={submitting}
+          >
+            {(["work", "chat", "routine_run"] as TaskKind[]).map((k) => (
+              <option key={k} value={k}>
+                {TASK_KIND_LABELS[k]}
+              </option>
+            ))}
+          </Select>
+        </Field>
+      </div>
+
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <Field
+          label="Assignee"
+          htmlFor="task-create-assignee"
+          hint="Assigning an active agent wakes it up."
+        >
+          <Select
+            id="task-create-assignee"
+            value={assigneeId}
+            onChange={(e) => setAssigneeId(e.target.value)}
+            disabled={submitting}
+          >
+            <option value="">Unassigned</option>
+            {agents.map((agent) => (
+              <option key={agent.id} value={agent.id}>
+                {agent.name} — {agent.title}
+                {agent.status === "paused" ? " (paused)" : ""}
+              </option>
+            ))}
+          </Select>
+        </Field>
+
+        <Field label="Project" htmlFor="task-create-project">
+          <Select
+            id="task-create-project"
+            value={projectId}
+            onChange={(e) => setProjectId(e.target.value)}
+            disabled={submitting}
+          >
+            <option value="">No project</option>
+            {projects.map((project) => (
+              <option key={project.id} value={project.id}>
+                {project.name}
+              </option>
+            ))}
+          </Select>
+        </Field>
+      </div>
+
+      {tasks.length > 0 ? (
+        <>
+          <Field label="Parent task" htmlFor="task-create-parent">
+            <Select
+              id="task-create-parent"
+              value={parentTaskId}
+              onChange={(e) => setParentTaskId(e.target.value)}
+              disabled={submitting}
+            >
+              <option value="">None</option>
+              {tasks.map((t) => (
+                <option key={t.id} value={t.id}>
+                  #{t.number} {t.title}
+                </option>
+              ))}
+            </Select>
+          </Field>
+
+          <fieldset className="space-y-1.5">
+            <legend className="text-sm font-medium text-[var(--text)]">
+              Blocked by
+            </legend>
+            <div className="max-h-36 space-y-1 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg)] p-2">
+              {tasks.map((t) => {
+                const checked = blockedBy.includes(t.id);
+                return (
+                  <label
+                    key={t.id}
+                    className="flex items-center gap-2 rounded px-1.5 py-1 text-sm text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleBlocker(t.id)}
+                      className="h-4 w-4 rounded accent-[var(--accent)]"
+                    />
+                    <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
+                      #{t.number}
+                    </span>
+                    <span className="truncate">{t.title}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </fieldset>
+        </>
+      ) : null}
+
+      <div className="flex justify-end gap-2 pt-2">
+        {onCancel ? (
+          <Button variant="ghost" onClick={onCancel} disabled={submitting}>
+            Cancel
+          </Button>
+        ) : null}
+        <Button type="submit" variant="primary" disabled={submitting}>
+          {submitting ? "Creating…" : "Create task"}
+        </Button>
+      </div>
+    </form>
+  );
+}

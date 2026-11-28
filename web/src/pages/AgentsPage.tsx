@@ -1,0 +1,235 @@
+import { useMemo, useState } from "react";
+import { Link } from "react-router";
+import { Bot, Clock, Play, Plus } from "lucide-react";
+import {
+  useAgents,
+  useCreateAgent,
+  useRunAgentNow,
+} from "../api/hooks";
+import { useApi } from "../api/provider";
+import type { Agent, AgentId } from "../api/types";
+import { AgentForm } from "../components/AgentForm";
+import { AgentStatusBadge } from "../components/Badges";
+import { Sheet } from "../components/Sheet";
+import {
+  Button,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  PageHeader,
+} from "../components/ui";
+import {
+  ADAPTER_LABELS,
+  formatHeartbeat,
+  getAdapterConfigRecord,
+} from "../lib/format";
+
+interface OrgNode {
+  agent: Agent;
+  children: OrgNode[];
+}
+
+function buildOrgTree(agents: Agent[]): OrgNode[] {
+  const byId = new Map<AgentId, OrgNode>(
+    agents.map((agent) => [agent.id, { agent, children: [] }]),
+  );
+  const roots: OrgNode[] = [];
+  for (const agent of agents) {
+    const node = byId.get(agent.id)!;
+    if (agent.reports_to && byId.has(agent.reports_to)) {
+      byId.get(agent.reports_to)!.children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+  return roots;
+}
+
+export function AgentsPage() {
+  const { activeCompanyId } = useApi();
+  const agentsQuery = useAgents(activeCompanyId);
+  const createAgent = useCreateAgent();
+  const runAgentNow = useRunAgentNow();
+
+  const [createOpen, setCreateOpen] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [runError, setRunError] = useState<string | null>(null);
+
+  const agents = agentsQuery.data ?? [];
+  const tree = useMemo(() => buildOrgTree(agents), [agents]);
+
+  async function handleRunNow(agent: Agent) {
+    if (!activeCompanyId) return;
+    setRunError(null);
+    setNotice(null);
+    try {
+      await runAgentNow.mutateAsync({
+        company_id: activeCompanyId,
+        agent_id: agent.id,
+      });
+      setNotice(`Wakeup queued for ${agent.name}.`);
+    } catch (err) {
+      setRunError(
+        err instanceof Error ? err.message : `Could not start ${agent.name}.`,
+      );
+    }
+  }
+
+  function renderNode(node: OrgNode, depth: number) {
+    const { agent, children } = node;
+    const cfg = getAdapterConfigRecord(agent.adapter_config);
+    const model = typeof cfg.model === "string" ? cfg.model : null;
+
+    return (
+      <li key={agent.id} className="space-y-2">
+        <div
+          style={depth > 0 ? { marginLeft: `${Math.min(depth, 4) * 16}px` } : undefined}
+          className={`flex flex-col gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5 sm:flex-row sm:items-center sm:justify-between ${
+            depth > 0 ? "border-l-2 border-l-[var(--accent)]/40" : ""
+          }`}
+        >
+          <Link
+            to={`/agents/${agent.id}`}
+            className="min-w-0 flex-1 space-y-1 hover:opacity-90"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-[var(--text)]">
+                {agent.name}
+              </span>
+              <span className="text-xs text-[var(--text-muted)]">
+                {agent.title}
+              </span>
+              <AgentStatusBadge status={agent.status} />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-muted)]">
+              <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 font-medium text-[var(--text-secondary)]">
+                {ADAPTER_LABELS[agent.adapter]}
+                {model ? ` · ${model}` : ""}
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <Clock className="h-3 w-3" aria-hidden="true" />
+                {formatHeartbeat(agent.heartbeat_interval_s)}
+              </span>
+              {children.length > 0 ? (
+                <span>
+                  {children.length} direct report
+                  {children.length === 1 ? "" : "s"}
+                </span>
+              ) : null}
+            </div>
+          </Link>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={agent.status === "paused" || runAgentNow.isPending}
+              onClick={() => void handleRunNow(agent)}
+              aria-label={`Run ${agent.name} now`}
+            >
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              Run now
+            </Button>
+          </div>
+        </div>
+
+        {children.length > 0 ? (
+          <ul className="space-y-2">
+            {children.map((child) => renderNode(child, depth + 1))}
+          </ul>
+        ) : null}
+      </li>
+    );
+  }
+
+  return (
+    <div>
+      <PageHeader
+        title="Agents"
+        subtitle={
+          agentsQuery.data
+            ? `${agents.length} agent${agents.length === 1 ? "" : "s"} in the org tree`
+            : undefined
+        }
+        actions={
+          <Button
+            variant="primary"
+            size="sm"
+            onClick={() => setCreateOpen(true)}
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            New agent
+          </Button>
+        }
+      />
+
+      {notice ? (
+        <div
+          role="status"
+          className="mb-3 rounded-lg border border-[var(--success)]/30 bg-[var(--success-soft)] px-3 py-2 text-xs text-[var(--success)]"
+        >
+          {notice}
+        </div>
+      ) : null}
+
+      {runError ? (
+        <div
+          role="alert"
+          className="mb-3 rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)]"
+        >
+          {runError}
+        </div>
+      ) : null}
+
+      {agentsQuery.isLoading ? (
+        <LoadingState label="Loading agents…" />
+      ) : agentsQuery.isError ? (
+        <ErrorState
+          message={
+            agentsQuery.error instanceof Error
+              ? agentsQuery.error.message
+              : "Could not load agents."
+          }
+          onRetry={() => void agentsQuery.refetch()}
+        />
+      ) : tree.length === 0 ? (
+        <EmptyState
+          icon={<Bot className="h-5 w-5" aria-hidden="true" />}
+          title="No agents yet"
+          description="Hire your first AI agent to pick up tasks and run heartbeat sessions."
+          action={
+            <Button variant="primary" onClick={() => setCreateOpen(true)}>
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              Create agent
+            </Button>
+          }
+        />
+      ) : (
+        <ul aria-label="Agent organization tree" className="space-y-2.5">
+          {tree.map((root) => renderNode(root, 0))}
+        </ul>
+      )}
+
+      {activeCompanyId ? (
+        <Sheet
+          open={createOpen}
+          onOpenChange={setCreateOpen}
+          title="New agent"
+          description="Configure the agent's role, adapter and reporting line."
+        >
+          <AgentForm
+            companyId={activeCompanyId}
+            agents={agents}
+            submitting={createAgent.isPending}
+            onCreate={async (params) => {
+              await createAgent.mutateAsync(params);
+              setCreateOpen(false);
+            }}
+            onCancel={() => setCreateOpen(false)}
+          />
+        </Sheet>
+      ) : null}
+    </div>
+  );
+}
