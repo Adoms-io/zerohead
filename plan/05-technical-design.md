@@ -23,7 +23,7 @@ connect/            Connect service: accounts and relay (TypeScript, Cloudflare 
 sidecar/            TypeScript sidecar for SDK-only agents (Cursor)
 ```
 
-Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `runner`, `memory` and `link` depend on nothing in the workspace except, optionally, `core`. `engine` uses `store`, `runner` and `memory`. `fake-agent` depends on nothing in the workspace and is only a dev-dependency.
+Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `runner` depends on `core`. `engine` uses `store` and `runner`. `memory`, `link`, `connect` and `sidecar` are later layers and are not in the workspace yet. `fake-agent` depends on nothing in the workspace and is only a dev-dependency.
 
 ## 2. Conventions
 
@@ -36,7 +36,7 @@ Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `r
 | JSON | `snake_case` fields. Enums are `snake_case` strings. Unions carry a `"type"` tag. |
 | Errors | `thiserror` in library crates; `anyhow` only in `cli` and tests. |
 | Async | tokio. SQLite calls are synchronous `rusqlite` run on blocking threads. |
-| Unsafe | Only inside `runner::platform`. |
+| Unsafe | Denied for the whole workspace, including `runner::platform`. |
 | Paths | Never built by string concatenation. Use `Path`/`PathBuf`. |
 | Dependencies | Permissive licences only (MIT, Apache-2.0, BSD, ISC, Zlib). |
 | Naming | The product is `zerohead`. No Paperclip names anywhere. |
@@ -48,8 +48,8 @@ Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `r
 
 - Unit tests sit next to the code; integration tests in `crates/<name>/tests/`.
 - The end-to-end gate is `crates/server/tests/e2e.rs`: start the server on a random port with a temp data directory, pair a device, create a company, an agent and a task, let a heartbeat run the fake agent, read the streamed run log, and see the task finish. Every layer of the stack must keep it green.
-- **No test may run a real agent CLI or touch the network.** Tests use `zerohead-fake-agent`. A test in any crate gets the binary's path from `zerohead_fake_agent::binary_path()`, which asks cargo to build it and reads the path from cargo's own output, so `cargo test -p <one crate>` works alone. Cargo only tells a package's own tests where its binaries are, hence the library.
-- `ZEROHEAD_FAKE_SCENARIO` picks what the fake agent does: `text_only`, `complete_task`, `fail` or `hang`.
+- Tests use `zerohead-fake-agent` and stay on this machine. A test in any crate gets the binary's path from `zerohead_fake_agent::binary_path()`, which asks cargo to build it and reads the path from cargo's own output, so `cargo test -p <one crate>` works alone. Cargo only tells a package's own tests where its binaries are, hence the library. `crates/server/tests/real_agents.rs` is the exception: ignored unless `ZEROHEAD_REAL_AGENTS=1`, never part of CI, and run only when the owner asks, because each run spends the subscription.
+- `ZEROHEAD_FAKE_SCENARIO` picks what the fake agent does: `text_only`, `complete_task`, `fail`, `hang`, `no_turn`, `leak`, `leak_fail`, `flood`, `partial` or `invalid_utf8`. `hang_leaf` is the child `hang` starts.
 - No test or dev script may leave a server or agent process running.
 
 ### Configuration
@@ -62,7 +62,7 @@ Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `r
 | Allowed Host and Origin names | `ZEROHEAD_ALLOWED_HOSTS` | empty (loopback names only) |
 | Scheduler tick | `ZEROHEAD_TICK_MS` | `2000` |
 | Concurrent runs | `ZEROHEAD_MAX_RUNS` | `2` |
-| Runs per agent per hour | `ZEROHEAD_RUNS_PER_HOUR` | `12` |
+| Runs per agent per hour | `ZEROHEAD_RUNS_PER_HOUR` | `12`. `0` starts no runs. |
 | Run timeout | `ZEROHEAD_RUN_TIMEOUT_S` | `1800` |
 | Built web app | `ZEROHEAD_WEB_DIR` | `web/dist` under the working directory |
 
@@ -110,11 +110,11 @@ Plain HTTP is only for what a WebSocket can't do:
 | `POST /mcp` | Tool endpoint for running agents (section 6) |
 | `GET /*` | The web app |
 
-Every HTTP and WebSocket request must have an allowed `Host`: `localhost`, `127.0.0.1` or `[::1]` with the server port, or a name in `ZEROHEAD_ALLOWED_HOSTS`. If `Origin` is present, its host must also be allowed. Others receive 403 before route handling. Binding beyond loopback is allowed and prints a network reachability warning.
+Every HTTP and WebSocket request must have exactly one allowed `Host`. The name is `localhost`, `127.0.0.1`, `::1`, or a name in `ZEROHEAD_ALLOWED_HOSTS`. The value must include this server's port, except that a browser omits the port for 80 and 443 and those two are accepted without one. More than one `Host` header is 400 `invalid`. A missing or disallowed host is 403 `forbidden`. If `Origin` is present it must be `http` or `https` and its host must be allowed; its port is ignored. A missing `Origin` is allowed. These refusals use the JSON error envelope below. Binding beyond loopback is allowed and prints a network reachability warning.
 
 A failed HTTP request answers `{"error":{"code":"…","message":"…"}}` with the matching status (400 `invalid`, 401 `unauthenticated`, 404 `not_found`, …); `/mcp` uses this same HTTP error envelope. Failed pairing attempts are limited to 10 per minute across the server; further failed attempts return 429 and `Retry-After: 60`, while valid pairings remain available.
 
-The web app is served from `ZEROHEAD_WEB_DIR` when that folder has an `index.html`, with `index.html` for paths that are not files, so the app's own routes such as `/pair` work. A static file is served only when its canonical path is inside the web folder. Otherwise a small built-in placeholder page is served. Building the app into the binary, which `plan/03` wants in the end, is left to the layer that builds the app.
+The web app is served from `ZEROHEAD_WEB_DIR` when that folder has an `index.html`, with `index.html` for paths that are not files, so the app's own routes such as `/pair` work. A static file is served only when its canonical path is inside the web folder. It is streamed, with `Content-Length` taken from the file, rather than read into memory first. Otherwise a small built-in placeholder page is served. Building the app into the binary, which `plan/03` wants in the end, is left to the layer that builds the app.
 
 ### Pairing
 
@@ -172,7 +172,7 @@ Company database (`company.sqlite`), one per company, so no table has a company 
 | `task_blockers` | `task_id`, `blocked_by_task_id` |
 | `task_comments` | `id`, `task_id`, `author` (actor), `body` |
 | `wakeups` | `id`, `agent_id`, `task_id` (or null), `reason`, `status` (`pending`, `claimed`, `done`), `run_id` |
-| `runs` | `id`, `agent_id`, `task_id` (or null), `status`, `started_at`, `finished_at`, `exit_code`, `error`, `session_id`, `result_text`, `input_tokens`, `output_tokens`, `cost_e7` |
+| `runs` | `id`, `agent_id`, `task_id` (or null), `status`, `started_at`, `finished_at`, `exit_code`, `error`, `session_id`, `result_text`, `input_tokens`, `output_tokens`, `cost_e7`, `pid`, `process_started_at` (decimal text). `pid` and `process_started_at` are not fields of the API `Run`. |
 | `activity` | `id`, `actor`, `action`, `entity_type`, `entity_id`, `details` (JSON) |
 
 Every table also has `created_at`, and `updated_at` where rows change. Agents form a strict tree through `reports_to`: an agent cannot report to itself or to anyone below it. A task cannot be its own parent or ancestor, or block itself.
@@ -228,10 +228,12 @@ pub struct RunHandle {
 ```
 
 - `RunEvent` and `RunOutcome` are defined in `core` and re-exported by `runner`, so the run log, the `run.event` payload and the TypeScript types are one type. `runner` also has `McpEndpoint { url, token }`, `CancelHandle`, `RunnerError`, and `adapter(kind)`, which returns the adapter or a "not supported yet" error.
-- The `claude_code` adapter runs `<command> -p <prompt> --output-format stream-json --verbose`, plus `--mcp-config <json>` for the tool endpoint, `--append-system-prompt`, `--resume` and `--model` when set, then `config.args`. Its `config` keys are `command` (default `claude`), `model`, `args` and `env`. The stream parser is `runner::claude_stream`.
-- Every adapter accepts a `command` override in `config`. Tests point the `claude_code` adapter at `zerohead-fake-agent`, which speaks Claude Code's stream format, so the real parser is exercised without a real agent.
-- `runner::platform` owns the OS differences: killing a process tree (Job Objects on Windows, process groups elsewhere), and finding a shell (Git Bash if installed, otherwise PowerShell, on Windows). Prefer the `process-wrap` crate over hand-written code.
+- The `claude_code` adapter runs `<command> -p --output-format stream-json --verbose --permission-mode <mode>`, plus `--model`, `--append-system-prompt`, `--resume`, `--max-turns` and `--allowedTools` when set. The prompt is written to stdin, not passed as an argument. Unless `inherit_user_settings` is true, it also passes `--setting-sources project,local`. Unless `inherit_user_mcp` is true, it also passes `--strict-mcp-config`. When the run has an MCP endpoint, the bearer JSON is written to a private temp file (current user only) and `--mcp-config` receives that path; the file is removed when the run ends. Its `config` keys are `command` (default `claude`), `model`, `permission_mode` (default `bypassPermissions`), `allowed_tools`, `max_turns`, `inherit_user_mcp`, `inherit_user_settings`, `args`, `env` and `secrets`. The stream parser is `runner::claude_stream`. A `result` line always emits `Usage`; missing token counts are zero and a missing cost is `cost_e7: None`.
+- The `codex` adapter runs `codex exec --json --color never --skip-git-repo-check -C <cwd> --sandbox <mode>` (default `workspace-write`), then `-` so the prompt is read from stdin. Resume is `codex exec resume` and omits `--color`, `-C` and `--sandbox`. There is no system-prompt flag; `system_append` is prepended to the prompt. The MCP token is the environment variable `ZEROHEAD_MCP_TOKEN`. The endpoint is three `-c` overrides: `mcp_servers.zerohead.url`, `bearer_token_env_var`, and `default_tools_approval_mode="approve"`, including on resume, so exec can call zerohead tools without an approval prompt while shell commands stay in the sandbox. `config` keys are `command` (default `codex`), `model`, `sandbox`, `bypass_approvals_and_sandbox`, `args`, `env` and `secrets`. A `turn.completed` always emits `Usage` with `cost_e7: None`.
+- Every adapter accepts a `command` override in `config`. Tests point the `claude_code` adapter at `zerohead-fake-agent`, which speaks Claude Code's stream format, so the real parser is exercised without a real agent. The Codex tests point it at the same binary with `exec` as the first argument.
+- `runner::platform` owns the OS differences: killing a process tree (Job Objects on Windows, process groups elsewhere, both through `process-wrap`) and identifying a process by id and start time. Prefer `process-wrap` over hand-written code.
 - A timeout or cancel kills the whole tree and still ends the stream with `Finished`. When the agent exits on its own, whatever it left running is killed too, and so is the tree of a run whose stream is dropped.
+- `args` cannot override the flags the adapter owns (MCP, permission or sandbox mode, output format, settings sources, working directory). Stdout and stderr lines are capped at 64 KiB and the stored stderr tail at 4 KiB. The MCP token and `config.secrets` are replaced with `[redacted]` before a line is parsed and again on the way out as an event. After cancel or timeout the process is waited on for at most 10 seconds, then the run still ends with one `Finished`. `platform::process_start_time` and `platform::kill_process_tree` identify a process by id and start time so a recycled id is not killed. The caller records the start time when it sees `Started`; it is not a field of `RunEvent`.
 - `runner::platform` also has `stop_signal()`: Ctrl-C everywhere and SIGTERM on macOS and Linux. Finding a shell is not built yet, because nothing needs one.
 - `crates/runner/ADAPTER-NOTES.md` and `crates/runner/tests/fixtures/` hold the real CLI flags and captured output the parsers are written against.
 
@@ -282,12 +284,12 @@ Pending wakeups for the same agent and task collapse into one; "no task" counts 
 
 - A finished run never wakes its own agent. An agent's own comments and status changes create no wakeup for itself.
 - A failed run is not retried automatically. It leaves a `system` comment on the task. So does a timed-out run. A cancelled run leaves none. A run that cannot start (unsupported adapter, missing command or folder) is a failed run.
-- Each agent may start at most 12 runs per rolling hour by default. At the limit the agent remains active, its wakeups stay pending, and no run starts until the oldest counted run is an hour old. The transition to limited writes one `agent.rate_limited` activity entry and one `agent.updated` event with `limited_until`; the limit survives restart because it is derived from persisted runs and `limited_until` is stored.
+- Each agent may start at most 12 runs per rolling hour by default (`ZEROHEAD_RUNS_PER_HOUR`). `0` starts no runs and is allowed. At the limit the agent remains active, its wakeups stay pending, and no further run starts until the window opens. The end of the window is the oldest counted run plus one hour. When the window contains no run, including a limit of zero, a future `limited_until` is kept; otherwise it is set to one hour ahead. When that stamp passes, one new hour is recorded. The transition writes `limited_until` and one `agent.rate_limited` activity entry in one transaction, plus one `agent.updated` event. The same stamp on a later tick writes nothing. Clearing the limit is the update and the event, with no activity row. The limit survives restart.
 - A run is killed after 30 minutes by default (`timed_out`). The hourly run limit and timeout are configurable with `ZEROHEAD_RUNS_PER_HOUR` and `ZEROHEAD_RUN_TIMEOUT_S`.
 - Comments on `done` or `cancelled` tasks do not wake the assignee. Reopening a task is an owner status change.
 - Pending wakeups whose agent or task no longer exists, or whose task is `done` or `cancelled`, are marked done without a run.
 
-**Restart recovery.** On start, runs still marked `queued` or `running` become `failed` with error `orphaned`, their checkouts are released, and pending wakeups are kept. The orphaned runs' own wakeups are marked done and their tasks get the `system` comment of a failed run.
+**Restart recovery.** On start, before those runs are failed, each queued or running run's recorded process tree is killed when a process with that id and start time is still alive. What was killed is logged. A failure to kill is written on the run's error and does not stop recovery. A start time that cannot be parsed is not used to signal a process. The runs then become `failed` with error `orphaned` (a kill note is kept after that word), their checkouts are released, and pending wakeups are kept. The orphaned runs' own wakeups are marked done and their tasks get the `system` comment of a failed run. The process id and start time are stored when `RunEvent::Started` arrives. A pid whose start time cannot be read is not stored.
 
 **Run token.** Each run gets a random token for the tool endpoint. It works from before the agent starts until the moment the run finishes.
 
