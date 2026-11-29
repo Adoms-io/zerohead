@@ -23,7 +23,7 @@ connect/            Connect service: accounts and relay (TypeScript, Cloudflare 
 sidecar/            TypeScript sidecar for SDK-only agents (Cursor)
 ```
 
-Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `runner` depends on `core`. `memory` depends on nothing in the workspace. `engine` uses `store`, `runner` and `memory`; `server` also uses `memory` for its error mapping. `link`, `connect` and `sidecar` are later layers and are not in the workspace yet. `fake-agent` depends on nothing in the workspace and is only a dev-dependency.
+Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `runner` depends on `core`. `memory` depends on nothing in the workspace. `engine` uses `store`, `runner` and `memory`; `server` also uses `memory` for its error mapping. `link` depends on nothing in the workspace; `server` and `cli` use it. `connect` (TypeScript) is outside the Cargo workspace, and `sidecar` is a later layer. `fake-agent` depends on nothing in the workspace and is only a dev-dependency.
 
 ## 2. Conventions
 
@@ -79,6 +79,7 @@ Data directory layout:
     memory-index.sqlite     search index, rebuilt from memory/
     runs/<run-id>.ndjson    one run's event log
     agents/<agent-id>/      where the agent runs when its task has no project
+  connect-link.json         the Connect link (section 9); only while linked; mode 0600
 ```
 
 ## 3. Client protocol
@@ -96,6 +97,7 @@ event      {"event":"task.updated","company_id":"…","seq":42,"data":{…}}
 - The first request must be `auth.login {token}` within 10 seconds. Anything else first fails with `unauthenticated`. A second `auth.login` on the same connection is `invalid`. At most 64 unauthenticated sockets are open at once.
 - Methods are `noun.verb`. Each has a params struct and a result struct in `core::rpc`. The generated `Methods` type maps every method name to its params and result, so the web app can type its client from the name.
 - Events arrive after `events.subscribe {company_id}`. `seq` increases by one per event on a connection. `company.created` and `company.updated` go to every logged-in connection, because nobody can be subscribed to a company that does not exist yet.
+- Install events concern the whole install, not a company. They go to every logged-in connection, share the connection's `seq`, and have no `company_id`: `{"event":"connect.changed","seq":43,"data":{"status":{…}}}` (section 9).
 - `data` is an object named after what changed: `{company}`, `{project}`, `{agent}`, `{task}`, `{comment}`, `{run}`, `{change}`, `{proposal}`, `{proposal_id, resolution}` for `memory.proposal_resolved`, `{incident}` for `budget.incident`, `{adapter, label, used_pct, resets_at}` for `usage.limited`, `{adapter}` for `usage.cleared`, `{approval}` for `approval.requested` and `approval.decided`, and for `run.event` `{run_id, entry}` where `entry` is one line of the run's log (`{seq, at, event}`).
 - A connection that falls too far behind to receive every event is closed, so the client reconnects and reloads.
 - Error codes: `unauthenticated`, `forbidden`, `not_found`, `invalid`, `conflict`, `budget_exceeded`, `budget_fault`, `internal`.
@@ -139,6 +141,7 @@ The web app is served from `ZEROHEAD_WEB_DIR` when that folder has an `index.htm
 | Usage | `usage.windows`, `usage.clear` |
 | Approvals | `approvals.list`, `approvals.get`, `approvals.decide` |
 | Push | `push.public_key`, `push.subscribe`, `push.unsubscribe`, `push.test` |
+| Connect | `connect.status`, `connect.refuse`, `connect.allow` (section 9) |
 
 Governance methods (section 7 has the rules):
 
@@ -149,7 +152,7 @@ Governance methods (section 7 has the rules):
 - `push.public_key` returns the VAPID public key (`applicationServerKey`, base64url). `push.subscribe {subscription: {endpoint, keys: {p256dh, auth}}}` belongs to the calling device and replaces a subscription with the same endpoint; the endpoint must be an `https` URL and the keys must be valid, or it is `invalid`. `push.unsubscribe {endpoint?}` drops that endpoint, or every subscription of the calling device. `push.test` queues a test message to the calling device's subscriptions and answers at once (it is `invalid` when the device has none); the send happens off the request path like every other push. The endpoint check is: `https://` only, at most 2,048 characters, and whatever the Web Push library refuses when it builds a message for it (it rejects an address that is literally localhost or a private IP). A host name that resolves to a private address is not caught, because names are resolved only at send time. Only a paired device can subscribe and the response body is never read, so the risk is small.
 - `agents.run_now` on an agent held by a budget is `budget_exceeded`. While the agent's company has a spend fault it is `budget_fault`: spend could not be recorded and the owner must acknowledge it.
 
-Events: `company.created`, `company.updated`, `project.created`, `project.updated`, `agent.created`, `agent.updated`, `task.created`, `task.updated`, `comment.created`, `run.started`, `run.event`, `run.finished`, `memory.changed`, `memory.proposal_created`, `memory.proposal_resolved`, `budget.incident`, `budget.fault_raised {fault}`, `budget.fault_cleared {}`, `usage.limited`, `usage.cleared`, `approval.requested`, `approval.decided`.
+Events: `connect.changed {status}` (an install event, no `company_id`), `company.created`, `company.updated`, `project.created`, `project.updated`, `agent.created`, `agent.updated`, `task.created`, `task.updated`, `comment.created`, `run.started`, `run.event`, `run.finished`, `memory.changed`, `memory.proposal_created`, `memory.proposal_resolved`, `budget.incident`, `budget.fault_raised {fault}`, `budget.fault_cleared {}`, `usage.limited`, `usage.cleared`, `approval.requested`, `approval.decided`.
 
 ## 4. Domain model
 
@@ -370,13 +373,25 @@ A standalone crate that owns one company's `memory/` git repo, its `memory-index
 
 ## 9. zerohead Connect
 
-Three pieces, specified in `plan/03`:
+Three pieces, specified in `plan/03`, with the wire contract in `connect/PROTOCOL.md`:
 
 - `connect/`: the account service (Better Auth on D1) and the relay (one Durable Object per computer) on Cloudflare Workers.
-- `crates/link`: the computer's side. It signs in with the device-code flow, keeps one outbound WebSocket to the relay, and carries the client protocol from section 3 over it.
-- `web/`: the phone's side, in the same web app.
+- `crates/link`: the computer's side. It signs in with the device-code flow, keeps one outbound WebSocket to the relay, verifies each device session and carries the client protocol from section 3 over it.
+- `connect/device/`: the phone's side of the protocol, a library the hosted web app will use (the app itself is a later layer).
 
 **End-to-end encryption.** Use HPKE (RFC 9180) rather than a hand-written handshake: `DHKEM(P-256, HKDF-SHA256)`, `HKDF-SHA256`, `AES-256-GCM`. The phone opens a session to the computer's public key, and both directions derive their keys from that HPKE context (the reply direction through the exporter, as Oblivious HTTP does). Both sides must pass the same committed test vectors. **This design has not had a security review**; say so wherever it is described.
+
+### On the computer (`crates/server/src/connect/`)
+
+- **Off until linked.** `zerohead connect --url <service>` runs the device-code flow, registers the computer and writes `<data dir>/connect-link.json` (the service address, computer ID, credential, private key and account; mode 0600 on Unix, replaced atomically). There is no default address; it must be `https`, or `http` to a loopback address, and an origin only. Without that file the server makes no outbound connection. `--relink` removes the old registration (after the new sign-in is approved) and links again; without it a linked install is left alone.
+- **The file is the local truth.** The running server re-reads it every 500 ms, with the refusals in the database. When the linked computer changes it stops the link (every remote session ends with it) and starts the new one. `zerohead disconnect` asks the service to unlink (`DELETE /v1/computers/me`, the computer's own credential, 10 s timeout), then deletes the file and the Connect devices' entries whether or not the service answered. A link the service ends (`unlinked`) or another connection replaces (`replaced`) stops for good; the server does not restart it until the file names another computer, and a restart of `zerohead serve` tries again.
+- **A remote session.** The link accepts a session only after every check of PROTOCOL.md §7.3 passes (registered device of the linked account, valid unused pass for this computer and device, fresh handshake, pinned key). That session is the sign-in: it is served by `ws::serve`, the same loop as `/ws`, already signed in as the device's entry in the device list, so `auth.login` there is `invalid` ("already logged in"). Every method, check and event is the same. A refused handshake is closed before anything after it is read.
+- **Messages inside the channel.** Each protocol message is UTF-8 JSON in one or more channel messages. Each channel message starts with a flag byte, `0x00` for the last (or only) piece and `0x01` when more follow; pieces are at most 1,048,551 bytes and are joined in order. Joined, a request is at most 2 MiB like a `/ws` message; more closes the session with `1009 message_too_big`. An empty message or another flag closes it with `1003 unsupported_data`. A message that is not UTF-8 is ignored, as `/ws` ignores a binary frame.
+- **Limits.** No unauthenticated time exists after the handshake; before it, a socket whose handshake has not arrived 10 s after `OPEN` is closed with `4401` (the `/ws` login deadline), and the link holds at most 16 device sockets. A slow device fills its own session's queue; the session falls behind the events and is closed (`1000 events_lagged`), as a `/ws` connection is. The link sends at most 500 frames in any 10 s (the relay closes a computer that sends 600) and holds the rest. That budget is shared by every session of the computer, so a burst to one device can delay the others' answers by up to 10 s, and a session that is sent more than about 50 messages a second for long (a busy run log) falls behind and is closed. A device may have at most 32 messages waiting at the computer; a flood beyond that closes its session with `4009 rate_limited`. The relay's own limit is 120 messages per 10 s per device.
+- **Devices.** A device's first accepted session adds it to the device list (`Device.connect_device_id` set) with its registered name, looked up afterwards with `GET /v1/computers/me/devices` and never used to decide acceptance; `last_seen_at` follows its sessions. Pins and refusals live in `connect_devices` (by Connect device ID) and survive revoking and unlinking.
+- **Refusing a device.** `connect.refuse {connect_device_id}` (or `zerohead connect refuse <id>`) records the refusal, removes the device from the list (its push subscriptions go with it) and closes its open sessions with `4401`. From then on the link closes its sockets with `4401` as they open, before reading a handshake, whatever the service says. `connect.allow` lifts it. `devices.revoke` on a Connect device refuses it too, so it cannot come straight back. A remote session may call these like any other method (it is the owner); it finds its own entry in `devices.list` by `connect_device_id`.
+- **Status.** `connect.status` answers `{status}`: `{linked, service_url, computer_id, account: {user_id, email, name}, relay, detail, retry_at, devices: [{connect_device_id, device_id, name, refused, sessions, first_seen_at, last_seen_at}]}`. `relay` is `not_linked`, `connecting`, `online`, `offline` (with `retry_at`), `replaced`, `unlinked` or `failed` (an unusable link file; `detail` says why). Each change is sent as `connect.changed {status}`, and recorded in the `connect_status` setting for `zerohead connect status`. The server keeps working locally whatever the relay does, and nothing here starts, stops or wakes a run.
+- **Notifications.** The same triggers and limits as Web Push (section 7). For a Connect device, `push.subscribe` checks only the keys (the computer never contacts its endpoint), and each notification is encrypted on the computer for the subscription and sent with `POST /v1/push/send`; the service delivers it without seeing the text. A failure is logged and never fails what triggered it.
 
 ## 10. Layers
 

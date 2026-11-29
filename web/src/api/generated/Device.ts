@@ -4,4 +4,9 @@ import type { DeviceId } from "./DeviceId";
 /**
  * A paired device (a browser or phone holding a device token).
  */
-export type Device = { id: DeviceId, name: string, created_at: number, last_seen_at: number | null, };
+export type Device = { id: DeviceId, name: string, created_at: number, last_seen_at: number | null, 
+/**
+ * Set for a device that reaches this computer through zerohead Connect: its ID at the
+ * service. Absent for a paired device.
+ */
+connect_device_id?: string, };

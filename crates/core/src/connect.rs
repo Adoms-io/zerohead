@@ -1,0 +1,124 @@
+//! zerohead Connect as the app sees it: whether the install is linked, the relay connection, and
+//! the devices that reach this computer through Connect (design section 9).
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::ids::DeviceId;
+
+/// The relay connection of a running server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum RelayState {
+    /// The install is not linked: no connection is made to any service.
+    NotLinked,
+    /// Opening the relay connection.
+    Connecting,
+    Online,
+    /// The relay could not be reached or the connection dropped; it is tried again at `retry_at`.
+    Offline,
+    /// Another computer connected with this computer's credential. The link stopped and is not
+    /// retried until the server restarts or the computer is linked again.
+    Replaced,
+    /// The service says this computer is no longer linked. The link stopped.
+    Unlinked,
+    /// The stored link could not be used; `detail` says why.
+    Failed,
+}
+
+/// The Connect account the install is linked to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ConnectAccount {
+    pub user_id: String,
+    pub email: String,
+    pub name: String,
+}
+
+/// A device that has reached, or been refused by, this computer through Connect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ConnectDevice {
+    /// The device's ID at the Connect service.
+    pub connect_device_id: String,
+    /// Its entry in the install's device list, while it has one. A refused device has none.
+    pub device_id: Option<DeviceId>,
+    /// The name it was registered under at the service.
+    pub name: String,
+    /// Refused on this computer: its sessions are turned away whatever the service says.
+    pub refused: bool,
+    /// Sessions open now.
+    pub sessions: u32,
+    pub first_seen_at: i64,
+    pub last_seen_at: Option<i64>,
+}
+
+/// Everything the app shows about Connect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ConnectStatus {
+    pub linked: bool,
+    /// The service address the install is linked to.
+    pub service_url: Option<String>,
+    /// This computer's ID at the service.
+    pub computer_id: Option<String>,
+    pub account: Option<ConnectAccount>,
+    pub relay: RelayState,
+    /// Why the relay is not online, in words.
+    pub detail: Option<String>,
+    /// When the next connection attempt is due, while `offline`.
+    pub retry_at: Option<i64>,
+    pub devices: Vec<ConnectDevice>,
+}
+
+/// An event that concerns the whole install rather than one company. It reaches every
+/// signed-in connection, and its frame has no `company_id`:
+/// `{"event":"connect.changed","seq":43,"data":{"status":{…}}}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "event", content = "data")]
+#[ts(export)]
+pub enum InstallEvent {
+    /// The relay state, the account or the Connect devices changed.
+    #[serde(rename = "connect.changed")]
+    ConnectChanged { status: ConnectStatus },
+}
+
+/// An install event as sent to a client. `seq` is the connection's event counter, shared with
+/// company events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct InstallEventFrame {
+    pub seq: u64,
+    #[serde(flatten)]
+    pub event: InstallEvent,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_install_event_frame_has_no_company_id() {
+        let status = ConnectStatus {
+            linked: false,
+            service_url: None,
+            computer_id: None,
+            account: None,
+            relay: RelayState::NotLinked,
+            detail: None,
+            retry_at: None,
+            devices: vec![],
+        };
+        let frame = InstallEventFrame {
+            seq: 3,
+            event: InstallEvent::ConnectChanged { status },
+        };
+        let value = serde_json::to_value(&frame).unwrap();
+        assert_eq!(value["event"], "connect.changed");
+        assert_eq!(value["seq"], 3);
+        assert_eq!(value["data"]["status"]["relay"], json!("not_linked"));
+        assert!(value.get("company_id").is_none());
+    }
+}

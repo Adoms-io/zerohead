@@ -4,6 +4,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
+use crate::connect::ConnectStatus;
 use crate::governance::*;
 use crate::ids::*;
 use crate::model::*;
@@ -122,7 +123,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 54] = [
+pub const METHODS: [&str; 57] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -177,6 +178,9 @@ pub const METHODS: [&str; 54] = [
     "push.subscribe",
     "push.unsubscribe",
     "push.test",
+    "connect.status",
+    "connect.refuse",
+    "connect.allow",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -792,6 +796,21 @@ pub struct MemoryRejectParams {
     pub reason: Option<String>,
 }
 
+// zerohead Connect
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ConnectStatusResult {
+    pub status: ConnectStatus,
+}
+
+/// `connect.refuse` and `connect.allow`: one device, by its ID at the Connect service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ConnectDeviceParams {
+    pub connect_device_id: String,
+}
+
 /// The params and result types of one method. Only used to give the web app a typed method
 /// table; see [`Methods`].
 #[derive(TS)]
@@ -914,6 +933,12 @@ pub struct Methods {
     pub push_unsubscribe: MethodDef<PushUnsubscribeParams, Empty>,
     #[ts(rename = "push.test")]
     pub push_test: MethodDef<Empty, Empty>,
+    #[ts(rename = "connect.status")]
+    pub connect_status: MethodDef<Empty, ConnectStatusResult>,
+    #[ts(rename = "connect.refuse")]
+    pub connect_refuse: MethodDef<ConnectDeviceParams, ConnectStatusResult>,
+    #[ts(rename = "connect.allow")]
+    pub connect_allow: MethodDef<ConnectDeviceParams, ConnectStatusResult>,
 }
 
 #[cfg(test)]

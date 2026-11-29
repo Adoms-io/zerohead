@@ -1,0 +1,50 @@
+import type { ComputerRelay } from "./relay/computer-relay.js";
+
+export interface Env {
+  DB: D1Database;
+  COMPUTER_RELAY: DurableObjectNamespace<ComputerRelay>;
+
+  BETTER_AUTH_SECRET: string;
+  BETTER_AUTH_URL: string;
+
+  ACCESS_PASS_PRIVATE_KEY_JWK: string;
+  ACCESS_PASS_EXTRA_PUBLIC_JWKS?: string;
+
+  VAPID_PRIVATE_KEY_JWK: string;
+  VAPID_SUBJECT: string;
+
+  /** Optional override for RFC 8628 polling interval (e.g. "5s" in production). */
+  DEVICE_AUTH_POLL_INTERVAL?: string;
+
+  /**
+   * Optional comma-separated list of extra allowed push service hostnames
+   * (exact host or `.suffix`) for local/automated testing only.
+   */
+  PUSH_ALLOWED_EXTRA_HOSTS?: string;
+
+  /**
+   * Local interop only. "1" or "true" lets the push path accept
+   * http://127.0.0.1, http://localhost, and http://[::1] with an explicit port.
+   * Leave unset in production.
+   */
+  PUSH_ALLOW_LOOPBACK?: string;
+
+  /** Relay operational limits (stringified integers from Wrangler vars). */
+  RELAY_MAX_DEVICES_PER_COMPUTER?: string;
+  RELAY_DEVICE_RATE_LIMIT_MAX?: string;
+  RELAY_DEVICE_RATE_LIMIT_WINDOW_MS?: string;
+  RELAY_COMPUTER_RATE_LIMIT_MAX?: string;
+  RELAY_COMPUTER_RATE_LIMIT_WINDOW_MS?: string;
+  /** Optional upper bound on relay conn_id allocation (default 0xffffffff; for testing exhaustion). */
+  RELAY_MAX_CONN_ID?: string;
+}
+
+export function getIssuer(env: Env): string {
+  return env.BETTER_AUTH_URL.replace(/\/+$/g, "");
+}
+
+export function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}

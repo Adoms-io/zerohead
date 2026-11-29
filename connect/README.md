@@ -1,0 +1,156 @@
+# zerohead Connect (`connect/`)
+
+The hosted **zerohead Connect** service: accounts (Better Auth on Cloudflare D1), offline-verifiable ES256 access passes (JWKS), an end-to-end encrypted WebSocket relay (Cloudflare Durable Objects with WebSocket hibernation), and an RFC 8291/8292 Web Push relay.
+
+See [PROTOCOL.md](./PROTOCOL.md) for the full wire specification (HTTP routes, RFC 8628 device-code flow, WebSocket binary framing, access-pass verification, HPKE E2EE, and Web Push).
+
+---
+
+## Requirements
+
+- Node.js 22+ (tested on Node 24)
+- `pnpm` 10+
+
+---
+
+## Local Development
+
+1. **Install dependencies:**
+   ```bash
+   cd connect
+   pnpm install
+   ```
+
+2. **Generate local secrets (`.dev.vars`, git-ignored):**
+   ```bash
+   pnpm run generate:dev-vars
+   ```
+   Or copy `.dev.vars.example` to `.dev.vars` and fill in your own local values. Never commit `.dev.vars`.
+
+3. **Apply D1 migrations locally:**
+   ```bash
+   pnpm run db:migrate:local
+   ```
+
+4. **Start the local Worker + D1 + Durable Objects server:**
+   ```bash
+   pnpm run dev
+   ```
+   The service listens on `http://127.0.0.1:8787`. Visit `/health`, `/.well-known/jwks.json`, `/v1/push/vapid-public-key`, or `/device`.
+
+---
+
+## Running Tests and Checks
+
+The service's tests run locally inside the Cloudflare Workers runtime (`workerd` via `@cloudflare/vitest-plugin`), and the device library's tests (`test/device/`) run in Node. Nothing leaves the machine; ephemeral keys are generated at test startup and push delivery uses an injectable `fetch`.
+
+```bash
+cd connect
+pnpm run typecheck
+pnpm test
+```
+
+### Regenerating HPKE Test Vectors
+
+Committed vectors live in `protocol/vectors/`:
+- `protocol/vectors/key-generation.json`
+- `protocol/vectors/session-roundtrip.json`
+- `protocol/vectors/device-session.json`, produced by the device library with a recorded ephemeral seed, so the library reproduces it byte for byte and the Rust client checks it
+
+To regenerate them (not normally needed unless changing the E2EE spec):
+```bash
+pnpm run generate:vectors          # the first two
+pnpm run generate:device-vector    # the third
+```
+
+---
+
+## End-to-end check
+
+```bash
+pnpm --dir connect interop
+```
+
+One command, on this machine only, not part of CI. It needs the Rust toolchain (it builds `crates/link` and `zerohead`) and takes about four minutes, one of which is spent waiting for a 60-second pass to expire.
+
+It runs the three real parts against each other over loopback:
+
+- **the service**: this Worker in the local Workers runtime (`wrangler dev`), with a fresh database (migrations applied), fresh relay state and fresh keys, all in a temporary folder;
+- **the computer**: the Rust client `zerohead-link`, as the example program `crates/link/examples/interop_computer.rs`, linked through the real device-code flow;
+- **the device**: the library in [`device/`](./device/README.md);
+- **zerohead itself**: the `zerohead` binary (`serve`, `connect`, `disconnect`), in the last stage.
+
+Both clients reach the service through a recording proxy (`scripts/interop-proxy.ts`). The proxy sees every HTTP body and every WebSocket frame that enters or leaves the service, tells the computer's requests from the run's own, and can alter a frame in transit the way a hostile relay could. A small local listener stands in for the browser push service.
+
+### What it checks
+
+| Check | How |
+|---|---|
+| Sign-up, linking, registering | An account is made through the real sign-up route; the Rust client links itself with a device code the run approves; the device library registers a device and lists the computer as online. |
+| Where a request comes from | A sign-up with no `Origin` or a foreign one is refused, and so is a `/v1` request with a foreign `Origin` (PROTOCOL.md §3.1). The Rust client's requests reach the service with no `Origin`, no Fetch Metadata and no cookie, and work. |
+| A session works | The device sends a request and gets the computer's answer, receives a message the computer sends on its own, and a message of the largest allowed size (1,048,552 bytes) crosses in both directions. |
+| The relay only handles ciphertext | No frame and no HTTP body that passed through the service contains the text of any request, answer, notice or push. The proxy first shows it is on the wire: each device frame reaches the computer byte for byte, and a value that is sent in the clear is found by the same search. |
+| Tampering | One bit flipped in a device frame, in a computer frame, and in the handshake. The receiving end rejects it and the session closes with `4400`. |
+| Replay | The recorded first handshake message, sent again while its pass is still valid, is refused with `4401`. |
+| Access passes | A pass that was already used, one issued for another computer (by the real service to a second account, and one differing only in the computer id), one with a forged signature, one with an unknown key id, and an expired one are each refused with `4401`, and the computer makes no request to the service while refusing them. The one exception is the unknown key id, where PROTOCOL.md §5.2 rule 5 allows the computer to re-read the public key list once; a second unknown key id causes no request. |
+| Removed device | Its open session closes with `4004`; it gets no pass (`404 device_not_found`) and the relay refuses its socket (`403 device_not_registered`) even with a pass obtained earlier; its push subscription is gone. |
+| Free plan | A second computer (asked directly, and by a second Rust client) and a second device are refused with `plan_limit_exceeded`. |
+| Replacement | A second relay connection for the same computer closes the first with `4001`; the replaced client stops and does not connect again; the device's session closes with `4005`; the new connection serves devices. |
+| Offline and unlinked | A device connecting to a computer that is not connected gets `4002`. Unlinking the computer closes the device's session and the computer's connection with `4003`, and the client stops for good. |
+| Push | The computer encrypts a notification for the device's push subscription and asks the service to deliver it. The stand-in receives it with a VAPID signature that verifies against the service's published key, and it decrypts with the subscription's keys. The service only ever held the ciphertext and the endpoint URL. |
+| The real zerohead server | `zerohead serve` with a fresh data directory, never linked, makes no request to the service. `zerohead connect` refuses a plain `http` address, then links the running server through the device-code flow (and says so instead of linking twice). The device library calls zerohead's API through the relay (`companies.list`, `companies.create`, `events.subscribe`, `projects.create`, `connect.status`, `devices.list`) and receives its events; none of that text reaches the service. `push.test` arrives at the stand-in push service through the service, and decrypts. `zerohead connect refuse` closes the device's session with `4401` and turns its next one away until `zerohead connect allow`. After `zerohead disconnect` the session closes with `4003`, the server does not connect again, and the service no longer lists the computer or issues passes for it. The server stops cleanly. |
+| Cleanup | Every process the run started has exited and nothing answers on the service's port. This also happens when a check fails. |
+
+### What it does not prove
+
+Nothing is deployed. No Cloudflare account, no real email and no real push service are involved, and the run contacts nothing outside this machine. So it says nothing about the deployed platform: its WebSocket size limits, hibernation in production, real push services, or TLS. The device library runs in Node here, not in a browser. The end-to-end encryption design itself has not had a security review (PROTOCOL.md §7).
+
+### What the run changes
+
+`PUSH_ALLOW_LOOPBACK=1` is set for this run only, so the stand-in push service can be an `http://127.0.0.1` address (PROTOCOL.md §8.1). Never set it on a deployed service.
+
+The run does not read or write `connect/.dev.vars`: its keys are generated for the run and kept in the temporary folder, which is deleted at the end. Wrangler's own files for the run are kept there too.
+
+## Deploying to Cloudflare (Owner Steps)
+
+Do not run these steps during automated/local test runs. When ready to deploy to production:
+
+1. **Authenticate Wrangler:**
+   ```bash
+   pnpm exec wrangler login
+   ```
+
+2. **Create the production D1 database:**
+   ```bash
+   pnpm exec wrangler d1 create zerohead-connect
+   ```
+   Copy the returned `database_id` into `connect/wrangler.jsonc` under `d1_databases[0].database_id`.
+
+3. **Apply D1 migrations remotely:**
+   ```bash
+   pnpm exec wrangler d1 migrations apply zerohead-connect --remote
+   ```
+
+4. **Pick your domain and configure `BETTER_AUTH_URL` and `VAPID_SUBJECT`:**
+   - Update `vars.BETTER_AUTH_URL` in `wrangler.jsonc` to your production HTTPS origin (e.g., `https://connect.<your-domain>`), with no trailing slash.
+   - Update `vars.VAPID_SUBJECT` to your contact URI (e.g., `mailto:ops@<your-domain>`).
+   - Add a `routes` entry (custom domain) in `wrangler.jsonc` or bind the custom domain in the Cloudflare dashboard.
+
+5. **Generate and upload production secrets:**
+   Generate strong production values locally (e.g. using `pnpm run generate:dev-vars` into a temporary file, or `openssl` / WebCrypto) and upload each secret via Wrangler (never commit them):
+   ```bash
+   pnpm exec wrangler secret put BETTER_AUTH_SECRET
+   pnpm exec wrangler secret put ACCESS_PASS_PRIVATE_KEY_JWK
+   pnpm exec wrangler secret put VAPID_PRIVATE_KEY_JWK
+   ```
+   - To rotate the access-pass signing key without invalidating existing passes, set `ACCESS_PASS_EXTRA_PUBLIC_JWKS` to a JSON array containing the previous public JWK(s) before rotating `ACCESS_PASS_PRIVATE_KEY_JWK`.
+
+6. **Deploy the Worker:**
+   ```bash
+   pnpm exec wrangler deploy
+   ```
+
+7. **Verify post-deploy:**
+   - `GET https://connect.<your-domain>/health` -> `{"ok":true,"service":"zerohead-connect"}`
+   - `GET https://connect.<your-domain>/.well-known/jwks.json` -> verify public key only (no `"d"` field)
+   - `GET https://connect.<your-domain>/v1/push/vapid-public-key` -> verify 87-char base64url VAPID public key

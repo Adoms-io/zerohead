@@ -35,6 +35,11 @@ handoffs and `/ws` API), the Claude Code, Codex, OpenCode, Pi, HTTP and process
 adapters, and the web app (including the memory screens). The server also has cost records, monthly dollar
 budgets, subscription usage windows, approvals and Web Push (`plan/05` §3, §7); the web
 app has their screens too (approvals, spending, usage, held agents, notifications).
+zerohead Connect exists on the computer's side: the service (`connect/`), the computer's
+client (`crates/link`) and the device library (`connect/device/`), with `zerohead connect`
+/ `disconnect` linking the install and `zerohead serve` serving verified device sessions
+through the relay with the `/ws` code (`plan/05` §9). The hosted web app that uses it is not
+built yet, and nothing is deployed.
 Next: the rest of `plan/04-first-build.md`; `plan/06-build-log.md` tracks each
 layer.
 
@@ -50,7 +55,11 @@ layer.
 | `plan/04-first-build.md` | Scope and order of the first build, per-company storage, company memory, budgets, and how each agent is driven |
 | `plan/05-technical-design.md` | The contract code is built against: layout, conventions, client protocol, schema, adapter interface, engine rules |
 | `plan/06-build-log.md` | Status of each layer, decisions made during the build, and what isn't verified live |
-| `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `memory`, `engine`, `server`, `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
+| `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `memory`, `engine`, `server`, `link` (the Connect client), `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
+| `crates/link/` | The computer's Connect client: device-code sign-in, relay socket, HPKE sessions, access-pass checks, push. Feature `test-support` has a stand-in service and a test device for other crates' tests. `crates/link/README.md` |
+| `crates/server/src/connect/` | Connect inside the server: the private link file (`connect-link.json`), the supervisor that keeps the link in step with it, remote sessions (served by `ws::serve`), refusals, status, pushes through the service |
+| `connect/` | The hosted Connect service (TypeScript, Cloudflare Workers): accounts, relay, access passes, push relay. `connect/PROTOCOL.md` is the wire contract; `connect/README.md` |
+| `connect/device/` | The device library a browser uses to reach a computer through the relay. `connect/device/README.md` |
 | `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand. `web/public/push-sw.js` is the Web Push and notification-tap code, imported by the generated service worker (`importScripts` in `web/vite.config.ts`) |
 | `crates/runner/ADAPTER-NOTES.md` | Real CLI flags, documented formats, and adapter command lines (`claude_code`, `codex`, `opencode`, `pi`, `http`, `process`) |
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
@@ -61,9 +70,10 @@ layer.
 ## Stack
 
 Built so far: the Rust server (`crates/`, including company memory and the
-`claude_code`, `codex`, `opencode`, `pi`, `http`, and `process` adapters) and the
+`claude_code`, `codex`, `opencode`, `pi`, `http`, and `process` adapters), the
 web app (`web/`, including the company memory, approvals, spending and notification
-screens). Cursor (sidecar), Connect, and the connectors are planned.
+screens), and Connect's service, client and device library, wired into the server and CLI.
+Cursor (sidecar), Connect's hosted web app, and the connectors are planned.
 
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,
   running as a per-user background service. No WSL requirement.
@@ -101,6 +111,9 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Run the server | `cargo run -p zerohead -- serve` (settings: `plan/05` §2) |
 | Pair a device | `cargo run -p zerohead -- pair` |
 | Is it running? | `cargo run -p zerohead -- status` |
+| Link to Connect | `cargo run -p zerohead -- connect --url <https service>` (`--relink` to replace a link); `connect status`, `connect refuse <id>`, `connect allow <id>`, `disconnect`. Plain http only for a loopback address |
+| Connect service check & test | `pnpm --dir connect install --frozen-lockfile`, then `pnpm --dir connect typecheck && pnpm --dir connect test` |
+| Connect end-to-end run | `pnpm --dir connect interop` (local only, ~4 minutes): the real service in local workerd, the link example, the device library, and a stage that drives the real `zerohead serve`. Not part of CI. Deploys nothing |
 | Web dev server | `pnpm --dir web dev` (proxies `/ws` and `/api` to the server) |
 | Web check & test | `pnpm --dir web typecheck && pnpm --dir web test` |
 | Web build | `pnpm --dir web build` (outputs `web/dist`) |
@@ -108,6 +121,9 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Real-agent smoke | `ZEROHEAD_REAL_AGENTS=1 cargo test -p zerohead-server --test real_agents -- --ignored --nocapture real_claude` (and `real_codex`). Ignored unless that variable is set. Each run spends the subscription. Never run these in CI, and never run them unless the owner asks |
 
 - The end-to-end gate is `crates/server/tests/e2e.rs`. Every change must keep it green.
+- Connect tests in Rust use `zerohead_link::testing` (feature `test-support`): a stand-in service on
+  loopback that issues real access passes. Nothing contacts a real service; never `wrangler login`
+  or deploy from an agent session.
 - Tests use `zerohead-fake-agent` (`crates/fake-agent`), found through
   `zerohead_fake_agent::binary_path()`. The real-agent smokes above are the only
   exception, and only when the owner asks.

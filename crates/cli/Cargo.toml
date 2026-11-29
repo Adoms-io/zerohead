@@ -11,7 +11,9 @@ description = "A control plane for autonomous AI companies"
 workspace = true
 
 [dependencies]
+zerohead-core.workspace = true
 zerohead-engine.workspace = true
+zerohead-link.workspace = true
 zerohead-runner.workspace = true
 zerohead-server.workspace = true
 zerohead-store.workspace = true
@@ -21,7 +23,9 @@ etcetera.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+serde_json.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+zerohead-link = { workspace = true, features = ["test-support"] }

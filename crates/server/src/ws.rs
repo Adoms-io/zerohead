@@ -2,6 +2,7 @@
 //! companies a connection subscribed to.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -15,7 +16,9 @@ use tokio::sync::broadcast::error::RecvError;
 use zerohead_core::rpc::{
     AuthLoginParams, AuthLoginResult, Empty, EventsSubscribeParams, EventsUnsubscribeParams,
 };
-use zerohead_core::{CompanyId, DeviceId, EventFrame, Request, RpcError};
+use zerohead_core::{
+    CompanyId, DeviceId, EventFrame, InstallEvent, InstallEventFrame, Request, RpcError,
+};
 use zerohead_engine::Published;
 
 use crate::AppState;
@@ -45,10 +48,64 @@ pub(crate) async fn upgrade(State(state): State<AppState>, upgrade: WebSocketUpg
     upgrade
         .max_message_size(2 * 1024 * 1024)
         .max_frame_size(2 * 1024 * 1024)
-        .on_upgrade(move |socket| serve(socket, state, guard))
+        .on_upgrade(move |socket| async move {
+            serve(
+                &mut WsTransport(socket),
+                &state,
+                Session::default(),
+                Some(guard),
+            )
+            .await;
+        })
 }
 
-struct UnauthenticatedSocket {
+/// What a connection carries the protocol over: a `/ws` socket here, or a Connect session
+/// (`connect::remote`). Both are served by [`serve`], so they get the same methods, checks and
+/// limits.
+pub(crate) trait Transport: Send {
+    /// The next message. `None` when the connection is gone or broke a transport limit.
+    fn recv(&mut self) -> impl Future<Output = Option<Incoming>> + Send;
+    /// Sends one text message. Waits while the peer is slow; `Err` when it is gone.
+    fn send_text(&mut self, text: String) -> impl Future<Output = Result<(), ()>> + Send;
+}
+
+pub(crate) enum Incoming {
+    Text(String),
+    /// Something that is not a text message, which the protocol ignores.
+    Ignored,
+}
+
+/// Why [`serve`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// The peer went away, or the transport refused a message.
+    Gone,
+    /// No `auth.login` in time.
+    LoginTimeout,
+    /// The connection fell too far behind the events.
+    Lagged,
+    /// The device was revoked or refused.
+    Revoked,
+    ServerStopping,
+}
+
+struct WsTransport(WebSocket);
+
+impl Transport for WsTransport {
+    async fn recv(&mut self) -> Option<Incoming> {
+        match self.0.recv().await {
+            Some(Ok(Message::Text(text))) => Some(Incoming::Text(text.as_str().to_owned())),
+            Some(Ok(_)) => Some(Incoming::Ignored),
+            _ => None,
+        }
+    }
+
+    async fn send_text(&mut self, text: String) -> Result<(), ()> {
+        self.0.send(Message::text(text)).await.map_err(drop)
+    }
+}
+
+pub(crate) struct UnauthenticatedSocket {
     state: AppState,
     active: bool,
 }
@@ -72,7 +129,7 @@ impl Drop for UnauthenticatedSocket {
 
 /// One connection's state.
 #[derive(Default)]
-struct Session {
+pub(crate) struct Session {
     /// Set by a successful `auth.login`.
     device: Option<DeviceId>,
     subscriptions: HashSet<CompanyId>,
@@ -81,6 +138,14 @@ struct Session {
 }
 
 impl Session {
+    /// A connection that is signed in from the start: a verified Connect session.
+    pub(crate) fn signed_in(device: DeviceId) -> Self {
+        Self {
+            device: Some(device),
+            ..Self::default()
+        }
+    }
+
     fn wants(&self, published: &Published) -> bool {
         self.device.is_some()
             && (published.event.is_company_level()
@@ -88,35 +153,45 @@ impl Session {
     }
 }
 
-async fn serve(mut socket: WebSocket, state: AppState, mut unauthenticated: UnauthenticatedSocket) {
+/// Serves one connection until it ends. `unauthenticated` is the `/ws` slot a connection holds
+/// until it logs in; a connection that starts signed in has none and no login deadline.
+pub(crate) async fn serve<T: Transport>(
+    transport: &mut T,
+    state: &AppState,
+    mut session: Session,
+    mut unauthenticated: Option<UnauthenticatedSocket>,
+) -> Ended {
     let mut events = state.engine.subscribe();
+    let mut install_events = state.connect.subscribe();
     let mut revoked = state.revoked.subscribe();
-    let mut session = Session::default();
     let login_deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
     let login_timeout = tokio::time::sleep_until(login_deadline);
     tokio::pin!(login_timeout);
     loop {
+        let waiting_for_login = unauthenticated.as_ref().is_some_and(|slot| slot.active);
         tokio::select! {
-            () = &mut login_timeout, if unauthenticated.active => break,
-            message = socket.recv() => {
-                let Some(Ok(message)) = message else { break };
-                let Message::Text(text) = message else { continue };
+            () = &mut login_timeout, if waiting_for_login => return Ended::LoginTimeout,
+            message = transport.recv() => {
+                let Some(message) = message else { return Ended::Gone };
+                let Incoming::Text(text) = message else { continue };
                 if let Some(device) = &session.device
-                    && !device_exists(&state, device).await
+                    && !device_exists(state, device).await
                 {
-                    break;
+                    return Ended::Revoked;
                 }
-                let response = respond(&state, &mut session, text.as_str()).await;
-                if session.device.is_some() {
-                    unauthenticated.release();
+                let response = respond(state, &mut session, text.as_str()).await;
+                if session.device.is_some()
+                    && let Some(slot) = unauthenticated.as_mut()
+                {
+                    slot.release();
                 }
                 if let Some(device) = &session.device
-                    && !device_exists(&state, device).await
+                    && !device_exists(state, device).await
                 {
-                    break;
+                    return Ended::Revoked;
                 }
-                if send(&mut socket, &response).await.is_err() {
-                    break;
+                if send(transport, &response).await.is_err() {
+                    return Ended::Gone;
                 }
             }
             event = events.recv() => match event {
@@ -125,9 +200,9 @@ async fn serve(mut socket: WebSocket, state: AppState, mut unauthenticated: Unau
                         continue;
                     }
                     if let Some(device) = &session.device
-                        && !device_exists(&state, device).await
+                        && !device_exists(state, device).await
                     {
-                        break;
+                        return Ended::Revoked;
                     }
                     session.seq += 1;
                     let frame = EventFrame {
@@ -135,21 +210,37 @@ async fn serve(mut socket: WebSocket, state: AppState, mut unauthenticated: Unau
                         seq: session.seq,
                         event: published.event,
                     };
-                    if send(&mut socket, &frame).await.is_err() {
-                        break;
+                    if send(transport, &frame).await.is_err() {
+                        return Ended::Gone;
                     }
                 }
                 // This connection fell too far behind and lost events. Closing makes the client
                 // reconnect and load fresh state.
-                Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => break,
+                Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => return Ended::Lagged,
+            },
+            event = install_events.recv() => match event {
+                Ok(status) => {
+                    if session.device.is_none() {
+                        continue;
+                    }
+                    session.seq += 1;
+                    let frame = InstallEventFrame {
+                        seq: session.seq,
+                        event: InstallEvent::ConnectChanged { status },
+                    };
+                    if send(transport, &frame).await.is_err() {
+                        return Ended::Gone;
+                    }
+                }
+                Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => return Ended::Lagged,
             },
             device = revoked.recv() => match device {
-                Ok(device) if session.device.as_ref() == Some(&device) => break,
+                Ok(device) if session.device.as_ref() == Some(&device) => return Ended::Revoked,
                 Ok(_) => {},
-                error if revoke_error_requires_close(&error) => break,
+                error if revoke_error_requires_close(&error) => return Ended::Revoked,
                 Err(_) => {},
             },
-            () = state.shutdown.cancelled() => break,
+            () = state.shutdown.cancelled() => return Ended::ServerStopping,
         }
     }
 }
@@ -167,9 +258,9 @@ async fn device_exists(state: &AppState, device: &DeviceId) -> bool {
     )
 }
 
-async fn send(socket: &mut WebSocket, message: &impl Serialize) -> Result<(), ()> {
+async fn send(transport: &mut impl Transport, message: &impl Serialize) -> Result<(), ()> {
     let text = serde_json::to_string(message).map_err(drop)?;
-    socket.send(Message::text(text)).await.map_err(drop)
+    transport.send_text(text).await
 }
 
 /// Answers one request frame.

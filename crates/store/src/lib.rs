@@ -4,6 +4,7 @@
 //! Every call is synchronous. Async callers run them on blocking threads.
 
 mod company;
+mod connect;
 mod db;
 mod instance;
 mod push;
@@ -14,6 +15,7 @@ pub use company::{
     ApprovalRequest, BudgetPosition, CompanyDb, NewAgent, NewCost, NewEstimate, NewTask,
     RecordedProcess, RunFilter, RunFinish, TaskFilter, TaskPatch,
 };
+pub use connect::{StoredConnectDevice, UNNAMED_CONNECT_DEVICE};
 pub use instance::Store;
 pub use push::{StoredSubscription, VAPID_PRIVATE_SETTING};
 pub use secret::new_token;

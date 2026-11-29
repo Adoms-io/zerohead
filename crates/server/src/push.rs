@@ -277,7 +277,13 @@ fn deliver(state: &AppState, notice: &Notice, only_device: Option<&DeviceId>) {
         }
     })
     .to_string();
+    let connect_devices = crate::connect::connect_device_ids(state);
     for subscription in subscriptions {
+        // A Connect device's notification goes through the service, encrypted here.
+        if let Some(connect_device_id) = connect_devices.get(&subscription.device_id) {
+            crate::connect::push(state, connect_device_id, &subscription, payload.as_bytes());
+            continue;
+        }
         let message = match build_message(&private_key, &subscription, payload.as_bytes()) {
             Ok(message) => message,
             Err(error) => {
@@ -321,6 +327,13 @@ pub(crate) fn subscribe(
     params: zerohead_core::PushSubscribeParams,
 ) -> rpc::Outcome<zerohead_core::rpc::Empty> {
     let subscription = params.subscription;
+    if let Some(checked) = crate::connect::check_push_subscription(state, device, &subscription) {
+        checked?;
+        state
+            .store
+            .upsert_push_subscription(device, &subscription)?;
+        return Ok(zerohead_core::rpc::Empty {});
+    }
     if !subscription.endpoint.starts_with("https://") {
         return Err(zerohead_core::RpcError::invalid("a push endpoint must use https").into());
     }

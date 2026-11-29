@@ -185,6 +185,11 @@ pub struct Device {
     pub name: String,
     pub created_at: i64,
     pub last_seen_at: Option<i64>,
+    /// Set for a device that reaches this computer through zerohead Connect: its ID at the
+    /// service. Absent for a paired device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub connect_device_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
