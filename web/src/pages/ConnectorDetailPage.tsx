@@ -494,17 +494,16 @@ function AccessCard({ companyId, connector }: { companyId: CompanyId; connector:
             ))}
           </Select>
         </Field>
-        <fieldset className="space-y-1.5">
-          <legend className="text-sm font-medium text-[var(--text)]">What it may use</legend>
-          <label className="flex min-h-11 items-center gap-2 text-sm text-[var(--text)]">
-            <input type="radio" name="grant-scope" checked={whole} onChange={() => setWhole(true)} />
-            Every tool of this connector
-          </label>
-          <label className="flex min-h-11 items-center gap-2 text-sm text-[var(--text)]">
-            <input type="radio" name="grant-scope" checked={!whole} onChange={() => setWhole(false)} />
-            Only the tools I name
-          </label>
-        </fieldset>
+        <Field label="What it may use" htmlFor="grant-scope">
+          <Select
+            id="grant-scope"
+            value={whole ? "connector" : "tools"}
+            onChange={(event) => setWhole(event.target.value === "connector")}
+          >
+            <option value="connector">Every tool of this connector</option>
+            <option value="tools">Only the tools I name</option>
+          </Select>
+        </Field>
         {!whole ? (
           <Field
             label="Tool names"

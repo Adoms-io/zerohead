@@ -450,7 +450,7 @@ describe("Connectors screens", () => {
     const access = (await screen.findByRole("heading", { name: "Who may use it" })).closest("div")!;
     expect(await within(access).findByText("Only echo")).toBeInTheDocument();
     await user.selectOptions(within(access).getByLabelText("Agent"), "agent-1");
-    await user.click(within(access).getByLabelText("Only the tools I name"));
+    await user.selectOptions(within(access).getByLabelText("What it may use"), "tools");
     await user.type(within(access).getByLabelText("Tool names"), "echo, headers");
     await user.click(within(access).getByRole("button", { name: "Grant access" }));
     await waitFor(() =>
@@ -475,7 +475,7 @@ describe("Connectors screens", () => {
     });
     await screen.findByRole("option", { name: "Ada" });
     await user.selectOptions(screen.getByLabelText("Agent"), "agent-1");
-    await user.click(screen.getByLabelText("Only the tools I name"));
+    await user.selectOptions(screen.getByLabelText("What it may use"), "tools");
     await user.click(screen.getByRole("button", { name: "Grant access" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("Name at least one tool");
     expect(calls.filter((c) => c.method === "connectors.grant")).toHaveLength(0);

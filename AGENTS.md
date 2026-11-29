@@ -29,12 +29,14 @@ day one, and its main edge is living company memory (see `plan/02` §4).
 
 ## Status
 
-**Phase 1: building. The core loop, company memory (server and web), and six agent adapters are in place:**
+**Phase 1: building. The core loop, company memory (server and web), six agent adapters and connectors (GitHub-style outside MCP servers) are in place:**
 the Rust workspace (including `memory` wired into prompts, `/mcp` tools, automatic
 handoffs and `/ws` API), the Claude Code, Codex, OpenCode, Pi, HTTP and process
 adapters, and the web app (including the memory screens). The server also has cost records, monthly dollar
 budgets, subscription usage windows, approvals and Web Push (`plan/05` §3, §7); the web
 app has their screens too (approvals, spending, usage, held agents, notifications).
+Connectors (`crates/connectors`, wired into the server and the app) let agents use outside MCP
+servers under the owner's grants and approvals; nothing has been run against a real service.
 Next: the rest of `plan/04-first-build.md`; `plan/06-build-log.md` tracks each
 layer.
 
@@ -50,8 +52,9 @@ layer.
 | `plan/04-first-build.md` | Scope and order of the first build, per-company storage, company memory, budgets, and how each agent is driven |
 | `plan/05-technical-design.md` | The contract code is built against: layout, conventions, client protocol, schema, adapter interface, engine rules |
 | `plan/06-build-log.md` | Status of each layer, decisions made during the build, and what isn't verified live |
-| `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `memory`, `engine`, `server`, `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
+| `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `memory`, `connectors`, `engine`, `server`, `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
 | `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand. `web/public/push-sw.js` is the Web Push and notification-tap code, imported by the generated service worker (`importScripts` in `web/vite.config.ts`) |
+| `crates/connectors/DESIGN.md` | Connectors: the design, the decisions made wiring them in, and every limit. `src/presets.json` is GitHub, Slack and Google Workspace as data. `tests/standin` is the stand-in MCP server the server's tests and the browser test use (`cargo run -p zerohead-connectors --example standin`) |
 | `crates/runner/ADAPTER-NOTES.md` | Real CLI flags, documented formats, and adapter command lines (`claude_code`, `codex`, `opencode`, `pi`, `http`, `process`) |
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
@@ -60,9 +63,9 @@ layer.
 
 ## Stack
 
-Built so far: the Rust server (`crates/`, including company memory and the
+Built so far: the Rust server (`crates/`, including company memory, connectors and the
 `claude_code`, `codex`, `opencode`, `pi`, `http`, and `process` adapters) and the
-web app (`web/`, including the company memory, approvals, spending and notification
+web app (`web/`, including the company memory, approvals, spending, notification and connector
 screens). Cursor (sidecar), Connect, and the connectors are planned.
 
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,
@@ -81,7 +84,7 @@ screens). Cursor (sidecar), Connect, and the connectors are planned.
   no test contacts a push service.
 - **First agents:** Claude Code, Codex, OpenCode, Pi (CLIs), HTTP and process
   adapters (built); Cursor (TypeScript SDK in a sidecar, planned).
-- **First connectors:** GitHub, a generic MCP gateway, Slack, Google Workspace.
+- **Connectors:** a generic MCP gateway (Streamable HTTP, static credentials sealed in the company database under `<data dir>/connector.key`) with GitHub, Slack and Google Workspace as presets. Slack and Google wait on OAuth sign-in, which does not exist yet. Agents see a connector's tools as `x_<slug>_<tool>`, only where the owner granted them; a tool can need the owner's approval per call (`external_action` approvals, one call each).
 - **API types:** Rust types are the source of truth; the web app's TypeScript
   types are generated from them with ts-rs.
 - **Still open:** paid tiers and domain names. See `plan/03`.
@@ -104,7 +107,7 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Web dev server | `pnpm --dir web dev` (proxies `/ws` and `/api` to the server) |
 | Web check & test | `pnpm --dir web typecheck && pnpm --dir web test` |
 | Web build | `pnpm --dir web build` (outputs `web/dist`) |
-| Web browser test | `pnpm --dir web e2e` (Playwright). Not part of CI |
+| Web browser test | `pnpm --dir web e2e` (Playwright). Not part of CI. `connectors.spec.ts` starts the stand-in MCP server (builds the `standin` example) |
 | Real-agent smoke | `ZEROHEAD_REAL_AGENTS=1 cargo test -p zerohead-server --test real_agents -- --ignored --nocapture real_claude` (and `real_codex`). Ignored unless that variable is set. Each run spends the subscription. Never run these in CI, and never run them unless the owner asks |
 
 - The end-to-end gate is `crates/server/tests/e2e.rs`. Every change must keep it green.

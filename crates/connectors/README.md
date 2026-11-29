@@ -13,12 +13,12 @@ The crate opens no database and knows nothing about runs. The server passes one 
 connectors and grants in with each request as an `Access`, and stores what comes back.
 `seal` and `open` keep credentials encrypted at rest under a `SecretKey`.
 
-This crate is not wired into the server yet.
+`crates/server` wires it in: the tables, the owner's methods on `/ws`, the tools on `/mcp` and the approval of a call that needs one (`plan/05` sections 3, 4, 6 and 7).
 
 ## Tests
 
 `cargo test -p zerohead-connectors`. The tests use a stand-in MCP server on loopback
-(`tests/standin`) that can behave well and badly. Nothing contacts a real service.
+(`tests/standin`) that can behave well and badly. Nothing contacts a real service. The server's tests and the browser test reuse it: `cargo run -p zerohead-connectors --example standin` runs it as a program that prints each tool call it receives.
 
 ## Limits
 

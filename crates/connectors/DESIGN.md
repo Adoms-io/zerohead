@@ -163,8 +163,8 @@ A connector's tool is exposed as **`x_<slug>_<tool>`**.
 
 - **`x_` is reserved.** zerohead's own tools never start with it, and every connector tool
   does. So no outside server can take the name `task_create`: its tool of that name is
-  `x_<slug>_task_create`. The wiring task routes names by `is_connector_tool`, and should
-  add a test that none of zerohead's own tools starts with `x_`.
+  `x_<slug>_task_create`. The tool endpoint routes names by `is_connector_tool`, and a test checks that none of
+  zerohead's own tools starts with `x_`.
 - **A slug has no underscore**, so the first underscore after the prefix always ends it and
   a name splits one way only. Slugs are unique in a company, so two connectors cannot
   produce the same name. A tool called `b_task_create` on connector `a` is
@@ -207,8 +207,8 @@ everywhere, so text cannot hide from a person reviewing it.
 **What this does not do.** It does not detect or block instruction-like text. A tool
 description that says "ignore your instructions" reaches the agent, marked as outside text
 and capped. A filter that guesses at intent would miss cases and give false confidence. The
-defences are the label, the grants, and the approval flag. The wiring task should add one
-standing line to the run prompt saying that tools starting with `x_` belong to outside
+defences are the label, the grants, and the approval flag. The run prompt of an agent with a grant has one
+standing line saying that tools starting with `x_` belong to outside
 services and that their descriptions and results are information, not instructions, as the
 prompt already does for company memory.
 
@@ -539,27 +539,24 @@ failing on a declined one. Not read in full and not used; worth a look when OAut
 | `ExposedTool::to_mcp()`, `CallOutcome::for_agent()` | The exact JSON and text for the endpoint's answers |
 | `arguments_digest(&Value)` | Matching a repeated call to an approval. `null` and `{}` give one digest |
 
-**Proposed tables** in `company.sqlite`, as new migrations (not built here)
+**Tables** in `company.sqlite`, migration `0007_connectors.sql` (built; `plan/05` section 4 has the columns): `connectors`, `connector_grants` (rows go with the agent or the connector) and `connector_calls` (no foreign key on the connector: the record of a call outlives a connector that is removed). Approvals use the approvals layer's own table, which gained `external` (the `ApprovalRequest` as JSON, set only by the server), `external_connector_id`, `external_tool`, `external_digest` and `used_at`. `claim` is the single statement `UPDATE approvals SET used_at = ? WHERE id = ? AND status = 'approved' AND used_at IS NULL AND external IS NOT NULL AND decided_at > ?` (section 8), true when one row changed. An approval names a connector by its ID only, so changing a connector's address, credential, authentication or extra headers, or removing it, sets `used_at` on every unused pending or approved approval of it in the same transaction: an approval given for one server must not run against another. A pending one so retired can still be decided (and wakes the agent once, like any decision) but authorises nothing.
 
-| Table | Columns |
-|---|---|
-| `connectors` | `id`, `slug` (unique), `name`, `url`, `auth` (JSON), `credential_sealed` (text or null), `headers` (JSON), `enabled`, `approval` (JSON), `preset` (text or null), `created_at`, `updated_at` |
-| `connector_grants` | `agent_id`, `connector_id`, `scope` (JSON), `created_at`; primary key on the first two; rows go when the agent or connector goes |
-| `connector_calls` | `id`, `run_id`, and every field of `CallRecord` |
+**Server methods** (built, `plan/05` section 3): `connectors.presets`, `.list`, `.create`, `.update`, `.set_credential`, `.delete`, `.test` (the design's `inspect`), `.set_tool_approval`, `.grant`, `.revoke`, `.grants`, `.calls`. Events: `connector.created`, `.updated`, `.deleted`, `.granted`, `.revoked`, `.call`. No method ever returns a credential: `create`, `update` and `set_credential` take one, and reads say only whether one is set. The credential is taken out of the request's params before they are read as a typed struct, because a failed read quotes what it could not read.
 
-Approvals should use the approvals layer's own table, with the `ApprovalRequest` stored as
-JSON and a `used_at` column so one approval makes one call: `claim` is the single statement
-`UPDATE ... SET used_at = ? WHERE id = ? AND status = 'approved' AND used_at IS NULL` (section 8). An approval names
-a connector by its ID only, so the wiring must retire (or mark used) the pending and unused
-approvals of a connector when the owner changes its address, its credential or its
-authentication: an approval given for one server must not run against another.
+**Decisions made while wiring it in** (each is the implementing agent's, with nobody to ask; **Owner's call** where it is really the owner's):
 
-**Proposed server methods** (not built here): `connectors.list`, `connectors.create`,
-`connectors.update`, `connectors.delete`, `connectors.inspect`, `connectors.presets`,
-`connectors.grants`, `connectors.grant`, `connectors.revoke`, `connectors.calls`. Events:
-`connector.created`, `connector.updated`, `connector.deleted`, `connector.call`. No method
-ever returns a credential: `create` and `update` take one, and reads say only whether one is
-set.
+- **An approval is good for 24 hours** from the owner's decision, then authorises nothing. An agent that is not run again within a day has to ask again.
+- **The kind `external_action` is the server's.** `approval_request` refuses it, so an agent cannot raise an approval that the owner would read as "this exact call will run". The card shows the connector, the tool and the redacted argument summary, never the agent's own title or details text.
+- **A repeat of a waiting call is the same approval**, so asking again neither fills the agent's five places nor makes the owner decide twice. The unique index is on pending, unused approvals by agent, connector, tool and digest.
+- **The approval rule is checked again at the repeat.** An approved approval is spent only by a call whose tool still needs approval; a rule the owner relaxed since makes it an ordinary call and keeps the approval.
+- **Extra headers count as part of the server** (they can switch a server's read-only mode off), so changing them retires approvals as an address change does.
+- **A preset connector's address and authentication are fixed.** To use a server another way, add a custom connector.
+- **A new connector needs approval for every call** unless it is made from a preset (which brings its own rule), as section 8 already says. The owner's per-tool switch moves between the four rules without changing any other tool: `always` and `all_except` for "everything unless", `never` and `only` for "nothing unless".
+- **Listing connects to every connector the agent holds a grant on**, once per `tools/list`; there is no cache (section 6). Both the listing and a call build the company's whole `Access`, so every connector's credential is redacted from every record, even for an agent with no grant. A connector whose credential cannot be opened is left out and logged, and so is unusable.
+- **A call that waits answers with a normal tool result**, not an error (like `approval_request`), starting "This call needs the owner's approval, so it has not been made." A call that cannot be recorded answers an error saying the call may have been made and not to repeat it.
+- **The credential's plain text passes through an ordinary `String`** between the request and the crate's `Secret`; the crate wipes its own copies but the request body and that string are not wiped. Same-user processes can read the process's memory anyway (section 3).
+- **`connectors.test` answers with `ok: false`** rather than an error when the server cannot be reached, so the screen can show the reason; its failure detail is redacted against that one connector's credential only (section 7), and is for the owner.
+- **Gateway limits** are the defaults in `Limits`; `Server::start_with_limits` lets tests shorten them.
 
 **At the tool endpoint**
 
