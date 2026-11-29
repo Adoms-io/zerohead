@@ -47,6 +47,7 @@ type HpkeSender = hpke::aead::AeadCtxS<AesGcm256, HkdfSha256, DhP256HkdfSha256>;
 fn vector(path: &str) -> Value {
     serde_json::from_str(match path {
         "keys" => include_str!("../../../connect/protocol/vectors/key-generation.json"),
+        "device" => include_str!("../../../connect/protocol/vectors/device-session.json"),
         _ => include_str!("../../../connect/protocol/vectors/session-roundtrip.json"),
     })
     .unwrap()
@@ -362,6 +363,57 @@ fn committed_session_vectors_match_both_directions_and_wrong_keys_fail() {
             )
             .is_err()
     );
+}
+
+/// `device-session.json` was produced by the device library (`connect/device`).
+/// The computer must open every frame of it and seal exactly the reply frames
+/// the device library is tested against.
+#[test]
+fn device_library_vector_opens_and_reply_frames_match() {
+    let v = vector("device");
+    let computer_id = v["computer_id"].as_str().unwrap();
+    let keys = ComputerKeys {
+        private_key: hexbytes(v["computer_private_key_hex"].as_str().unwrap()),
+        public_key: hexbytes(v["computer_public_key_hex"].as_str().unwrap()),
+    };
+    let frame = hexbytes(v["handshake_wire_frame_hex"].as_str().unwrap());
+    let opened = SecureChannel::open_handshake(&keys, computer_id, &frame).unwrap();
+    assert_eq!(
+        hex::encode(&opened.public_key),
+        v["device_public_key_hex"].as_str().unwrap()
+    );
+    assert_eq!(
+        opened.device_pub_hash,
+        v["device_public_key_sha256_base64url"].as_str().unwrap()
+    );
+    assert_eq!(
+        String::from_utf8(opened.plaintext.to_vec()).unwrap(),
+        v["handshake_plaintext_utf8"].as_str().unwrap()
+    );
+    let payload: crate::relay::HandshakePayload = serde_json::from_slice(&opened.plaintext).unwrap();
+    assert_eq!(payload.access_pass, v["access_pass"].as_str().unwrap());
+
+    let mut channel = opened.pending.finish().unwrap();
+    let device_messages = v["device_to_computer_messages"].as_array().unwrap();
+    assert_eq!(device_messages.len(), 2);
+    for m in device_messages {
+        let wire = hexbytes(m["wire_frame_hex"].as_str().unwrap());
+        assert_eq!(
+            String::from_utf8(channel.open_device_message(&wire).unwrap()).unwrap(),
+            m["plaintext_utf8"].as_str().unwrap()
+        );
+    }
+    let computer_messages = v["computer_to_device_messages"].as_array().unwrap();
+    assert_eq!(computer_messages.len(), 3);
+    for m in computer_messages {
+        let wire = channel
+            .seal_computer_message(m["plaintext_utf8"].as_str().unwrap().as_bytes())
+            .unwrap();
+        assert_eq!(hex::encode(wire), m["wire_frame_hex"].as_str().unwrap());
+    }
+
+    // The frame is bound to this computer: another computer id does not open it.
+    assert!(SecureChannel::open_handshake(&keys, "another-computer", &frame).is_err());
 }
 
 // ---------------------------------------------------------------------------

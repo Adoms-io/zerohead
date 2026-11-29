@@ -1,30 +1,25 @@
-import { base64UrlDecode, utf8Decode, utf8Encode } from "./bytes.js";
+import { base64UrlDecode, base64UrlEncode, bytesEqual } from "./bytes.js";
 import { CloseCodes, CloseReasons, DeviceClosed, DeviceRequestError } from "./close.js";
 import {
   createDeviceKeyPair,
-  describeDeviceKey,
+  exportPublicKey,
+  MemoryPinStore,
+  type ComputerPinStore,
+  type DeviceKeyPair,
   type KeyStore,
-  type StoredDeviceKey,
 } from "./keys.js";
-import { E2eeSession, MAX_RELAY_FRAME, SessionError, sameKey } from "./session.js";
-import { browserSocketOpener, type RelaySocket, type SocketOpener } from "./socket.js";
+import { MAX_FRAME_BYTES, Session, SessionError, startSession } from "./session.js";
 
-export interface ComputerPinStore {
-  get(computerId: string): Uint8Array | null | Promise<Uint8Array | null>;
-  pin(computerId: string, publicKey: Uint8Array): void | Promise<void>;
-}
-
-export class MemoryPinStore implements ComputerPinStore {
-  private readonly pins = new Map<string, Uint8Array>();
-
-  get(computerId: string): Uint8Array | null {
-    const found = this.pins.get(computerId);
-    return found ? new Uint8Array(found) : null;
-  }
-
-  pin(computerId: string, publicKey: Uint8Array): void {
-    this.pins.set(computerId, new Uint8Array(publicKey));
-  }
+/** The part of the standard `WebSocket` the library uses. */
+export interface WebSocketLike {
+  binaryType: string;
+  send(data: string | Uint8Array<ArrayBuffer>): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(
+    type: "open" | "message" | "close" | "error",
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    listener: (event: any) => void,
+  ): void;
 }
 
 export interface DeviceRecord {
@@ -37,15 +32,15 @@ export interface DeviceRecord {
   updated_at: number;
 }
 
-export interface ComputerSummary {
+export interface ComputerRecord {
   id: string;
   user_id: string;
   name: string;
   public_key: string;
-  online?: boolean;
   created_at: number;
   updated_at: number;
   last_seen_at: number | null;
+  online: boolean;
 }
 
 export interface AccessPass {
@@ -57,288 +52,308 @@ export interface AccessPass {
 }
 
 export interface DeviceClientOptions {
+  /** The Connect service, for example `https://connect.example`. */
   baseUrl: string;
   keyStore: KeyStore;
-  /** Account session token, sent as `Authorization: Bearer`. */
-  sessionToken: string;
-  fetch?: typeof fetch;
-  socketOpener?: SocketOpener;
+  /** Defaults to memory, which forgets every pin when the page is closed. */
   pins?: ComputerPinStore;
+  /**
+   * Account session token, sent as `Authorization: Bearer`. Leave it out in a
+   * browser that is signed in with the session cookie.
+   */
+  sessionToken?: string;
+  fetch?: typeof fetch;
+  /** Defaults to `new WebSocket(url)`. Node passes one that adds the bearer header. */
+  webSocket?: (url: string) => WebSocketLike;
+  /** How long to wait for the relay socket to open. Default 15 seconds. */
+  connectTimeoutMs?: number;
 }
 
-export class DeviceChannel {
-  readonly closed: Promise<DeviceClosed>;
-  private readonly queue: Uint8Array[] = [];
-  private readonly waiters: Array<{
-    resolve: (value: Uint8Array) => void;
-    reject: (err: DeviceClosed) => void;
-  }> = [];
-  private closedError: DeviceClosed | null = null;
-  private resolveClosed!: (err: DeviceClosed) => void;
+/**
+ * A browser may only send close codes 1000 and 3000–4999, so a refusal the
+ * document numbers 1003 or 1009 goes on the wire as 4400 (PROTOCOL.md §9).
+ */
+function wireCloseCode(code: number): number {
+  return code === CloseCodes.normal || code >= 3000 ? code : CloseCodes.decryptionFailed;
+}
 
-  constructor(private session: E2eeSession | null) {
+/** An open end-to-end encrypted channel to one computer. */
+export class DeviceChannel {
+  /** Resolves once, with the code and reason, when the channel ends for any reason. */
+  readonly closed: Promise<DeviceClosed>;
+  private end: DeviceClosed | null = null;
+  private resolveClosed!: (end: DeviceClosed) => void;
+  private readonly inbox: Uint8Array[] = [];
+  private readonly waiters: Array<{
+    resolve: (message: Uint8Array) => void;
+    reject: (end: DeviceClosed) => void;
+  }> = [];
+
+  /** @internal Use `DeviceClient.connect`. */
+  constructor(
+    private readonly socket: WebSocketLike,
+    private readonly session: Session,
+  ) {
     this.closed = new Promise((resolve) => {
       this.resolveClosed = resolve;
     });
-  }
-
-  private socket: RelaySocket | null = null;
-
-  attach(socket: RelaySocket): void {
-    this.socket = socket;
-  }
-
-  async send(plaintext: Uint8Array): Promise<void> {
-    this.assertOpen();
-    try {
-      const frame = await this.session!.sealDevice(plaintext);
-      if (frame.byteLength > MAX_RELAY_FRAME) {
-        this.fail(CloseCodes.messageTooBig, "message_too_big");
-        throw this.closedError!;
-      }
-      this.socket!.send(frame);
-    } catch (err) {
-      if (err instanceof DeviceClosed) throw err;
-      const code = err instanceof SessionError ? err.code : CloseCodes.decryptionFailed;
-      const reason = err instanceof SessionError ? err.reason : "decryption_failed";
-      this.fail(code, reason);
-      throw this.closedError!;
-    }
-  }
-
-  async receive(): Promise<Uint8Array> {
-    const queued = this.queue.shift();
-    if (queued) return queued;
-    if (this.closedError) throw this.closedError;
-    return new Promise((resolve, reject) => {
-      this.waiters.push({ resolve, reject });
+    socket.binaryType = "arraybuffer";
+    socket.addEventListener("message", (event) => this.onMessage(event.data));
+    socket.addEventListener("close", (event) => {
+      const code = typeof event.code === "number" && event.code > 0 ? event.code : 1006;
+      this.finish(code, event.reason || CloseReasons[code] || "");
     });
   }
 
-  close(code: number = CloseCodes.normal, reason = CloseReasons[code] ?? "normal_closure"): void {
-    this.fail(code, reason);
+  /** Encrypts and sends one message. Messages go out in the order `send` was called. */
+  async send(message: Uint8Array): Promise<void> {
+    if (this.end) throw this.end;
+    let frame: Uint8Array<ArrayBuffer>;
+    try {
+      frame = await this.session.seal(message);
+    } catch (err) {
+      if (err instanceof RangeError) throw err;
+      this.abort(CloseCodes.decryptionFailed);
+      throw this.end ?? err;
+    }
+    if (this.end) throw this.end;
+    this.socket.send(frame);
   }
 
-  ingestBinary(frame: Uint8Array): void {
-    if (this.closedError || !this.session) return;
-    if (frame.byteLength > MAX_RELAY_FRAME) {
-      this.fail(CloseCodes.messageTooBig, "message_too_big");
+  /** The next decrypted message, in order. Rejects with `DeviceClosed` once none are left. */
+  receive(): Promise<Uint8Array> {
+    const queued = this.inbox.shift();
+    if (queued) return Promise.resolve(queued);
+    if (this.end) return Promise.reject(this.end);
+    return new Promise((resolve, reject) => this.waiters.push({ resolve, reject }));
+  }
+
+  close(): void {
+    this.abort(CloseCodes.normal);
+  }
+
+  /** @internal Ends the channel from this side with a documented code. */
+  abort(code: number, reason = CloseReasons[code] ?? ""): void {
+    if (this.end) return;
+    this.finish(code, reason);
+    try {
+      if (code === 1006) this.socket.close();
+      else this.socket.close(wireCloseCode(code), reason);
+    } catch {
+      // The socket is already gone.
+    }
+  }
+
+  private onMessage(data: unknown): void {
+    if (this.end) return;
+    if (typeof data === "string") {
+      // §6.4 keepalive. Any other text frame is not part of the protocol.
+      if (data === "ping") this.socket.send("pong");
+      else if (data !== "pong") this.abort(CloseCodes.unsupportedData);
       return;
     }
-    void this.session.openComputer(frame).then(
-      (plain) => {
-        if (this.closedError) return;
+    if (!(data instanceof ArrayBuffer)) {
+      this.abort(CloseCodes.unsupportedData);
+      return;
+    }
+    if (data.byteLength > MAX_FRAME_BYTES) {
+      this.abort(CloseCodes.messageTooBig);
+      return;
+    }
+    this.session.open(new Uint8Array(data)).then(
+      (message) => {
+        if (this.end) return;
         const waiter = this.waiters.shift();
-        if (waiter) waiter.resolve(plain);
-        else this.queue.push(plain);
+        if (waiter) waiter.resolve(message);
+        else this.inbox.push(message);
       },
       (err: unknown) => {
-        if (err instanceof SessionError) this.fail(err.code, err.reason);
-        else this.fail(CloseCodes.decryptionFailed, "decryption_failed");
+        this.abort(err instanceof SessionError ? err.code : CloseCodes.decryptionFailed);
       },
     );
   }
 
-  ingestText(text: string): void {
-    if (this.closedError) return;
-    if (text === "ping") {
-      this.socket?.sendText("pong");
-      return;
-    }
-    this.fail(CloseCodes.unsupportedData, "unsupported_data");
-  }
-
-  observeClose(code: number, reason: string): void {
-    if (this.closedError) return;
-    this.finish(code, reason || CloseReasons[code] || "closed");
-  }
-
-  private assertOpen(): void {
-    if (this.closedError || !this.session || !this.socket) {
-      throw this.closedError ?? new DeviceClosed(CloseCodes.decryptionFailed, "decryption_failed");
-    }
-  }
-
-  private fail(code: number, reason: string): void {
-    if (this.closedError) return;
-    const socket = this.socket;
-    this.finish(code, reason);
-    try {
-      socket?.close(code, reason);
-    } catch {
-      // The peer may already be gone.
-    }
-  }
-
   private finish(code: number, reason: string): void {
-    if (this.closedError) return;
-    this.session?.wipe();
-    this.session = null;
-    this.socket = null;
-    this.closedError = new DeviceClosed(code, reason);
-    this.resolveClosed(this.closedError);
-    while (this.waiters.length > 0) this.waiters.shift()!.reject(this.closedError);
+    if (this.end) return;
+    this.session.wipe();
+    this.end = new DeviceClosed(code, reason);
+    this.resolveClosed(this.end);
+    for (const waiter of this.waiters.splice(0)) waiter.reject(this.end);
   }
 }
 
+/** The device's side of the Connect service: its key, its account calls, its channels. */
 export class DeviceClient {
   private readonly baseUrl: string;
-  private readonly fetchImpl: typeof fetch;
-  private readonly opener: SocketOpener;
   private readonly pins: ComputerPinStore;
-  private stored: StoredDeviceKey | null = null;
+  private keyPair: Promise<DeviceKeyPair> | null = null;
 
   constructor(private readonly options: DeviceClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
-    this.fetchImpl = options.fetch ?? fetch;
-    this.opener = options.socketOpener ?? browserSocketOpener;
     this.pins = options.pins ?? new MemoryPinStore();
   }
 
-  async ensureKey(): Promise<StoredDeviceKey> {
-    if (this.stored) return this.stored;
-    const existing = await this.options.keyStore.load();
-    const pair = existing ?? (await createDeviceKeyPair());
-    if (!existing) await this.options.keyStore.save(pair);
-    if (pair.privateKey.extractable) throw new Error("refusing an extractable device private key");
-    this.stored = await describeDeviceKey(pair);
-    return this.stored;
+  /** The device's 65-byte public key. Creates and stores the key pair on first use. */
+  async publicKey(): Promise<Uint8Array<ArrayBuffer>> {
+    return exportPublicKey((await this.key()).publicKey);
   }
 
+  /** `POST /v1/devices`. Keep the returned `id`: every later call needs it. */
   async register(name: string): Promise<DeviceRecord> {
-    const key = await this.ensureKey();
-    const body = await this.requestJson<{ device: DeviceRecord }>("POST", "v1/devices", {
+    const body = await this.request<{ device: DeviceRecord }>("POST", "/v1/devices", {
       name,
-      public_key: key.publicKeyB64,
+      public_key: base64UrlEncode(await this.publicKey()),
     });
     return body.device;
   }
 
-  async listComputers(): Promise<ComputerSummary[]> {
-    const body = await this.requestJson<{ computers: ComputerSummary[] }>("GET", "v1/computers");
-    return body.computers;
+  /** `GET /v1/computers`. */
+  async listComputers(): Promise<ComputerRecord[]> {
+    return (await this.request<{ computers: ComputerRecord[] }>("GET", "/v1/computers")).computers;
   }
 
-  async fetchAccessPass(deviceId: string, computerId: string): Promise<AccessPass> {
-    return this.requestJson<AccessPass>(
+  /** `POST /v1/computers/:computerId/access-pass`. A pass lasts 60 seconds and works once. */
+  async fetchAccessPass(computerId: string, deviceId: string): Promise<AccessPass> {
+    const pass = await this.request<AccessPass>(
       "POST",
-      `v1/computers/${encodeURIComponent(computerId)}/access-pass`,
+      `/v1/computers/${encodeURIComponent(computerId)}/access-pass`,
       { device_id: deviceId },
     );
+    if (typeof pass?.token !== "string" || typeof pass.computer_public_key !== "string") {
+      throw new DeviceRequestError(200, "invalid_response", "malformed access pass response");
+    }
+    return pass;
   }
 
-  async putPushSubscription(deviceId: string, endpoint: string): Promise<void> {
-    await this.requestJson("PUT", `v1/devices/${encodeURIComponent(deviceId)}/push-subscription`, {
+  /** `PUT /v1/devices/:deviceId/push-subscription`. Only the endpoint URL goes to the service. */
+  async setPushSubscription(deviceId: string, endpoint: string): Promise<void> {
+    await this.request("PUT", `/v1/devices/${encodeURIComponent(deviceId)}/push-subscription`, {
       endpoint,
     });
   }
 
   /**
-   * Opens an E2EE channel. A pinned computer key that differs from the pass
-   * is refused before a socket is opened and before Message 0 is built.
-   * Pass `accessPass` to present a token this call did not just fetch.
+   * Opens a channel to a computer: fetches a pass unless one is given, checks
+   * the computer's key against the pin, opens the relay socket and sends
+   * Message 0. Rejects with `DeviceClosed` when the channel cannot be opened.
+   *
+   * The computer does not acknowledge the handshake. If it refuses it, the
+   * channel closes with 4400 or 4401 soon after this resolves.
    */
-  async openChannel(input: {
+  async connect(input: {
     computerId: string;
     deviceId: string;
     accessPass?: AccessPass;
   }): Promise<DeviceChannel> {
-    const key = await this.ensureKey();
+    const deviceKey = await this.key();
     const pass =
-      input.accessPass ?? (await this.fetchAccessPass(input.deviceId, input.computerId));
-    const computerKey = decodeComputerKey(pass.computer_public_key);
+      input.accessPass ?? (await this.fetchAccessPass(input.computerId, input.deviceId));
+
+    // Refuse a wrong computer key before anything is sent anywhere.
+    let computerKey: Uint8Array<ArrayBuffer>;
+    try {
+      computerKey = base64UrlDecode(pass.computer_public_key);
+    } catch {
+      throw new DeviceClosed(CloseCodes.decryptionFailed, "invalid_computer_key");
+    }
     const pinned = await this.pins.get(input.computerId);
-    if (pinned && !sameKey(pinned, computerKey)) {
-      throw new DeviceClosed(CloseCodes.decryptionFailed, "decryption_failed");
+    if (pinned && !bytesEqual(pinned, computerKey)) {
+      throw new DeviceClosed(CloseCodes.decryptionFailed, "computer_key_mismatch");
+    }
+    let started: Awaited<ReturnType<typeof startSession>>;
+    try {
+      started = await startSession({
+        deviceKey,
+        computerPublicKey: computerKey,
+        computerId: input.computerId,
+        accessPass: pass.token,
+      });
+    } catch (err) {
+      if (err instanceof SessionError) throw new DeviceClosed(err.code, err.reason);
+      throw new DeviceClosed(CloseCodes.decryptionFailed, "invalid_computer_key");
     }
 
-    const established = await E2eeSession.establish(key.pair, computerKey, input.computerId);
-    const handshake = await established.handshake(pass.token);
-    const channel = new DeviceChannel(established.session);
-    let opened = false;
-    let failed: DeviceClosed | null = null;
-    const socket = this.opener.open(
-      this.relayUrl(input.computerId, pass.device_id),
-      { Authorization: `Bearer ${this.options.sessionToken}` },
-      {
-        onOpen: () => {
-          opened = true;
-        },
-        onBinary: (data) => channel.ingestBinary(data),
-        onText: (text) => channel.ingestText(text),
-        onClose: (code, reason) => {
-          failed = new DeviceClosed(code, reason);
-          channel.observeClose(code, reason);
-        },
-        onError: () => {
-          failed = new DeviceClosed(1006, "abnormal");
-          channel.observeClose(1006, "abnormal");
-        },
-      },
+    const url = new URL(
+      `${this.baseUrl}/v1/relay/device/${encodeURIComponent(input.computerId)}`,
     );
-    channel.attach(socket);
-    socket.send(handshake);
-    const deadline = Date.now() + 15_000;
-    while (!opened && !failed && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    if (failed) throw failed;
-    if (!opened) {
-      channel.close(1006, "abnormal");
-      throw new DeviceClosed(1006, "abnormal");
-    }
-    if (!pinned) await this.pins.pin(input.computerId, computerKey);
-    return channel;
-  }
-
-  private relayUrl(computerId: string, deviceId: string): string {
-    const url = new URL(this.baseUrl);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-    url.pathname = `/v1/relay/device/${encodeURIComponent(computerId)}`;
-    url.search = `?device_id=${encodeURIComponent(deviceId)}`;
-    return url.toString();
+    url.searchParams.set("device_id", input.deviceId);
+    const openSocket =
+      this.options.webSocket ?? ((target) => new WebSocket(target) as unknown as WebSocketLike);
+
+    return new Promise<DeviceChannel>((resolve, reject) => {
+      let socket: WebSocketLike;
+      try {
+        socket = openSocket(url.toString());
+      } catch {
+        started.session.wipe();
+        reject(new DeviceClosed(1006, "connect_failed"));
+        return;
+      }
+      const channel = new DeviceChannel(socket, started.session);
+      let opened = false;
+      const timer = setTimeout(
+        () => channel.abort(1006, "connect_timeout"),
+        this.options.connectTimeoutMs ?? 15_000,
+      );
+      void channel.closed.then((end) => {
+        clearTimeout(timer);
+        if (!opened) reject(end);
+      });
+      socket.addEventListener("open", () => {
+        opened = true;
+        clearTimeout(timer);
+        socket.send(started.handshake);
+        Promise.resolve(pinned ? undefined : this.pins.pin(input.computerId, computerKey)).then(
+          () => resolve(channel),
+          (err: unknown) => {
+            channel.close();
+            reject(err);
+          },
+        );
+      });
+    });
   }
 
-  private async requestJson<T>(method: string, path: string, body?: unknown): Promise<T> {
-    const response = await this.fetchImpl(`${this.baseUrl}/${path}`, {
+  private key(): Promise<DeviceKeyPair> {
+    this.keyPair ??= (async () => {
+      let pair = await this.options.keyStore.load();
+      if (!pair) {
+        pair = await createDeviceKeyPair();
+        await this.options.keyStore.save(pair);
+      }
+      if (pair.privateKey.extractable) {
+        throw new Error("the device private key must be non-extractable");
+      }
+      return pair;
+    })();
+    return this.keyPair;
+  }
+
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    const token = this.options.sessionToken;
+    const doFetch = this.options.fetch ?? ((input, init) => fetch(input, init));
+    const response = await doFetch(`${this.baseUrl}${path}`, {
       method,
       headers: {
-        Authorization: `Bearer ${this.options.sessionToken}`,
-        ...(body === undefined ? {} : { "Content-Type": "application/json" }),
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
       },
+      ...(token ? {} : { credentials: "include" }),
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    });
-    const text = await response.text();
-    const parsed: unknown = text.length === 0 ? {} : JSON.parse(text);
+    } as RequestInit);
+    const parsed = (await response.json().catch(() => null)) as {
+      error?: { code?: unknown; message?: unknown };
+    } | null;
     if (!response.ok) {
-      const envelope = parsed as { error?: { code?: string; message?: string } };
+      const code = parsed?.error?.code;
+      const message = parsed?.error?.message;
       throw new DeviceRequestError(
         response.status,
-        envelope.error?.code ?? "request_failed",
-        envelope.error?.message ?? response.statusText,
+        typeof code === "string" ? code : "request_failed",
+        typeof message === "string" ? message : `HTTP ${response.status}`,
       );
     }
     return parsed as T;
   }
-}
-
-function decodeComputerKey(encoded: string): Uint8Array {
-  let raw: Uint8Array;
-  try {
-    raw = base64UrlDecode(encoded);
-  } catch {
-    throw new DeviceClosed(CloseCodes.decryptionFailed, "decryption_failed");
-  }
-  if (raw.byteLength !== 65 || raw[0] !== 0x04) {
-    throw new DeviceClosed(CloseCodes.decryptionFailed, "decryption_failed");
-  }
-  return raw;
-}
-
-export function encodeJson(value: unknown): Uint8Array {
-  return utf8Encode(JSON.stringify(value));
-}
-
-export function decodeJson(bytes: Uint8Array): unknown {
-  return JSON.parse(utf8Decode(bytes));
 }

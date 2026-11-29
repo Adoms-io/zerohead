@@ -21,30 +21,47 @@ const testAccessPassJwk = generateTestEs256Jwk("test-key-1");
 const testVapidJwk = generateTestEs256Jwk();
 
 export default defineConfig({
-  plugins: [
-    cloudflareTest({
-      wrangler: {
-        configPath: "./wrangler.jsonc",
-      },
-      miniflare: {
-        bindings: {
-          TEST_MIGRATIONS: migrations,
-          BETTER_AUTH_SECRET: testAuthSecret,
-          BETTER_AUTH_URL: "https://connect.test",
-          ACCESS_PASS_PRIVATE_KEY_JWK: testAccessPassJwk,
-          VAPID_PRIVATE_KEY_JWK: testVapidJwk,
-          VAPID_SUBJECT: "mailto:test-push@zerohead.example",
-          DEVICE_AUTH_POLL_INTERVAL: "0s",
-          RELAY_MAX_DEVICES_PER_COMPUTER: "4",
-          RELAY_DEVICE_RATE_LIMIT_MAX: "25",
-          RELAY_DEVICE_RATE_LIMIT_WINDOW_MS: "10000",
-          RELAY_COMPUTER_RATE_LIMIT_MAX: "200",
-          RELAY_COMPUTER_RATE_LIMIT_WINDOW_MS: "10000",
+  test: {
+    projects: [
+      {
+        // The service, inside the local Workers runtime.
+        plugins: [
+          cloudflareTest({
+            wrangler: {
+              configPath: "./wrangler.jsonc",
+            },
+            miniflare: {
+              bindings: {
+                TEST_MIGRATIONS: migrations,
+                BETTER_AUTH_SECRET: testAuthSecret,
+                BETTER_AUTH_URL: "https://connect.test",
+                ACCESS_PASS_PRIVATE_KEY_JWK: testAccessPassJwk,
+                VAPID_PRIVATE_KEY_JWK: testVapidJwk,
+                VAPID_SUBJECT: "mailto:test-push@zerohead.example",
+                DEVICE_AUTH_POLL_INTERVAL: "0s",
+                RELAY_MAX_DEVICES_PER_COMPUTER: "4",
+                RELAY_DEVICE_RATE_LIMIT_MAX: "25",
+                RELAY_DEVICE_RATE_LIMIT_WINDOW_MS: "10000",
+                RELAY_COMPUTER_RATE_LIMIT_MAX: "200",
+                RELAY_COMPUTER_RATE_LIMIT_WINDOW_MS: "10000",
+              },
+            },
+          }),
+        ],
+        test: {
+          name: "service",
+          include: ["test/*.test.ts"],
+          setupFiles: ["./test/apply-migrations.ts"],
         },
       },
-    }),
-  ],
-  test: {
-    setupFiles: ["./test/apply-migrations.ts"],
+      {
+        // The device library, in Node: it only uses standard Web APIs.
+        test: {
+          name: "device",
+          include: ["test/device/*.test.ts"],
+          environment: "node",
+        },
+      },
+    ],
   },
 });

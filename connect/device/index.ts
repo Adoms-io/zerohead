@@ -1,48 +1,22 @@
-export {
-  base64UrlDecode,
-  base64UrlEncode,
-  bytesEqual,
-  hexDecode,
-  hexEncode,
-  sha256Base64Url,
-  utf8Decode,
-  utf8Encode,
-} from "./bytes.js";
+/** The device library: the phone's part of connect/PROTOCOL.md. See README.md. */
 export { CloseCodes, CloseReasons, DeviceClosed, DeviceRequestError } from "./close.js";
 export {
   DeviceChannel,
   DeviceClient,
-  MemoryPinStore,
-  decodeJson,
-  encodeJson,
   type AccessPass,
-  type ComputerPinStore,
-  type ComputerSummary,
+  type ComputerRecord,
   type DeviceClientOptions,
   type DeviceRecord,
+  type WebSocketLike,
 } from "./client.js";
 export {
   IndexedDbKeyStore,
+  IndexedDbPinStore,
   MemoryKeyStore,
+  MemoryPinStore,
   createDeviceKeyPair,
-  describeDeviceKey,
-  exportUncompressedPublicKey,
+  type ComputerPinStore,
   type DeviceKeyPair,
   type KeyStore,
-  type StoredDeviceKey,
 } from "./keys.js";
-export { decryptWebPush, type PushDecryptKey } from "./push.js";
-export {
-  E2EE_VERSION,
-  E2eeSession,
-  MAX_APPLICATION_PLAINTEXT,
-  MAX_RELAY_FRAME,
-  SessionError,
-  splitHandshake,
-} from "./session.js";
-export {
-  browserSocketOpener,
-  type RelaySocket,
-  type SocketHandlers,
-  type SocketOpener,
-} from "./socket.js";
+export { MAX_PLAINTEXT_BYTES } from "./session.js";

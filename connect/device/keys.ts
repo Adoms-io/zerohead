@@ -1,25 +1,39 @@
-import { base64UrlEncode, sha256Base64Url, toArrayBuffer } from "./bytes.js";
-
-export const P256_PUBLIC_BYTES = 65;
-
+/** The device's long-lived key pair. `privateKey` is never extractable. */
 export interface DeviceKeyPair {
   publicKey: CryptoKey;
   privateKey: CryptoKey;
 }
 
-export interface StoredDeviceKey {
-  pair: DeviceKeyPair;
-  publicKeyRaw: Uint8Array;
-  publicKeyB64: string;
-  publicKeyHash: string;
-}
-
+/** Where the device key pair is kept. */
 export interface KeyStore {
   load(): Promise<DeviceKeyPair | null>;
   save(pair: DeviceKeyPair): Promise<void>;
 }
 
-/** Test and non-browser stand-in. A browser page uses {@link IndexedDbKeyStore}. */
+/** Where the device remembers each computer's public key (PROTOCOL.md §9). */
+export interface ComputerPinStore {
+  get(computerId: string): Promise<Uint8Array | null>;
+  pin(computerId: string, publicKey: Uint8Array): Promise<void>;
+}
+
+/** P-256 ECDH key pair with a non-extractable private key (PROTOCOL.md §7.1). */
+export async function createDeviceKeyPair(): Promise<DeviceKeyPair> {
+  const pair = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, [
+    "deriveBits",
+  ])) as CryptoKeyPair;
+  return { publicKey: pair.publicKey, privateKey: pair.privateKey };
+}
+
+/** The 65-byte uncompressed SEC1 form the service and the computer expect. */
+export async function exportPublicKey(key: CryptoKey): Promise<Uint8Array<ArrayBuffer>> {
+  const raw = new Uint8Array((await crypto.subtle.exportKey("raw", key)) as ArrayBuffer);
+  if (raw.byteLength !== 65 || raw[0] !== 0x04) {
+    throw new Error("expected an uncompressed P-256 public key");
+  }
+  return raw;
+}
+
+/** For tests and for runtimes without IndexedDB. Nothing survives the process. */
 export class MemoryKeyStore implements KeyStore {
   private pair: DeviceKeyPair | null = null;
 
@@ -32,101 +46,86 @@ export class MemoryKeyStore implements KeyStore {
   }
 }
 
+export class MemoryPinStore implements ComputerPinStore {
+  private readonly pins = new Map<string, Uint8Array>();
+
+  async get(computerId: string): Promise<Uint8Array | null> {
+    return this.pins.get(computerId) ?? null;
+  }
+
+  async pin(computerId: string, publicKey: Uint8Array): Promise<void> {
+    this.pins.set(computerId, publicKey.slice());
+  }
+}
+
+const DB_NAME = "zerohead-connect";
+const KEY_STORE = "device-key";
+const PIN_STORE = "computer-pins";
+
+function request<T>(req: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error("IndexedDB request failed"));
+  });
+}
+
+async function withStore<T>(
+  dbName: string,
+  storeName: string,
+  mode: IDBTransactionMode,
+  run: (store: IDBObjectStore) => IDBRequest<T>,
+): Promise<T> {
+  const open = indexedDB.open(dbName, 1);
+  open.onupgradeneeded = () => {
+    open.result.createObjectStore(KEY_STORE);
+    open.result.createObjectStore(PIN_STORE);
+  };
+  const db = await request(open);
+  try {
+    return await request(run(db.transaction(storeName, mode).objectStore(storeName)));
+  } finally {
+    db.close();
+  }
+}
+
 /**
- * Stores the non-extractable CryptoKeyPair. IndexedDB can hold CryptoKey
- * objects; the private key never becomes bytes the page can read.
+ * Keeps the `CryptoKey` pair itself in IndexedDB. Structured cloning stores a
+ * non-extractable key without ever turning the private key into bytes.
  */
 export class IndexedDbKeyStore implements KeyStore {
-  constructor(
-    private readonly dbName = "zerohead-connect",
-    private readonly storeName = "device-key",
-  ) {}
+  constructor(private readonly dbName = DB_NAME) {}
 
   async load(): Promise<DeviceKeyPair | null> {
-    const db = await openDb(this.dbName, this.storeName);
-    try {
-      return await requestToPromise<DeviceKeyPair | undefined>(
-        db.transaction(this.storeName, "readonly").objectStore(this.storeName).get("device"),
-      ).then((value) => value ?? null);
-    } finally {
-      db.close();
-    }
+    const found = await withStore<DeviceKeyPair | undefined>(
+      this.dbName,
+      KEY_STORE,
+      "readonly",
+      (store) => store.get("device"),
+    );
+    return found ?? null;
   }
 
   async save(pair: DeviceKeyPair): Promise<void> {
-    const db = await openDb(this.dbName, this.storeName);
-    try {
-      await requestToPromise(
-        db.transaction(this.storeName, "readwrite").objectStore(this.storeName).put(pair, "device"),
-      );
-    } finally {
-      db.close();
-    }
+    await withStore(this.dbName, KEY_STORE, "readwrite", (store) => store.put(pair, "device"));
   }
 }
 
-function openDb(dbName: string, storeName: string): Promise<IDBDatabase> {
-  if (typeof indexedDB === "undefined") {
-    throw new Error("IndexedDB is not available");
+export class IndexedDbPinStore implements ComputerPinStore {
+  constructor(private readonly dbName = DB_NAME) {}
+
+  async get(computerId: string): Promise<Uint8Array | null> {
+    const found = await withStore<Uint8Array | undefined>(
+      this.dbName,
+      PIN_STORE,
+      "readonly",
+      (store) => store.get(computerId),
+    );
+    return found ?? null;
   }
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(dbName, 1);
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(storeName)) db.createObjectStore(storeName);
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("IndexedDB open failed"));
-  });
-}
 
-function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
-  return new Promise((resolve, reject) => {
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("IndexedDB request failed"));
-  });
-}
-
-/** P-256 ECDH key pair. The private key is non-extractable. */
-export async function createDeviceKeyPair(): Promise<DeviceKeyPair> {
-  const pair = (await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    false,
-    ["deriveBits"],
-  )) as CryptoKeyPair;
-  if (pair.privateKey.extractable) {
-    throw new Error("device private key must be non-extractable");
+  async pin(computerId: string, publicKey: Uint8Array): Promise<void> {
+    await withStore(this.dbName, PIN_STORE, "readwrite", (store) =>
+      store.put(publicKey.slice(), computerId),
+    );
   }
-  return { publicKey: pair.publicKey, privateKey: pair.privateKey };
-}
-
-export async function exportUncompressedPublicKey(key: CryptoKey): Promise<Uint8Array> {
-  const raw = new Uint8Array(await crypto.subtle.exportKey("raw", key));
-  if (raw.byteLength !== P256_PUBLIC_BYTES || raw[0] !== 0x04) {
-    throw new Error("expected an uncompressed P-256 public key");
-  }
-  return raw;
-}
-
-export async function describeDeviceKey(pair: DeviceKeyPair): Promise<StoredDeviceKey> {
-  const publicKeyRaw = await exportUncompressedPublicKey(pair.publicKey);
-  return {
-    pair,
-    publicKeyRaw,
-    publicKeyB64: base64UrlEncode(publicKeyRaw),
-    publicKeyHash: await sha256Base64Url(publicKeyRaw),
-  };
-}
-
-export async function importUncompressedPublicKey(raw: Uint8Array): Promise<CryptoKey> {
-  if (raw.byteLength !== P256_PUBLIC_BYTES || raw[0] !== 0x04) {
-    throw new Error("expected an uncompressed P-256 public key");
-  }
-  return crypto.subtle.importKey(
-    "raw",
-    toArrayBuffer(raw),
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    [],
-  );
 }

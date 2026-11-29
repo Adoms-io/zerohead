@@ -16,7 +16,7 @@ export const CloseCodes = {
   unauthorized: 4401,
 } as const;
 
-export const CloseReasons: Record<number, string> = {
+export const CloseReasons: Readonly<Record<number, string>> = {
   1000: "normal_closure",
   1002: "protocol_error",
   1003: "unsupported_data",
@@ -33,26 +33,25 @@ export const CloseReasons: Record<number, string> = {
   4401: "unauthorized",
 };
 
+/** Why a channel ended, or why it could not be opened. */
 export class DeviceClosed extends Error {
-  readonly code: number;
-  readonly reason: string;
-
-  constructor(code: number, reason: string) {
-    super(`channel closed ${code} ${reason}`);
+  constructor(
+    readonly code: number,
+    readonly reason: string,
+  ) {
+    super(`channel closed: ${code} ${reason}`);
     this.name = "DeviceClosed";
-    this.code = code;
-    this.reason = reason;
   }
 }
 
+/** A `/v1/*` request the service refused. `code` is the service's error code. */
 export class DeviceRequestError extends Error {
-  readonly status: number;
-  readonly code: string;
-
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
     super(message);
     this.name = "DeviceRequestError";
-    this.status = status;
-    this.code = code;
   }
 }
