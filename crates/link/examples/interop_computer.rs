@@ -1,16 +1,23 @@
-//! Computer process for the local Connect interop run.
+//! The computer in the local Connect end-to-end run (`pnpm --dir connect interop`).
 //!
-//! Prints one JSON object per line on stdout and flushes every line.
-//! `device_code` and the computer credential are never printed.
-//! `run` links a new computer. `replace` opens a second relay connection
-//! from the saved state so the first process is replaced and stops.
+//! Usage: `interop_computer <connect-url>`. It links itself through the
+//! device-code flow, then serves sessions until told to stop.
+//!
+//! It reports one JSON object per line on stdout and takes one JSON command per
+//! line on stdin. The account token, the computer credential and the private
+//! key are never printed.
+//!
+//! Events: `user_code`, `registered`, `link_failed`, `status`, `session`,
+//! `push_keys`, `push`.
+//! Commands: `say` (send a message nobody asked for to every session), `push`,
+//! `second_link` (open a second relay connection as the same computer),
+//! `shutdown`.
 
-use serde::Deserialize;
-use serde::Serialize;
+use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{BufRead, Write};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use url::Url;
 use zerohead_link::{
@@ -19,156 +26,102 @@ use zerohead_link::{
     send_push, start_device_login,
 };
 
-#[derive(Serialize, Deserialize)]
-struct Saved {
-    base_url: String,
-    link: ComputerLink,
-    keys: ComputerKeys,
-}
-
-struct MemoryPins {
-    inner: Mutex<HashMap<String, Vec<u8>>>,
-}
+#[derive(Default)]
+struct MemoryPins(Mutex<HashMap<String, Vec<u8>>>);
 
 impl DevicePins for MemoryPins {
     fn get(&self, device_id: &str) -> Option<Vec<u8>> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(device_id)
-            .cloned()
+        self.0.lock().ok()?.get(device_id).cloned()
     }
 
     fn pin(&self, device_id: &str, public_key: &[u8]) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(device_id.to_owned(), public_key.to_vec());
+        if let Ok(mut pins) = self.0.lock() {
+            pins.insert(device_id.to_owned(), public_key.to_vec());
+        }
     }
 }
 
-#[derive(Clone)]
-struct PushReady {
-    device_id: String,
-    keys: PushKeys,
+/// What every session shares: who to tell when the computer speaks on its own,
+/// and where to push.
+#[derive(Default)]
+struct Shared {
+    speakers: Mutex<Vec<mpsc::Sender<Vec<u8>>>>,
+    push: Mutex<Option<(String, PushKeys)>>,
 }
 
-fn emit(value: serde_json::Value) {
+fn emit(value: Value) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{value}");
     let _ = out.flush();
 }
 
-fn fail(message: &str) -> ! {
-    emit(serde_json::json!({"event":"error","message":message}));
-    std::process::exit(1);
+fn status_name(status: &LinkStatus) -> &'static str {
+    match status {
+        LinkStatus::Connecting => "connecting",
+        LinkStatus::Online => "online",
+        LinkStatus::Offline { .. } => "offline",
+        LinkStatus::Unlinked => "unlinked",
+        LinkStatus::Replaced => "replaced",
+    }
 }
 
 #[tokio::main]
 async fn main() {
-    if let Err(message) = run().await {
-        fail(&message);
+    let Some(base_url) = std::env::args().nth(1) else {
+        eprintln!("usage: interop_computer <connect-url>");
+        std::process::exit(2);
+    };
+    if let Err(error) = run(&base_url).await {
+        emit(json!({"event": "error", "error": error}));
+        std::process::exit(1);
     }
 }
 
-async fn run() -> Result<(), String> {
-    let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
-        Some("run") => {
-            let base_url = args.next().ok_or("usage")?;
-            let state_path = args.next().ok_or("usage")?;
-            if args.next().is_some() {
-                return Err("usage".to_owned());
-            }
-            let url =
-                Url::parse(&base_url).map_err(|_| "invalid Connect configuration".to_owned())?;
-            let cfg = ConnectConfig::new(url).map_err(|err| err.to_string())?;
-            let (link, keys) = link_new_computer(&cfg, &state_path).await?;
-            serve(cfg, link, keys).await
-        }
-        Some("replace") => {
-            let state_path = args.next().ok_or("usage")?;
-            if args.next().is_some() {
-                return Err("usage".to_owned());
-            }
-            let saved = load_state(&state_path)?;
-            let url = Url::parse(&saved.base_url)
-                .map_err(|_| "invalid Connect configuration".to_owned())?;
-            let cfg = ConnectConfig::new(url).map_err(|err| err.to_string())?;
-            serve(cfg, saved.link, saved.keys).await
-        }
-        _ => Err("usage".to_owned()),
-    }
-}
+async fn run(base_url: &str) -> Result<(), String> {
+    let url = Url::parse(base_url).map_err(|err| err.to_string())?;
+    let cfg = ConnectConfig::new(url).map_err(|err| err.to_string())?;
 
-async fn link_new_computer(
-    cfg: &ConnectConfig,
-    state_path: &str,
-) -> Result<(ComputerLink, ComputerKeys), String> {
-    let login = start_device_login(cfg)
+    let login = start_device_login(&cfg)
         .await
         .map_err(|err| err.to_string())?;
-    emit(serde_json::json!({
+    emit(json!({
         "event": "user_code",
         "user_code": login.user_code,
         "verification_uri": login.verification_uri.as_str(),
     }));
-    let session = loop {
-        match poll_device_login(cfg, &login)
+    let account = loop {
+        match poll_device_login(&cfg, &login)
             .await
             .map_err(|err| err.to_string())?
         {
-            LoginPoll::Approved(session) => break session,
+            LoginPoll::Approved(account) => break account,
             LoginPoll::Pending | LoginPoll::SlowDown => {}
-            LoginPoll::Denied => return Err("access denied".to_owned()),
-            LoginPoll::Expired => return Err("expired_token".to_owned()),
+            LoginPoll::Denied => return Err("the sign-in was denied".to_owned()),
+            LoginPoll::Expired => return Err("the sign-in expired".to_owned()),
         }
     };
     let keys = generate_computer_keys();
-    let link = register_computer(cfg, &session, "interop", &keys)
-        .await
-        .map_err(|err| err.to_string())?;
-    write_state(state_path, cfg, &link, &keys)?;
-    emit(serde_json::json!({
-        "event": "registered",
-        "computer_id": link.computer_id,
-        "user_id": link.user_id,
-    }));
-    Ok((link, keys))
-}
-
-fn write_state(
-    path: &str,
-    cfg: &ConnectConfig,
-    link: &ComputerLink,
-    keys: &ComputerKeys,
-) -> Result<(), String> {
-    let saved = Saved {
-        base_url: cfg.base_url.as_str().trim_end_matches('/').to_owned(),
-        link: link.clone(),
-        keys: keys.clone(),
+    let computer = match register_computer(&cfg, &account, "interop computer", &keys).await {
+        Ok(computer) => computer,
+        Err(err) => {
+            // Reported as an event so the run can assert the exact refusal.
+            emit(json!({"event": "link_failed", "error": err.to_string()}));
+            return Ok(());
+        }
     };
-    if let Some(parent) = PathBuf::from(path).parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|err| err.to_string())?;
-    serde_json::to_writer(&mut file, &saved).map_err(|err| err.to_string())?;
-    file.write_all(b"\n").map_err(|err| err.to_string())?;
-    Ok(())
+    drop(account);
+    emit(json!({
+        "event": "registered",
+        "computer_id": computer.computer_id,
+        "user_id": computer.user_id,
+        "public_key": hex(&keys.public_key),
+    }));
+
+    serve(cfg, computer, keys).await
 }
 
-fn load_state(path: &str) -> Result<Saved, String> {
-    let file = std::fs::File::open(path).map_err(|err| err.to_string())?;
-    serde_json::from_reader(file).map_err(|err| err.to_string())
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 async fn serve(
@@ -176,181 +129,152 @@ async fn serve(
     computer: ComputerLink,
     keys: ComputerKeys,
 ) -> Result<(), String> {
-    let pins = Arc::new(MemoryPins {
-        inner: Mutex::new(HashMap::new()),
-    });
-    let push: Arc<Mutex<Option<PushReady>>> = Arc::new(Mutex::new(None));
-    let (link, mut sessions) = Link::start(cfg.clone(), computer.clone(), keys, pins);
-    let (cmd_tx, mut cmds) = mpsc::unbounded_channel::<String>();
+    let pins: Arc<dyn DevicePins> = Arc::new(MemoryPins::default());
+    let shared = Arc::new(Shared::default());
+    let (session_tx, mut sessions) = mpsc::channel::<(usize, Session)>(16);
+
+    let start = |number: usize| {
+        let (link, mut accepted) =
+            Link::start(cfg.clone(), computer.clone(), keys.clone(), pins.clone());
+        let forward = session_tx.clone();
+        tokio::spawn(async move {
+            while let Some(session) = accepted.recv().await {
+                if forward.send((number, session)).await.is_err() {
+                    return;
+                }
+            }
+        });
+        link
+    };
+    let mut links = vec![(start(1), "")];
+
+    let (command_tx, mut commands) = mpsc::unbounded_channel::<String>();
     std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        for line in std::io::BufRead::lines(stdin.lock()) {
+        for line in std::io::stdin().lock().lines() {
             let Ok(line) = line else { break };
-            if cmd_tx.send(line).is_err() {
+            if command_tx.send(line).is_err() {
                 break;
             }
         }
     });
 
-    let mut announced_online = false;
-    let outcome = loop {
+    let mut ticker = tokio::time::interval(Duration::from_millis(50));
+    let mut session_count = 0u32;
+    loop {
         tokio::select! {
-            cmd = cmds.recv() => {
-                let Some(line) = cmd else { break "stopped"; };
-                if handle_command(&cfg, &computer, &push, &line).await? {
-                    break "stopped";
+            _ = ticker.tick() => {
+                for (index, (link, last)) in links.iter_mut().enumerate() {
+                    let now = status_name(&link.status());
+                    if now != *last {
+                        *last = now;
+                        emit(json!({"event": "status", "link": index + 1, "status": now}));
+                    }
                 }
             }
-            session = sessions.recv() => {
-                let Some(session) = session else { break "stopped"; };
-                let push_slot = Arc::clone(&push);
-                tokio::spawn(async move {
-                    if let Err(message) = handle_session(session, push_slot).await {
-                        emit(serde_json::json!({"event":"error","message":message}));
-                    }
-                });
+            Some((link, session)) = sessions.recv() => {
+                session_count += 1;
+                emit(json!({
+                    "event": "session",
+                    "session": session_count,
+                    "link": link,
+                    "device_id": session.device_id,
+                }));
+                tokio::spawn(serve_session(session, shared.clone()));
             }
-            () = tokio::time::sleep(std::time::Duration::from_millis(200)) => {
-                match link.status() {
-                    LinkStatus::Online if !announced_online => {
-                        announced_online = true;
-                        emit(serde_json::json!({"event":"online"}));
-                    }
-                    LinkStatus::Online => {}
-                    LinkStatus::Replaced => {
-                        emit(serde_json::json!({"event":"replaced"}));
-                        break "replaced";
-                    }
-                    LinkStatus::Unlinked => {
-                        emit(serde_json::json!({"event":"unlinked"}));
-                        break "unlinked";
-                    }
-                    LinkStatus::Connecting | LinkStatus::Offline { .. } => {
-                        if announced_online {
-                            announced_online = false;
-                            emit(serde_json::json!({"event":"offline"}));
+            command = commands.recv() => {
+                let Some(line) = command else { break };
+                let command: Value = serde_json::from_str(&line).map_err(|err| err.to_string())?;
+                let text = command["text"].as_str().unwrap_or_default();
+                match command["cmd"].as_str() {
+                    Some("say") => {
+                        let message = json!({"kind": "notice", "text": text}).to_string();
+                        let speakers = shared.speakers.lock().map_err(|err| err.to_string())?.clone();
+                        for speaker in speakers {
+                            let _ = speaker.send(message.clone().into_bytes()).await;
                         }
                     }
+                    Some("push") => push(&cfg, &computer, &shared, text).await,
+                    Some("second_link") => links.push((start(links.len() + 1), "")),
+                    Some("shutdown") => break,
+                    _ => return Err(format!("unknown command: {line}")),
                 }
             }
         }
+    }
+    for (link, _) in links {
+        link.shutdown().await;
+    }
+    Ok(())
+}
+
+async fn push(cfg: &ConnectConfig, computer: &ComputerLink, shared: &Shared, text: &str) {
+    let target = shared.push.lock().ok().and_then(|slot| slot.clone());
+    let Some((device_id, keys)) = target else {
+        emit(json!({"event": "push", "outcome": "no_push_keys"}));
+        return;
     };
-    link.shutdown().await;
-    if outcome == "unlinked" {
-        return Err("link was unlinked".to_owned());
-    }
-    Ok(())
-}
-
-async fn handle_command(
-    cfg: &ConnectConfig,
-    computer: &ComputerLink,
-    push: &Mutex<Option<PushReady>>,
-    line: &str,
-) -> Result<bool, String> {
-    #[derive(Deserialize)]
-    struct Cmd {
-        cmd: String,
-        text: Option<String>,
-    }
-    let cmd: Cmd = serde_json::from_str(line).map_err(|_| "invalid Connect response".to_owned())?;
-    match cmd.cmd.as_str() {
-        "shutdown" => Ok(true),
-        "push" => {
-            let text = cmd.text.ok_or("invalid Connect response")?;
-            let ready = push
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            let Some(ready) = ready else {
-                return Err("push delivery failed".to_owned());
-            };
-            match send_push(
-                cfg,
-                computer,
-                &ready.device_id,
-                &ready.keys,
-                text.as_bytes(),
-                60,
-                Urgency::Normal,
-            )
-            .await
-            {
-                Ok(PushOutcome::Sent { status }) => {
-                    emit(serde_json::json!({"event":"push","outcome":"sent","status":status}));
-                    Ok(false)
-                }
-                Ok(PushOutcome::SubscriptionGone) => Err("push subscription gone".to_owned()),
-                Ok(PushOutcome::Rejected) => Err("Connect rejected the request".to_owned()),
-                Err(err) => Err(err.to_string()),
-            }
+    let outcome = send_push(
+        cfg,
+        computer,
+        &device_id,
+        &keys,
+        text.as_bytes(),
+        60,
+        Urgency::High,
+    )
+    .await;
+    emit(match outcome {
+        Ok(PushOutcome::Sent { status }) => {
+            json!({"event": "push", "outcome": "sent", "status": status})
         }
-        _ => Err("invalid Connect response".to_owned()),
-    }
+        Ok(PushOutcome::SubscriptionGone) => json!({"event": "push", "outcome": "gone"}),
+        Ok(PushOutcome::Rejected) => json!({"event": "push", "outcome": "rejected"}),
+        Err(err) => json!({"event": "push", "outcome": "error", "error": err.to_string()}),
+    });
 }
 
-async fn handle_session(
-    mut session: Session,
-    push: Arc<Mutex<Option<PushReady>>>,
-) -> Result<(), String> {
-    emit(serde_json::json!({"event":"session","device_id":session.device_id}));
-    let notice = serde_json::to_vec(&serde_json::json!({"kind":"notice","body":"ready"}))
-        .map_err(|err| err.to_string())?;
-    session
-        .outgoing
-        .send(notice)
-        .await
-        .map_err(|_| "protocol violation".to_owned())?;
+/// Answers each request, and remembers the push keys a device sends.
+async fn serve_session(mut session: Session, shared: Arc<Shared>) {
+    if let Ok(mut speakers) = shared.speakers.lock() {
+        speakers.retain(|speaker| !speaker.is_closed());
+        speakers.push(session.outgoing.clone());
+    }
     while let Some(bytes) = session.incoming.recv().await {
-        let value: serde_json::Value =
-            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-        let kind = value
-            .get("kind")
-            .and_then(|item| item.as_str())
-            .unwrap_or("");
-        if kind == "request" {
-            let id = value.get("id").and_then(|item| item.as_str()).unwrap_or("");
-            let body = value
-                .get("body")
-                .and_then(|item| item.as_str())
-                .unwrap_or("");
-            let reply = serde_json::to_vec(&serde_json::json!({
-                "kind": "response",
-                "id": id,
-                "body": format!("answer:{body}"),
-            }))
-            .map_err(|err| err.to_string())?;
-            session
-                .outgoing
-                .send(reply)
-                .await
-                .map_err(|_| "protocol violation".to_owned())?;
-        } else if kind == "push_keys" {
-            let endpoint = value
-                .get("endpoint")
-                .and_then(|item| item.as_str())
-                .unwrap_or("");
-            let p256dh = value
-                .get("p256dh")
-                .and_then(|item| item.as_str())
-                .unwrap_or("");
-            let auth = value
-                .get("auth")
-                .and_then(|item| item.as_str())
-                .unwrap_or("");
-            let endpoint =
-                Url::parse(endpoint).map_err(|_| "invalid Connect response".to_owned())?;
-            let keys = PushKeys {
-                endpoint,
-                p256dh: p256dh.to_owned(),
-                auth: auth.to_owned(),
-            };
-            *push.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(PushReady {
-                device_id: session.device_id.clone(),
-                keys,
-            });
-            emit(serde_json::json!({"event":"push_keys","device_id":session.device_id}));
+        let Ok(message) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let field = |name: &str| message[name].as_str().unwrap_or_default().to_owned();
+        match message["kind"].as_str() {
+            Some("request") => {
+                let answer = json!({
+                    "kind": "answer",
+                    "id": field("id"),
+                    "text": format!("answer:{}", field("text")),
+                });
+                if session
+                    .outgoing
+                    .send(answer.to_string().into_bytes())
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Some("push_keys") => {
+                let Ok(endpoint) = Url::parse(&field("endpoint")) else {
+                    continue;
+                };
+                let keys = PushKeys {
+                    endpoint,
+                    p256dh: field("p256dh"),
+                    auth: field("auth"),
+                };
+                if let Ok(mut slot) = shared.push.lock() {
+                    *slot = Some((session.device_id.clone(), keys));
+                }
+                emit(json!({"event": "push_keys", "device_id": session.device_id}));
+            }
+            _ => {}
         }
     }
-    Ok(())
 }

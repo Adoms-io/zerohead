@@ -390,7 +390,8 @@ fn device_library_vector_opens_and_reply_frames_match() {
         String::from_utf8(opened.plaintext.to_vec()).unwrap(),
         v["handshake_plaintext_utf8"].as_str().unwrap()
     );
-    let payload: crate::relay::HandshakePayload = serde_json::from_slice(&opened.plaintext).unwrap();
+    let payload: crate::relay::HandshakePayload =
+        serde_json::from_slice(&opened.plaintext).unwrap();
     assert_eq!(payload.access_pass, v["access_pass"].as_str().unwrap());
 
     let mut channel = opened.pending.finish().unwrap();

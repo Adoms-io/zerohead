@@ -1,1005 +1,951 @@
 /**
- * Local end-to-end run of the Connect service, the Rust computer, and the device library.
- * Loopback only. Not part of CI. See connect/README.md.
+ * The end-to-end run: the real service in the local Workers runtime, the real
+ * Rust client (`crates/link`), and the device library (`connect/device`),
+ * talking over loopback through a recording proxy.
+ *
+ *   pnpm --dir connect interop
+ *
+ * Local only, not part of CI. Nothing is deployed and nothing outside this
+ * machine is contacted. See connect/README.md for what it proves.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createECDH, randomBytes, randomUUID } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
-import net from "node:net";
-import type { Duplex } from "node:stream";
+import { createRequire } from "node:module";
+import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { signAccessPass } from "../src/crypto/access-pass.js";
-import { base64UrlEncode, utf8Decode } from "../device/bytes.js";
+import ece from "http_ece";
+import { base64UrlDecode, base64UrlEncode, utf8Decode, utf8Encode } from "../device/bytes.js";
 import {
-  DeviceChannel,
   DeviceClient,
+  DeviceClosed,
   DeviceRequestError,
   MemoryKeyStore,
   MemoryPinStore,
-  decodeJson,
-  decryptWebPush,
-  encodeJson,
+  type AccessPass,
+  type DeviceChannel,
+  type WebSocketLike,
 } from "../device/index.js";
-import { nodeSocketOpener } from "../device/node-socket.js";
-import type { SocketHandlers } from "../device/socket.js";
+import { signAccessPass } from "../src/crypto/access-pass.js";
+import { HARNESS_HEADER, RecordingProxy, type HttpRecord } from "./interop-proxy.js";
+
+type Json = Record<string, unknown>;
 
 const connectDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = path.resolve(connectDir, "..");
-const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB9DC85B11";
+const wranglerBin = path.join(
+  path.dirname(createRequire(import.meta.url).resolve("wrangler/package.json")),
+  "bin",
+  "wrangler.js",
+);
+const HARNESS = { [HARNESS_HEADER]: "1" };
 
-type Capture = { where: string; bytes: Buffer };
-type Hop = { method: string; path: string; body: string };
-type Json = Record<string, unknown>;
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
 
-const captures: Capture[] = [];
-const computerHops: Hop[] = [];
-let firstDeviceBinary: Buffer | null = null;
-let armTamper = false;
-let tamperCount = 0;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function assert(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
 }
 
-function listen(server: http.Server): Promise<number> {
-  return new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const addr = server.address();
-      if (!addr || typeof addr === "string") reject(new Error("listener has no port"));
-      else resolve(addr.port);
-    });
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms} ms waiting for ${what}`)), ms);
   });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+const passed: string[] = [];
+async function check(name: string, run: () => Promise<void>): Promise<void> {
+  try {
+    await run();
+  } catch (err) {
+    throw new Error(`FAILED: ${name}\n  ${err instanceof Error ? err.message : String(err)}`);
+  }
+  passed.push(name);
+  console.log(`  ok  ${name}`);
 }
 
 async function freePort(): Promise<number> {
   const probe = net.createServer();
-  const port = await new Promise<number>((resolve, reject) => {
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const addr = probe.address();
-      if (!addr || typeof addr === "string") reject(new Error("probe has no port"));
-      else resolve(addr.port);
-    });
-  });
-  await new Promise<void>((resolve, reject) => probe.close((err) => (err ? reject(err) : resolve())));
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const { port } = probe.address() as AddressInfo;
+  await new Promise((resolve) => probe.close(resolve));
   return port;
 }
 
-function assertClean(sentinels: string[]): void {
-  for (const capture of captures) {
-    const text = capture.bytes.toString("utf8");
-    for (const sentinel of sentinels) {
-      if (sentinel.length > 0 && text.includes(sentinel)) {
-        throw new Error(`${capture.where} contained plaintext ${sentinel}`);
-      }
-    }
-  }
-}
-
-function notePayload(where: string, bytes: Buffer): void {
-  captures.push({ where, bytes: Buffer.from(bytes) });
-}
-
-function takeFrame(buf: Buffer): { opcode: number; payload: Buffer; rest: Buffer } | null {
-  if (buf.length < 2) return null;
-  const opcode = buf[0]! & 0x0f;
-  const masked = (buf[1]! & 0x80) !== 0;
-  let length = buf[1]! & 0x7f;
-  let offset = 2;
-  if (length === 126) {
-    if (buf.length < 4) return null;
-    length = buf.readUInt16BE(2);
-    offset = 4;
-  } else if (length === 127) {
-    if (buf.length < 10) return null;
-    const hi = buf.readUInt32BE(2);
-    if (hi !== 0) throw new Error("websocket frame is too big");
-    length = buf.readUInt32BE(6);
-    offset = 10;
-  }
-  const maskLen = masked ? 4 : 0;
-  if (buf.length < offset + maskLen + length) return null;
-  const mask = masked ? buf.subarray(offset, offset + maskLen) : null;
-  offset += maskLen;
-  const payload = Buffer.from(buf.subarray(offset, offset + length));
-  if (mask) {
-    for (let i = 0; i < payload.length; i++) payload[i] = payload[i]! ^ mask[i % 4]!;
-  }
-  return { opcode, payload, rest: buf.subarray(offset + length) };
-}
-
-function encodeFrame(opcode: number, payload: Buffer, mask: boolean): Buffer {
-  const length = payload.length;
-  let header: Buffer;
-  if (length < 126) header = Buffer.alloc(2);
-  else if (length < 65536) {
-    header = Buffer.alloc(4);
-    header.writeUInt16BE(length, 2);
-  } else {
-    header = Buffer.alloc(10);
-    header.writeUInt32BE(0, 2);
-    header.writeUInt32BE(length, 6);
-  }
-  header[0] = 0x80 | opcode;
-  header[1] = (mask ? 0x80 : 0) | (length < 126 ? length : length < 65536 ? 126 : 127);
-  if (!mask) return Buffer.concat([header, payload]);
-  const maskKey = randomBytes(4);
-  const masked = Buffer.alloc(length);
-  for (let i = 0; i < length; i++) masked[i] = payload[i]! ^ maskKey[i % 4]!;
-  return Buffer.concat([header, maskKey, masked]);
-}
-
-function pump(
-  socket: Duplex,
-  initial: Buffer,
-  onFrame: (opcode: number, payload: Buffer) => void,
-): void {
-  let buf = initial;
-  const consume = () => {
-    for (;;) {
-      const parsed = takeFrame(buf);
-      if (!parsed) return;
-      buf = Buffer.from(parsed.rest);
-      onFrame(parsed.opcode, parsed.payload);
-    }
-  };
-  consume();
-  socket.on("data", (chunk: Buffer) => {
-    buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
-    consume();
-  });
-}
-
-function readHeader(socket: Duplex): Promise<{ header: Buffer; rest: Buffer }> {
-  return new Promise((resolve, reject) => {
-    let buf = Buffer.alloc(0);
-    const onData = (chunk: Buffer) => {
-      buf = Buffer.concat([buf, chunk]);
-      const split = buf.indexOf("\r\n\r\n");
-      if (split < 0) return;
-      socket.off("data", onData);
-      resolve({ header: buf.subarray(0, split + 4), rest: Buffer.from(buf.subarray(split + 4)) });
-    };
-    socket.on("data", onData);
-    socket.once("error", reject);
-    socket.once("end", () => reject(new Error("upstream closed before the websocket handshake")));
-  });
-}
-
-function startProxy(upstreamPort: number): http.Server {
-  const upstreamHost = `127.0.0.1:${upstreamPort}`;
-  const server = http.createServer((req, res) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer) => chunks.push(chunk));
-    req.on("end", () => {
-      const body = Buffer.concat(chunks);
-      notePayload(`http ${req.method} ${req.url}`, body);
-      const ua = req.headers["user-agent"];
-      const uaText = Array.isArray(ua) ? ua.join(" ") : (ua ?? "");
-      if (uaText.toLowerCase().includes("reqwest")) {
-        computerHops.push({
-          method: req.method ?? "",
-          path: req.url ?? "",
-          body: body.toString("utf8"),
-        });
-      }
-      const headers = { ...req.headers, host: upstreamHost };
-      delete headers["transfer-encoding"];
-      headers["content-length"] = String(body.length);
-      const upstream = http.request(
-        {
-          hostname: "127.0.0.1",
-          port: upstreamPort,
-          method: req.method,
-          path: req.url,
-          headers,
-        },
-        (upstreamRes) => {
-          const responseChunks: Buffer[] = [];
-          upstreamRes.on("data", (chunk: Buffer) => responseChunks.push(chunk));
-          upstreamRes.on("end", () => {
-            const responseBody = Buffer.concat(responseChunks);
-            notePayload(`http ${upstreamRes.statusCode} ${req.url}`, responseBody);
-            const responseHeaders = { ...upstreamRes.headers };
-            delete responseHeaders["transfer-encoding"];
-            responseHeaders["content-length"] = String(responseBody.length);
-            res.writeHead(upstreamRes.statusCode ?? 502, responseHeaders);
-            res.end(responseBody);
-          });
-        },
-      );
-      upstream.on("error", (err) => {
-        res.writeHead(502, { "content-type": "text/plain" });
-        res.end(String(err));
-      });
-      upstream.end(body);
+/** Runs a command to completion and returns its stdout; throws with its output on failure. */
+function run(command: string, args: string[], options: { cwd: string; env?: NodeJS.ProcessEnv }) {
+  return new Promise<string>((resolve, reject) => {
+    const child = spawn(command, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => (stdout += chunk));
+    child.stderr.on("data", (chunk: Buffer) => (stderr += chunk));
+    child.on("error", reject);
+    child.on("exit", (code) => {
+      if (code === 0) resolve(stdout);
+      else reject(new Error(`${command} ${args.join(" ")} exited ${code}\n${stderr || stdout}`));
     });
   });
-
-  server.on("upgrade", (req, clientSocket, head) => {
-    const role = (req.url ?? "").includes("/v1/relay/device/") ? "device" : "computer";
-    const upstream = net.connect(upstreamPort, "127.0.0.1");
-    const lines = [`Host: ${upstreamHost}`];
-    for (const [key, value] of Object.entries(req.headers)) {
-      if (key.toLowerCase() === "host" || value === undefined) continue;
-      const items = Array.isArray(value) ? value : [value];
-      for (const item of items) lines.push(`${key}: ${item}`);
-    }
-    const rawRequest = `GET ${req.url} HTTP/1.1\r\n${lines.join("\r\n")}\r\n\r\n`;
-    upstream.write(rawRequest);
-    const clientKey = req.headers["sec-websocket-key"];
-    console.error(
-      role,
-      "upgrade key",
-      clientKey,
-      "request",
-      rawRequest.replace(/authorization:[^\r\n]*/i, "authorization: <redacted>"),
-    );
-    let binaryCount = 0;
-    void readHeader(upstream)
-      .then(({ header, rest }) => {
-        const acceptLine = header
-          .toString("utf8")
-          .split("\r\n")
-          .find((line) => line.toLowerCase().startsWith("sec-websocket-accept:"));
-        const accept = acceptLine?.slice(acceptLine.indexOf(":") + 1).trim();
-        const expected =
-          typeof clientKey === "string"
-            ? createHash("sha1")
-                .update(clientKey + "258EAFA5-E914-47DA-95CA-C5AB9DC85B11")
-                .digest("base64")
-            : "missing-key";
-        console.error(role, "accept", accept, "expected", expected, accept === expected ? "MATCH" : "MISMATCH");
-        clientSocket.write(header);
-        pump(clientSocket, Buffer.from(head), (opcode, payload) => {
-          let next = payload;
-          if (role === "device" && opcode === 0x2) {
-            if (!firstDeviceBinary) firstDeviceBinary = Buffer.from(payload);
-            if (armTamper && binaryCount >= 1 && payload.length > 0) {
-              next = Buffer.from(payload);
-              next[next.length - 1] = next[next.length - 1]! ^ 0xff;
-              armTamper = false;
-              tamperCount += 1;
-            }
-            binaryCount += 1;
-          }
-          notePayload(`ws ${role} -> relay`, next);
-          upstream.write(encodeFrame(opcode, next, true));
-        });
-        pump(upstream, rest, (opcode, payload) => {
-          notePayload(`ws relay -> ${role}`, payload);
-          clientSocket.write(encodeFrame(opcode, payload, false));
-        });
-      })
-      .catch(() => {
-        clientSocket.destroy();
-        upstream.destroy();
-      });
-    clientSocket.on("error", () => upstream.destroy());
-    upstream.on("error", () => clientSocket.destroy());
-    clientSocket.on("end", () => upstream.end());
-    upstream.on("end", () => clientSocket.end());
-  });
-  return server;
 }
 
-async function privateJwk(kid: string): Promise<string> {
-  const pair = (await crypto.subtle.generateKey(
-    { name: "ECDSA", namedCurve: "P-256" },
-    true,
-    ["sign", "verify"],
-  )) as CryptoKeyPair;
-  const jwk = await crypto.subtle.exportKey("jwk", pair.privateKey);
+function exited(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+  return new Promise((resolve) => child.once("exit", () => resolve()));
+}
+
+async function es256PrivateJwk(kid?: string): Promise<string> {
+  const pair = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const jwk = (await crypto.subtle.exportKey("jwk", pair.privateKey)) as JsonWebKey;
   return JSON.stringify({
-    kty: jwk.kty,
-    crv: jwk.crv,
-    alg: "ES256",
-    use: "sig",
-    kid,
+    kty: "EC",
+    crv: "P-256",
+    ...(kid ? { alg: "ES256", use: "sig", kid } : {}),
     x: jwk.x,
     y: jwk.y,
     d: jwk.d,
   });
 }
 
-async function p256PublicKey(): Promise<string> {
-  const pair = (await crypto.subtle.generateKey(
-    { name: "ECDH", namedCurve: "P-256" },
-    true,
-    ["deriveBits"],
-  )) as CryptoKeyPair;
-  const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
-  return base64UrlEncode(raw);
+async function throwawayPublicKey(): Promise<string> {
+  const pair = (await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, [
+    "deriveBits",
+  ])) as CryptoKeyPair;
+  return base64UrlEncode(new Uint8Array((await crypto.subtle.exportKey("raw", pair.publicKey)) as ArrayBuffer));
 }
 
-function spawnChecked(command: string, args: string[], cwd: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
-    let output = "";
-    child.stdout?.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      output += chunk.toString();
-    });
-    child.on("error", reject);
-    child.on("exit", (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`${command} ${args.join(" ")} exited ${code}\n${output}`));
-    });
-  });
-}
+/** `fetch` for the run's own requests: marked so the proxy does not count them as the computer's. */
+const harnessFetch = ((input: string, init: RequestInit = {}) =>
+  fetch(input, {
+    ...init,
+    headers: { ...(init.headers as Record<string, string>), ...HARNESS },
+  })) as typeof fetch;
 
-function track(proc: ChildProcess): {
-  wait(name: string, timeoutMs: number): Promise<Json>;
-  count(name: string): number;
-  stderr(): string;
-} {
-  const pending = new Map<string, Array<(event: Json) => void>>();
-  const queued: Json[] = [];
-  const counts = new Map<string, number>();
-  let stderr = "";
-  let rest = "";
-  const failWaiters = (message: string) => {
-    for (const waiters of pending.values()) {
-      while (waiters.length > 0) waiters.shift()?.({ event: "error", message });
-    }
-  };
-  proc.stderr?.on("data", (chunk: Buffer) => {
-    stderr += chunk.toString();
-  });
-  proc.stdout?.on("data", (chunk: Buffer) => {
-    rest += chunk.toString();
-    const lines = rest.split("\n");
-    rest = lines.pop() ?? "";
-    for (const line of lines) {
-      if (line.trim().length === 0) continue;
-      let event: Json;
-      try {
-        event = JSON.parse(line) as Json;
-      } catch {
-        failWaiters(`computer stdout was not JSON: ${line}`);
-        continue;
-      }
-      const name = typeof event["event"] === "string" ? event["event"] : "";
-      counts.set(name, (counts.get(name) ?? 0) + 1);
-      const waiters = pending.get(name);
-      const waiter = waiters?.shift();
-      if (waiter) waiter(event);
-      else queued.push(event);
-      if (name === "error") failWaiters(String(event["message"] ?? "computer error"));
-    }
-  });
-  proc.on("exit", (code) => {
-    if (rest.trim().length > 0) queued.push({ event: "stdout", line: rest });
-    failWaiters(`computer exited ${code} before the event\n${stderr.slice(-1500)}`);
-  });
-  return {
-    count: (name) => counts.get(name) ?? 0,
-    stderr: () => stderr,
-    wait(name, timeoutMs) {
-      if (name !== "error") {
-        const failed = queued.find((event) => event["event"] === "error");
-        if (failed) return Promise.reject(new Error(String(failed["message"] ?? "computer error")));
-      }
-      const index = queued.findIndex((event) => event["event"] === name);
-      const found = index >= 0 ? queued.splice(index, 1)[0] : undefined;
-      if (found) {
-        if (found["event"] === "error" && name !== "error") {
-          return Promise.reject(new Error(String(found["message"] ?? "computer error")));
-        }
-        return Promise.resolve(found);
-      }
-      return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          reject(new Error(`timed out waiting for ${name}\n${stderr.slice(-1500)}`));
-        }, timeoutMs);
-        const waiters = pending.get(name) ?? [];
-        waiters.push((event) => {
-          clearTimeout(timer);
-          if (event["event"] === "error" && name !== "error") {
-            reject(new Error(String(event["message"] ?? stderr.slice(-1500))));
-            return;
-          }
-          resolve(event);
-        });
-        pending.set(name, waiters);
-      });
+async function api(
+  origin: string,
+  method: string,
+  route: string,
+  options: { token?: string; body?: unknown; headers?: Record<string, string> } = {},
+): Promise<{ status: number; body: Json }> {
+  const response = await harnessFetch(`${origin}${route}`, {
+    method,
+    headers: {
+      ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
+      ...(options.body === undefined ? {} : { "content-type": "application/json" }),
+      ...options.headers,
     },
-  };
-}
-
-function startComputer(args: string[]): ChildProcess {
-  return spawn(
-    "cargo",
-    ["run", "-p", "zerohead-link", "--example", "interop_computer", "--", ...args],
-    {
-      cwd: repoRoot,
-      env: { ...process.env, CARGO_BUILD_JOBS: "4" },
-      stdio: ["pipe", "pipe", "pipe"],
-    },
-  );
-}
-
-async function jsonFetch(
-  url: string,
-  init: RequestInit,
-): Promise<{ status: number; body: Json; sessionToken: string }> {
-  const response = await fetch(url, init);
+    ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+  });
   const text = await response.text();
-  notePayload(`fetch ${init.method ?? "GET"} ${url}`, Buffer.from(text));
-  const body = text.length === 0 ? {} : (JSON.parse(text) as Json);
-  const headerToken = response.headers.get("set-auth-token") ?? "";
-  const bodyToken = typeof body["token"] === "string" ? body["token"] : "";
-  return { status: response.status, body, sessionToken: headerToken || bodyToken };
+  let body: Json = {};
+  try {
+    body = text ? (JSON.parse(text) as Json) : {};
+  } catch {
+    body = { raw: text };
+  }
+  return { status: response.status, body };
 }
 
-function errorCode(body: Json): string {
-  const error = body["error"];
-  if (!error || typeof error !== "object") return "";
-  const code = (error as Json)["code"];
-  return typeof code === "string" ? code : "";
+function errorOf(body: Json): { code?: string; details?: Json } {
+  return (body["error"] ?? {}) as { code?: string; details?: Json };
 }
 
-function errorResource(body: Json): string {
-  const error = body["error"];
-  if (!error || typeof error !== "object") return "";
-  const details = (error as Json)["details"];
-  if (!details || typeof details !== "object") return "";
-  const resource = (details as Json)["resource"];
-  return typeof resource === "string" ? resource : "";
+/** A standard WebSocket that carries the bearer token, as a non-browser client does. */
+function nodeWebSocket(token: string): (url: string) => WebSocketLike {
+  const WithHeaders = WebSocket as unknown as new (url: string, init: object) => WebSocketLike;
+  return (url) => new WithHeaders(url, { headers: { authorization: `Bearer ${token}`, ...HARNESS } });
 }
 
-async function expectClosed(channel: DeviceChannel, code: number): Promise<void> {
-  const closed = await Promise.race([
-    channel.closed,
-    sleep(20_000).then(() => {
-      throw new Error(`timed out waiting for close ${code}`);
-    }),
-  ]);
-  if (closed.code !== code) {
-    throw new Error(`expected close ${code}, got ${closed.code} ${closed.reason}`);
+// ---------------------------------------------------------------------------
+// The computer: the Rust example, driven over stdin and stdout
+// ---------------------------------------------------------------------------
+
+class Computer {
+  readonly events: Json[] = [];
+  private readonly consumed = new Set<Json>();
+  private readonly listeners = new Set<() => void>();
+  private stderr = "";
+  readonly child: ChildProcess;
+
+  constructor(binary: string, origin: string) {
+    this.child = spawn(binary, [origin], { stdio: ["pipe", "pipe", "pipe"] });
+    this.child.stderr!.on("data", (chunk: Buffer) => (this.stderr += chunk));
+    createInterface({ input: this.child.stdout! }).on("line", (line) => {
+      this.events.push(JSON.parse(line) as Json);
+      for (const listener of this.listeners) listener();
+    });
+    this.child.once("exit", () => {
+      for (const listener of this.listeners) listener();
+    });
+  }
+
+  /** The oldest not-yet-consumed event with this name (and matching `where`). */
+  async next(name: string, where: (event: Json) => boolean = () => true, ms = 30_000): Promise<Json> {
+    const find = (): Json | undefined => {
+      for (const event of this.events) {
+        if (event["event"] === "error") throw new Error(`computer failed: ${String(event["error"])}`);
+        if (event["event"] === name && !this.consumed.has(event) && where(event)) {
+          this.consumed.add(event);
+          return event;
+        }
+      }
+      if (this.child.exitCode !== null) {
+        throw new Error(`computer exited (${this.child.exitCode}) before "${name}"\n${this.stderr}`);
+      }
+      return undefined;
+    };
+    const waiting = new Promise<Json>((resolve, reject) => {
+      const poll = () => {
+        try {
+          const found = find();
+          if (!found) return;
+          this.listeners.delete(poll);
+          resolve(found);
+        } catch (err) {
+          this.listeners.delete(poll);
+          reject(err);
+        }
+      };
+      this.listeners.add(poll);
+      poll();
+    });
+    const recent = () => this.events.slice(-6).map((event) => JSON.stringify(event)).join("\n    ");
+    return within(waiting, ms, `computer event "${name}"`).catch((err: Error) => {
+      throw new Error(`${err.message}\n  last computer events:\n    ${recent()}`);
+    });
+  }
+
+  count(name: string, where: (event: Json) => boolean = () => true): number {
+    return this.events.filter((event) => event["event"] === name && where(event)).length;
+  }
+
+  command(command: Json): void {
+    this.child.stdin!.write(`${JSON.stringify(command)}\n`);
+  }
+
+  async stop(): Promise<void> {
+    if (this.child.exitCode === null && this.child.signalCode === null) {
+      this.child.stdin!.end(`${JSON.stringify({ cmd: "shutdown" })}\n`);
+      await Promise.race([exited(this.child), sleep(5_000)]);
+      this.child.kill("SIGKILL");
+    }
+    await exited(this.child);
   }
 }
 
-async function readJson(channel: DeviceChannel): Promise<Json> {
-  const bytes = await Promise.race([
-    channel.receive(),
-    sleep(20_000).then(() => {
-      throw new Error("timed out waiting for a device message");
-    }),
-  ]);
-  const value = decodeJson(bytes);
-  if (!value || typeof value !== "object") throw new Error("device message was not JSON");
-  return value as Json;
-}
-
-function hopsSince(mark: number): Hop[] {
-  return computerHops.slice(mark);
-}
+// ---------------------------------------------------------------------------
+// The run
+// ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
   const tmp = await mkdtemp(path.join(tmpdir(), "zerohead-connect-interop-"));
-  const persist = path.join(tmp, "persist");
-  const statePath = path.join(tmp, "computer.json");
-  await mkdir(persist, { recursive: true });
-  const devVarsPath = path.join(connectDir, ".dev.vars");
-  const devVarsBackup = path.join(tmp, "dev-vars-backup");
-  let restoreDevVars = false;
-  const children: ChildProcess[] = [];
-  let wrangler: ChildProcess | null = null;
-  const servers: http.Server[] = [];
-
-  const stop = async () => {
-    for (const child of children) {
-      if (child.exitCode === null && child.stdin && !child.stdin.destroyed) {
-        child.stdin.write(`${JSON.stringify({ cmd: "shutdown" })}\n`);
-      }
-    }
-    await sleep(300);
-    for (const child of children) {
-      if (child.exitCode === null) child.kill("SIGTERM");
-    }
-    if (wrangler?.pid) {
-      try {
-        process.kill(-wrangler.pid, "SIGTERM");
-      } catch {
-        wrangler.kill("SIGTERM");
-      }
-      await sleep(500);
-      if (wrangler.exitCode === null) {
-        try {
-          process.kill(-wrangler.pid, "SIGKILL");
-        } catch {
-          wrangler.kill("SIGKILL");
-        }
-      }
-    }
-    await Promise.all(
-      servers.map(
-        (server) =>
-          new Promise<void>((resolve) => {
-            server.close(() => resolve());
-          }),
-      ),
-    );
-    await rm(devVarsPath, { force: true });
-    if (restoreDevVars) await rename(devVarsBackup, devVarsPath).catch(() => undefined);
-    await rm(tmp, { recursive: true, force: true });
+  const cleanups: Array<() => Promise<void>> = [() => rm(tmp, { recursive: true, force: true })];
+  const cleanup = async () => {
+    for (const step of cleanups.splice(0).reverse()) await step().catch(() => undefined);
   };
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.once(signal, () => void cleanup().finally(() => process.exit(130)));
+  }
 
   try {
-    const upstreamPort = await freePort();
-    const liveProxy = startProxy(upstreamPort);
-    servers.push(liveProxy);
-    const proxyPort = await listen(liveProxy);
-    const origin = `http://127.0.0.1:${proxyPort}`;
+    await scenario(tmp, cleanups);
+  } finally {
+    await cleanup();
+  }
+  console.log(`\ninterop: all ${passed.length} checks passed, everything stopped`);
+}
 
-    const pushes: Buffer[] = [];
-    const pushHeaders: http.IncomingHttpHeaders[] = [];
-    const pushServer = http.createServer((req, res) => {
-      const chunks: Buffer[] = [];
-      req.on("data", (chunk: Buffer) => chunks.push(chunk));
-      req.on("end", () => {
-        pushes.push(Buffer.concat(chunks));
-        pushHeaders.push(req.headers);
-        res.writeHead(201, { "content-length": "0" });
-        res.end();
-      });
+async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Promise<void> {
+  // --- Build the computer -------------------------------------------------
+  console.log("building the Rust computer (crates/link example)");
+  const artifacts = await run(
+    "cargo",
+    ["build", "-p", "zerohead-link", "--example", "interop_computer", "--message-format=json"],
+    { cwd: repoRoot, env: { CARGO_BUILD_JOBS: "4", ...process.env } },
+  );
+  const computerBinary = artifacts
+    .split("\n")
+    .filter((line) => line.startsWith("{"))
+    .map((line) => JSON.parse(line) as { target?: { name?: string }; executable?: string })
+    .find((message) => message.target?.name === "interop_computer" && message.executable)?.executable;
+  assert(computerBinary, "cargo did not report the interop_computer executable");
+
+  // --- Start the service behind the recording proxy ------------------------
+  const servicePort = await freePort();
+  const proxy = new RecordingProxy(servicePort);
+  const origin = `http://127.0.0.1:${await proxy.listen()}`;
+  cleanups.push(() => proxy.close());
+
+  const pushes: Array<{ path: string; headers: http.IncomingHttpHeaders; body: Buffer }> = [];
+  const pushService = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      pushes.push({ path: req.url ?? "", headers: req.headers, body: Buffer.concat(chunks) });
+      res.writeHead(201).end();
     });
-    servers.push(pushServer);
-    const pushPort = await listen(pushServer);
-    const pushEndpoint = `http://127.0.0.1:${pushPort}/push/${randomUUID()}`;
+  });
+  await new Promise<void>((resolve) => pushService.listen(0, "127.0.0.1", resolve));
+  const pushOrigin = `http://127.0.0.1:${(pushService.address() as AddressInfo).port}`;
+  cleanups.push(async () => {
+    pushService.closeAllConnections();
+    await new Promise((resolve) => pushService.close(resolve));
+  });
 
-    try {
-      await readFile(devVarsPath);
-      await rename(devVarsPath, devVarsBackup);
-      restoreDevVars = true;
-    } catch {
-      restoreDevVars = false;
-    }
-    const accessPassJwk = await privateJwk(`interop-${Date.now()}`);
-    const vapidJwk = await privateJwk("vapid-interop");
-    const devVars = [
-      "# Generated by connect/scripts/interop.ts. Do not commit.",
+  // Fresh keys for this run only. They live in the temporary folder, never in
+  // connect/.dev.vars: with --env-file, wrangler does not read that file.
+  const signingKid = `interop-${randomUUID()}`;
+  const signingJwk = await es256PrivateJwk(signingKid);
+  const envFile = path.join(tmp, "service.env");
+  await writeFile(
+    envFile,
+    [
       `BETTER_AUTH_SECRET=${randomBytes(32).toString("hex")}`,
       `BETTER_AUTH_URL=${origin}`,
-      `ACCESS_PASS_PRIVATE_KEY_JWK=${accessPassJwk}`,
-      `VAPID_PRIVATE_KEY_JWK=${vapidJwk}`,
-      "VAPID_SUBJECT=mailto:push@zerohead.example",
-      "PUSH_ALLOW_LOOPBACK=1",
+      `ACCESS_PASS_PRIVATE_KEY_JWK='${signingJwk}'`,
+      `VAPID_PRIVATE_KEY_JWK='${await es256PrivateJwk()}'`,
+      "VAPID_SUBJECT=mailto:interop@zerohead.example",
       "DEVICE_AUTH_POLL_INTERVAL=1s",
+      "PUSH_ALLOW_LOOPBACK=1",
       "",
-    ].join("\n");
-    await writeFile(devVarsPath, devVars, { encoding: "utf8", mode: 0o600 });
+    ].join("\n"),
+    { mode: 0o600 },
+  );
+  // Wrangler keeps its own files, and looks for a login, under these; point them
+  // at the temporary folder so the run neither reads nor writes the user's.
+  const wranglerEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    CI: "true",
+    WRANGLER_SEND_METRICS: "false",
+    WRANGLER_HIDE_BANNER: "true",
+    WRANGLER_LOG_PATH: path.join(tmp, "wrangler-logs"),
+    XDG_CONFIG_HOME: path.join(tmp, "config"),
+    CLOUDFLARE_API_TOKEN: "",
+    CLOUDFLARE_ACCOUNT_ID: "",
+  };
+  const persist = path.join(tmp, "state");
 
-    console.log("applying local migrations");
-    await spawnChecked(
-      "pnpm",
-      [
-        "exec",
-        "wrangler",
-        "d1",
-        "migrations",
-        "apply",
-        "zerohead-connect",
-        "--local",
-        "--persist-to",
-        persist,
-        "--force",
-      ],
-      connectDir,
-    );
-
-    console.log("starting the local worker");
-    let wranglerLog = "";
-    wrangler = spawn(
-      "pnpm",
-      [
-        "exec",
-        "wrangler",
-        "dev",
-        "--ip",
-        "127.0.0.1",
-        "--port",
-        String(upstreamPort),
-        "--local",
-        "--persist-to",
-        persist,
-        "--inspector-port",
-        "0",
-        "--show-interactive-dev-session",
-        "false",
-        "--log-level",
-        "warn",
-      ],
-      {
-        cwd: connectDir,
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, CI: "1", WRANGLER_SEND_METRICS: "false" },
-      },
-    );
-    wrangler.stdout?.on("data", (chunk: Buffer) => {
-      wranglerLog += chunk.toString();
-    });
-    wrangler.stderr?.on("data", (chunk: Buffer) => {
-      wranglerLog += chunk.toString();
-    });
-    const healthDeadline = Date.now() + 45_000;
-    let healthy = false;
-    let lastHealth = "";
-    while (Date.now() < healthDeadline) {
-      if (wrangler.exitCode !== null) break;
+  console.log("starting the service in the local Workers runtime");
+  await run(
+    process.execPath,
+    [wranglerBin, "d1", "migrations", "apply", "zerohead-connect", "--local", "--persist-to", persist],
+    { cwd: connectDir, env: wranglerEnv },
+  );
+  let serviceLog = "";
+  const service = spawn(
+    process.execPath,
+    [
+      wranglerBin,
+      "dev",
+      "--local",
+      "--ip",
+      "127.0.0.1",
+      "--port",
+      String(servicePort),
+      "--inspector-port",
+      String(await freePort()),
+      "--persist-to",
+      persist,
+      "--env-file",
+      envFile,
+      "--show-interactive-dev-session=false",
+      "--log-level",
+      "warn",
+    ],
+    // Its own process group, so the runtime it starts is stopped with it.
+    { cwd: connectDir, env: wranglerEnv, stdio: ["ignore", "pipe", "pipe"], detached: true },
+  );
+  service.stdout.on("data", (chunk: Buffer) => (serviceLog += chunk));
+  service.stderr.on("data", (chunk: Buffer) => (serviceLog += chunk));
+  cleanups.push(async () => {
+    const signal = (name: NodeJS.Signals) => {
       try {
-        const response = await fetch(`http://127.0.0.1:${upstreamPort}/health`);
-        if (response.ok) {
-          healthy = true;
-          break;
-        }
-        lastHealth = `status ${response.status}`;
-      } catch (err) {
-        lastHealth = err instanceof Error ? err.message : String(err);
+        process.kill(-service.pid!, name);
+      } catch {
+        service.kill(name);
       }
-      await sleep(250);
-    }
-    if (!healthy) {
-      throw new Error(`worker did not become healthy (${lastHealth})\n${wranglerLog.slice(-2000)}`);
-    }
+    };
+    signal("SIGTERM");
+    await Promise.race([exited(service), sleep(5_000)]);
+    signal("SIGKILL");
+    await exited(service);
+  });
+  for (let attempt = 0; ; attempt++) {
+    assert(service.exitCode === null, `the service exited early\n${serviceLog}`);
+    assert(attempt < 240, `the service did not become healthy\n${serviceLog}`);
+    const healthy = await fetch(`http://127.0.0.1:${servicePort}/health`).then(
+      (response) => response.ok,
+      () => false,
+    );
+    if (healthy) break;
+    await sleep(250);
+  }
 
-    const requestSentinel = `ZH-PLAINTEXT-REQUEST-${randomUUID()}`;
-    const pushSentinel = `ZH-PLAINTEXT-PUSH-${randomUUID()}`;
-    const answerSentinel = `answer:${requestSentinel}`;
+  const computerRequests = (since = 0): HttpRecord[] =>
+    proxy.requests.slice(since).filter((request) => request.from === "computer");
+  const signs = (route: HttpRecord) => `${route.method} ${route.path.split("?")[0]} ${route.status}`;
 
-    console.log("creating an account");
-    const email = `interop-${randomUUID()}@example.com`;
-    const signedUp = await jsonFetch(`${origin}/api/auth/sign-up/email`, {
-      method: "POST",
-      headers: { "content-type": "application/json", origin },
-      body: JSON.stringify({ email, password: "Interop-password-1", name: "Interop" }),
+  // Plaintext that must never be seen by the service. Collected as the run goes.
+  const secrets: string[] = [];
+  const secret = (label: string): string => {
+    const value = `ZH-${label}-${randomUUID()}`;
+    secrets.push(value);
+    return value;
+  };
+  const appearsOnTheWire = (needle: string): string | null => {
+    const bytes = Buffer.from(needle);
+    const frame = proxy.frames.find((entry) => entry.data.includes(bytes));
+    if (frame) return `a ${frame.socket} socket frame (${frame.direction})`;
+    const request = proxy.requests.find(
+      (entry) => entry.requestBody.includes(bytes) || entry.responseBody.includes(bytes),
+    );
+    return request ? `the body of ${signs(request)}` : null;
+  };
+
+  // --- Account ---------------------------------------------------------------
+  let token = "";
+  let userId = "";
+  await check("an account is created through the real sign-up route", async () => {
+    // A browser sends Fetch Metadata headers, and so does this runtime's fetch. For such a
+    // request the service insists on its own Origin (PROTOCOL.md §3.1).
+    const account = { email: `owner-${randomUUID()}@interop.test`, password: randomUUID(), name: "Owner" };
+    const noOrigin = await api(origin, "POST", "/api/auth/sign-up/email", { body: account });
+    assert(noOrigin.status === 403, `sign-up without an Origin answered ${noOrigin.status}`);
+    const foreign = await api(origin, "POST", "/api/auth/sign-up/email", {
+      body: account,
+      headers: { origin: "https://evil.example" },
     });
-    if (signedUp.status !== 200) {
-      throw new Error(`sign-up failed ${signedUp.status} ${JSON.stringify(signedUp.body)}`);
-    }
-    const signupUser = signedUp.body["user"];
-    const userId =
-      signupUser && typeof signupUser === "object" && typeof (signupUser as Json)["id"] === "string"
-        ? ((signupUser as Json)["id"] as string)
-        : "";
-    const token = signedUp.sessionToken;
-    if (!userId || !token) throw new Error("sign-up did not return a user and a session token");
+    assert(foreign.status === 403, `sign-up from a foreign Origin answered ${foreign.status}`);
+    const signUp = await api(origin, "POST", "/api/auth/sign-up/email", { body: account, headers: { origin } });
+    assert(signUp.status === 200, `sign-up answered ${signUp.status} ${JSON.stringify(signUp.body)}`);
+    token = String(signUp.body["token"] ?? "");
+    userId = String((signUp.body["user"] as Json | undefined)?.["id"] ?? "");
+    assert(token && userId, "sign-up returned no token or user id");
+    const me = await api(origin, "GET", "/v1/me", { token });
+    assert(me.status === 200, `/v1/me answered ${me.status}`);
+    assert(
+      JSON.stringify(me.body["plan"]) === JSON.stringify({ id: "free", max_computers: 1, max_devices: 1 }),
+      `unexpected plan ${JSON.stringify(me.body["plan"])}`,
+    );
+  });
 
-    console.log("linking a computer");
-    const computer = startComputer(["run", origin, statePath]);
-    children.push(computer);
-    const computerEvents = track(computer);
-    const userCodeEvent = await computerEvents.wait("user_code", 120_000);
-    const userCode = String(userCodeEvent["user_code"] ?? "");
-    if (!userCode) throw new Error("computer did not print a user code");
-    const approved = await jsonFetch(`${origin}/api/auth/device/approve`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${token}`,
-        origin,
-        "sec-fetch-site": "same-origin",
-      },
-      body: JSON.stringify({ userCode }),
+  // --- Link the computer with the real client --------------------------------
+  const computers: Computer[] = [];
+  cleanups.push(async () => {
+    await Promise.all(computers.map((entry) => entry.stop()));
+  });
+  const startComputer = (): Computer => {
+    const started = new Computer(computerBinary, origin);
+    computers.push(started);
+    return started;
+  };
+  const approve = async (userCode: string) =>
+    api(origin, "POST", "/api/auth/device/approve", {
+      token,
+      body: { userCode },
+      headers: { origin, "sec-fetch-site": "same-origin" },
     });
-    if (approved.status !== 200) {
-      throw new Error(`approve failed ${approved.status} ${JSON.stringify(approved.body)}`);
-    }
-    const registered = await computerEvents.wait("registered", 30_000);
-    const computerId = String(registered["computer_id"] ?? "");
-    if (!computerId || registered["user_id"] !== userId) {
-      throw new Error("computer registration did not match the signed-up account");
-    }
-    await computerEvents.wait("online", 30_000);
 
-    console.log("opening a device session");
-    const pins = new MemoryPinStore();
-    const client = new DeviceClient({
+  const computer = startComputer();
+  let computerId = "";
+  let computerPublicKey = "";
+  await check("the Rust client links a computer through the device-code flow", async () => {
+    const code = await computer.next("user_code");
+    assert(code["verification_uri"] === `${origin}/device`, "unexpected verification_uri");
+    const inspected = await api(origin, "POST", "/api/auth/device/verify", {
+      token,
+      body: { userCode: code["user_code"] },
+      headers: { origin },
+    });
+    assert(
+      inspected.status === 200 &&
+        inspected.body["status"] === "pending" &&
+        inspected.body["client_id"] === "zerohead-server",
+      `verify answered ${inspected.status} ${JSON.stringify(inspected.body)}`,
+    );
+    const approved = await approve(String(code["user_code"]));
+    assert(approved.status === 200, `approve answered ${approved.status} ${JSON.stringify(approved.body)}`);
+    const registered = await computer.next("registered");
+    assert(registered["user_id"] === userId, "the computer was linked to another account");
+    computerId = String(registered["computer_id"]);
+    computerPublicKey = base64UrlEncode(Buffer.from(String(registered["public_key"]), "hex"));
+    await computer.next("status", (event) => event["status"] === "online");
+  });
+
+  await check("the proxy attributes the computer's own requests to the computer", async () => {
+    const seen = new Set(computerRequests().map(signs));
+    for (const expected of [
+      "POST /api/auth/device/code 200",
+      "POST /api/auth/device/token 200",
+      "POST /v1/computers 201",
+      "GET /v1/computers/me 200",
+      "GET /.well-known/jwks.json 200",
+      "GET /v1/relay/computer 101",
+    ]) {
+      assert(seen.has(expected), `the computer's "${expected}" was not recorded; saw ${[...seen].join(", ")}`);
+    }
+    const mine = proxy.requests.filter((request) => request.from === "harness").map(signs);
+    assert(mine.includes("POST /api/auth/sign-up/email 200"), "the run's own requests were not recorded");
+  });
+
+  // --- Register the device with the device library ---------------------------
+  const keyStore = new MemoryKeyStore();
+  const pins = new MemoryPinStore();
+  const device = new DeviceClient({
+    baseUrl: origin,
+    keyStore,
+    pins,
+    sessionToken: token,
+    fetch: harnessFetch,
+    webSocket: nodeWebSocket(token),
+  });
+  let deviceId = "";
+  let devicePubHash = "";
+  let passToExpire: AccessPass | undefined;
+  await check("the device library registers a device and sees the linked computer online", async () => {
+    const record = await device.register("interop phone");
+    deviceId = record.id;
+    devicePubHash = record.public_key_hash;
+    assert(record.public_key === base64UrlEncode(await device.publicKey()), "registered key differs");
+    const listed = await device.listComputers();
+    assert(listed.length === 1, `expected one computer, got ${listed.length}`);
+    assert(listed[0]!.id === computerId && listed[0]!.online === true, "the computer is not listed online");
+    assert(listed[0]!.public_key === computerPublicKey, "the service lists another key for the computer");
+    // Kept until the end of the run, when it has expired.
+    passToExpire = await device.fetchAccessPass(computerId, deviceId);
+    assert(passToExpire.expires_at - Date.now() > 55_000, "a pass should last 60 seconds");
+  });
+
+  const expectClose = async (channel: DeviceChannel, code: number, what: string): Promise<DeviceClosed> => {
+    const end = await within(channel.closed, 15_000, `${what} to close`);
+    assert(end.code === code, `${what}: expected close ${code}, got ${end.code} ${end.reason}`);
+    return end;
+  };
+  let nextRequest = 0;
+  const ask = async (channel: DeviceChannel, text: string): Promise<void> => {
+    const id = String(++nextRequest);
+    await channel.send(utf8Encode(JSON.stringify({ kind: "request", id, text })));
+    const answer = JSON.parse(utf8Decode(await within(channel.receive(), 15_000, "an answer"))) as Json;
+    assert(
+      answer["kind"] === "answer" && answer["id"] === id && answer["text"] === `answer:${text}`,
+      `unexpected answer ${JSON.stringify(answer)}`,
+    );
+  };
+  const sessions = () => computer.count("session");
+  /** Presents `pass` on a fresh handshake and expects the computer to refuse it. */
+  const refused = async (pass: AccessPass, what: string, allowed: string[] = []): Promise<void> => {
+    const before = { sessions: sessions(), requests: proxy.requests.length };
+    const channel = await device.connect({
+      computerId,
+      deviceId,
+      accessPass: { ...pass, computer_public_key: computerPublicKey },
+    });
+    await expectClose(channel, 4401, what);
+    assert(sessions() === before.sessions, `${what}: the computer accepted a session`);
+    const made = computerRequests(before.requests).map(signs);
+    const unexpected = made.filter((request) => !allowed.includes(request));
+    assert(
+      unexpected.length === 0 && made.length <= allowed.length,
+      `${what}: the computer contacted the service: ${made.join(", ")}`,
+    );
+  };
+
+  // --- A session -------------------------------------------------------------
+  const requestText = secret("REQUEST");
+  secrets.push(`answer:${requestText}`);
+  const noticeText = secret("NOTICE");
+  const firstPass = await device.fetchAccessPass(computerId, deviceId);
+  let channel = await device.connect({ computerId, deviceId, accessPass: firstPass });
+  await check("a request is answered, and a message the computer sends on its own arrives", async () => {
+    await ask(channel, requestText);
+    const session = await computer.next("session");
+    assert(session["device_id"] === deviceId, "the computer saw another device id");
+    computer.command({ cmd: "say", text: noticeText });
+    const notice = JSON.parse(utf8Decode(await within(channel.receive(), 15_000, "the notice"))) as Json;
+    assert(notice["kind"] === "notice" && notice["text"] === noticeText, "unexpected notice");
+  });
+
+  await check("the recorder sits on the wire, and the relay only forwards ciphertext", async () => {
+    const fromDevice = proxy.frames.filter((f) => f.socket === "device" && f.direction === "to-service");
+    const toComputer = proxy.frames.filter((f) => f.socket === "computer" && f.direction === "from-service");
+    const toDevice = proxy.frames.filter((f) => f.socket === "device" && f.direction === "from-service");
+    const fromComputer = proxy.frames.filter((f) => f.socket === "computer" && f.direction === "to-service");
+    assert(fromDevice.length === 2 && toDevice.length === 2, "expected a handshake, a request and two replies");
+    // The device's frames reach the computer unchanged behind the 5-byte relay header,
+    // and the computer's frames reach the device with the header removed.
+    for (const frame of fromDevice) {
+      assert(
+        toComputer.some((f) => f.data[0] === 0x02 && f.data.subarray(5).equals(frame.data)),
+        "a device frame was not forwarded verbatim",
+      );
+    }
+    for (const frame of toDevice) {
+      assert(
+        fromComputer.some((f) => f.data[0] === 0x02 && f.data.subarray(5).equals(frame.data)),
+        "a computer frame was not forwarded verbatim",
+      );
+    }
+    // The request frame is exactly sequence number + plaintext + tag: nothing else was added.
+    const requestBytes = Buffer.byteLength(JSON.stringify({ kind: "request", id: "1", text: requestText }));
+    assert(fromDevice[1]!.data.length === 8 + requestBytes + 16, "unexpected request frame size");
+    // The search itself works: the device id travels in the clear and is found.
+    assert(appearsOnTheWire(deviceId) !== null, "the recorder cannot find a value that is sent in the clear");
+    for (const value of secrets) {
+      const where = appearsOnTheWire(value);
+      assert(where === null, `plaintext reached the service in ${where}`);
+    }
+    // The pass travels only inside the encrypted handshake, after the service issued it.
+    const passSeen = proxy.frames.some((f) => f.data.includes(Buffer.from(firstPass.token)));
+    assert(!passSeen, "the access pass appeared in a relay frame");
+  });
+
+  // --- Push ------------------------------------------------------------------
+  await check("a push reaches the push service encrypted for the device's subscription", async () => {
+    // What a browser's PushManager would hold: a key pair and a secret of its own.
+    const subscription = createECDH("prime256v1");
+    const p256dh = base64UrlEncode(subscription.generateKeys());
+    const auth = randomBytes(16);
+    const endpoint = `${pushOrigin}/push/${randomUUID()}`;
+    await device.setPushSubscription(deviceId, endpoint);
+    // The keys go to the computer through the encrypted channel only.
+    await channel.send(
+      utf8Encode(JSON.stringify({ kind: "push_keys", endpoint, p256dh, auth: base64UrlEncode(auth) })),
+    );
+    await computer.next("push_keys");
+    const pushText = secret("PUSH");
+    const before = proxy.requests.length;
+    computer.command({ cmd: "push", text: pushText });
+    const outcome = await computer.next("push");
+    assert(outcome["outcome"] === "sent" && outcome["status"] === 201, `push: ${JSON.stringify(outcome)}`);
+
+    assert(pushes.length === 1, `the push service received ${pushes.length} requests`);
+    const delivered = pushes[0]!;
+    assert(delivered.path === new URL(endpoint).pathname, "the push went to another endpoint");
+    assert(delivered.headers["content-encoding"] === "aes128gcm", "the push is not aes128gcm");
+    assert(delivered.headers["ttl"] === "60" && delivered.headers["urgency"] === "high", "TTL or urgency lost");
+    const decrypted = ece.decrypt(delivered.body, {
+      version: "aes128gcm",
+      privateKey: subscription,
+      authSecret: auth,
+    });
+    assert(decrypted.toString() === pushText, "the push does not decrypt to the notification");
+
+    // The service signed the request with its published VAPID key, for this push service.
+    const vapid = /^vapid t=([^,]+), k=(.+)$/.exec(String(delivered.headers["authorization"]));
+    assert(vapid, "no VAPID authorization header");
+    const published = await api(origin, "GET", "/v1/push/vapid-public-key");
+    assert(vapid[2] === published.body["vapid_public_key"], "VAPID key differs from the published one");
+    const [head, claims, signature] = vapid[1]!.split(".") as [string, string, string];
+    const vapidKey = await crypto.subtle.importKey(
+      "raw",
+      base64UrlDecode(vapid[2]!),
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"],
+    );
+    assert(
+      await crypto.subtle.verify(
+        { name: "ECDSA", hash: "SHA-256" },
+        vapidKey,
+        base64UrlDecode(signature),
+        utf8Encode(`${head}.${claims}`),
+      ),
+      "the VAPID signature does not verify",
+    );
+    assert(JSON.parse(utf8Decode(base64UrlDecode(claims)))["aud"] === pushOrigin, "VAPID audience is wrong");
+
+    // The computer asked the service to deliver ciphertext, and that is all the service had.
+    const sent = computerRequests(before);
+    assert(sent.length === 1 && signs(sent[0]!) === "POST /v1/push/send 200", "unexpected push request");
+    const body = JSON.parse(sent[0]!.requestBody.toString()) as Json;
+    assert(
+      Buffer.from(base64UrlDecode(String(body["ciphertext"]))).equals(delivered.body),
+      "the service did not forward the computer's ciphertext unchanged",
+    );
+    for (const value of [pushText, p256dh, base64UrlEncode(auth)]) {
+      const where = appearsOnTheWire(value);
+      assert(where === null, `the service saw the push text or the subscription keys in ${where}`);
+      assert(!delivered.body.includes(Buffer.from(value)), "the push body is not encrypted");
+    }
+  });
+
+  // --- Tampering -------------------------------------------------------------
+  const flipLastBit = (data: Buffer): Buffer => {
+    const copy = Buffer.from(data);
+    copy[copy.length - 1] = copy[copy.length - 1]! ^ 0x01;
+    return copy;
+  };
+  const relayClose = (direction: "to-service" | "from-service", code: number): boolean =>
+    proxy.frames.some(
+      (f) => f.socket === "computer" && f.direction === direction && f.data[0] === 0x03 && f.data.readUInt16BE(5) === code,
+    );
+
+  await check("a device frame altered in transit is rejected by the computer: close 4400", async () => {
+    proxy.tamper = (f) => (f.socket === "device" && f.direction === "to-service" && f.binary ? flipLastBit(f.data) : null);
+    await channel.send(utf8Encode(JSON.stringify({ kind: "request", id: "x", text: secret("TAMPERED") })));
+    const end = await expectClose(channel, 4400, "the tampered session");
+    assert(end.reason === "decryption_failed", `unexpected reason ${end.reason}`);
+    assert(proxy.tamper === null, "the proxy did not alter a frame");
+    assert(relayClose("to-service", 4400), "the computer did not send CLOSE 4400 to the relay");
+  });
+
+  await check("a computer frame altered in transit is rejected by the device: close 4400", async () => {
+    channel = await device.connect({ computerId, deviceId });
+    await computer.next("session");
+    proxy.tamper = (f) => (f.socket === "device" && f.direction === "from-service" && f.binary ? flipLastBit(f.data) : null);
+    await channel.send(utf8Encode(JSON.stringify({ kind: "request", id: "y", text: secret("UNREAD") })));
+    const end = await expectClose(channel, 4400, "the tampered session");
+    assert(end.reason === "decryption_failed", `unexpected reason ${end.reason}`);
+    assert(proxy.tamper === null, "the proxy did not alter a frame");
+    await within(
+      (async () => {
+        while (!proxy.closes.some((c) => c.socket === "device" && c.by === "client" && c.code === 4400)) await sleep(20);
+        while (!relayClose("from-service", 4400)) await sleep(20);
+      })(),
+      10_000,
+      "the device's close 4400 to reach the relay and the computer",
+    );
+  });
+
+  await check("a handshake altered in transit is rejected by the computer: close 4400", async () => {
+    const before = sessions();
+    proxy.tamper = (f) => (f.socket === "device" && f.direction === "to-service" && f.binary ? flipLastBit(f.data) : null);
+    const altered = await device.connect({ computerId, deviceId });
+    await expectClose(altered, 4400, "the tampered handshake");
+    assert(sessions() === before, "the computer accepted a tampered handshake");
+  });
+
+  // --- Replay and access passes ------------------------------------------------
+  const stillValid = (pass: AccessPass, what: string) =>
+    assert(pass.expires_at - Date.now() > 5_000, `${what} would prove expiry, not this check: the pass is too old`);
+
+  await check("a recorded first handshake message, replayed, is refused: close 4401", async () => {
+    const recorded = proxy.frames.find((f) => f.socket === "device" && f.direction === "to-service" && f.binary);
+    assert(recorded && recorded.data[0] === 0x01 && recorded.data.length >= 147, "no handshake was recorded");
+    stillValid(firstPass, "the replay");
+    const before = { sessions: sessions(), requests: proxy.requests.length };
+    const url = `${origin.replace("http", "ws")}/v1/relay/device/${computerId}?device_id=${deviceId}`;
+    const replay = nodeWebSocket(token)(url);
+    const closed = new Promise<number>((resolve) => replay.addEventListener("close", (event) => resolve(event.code)));
+    replay.addEventListener("open", () => replay.send(new Uint8Array(recorded.data)));
+    const code = await within(closed, 15_000, "the replayed handshake to close");
+    assert(code === 4401, `the replayed handshake closed with ${code}`);
+    assert(sessions() === before.sessions, "the computer accepted a replayed handshake");
+    assert(computerRequests(before.requests).length === 0, "the computer contacted the service");
+  });
+
+  await check("a pass that was already used once is refused on a fresh handshake", async () => {
+    stillValid(firstPass, "the reuse");
+    await refused(firstPass, "the reused pass");
+  });
+
+  await check("a pass issued for another computer is refused", async () => {
+    // Issued by the real service to a second account, for that account's computer.
+    const other = await api(origin, "POST", "/api/auth/sign-up/email", {
+      body: { email: `other-${randomUUID()}@interop.test`, password: randomUUID(), name: "Other" },
+      headers: { origin },
+    });
+    assert(other.status === 200, `the second sign-up answered ${other.status}`);
+    const otherToken = String(other.body["token"]);
+    const otherComputer = await api(origin, "POST", "/v1/computers", {
+      token: otherToken,
+      body: { name: "another computer", public_key: await throwawayPublicKey() },
+    });
+    assert(otherComputer.status === 201, `could not register another computer: ${otherComputer.status}`);
+    const otherDevice = new DeviceClient({ baseUrl: origin, keyStore, sessionToken: otherToken, fetch: harnessFetch });
+    const otherPass = await otherDevice.fetchAccessPass(
+      String((otherComputer.body["computer"] as Json)["id"]),
+      (await otherDevice.register("same phone, other account")).id,
+    );
+    await refused(otherPass, "the other account's pass");
+
+    // Signed by the service's own key and identical in every claim except the computer.
+    const wrongAudience = await signAccessPass({
+      privateKeyJwkJson: signingJwk,
+      issuer: origin,
+      computerId: randomUUID(),
+      userId,
+      deviceId,
+      devicePubHash,
+    });
+    await refused({ ...firstPass, token: wrongAudience.token }, "the pass for another computer id");
+  });
+
+  await check("a pass signed by an unknown key is refused", async () => {
+    const claims = { issuer: origin, computerId, userId, deviceId, devicePubHash };
+    // Control: the same claims under the service's key are accepted, so only the key differs below.
+    const genuine = await signAccessPass({ ...claims, privateKeyJwkJson: signingJwk });
+    const control = await device.connect({ computerId, deviceId, accessPass: { ...firstPass, token: genuine.token } });
+    await computer.next("session");
+    await ask(control, secret("CONTROL"));
+    control.close();
+
+    // A forged signature under the service's key id: no lookup is needed, so no request at all.
+    const forged = await signAccessPass({ ...claims, privateKeyJwkJson: await es256PrivateJwk(signingKid) });
+    await refused({ ...firstPass, token: forged.token }, "the forged pass");
+    // An unknown key id: §5.2 rule 5 lets the computer re-read the public key list once.
+    const unknown = await signAccessPass({ ...claims, privateKeyJwkJson: await es256PrivateJwk("unknown-key") });
+    await refused({ ...firstPass, token: unknown.token }, "the pass with an unknown key id", [
+      "GET /.well-known/jwks.json 200",
+    ]);
+    // ...and only once: a second unknown key id does not cause another request.
+    const again = await signAccessPass({ ...claims, privateKeyJwkJson: await es256PrivateJwk("unknown-key-2") });
+    await refused({ ...firstPass, token: again.token }, "the second pass with an unknown key id");
+    const tokens = [forged.token, unknown.token, again.token];
+    assert(
+      !proxy.requests.some((r) => r.from === "computer" && tokens.some((t) => r.requestBody.includes(t) || r.path.includes(t))),
+      "the computer sent a pass to the service",
+    );
+  });
+
+  // --- The free plan -----------------------------------------------------------
+  await check("the free plan refuses a second computer and a second device", async () => {
+    const direct = await api(origin, "POST", "/v1/computers", {
+      token,
+      body: { name: "second", public_key: await throwawayPublicKey() },
+    });
+    assert(
+      direct.status === 403 &&
+        errorOf(direct.body).code === "plan_limit_exceeded" &&
+        JSON.stringify(errorOf(direct.body).details) ===
+          JSON.stringify({ resource: "computer", plan: "free", limit: 1, current: 1 }),
+      `a second computer was not refused as documented: ${direct.status} ${JSON.stringify(direct.body)}`,
+    );
+    // The same refusal as the Rust client reports it.
+    const second = startComputer();
+    const code = await second.next("user_code");
+    assert((await approve(String(code["user_code"]))).status === 200, "could not approve the second computer");
+    const failed = await second.next("link_failed");
+    assert(failed["error"] === "computer limit reached", `the client reported: ${String(failed["error"])}`);
+
+    const secondDevice = new DeviceClient({
       baseUrl: origin,
       keyStore: new MemoryKeyStore(),
       sessionToken: token,
-      socketOpener: nodeSocketOpener,
-      pins,
+      fetch: harnessFetch,
     });
-    const device = await client.register("phone");
-    const stored = await client.ensureKey();
-    const channel = await client.openChannel({ computerId, deviceId: device.id });
-    const notice = await readJson(channel);
-    if (notice["kind"] !== "notice" || notice["body"] !== "ready") {
-      throw new Error(`expected the computer's notice, got ${JSON.stringify(notice)}`);
-    }
-    await channel.send(encodeJson({ kind: "request", id: "1", body: requestSentinel }));
-    const response = await readJson(channel);
-    if (response["kind"] !== "response" || response["body"] !== answerSentinel) {
-      throw new Error(`expected the computer's answer, got ${JSON.stringify(response)}`);
-    }
-    assertClean([requestSentinel, answerSentinel, pushSentinel]);
-
-    console.log("delivering a push");
-    const auth = randomBytes(16);
-    await client.putPushSubscription(device.id, pushEndpoint);
-    await channel.send(
-      encodeJson({
-        kind: "push_keys",
-        endpoint: pushEndpoint,
-        p256dh: stored.publicKeyB64,
-        auth: base64UrlEncode(auth),
-      }),
+    const error = await secondDevice.register("second phone").catch((err: unknown) => err);
+    assert(
+      error instanceof DeviceRequestError && error.status === 403 && error.code === "plan_limit_exceeded",
+      `a second device was not refused as documented: ${String(error)}`,
     );
-    await computerEvents.wait("push_keys", 20_000);
-    computer.stdin?.write(`${JSON.stringify({ cmd: "push", text: pushSentinel })}\n`);
-    const pushEvent = await computerEvents.wait("push", 20_000);
-    if (pushEvent["outcome"] !== "sent") throw new Error(`push was not sent: ${JSON.stringify(pushEvent)}`);
-    if (pushes.length !== 1) throw new Error(`stand-in received ${pushes.length} pushes`);
-    const pushHeader = pushHeaders[0];
-    const authorization = String(pushHeader?.["authorization"] ?? "");
-    if (!authorization.toLowerCase().startsWith("vapid ")) {
-      throw new Error("stand-in did not receive a VAPID authorization header");
-    }
-    if (String(pushHeader?.["content-encoding"] ?? "") !== "aes128gcm") {
-      throw new Error("stand-in body was not aes128gcm");
-    }
-    const decrypted = utf8Decode(
-      await decryptWebPush(pushes[0]!, {
-        privateKey: stored.pair.privateKey,
-        publicKey: stored.publicKeyRaw,
-        auth,
-      }),
-    );
-    if (decrypted !== pushSentinel) throw new Error("decrypted push text did not match");
-    const serviceSawPush = captures.some(
-      (capture) => capture.where.includes("/v1/push/send") && capture.bytes.toString("utf8").includes(pushSentinel),
-    );
-    if (serviceSawPush) throw new Error("the service saw the push plaintext");
-    assertClean([requestSentinel, answerSentinel, pushSentinel]);
-
-    console.log("tampering with a ciphertext");
-    armTamper = true;
-    await channel.send(encodeJson({ kind: "request", id: "tamper", body: "ignored" }));
-    await expectClosed(channel, 4400);
-    if (tamperCount !== 1) throw new Error("the proxy did not tamper with a device frame");
-
-    console.log("reconnecting, then replaying the handshake");
-    const again = await client.openChannel({ computerId, deviceId: device.id });
-    const againNotice = await readJson(again);
-    if (againNotice["body"] !== "ready") throw new Error("reconnected session sent no notice");
-    if (!firstDeviceBinary) throw new Error("the proxy did not record the handshake");
-    const replayMark = computerHops.length;
-    const replayClose = await sendRawHandshake(origin, computerId, device.id, token, firstDeviceBinary);
-    if (replayClose.code !== 4401) {
-      throw new Error(`replayed handshake closed ${replayClose.code} ${replayClose.reason}`);
-    }
-    if (hopsSince(replayMark).length !== 0) {
-      throw new Error("the computer contacted the service while refusing a replayed handshake");
-    }
-
-    console.log("refusing a pass for another computer");
-    const wrongAudMark = computerHops.length;
-    const wrongAud = await signAccessPass({
-      privateKeyJwkJson: accessPassJwk,
-      issuer: origin,
-      computerId: "00000000-0000-4000-8000-000000000099",
-      userId,
-      deviceId: device.id,
-      devicePubHash: device.public_key_hash,
-    });
-    const wrongChannel = await client.openChannel({
-      computerId,
-      deviceId: device.id,
-      accessPass: {
-        token: wrongAud.token,
-        expires_at: wrongAud.expiresAt,
-        computer_id: computerId,
-        computer_public_key: (await client.fetchAccessPass(device.id, computerId)).computer_public_key,
-        device_id: device.id,
-      },
-    });
-    await expectClosed(wrongChannel, 4401);
-    if (hopsSince(wrongAudMark).length !== 0) {
-      throw new Error("the computer contacted the service for a pass issued to another computer");
-    }
-
-    console.log("refusing an unknown signing key");
-    const unknownMark = computerHops.length;
-    const unknownKey = await privateJwk("unknown-kid");
-    const unknown = await signAccessPass({
-      privateKeyJwkJson: unknownKey,
-      issuer: origin,
-      computerId,
-      userId,
-      deviceId: device.id,
-      devicePubHash: device.public_key_hash,
-    });
-    const realPass = await client.fetchAccessPass(device.id, computerId);
-    const unknownChannel = await client.openChannel({
-      computerId,
-      deviceId: device.id,
-      accessPass: {
-        token: unknown.token,
-        expires_at: unknown.expiresAt,
-        computer_id: computerId,
-        computer_public_key: realPass.computer_public_key,
-        device_id: device.id,
-      },
-    });
-    await expectClosed(unknownChannel, 4401);
-    const unknownHops = hopsSince(unknownMark);
-    const jwksHops = unknownHops.filter((hop) => hop.path.includes("/.well-known/jwks.json") && hop.method === "GET");
-    const otherHops = unknownHops.filter((hop) => !hop.path.includes("/.well-known/jwks.json"));
-    if (jwksHops.length > 1 || otherHops.length !== 0) {
-      throw new Error(`unknown kid caused unexpected computer HTTP: ${JSON.stringify(unknownHops.map((hop) => hop.path))}`);
-    }
-    if (unknownHops.some((hop) => hop.path.includes(unknown.token) || hop.body.includes(unknown.token))) {
-      throw new Error("the unknown-kid token was sent to the service by the computer");
-    }
-
-    console.log("refusing an expired pass");
-    const expired = await client.fetchAccessPass(device.id, computerId);
-    const expiredMark = computerHops.length;
-    const waitMs = expired.expires_at + 1_500 - Date.now();
-    if (waitMs > 0) await sleep(waitMs);
-    const expiredChannel = await client.openChannel({
-      computerId,
-      deviceId: device.id,
-      accessPass: expired,
-    });
-    await expectClosed(expiredChannel, 4401);
-    if (hopsSince(expiredMark).length !== 0) {
-      throw new Error("the computer contacted the service for an expired pass");
-    }
-
-    console.log("checking the free plan");
-    const secondComputer = await jsonFetch(`${origin}/v1/computers`, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-      body: JSON.stringify({ name: "second", public_key: await p256PublicKey() }),
-    });
-    if (secondComputer.status !== 403 || errorCode(secondComputer.body) !== "plan_limit_exceeded" || errorResource(secondComputer.body) !== "computer") {
-      throw new Error(`second computer was not refused: ${secondComputer.status} ${JSON.stringify(secondComputer.body)}`);
-    }
-    const secondDevice = await jsonFetch(`${origin}/v1/devices`, {
-      method: "POST",
-      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-      body: JSON.stringify({ name: "other-phone", public_key: await p256PublicKey() }),
-    });
-    if (secondDevice.status !== 403 || errorCode(secondDevice.body) !== "plan_limit_exceeded" || errorResource(secondDevice.body) !== "device") {
-      throw new Error(`second device was not refused: ${secondDevice.status} ${JSON.stringify(secondDevice.body)}`);
-    }
-
-    console.log("replacing the computer connection");
-    again.close(1000, "normal_closure");
-    const replacement = startComputer(["replace", statePath]);
-    children.push(replacement);
-    const replacementEvents = track(replacement);
-    await replacementEvents.wait("online", 30_000);
-    const replaced = await computerEvents.wait("replaced", 20_000);
-    if (replaced["event"] !== "replaced") throw new Error("the first computer did not report replaced");
-    const firstExit = await exitCode(computer, 10_000);
-    if (firstExit !== 0) throw new Error(`replaced computer exited ${firstExit}`);
-    if (computerEvents.count("online") !== 1 || computerEvents.count("offline") !== 0) {
-      throw new Error(
-        `replaced computer online=${computerEvents.count("online")} offline=${computerEvents.count("offline")} stderr=${computerEvents.stderr().slice(-500)}`,
-      );
-    }
-
-    console.log("removing the device");
-    const live = await client.openChannel({ computerId, deviceId: device.id });
-    const liveNotice = await readJson(live);
-    if (liveNotice["body"] !== "ready") throw new Error("replacement computer sent no notice");
-    const removed = await jsonFetch(`${origin}/v1/devices/${encodeURIComponent(device.id)}`, {
-      method: "DELETE",
-      headers: { authorization: `Bearer ${token}` },
-    });
-    if (removed.status !== 200) throw new Error(`device delete failed ${removed.status}`);
-    await expectClosed(live, 4004);
-    let passError: unknown;
-    try {
-      await client.fetchAccessPass(device.id, computerId);
-    } catch (err) {
-      passError = err;
-    }
-    if (!(passError instanceof DeviceRequestError) || passError.status !== 404 || passError.code !== "device_not_found") {
-      throw new Error(`removed device pass was not refused: ${String(passError)}`);
-    }
-    const upgrade = await new Promise<{ status: number; body: string }>((resolve, reject) => {
-      const request = http.request(
-        {
-          hostname: "127.0.0.1",
-          port: proxyPort,
-          path: `/v1/relay/device/${encodeURIComponent(computerId)}?device_id=${encodeURIComponent(device.id)}`,
-          method: "GET",
-          headers: {
-            Upgrade: "websocket",
-            Connection: "Upgrade",
-            "Sec-WebSocket-Version": "13",
-            "Sec-WebSocket-Key": randomBytes(16).toString("base64"),
-            Authorization: `Bearer ${token}`,
-          },
-        },
-        (response) => {
-          const chunks: Buffer[] = [];
-          response.on("data", (chunk: Buffer) => chunks.push(chunk));
-          response.on("end", () => {
-            resolve({ status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString("utf8") });
-          });
-        },
-      );
-      request.on("error", reject);
-      request.end();
-    });
-    if (upgrade.status !== 403 || !upgrade.body.includes("device_not_registered")) {
-      throw new Error(`removed device socket was not refused: ${upgrade.status} ${upgrade.body}`);
-    }
-
-    assertClean([requestSentinel, answerSentinel, pushSentinel]);
-    console.log("interop ok");
-  } finally {
-    await stop();
-  }
-}
-
-async function sendRawHandshake(
-  origin: string,
-  computerId: string,
-  deviceId: string,
-  token: string,
-  handshake: Buffer,
-): Promise<{ code: number; reason: string }> {
-  const url = new URL(origin);
-  url.protocol = "ws:";
-  url.pathname = `/v1/relay/device/${encodeURIComponent(computerId)}`;
-  url.search = `?device_id=${encodeURIComponent(deviceId)}`;
-  return new Promise((resolve, reject) => {
-    let done = false;
-    const finish = (code: number, reason: string) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      resolve({ code, reason });
-    };
-    const timer = setTimeout(() => {
-      if (!done) {
-        done = true;
-        reject(new Error("timed out waiting for the replayed handshake to close"));
-      }
-    }, 20_000);
-    const handlers: SocketHandlers = {
-      onOpen() {
-        socket.send(handshake);
-      },
-      onBinary() {},
-      onText() {},
-      onClose(code, reason) {
-        finish(code, reason);
-      },
-      onError() {
-        finish(1006, "abnormal");
-      },
-    };
-    const socket = nodeSocketOpener.open(url.toString(), { Authorization: `Bearer ${token}` }, handlers);
+    const usage = (await api(origin, "GET", "/v1/me", { token })).body["usage"];
+    assert(JSON.stringify(usage) === JSON.stringify({ computers: 1, devices: 1 }), "usage changed");
   });
-}
 
-function exitCode(proc: ChildProcess, timeoutMs: number): Promise<number | null> {
-  if (proc.exitCode !== null) return Promise.resolve(proc.exitCode);
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("timed out waiting for the computer to exit")), timeoutMs);
-    proc.once("exit", (code) => {
-      clearTimeout(timer);
-      resolve(code);
-    });
+  // --- Expiry -------------------------------------------------------------------
+  await check("an expired pass is refused", async () => {
+    assert(passToExpire, "no pass was set aside");
+    const wait = passToExpire.expires_at + 1_500 - Date.now();
+    if (wait > 0) {
+      console.log(`      (waiting ${Math.ceil(wait / 1000)} s for a 60-second pass to expire)`);
+      await sleep(wait);
+    }
+    await refused(passToExpire, "the expired pass");
+    // A fresh pass still works, so the refusal was about the age of the pass.
+    channel = await device.connect({ computerId, deviceId });
+    await computer.next("session");
+    await ask(channel, secret("AFTER-EXPIRY"));
+  });
+
+  // --- A second connection for the same computer ----------------------------------
+  await check("a second connection replaces the first, and the replaced client stops", async () => {
+    const relayConnects = () => computerRequests().filter((r) => r.path === "/v1/relay/computer").length;
+    assert(relayConnects() === 1, "the computer reconnected before the replacement");
+    computer.command({ cmd: "second_link" });
+    await computer.next("status", (event) => event["link"] === 2 && event["status"] === "online");
+    await computer.next("status", (event) => event["link"] === 1 && event["status"] === "replaced");
+    await expectClose(channel, 4005, "the session on the replaced connection");
+    assert(
+      proxy.closes.some((c) => c.socket === "computer" && c.by === "service" && c.code === 4001),
+      "the relay did not close the first connection with 4001",
+    );
+    // Longer than the client's first reconnect delay (at most 1 second).
+    await sleep(4_000);
+    assert(relayConnects() === 2, `expected 2 relay connections in total, saw ${relayConnects()}`);
+    const first = computer.events.filter((event) => event["event"] === "status" && event["link"] === 1);
+    assert(first.at(-1)?.["status"] === "replaced", "the replaced client changed state again");
+    const second = computer.events.filter((event) => event["event"] === "status" && event["link"] === 2);
+    assert(second.at(-1)?.["status"] === "online", "the replacement did not stay online");
+    // The replacement serves devices.
+    channel = await device.connect({ computerId, deviceId });
+    const session = await computer.next("session");
+    assert(session["link"] === 2, "the session did not arrive on the replacement");
+    await ask(channel, secret("AFTER-REPLACEMENT"));
+  });
+
+  // --- Removing the device ----------------------------------------------------------
+  await check("a removed device can no longer get a pass or open a session", async () => {
+    const heldPass = await device.fetchAccessPass(computerId, deviceId);
+    const before = sessions();
+    const removed = await api(origin, "DELETE", `/v1/devices/${deviceId}`, { token });
+    assert(removed.status === 200 && removed.body["removed"] === true, `delete answered ${removed.status}`);
+    await expectClose(channel, 4004, "the removed device's session");
+
+    const noPass = await device.fetchAccessPass(computerId, deviceId).catch((err: unknown) => err);
+    assert(
+      noPass instanceof DeviceRequestError && noPass.status === 404 && noPass.code === "device_not_found",
+      `a removed device still got a pass: ${String(noPass)}`,
+    );
+    // Even with a pass obtained before the removal, the relay does not let it in.
+    stillValid(heldPass, "the refusal");
+    const noSession = await device
+      .connect({ computerId, deviceId, accessPass: heldPass })
+      .catch((err: unknown) => err);
+    assert(noSession instanceof DeviceClosed, `a removed device opened a session: ${String(noSession)}`);
+    const attempt = proxy.requests.at(-1)!;
+    assert(
+      attempt.path.startsWith("/v1/relay/device/") &&
+        attempt.status === 403 &&
+        errorOf(JSON.parse(attempt.responseBody.toString()) as Json).code === "device_not_registered",
+      `the relay answered ${signs(attempt)} ${attempt.responseBody.toString()}`,
+    );
+    assert(sessions() === before, "the computer accepted a session from a removed device");
+    // Its push subscription went with it.
+    computer.command({ cmd: "push", text: secret("PUSH-AFTER-REMOVAL") });
+    const outcome = await computer.next("push");
+    assert(outcome["outcome"] === "rejected", `push after removal: ${JSON.stringify(outcome)}`);
+    assert(pushes.length === 1, "a push was delivered for a removed device");
+  });
+
+  // --- Everything the service handled ---------------------------------------------
+  await check("no plaintext of any request, answer, notice or push ever reached the service", async () => {
+    assert(proxy.frames.length > 20 && secrets.length > 5, "too little was recorded to conclude anything");
+    for (const value of secrets) {
+      const where = appearsOnTheWire(value);
+      assert(where === null, `plaintext reached the service in ${where}`);
+    }
+    // Every binary frame on a device socket is either a handshake or sequence-numbered ciphertext.
+    for (const frame of proxy.frames.filter((f) => f.socket === "device")) {
+      assert(frame.binary, "a text frame crossed a device socket");
+      assert(frame.data[0] === 0x01 || frame.data.readUInt32BE(0) === 0, "an unexpected frame crossed a device socket");
+    }
+  });
+
+  await check("everything stops, and the service is no longer listening", async () => {
+    for (const step of cleanups.splice(1).reverse()) await step();
+    for (const entry of computers) assert(entry.child.exitCode !== null || entry.child.signalCode !== null, "a computer is still running");
+    assert(service.exitCode !== null || service.signalCode !== null, "the service is still running");
+    const listening = await fetch(`http://127.0.0.1:${servicePort}/health`).then(
+      () => true,
+      () => false,
+    );
+    assert(!listening, "something still answers on the service port");
   });
 }
 
 main().catch((err: unknown) => {
-  console.error(err instanceof Error ? err.stack ?? err.message : err);
+  console.error(`\n${err instanceof Error ? err.message : String(err)}`);
   process.exitCode = 1;
 });
