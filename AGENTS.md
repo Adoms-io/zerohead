@@ -29,9 +29,11 @@ day one, and its main edge is living company memory (see `plan/02` §4).
 
 ## Status
 
-**Phase 1: building. The core loop is in place:** the Rust workspace, the Claude
-Code and Codex adapters, and the web app. Next: the rest of `plan/04-first-build.md`;
-`plan/06-build-log.md` tracks each layer.
+**Phase 1: building. The core loop and server-side company memory are in place:**
+the Rust workspace (including `memory` wired into prompts, `/mcp` tools, automatic
+handoffs and `/ws` API), the Claude Code and Codex adapters, and the web app.
+Next: the rest of `plan/04-first-build.md`; `plan/06-build-log.md` tracks each
+layer.
 
 ## Repo layout
 
@@ -45,7 +47,7 @@ Code and Codex adapters, and the web app. Next: the rest of `plan/04-first-build
 | `plan/04-first-build.md` | Scope and order of the first build, per-company storage, company memory, budgets, and how each agent is driven |
 | `plan/05-technical-design.md` | The contract code is built against: layout, conventions, client protocol, schema, adapter interface, engine rules |
 | `plan/06-build-log.md` | Status of each layer, decisions made during the build, and what isn't verified live |
-| `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `engine`, `server`, `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
+| `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `memory`, `engine`, `server`, `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
 | `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand |
 | `crates/runner/ADAPTER-NOTES.md` | Real CLI flags the Claude Code and Codex adapters are written against |
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
@@ -54,8 +56,9 @@ Code and Codex adapters, and the web app. Next: the rest of `plan/04-first-build
 
 ## Stack
 
-Built so far: the Rust server (`crates/`) and the web app (`web/`). Connect,
-company memory, the other agents and the connectors are planned.
+Built so far: the Rust server (`crates/`, including company memory) and the web
+app (`web/`). Connect, the memory web screens, the other agents and the
+connectors are planned.
 
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,
   running as a per-user background service. No WSL requirement.

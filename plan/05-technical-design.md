@@ -23,7 +23,7 @@ connect/            Connect service: accounts and relay (TypeScript, Cloudflare 
 sidecar/            TypeScript sidecar for SDK-only agents (Cursor)
 ```
 
-Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `runner` depends on `core`. `engine` uses `store` and `runner`. `memory`, `link`, `connect` and `sidecar` are later layers and are not in the workspace yet. `fake-agent` depends on nothing in the workspace and is only a dev-dependency.
+Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `runner` depends on `core`. `memory` depends on nothing in the workspace. `engine` uses `store`, `runner` and `memory`; `server` also uses `memory` for its error mapping. `link`, `connect` and `sidecar` are later layers and are not in the workspace yet. `fake-agent` depends on nothing in the workspace and is only a dev-dependency.
 
 ## 2. Conventions
 
@@ -49,7 +49,7 @@ Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `r
 - Unit tests sit next to the code; integration tests in `crates/<name>/tests/`.
 - The end-to-end gate is `crates/server/tests/e2e.rs`: start the server on a random port with a temp data directory, pair a device, create a company, an agent and a task, let a heartbeat run the fake agent, read the streamed run log, and see the task finish. Every layer of the stack must keep it green.
 - Tests use `zerohead-fake-agent` and stay on this machine. A test in any crate gets the binary's path from `zerohead_fake_agent::binary_path()`, which asks cargo to build it and reads the path from cargo's own output, so `cargo test -p <one crate>` works alone. Cargo only tells a package's own tests where its binaries are, hence the library. `crates/server/tests/real_agents.rs` is the exception: ignored unless `ZEROHEAD_REAL_AGENTS=1`, never part of CI, and run only when the owner asks, because each run spends the subscription.
-- `ZEROHEAD_FAKE_SCENARIO` picks what the fake agent does: `text_only`, `complete_task`, `fail`, `hang`, `no_turn`, `leak`, `leak_fail`, `flood`, `partial` or `invalid_utf8`. `hang_leaf` is the child `hang` starts.
+- `ZEROHEAD_FAKE_SCENARIO` picks what the fake agent does: `text_only`, `complete_task`, `write_memory`, `fail`, `hang`, `no_turn`, `leak`, `leak_fail`, `flood`, `partial` or `invalid_utf8`. `hang_leaf` is the child `hang` starts.
 - No test or dev script may leave a server or agent process running.
 
 ### Configuration
@@ -96,7 +96,7 @@ event      {"event":"task.updated","company_id":"…","seq":42,"data":{…}}
 - The first request must be `auth.login {token}` within 10 seconds. Anything else first fails with `unauthenticated`. A second `auth.login` on the same connection is `invalid`. At most 64 unauthenticated sockets are open at once.
 - Methods are `noun.verb`. Each has a params struct and a result struct in `core::rpc`. The generated `Methods` type maps every method name to its params and result, so the web app can type its client from the name.
 - Events arrive after `events.subscribe {company_id}`. `seq` increases by one per event on a connection. `company.created` and `company.updated` go to every logged-in connection, because nobody can be subscribed to a company that does not exist yet.
-- `data` is an object named after what changed: `{company}`, `{project}`, `{agent}`, `{task}`, `{comment}`, `{run}`, and for `run.event` `{run_id, entry}` where `entry` is one line of the run's log (`{seq, at, event}`).
+- `data` is an object named after what changed: `{company}`, `{project}`, `{agent}`, `{task}`, `{comment}`, `{run}`, `{change}`, `{proposal}`, and for `run.event` `{run_id, entry}` where `entry` is one line of the run's log (`{seq, at, event}`).
 - A connection that falls too far behind to receive every event is closed, so the client reconnects and reloads.
 - Error codes: `unauthenticated`, `forbidden`, `not_found`, `invalid`, `conflict`, `budget_exceeded`, `internal`.
 - Lists that take `limit` return the newest 50 by default and at most 500.
@@ -134,8 +134,9 @@ The web app is served from `ZEROHEAD_WEB_DIR` when that folder has an `index.htm
 | Tasks | `tasks.list`, `tasks.get`, `tasks.create`, `tasks.update`, `tasks.comment`, `tasks.comments` |
 | Runs | `runs.list`, `runs.get`, `runs.log`, `runs.cancel` |
 | Activity | `activity.list` |
+| Memory | `memory.list`, `memory.read`, `memory.write`, `memory.delete`, `memory.search`, `memory.changes`, `memory.change_diff`, `memory.undo`, `memory.proposals`, `memory.approve`, `memory.reject` |
 
-Events: `company.created`, `company.updated`, `project.created`, `project.updated`, `agent.created`, `agent.updated`, `task.created`, `task.updated`, `comment.created`, `run.started`, `run.event`, `run.finished`.
+Events: `company.created`, `company.updated`, `project.created`, `project.updated`, `agent.created`, `agent.updated`, `task.created`, `task.updated`, `comment.created`, `run.started`, `run.event`, `run.finished`, `memory.changed`, `memory.proposal_created`.
 
 ## 4. Domain model
 
@@ -149,6 +150,7 @@ Enums:
 | `RunStatus` | `queued`, `running`, `succeeded`, `failed`, `cancelled`, `timed_out` |
 | `AdapterKind` | `claude_code`, `codex`, `opencode`, `cursor`, `pi`, `http`, `process` |
 | `AgentStatus` | `active`, `paused` |
+| `AgentTrust` | `trusted`, `low` |
 | `WakeReason` | `assignment`, `comment`, `schedule`, `manual`, `approval`, `reopened` |
 | `WakeupStatus` | `pending`, `claimed`, `done` |
 | `Actor` | `user`, `system`, or `agent:<agent id>` |
@@ -167,7 +169,7 @@ Company database (`company.sqlite`), one per company, so no table has a company 
 | Table | Key columns |
 |---|---|
 | `projects` | `id`, `name`, `path` (working folder), `environment` (`local` for now) |
-| `agents` | `id`, `name`, `title`, `reports_to` (agent id or null), `adapter` (kind), `adapter_config` (JSON), `status`, `heartbeat_interval_s` (null = only when woken), `heartbeat_set_at`, `limited_until`, `instructions` |
+| `agents` | `id`, `name`, `title`, `reports_to` (agent id or null), `adapter` (kind), `adapter_config` (JSON), `status`, `trust` (`trusted` or `low`), `heartbeat_interval_s` (null = only when woken), `heartbeat_set_at`, `limited_until`, `instructions` |
 | `tasks` | `id`, `number` (1, 2, 3 … per company), `title`, `description`, `status`, `kind`, `priority`, `project_id`, `assignee_agent_id`, `parent_task_id`, `created_by` (actor), `checkout_run_id`, `status_version` |
 | `task_blockers` | `task_id`, `blocked_by_task_id` |
 | `task_comments` | `id`, `task_id`, `author` (actor), `body` |
@@ -253,7 +255,7 @@ Rules the server enforces, because model output is an untrusted claim:
 - Every tool call is written to `activity` with the run's ID, refused calls included: action `tool.<name>`, actor `agent:<id>`, details `{run_id, ok, error}`.
 - A successful tool mutation and its `tool.<name>` activity row commit in one company-database transaction. A refused call has no mutation and is still recorded.
 
-Later layers add `memory_search`, `memory_read`, `memory_write`, `memory_list` and `approval_request`.
+Memory tools: `memory_search {query, limit?}`, `memory_list {folder?}`, `memory_read {path}`, `memory_write {path, content, message}`. Trusted agents commit directly; low-trust agents create pending proposals waiting for owner approval. Agents cannot write under `handoffs/`, delete pages, or undo. Later layers add `approval_request`.
 
 ## 7. Engine rules
 
@@ -293,15 +295,18 @@ Pending wakeups for the same agent and task collapse into one; "no task" counts 
 
 **Run token.** Each run gets a random token for the tool endpoint. It works from before the agent starts until the moment the run finishes.
 
-**Prompt.** Built from the agent's title and instructions, the task (title, description, recent comments, blockers), and how to use the tools. Later layers add the memory summary.
+**Prompt.** Built from the agent's title and instructions, the task (title, description, recent comments, blockers), a "Company memory" section (`summary_for` the task title and description capped at 4,000 characters plus the task's handoff page capped at 4,000 characters, omitted when empty), and how to use the tools (including standing instructions for memory).
 
 ## 8. Company memory (`memory`)
 
-A standalone crate that owns one company's `memory/` git repo and its search index. It shells out to the `git` command, which zerohead already needs for coding work.
+A standalone crate that owns one company's `memory/` git repo, its `memory-index.sqlite` search index and its `memory-pending/` proposal files. It shells out to the `git` command, which zerohead already needs for coding work.
 
 - Folders: `decisions/`, `skills/`, `knowledge/`, `handoffs/`.
-- API: open or create the repo; read, list and write pages (each write is one commit with an author and message); a change feed read from git history; undo by reverting a commit; full-text search (SQLite FTS5 in `memory-index.sqlite`, rebuilt from the files); a short summary of the pages most relevant to a piece of text, capped in size.
-- Changes proposed by low-trust agents are stored as pending and only committed when approved.
+- Lifecycle: each company's `MemoryRepo` is opened lazily on first memory use and shared safely behind a per-company lock; all blocking calls run off the async threads. Creating a company never requires `git`; if `git` is missing, memory methods return an error stating that `git` is required.
+- API: open or create the repo; read, list, write and delete pages (each write or delete is one commit with an author and message); a paged change feed read from git history (`changes`, `next_before`) and `change_diff`; undo by reverting a commit (returning `conflict` on a merge conflict); full-text search (SQLite FTS5 in `memory-index.sqlite`, rebuilt from the files); `summary_for` matches multi-word task text with FTS5 `OR` ranked by `bm25` plus recent decisions, capped in characters.
+- Trust and proposals: writes by `trusted` agents commit directly authored as the agent; writes by `low` trust agents are saved as pending proposals in `memory-pending/` until approved or rejected by the owner. Owner writes are authored as `user`.
+- Automatic handoffs: when a task run finishes with a non-empty `result_text`, the engine writes `handoffs/task-<number>.md` authored as `system` (task title, agent, outcome, finish timestamp, result capped at 8,000 characters), replacing any previous handoff for that task. Runs without a task write no handoff. Memory failures are logged and never fail a run; neither agent memory writes nor system handoffs wake any agent.
+- Events: `memory.changed` (`{change}`) and `memory.proposal_created` (`{proposal}`) are broadcast to the company's subscribers regardless of whether the change came from the app, an agent or the engine.
 
 ## 9. zerohead Connect
 
