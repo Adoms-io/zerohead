@@ -29,10 +29,10 @@ day one, and its main edge is living company memory (see `plan/02` §4).
 
 ## Status
 
-**Phase 1: building. The core loop and company memory (server and web) are in place:**
+**Phase 1: building. The core loop, company memory (server and web), and six agent adapters are in place:**
 the Rust workspace (including `memory` wired into prompts, `/mcp` tools, automatic
-handoffs and `/ws` API), the Claude Code and Codex adapters, and the web app
-(including the memory screens). The server also has cost records, monthly dollar
+handoffs and `/ws` API), the Claude Code, Codex, OpenCode, Pi, HTTP and process
+adapters, and the web app (including the memory screens). The server also has cost records, monthly dollar
 budgets, subscription usage windows, approvals and Web Push (`plan/05` §3, §7); their
 web screens are not built yet.
 Next: the rest of `plan/04-first-build.md`; `plan/06-build-log.md` tracks each
@@ -52,7 +52,7 @@ layer.
 | `plan/06-build-log.md` | Status of each layer, decisions made during the build, and what isn't verified live |
 | `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `memory`, `engine`, `server`, `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
 | `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand |
-| `crates/runner/ADAPTER-NOTES.md` | Real CLI flags the Claude Code and Codex adapters are written against |
+| `crates/runner/ADAPTER-NOTES.md` | Real CLI flags, documented formats, and adapter command lines (`claude_code`, `codex`, `opencode`, `pi`, `http`, `process`) |
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
 | `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux |
@@ -60,9 +60,10 @@ layer.
 
 ## Stack
 
-Built so far: the Rust server (`crates/`, including company memory) and the web
-app (`web/`, including company memory screens). Connect, the other agents and
-the connectors are planned.
+Built so far: the Rust server (`crates/`, including company memory and the
+`claude_code`, `codex`, `opencode`, `pi`, `http`, and `process` adapters) and the
+web app (`web/`, including company memory screens). Cursor (sidecar), Connect,
+and the connectors are planned.
 
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,
   running as a per-user background service. No WSL requirement.
@@ -78,8 +79,8 @@ the connectors are planned.
 - **Push notifications:** Web Push straight from the server (VAPID, `sad-web-push`, a
   maintained pure-Rust fork of `web-push`); the sender is a trait, so tests inject a fake and
   no test contacts a push service.
-- **First agents:** Claude Code, Codex, OpenCode (CLIs), Cursor (TypeScript SDK
-  in a sidecar), Pi (SDK or RPC mode), and HTTP/script agents.
+- **First agents:** Claude Code, Codex, OpenCode, Pi (CLIs), HTTP and process
+  adapters (built); Cursor (TypeScript SDK in a sidecar, planned).
 - **First connectors:** GitHub, a generic MCP gateway, Slack, Google Workspace.
 - **API types:** Rust types are the source of truth; the web app's TypeScript
   types are generated from them with ts-rs.
