@@ -6,6 +6,7 @@ mod claude_code;
 pub mod claude_stream;
 mod codex;
 mod codex_stream;
+pub mod http;
 mod mcp_file;
 pub mod platform;
 mod process;
@@ -22,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use claude_code::ClaudeCode;
 pub use codex::Codex;
+pub use http::Http;
 pub use process_adapter::Process;
 pub use zerohead_core::{AdapterKind, RunEvent, RunOutcome};
 
@@ -106,6 +108,7 @@ pub fn adapter(kind: AdapterKind) -> Result<Arc<dyn AgentAdapter>, RunnerError> 
     match kind {
         AdapterKind::ClaudeCode => Ok(Arc::new(ClaudeCode)),
         AdapterKind::Codex => Ok(Arc::new(Codex)),
+        AdapterKind::Http => Ok(Arc::new(Http)),
         AdapterKind::Process => Ok(Arc::new(Process)),
         other => Err(RunnerError::Unsupported(other)),
     }
@@ -120,16 +123,12 @@ mod tests {
         for kind in [
             AdapterKind::ClaudeCode,
             AdapterKind::Codex,
+            AdapterKind::Http,
             AdapterKind::Process,
         ] {
             assert_eq!(adapter(kind).unwrap().kind(), kind);
         }
-        for kind in [
-            AdapterKind::Opencode,
-            AdapterKind::Cursor,
-            AdapterKind::Pi,
-            AdapterKind::Http,
-        ] {
+        for kind in [AdapterKind::Opencode, AdapterKind::Cursor, AdapterKind::Pi] {
             let error = adapter(kind).err().expect("unsupported").to_string();
             assert!(error.contains("not supported yet"), "{error}");
             assert!(error.contains(&zerohead_core::enum_str(&kind)), "{error}");
