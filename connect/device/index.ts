@@ -15,6 +15,7 @@ export {
   MemoryKeyStore,
   MemoryPinStore,
   createDeviceKeyPair,
+  deleteDeviceStorage,
   type ComputerPinStore,
   type DeviceKeyPair,
   type KeyStore,

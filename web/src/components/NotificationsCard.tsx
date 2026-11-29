@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Bell, BellOff, BellRing } from "lucide-react";
 import { useApi } from "../api/provider";
+import { useHosted } from "../hosted/context";
 import {
   browserPushEnv,
   disablePush,
@@ -32,21 +33,23 @@ const STATE_TEXT: Record<PushState["kind"], string> = {
  */
 export function NotificationsCard({ browser: injected }: { browser?: PushBrowser }) {
   const { client, connection } = useApi();
+  const hosted = useHosted();
   const browser = useMemo(() => injected ?? browserPushEnv(), [injected]);
   const server = useMemo<PushServer>(
-    () => ({
-      publicKey: async () => (await client.rpc("push.public_key")).public_key,
-      subscribe: async (subscription) => {
-        await client.rpc("push.subscribe", { subscription });
+    () =>
+      hosted?.pushServer ?? {
+        publicKey: async () => (await client.rpc("push.public_key")).public_key,
+        subscribe: async (subscription) => {
+          await client.rpc("push.subscribe", { subscription });
+        },
+        unsubscribe: async (endpoint) => {
+          await client.rpc("push.unsubscribe", endpoint ? { endpoint } : {});
+        },
+        test: async () => {
+          await client.rpc("push.test");
+        },
       },
-      unsubscribe: async (endpoint) => {
-        await client.rpc("push.unsubscribe", endpoint ? { endpoint } : {});
-      },
-      test: async () => {
-        await client.rpc("push.test");
-      },
-    }),
-    [client],
+    [client, hosted],
   );
 
   const [state, setState] = useState<PushState>({ kind: "checking" });

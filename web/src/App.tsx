@@ -8,6 +8,12 @@ import { formatErrorMessage } from "./lib/errors";
 import { FirstCompanyPage } from "./pages/FirstCompanyPage";
 import { PairPage } from "./pages/PairPage";
 
+// The hosted app's own screen. In the build served by the computer this is `null`, and the code
+// is not part of the bundle.
+const HostedProblemScreen = __ZEROHEAD_HOSTED__
+  ? lazy(() => import("./hosted/ProblemScreen"))
+  : null;
+
 const TasksPage = lazy(() =>
   import("./pages/TasksPage").then((m) => ({ default: m.TasksPage })),
 );
@@ -99,6 +105,7 @@ function AuthenticatedShell() {
     setActiveCompanyId,
     reconnectNow,
     unpairLocal,
+    hosted,
   } = useApi();
   const companiesQuery = useCompanies();
   const companies = companiesQuery.data;
@@ -113,6 +120,15 @@ function AuthenticatedShell() {
       }
     }
   }, [companies, activeCompanyId, setActiveCompanyId]);
+
+  // Through Connect, until the computer answers: say what is happening, and why when it fails.
+  if (HostedProblemScreen && hosted && !companies && connection.state !== "connected") {
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <HostedProblemScreen />
+      </Suspense>
+    );
+  }
 
   // Only show full-screen loading on first connect before companies are loaded;
   // subsequent reconnects keep the shell and active screen mounted.
@@ -193,8 +209,8 @@ function AuthenticatedShell() {
 }
 
 function AuthGate() {
-  const { token, connection } = useApi();
-  if (!token || connection.state === "revoked") {
+  const { paired, connection } = useApi();
+  if (!paired || connection.state === "revoked") {
     return <PairPage />;
   }
   return <AuthenticatedShell />;
@@ -203,7 +219,7 @@ function AuthGate() {
 export const appRoutes: RouteObject[] = [
   {
     path: "/pair",
-    element: <PairPage />,
+    element: __ZEROHEAD_HOSTED__ ? <Navigate to="/" replace /> : <PairPage />,
   },
   {
     path: "/",

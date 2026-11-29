@@ -4,6 +4,7 @@ import { base64UrlEncode, sha256Base64Url } from "../../device/bytes.js";
 import {
   DeviceClient,
   IndexedDbKeyStore,
+  deleteDeviceStorage,
   IndexedDbPinStore,
   MemoryKeyStore,
   MemoryPinStore,
@@ -91,6 +92,17 @@ describe("device key", () => {
     });
     const accepted = await FakeComputer.accept(computer.pair.privateKey, "computer-1", handshake);
     expect(accepted.handshakePlaintext).toBe('{"access_pass":"pass"}');
+  });
+});
+
+describe("forgetting the device", () => {
+  it("deletes the key pair and the pins together", async () => {
+    const dbName = `zerohead-test-${crypto.randomUUID()}`;
+    await new IndexedDbKeyStore(dbName).save(await createDeviceKeyPair());
+    await new IndexedDbPinStore(dbName).pin("computer-1", new Uint8Array([9]));
+    await deleteDeviceStorage(dbName);
+    expect(await new IndexedDbKeyStore(dbName).load()).toBeNull();
+    expect(await new IndexedDbPinStore(dbName).get("computer-1")).toBeNull();
   });
 });
 

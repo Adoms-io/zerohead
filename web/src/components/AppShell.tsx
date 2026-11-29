@@ -75,6 +75,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
   }, [navigate]);
 
   const showConnectionBanner =
+    connection.state === "blocked" ||
     connection.state === "reconnecting" ||
     connection.state === "disconnected" ||
     connection.state === "connecting" ||
@@ -84,7 +85,9 @@ export function AppShell({ companies }: { companies: Company[] }) {
     connection.state === "connecting" || connection.state === "authenticating";
 
   const bannerMessage =
-    connection.state === "reconnecting"
+    connection.problem && connection.state !== "connecting"
+      ? `${connection.problem.title}. ${connection.problem.message} Cached data may be out of date.`
+      : connection.state === "reconnecting"
       ? `Connection lost. Reconnecting (attempt ${connection.reconnectAttempt})… Cached data may be out of date.`
       : connection.state === "connecting"
         ? "Reconnecting to zerohead… Cached data may be out of date."

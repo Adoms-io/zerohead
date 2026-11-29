@@ -8,3 +8,4 @@ target/
 web/e2e/screenshots/
 web/playwright-report/
 web/test-results/
+dist-hosted/

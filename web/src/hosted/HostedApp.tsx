@@ -1,0 +1,255 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createBrowserRouter, RouterProvider } from "react-router";
+import { useQueryClient } from "@tanstack/react-query";
+import { appRoutes } from "../App";
+import { ApiProvider } from "../api/provider";
+import { ZeroheadClient } from "../api/ws";
+import { ErrorState, LoadingState } from "../components/ui";
+import { HostedContext, type HostedSession } from "./context";
+import { base64UrlEncode, type DeviceClient } from "./device";
+import { hostedPushServer } from "./pushServer";
+import { FramePacer, RelaySocket } from "./relaySocket";
+import {
+  createDeviceClient,
+  forgetDevice as forgetDeviceAtService,
+  getAccount,
+  listDevices,
+  signOut as signOutAtService,
+  type AccountInfo,
+  type ComputerRecord,
+  type DeviceRecord,
+} from "./service";
+import { ComputersScreen, DeviceScreen, HostedFrame, SignInScreen, accountErrorMessage } from "./screens";
+
+/** The one computer the owner opened last on this browser. A preference, not a secret. */
+const LAST_COMPUTER_KEY = "zerohead.hosted.last_computer";
+
+function readLastComputer(): string | null {
+  try {
+    return window.localStorage.getItem(LAST_COMPUTER_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeLastComputer(id: string | null): void {
+  try {
+    if (id) window.localStorage.setItem(LAST_COMPUTER_KEY, id);
+    else window.localStorage.removeItem(LAST_COMPUTER_KEY);
+  } catch {
+    // Not remembering is fine.
+  }
+}
+
+type Phase =
+  | { kind: "loading" }
+  | { kind: "unreachable"; message: string }
+  | { kind: "signed_out" }
+  | { kind: "device"; account: AccountInfo }
+  | { kind: "computers"; account: AccountInfo; device: DeviceRecord }
+  | { kind: "open"; account: AccountInfo; device: DeviceRecord; computer: ComputerRecord };
+
+/** This browser's registration: the device whose public key is the one in this browser's storage. */
+async function findOwnDevice(client: DeviceClient): Promise<DeviceRecord | null> {
+  const ours = base64UrlEncode(await client.publicKey());
+  return (await listDevices()).find((device) => device.public_key === ours) ?? null;
+}
+
+const router = createBrowserRouter(appRoutes);
+
+/** The browser's push subscription goes with the device when the device is forgotten. */
+async function dropBrowserPushSubscription(): Promise<void> {
+  try {
+    const registration = await navigator.serviceWorker?.getRegistration();
+    const subscription = await registration?.pushManager?.getSubscription();
+    await subscription?.unsubscribe();
+  } catch {
+    // Nothing to drop, or the browser refused: the registration at the service is already gone.
+  }
+}
+
+/**
+ * The hosted app: sign in, register this browser, pick the computer, and then the same app the
+ * computer serves, reached through the encrypted relay.
+ */
+export default function HostedApp() {
+  const queryClient = useQueryClient();
+  const deviceClient = useMemo(() => createDeviceClient(), []);
+  const [phase, setPhase] = useState<Phase>({ kind: "loading" });
+  const [autoOpen, setAutoOpen] = useState(true);
+  const generation = useRef(0);
+
+  const load = useCallback(async () => {
+    const mine = ++generation.current;
+    setPhase({ kind: "loading" });
+    try {
+      const account = await getAccount();
+      if (mine !== generation.current) return;
+      if (!account) {
+        setPhase({ kind: "signed_out" });
+        return;
+      }
+      const device = await findOwnDevice(deviceClient);
+      if (mine !== generation.current) return;
+      setPhase(device ? { kind: "computers", account, device } : { kind: "device", account });
+    } catch (error) {
+      if (mine !== generation.current) return;
+      setPhase({ kind: "unreachable", message: accountErrorMessage(error) });
+    }
+  }, [deviceClient]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const signOut = useCallback(async () => {
+    await signOutAtService();
+    queryClient.clear();
+    writeLastComputer(null);
+    setAutoOpen(true);
+    setPhase({ kind: "signed_out" });
+  }, [queryClient]);
+
+  const forget = useCallback(
+    async (deviceId: string | null) => {
+      await dropBrowserPushSubscription();
+      await forgetDeviceAtService(deviceId);
+      queryClient.clear();
+      writeLastComputer(null);
+      setAutoOpen(true);
+      await load();
+    },
+    [load, queryClient],
+  );
+
+  const open = useCallback(
+    (computer: ComputerRecord) => {
+      setPhase((current) => {
+        if (current.kind !== "computers") return current;
+        writeLastComputer(computer.id);
+        queryClient.clear();
+        return { kind: "open", account: current.account, device: current.device, computer };
+      });
+    },
+    [queryClient],
+  );
+
+  switch (phase.kind) {
+    case "loading":
+      return (
+        <HostedFrame title="zerohead" subtitle="Reach your computer from anywhere">
+          <LoadingState label="Loading…" />
+        </HostedFrame>
+      );
+    case "unreachable":
+      return (
+        <HostedFrame title="zerohead" subtitle="Reach your computer from anywhere">
+          <ErrorState
+            title="Cannot reach the service"
+            message={phase.message}
+            onRetry={() => void load()}
+          />
+        </HostedFrame>
+      );
+    case "signed_out":
+      return <SignInScreen onDone={() => void load()} />;
+    case "device":
+      return (
+        <DeviceScreen
+          account={phase.account}
+          deviceClient={deviceClient}
+          onRegistered={(device) => setPhase({ kind: "computers", account: phase.account, device })}
+          onSignOut={() => void signOut()}
+        />
+      );
+    case "computers":
+      return (
+        <ComputersScreen
+          account={phase.account}
+          deviceClient={deviceClient}
+          autoOpen={autoOpen}
+          preferredId={readLastComputer()}
+          onOpen={open}
+          onSignOut={() => void signOut()}
+          onForget={() => void forget(phase.device.id)}
+        />
+      );
+    case "open":
+      return (
+        <Connected
+          key={`${phase.computer.id}:${phase.device.id}`}
+          account={phase.account}
+          device={phase.device}
+          computer={phase.computer}
+          deviceClient={deviceClient}
+          signOut={signOut}
+          switchComputer={() => {
+            setAutoOpen(false);
+            queryClient.clear();
+            setPhase({ kind: "computers", account: phase.account, device: phase.device });
+          }}
+          forgetDevice={() => forget(phase.device.id)}
+          refresh={() => {
+            setAutoOpen(false);
+            void load();
+          }}
+        />
+      );
+  }
+}
+
+function Connected({
+  account,
+  device,
+  computer,
+  deviceClient,
+  signOut,
+  switchComputer,
+  forgetDevice,
+  refresh,
+}: {
+  account: AccountInfo;
+  device: DeviceRecord;
+  computer: ComputerRecord;
+  deviceClient: DeviceClient;
+  signOut: () => Promise<void>;
+  switchComputer: () => void;
+  forgetDevice: () => Promise<void>;
+  refresh: () => void;
+}) {
+  const client = useMemo(
+    () =>
+      new ZeroheadClient({
+        url: window.location.origin,
+        relay: { deviceId: device.id },
+        // A new socket is a new channel with a new access pass; its frames are paced on their own.
+        createSocket: () =>
+          new RelaySocket(
+            () => deviceClient.connect({ computerId: computer.id, deviceId: device.id }),
+            new FramePacer(),
+          ),
+      }),
+    [computer.id, device.id, deviceClient],
+  );
+  const session = useMemo<HostedSession>(
+    () => ({
+      serviceUrl: window.location.origin,
+      account,
+      device,
+      computer,
+      pushServer: hostedPushServer(client, deviceClient, device.id),
+      signOut,
+      switchComputer,
+      forgetDevice,
+      refresh,
+    }),
+    [account, device, computer, client, deviceClient, signOut, switchComputer, forgetDevice, refresh],
+  );
+  return (
+    <HostedContext.Provider value={session}>
+      <ApiProvider client={client} hosted>
+        <RouterProvider router={router} />
+      </ApiProvider>
+    </HostedContext.Provider>
+  );
+}

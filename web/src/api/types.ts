@@ -49,6 +49,11 @@ export type { CompaniesUpdateParams } from "./generated/CompaniesUpdateParams";
 export type { Company } from "./generated/Company";
 export type { CompanyId } from "./generated/CompanyId";
 export type { CompanyResult } from "./generated/CompanyResult";
+export type { ConnectAccount } from "./generated/ConnectAccount";
+export type { ConnectDevice } from "./generated/ConnectDevice";
+export type { ConnectDeviceParams } from "./generated/ConnectDeviceParams";
+export type { ConnectStatus } from "./generated/ConnectStatus";
+export type { ConnectStatusResult } from "./generated/ConnectStatusResult";
 export type { CostGroup } from "./generated/CostGroup";
 export type { CostId } from "./generated/CostId";
 export type { CostSummaryRow } from "./generated/CostSummaryRow";
@@ -67,6 +72,9 @@ export type { EventsSubscribeParams } from "./generated/EventsSubscribeParams";
 export type { EventsUnsubscribeParams } from "./generated/EventsUnsubscribeParams";
 export type { Health } from "./generated/Health";
 export type { IncidentId } from "./generated/IncidentId";
+export type { InstallEvent } from "./generated/InstallEvent";
+export type { InstallEventFrame } from "./generated/InstallEventFrame";
+export type { RelayState } from "./generated/RelayState";
 export type { MemoryApproveParams } from "./generated/MemoryApproveParams";
 export type { MemoryAuthor } from "./generated/MemoryAuthor";
 export type { MemoryChange } from "./generated/MemoryChange";
@@ -173,7 +181,9 @@ export type ConnectionState =
   | "connected"
   | "reconnecting"
   | "disconnected"
-  | "revoked";
+  | "revoked"
+  /** Through Connect: stopped on purpose until the owner acts (see `Problem.retry`). */
+  | "blocked";
 
 export class ApiError extends Error {
   readonly code: ErrorCode;

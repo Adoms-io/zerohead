@@ -1,0 +1,127 @@
+import { describe, expect, it } from "vitest";
+import { appHeaders, contentSecurityPolicy } from "../src/hosted-app.js";
+import { BASE_URL } from "./helpers.js";
+import { exports } from "cloudflare:workers";
+
+const navigate = { "Sec-Fetch-Mode": "navigate", Accept: "text/html" };
+
+async function get(path: string, headers: Record<string, string> = {}) {
+  return exports.default.fetch(new Request(`${BASE_URL}${path}`, { headers }));
+}
+
+describe("the hosted app", () => {
+  it("serves the app's page for an address inside the app", async () => {
+    for (const path of ["/", "/tasks", "/settings", "/approvals/abc", "/memory/page/notes/readme.md"]) {
+      const response = await get(path, navigate);
+      expect(response.status, path).toBe(200);
+      expect(await response.text(), path).toContain('<div id="root">');
+    }
+  });
+
+  it("serves the app's files", async () => {
+    const script = await get("/assets/index-Abc123xyz.js");
+    expect(script.status).toBe(200);
+    expect(await script.text()).toContain("fixture");
+    expect((await get("/sw.js")).status).toBe(200);
+    expect((await get("/manifest.webmanifest")).status).toBe(200);
+  });
+
+  it("does not turn a missing file into the app's page", async () => {
+    const response = await get("/assets/missing-Abc123xyz.js");
+    expect(response.status).toBe(404);
+    expect(await response.text()).not.toContain('<div id="root">');
+    // A page address with a dot in it (a memory page) is still the app.
+    const page = await get("/memory/page/notes/readme.md", { Accept: "text/html" });
+    expect(await page.text()).toContain('<div id="root">');
+  });
+
+  it("never shadows the service's own routes", async () => {
+    const health = await get("/health", navigate);
+    expect(await health.json()).toEqual({ ok: true, service: "zerohead-connect" });
+
+    const jwks = await get("/.well-known/jwks.json", navigate);
+    expect(((await jwks.json()) as { keys: unknown[] }).keys.length).toBeGreaterThan(0);
+
+    const device = await get("/device?user_code=ABCD1234", navigate);
+    expect(device.status).toBe(200);
+    expect(await device.text()).toContain("Approve Computer");
+
+    const vapid = await get("/v1/push/vapid-public-key", navigate);
+    expect(((await vapid.json()) as { vapid_public_key: string }).vapid_public_key).toHaveLength(87);
+
+    // An account route and a /v1 route answer as the service, not with the app.
+    const session = await get("/api/auth/get-session", navigate);
+    expect(session.headers.get("content-type")).not.toContain("text/html");
+    const me = await get("/v1/me", navigate);
+    expect(me.status).toBe(401);
+    expect(((await me.json()) as { error: { code: string } }).error.code).toBe("unauthenticated");
+
+    // A relay socket address without an upgrade is the service's refusal.
+    const relay = await get("/v1/relay/device/abc?device_id=x", navigate);
+    expect(relay.status).toBe(426);
+  });
+
+  it("answers an address of the service that does not exist with the service's error, not the app", async () => {
+    for (const path of ["/v1/nothing", "/api/nothing", "/.well-known/nothing"]) {
+      const response = await get(path, navigate);
+      expect(response.status, path).toBe(404);
+      expect(((await response.json()) as { error: { code: string } }).error.code).toBe("not_found");
+    }
+  });
+
+  it("refuses to change anything through the app's addresses", async () => {
+    const response = await exports.default.fetch(new Request(`${BASE_URL}/tasks`, { method: "POST", body: "x" }));
+    expect(response.status).toBe(405);
+  });
+
+  it("puts the policy and the other headers on every response that carries the app", async () => {
+    const paths = ["/", "/tasks", "/assets/index-Abc123xyz.js", "/sw.js", "/manifest.webmanifest", "/assets/missing-Abc123xyz.js"];
+    for (const path of paths) {
+      const response = await get(path, navigate);
+      const csp = response.headers.get("content-security-policy") ?? "";
+      expect(csp, path).toBe(contentSecurityPolicy(BASE_URL));
+      expect(response.headers.get("x-content-type-options"), path).toBe("nosniff");
+      expect(response.headers.get("referrer-policy"), path).toBe("no-referrer");
+      expect(response.headers.get("x-frame-options"), path).toBe("DENY");
+      expect(csp, path).toContain("frame-ancestors 'none'");
+    }
+  });
+
+  it("allows nothing but its own address", () => {
+    const csp = contentSecurityPolicy("https://connect.example");
+    const directives = Object.fromEntries(csp.split("; ").map((d) => [d.split(" ")[0], d.split(" ").slice(1)]));
+    expect(directives["default-src"]).toEqual(["'none'"]);
+    for (const name of ["script-src", "style-src", "img-src", "font-src", "manifest-src", "worker-src"]) {
+      expect(directives[name], name).toEqual(["'self'"]);
+    }
+    expect(directives["connect-src"]).toEqual(["'self'", "wss://connect.example"]);
+    expect(directives["base-uri"]).toEqual(["'none'"]);
+    expect(directives["frame-ancestors"]).toEqual(["'none'"]);
+    expect(csp).not.toContain("unsafe-inline");
+    expect(csp).not.toContain("unsafe-eval");
+    expect(csp).not.toContain("data:");
+    expect(csp).not.toContain("*");
+    // On a loopback address the socket is plain ws, and only to that same address.
+    expect(contentSecurityPolicy("http://127.0.0.1:8787")).toContain("connect-src 'self' ws://127.0.0.1:8787");
+  });
+
+  it("never keeps the page, and keeps hashed files for a year", async () => {
+    expect((await get("/", navigate)).headers.get("cache-control")).toBe("no-store");
+    expect((await get("/tasks", navigate)).headers.get("cache-control")).toBe("no-store");
+    expect((await get("/sw.js")).headers.get("cache-control")).toBe("no-store");
+    expect((await get("/manifest.webmanifest")).headers.get("cache-control")).toBe("no-store");
+    expect((await get("/assets/index-Abc123xyz.js")).headers.get("cache-control")).toBe(
+      "public, max-age=31536000, immutable",
+    );
+    expect((await get("/assets/index-Qrs456tuv.css")).headers.get("cache-control")).toContain("immutable");
+    expect(appHeaders(new URL("https://x.test/assets/missing-Abc123xyz.js"))["Cache-Control"]).toContain("immutable");
+  });
+
+  it("still refuses a /v1 request from another origin", async () => {
+    const foreign = await get("/v1/computers", { Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site" });
+    expect(foreign.status).toBe(403);
+    expect(((await foreign.json()) as { error: { code: string } }).error.code).toBe("invalid_origin");
+    const sameOriginPage = await get("/v1/computers", { Origin: BASE_URL, "Sec-Fetch-Site": "same-origin" });
+    expect(sameOriginPage.status).toBe(401);
+  });
+});

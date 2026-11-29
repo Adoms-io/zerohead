@@ -1,9 +1,12 @@
 import { ApiError } from "./types";
+import { classifyClose, problemOf } from "./problems";
+import type { Problem, RetryClass } from "./problems";
 import type {
   CompanyId,
   ConnectionState,
   Device,
   EventFrame,
+  InstallEventFrame,
   JsonValue,
   MethodName,
   MethodParams,
@@ -25,8 +28,24 @@ export interface WebSocketLike {
 
 export type WebSocketFactory = (url: string) => WebSocketLike;
 
+/**
+ * The second way to connect: through the Connect relay. There is no token and no `auth.login`:
+ * the computer has verified the session before it reaches the request loop, and the first
+ * request, `connect.status`, shows that it is being served.
+ */
+export interface RelayOptions {
+  /** This device's ID at the Connect service, to find its own entry in `devices.list`. */
+  deviceId: string;
+  /**
+   * Requests waiting for an answer at one time. The computer closes a session that has more than
+   * 32 waiting, so the default stays well under that; the rest wait here, unsent.
+   */
+  maxInFlight?: number;
+}
+
 export interface ZeroheadClientOptions {
   url?: string;
+  relay?: RelayOptions;
   createSocket?: WebSocketFactory;
   baseReconnectMs?: number;
   maxReconnectMs?: number;
@@ -35,6 +54,8 @@ export interface ZeroheadClientOptions {
   stableConnectionMs?: number;
   jitterRatio?: number;
   random?: () => number;
+  /** Replaces the clock for `retryAt` (tests). */
+  now?: () => number;
 }
 
 export interface ConnectionSnapshot {
@@ -43,6 +64,10 @@ export interface ConnectionSnapshot {
   lastError: string | null;
   reconnectAttempt: number;
   lastConnectedAt: number | null;
+  /** Through the relay: why the computer cannot be reached, while it cannot. */
+  problem: Problem | null;
+  /** When the next attempt starts (Unix ms), while one is scheduled. */
+  retryAt: number | null;
 }
 
 interface PendingCall {
@@ -61,6 +86,15 @@ interface QueuedCall {
 }
 
 const WS_OPEN = 1;
+/** Well under the 32 the computer allows (crates/server `connect`), and the relay's pacing. */
+const DEFAULT_MAX_IN_FLIGHT = 16;
+
+/** Reconnect waits by retry class: first wait, last wait. */
+const BACKOFF: Record<Exclude<RetryClass, "never">, [number, number]> = {
+  normal: [500, 15_000],
+  slow: [5_000, 60_000],
+  limit: [15_000, 120_000],
+};
 
 const MUTATING_METHODS = new Set<string>([
   "companies.create",
@@ -75,9 +109,24 @@ const MUTATING_METHODS = new Set<string>([
   "tasks.comment",
   "runs.cancel",
   "devices.revoke",
+  "memory.write",
+  "memory.delete",
+  "memory.undo",
+  "memory.approve",
+  "memory.reject",
+  "budgets.set",
+  "budgets.delete",
+  "budgets.acknowledge_fault",
+  "usage.clear",
+  "approvals.decide",
+  "push.subscribe",
+  "push.unsubscribe",
+  "push.test",
+  "connect.refuse",
+  "connect.allow",
 ]);
 
-function isMutatingMethod(method: string): boolean {
+export function isMutatingMethod(method: string): boolean {
   return MUTATING_METHODS.has(method);
 }
 
@@ -118,6 +167,8 @@ export function defaultWebSocketUrl(): string {
 
 export class ZeroheadClient {
   private readonly url: string;
+  private readonly relay: RelayOptions | null;
+  private readonly maxInFlight: number;
   private readonly createSocket: WebSocketFactory;
   private readonly baseReconnectMs: number;
   private readonly maxReconnectMs: number;
@@ -126,8 +177,11 @@ export class ZeroheadClient {
   private readonly stableConnectionMs: number;
   private readonly jitterRatio: number;
   private readonly random: () => number;
+  private readonly now: () => number;
 
   private token: string | null = null;
+  /** Through the relay there is no token: this says the owner wants a connection. */
+  private relayWanted = false;
   private socket: WebSocketLike | null = null;
   private shouldReconnect = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -136,12 +190,20 @@ export class ZeroheadClient {
   private nextId = 0;
 
   private pending = new Map<string, PendingCall>();
+  /**
+   * Requests whose time ran out. The computer may still answer, so they keep their place in the
+   * count of requests waiting there until it does or the socket ends.
+   */
+  private orphans = new Set<string>();
+  /** Requests not sent yet: waiting for the connection, or for a free place under the cap. */
   private waitingForAuth: QueuedCall[] = [];
   private subscribedCompanies = new Set<CompanyId>();
 
   private stateListeners = new Set<(snapshot: ConnectionSnapshot) => void>();
   private eventListeners = new Set<(frame: EventFrame) => void>();
+  private installListeners = new Set<(frame: InstallEventFrame) => void>();
   private reconnectListeners = new Set<() => void>();
+  private outcomeUnknownListeners = new Set<() => void>();
   private hasConnectedOnce = false;
   private currentReconnectAttempt = 0;
 
@@ -151,20 +213,27 @@ export class ZeroheadClient {
     lastError: null,
     reconnectAttempt: 0,
     lastConnectedAt: null,
+    problem: null,
+    retryAt: null,
   };
 
   constructor(options: ZeroheadClientOptions = {}) {
     this.url = options.url ?? defaultWebSocketUrl();
+    this.relay = options.relay ?? null;
+    this.maxInFlight = options.relay
+      ? (options.relay.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT)
+      : Number.POSITIVE_INFINITY;
     this.createSocket =
       options.createSocket ??
       ((wsUrl: string) => new WebSocket(wsUrl) as unknown as WebSocketLike);
-    this.baseReconnectMs = options.baseReconnectMs ?? 500;
-    this.maxReconnectMs = options.maxReconnectMs ?? 15_000;
+    this.baseReconnectMs = options.baseReconnectMs ?? BACKOFF.normal[0];
+    this.maxReconnectMs = options.maxReconnectMs ?? BACKOFF.normal[1];
     this.requestTimeoutMs = options.requestTimeoutMs ?? 20_000;
     this.livenessTimeoutMs = options.livenessTimeoutMs ?? 3_000;
     this.stableConnectionMs = options.stableConnectionMs ?? 5_000;
     this.jitterRatio = options.jitterRatio ?? 0.25;
     this.random = options.random ?? Math.random;
+    this.now = options.now ?? Date.now;
   }
 
   getSnapshot(): ConnectionSnapshot {
@@ -189,6 +258,14 @@ export class ZeroheadClient {
     };
   }
 
+  /** Events about the whole install (`connect.changed`), which have no company. */
+  onInstallEvent(listener: (frame: InstallEventFrame) => void): () => void {
+    this.installListeners.add(listener);
+    return () => {
+      this.installListeners.delete(listener);
+    };
+  }
+
   onReconnect(listener: () => void): () => void {
     this.reconnectListeners.add(listener);
     return () => {
@@ -196,8 +273,35 @@ export class ZeroheadClient {
     };
   }
 
+  /**
+   * A request that changes something got no answer, so nobody knows whether it was applied. The
+   * app reloads what it shows. The request is never sent again.
+   */
+  onOutcomeUnknown(listener: () => void): () => void {
+    this.outcomeUnknownListeners.add(listener);
+    return () => {
+      this.outcomeUnknownListeners.delete(listener);
+    };
+  }
+
+  /** Whether there is something to connect with: a token, or, through the relay, the owner's wish. */
+  private get wantsConnection(): boolean {
+    return this.relay ? this.relayWanted : this.token !== null;
+  }
+
   connect(token: string): void {
     this.token = token;
+    this.start();
+  }
+
+  /** Through the relay: connect, signed in by the verified session. */
+  connectRelay(): void {
+    if (!this.relay) throw new Error("This client was not made for the relay.");
+    this.relayWanted = true;
+    this.start();
+  }
+
+  private start(): void {
     this.shouldReconnect = true;
     this.currentReconnectAttempt = 0;
     this.clearReconnectTimer();
@@ -207,6 +311,8 @@ export class ZeroheadClient {
       state: "connecting",
       lastError: null,
       reconnectAttempt: 0,
+      problem: null,
+      retryAt: null,
     });
     this.openSocket();
   }
@@ -218,6 +324,7 @@ export class ZeroheadClient {
     this.clearStableTimer();
     if (nextState === "unpaired") {
       this.token = null;
+      this.relayWanted = false;
       this.subscribedCompanies.clear();
       this.hasConnectedOnce = false;
     }
@@ -232,11 +339,14 @@ export class ZeroheadClient {
       device: nextState === "unpaired" ? null : this.snapshot.device,
       lastError: null,
       reconnectAttempt: 0,
+      problem: null,
+      retryAt: null,
     });
   }
 
+  /** The owner asks to try again. It also lifts a stop (`blocked`). */
   reconnectNow(): void {
-    if (!this.token) return;
+    if (!this.wantsConnection) return;
     this.shouldReconnect = true;
     this.currentReconnectAttempt = 0;
     this.clearReconnectTimer();
@@ -247,6 +357,8 @@ export class ZeroheadClient {
       state: "connecting",
       lastError: null,
       reconnectAttempt: 0,
+      problem: null,
+      retryAt: null,
     });
     this.openSocket();
   }
@@ -256,12 +368,17 @@ export class ZeroheadClient {
    * Reconnects immediately if disconnected or unresponsive.
    */
   checkLiveness(timeoutMs = this.livenessTimeoutMs): Promise<boolean> {
-    if (!this.token) return Promise.resolve(false);
+    if (!this.wantsConnection) return Promise.resolve(false);
     const { state } = this.snapshot;
-    if (state === "unpaired" || state === "revoked") {
+    // A stop is lifted only by the owner (`reconnectNow`), never by the page becoming visible.
+    if (state === "unpaired" || state === "revoked" || state === "blocked") {
       return Promise.resolve(false);
     }
     if (state === "reconnecting" || state === "disconnected") {
+      // Waiting out a slow retry (an offline computer) is not cut short by a focus event.
+      if (this.snapshot.problem && this.snapshot.problem.retry !== "normal") {
+        return Promise.resolve(false);
+      }
       this.reconnectNow();
       return Promise.resolve(false);
     }
@@ -284,7 +401,11 @@ export class ZeroheadClient {
       .catch(() => {
         if (this.socket === ws) {
           const currentState = this.snapshot.state;
-          if (currentState !== "revoked" && currentState !== "unpaired") {
+          if (
+            currentState !== "revoked" &&
+            currentState !== "unpaired" &&
+            currentState !== "blocked"
+          ) {
             this.closeSocketOnly();
             this.rejectPendingOnLoss("Connection unresponsive");
             this.reconnectNow();
@@ -342,8 +463,21 @@ export class ZeroheadClient {
         }),
       );
     }
+    if (this.snapshot.state === "blocked") {
+      return Promise.reject(
+        new ApiError({
+          code: "internal",
+          message: this.snapshot.problem?.title ?? "The computer cannot be reached.",
+        }),
+      );
+    }
 
-    if (this.snapshot.state === "connected" && this.socket?.readyState === WS_OPEN) {
+    if (
+      this.snapshot.state === "connected" &&
+      this.socket?.readyState === WS_OPEN &&
+      this.waitingForAuth.length === 0 &&
+      this.inFlight() < this.maxInFlight
+    ) {
       return this.sendFrame(method, params) as Promise<MethodResult<M>>;
     }
 
@@ -371,8 +505,29 @@ export class ZeroheadClient {
     });
   }
 
+  /** Requests the computer may still be working on, or has not answered. */
+  private inFlight(): number {
+    return this.pending.size + this.orphans.size;
+  }
+
+  /** Sends what waited, in order, while the connection is up and there is room under the cap. */
+  private flushQueue(): void {
+    const ws = this.socket;
+    while (
+      this.waitingForAuth.length > 0 &&
+      this.snapshot.state === "connected" &&
+      ws &&
+      ws.readyState === WS_OPEN &&
+      this.inFlight() < this.maxInFlight
+    ) {
+      const item = this.waitingForAuth.shift()!;
+      clearTimeout(item.timer);
+      this.sendFrame(item.method, item.params, ws).then(item.resolve, item.reject);
+    }
+  }
+
   private openSocket(): void {
-    if (!this.token) return;
+    if (!this.wantsConnection) return;
 
     let ws: WebSocketLike;
     try {
@@ -385,9 +540,10 @@ export class ZeroheadClient {
     this.socket = ws;
 
     ws.onopen = () => {
-      if (this.socket !== ws || !this.token) return;
+      if (this.socket !== ws || !this.wantsConnection) return;
       this.updateSnapshot({ state: "authenticating", lastError: null });
-      this.authenticate(ws, this.token);
+      if (this.relay) this.verifySession(ws, this.relay);
+      else if (this.token) this.authenticate(ws, this.token);
     };
 
     ws.onmessage = (event) => {
@@ -400,10 +556,15 @@ export class ZeroheadClient {
       // onclose handles cleanup and reconnect scheduling
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (this.socket !== ws) return;
       this.socket = null;
-      this.handleSocketLoss("Connection closed");
+      const { code, reason } = (event ?? {}) as { code?: unknown; reason?: unknown };
+      if (this.relay && typeof code === "number") {
+        this.handleRelayClose(code, typeof reason === "string" ? reason : "");
+      } else {
+        this.handleSocketLoss("Connection closed");
+      }
     };
   }
 
@@ -411,51 +572,7 @@ export class ZeroheadClient {
     this.sendFrame("auth.login", { token }, ws)
       .then((result) => {
         if (this.socket !== ws) return;
-        const login = result as MethodResult<"auth.login">;
-        const wasReconnect = this.hasConnectedOnce;
-        this.hasConnectedOnce = true;
-
-        this.updateSnapshot({
-          state: "connected",
-          device: login.device,
-          lastError: null,
-          lastConnectedAt: Date.now(),
-        });
-
-        // Only reset the reconnect backoff counter once the socket stays healthy
-        this.clearStableTimer();
-        if (this.currentReconnectAttempt > 0) {
-          this.stableTimer = setTimeout(() => {
-            this.stableTimer = null;
-            if (this.socket === ws && this.snapshot.state === "connected") {
-              this.currentReconnectAttempt = 0;
-              this.updateSnapshot({ reconnectAttempt: 0 });
-            }
-          }, this.stableConnectionMs);
-        }
-
-        // Re-subscribe to all active companies first
-        const subscriptions = Array.from(this.subscribedCompanies);
-        for (const companyId of subscriptions) {
-          void this.sendFrame("events.subscribe", { company_id: companyId }, ws).catch(
-            () => {
-              // Company may no longer exist
-            },
-          );
-        }
-
-        // Flush any requests queued while connecting/authenticating
-        const queued = this.waitingForAuth.splice(0, this.waitingForAuth.length);
-        for (const item of queued) {
-          clearTimeout(item.timer);
-          this.sendFrame(item.method, item.params, ws).then(item.resolve, item.reject);
-        }
-
-        if (wasReconnect) {
-          for (const listener of this.reconnectListeners) {
-            listener();
-          }
-        }
+        this.becomeConnected(ws, (result as MethodResult<"auth.login">).device);
       })
       .catch((error: unknown) => {
         if (this.socket !== ws) return;
@@ -467,6 +584,76 @@ export class ZeroheadClient {
         this.closeSocketOnly();
         this.handleSocketLoss(message);
       });
+  }
+
+  /**
+   * Through the relay the computer has already verified this session, and says nothing about it
+   * (connect/PROTOCOL.md §9.3): a refusal arrives as a close. So the session counts as open
+   * once the computer answers a first request. Those two requests are also what the app shows
+   * first, and they find this device's own entry in the computer's device list.
+   */
+  private verifySession(ws: WebSocketLike, relay: RelayOptions): void {
+    Promise.all([this.sendFrame("connect.status", undefined, ws), this.sendFrame("devices.list", undefined, ws)])
+      .then(([, listed]) => {
+        if (this.socket !== ws) return;
+        const devices = (listed as MethodResult<"devices.list">).devices;
+        const own = devices.find((device) => device.connect_device_id === relay.deviceId) ?? null;
+        this.becomeConnected(ws, own);
+      })
+      .catch((error: unknown) => {
+        if (this.socket !== ws) return;
+        if (error instanceof ApiError && error.code === "invalid" && /unknown method/i.test(error.message)) {
+          this.stop(problemOf("server_outdated"));
+          return;
+        }
+        // A refusal shows up as a close, which `handleRelayClose` handles; anything else retries.
+        const message = error instanceof Error ? error.message : "The computer did not answer";
+        this.closeSocketOnly();
+        this.handleSocketLoss(message);
+      });
+  }
+
+  private becomeConnected(ws: WebSocketLike, device: Device | null): void {
+    const wasReconnect = this.hasConnectedOnce;
+    this.hasConnectedOnce = true;
+
+    this.updateSnapshot({
+      state: "connected",
+      device,
+      lastError: null,
+      lastConnectedAt: this.now(),
+      problem: null,
+      retryAt: null,
+    });
+
+    // Only reset the reconnect backoff counter once the socket stays healthy
+    this.clearStableTimer();
+    if (this.currentReconnectAttempt > 0) {
+      this.stableTimer = setTimeout(() => {
+        this.stableTimer = null;
+        if (this.socket === ws && this.snapshot.state === "connected") {
+          this.currentReconnectAttempt = 0;
+          this.updateSnapshot({ reconnectAttempt: 0 });
+        }
+      }, this.stableConnectionMs);
+    }
+
+    // Re-subscribe to all active companies first
+    const subscriptions = Array.from(this.subscribedCompanies);
+    for (const companyId of subscriptions) {
+      void this.sendFrame("events.subscribe", { company_id: companyId }, ws).catch(() => {
+        // Company may no longer exist
+      });
+    }
+
+    // Flush any requests queued while connecting/authenticating
+    this.flushQueue();
+
+    if (wasReconnect) {
+      for (const listener of this.reconnectListeners) {
+        listener();
+      }
+    }
   }
 
   private sendFrame(
@@ -492,7 +679,11 @@ export class ZeroheadClient {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        // The computer may still answer, and may still be working on it.
+        if (this.socket === ws) this.orphans.add(id);
+        if (isMutatingMethod(method)) this.notifyOutcomeUnknown();
         reject(buildTimeoutError(method));
+        this.flushQueue();
       }, timeoutMs ?? this.requestTimeoutMs);
 
       this.pending.set(id, { resolve, reject, timer, method });
@@ -511,6 +702,10 @@ export class ZeroheadClient {
     });
   }
 
+  private notifyOutcomeUnknown(): void {
+    for (const listener of this.outcomeUnknownListeners) listener();
+  }
+
   private handleMessage(raw: string): void {
     let parsed: unknown;
     try {
@@ -520,16 +715,29 @@ export class ZeroheadClient {
     }
     if (!parsed || typeof parsed !== "object") return;
 
-    if ("event" in parsed && "company_id" in parsed && "seq" in parsed) {
-      const eventFrame = parsed as EventFrame;
-      for (const listener of this.eventListeners) {
-        listener(eventFrame);
+    if ("event" in parsed && "seq" in parsed) {
+      if ("company_id" in parsed) {
+        const eventFrame = parsed as EventFrame;
+        for (const listener of this.eventListeners) {
+          listener(eventFrame);
+        }
+      } else {
+        // An event about the whole install, such as `connect.changed`.
+        const installFrame = parsed as InstallEventFrame;
+        for (const listener of this.installListeners) {
+          listener(installFrame);
+        }
       }
       return;
     }
 
     if ("id" in parsed && "ok" in parsed) {
       const response = parsed as RpcResponse;
+      if (this.orphans.delete(response.id)) {
+        // Too late for whoever asked, but it frees the place.
+        this.flushQueue();
+        return;
+      }
       const pending = this.pending.get(response.id);
       if (!pending) return;
       clearTimeout(pending.timer);
@@ -544,6 +752,7 @@ export class ZeroheadClient {
           this.handleRevoked(apiError.message);
         }
       }
+      this.flushQueue();
     }
   }
 
@@ -560,15 +769,46 @@ export class ZeroheadClient {
       device: null,
       lastError: message,
       reconnectAttempt: 0,
+      problem: null,
+      retryAt: null,
     });
   }
 
-  private handleSocketLoss(reason: string): void {
+  /** Stops reconnecting until the owner acts, and says why. */
+  private stop(problem: Problem): void {
+    this.shouldReconnect = false;
+    this.currentReconnectAttempt = 0;
+    this.clearReconnectTimer();
+    this.clearStableTimer();
+    this.closeSocketOnly();
+    this.rejectAllInFlight(new ApiError({ code: "internal", message: problem.title }));
+    this.updateSnapshot({
+      state: "blocked",
+      lastError: problem.title,
+      reconnectAttempt: 0,
+      problem,
+      retryAt: null,
+    });
+  }
+
+  /** The relay socket closed, or never opened: say why, and retry only if that makes sense. */
+  private handleRelayClose(code: number, reason: string): void {
+    const problem = classifyClose(code, reason);
+    if (problem.retry === "never") {
+      this.clearStableTimer();
+      this.rejectPendingOnLoss(problem.title);
+      this.stop(problem);
+      return;
+    }
+    this.handleSocketLoss(problem.title, problem);
+  }
+
+  private handleSocketLoss(reason: string, problem: Problem | null = null): void {
     this.clearStableTimer();
     // Reject requests that were already sent over the dead socket
     this.rejectPendingOnLoss(reason);
 
-    if (!this.shouldReconnect || !this.token) {
+    if (!this.shouldReconnect || !this.wantsConnection) {
       if (this.snapshot.state !== "unpaired" && this.snapshot.state !== "revoked") {
         this.updateSnapshot({ state: "disconnected", lastError: reason });
       }
@@ -577,29 +817,39 @@ export class ZeroheadClient {
 
     const attempt = this.currentReconnectAttempt + 1;
     this.currentReconnectAttempt = attempt;
-    const baseDelay = Math.min(
-      this.baseReconnectMs * Math.pow(2, attempt - 1),
-      this.maxReconnectMs,
+    const delay = this.backoff(
+      attempt,
+      problem && problem.retry !== "never" ? problem.retry : "normal",
     );
-    const jitter = baseDelay * this.jitterRatio * this.random();
-    const delay = Math.max(0, Math.round(baseDelay - jitter));
 
     this.updateSnapshot({
       state: "reconnecting",
       lastError: reason,
       reconnectAttempt: attempt,
+      problem,
+      retryAt: this.now() + delay,
     });
 
     this.clearReconnectTimer();
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      if (!this.shouldReconnect || !this.token) return;
-      this.updateSnapshot({ state: "connecting" });
+      if (!this.shouldReconnect || !this.wantsConnection) return;
+      this.updateSnapshot({ state: "connecting", retryAt: null });
       this.openSocket();
     }, delay);
   }
 
+  private backoff(attempt: number, retry: Exclude<RetryClass, "never">): number {
+    // The classes scale with the configured first wait, so tests can use short ones.
+    const scale = this.baseReconnectMs / BACKOFF.normal[0];
+    const [first, last] = BACKOFF[retry];
+    const base = Math.min(first * scale * Math.pow(2, attempt - 1), retry === "normal" ? this.maxReconnectMs : last * scale);
+    const jitter = base * this.jitterRatio * this.random();
+    return Math.max(0, Math.round(base - jitter));
+  }
+
   private rejectPendingOnLoss(reason: string): void {
+    this.orphans.clear();
     for (const [id, pending] of this.pending.entries()) {
       clearTimeout(pending.timer);
       this.pending.delete(id);
@@ -623,6 +873,7 @@ export class ZeroheadClient {
   }
 
   private rejectAllInFlight(error: Error): void {
+    this.orphans.clear();
     for (const [id, pending] of this.pending.entries()) {
       clearTimeout(pending.timer);
       this.pending.delete(id);

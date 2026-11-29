@@ -31,6 +31,12 @@ export default defineConfig({
               configPath: "./wrangler.jsonc",
             },
             miniflare: {
+              // The tests serve a small fixture, not the real build, so they need no web build.
+              assets: {
+                directory: "./test/app-fixture",
+                binding: "ASSETS",
+                routerConfig: { invoke_user_worker_ahead_of_assets: true },
+              },
               bindings: {
                 TEST_MIGRATIONS: migrations,
                 BETTER_AUTH_SECRET: testAuthSecret,

@@ -3,6 +3,8 @@ import type { ComputerRelay } from "./relay/computer-relay.js";
 export interface Env {
   DB: D1Database;
   COMPUTER_RELAY: DurableObjectNamespace<ComputerRelay>;
+  /** The hosted web app (`web/dist-hosted`), served by `hosted-app.ts`. */
+  ASSETS: Fetcher;
 
   BETTER_AUTH_SECRET: string;
   BETTER_AUTH_URL: string;

@@ -3,12 +3,37 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { VitePWA } from "vite-plugin-pwa";
 
+// What the page itself says about what it may load. The service's headers say the same, and more.
+const HOSTED_META_CSP =
+  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; object-src 'none';";
+
 const apiTarget =
   (globalThis as { process?: { env?: Record<string, string | undefined> } })
     .process?.env?.ZEROHEAD_API_TARGET ?? "http://127.0.0.1:4747";
 
-export default defineConfig({
+export default defineConfig(({ mode }) => {
+  // `vite build --mode hosted` builds the app that is served by zerohead Connect and reaches the
+  // computer through the relay. Every other mode is the app the computer serves itself.
+  const hosted = mode === "hosted";
+
+  return {
+  define: { __ZEROHEAD_HOSTED__: JSON.stringify(hosted) },
+  build: hosted ? { outDir: "dist-hosted", emptyOutDir: true } : {},
   plugins: [
+    // The hosted page is protected by the service's response headers. This copy in the page keeps
+    // the same limits if the file is ever served some other way (`frame-ancestors` cannot be
+    // set from a <meta> element, so it is only in the header).
+    {
+      name: "zerohead-hosted-csp",
+      apply: "build",
+      transformIndexHtml(html) {
+        if (!hosted) return html;
+        return html.replace(
+          /content="default-src[^"]*"/,
+          `content="${HOSTED_META_CSP}"`,
+        );
+      },
+    },
     // Relax inline script CSP only in the Vite dev server (React Fast Refresh injects a preamble)
     {
       name: "zerohead-dev-csp",
@@ -65,22 +90,33 @@ export default defineConfig({
           },
         ],
       },
-      workbox: {
-        globPatterns: ["**/*.{js,css,html,ico,png,svg,woff2}"],
-        // Push and notification-tap handlers (see public/push-sw.js).
-        importScripts: ["push-sw.js"],
-        navigateFallback: "/index.html",
-        navigateFallbackDenylist: [/^\/api\//, /^\/ws$/, /^\/mcp$/],
-        runtimeCaching: [
-          {
-            urlPattern: ({ url }) =>
-              url.pathname.startsWith("/api/") ||
-              url.pathname === "/ws" ||
-              url.pathname === "/mcp",
-            handler: "NetworkOnly",
+      workbox: hosted
+        ? {
+            // Only the files with a hash in their name. The page itself is never kept, so the
+            // hosted app is always the latest one, and no route is registered for the service's
+            // own addresses (/v1, /api, the relay socket): a request the worker has no route for
+            // is not touched by it.
+            globPatterns: ["assets/*.{js,css}", "icons/*.png", "favicon.svg"],
+            importScripts: ["push-sw.js"],
+            navigateFallback: null,
+            cleanupOutdatedCaches: true,
+          }
+        : {
+            globPatterns: ["**/*.{js,css,html,ico,png,svg,woff2}"],
+            // Push and notification-tap handlers (see public/push-sw.js).
+            importScripts: ["push-sw.js"],
+            navigateFallback: "/index.html",
+            navigateFallbackDenylist: [/^\/api\//, /^\/ws$/, /^\/mcp$/],
+            runtimeCaching: [
+              {
+                urlPattern: ({ url }) =>
+                  url.pathname.startsWith("/api/") ||
+                  url.pathname === "/ws" ||
+                  url.pathname === "/mcp",
+                handler: "NetworkOnly",
+              },
+            ],
           },
-        ],
-      },
     }),
   ],
   server: {
@@ -104,4 +140,5 @@ export default defineConfig({
     css: false,
     exclude: ["e2e/**", "node_modules/**", "dist/**"],
   },
+};
 });

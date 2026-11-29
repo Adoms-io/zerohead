@@ -109,13 +109,15 @@ export function Field({
 export function Card({
   className = "",
   children,
-}: {
+  ...rest
+}: HTMLAttributes<HTMLDivElement> & {
   className?: string;
   children: ReactNode;
 }) {
   return (
     <div
       className={`rounded-xl border border-[var(--border)] bg-[var(--surface)] ${className}`}
+      {...rest}
     >
       {children}
     </div>

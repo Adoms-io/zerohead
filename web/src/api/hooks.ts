@@ -24,6 +24,7 @@ import type {
   CompaniesUpdateParams,
   Company,
   CompanyId,
+  ConnectStatus,
   CostGroup,
   CostSummaryRow,
   DeviceId,
@@ -62,11 +63,44 @@ function useIsConnected(): boolean {
 }
 
 export function useHealth() {
+  const { hosted } = useApi();
   return useQuery({
     queryKey: queryKeys.health(),
     queryFn: fetchHealth,
     retry: 1,
     staleTime: 30_000,
+    // `/api/health` is plain HTTP, which does not cross the relay.
+    enabled: !hosted,
+  });
+}
+
+/** How this computer is linked to Connect. Stays current through the `connect.changed` event. */
+export function useConnectStatus() {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery({
+    queryKey: queryKeys.connectStatus(),
+    queryFn: async () => (await client.rpc("connect.status")).status,
+    enabled: connected,
+    staleTime: Infinity,
+  });
+}
+
+/** Refuse (`false`) or allow (`true`) a device that reaches this computer through Connect. */
+export function useSetConnectDeviceAllowed() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ connectDeviceId, allowed }: { connectDeviceId: string; allowed: boolean }) =>
+      (
+        await client.rpc(allowed ? "connect.allow" : "connect.refuse", {
+          connect_device_id: connectDeviceId,
+        })
+      ).status,
+    onSuccess: (status: ConnectStatus) => {
+      queryClient.setQueryData(queryKeys.connectStatus(), status);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.devices() });
+    },
   });
 }
 

@@ -9,7 +9,7 @@ import {
 } from "react";
 import type { ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { applyEventToQueryCache, invalidateCompanyQueries } from "./events";
+import { applyEventToQueryCache, invalidateCompanyQueries, queryKeys } from "./events";
 import { pairDevice } from "./http";
 import {
   clearStoredCredentials,
@@ -27,6 +27,10 @@ export interface ApiContextValue {
   client: ZeroheadClient;
   connection: ConnectionSnapshot;
   token: string | null;
+  /** Whether this app can talk to a computer: a paired token, or, through Connect, the session. */
+  paired: boolean;
+  /** Reached through Connect (the hosted app) rather than served by the computer itself. */
+  hosted: boolean;
   deviceId: DeviceId | null;
   activeCompanyId: CompanyId | null;
   setActiveCompanyId: (companyId: CompanyId | null) => void;
@@ -40,9 +44,14 @@ const ApiContext = createContext<ApiContextValue | null>(null);
 export interface ApiProviderProps {
   children: ReactNode;
   client?: ZeroheadClient;
+  /**
+   * Hosted mode: the client connects through the Connect relay, signed in by the verified
+   * session. There is no pairing token, and nothing about the connection is stored here.
+   */
+  hosted?: boolean;
 }
 
-export function ApiProvider({ children, client: providedClient }: ApiProviderProps) {
+export function ApiProvider({ children, client: providedClient, hosted = false }: ApiProviderProps) {
   const queryClient = useQueryClient();
   const clientRef = useRef<ZeroheadClient | null>(providedClient ?? null);
   if (!clientRef.current) {
@@ -50,7 +59,7 @@ export function ApiProvider({ children, client: providedClient }: ApiProviderPro
   }
   const client = clientRef.current;
 
-  const [token, setToken] = useState<string | null>(() => getStoredToken());
+  const [token, setToken] = useState<string | null>(() => (hosted ? null : getStoredToken()));
   const [deviceId, setDeviceId] = useState<DeviceId | null>(() => getStoredDeviceId());
   const [activeCompanyId, setActiveCompanyIdState] = useState<CompanyId | null>(() =>
     getStoredCompanyId(),
@@ -71,7 +80,7 @@ export function ApiProvider({ children, client: providedClient }: ApiProviderPro
       if (snap.device?.id) {
         setDeviceId(snap.device.id);
       }
-      if (snap.state === "revoked") {
+      if (snap.state === "revoked" && !hosted) {
         clearStoredCredentials();
         setToken(null);
         setDeviceId(null);
@@ -82,7 +91,18 @@ export function ApiProvider({ children, client: providedClient }: ApiProviderPro
       applyEventToQueryCache(queryClient, frame);
     });
 
+    const offInstall = client.onInstallEvent((frame) => {
+      if (frame.event === "connect.changed") {
+        queryClient.setQueryData(queryKeys.connectStatus(), frame.data.status);
+      }
+    });
+
     const offReconnect = client.onReconnect(() => {
+      void queryClient.invalidateQueries();
+    });
+
+    // A change whose answer was lost: nobody knows if it was applied, so show what is really there.
+    const offUnknown = client.onOutcomeUnknown(() => {
       void queryClient.invalidateQueries();
     });
 
@@ -116,16 +136,24 @@ export function ApiProvider({ children, client: providedClient }: ApiProviderPro
     return () => {
       offState();
       offEvent();
+      offInstall();
       offReconnect();
+      offUnknown();
       window.removeEventListener("online", onOnline);
       window.removeEventListener("offline", onOffline);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       window.removeEventListener("pageshow", onPageShow);
     };
-  }, [client, queryClient]);
+  }, [client, queryClient, hosted]);
 
-  // Connect whenever a token is present
+  // Connect whenever a token is present (or, hosted, as soon as the app is shown)
   useEffect(() => {
+    if (hosted) {
+      client.connectRelay();
+      return () => {
+        client.disconnect("unpaired");
+      };
+    }
     if (token) {
       client.connect(token);
     } else if (client.getSnapshot().state !== "revoked") {
@@ -134,7 +162,7 @@ export function ApiProvider({ children, client: providedClient }: ApiProviderPro
     return () => {
       // Keep socket alive across minor re-renders unless unmounting provider
     };
-  }, [client, token]);
+  }, [client, token, hosted]);
 
   // Subscribe to the active company's events and reload any data missed while unsubscribed
   useEffect(() => {
@@ -176,6 +204,8 @@ export function ApiProvider({ children, client: providedClient }: ApiProviderPro
       client,
       connection,
       token,
+      paired: hosted || token !== null,
+      hosted,
       deviceId,
       activeCompanyId,
       setActiveCompanyId,
@@ -187,6 +217,7 @@ export function ApiProvider({ children, client: providedClient }: ApiProviderPro
       client,
       connection,
       token,
+      hosted,
       deviceId,
       activeCompanyId,
       setActiveCompanyId,

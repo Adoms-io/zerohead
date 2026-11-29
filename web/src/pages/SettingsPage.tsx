@@ -13,6 +13,8 @@ import { useApi } from "../api/provider";
 import type { Device } from "../api/types";
 import { ConnectionPill } from "../components/Badges";
 import { NotificationsCard } from "../components/NotificationsCard";
+import { RemoteAccessCard } from "../components/RemoteAccessCard";
+import { useHosted } from "../hosted/context";
 import {
   Button,
   Card,
@@ -27,6 +29,9 @@ import { formatRelativeTime, formatTimestamp } from "../lib/format";
 
 export function SettingsPage() {
   const { client, connection, deviceId, unpairLocal, reconnectNow } = useApi();
+  const hosted = useHosted();
+  const [confirmForget, setConfirmForget] = useState(false);
+  const [sessionError, setSessionError] = useState<string | null>(null);
   const devicesQuery = useDevices();
   const healthQuery = useHealth();
   const revokeDevice = useRevokeDevice();
@@ -36,6 +41,7 @@ export function SettingsPage() {
 
   const devices = devicesQuery.data ?? [];
   const currentDeviceId = connection.device?.id ?? deviceId;
+  const hasConnectDevices = devices.some((device) => device.connect_device_id);
   const currentDevice =
     connection.device ??
     devices.find((d) => d.id === currentDeviceId) ??
@@ -51,7 +57,8 @@ export function SettingsPage() {
     try {
       await revokeDevice.mutateAsync(device.id);
       setConfirmRevokeId(null);
-      if (device.id === currentDeviceId) {
+      // Hosted, the computer closes this session itself: the app says so, with what to do.
+      if (device.id === currentDeviceId && !hosted) {
         unpairLocal();
       }
     } catch (err) {
@@ -89,11 +96,13 @@ export function SettingsPage() {
           <div>
             <dt className="text-xs text-[var(--text-muted)]">Server version</dt>
             <dd className="mt-0.5 font-mono text-xs text-[var(--text)]">
-              {healthQuery.data
-                ? `v${healthQuery.data.version}`
-                : healthQuery.isLoading
-                  ? "Checking…"
-                  : "Unreachable"}
+              {hosted
+                ? "Not shown through Connect"
+                : healthQuery.data
+                  ? `v${healthQuery.data.version}`
+                  : healthQuery.isLoading
+                    ? "Checking…"
+                    : "Unreachable"}
             </dd>
           </div>
           <div>
@@ -107,7 +116,7 @@ export function SettingsPage() {
         </dl>
 
         <p className="break-all font-mono text-xs text-[var(--text-muted)]">
-          {client.getUrl()}
+          {hosted ? `${hosted.computer.name} through ${hosted.serviceUrl}` : client.getUrl()}
         </p>
 
         {connection.lastError ? (
@@ -124,10 +133,12 @@ export function SettingsPage() {
             <Smartphone className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
             This device
           </h2>
-          <Button size="sm" variant="secondary" onClick={unpairLocal}>
-            <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-            Sign out locally
-          </Button>
+          {hosted ? null : (
+            <Button size="sm" variant="secondary" onClick={unpairLocal}>
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              Sign out locally
+            </Button>
+          )}
         </div>
 
         {currentDevice ? (
@@ -156,9 +167,62 @@ export function SettingsPage() {
             Waiting for connection details…
           </p>
         )}
+
+        {hosted ? (
+          <div className="space-y-2.5 border-t border-[var(--border)] pt-3">
+            <p className="text-xs text-[var(--text-muted)]">
+              Signed in as {hosted.account.user.email}. Signing out ends the account session at the
+              service; this device and its key stay, so signing in again reuses them.
+            </p>
+            {sessionError ? <InlineAlert>{sessionError}</InlineAlert> : null}
+            <div className="flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void hosted.signOut().catch((err: unknown) => setSessionError(formatErrorMessage(err, "Could not sign out.")))}
+              >
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                Sign out
+              </Button>
+              <Button size="sm" variant="secondary" onClick={hosted.switchComputer}>
+                Choose another computer
+              </Button>
+              {confirmForget ? (
+                <>
+                  <Button size="sm" variant="ghost" onClick={() => setConfirmForget(false)}>
+                    Cancel
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    onClick={() =>
+                      void hosted.forgetDevice().catch((err: unknown) =>
+                        setSessionError(formatErrorMessage(err, "Could not forget this device.")),
+                      )
+                    }
+                  >
+                    Forget this device
+                  </Button>
+                </>
+              ) : (
+                <Button size="sm" variant="ghost" onClick={() => setConfirmForget(true)}>
+                  Forget this device…
+                </Button>
+              )}
+            </div>
+            {confirmForget ? (
+              <p className="text-xs text-[var(--text-secondary)]">
+                This removes the key from this browser and the device from your account. To use
+                this browser again, register it again.
+              </p>
+            ) : null}
+          </div>
+        ) : null}
       </Card>
 
       <NotificationsCard />
+
+      <RemoteAccessCard />
 
       {/* Paired devices list */}
       <Card className="space-y-3 p-4">
@@ -172,14 +236,23 @@ export function SettingsPage() {
           </span>
         </div>
 
-        <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]">
-          <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text)]">
-            <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
-            Pair another device:
-          </span>{" "}
-          run <code className="font-mono text-[var(--text)]">zerohead pair</code> on the
-          server and open the printed link on your phone or browser.
-        </div>
+        {hosted ? null : (
+          <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text)]">
+              <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
+              Pair another device:
+            </span>{" "}
+            run <code className="font-mono text-[var(--text)]">zerohead pair</code> on the
+            server and open the printed link on your phone or browser.
+          </div>
+        )}
+        {hasConnectDevices ? (
+          <p className="text-xs text-[var(--text-muted)]" data-testid="connect-revoke-note">
+            A device that connects through Connect is also <strong>refused</strong> when you
+            revoke it here, so it cannot come straight back with a new pass. Only{" "}
+            <strong>Allow</strong>, in Remote access above, lets it in again.
+          </p>
+        ) : null}
 
         {revokeError ? <InlineAlert>{revokeError}</InlineAlert> : null}
 
@@ -216,11 +289,23 @@ export function SettingsPage() {
                           This device
                         </span>
                       ) : null}
+                      {device.connect_device_id ? (
+                        <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
+                          Connect
+                        </span>
+                      ) : null}
                     </div>
                     <p className="text-xs text-[var(--text-muted)] tabular-nums">
                       Paired {formatRelativeTime(device.created_at)} · Last seen{" "}
                       {formatRelativeTime(device.last_seen_at)}
                     </p>
+                    {confirming && device.connect_device_id ? (
+                      <p className="text-xs text-[var(--warning)]">
+                        Revoking also refuses this device on the computer
+                        {isCurrent ? " and ends your own session" : ""}. Only Allow brings it
+                        back.
+                      </p>
+                    ) : null}
                   </div>
 
                   <div className="flex shrink-0 items-center gap-2">

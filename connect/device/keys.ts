@@ -129,3 +129,17 @@ export class IndexedDbPinStore implements ComputerPinStore {
     );
   }
 }
+
+/**
+ * Deletes everything the library keeps in IndexedDB: the device key pair and every pin. This is
+ * "forget this device": the next `DeviceClient` makes a new key, and the device has to be
+ * registered again.
+ */
+export async function deleteDeviceStorage(dbName = DB_NAME): Promise<void> {
+  const req = indexedDB.deleteDatabase(dbName);
+  await new Promise<void>((resolve, reject) => {
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error ?? new Error("could not delete the device key storage"));
+    req.onblocked = () => reject(new Error("the device key storage is in use by another tab"));
+  });
+}

@@ -41,9 +41,9 @@ export class FakeWebSocket implements WebSocketLike {
     this.onmessage?.({ data: raw });
   }
 
-  triggerClose(): void {
+  triggerClose(event: { code?: number; reason?: string } = {}): void {
     this.readyState = 3;
-    this.onclose?.({});
+    this.onclose?.(event);
   }
 
   replyOk(id: string, result: unknown): void {

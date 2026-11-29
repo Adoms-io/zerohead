@@ -29,6 +29,7 @@ export interface RunsFilter {
 
 export const queryKeys = {
   health: () => ["health"] as const,
+  connectStatus: () => ["connect-status"] as const,
   devices: () => ["devices"] as const,
   companies: () => ["companies"] as const,
   company: (companyId: CompanyId) => ["company", companyId] as const,

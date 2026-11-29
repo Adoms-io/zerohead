@@ -1,4 +1,4 @@
-import { StrictMode } from "react";
+import { lazy, StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { createBrowserRouter, RouterProvider } from "react-router";
@@ -20,7 +20,10 @@ const queryClient = new QueryClient({
   },
 });
 
-const router = createBrowserRouter(appRoutes);
+// The hosted build starts the app that reaches the computer through Connect. In the build served
+// by the computer, this branch and everything behind it are removed.
+const HostedApp = __ZEROHEAD_HOSTED__ ? lazy(() => import("./hosted/HostedApp")) : null;
+const router = HostedApp ? null : createBrowserRouter(appRoutes);
 
 const rootElement = document.getElementById("root");
 if (!rootElement) {
@@ -30,9 +33,15 @@ if (!rootElement) {
 createRoot(rootElement).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <ApiProvider>
-        <RouterProvider router={router} />
-      </ApiProvider>
+      {HostedApp ? (
+        <Suspense fallback={null}>
+          <HostedApp />
+        </Suspense>
+      ) : router ? (
+        <ApiProvider>
+          <RouterProvider router={router} />
+        </ApiProvider>
+      ) : null}
     </QueryClientProvider>
   </StrictMode>,
 );

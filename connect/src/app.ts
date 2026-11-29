@@ -25,6 +25,7 @@ import type { ComputerRecord } from "./db/repository.js";
 import type { Env } from "./env.js";
 import { getIssuer } from "./env.js";
 import { ConnectError, errorResponse } from "./errors.js";
+import { serveApp } from "./hosted-app.js";
 import { renderDeviceApprovalPage } from "./pages/device.js";
 import { allowPushLoopback } from "./push/endpoint.js";
 import { sendPushNotification } from "./push/relay.js";
@@ -601,6 +602,11 @@ export function createApp(options: AppOptions = {}) {
 
     return stub.fetch(new Request(c.req.url, { headers }));
   });
+
+  // --- The hosted web app ---
+  // Registered last: every route above is the service's own and wins. Whatever is left is the
+  // app's files, or the app's page for an address inside the app.
+  app.all("*", (c) => serveApp(c.req.raw, c.env));
 
   return app;
 }

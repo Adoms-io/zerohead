@@ -200,6 +200,11 @@ export function ConnectionPill({
       label: "Revoked",
       tone: "text-[var(--danger)]",
     },
+    blocked: {
+      dot: "bg-[var(--danger)]",
+      label: "Cannot connect",
+      tone: "text-[var(--danger)]",
+    },
     unpaired: {
       dot: "bg-[var(--text-muted)]",
       label: "Unpaired",
