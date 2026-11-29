@@ -95,6 +95,7 @@ impl From<EngineError> for Failure {
             EngineError::Invalid(message) => Self(RpcError::invalid(message)),
             EngineError::Conflict(message) => Self(RpcError::conflict(message)),
             EngineError::BudgetExceeded(message) => Self(RpcError::budget_exceeded(message)),
+            EngineError::SpendFault(message) => Self(RpcError::budget_fault(message)),
             EngineError::Store(error) => error.into(),
             EngineError::Memory(error) => error.into(),
             other => {
@@ -172,7 +173,11 @@ pub(crate) fn dispatch(
         "budgets.list" => call(raw, |p| crate::governance::budgets_list(state, p)),
         "budgets.set" => call(raw, |p| crate::governance::budgets_set(state, p)),
         "budgets.delete" => call(raw, |p| crate::governance::budgets_delete(state, p)),
+        "budgets.acknowledge_fault" => call(raw, |p| {
+            crate::governance::budgets_acknowledge_fault(state, p)
+        }),
         "usage.windows" => call(raw, |_: Empty| crate::governance::usage_windows(state)),
+        "usage.clear" => call(raw, |p| crate::governance::usage_clear(state, p)),
         "approvals.list" => call(raw, |p| crate::governance::approvals_list(state, p)),
         "approvals.get" => call(raw, |p| crate::governance::approvals_get(state, p)),
         "approvals.decide" => call(raw, |p| crate::governance::approvals_decide(state, p)),

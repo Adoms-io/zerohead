@@ -145,6 +145,15 @@ impl CompanyDb {
         Ok(runs.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Runs that were claimed and have not finished, oldest first.
+    pub fn unfinished_runs(&self) -> Result<Vec<Run>> {
+        let conn = self.conn();
+        let mut statement =
+            conn.prepare("SELECT * FROM runs WHERE status IN ('queued', 'running') ORDER BY id")?;
+        let runs = statement.query_map([], run_from_row)?;
+        Ok(runs.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Records the process that is running this run. Both values are required: a pid with no
     /// start time must not be stored, because a later restart would not know which process it was.
     pub fn set_run_process(&self, id: &RunId, pid: u32, started_at: &str) -> Result<()> {

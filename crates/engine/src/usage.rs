@@ -1,14 +1,15 @@
 //! Install-level subscription usage windows.
 //!
 //! A window at or above 100% holds every agent on that adapter until its reset time. A window
-//! that reports no reset time holds for [`UNKNOWN_RESET_MS`] after it was observed.
+//! that reports no reset time holds for [`UNKNOWN_RESET_MS`] after it was observed, and no hold
+//! lasts longer than [`MAX_HOLD_MS`] after the observation, whatever reset time was reported.
 
 use std::collections::{HashMap, HashSet};
 
-use zerohead_core::{AdapterKind, AgentId, Event, UsageWindow};
+use zerohead_core::{Actor, AdapterKind, AgentId, Event, UsageWindow};
 use zerohead_store::CompanyDb;
 
-use crate::{Engine, Result, lock};
+use crate::{Engine, EngineError, Result, lock};
 
 /// A limit or a clear, published once per transition.
 pub(super) struct UsageTransition {
@@ -23,10 +24,20 @@ pub(super) struct UsageTransition {
 /// it, because a held adapter starts no runs to observe a lower figure.
 const UNKNOWN_RESET_MS: i64 = 3_600_000;
 
+/// The longest a hold lasts: more than the longest window any adapter has (a week), so a wrong
+/// reset time, such as one a year away, cannot hold agents indefinitely.
+const MAX_HOLD_MS: i64 = 8 * 24 * 3_600_000;
+
 fn reset_at(window: &UsageWindow) -> i64 {
-    window
+    let reported = window
         .resets_at
-        .unwrap_or_else(|| window.observed_at.saturating_add(UNKNOWN_RESET_MS))
+        .unwrap_or_else(|| window.observed_at.saturating_add(UNKNOWN_RESET_MS));
+    reported.min(window.observed_at.saturating_add(MAX_HOLD_MS))
+}
+
+/// The label under which the store keeps the window.
+fn stored_label(label: &str) -> &str {
+    if label.is_empty() { "window" } else { label }
 }
 
 fn holds(window: &UsageWindow, now: i64) -> bool {
@@ -63,8 +74,9 @@ impl Engine {
         Ok(())
     }
 
-    /// A `UsageWindow` event from a run of `agent_id`. When it cannot be stored, the adapter is
-    /// treated as full for an hour, and when even that fails nothing starts.
+    /// A `UsageWindow` event from a run of `agent_id`. A window that cannot be stored but is full
+    /// still holds its adapter, in memory, until its reset time, a newer stored observation or
+    /// `usage.clear`. A restart forgets it.
     pub(super) fn record_usage_window(
         &self,
         db: &CompanyDb,
@@ -77,23 +89,96 @@ impl Engine {
             Ok(agent) => agent.adapter,
             Err(error) => {
                 tracing::error!(%error, "could not load the agent for a usage window");
-                self.set_usage_fault();
                 return;
             }
         };
-        if let Err(error) = self.observe_usage(adapter, label, used_pct, resets_at) {
-            tracing::error!(%error, "could not store a usage window");
-            if let Err(error) = self.observe_usage(adapter, "unreadable", 100.0, None) {
-                tracing::error!(%error, "could not record an unreadable usage window");
-                self.set_usage_fault();
+        let label = stored_label(label);
+        let observed_at = zerohead_core::now_ms();
+        match self.observe_usage(adapter, label, used_pct, resets_at) {
+            Ok(()) => {
+                lock(&self.inner.unsaved_windows).remove(&(adapter, label.to_owned()));
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not store a usage window");
+                if used_pct >= 100.0 {
+                    lock(&self.inner.unsaved_windows).insert(
+                        (adapter, label.to_owned()),
+                        UsageWindow {
+                            adapter,
+                            label: label.to_owned(),
+                            used_pct,
+                            resets_at,
+                            observed_at,
+                        },
+                    );
+                }
             }
         }
+    }
+
+    /// The stored windows, with those that could not be stored. A stored observation that is as
+    /// new as an unsaved one replaces it.
+    fn windows_with_unsaved(&self) -> Result<Vec<UsageWindow>> {
+        let mut windows = self.inner.store.list_usage_windows()?;
+        let mut unsaved = lock(&self.inner.unsaved_windows);
+        unsaved.retain(|(adapter, label), held| {
+            !windows.iter().any(|stored| {
+                stored.adapter == *adapter
+                    && stored.label == *label
+                    && stored.observed_at >= held.observed_at
+            })
+        });
+        for held in unsaved.values() {
+            windows
+                .retain(|stored| !(stored.adapter == held.adapter && stored.label == held.label));
+            windows.push(held.clone());
+        }
+        Ok(windows)
+    }
+
+    /// The owner clears one adapter's window, so the hold it caused ends now. The window is
+    /// forgotten until a run observes it again. Recorded in every company's activity log, since
+    /// agents of any company were held. Returns the windows that remain.
+    pub fn clear_usage_window(
+        &self,
+        adapter: AdapterKind,
+        label: &str,
+    ) -> Result<Vec<UsageWindow>> {
+        let label = stored_label(label);
+        let forgot_unsaved = lock(&self.inner.unsaved_windows)
+            .remove(&(adapter, label.to_owned()))
+            .is_some();
+        let forgot_stored = self.inner.store.delete_usage_window(adapter, label)?;
+        if !forgot_unsaved && !forgot_stored {
+            return Err(EngineError::Store(zerohead_store::StoreError::NotFound(
+                format!("usage window {label}"),
+            )));
+        }
+        let now = zerohead_core::now_ms();
+        let transitions = self.sync_usage_limits(now)?;
+        self.publish_usage_transitions(&transitions)?;
+        for company in self.inner.store.list_companies()? {
+            let db = self.inner.store.company(&company.id)?;
+            if let Err(error) = db.add_activity(
+                &Actor::User,
+                "usage.window_cleared",
+                "usage",
+                &zerohead_core::enum_str(&adapter),
+                serde_json::json!({"adapter": adapter, "label": label}),
+            ) {
+                tracing::error!(%error, "could not log a cleared usage window");
+            }
+            if let Err(error) = self.refresh_holds(&company.id, &db, now) {
+                tracing::error!(%error, "could not release agents after clearing a usage window");
+            }
+        }
+        self.list_usage_windows()
     }
 
     /// Recomputes each adapter's latch from the latest windows. Returns one entry per transition,
     /// including a clear whose reset time has passed.
     pub(super) fn sync_usage_limits(&self, now: i64) -> Result<Vec<UsageTransition>> {
-        let windows = self.inner.store.list_usage_windows()?;
+        let windows = self.windows_with_unsaved()?;
         let states = self.inner.store.list_usage_limits()?;
         let mut by_adapter: HashMap<AdapterKind, Vec<UsageWindow>> = HashMap::new();
         for window in windows {
@@ -173,17 +258,5 @@ impl Engine {
             .filter(|state| state.limited)
             .and_then(|state| state.resets_at)
             .filter(|resets| *resets > now))
-    }
-
-    pub(super) fn set_usage_fault(&self) {
-        *lock(&self.inner.usage_fault) = true;
-    }
-
-    pub(super) fn clear_usage_fault(&self) {
-        *lock(&self.inner.usage_fault) = false;
-    }
-
-    pub(super) fn usage_faulted(&self) -> bool {
-        *lock(&self.inner.usage_fault)
     }
 }

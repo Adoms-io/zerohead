@@ -165,6 +165,15 @@ impl CompanyDb {
         Ok(Some(incident))
     }
 
+    /// Forgets this budget's incidents for `month`, so crossing a new limit raises new ones.
+    pub fn clear_incidents(&self, budget_id: &BudgetId, month: &str) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM budget_incidents WHERE budget_id = ?1 AND month = ?2",
+            params![budget_id.as_str(), month],
+        )?;
+        Ok(())
+    }
+
     pub fn list_incidents(&self) -> Result<Vec<BudgetIncident>> {
         let conn = self.conn();
         let mut statement = conn.prepare("SELECT * FROM budget_incidents ORDER BY id")?;

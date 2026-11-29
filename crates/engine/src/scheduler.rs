@@ -13,6 +13,7 @@ use zerohead_core::{
 use zerohead_runner::{CancelHandle, McpEndpoint, RunHandle, RunSpec};
 use zerohead_store::{CompanyDb, RunFinish, new_token};
 
+use crate::budgets::StartCheck;
 use crate::prompt::{self, TaskBrief};
 use crate::run_log::RunLog;
 use crate::{ActiveRun, Engine, EngineError, Result, RunContext, lock};
@@ -24,6 +25,8 @@ struct Planned {
     context: RunContext,
     agent: Agent,
     prompt: String,
+    /// Owner decisions in the prompt. They count as shown once the agent has started.
+    decisions: Vec<Approval>,
     /// Where the agent runs, or why it can't.
     cwd: std::result::Result<PathBuf, String>,
 }
@@ -58,6 +61,15 @@ impl Engine {
         for company in self.inner.store.list_companies()? {
             let db = self.inner.store.company(&company.id)?;
             self.kill_orphaned_processes(&db);
+            // A run lost in a crash may have spent money without reporting it. It is charged
+            // before it is marked failed, so a second crash cannot lose the charge, and the
+            // charge is written once however often recovery runs. A run that was only queued
+            // never started an agent.
+            for run in db.unfinished_runs()? {
+                if run.started_at.is_some() {
+                    self.estimate_unreported(&company.id, &db, &run.id, &run.agent_id);
+                }
+            }
             for run in db.fail_orphaned_runs()? {
                 tracing::warn!(run = %run.id, "run was orphaned by a restart");
                 self.after_run(&company.id, &db, &run)?;
@@ -113,27 +125,16 @@ impl Engine {
     }
 
     fn plan(&self, now: i64) -> Result<Vec<Planned>> {
-        if self.budget_faulted() {
-            tracing::error!("budget check failed closed; no runs will start until restart");
-            return Ok(vec![]);
-        }
-        if self.usage_faulted() {
-            tracing::warn!("subscription usage was unreadable on an earlier tick; checking again");
-        }
+        self.store_pending_faults();
         let transitions = match self.sync_usage_limits(now) {
-            Ok(transitions) => {
-                self.clear_usage_fault();
-                transitions
-            }
+            Ok(transitions) => transitions,
             Err(error) => {
                 tracing::error!(%error, "could not read subscription usage; no runs will start");
-                self.set_usage_fault();
                 return Ok(vec![]);
             }
         };
         if let Err(error) = self.publish_usage_transitions(&transitions) {
             tracing::error!(%error, "could not publish a usage limit; no runs will start");
-            self.set_usage_fault();
             return Ok(vec![]);
         }
         let active = lock(&self.inner.active).len();
@@ -215,6 +216,20 @@ impl Engine {
             agents.insert(agent.id.clone(), agent);
         }
 
+        // While spend could not be recorded nothing starts here; every agent shows why.
+        match self.fault_in(company_id, db) {
+            Ok(None) => {}
+            Ok(Some(_)) => return Ok(()),
+            Err(error) => {
+                tracing::error!(
+                    company = %company_id,
+                    %error,
+                    "could not read the spend fault; no runs will start for this company"
+                );
+                return Ok(());
+            }
+        }
+
         // One run per wakeup, oldest first. An agent's other wakeups wait for its next run.
         for wakeup in db.pending_wakeups()? {
             if *free == 0 {
@@ -266,6 +281,26 @@ impl Engine {
             if agent.usage_limited_until.is_some_and(|until| now < until) {
                 continue;
             }
+            // The holds above were computed before any run of this pass was claimed. This check
+            // sees them: a run claimed a moment ago still keeps its reservation.
+            match self.start_check(db, &agent.id, now) {
+                Ok(StartCheck::Go) => {}
+                Ok(StartCheck::Deferred) => continue,
+                Ok(StartCheck::Blocked) => {
+                    if let Err(error) = self.note_budget_blocks(company_id, db, &agent, now) {
+                        tracing::error!(%error, agent = %agent.id, "could not record a budget block");
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        agent = %agent.id,
+                        "could not check budgets; the run does not start"
+                    );
+                    continue;
+                }
+            }
             // Checks the task out. `None` means another run still holds it: try again later.
             let Some(run) = db.claim_wakeup(&wakeup)? else {
                 continue;
@@ -286,17 +321,11 @@ impl Engine {
             };
             match self.brief(company_id, db, &agent, task, &notes) {
                 Ok((prompt, cwd)) => {
-                    // Decisions count as shown only when the run can start with them.
-                    if cwd.is_ok()
-                        && let Err(error) = db.mark_approvals_included(&notes, &context.run_id)
-                    {
-                        self.finish(&context, db, failed(error.to_string()))?;
-                        continue;
-                    }
                     planned.push(Planned {
                         context,
                         agent,
                         prompt,
+                        decisions: notes,
                         cwd,
                     });
                 }
@@ -363,6 +392,7 @@ impl Engine {
             context,
             agent,
             prompt,
+            decisions,
             cwd,
         } = planned;
         // The token must work before the agent's first tool call, so the run is registered
@@ -375,6 +405,7 @@ impl Engine {
                 context: context.clone(),
                 token: token.clone(),
                 cancel: cancel.clone(),
+                started: false,
             },
         );
         let started = match cwd {
@@ -402,6 +433,7 @@ impl Engine {
         };
         let events = match started {
             Ok(run) => {
+                self.mark_started(&context, &decisions);
                 // Pass a cancel on to the adapter. `finish` also cancels, which ends this task.
                 let adapter_cancel = run.cancel;
                 tokio::spawn(async move {
@@ -427,6 +459,26 @@ impl Engine {
         let mut pumps = lock(&self.inner.pumps);
         pumps.retain(|pump| !pump.is_finished());
         pumps.push(pump);
+    }
+
+    /// The agent started: from here it may spend, and the owner decisions in its prompt count as
+    /// shown. A launch that failed leaves them for the next run.
+    fn mark_started(&self, context: &RunContext, decisions: &[Approval]) {
+        if let Some(active) = lock(&self.inner.active).get_mut(&context.run_id) {
+            active.started = true;
+        }
+        if decisions.is_empty() {
+            return;
+        }
+        let marked = self
+            .inner
+            .store
+            .company(&context.company_id)
+            .and_then(|db| db.mark_approvals_included(decisions, &context.run_id));
+        if let Err(error) = marked {
+            // The run has the decisions in its prompt; the next one may repeat them.
+            tracing::error!(run = %context.run_id, %error, "could not mark approval decisions as shown");
+        }
     }
 
     async fn start_adapter(
@@ -520,7 +572,7 @@ impl Engine {
                     &context.run_id,
                     &context.agent_id,
                     (*input_tokens, *output_tokens, *cost_e7),
-                )?,
+                ),
                 RunEvent::UsageWindow {
                     label,
                     used_pct,
@@ -567,8 +619,15 @@ impl Engine {
     /// Ends a run: its token stops working, its checkout is released and its wakeup is done.
     /// Nothing here wakes the agent again.
     fn finish(&self, context: &RunContext, db: &CompanyDb, finish: RunFinish) -> Result<()> {
-        if let Some(active) = lock(&self.inner.active).remove(&context.run_id) {
+        let active = lock(&self.inner.active).remove(&context.run_id);
+        let started = active.as_ref().is_some_and(|active| active.started);
+        if let Some(active) = active {
             active.cancel.cancel();
+        }
+        // Charged before the run is recorded as ended, so its reservation is never released
+        // without the charge being in place. A run that never started an agent spent nothing.
+        if started {
+            self.estimate_unreported(&context.company_id, db, &context.run_id, &context.agent_id);
         }
         let run = db.finish_run(&context.run_id, finish)?;
         self.write_handoff(&context.company_id, db, &run);

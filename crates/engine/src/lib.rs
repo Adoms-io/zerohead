@@ -23,7 +23,9 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
-use zerohead_core::{AgentId, CompanyId, Event, RunId, RunLogEntry, TaskId};
+use zerohead_core::{
+    AgentId, CompanyId, Event, RunId, RunLogEntry, SpendFault, TaskId, UsageWindow,
+};
 use zerohead_runner::{AdapterKind, AgentAdapter, CancelHandle, RunnerError};
 use zerohead_store::{Store, StoreError};
 
@@ -77,6 +79,9 @@ pub enum EngineError {
     Internal(String),
     #[error("{0}")]
     BudgetExceeded(String),
+    /// Spend could not be recorded for the company; its owner must acknowledge it.
+    #[error("{0}")]
+    SpendFault(String),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -102,6 +107,8 @@ struct ActiveRun {
     /// The bearer token of the run's tool endpoint.
     token: String,
     cancel: CancelHandle,
+    /// The adapter started the agent. Until then no spend can have happened.
+    started: bool,
 }
 
 #[derive(Clone)]
@@ -123,10 +130,12 @@ struct Inner {
     tick_lock: tokio::sync::Mutex<()>,
     ticker: Mutex<Option<JoinHandle<()>>>,
     stop: CancellationToken,
-    /// A cost row could not be written, so spend is unknown. Stays set until the process restarts.
-    budget_fault: Mutex<bool>,
-    /// A usage-window write failed closed. Cleared when a later read succeeds.
-    usage_fault: Mutex<bool>,
+    /// Spend faults that could not be stored in their company's database. Each one still holds
+    /// its company, and is stored as soon as that database accepts a write.
+    spend_faults: Mutex<HashMap<CompanyId, SpendFault>>,
+    /// Exhausted windows that could not be stored. They hold their adapter until their reset
+    /// time, a newer stored observation, or `usage.clear`. A restart forgets them.
+    unsaved_windows: Mutex<HashMap<(AdapterKind, String), UsageWindow>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -147,8 +156,8 @@ impl Engine {
                 tick_lock: tokio::sync::Mutex::default(),
                 ticker: Mutex::default(),
                 stop: CancellationToken::new(),
-                budget_fault: Mutex::new(false),
-                usage_fault: Mutex::new(false),
+                spend_faults: Mutex::default(),
+                unsaved_windows: Mutex::default(),
             }),
         }
     }

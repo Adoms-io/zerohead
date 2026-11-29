@@ -4,6 +4,7 @@
 mod approvals;
 mod budgets;
 mod costs;
+mod faults;
 mod runs;
 mod tasks;
 
@@ -20,7 +21,7 @@ use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
 use crate::{Result, StoreError};
 
 pub use approvals::ApprovalRequest;
-pub use costs::NewCost;
+pub use costs::{BudgetPosition, NewCost, NewEstimate};
 pub use runs::{RecordedProcess, RunFilter, RunFinish};
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
 

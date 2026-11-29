@@ -192,7 +192,8 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: "memory_write",
         description: "Create or update a company memory page under decisions/, skills/ or \
-                      knowledge/. Agents cannot write under handoffs/.",
+                      knowledge/. Agents cannot write under handoffs/ or to decisions/ \
+                      pages named approval-*; zerohead writes those.",
         properties: r#"{"path": {"type": "string"}, "content": {"type": "string"}, "message": {"type": "string"}}"#,
         required: &["path", "content", "message"],
     },
@@ -614,6 +615,13 @@ impl Caller<'_> {
                     .into(),
             );
         }
+        if is_decision_page_path(&path) {
+            return Err(
+                "agents cannot write decisions/approval-* pages; zerohead writes the owner's \
+                 decisions itself"
+                    .into(),
+            );
+        }
         let message = args.message.trim();
         if message.is_empty() {
             return Err("message must not be empty".into());
@@ -672,6 +680,19 @@ fn is_handoffs_path(validated_path: &str) -> bool {
         .split('/')
         .next()
         .is_some_and(|folder| folder.eq_ignore_ascii_case("handoffs"))
+}
+
+/// Whether a validated memory path is a page only the server writes: anything named
+/// `approval-...` directly under `decisions/`, in any letter case.
+fn is_decision_page_path(validated_path: &str) -> bool {
+    let mut parts = validated_path.split('/');
+    let in_decisions = parts
+        .next()
+        .is_some_and(|folder| folder.eq_ignore_ascii_case("decisions"));
+    in_decisions
+        && parts
+            .next()
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with("approval-"))
 }
 
 fn parse_status(name: &str) -> Result<TaskStatus, String> {
@@ -739,6 +760,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn decision_pages_are_the_servers_whatever_the_letter_case() {
+        assert!(is_decision_page_path("decisions/approval-abc.md"));
+        assert!(is_decision_page_path("Decisions/Approval-abc.md"));
+        assert!(is_decision_page_path("DECISIONS/APPROVAL-abc-2.md"));
+        assert!(is_decision_page_path("decisions/approval-abc/notes.md"));
+        assert!(!is_decision_page_path("decisions/approvals.md"));
+        assert!(!is_decision_page_path("decisions/my-approval-1.md"));
+        assert!(!is_decision_page_path("knowledge/approval-1.md"));
+        assert!(!is_decision_page_path("decisions/sub/approval-1.md"));
     }
 
     #[test]

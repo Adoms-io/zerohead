@@ -12,7 +12,8 @@ use tokio::sync::broadcast;
 use zerohead_core::{
     Actor, AdapterKind, Agent, AgentId, AgentTrust, BudgetIncidentKind, BudgetScope,
     BudgetsSetParams, Company, CostGroup, CostsSummaryParams, Event, Run, RunEvent, RunOutcome,
-    RunStatus, Task, TaskId, TaskKind, TaskPriority, TaskStatus, WakeReason, now_ms,
+    RunStatus, SPEND_FAULT_HOLD_REASON, Task, TaskId, TaskKind, TaskPriority, TaskStatus,
+    WakeReason, now_ms,
 };
 use zerohead_engine::{ApprovalAsk, Engine, EngineConfig, EngineError, Published};
 use zerohead_runner::{AgentAdapter, CancelHandle, RunHandle, RunSpec, RunnerError};
@@ -21,9 +22,14 @@ use zerohead_store::{CompanyDb, NewAgent, NewTask, RunFilter, Store};
 const PATIENCE: Duration = Duration::from_secs(30);
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
+/// What one run plays, and the gate that holds it open after it starts, when it has one.
+type Script = (Vec<RunEvent>, Option<Arc<tokio::sync::Semaphore>>);
+
 struct Scripted {
-    queue: Mutex<VecDeque<Vec<RunEvent>>>,
+    queue: Mutex<VecDeque<Script>>,
     specs: Mutex<Vec<RunSpec>>,
+    /// How many of the next starts fail, as a missing binary would.
+    failing_starts: Mutex<usize>,
 }
 
 #[async_trait]
@@ -33,16 +39,29 @@ impl AgentAdapter for Scripted {
     }
 
     async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError> {
+        {
+            let mut failing = self.failing_starts.lock().unwrap();
+            if *failing > 0 {
+                *failing -= 1;
+                return Err(RunnerError::InvalidConfig("the binary is missing".into()));
+            }
+        }
         self.specs.lock().unwrap().push(spec);
-        let script = self
+        let (script, gate) = self
             .queue
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| succeeded(vec![]));
+            .unwrap_or_else(|| (succeeded(vec![]), None));
         let (sender, events) = tokio::sync::mpsc::channel(32);
         tokio::spawn(async move {
-            for event in script {
+            for (index, event) in script.into_iter().enumerate() {
+                // A gated run reports that it started, then waits for the test to let it go.
+                if index == 1
+                    && let Some(gate) = &gate
+                {
+                    gate.acquire().await.unwrap().forget();
+                }
                 let _ = sender.send(event).await;
             }
         });
@@ -95,6 +114,20 @@ struct Harness {
     _dir: tempfile::TempDir,
 }
 
+fn engine_on(store: Arc<Store>, scripted: &Arc<Scripted>) -> Engine {
+    let adapter = scripted.clone();
+    Engine::new(
+        store,
+        EngineConfig {
+            mcp_url: Some("http://127.0.0.1:9/mcp".into()),
+            max_runs: 4,
+            runs_per_hour: 100,
+            adapters: Arc::new(move |_| Ok(adapter.clone() as Arc<dyn AgentAdapter>)),
+            ..EngineConfig::default()
+        },
+    )
+}
+
 fn harness() -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open(dir.path()).unwrap());
@@ -103,18 +136,9 @@ fn harness() -> Harness {
     let scripted = Arc::new(Scripted {
         queue: Mutex::default(),
         specs: Mutex::default(),
+        failing_starts: Mutex::new(0),
     });
-    let adapter = scripted.clone();
-    let engine = Engine::new(
-        store.clone(),
-        EngineConfig {
-            mcp_url: Some("http://127.0.0.1:9/mcp".into()),
-            max_runs: 4,
-            runs_per_hour: 100,
-            adapters: Arc::new(move |_| Ok(adapter.clone() as Arc<dyn AgentAdapter>)),
-            ..EngineConfig::default()
-        },
-    );
+    let engine = engine_on(store.clone(), &scripted);
     Harness {
         _dir: dir,
         store,
@@ -127,7 +151,31 @@ fn harness() -> Harness {
 
 impl Harness {
     fn enqueue(&self, script: Vec<RunEvent>) {
-        self.scripted.queue.lock().unwrap().push_back(script);
+        self.scripted
+            .queue
+            .lock()
+            .unwrap()
+            .push_back((script, None));
+    }
+
+    /// Like `enqueue`, but the run stays in progress until the returned gate gets a permit.
+    fn enqueue_gated(&self, script: Vec<RunEvent>) -> Arc<tokio::sync::Semaphore> {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        self.scripted
+            .queue
+            .lock()
+            .unwrap()
+            .push_back((script, Some(gate.clone())));
+        gate
+    }
+
+    fn fail_next_start(&self) {
+        *self.scripted.failing_starts.lock().unwrap() += 1;
+    }
+
+    /// Runs one scheduler pass without waiting for the runs it starts.
+    async fn tick_only(&self) {
+        self.engine.tick_at(now_ms()).await.unwrap();
     }
 
     fn agent(&self, name: &str) -> Agent {
@@ -791,14 +839,16 @@ async fn deciding_an_approval_wakes_the_agent_once_with_the_decision_in_the_prom
     let prompt = h.spec(1).prompt;
     assert!(prompt.contains("## Approval decisions"), "{prompt}");
     assert!(
-        prompt.contains("The owner rejected your request \"Already blocked\" (plan)."),
+        prompt.contains("The owner rejected a request you made."),
         "{prompt}"
     );
+    assert!(prompt.contains("\n> Already blocked (plan)\n"), "{prompt}");
     assert!(prompt.contains("Reason: not yet"), "{prompt}");
     assert!(
-        prompt.contains("The owner approved your request \"Ship it\" (plan)."),
+        prompt.contains("The owner approved a request you made."),
         "{prompt}"
     );
+    assert!(prompt.contains("\n> Ship it (plan)\n"), "{prompt}");
     assert!(prompt.contains("Reason: looks good"), "{prompt}");
     assert_eq!(h.runs().len(), 2);
 
@@ -1065,4 +1115,1010 @@ async fn approval_text_is_kept_to_one_short_line() {
             EngineError::Invalid(_)
         ));
     }
+}
+
+// ---- Fix round 1: reservations of runs in progress, estimates, spend faults, and the rest ----
+
+fn ended(outcome: RunOutcome, error: Option<&str>) -> Vec<RunEvent> {
+    vec![
+        RunEvent::Started { pid: 1_000_000_002 },
+        RunEvent::Finished {
+            outcome,
+            exit_code: None,
+            result_text: None,
+            error: error.map(str::to_owned),
+        },
+    ]
+}
+
+/// `(cost_e7, estimate)` for every cost row, oldest first.
+fn cost_rows(h: &Harness) -> Vec<(Option<i64>, i64)> {
+    let path = h.store.company_dir(&h.company.id).join("company.sqlite");
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT cost_e7, estimate FROM costs ORDER BY rowid")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect()
+}
+
+fn instance_sql(h: &Harness, sql: &str) {
+    let path = h._dir.path().join("instance.sqlite");
+    Connection::open(path).unwrap().execute_batch(sql).unwrap();
+}
+
+fn summary(h: &Harness) -> Vec<zerohead_core::CostSummaryRow> {
+    h.engine
+        .cost_summary(
+            &h.company.id,
+            &CostsSummaryParams {
+                company_id: h.company.id.clone(),
+                from: None,
+                to: None,
+                group_by: CostGroup::Agent,
+            },
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn two_runs_that_fit_alone_but_not_together_do_not_start_together() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let bea = h.agent("Bea");
+    // $0.80 with the default $0.50 reservation: each run fits alone, two do not.
+    h.budget(BudgetScope::Company, None, 8_000_000, true, None);
+    h.enqueue(priced(7_000_000));
+    h.enqueue(priced(7_000_000));
+    h.task("A", &ada);
+    h.task("B", &bea);
+
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1, "exactly one starts");
+    assert_eq!(h.db.pending_wakeups().unwrap().len(), 1);
+    assert_eq!(
+        incident_count(&h, BudgetIncidentKind::Blocked),
+        0,
+        "waiting for a running run is not a block"
+    );
+
+    // The first run spent $0.70, so the limit no longer allows the second.
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1);
+    assert!(h.db.get_agent(&bea.id).unwrap().budget_blocked);
+    assert_eq!(h.db.pending_wakeups().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_second_run_starts_after_the_first_finished_when_the_limit_allows() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let bea = h.agent("Bea");
+    h.budget(BudgetScope::Company, None, 8_000_000, true, None);
+    h.enqueue(priced(1_000_000));
+    h.enqueue(priced(1_000_000));
+    h.task("A", &ada);
+    h.task("B", &bea);
+
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1, "the second waits for the first");
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2, "$0.10 spent leaves room for the second");
+}
+
+#[tokio::test]
+async fn a_run_still_going_keeps_its_reservation_on_later_passes() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let bea = h.agent("Bea");
+    h.budget(BudgetScope::Company, None, 8_000_000, true, None);
+    let gate = h.enqueue_gated(priced(1_000_000));
+    h.enqueue(priced(1_000_000));
+    h.task("A", &ada);
+    h.tick_only().await;
+    assert_eq!(h.scripted.specs.lock().unwrap().len(), 1);
+
+    h.task("B", &bea);
+    h.tick_only().await;
+    h.tick_only().await;
+    assert_eq!(
+        h.scripted.specs.lock().unwrap().len(),
+        1,
+        "Ada's run is not over, so Bea's would not fit beside it"
+    );
+
+    gate.add_permits(1);
+    tokio::time::timeout(PATIENCE, h.engine.idle())
+        .await
+        .unwrap();
+    h.run_once().await;
+    assert_eq!(h.scripted.specs.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_run_that_times_out_without_usage_still_counts_against_the_budget() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    // $1.00 limit, $0.50 reservation: two silent runs reach the limit.
+    h.budget(BudgetScope::Company, None, 10_000_000, true, None);
+    for _ in 0..3 {
+        h.enqueue(ended(RunOutcome::TimedOut, Some("timed out")));
+    }
+    h.task("Long", &ada);
+    h.run_once().await;
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2);
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2, "the third run does not start");
+    assert!(h.db.get_agent(&ada.id).unwrap().budget_blocked);
+    assert_eq!(incident_count(&h, BudgetIncidentKind::Stop), 1);
+}
+
+#[tokio::test]
+async fn an_estimate_is_stored_and_reported_apart_from_priced_spend() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let bea = h.agent("Bea");
+    h.budget(
+        BudgetScope::Company,
+        None,
+        1_000_000_000,
+        true,
+        Some(5_000_000),
+    );
+    h.budget(
+        BudgetScope::Agent,
+        Some(&ada.id),
+        1_000_000_000,
+        true,
+        Some(8_000_000),
+    );
+    h.enqueue(ended(RunOutcome::Failed, Some("boom")));
+    h.enqueue(ended(RunOutcome::Cancelled, None));
+    h.enqueue(priced(3_000_000));
+    h.enqueue(unpriced(40, 10));
+    h.task("A", &ada);
+    h.task("B", &bea);
+    h.run_once().await;
+    h.wake(&bea, None);
+    h.run_once().await;
+    h.wake(&bea, None);
+    h.run_once().await;
+
+    let rows = cost_rows(&h);
+    let estimates: Vec<_> = rows.iter().filter(|(_, estimate)| *estimate == 1).collect();
+    assert_eq!(estimates.len(), 2, "{rows:?}");
+    assert!(
+        estimates.iter().any(|(cost, _)| *cost == Some(8_000_000)),
+        "the largest reservation that applies to Ada: {rows:?}"
+    );
+    assert!(
+        estimates.iter().any(|(cost, _)| *cost == Some(5_000_000)),
+        "Bea has only the company budget: {rows:?}"
+    );
+    assert!(rows.contains(&(Some(3_000_000), 0)), "{rows:?}");
+    assert!(
+        rows.contains(&(None, 0)),
+        "unpriced stays unpriced: {rows:?}"
+    );
+
+    let by_agent = summary(&h);
+    let ada_row = by_agent
+        .iter()
+        .find(|row| row.agent_id.as_ref() == Some(&ada.id))
+        .unwrap();
+    let bea_row = by_agent
+        .iter()
+        .find(|row| row.agent_id.as_ref() == Some(&bea.id))
+        .unwrap();
+    assert_eq!((ada_row.cost_e7, ada_row.estimated_cost_e7), (0, 8_000_000));
+    assert_eq!(
+        (bea_row.cost_e7, bea_row.estimated_cost_e7),
+        (3_000_000, 5_000_000)
+    );
+    assert_eq!(
+        (
+            bea_row.unpriced_input_tokens,
+            bea_row.unpriced_output_tokens
+        ),
+        (40, 10)
+    );
+}
+
+#[tokio::test]
+async fn nothing_is_charged_without_a_reservation_or_for_a_run_that_never_started() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.enqueue(ended(RunOutcome::TimedOut, Some("timed out")));
+    h.task("No budget", &ada);
+    h.run_once().await;
+    assert!(cost_rows(&h).is_empty(), "no budget applies");
+
+    h.budget(BudgetScope::Company, None, 1_000_000_000, true, Some(0));
+    h.enqueue(ended(RunOutcome::TimedOut, Some("timed out")));
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert!(
+        cost_rows(&h).is_empty(),
+        "a reservation of zero charges nothing"
+    );
+
+    h.budget(
+        BudgetScope::Company,
+        None,
+        1_000_000_000,
+        true,
+        Some(5_000_000),
+    );
+    h.fail_next_start();
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 3);
+    assert_eq!(h.runs()[2].status, RunStatus::Failed);
+    assert!(
+        cost_rows(&h).is_empty(),
+        "an agent that never started spent nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_run_lost_in_a_crash_is_charged_once_when_the_server_restarts() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let bea = h.agent("Bea");
+    let cat = h.agent("Cat");
+    h.budget(
+        BudgetScope::Company,
+        None,
+        1_000_000_000,
+        true,
+        Some(5_000_000),
+    );
+    let claim = |agent: &Agent| {
+        h.db.add_wakeup(&agent.id, None, WakeReason::Manual)
+            .unwrap();
+        let wakeup =
+            h.db.pending_wakeups()
+                .unwrap()
+                .into_iter()
+                .find(|wakeup| wakeup.agent_id == agent.id)
+                .unwrap();
+        h.db.claim_wakeup(&wakeup).unwrap().unwrap()
+    };
+    let lost = claim(&ada);
+    h.db.mark_run_running(&lost.id).unwrap();
+    // Reported usage without a price before the crash: nothing to estimate.
+    let reported = claim(&bea);
+    h.db.mark_run_running(&reported.id).unwrap();
+    h.db.insert_cost(&zerohead_store::NewCost {
+        run_id: &reported.id,
+        agent_id: &bea.id,
+        adapter: AdapterKind::ClaudeCode,
+        model: None,
+        input_tokens: 5,
+        output_tokens: 5,
+        cost_e7: None,
+    })
+    .unwrap();
+    // Queued, never started.
+    let _queued = claim(&cat);
+
+    h.engine.recover().unwrap();
+    assert_eq!(cost_rows(&h), vec![(None, 0), (Some(5_000_000), 1)]);
+    let stored: String =
+        Connection::open(h.store.company_dir(&h.company.id).join("company.sqlite"))
+            .unwrap()
+            .query_row("SELECT run_id FROM costs WHERE estimate = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+    assert_eq!(stored, lost.id.to_string());
+
+    h.engine.recover().unwrap();
+    assert_eq!(
+        cost_rows(&h).len(),
+        2,
+        "recovering again charges nothing more"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_update_of_the_runs_totals_still_records_the_cost_and_raises_the_fault() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.enqueue(priced(12_000_000));
+    h.task("Spend", &ada);
+    company_sql(
+        &h,
+        "CREATE TRIGGER no_totals BEFORE UPDATE OF input_tokens ON runs
+         BEGIN SELECT RAISE(ABORT, 'database is busy'); END",
+    );
+    let mut events = h.engine.subscribe();
+    h.run_once().await;
+
+    assert_eq!(
+        cost_rows(&h),
+        vec![(Some(12_000_000), 0)],
+        "the cost record exists"
+    );
+    let fault = h
+        .engine
+        .spend_fault(&h.company.id)
+        .unwrap()
+        .expect("a fault");
+    assert!(fault.detail.contains("usage totals"), "{}", fault.detail);
+    assert_eq!(fault.run_id.as_ref(), Some(&h.runs()[0].id));
+    assert_eq!(
+        drain(&mut events)
+            .iter()
+            .filter(|published| matches!(published.event, Event::BudgetFaultRaised { .. }))
+            .count(),
+        1
+    );
+}
+
+fn failing_costs(h: &Harness) {
+    company_sql(
+        h,
+        "CREATE TRIGGER no_costs BEFORE INSERT ON costs BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+    );
+}
+
+fn other_company(h: &Harness) -> (Company, Arc<CompanyDb>, Agent) {
+    let company = h.store.create_company("Other").unwrap();
+    let db = h.store.company(&company.id).unwrap();
+    let agent = db
+        .create_agent(NewAgent {
+            name: "Zed".into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: json!({"model": "stub-1"}),
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+        })
+        .unwrap();
+    (company, db, agent)
+}
+
+#[tokio::test]
+async fn a_spend_fault_holds_only_its_own_company_and_needs_the_owner() {
+    let h = harness();
+    let (other, other_db, zed) = other_company(&h);
+    let ada = h.agent("Ada");
+    // Two failing reports in one run: one fault, one event.
+    h.enqueue(succeeded(vec![
+        RunEvent::Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_e7: Some(1),
+        },
+        RunEvent::Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_e7: Some(1),
+        },
+    ]));
+    h.task("First", &ada);
+    failing_costs(&h);
+    let mut events = h.engine.subscribe();
+    h.run_once().await;
+
+    let fault = h
+        .engine
+        .spend_fault(&h.company.id)
+        .unwrap()
+        .expect("a fault");
+    assert!(
+        fault.detail.contains("could not record the cost"),
+        "{}",
+        fault.detail
+    );
+    assert!(h.engine.spend_fault(&other.id).unwrap().is_none());
+    let seen = drain(&mut events);
+    let raised: Vec<_> = seen
+        .iter()
+        .filter(|published| matches!(published.event, Event::BudgetFaultRaised { .. }))
+        .collect();
+    assert_eq!(raised.len(), 1, "announced once");
+    assert_eq!(raised[0].company_id, h.company.id);
+    let held = h.db.get_agent(&ada.id).unwrap();
+    assert!(held.budget_blocked);
+    assert_eq!(held.hold_reason.as_deref(), Some(SPEND_FAULT_HOLD_REASON));
+
+    // The fault, not the failing disk, holds the company: runs stay stopped once writes work.
+    company_sql(&h, "DROP TRIGGER no_costs");
+    h.wake(&ada, None);
+    let other_task = h
+        .engine
+        .create_task(
+            &other.id,
+            NewTask {
+                title: "Elsewhere".into(),
+                description: String::new(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::Medium,
+                project_id: None,
+                assignee_agent_id: Some(zed.id.clone()),
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: Vec::new(),
+            },
+        )
+        .unwrap();
+    h.enqueue(succeeded(vec![]));
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1, "no run starts in the faulted company");
+    assert_eq!(h.db.pending_wakeups().unwrap().len(), 1);
+    assert_eq!(
+        other_db.list_runs(&RunFilter::default(), 10).unwrap().len(),
+        1,
+        "the other company {} runs",
+        other_task.title
+    );
+    assert!(!other_db.get_agent(&zed.id).unwrap().budget_blocked);
+
+    // run_now never answers success for a run that will not start.
+    let error = h.engine.run_now(&h.company.id, &ada.id, None).unwrap_err();
+    assert!(
+        matches!(error, EngineError::SpendFault(ref message)
+            if message.contains("could not be recorded") && message.contains("acknowledge")),
+        "{error}"
+    );
+    h.engine.run_now(&other.id, &zed.id, None).unwrap();
+
+    // Only the owner clears it.
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1);
+    let mut events = h.engine.subscribe();
+    h.engine.acknowledge_spend_fault(&h.company.id).unwrap();
+    assert!(
+        drain(&mut events)
+            .iter()
+            .any(|published| matches!(published.event, Event::BudgetFaultCleared {}))
+    );
+    let activity = h.db.list_activity(50).unwrap();
+    let entry = activity
+        .iter()
+        .find(|entry| entry.action == "budget.fault_acknowledged")
+        .expect("the acknowledgement is logged");
+    assert_eq!(entry.actor, Actor::User);
+    assert!(h.db.get_agent(&ada.id).unwrap().hold_reason.is_none());
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2, "runs start again");
+    assert!(matches!(
+        h.engine.acknowledge_spend_fault(&h.company.id).unwrap_err(),
+        EngineError::Conflict(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_spend_fault_is_still_set_after_a_restart() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.enqueue(priced(1));
+    h.task("First", &ada);
+    failing_costs(&h);
+    h.run_once().await;
+    company_sql(&h, "DROP TRIGGER no_costs");
+    assert!(h.engine.spend_fault(&h.company.id).unwrap().is_some());
+
+    let store = Arc::new(Store::open(h._dir.path()).unwrap());
+    let engine = engine_on(store, &h.scripted);
+    let mut events = engine.subscribe();
+    assert!(
+        engine.spend_fault(&h.company.id).unwrap().is_some(),
+        "stored, not in memory"
+    );
+    h.wake(&ada, None);
+    engine.tick_at(now_ms()).await.unwrap();
+    engine.idle().await;
+    assert_eq!(h.runs().len(), 1, "a restart does not let runs start");
+    let held = h.db.get_agent(&ada.id).unwrap();
+    assert_eq!(held.hold_reason.as_deref(), Some(SPEND_FAULT_HOLD_REASON));
+    assert!(
+        !drain(&mut events)
+            .iter()
+            .any(|published| matches!(published.event, Event::BudgetFaultRaised { .. })),
+        "a restart does not announce it again"
+    );
+    assert!(matches!(
+        engine.run_now(&h.company.id, &ada.id, None).unwrap_err(),
+        EngineError::SpendFault(_)
+    ));
+
+    engine.acknowledge_spend_fault(&h.company.id).unwrap();
+    engine.tick_at(now_ms()).await.unwrap();
+    engine.idle().await;
+    assert_eq!(h.runs().len(), 2);
+}
+
+#[tokio::test]
+async fn a_fault_that_cannot_be_stored_holds_in_memory_until_it_can() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.enqueue(priced(1));
+    h.task("First", &ada);
+    failing_costs(&h);
+    company_sql(
+        &h,
+        "CREATE TRIGGER no_fault BEFORE INSERT ON spend_fault BEGIN SELECT RAISE(ABORT, 'x'); END",
+    );
+    let mut events = h.engine.subscribe();
+    h.run_once().await;
+    assert!(h.engine.spend_fault(&h.company.id).unwrap().is_some());
+    assert!(h.db.spend_fault().unwrap().is_none(), "not stored yet");
+    assert_eq!(
+        h.db.get_agent(&ada.id).unwrap().hold_reason.as_deref(),
+        Some(SPEND_FAULT_HOLD_REASON)
+    );
+
+    company_sql(&h, "DROP TRIGGER no_costs");
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1, "still held");
+    company_sql(&h, "DROP TRIGGER no_fault");
+    h.run_once().await;
+    assert!(
+        h.db.spend_fault().unwrap().is_some(),
+        "stored on a later pass"
+    );
+    assert_eq!(h.runs().len(), 1);
+    assert_eq!(
+        drain(&mut events)
+            .iter()
+            .filter(|published| matches!(published.event, Event::BudgetFaultRaised { .. }))
+            .count(),
+        1
+    );
+    h.engine.acknowledge_spend_fault(&h.company.id).unwrap();
+    assert!(h.engine.spend_fault(&h.company.id).unwrap().is_none());
+    assert!(h.db.spend_fault().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_exhausted_window_that_cannot_be_stored_still_holds_its_adapter() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let reset = now_ms() + 60 * 60 * 1000;
+    h.enqueue(succeeded(vec![RunEvent::UsageWindow {
+        label: "five_hour".into(),
+        used_pct: 100.0,
+        resets_at: Some(reset),
+    }]));
+    h.task("First", &ada);
+    instance_sql(
+        &h,
+        "CREATE TRIGGER no_windows BEFORE INSERT ON usage_windows
+         BEGIN SELECT RAISE(ABORT, 'full'); END",
+    );
+    h.run_once().await;
+    assert!(
+        h.engine.list_usage_windows().unwrap().is_empty(),
+        "it could not be stored"
+    );
+
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1, "held in memory");
+    assert_eq!(
+        h.db.get_agent(&ada.id).unwrap().usage_limited_until,
+        Some(reset)
+    );
+
+    // A newer observation that is stored ends it.
+    instance_sql(&h, "DROP TRIGGER no_windows");
+    h.store
+        .upsert_usage_window(
+            AdapterKind::ClaudeCode,
+            "five_hour",
+            10.0,
+            Some(reset),
+            now_ms() + 5,
+        )
+        .unwrap();
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2);
+}
+
+#[tokio::test]
+async fn a_window_that_is_not_full_and_cannot_be_stored_holds_nothing() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.enqueue(succeeded(vec![RunEvent::UsageWindow {
+        label: "five_hour".into(),
+        used_pct: 40.0,
+        resets_at: None,
+    }]));
+    h.task("First", &ada);
+    instance_sql(
+        &h,
+        "CREATE TRIGGER no_windows BEFORE INSERT ON usage_windows
+         BEGIN SELECT RAISE(ABORT, 'full'); END",
+    );
+    h.run_once().await;
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2);
+}
+
+#[tokio::test]
+async fn a_far_off_reset_time_holds_for_at_most_eight_days() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let day = 24 * 60 * 60 * 1000;
+    h.enqueue(succeeded(vec![RunEvent::UsageWindow {
+        label: "five_hour".into(),
+        used_pct: 100.0,
+        resets_at: Some(now_ms() + 400 * day),
+    }]));
+    h.task("First", &ada);
+    h.run_once().await;
+    let observed = h.engine.list_usage_windows().unwrap()[0].observed_at;
+
+    h.wake(&ada, None);
+    h.run_at(observed + 7 * day).await;
+    assert_eq!(h.runs().len(), 1);
+    assert_eq!(
+        h.db.get_agent(&ada.id).unwrap().usage_limited_until,
+        Some(observed + 8 * day)
+    );
+    h.run_at(observed + 8 * day + 1).await;
+    assert_eq!(
+        h.runs().len(),
+        2,
+        "a reset a year away is treated as eight days"
+    );
+}
+
+#[tokio::test]
+async fn the_owner_can_clear_a_usage_window() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let reset = now_ms() + 60 * 60 * 1000;
+    h.enqueue(succeeded(vec![
+        RunEvent::UsageWindow {
+            label: "five_hour".into(),
+            used_pct: 100.0,
+            resets_at: Some(reset),
+        },
+        RunEvent::UsageWindow {
+            label: "seven_day".into(),
+            used_pct: 100.0,
+            resets_at: Some(reset),
+        },
+    ]));
+    h.task("First", &ada);
+    h.run_once().await;
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1);
+
+    let mut events = h.engine.subscribe();
+    let remaining = h
+        .engine
+        .clear_usage_window(AdapterKind::ClaudeCode, "five_hour")
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].label, "seven_day");
+    assert!(
+        !drain(&mut events)
+            .iter()
+            .any(|published| matches!(published.event, Event::UsageCleared { .. })),
+        "another window still holds the adapter"
+    );
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1);
+
+    h.engine
+        .clear_usage_window(AdapterKind::ClaudeCode, "seven_day")
+        .unwrap();
+    assert!(
+        drain(&mut events)
+            .iter()
+            .any(|published| matches!(published.event, Event::UsageCleared { .. }))
+    );
+    assert!(
+        h.db.get_agent(&ada.id)
+            .unwrap()
+            .usage_limited_until
+            .is_none()
+    );
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2);
+    let logged: Vec<_> =
+        h.db.list_activity(50)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.action == "usage.window_cleared")
+            .collect();
+    assert_eq!(logged.len(), 2);
+    assert!(logged.iter().all(|entry| entry.actor == Actor::User));
+    assert!(matches!(
+        h.engine
+            .clear_usage_window(AdapterKind::ClaudeCode, "seven_day")
+            .unwrap_err(),
+        EngineError::Store(zerohead_store::StoreError::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn changing_a_limit_starts_the_months_notices_over() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.budget(BudgetScope::Company, None, 10_000_000, true, Some(0));
+    h.enqueue(priced(11_000_000));
+    h.task("First", &ada);
+    h.run_once().await;
+    assert_eq!(incident_count(&h, BudgetIncidentKind::Stop), 1);
+
+    h.budget(BudgetScope::Company, None, 20_000_000, true, Some(0));
+    assert_eq!(
+        incident_count(&h, BudgetIncidentKind::Stop),
+        0,
+        "the new limit is a new start"
+    );
+
+    let mut events = h.engine.subscribe();
+    h.enqueue(priced(11_000_000));
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(
+        incident_count(&h, BudgetIncidentKind::Stop),
+        1,
+        "crossing it again is announced"
+    );
+    assert!(
+        drain(&mut events)
+            .iter()
+            .any(|published| matches!(published.event, Event::BudgetIncident { .. }))
+    );
+
+    // Only the reservation changes: the notices stay.
+    h.budget(BudgetScope::Company, None, 20_000_000, true, Some(1));
+    assert_eq!(incident_count(&h, BudgetIncidentKind::Stop), 1);
+    h.budget(BudgetScope::Company, None, 20_000_000, false, Some(1));
+    assert_eq!(
+        incident_count(&h, BudgetIncidentKind::Stop),
+        0,
+        "hard stop changed"
+    );
+}
+
+#[tokio::test]
+async fn a_negative_price_is_recorded_as_unpriced_and_never_lowers_spend() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.budget(BudgetScope::Company, None, 10_000_000, true, Some(0));
+    h.enqueue(succeeded(vec![
+        RunEvent::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_e7: Some(15_000_000),
+        },
+        RunEvent::Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_e7: Some(-14_000_000),
+        },
+    ]));
+    h.task("Refund", &ada);
+    h.run_once().await;
+    assert_eq!(cost_rows(&h), vec![(Some(15_000_000), 0), (None, 0)]);
+    assert!(
+        h.db.get_agent(&ada.id).unwrap().budget_blocked,
+        "the refund did not unblock it"
+    );
+    let row = &summary(&h)[0];
+    assert_eq!(row.cost_e7, 15_000_000);
+    assert_eq!(
+        (row.unpriced_input_tokens, row.unpriced_output_tokens),
+        (1, 1)
+    );
+}
+
+#[test]
+fn the_schema_refuses_negative_amounts_and_a_warning_point_outside_one_to_a_hundred() {
+    let h = harness();
+    let path = h.store.company_dir(&h.company.id).join("company.sqlite");
+    let conn = Connection::open(path).unwrap();
+    // Only the checks are under test, not the references to a run and an agent.
+    conn.pragma_update(None, "foreign_keys", false).unwrap();
+    let insert_budget = |limit: i64, warn: i64, reservation: i64| {
+        conn.execute(
+            "INSERT INTO budgets (id, scope, limit_e7, warn_percent, reservation_e7, created_at, updated_at)
+             VALUES (?1, 'company', ?2, ?3, ?4, 0, 0)",
+            rusqlite::params![format!("b{limit}{warn}{reservation}"), limit, warn, reservation],
+        )
+    };
+    assert!(insert_budget(-1, 80, 0).is_err());
+    assert!(insert_budget(1, 80, -1).is_err());
+    assert!(insert_budget(1, 0, 0).is_err());
+    assert!(insert_budget(1, 101, 0).is_err());
+    assert!(insert_budget(0, 1, 0).is_ok());
+    let insert_cost = |cost: Option<i64>, input: i64| {
+        conn.execute(
+            "INSERT INTO costs (id, run_id, agent_id, adapter, input_tokens, output_tokens, cost_e7, created_at)
+             VALUES (?1, 'r', 'a', 'codex', ?2, 0, ?3, 0)",
+            rusqlite::params![format!("c{cost:?}{input}"), input, cost],
+        )
+    };
+    assert!(insert_cost(Some(-1), 0).is_err());
+    assert!(insert_cost(None, -1).is_err());
+    assert!(insert_cost(Some(0), 0).is_ok());
+}
+
+#[tokio::test]
+async fn a_failed_launch_leaves_the_decision_for_the_next_run() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.enqueue(succeeded(vec![]));
+    let task = h.task("Ship it", &ada);
+    h.run_once().await;
+    let run_id = h.runs()[0].id.clone();
+    let approval = h
+        .engine
+        .request_approval(
+            &h.company.id,
+            ApprovalAsk {
+                agent_id: ada.id.clone(),
+                run_id,
+                task_id: Some(task.id.clone()),
+                title: "Ship it".into(),
+                details: "Deploy.".into(),
+                kind: Some("plan".into()),
+            },
+        )
+        .unwrap();
+    h.engine
+        .decide_approval(
+            &h.company.id,
+            &approval.id,
+            zerohead_core::ApprovalDecision::Approved,
+            Some("go"),
+        )
+        .unwrap();
+
+    h.fail_next_start();
+    h.run_once().await;
+    assert_eq!(h.runs()[1].status, RunStatus::Failed);
+    assert_eq!(
+        h.db.approval_notes(&ada.id, Some(&task.id)).unwrap().len(),
+        1,
+        "the failed launch did not use the decision up"
+    );
+
+    h.enqueue(succeeded(vec![]));
+    h.wake(&ada, Some(&task.id));
+    h.run_once().await;
+    let prompt = h.spec(1).prompt;
+    assert!(
+        prompt.contains("The owner approved a request you made."),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Reason: go"), "{prompt}");
+    assert!(
+        h.db.approval_notes(&ada.id, Some(&task.id))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_decision_wakeup_for_a_budget_held_agent_waits_for_the_budget() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.enqueue(succeeded(vec![]));
+    let task = h.task("Ship it", &ada);
+    h.run_once().await;
+    let run_id = h.runs()[0].id.clone();
+    let approval = h
+        .engine
+        .request_approval(
+            &h.company.id,
+            ApprovalAsk {
+                agent_id: ada.id.clone(),
+                run_id,
+                task_id: Some(task.id.clone()),
+                title: "Ship it".into(),
+                details: "Deploy.".into(),
+                kind: None,
+            },
+        )
+        .unwrap();
+    // $0.10 limit with a $0.50 reservation: nothing may start.
+    h.budget(BudgetScope::Company, None, 1_000_000, true, None);
+    h.engine
+        .decide_approval(
+            &h.company.id,
+            &approval.id,
+            zerohead_core::ApprovalDecision::Approved,
+            None,
+        )
+        .unwrap();
+    h.run_once().await;
+    h.run_once().await;
+    assert_eq!(
+        h.runs().len(),
+        1,
+        "the decision does not start a run past the budget"
+    );
+    let pending = h.db.pending_wakeups().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].reason, WakeReason::Approval);
+
+    let budget = &h.engine.list_budgets(&h.company.id).unwrap()[0];
+    h.engine.delete_budget(&h.company.id, &budget.id).unwrap();
+    h.enqueue(succeeded(vec![]));
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2);
+    assert!(
+        h.spec(1)
+            .prompt
+            .contains("The owner approved a request you made.")
+    );
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2, "one decision, one run");
+}
+
+#[tokio::test]
+async fn a_decision_page_is_never_written_over_an_existing_page() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.enqueue(succeeded(vec![]));
+    h.task("Ship it", &ada);
+    h.run_once().await;
+    let run_id = h.runs()[0].id.clone();
+    let approval = h
+        .engine
+        .request_approval(
+            &h.company.id,
+            ApprovalAsk {
+                agent_id: ada.id.clone(),
+                run_id,
+                task_id: None,
+                title: "Ship it".into(),
+                details: "Deploy.".into(),
+                kind: None,
+            },
+        )
+        .unwrap();
+    let repo = h.engine.memory(&h.company.id).unwrap();
+    let path = format!("decisions/approval-{}.md", approval.id);
+    repo.write(
+        &path,
+        "Approved by the owner. (written by someone else)",
+        &zerohead_engine::memory::author_for_user(),
+        "Early page",
+    )
+    .unwrap();
+
+    h.engine
+        .decide_approval(
+            &h.company.id,
+            &approval.id,
+            zerohead_core::ApprovalDecision::Rejected,
+            Some("no"),
+        )
+        .unwrap();
+    assert_eq!(
+        repo.read(&path).unwrap().content,
+        "Approved by the owner. (written by someone else)",
+        "the existing page is untouched"
+    );
+    let page = repo
+        .read(&format!("decisions/approval-{}-2.md", approval.id))
+        .unwrap();
+    assert!(
+        page.content.contains("Rejected by the owner"),
+        "{}",
+        page.content
+    );
 }
