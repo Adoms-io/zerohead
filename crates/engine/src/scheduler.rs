@@ -88,21 +88,21 @@ impl Engine {
         let mut agents: HashMap<AgentId, Agent> = HashMap::new();
         for mut agent in db.list_agents()? {
             let limit = i64::from(self.inner.config.runs_per_hour);
-            let run_count = db.count_runs_since(&agent.id, now - HOUR_MS)?;
+            let since = now - HOUR_MS;
+            let run_count = db.count_runs_since(&agent.id, since)?;
             if run_count >= limit {
-                let oldest = db
-                    .oldest_run_since(&agent.id, now - HOUR_MS)?
-                    .unwrap_or(now);
-                let until = oldest + HOUR_MS;
+                // A limit of zero counts no runs, so there is no oldest run to pin `until` to.
+                // Keep a stamp that is still in the future; otherwise every tick would write a
+                // new `agent.rate_limited` row. When that stamp passes, one new hour is recorded.
+                let until = match db.oldest_run_since(&agent.id, since)? {
+                    Some(oldest) => oldest + HOUR_MS,
+                    None => match agent.limited_until {
+                        Some(existing) if existing > now => existing,
+                        _ => now + HOUR_MS,
+                    },
+                };
                 if agent.limited_until != Some(until) {
-                    agent = db.set_agent_limited_until(&agent.id, Some(until))?;
-                    db.add_activity(
-                        &Actor::System,
-                        "agent.rate_limited",
-                        "agent",
-                        agent.id.as_str(),
-                        json!({"runs_per_hour": limit, "limited_until": until}),
-                    )?;
+                    agent = db.record_rate_limit(&agent.id, until, limit)?;
                     self.publish(
                         company_id,
                         Event::AgentUpdated {

@@ -708,6 +708,48 @@ async fn the_thirteenth_run_is_delayed_until_the_oldest_run_leaves_the_window() 
 }
 
 #[tokio::test]
+async fn a_zero_hourly_limit_starts_no_runs_and_records_the_limit_once() {
+    let h = harness_with(Mode::Succeed, |config| config.runs_per_hour = 0);
+    let agent = h.agent("Ada");
+    h.engine.run_now(&h.company.id, &agent.id, None).unwrap();
+    let now = zerohead_core::now_ms();
+
+    h.engine.tick_at(now).await.unwrap();
+    h.engine.tick_at(now + 1).await.unwrap();
+
+    assert!(h.runs().is_empty(), "a limit of zero starts no runs");
+    assert_eq!(
+        h.db.get_agent(&agent.id).unwrap().status,
+        AgentStatus::Active
+    );
+    let until = h
+        .db
+        .get_agent(&agent.id)
+        .unwrap()
+        .limited_until
+        .expect("the limit is recorded");
+    assert!(until > now + 1, "the stamp stays in the future");
+    let limited = || {
+        h.db.list_activity(50)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| entry.action == "agent.rate_limited")
+            .count()
+    };
+    assert_eq!(limited(), 1, "two ticks are one transition");
+    assert_eq!(h.pending().len(), 1, "the wakeup stays pending");
+
+    h.engine.tick_at(now + 1_000).await.unwrap();
+    assert_eq!(
+        h.db.get_agent(&agent.id).unwrap().limited_until,
+        Some(until),
+        "a later tick keeps the same stamp"
+    );
+    assert_eq!(limited(), 1);
+    assert!(h.runs().is_empty());
+}
+
+#[tokio::test]
 async fn an_agent_has_one_run_at_a_time_and_the_limit_caps_them_all() {
     let h = harness(Mode::Hold);
     let (ada, bob, cy) = (h.agent("Ada"), h.agent("Bob"), h.agent("Cy"));

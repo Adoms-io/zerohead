@@ -7,7 +7,7 @@ mod tasks;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use zerohead_core::{
     Activity, ActivityId, Actor, AdapterKind, Agent, AgentId, AgentStatus, Project, ProjectId,
     enum_str, now_ms,
@@ -181,6 +181,36 @@ impl CompanyDb {
         self.get_agent(id)
     }
 
+    /// Records that the agent is over its hourly run limit. `limited_until` and the
+    /// `agent.rate_limited` activity row commit together, or not at all.
+    pub fn record_rate_limit(&self, id: &AgentId, until: i64, runs_per_hour: i64) -> Result<Agent> {
+        let now = now_ms();
+        let details = serde_json::json!({"runs_per_hour": runs_per_hour, "limited_until": until});
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE agents SET limited_until = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id.as_str(), until, now],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::NotFound(format!("agent {id}")));
+        }
+        tx.execute(
+            "INSERT INTO activity (id, actor, action, entity_type, entity_id, details, created_at)
+             VALUES (?1, ?2, 'agent.rate_limited', 'agent', ?3, ?4, ?5)",
+            params![
+                ActivityId::new().as_str(),
+                Actor::System.to_string(),
+                id.as_str(),
+                details.to_string(),
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.get_agent(id)
+    }
+
     pub fn heartbeat_set_at(&self, id: &AgentId) -> Result<i64> {
         Ok(self.conn().query_row(
             "SELECT heartbeat_set_at FROM agents WHERE id = ?1",
@@ -333,6 +363,41 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert!(sql.contains("WHERE status = 'pending'"), "{sql}");
+    }
+
+    #[test]
+    fn the_rate_limit_and_its_activity_commit_or_roll_back_together() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let until = now_ms() + 3_600_000;
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_rate_limit BEFORE INSERT ON activity
+                 WHEN NEW.action = 'agent.rate_limited'
+                 BEGIN SELECT RAISE(FAIL, 'injected rate limit failure'); END;",
+            )
+            .unwrap();
+
+        assert!(db.record_rate_limit(&agent.id, until, 0).is_err());
+        assert_eq!(db.get_agent(&agent.id).unwrap().limited_until, None);
+        assert!(
+            db.list_activity(10).unwrap().is_empty(),
+            "a failed activity insert must not leave the limit behind"
+        );
+
+        db.conn()
+            .execute_batch("DROP TRIGGER fail_rate_limit;")
+            .unwrap();
+        let limited = db.record_rate_limit(&agent.id, until, 0).unwrap();
+        assert_eq!(limited.limited_until, Some(until));
+        let activity = db.list_activity(10).unwrap();
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].action, "agent.rate_limited");
+        assert_eq!(activity[0].actor, Actor::System);
+        assert_eq!(
+            activity[0].details,
+            json!({"runs_per_hour": 0, "limited_until": until})
+        );
     }
 
     #[test]
