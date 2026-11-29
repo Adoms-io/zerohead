@@ -1079,6 +1079,272 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     assert(JSON.stringify(usage) === JSON.stringify({ computers: 0, devices: 1 }), "the plan slot was not freed");
   });
 
+  // --- The real zerohead server, linked to this service --------------------------------
+  // `zerohead serve` with a fresh data directory, linked with `zerohead connect`, reached by the
+  // device library through the relay, refused locally, and unlinked with `zerohead disconnect`.
+  console.log("building zerohead (crates/cli)");
+  const zhArtifacts = await run("cargo", ["build", "-p", "zerohead", "--message-format=json"], {
+    cwd: repoRoot,
+    env: { CARGO_BUILD_JOBS: "4", ...process.env },
+  });
+  const zhBinary = zhArtifacts
+    .split("\n")
+    .filter((line) => line.startsWith("{"))
+    .map((line) => JSON.parse(line) as { target?: { name?: string; kind?: string[] }; executable?: string })
+    .find((message) => message.target?.name === "zerohead" && message.target.kind?.includes("bin") && message.executable)
+    ?.executable;
+  assert(zhBinary, "cargo did not report the zerohead executable");
+  const zhHome = path.join(tmp, "zerohead-home");
+  const zhPort = await freePort();
+  const zhEnv: NodeJS.ProcessEnv = { ...process.env, ZEROHEAD_COMPUTER_NAME: "interop zerohead" };
+  const zhArgs = (...rest: string[]) => ["--home", zhHome, "--port", String(zhPort), ...rest];
+  const zerohead = (...rest: string[]) => run(zhBinary, zhArgs(...rest), { cwd: tmp, env: zhEnv });
+
+  let serveLog = "";
+  const serve = spawn(zhBinary, zhArgs("serve", "--web-dir", path.join(tmp, "no-web-app"), "--tick-ms", "200"), {
+    cwd: tmp,
+    env: zhEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  serve.stdout.on("data", (chunk: Buffer) => (serveLog += chunk));
+  serve.stderr.on("data", (chunk: Buffer) => (serveLog += chunk));
+  const stopServe = async () => {
+    if (serve.exitCode === null && serve.signalCode === null) {
+      serve.kill("SIGINT");
+      await Promise.race([exited(serve), sleep(15_000)]);
+      serve.kill("SIGKILL");
+    }
+    await exited(serve);
+  };
+  cleanups.push(stopServe);
+  for (let attempt = 0; ; attempt++) {
+    assert(serve.exitCode === null, `zerohead serve exited early\n${serveLog}`);
+    assert(attempt < 240, `zerohead serve did not start\n${serveLog}`);
+    const up = await fetch(`http://127.0.0.1:${zhPort}/api/health`).then(
+      (response) => response.ok,
+      () => false,
+    );
+    if (up) break;
+    await sleep(250);
+  }
+  const relayConnections = () => computerRequests().filter((r) => r.path === "/v1/relay/computer").length;
+
+  await check("zerohead serve that was never linked contacts no service", async () => {
+    const before = computerRequests().length;
+    await sleep(2_000);
+    assert(computerRequests().length === before, "an unlinked server made a request to the service");
+    const status = await zerohead("connect", "status");
+    assert(status.includes("Connect: not linked"), `status said: ${status}`);
+  });
+
+  await check("zerohead connect refuses an address that is not https", async () => {
+    const refusal = await zerohead("connect", "--url", "http://connect.example").then(
+      () => null,
+      (err: Error) => err.message,
+    );
+    assert(refusal && refusal.includes("https"), `a plain http address was accepted: ${refusal}`);
+  });
+
+  await check("zerohead connect links the running server through the device-code flow", async () => {
+    const linking = spawn(zhBinary, zhArgs("connect", "--url", origin), {
+      cwd: tmp,
+      env: zhEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    cleanups.push(async () => {
+      linking.kill("SIGKILL");
+      await exited(linking);
+    });
+    let output = "";
+    let errors = "";
+    linking.stderr.on("data", (chunk: Buffer) => (errors += chunk));
+    const userCode = await within(
+      new Promise<string>((resolve) => {
+        linking.stdout.on("data", (chunk: Buffer) => {
+          output += chunk;
+          const found = /enter the code (\S+)/.exec(output);
+          if (found) resolve(found[1]!);
+        });
+      }),
+      30_000,
+      "zerohead connect to print a code",
+    );
+    assert(output.includes(`${origin}/device`), `zerohead connect printed ${output}`);
+    const approved = await approve(userCode);
+    assert(approved.status === 200, `approve answered ${approved.status}`);
+    await within(exited(linking), 30_000, "zerohead connect to finish");
+    assert(linking.exitCode === 0, `zerohead connect failed: ${output}${errors}`);
+    assert(/Linked to owner-/.test(output), `zerohead connect said: ${output}`);
+    for (let attempt = 0; ; attempt++) {
+      const status = await zerohead("connect", "status");
+      if (status.includes("Relay: online")) break;
+      assert(attempt < 100, `the server did not come online:\n${status}\n${serveLog.slice(-1500)}`);
+      await sleep(200);
+    }
+    const again = await zerohead("connect", "--url", origin);
+    assert(again.includes("Already linked"), `a second link said: ${again}`);
+  });
+
+  // The account's one device slot: free it, then register this stage's phone.
+  const leftovers = (await api(origin, "GET", "/v1/devices", { token })).body["devices"] as Json[];
+  for (const leftover of leftovers) {
+    await api(origin, "DELETE", `/v1/devices/${String(leftover["id"])}`, { token });
+  }
+  const zhPhone = new DeviceClient({
+    baseUrl: origin,
+    keyStore: new MemoryKeyStore(),
+    pins: new MemoryPinStore(),
+    sessionToken: token,
+    fetch: harnessFetch,
+    webSocket: nodeWebSocket(token),
+  });
+  const zhDevice = await zhPhone.register("zerohead phone");
+  const [zhComputer] = await zhPhone.listComputers();
+  assert(zhComputer && zhComputer.online, "the linked zerohead is not listed online");
+
+  /** zerohead's client protocol inside a channel: JSON, in pieces flagged 0x01 (more) and 0x00 (last). */
+  class ZeroheadApi {
+    private nextId = 0;
+    private readonly events: Json[] = [];
+    constructor(readonly channel: DeviceChannel) {}
+
+    async sendText(text: string): Promise<void> {
+      const bytes = utf8Encode(text);
+      const size = MAX_PLAINTEXT_BYTES - 1;
+      for (let offset = 0; offset === 0 || offset < bytes.length; offset += size) {
+        const piece = bytes.subarray(offset, offset + size);
+        const message = new Uint8Array(piece.length + 1);
+        message[0] = offset + size >= bytes.length ? 0x00 : 0x01;
+        message.set(piece, 1);
+        await this.channel.send(message);
+      }
+    }
+
+    async frame(): Promise<Json> {
+      const pieces: Uint8Array[] = [];
+      for (;;) {
+        const message = await within(this.channel.receive(), 15_000, "a message from zerohead");
+        pieces.push(message.subarray(1));
+        if (message[0] === 0x00) break;
+        assert(message[0] === 0x01, `unknown piece flag ${message[0]}`);
+      }
+      return JSON.parse(utf8Decode(Buffer.concat(pieces))) as Json;
+    }
+
+    async call(method: string, params: Json = {}): Promise<Json> {
+      const id = String(++this.nextId);
+      await this.sendText(JSON.stringify({ id, method, params }));
+      for (;;) {
+        const frame = await this.frame();
+        if ("event" in frame) {
+          this.events.push(frame);
+          continue;
+        }
+        assert(frame["id"] === id, `answer for ${String(frame["id"])}, expected ${id}`);
+        assert(frame["ok"] === true, `${method} failed: ${JSON.stringify(frame["error"])}`);
+        return frame["result"] as Json;
+      }
+    }
+
+    async event(name: string): Promise<Json> {
+      for (;;) {
+        const frame = this.events.shift() ?? (await this.frame());
+        if (frame["event"] === name) return frame;
+      }
+    }
+  }
+
+  const openZerohead = async () =>
+    new ZeroheadApi(await zhPhone.connect({ computerId: zhComputer.id, deviceId: zhDevice.id }));
+  let zh = await openZerohead();
+
+  await check("the device library calls zerohead's API through the relay and receives its events", async () => {
+    const listed = await zh.call("companies.list");
+    assert(Array.isArray(listed["companies"]) && listed["companies"].length === 0, "unexpected companies");
+    const companyName = secret("COMPANY");
+    const created = (await zh.call("companies.create", { name: companyName }))["company"] as Json;
+    assert(created["name"] === companyName, "the company has another name");
+    const createdEvent = await zh.event("company.created");
+    assert(((createdEvent["data"] as Json)["company"] as Json)["id"] === created["id"], "no company.created event");
+    await zh.call("events.subscribe", { company_id: created["id"] });
+    const projectName = secret("PROJECT");
+    await zh.call("projects.create", { company_id: created["id"], name: projectName, path: tmp });
+    const projectEvent = await zh.event("project.created");
+    assert(projectEvent["company_id"] === created["id"], "the project event is for another company");
+    const status = ((await zh.call("connect.status"))["status"] as Json)["devices"] as Json[];
+    const me = status.find((entry) => entry["connect_device_id"] === zhDevice.id);
+    assert(me && me["sessions"] === 1, `zerohead does not list this session: ${JSON.stringify(status)}`);
+    const devices = (await zh.call("devices.list"))["devices"] as Json[];
+    assert(
+      devices.some((entry) => entry["connect_device_id"] === zhDevice.id),
+      "the device is not in zerohead's device list",
+    );
+    for (const value of [companyName, projectName]) {
+      const where = appearsOnTheWire(value);
+      assert(where === null, `plaintext of a request, answer or event reached the service in ${where}`);
+    }
+  });
+
+  await check("zerohead's notification reaches the push service through Connect, encrypted", async () => {
+    const subscription = createECDH("prime256v1");
+    const p256dh = base64UrlEncode(subscription.generateKeys());
+    const auth = randomBytes(16);
+    const endpoint = `${pushOrigin}/push/${randomUUID()}`;
+    await zhPhone.setPushSubscription(zhDevice.id, endpoint);
+    await zh.call("push.subscribe", { subscription: { endpoint, keys: { p256dh, auth: base64UrlEncode(auth) } } });
+    const before = pushes.length;
+    await zh.call("push.test");
+    await within(
+      (async () => {
+        while (pushes.length === before) await sleep(50);
+      })(),
+      15_000,
+      "the push to arrive",
+    );
+    const delivered = pushes[pushes.length - 1]!;
+    assert(delivered.path === new URL(endpoint).pathname, "the push went to another endpoint");
+    const notice = JSON.parse(
+      ece.decrypt(delivered.body, { version: "aes128gcm", privateKey: subscription, authSecret: auth }).toString(),
+    ) as Json;
+    assert((notice["notification"] as Json)["body"] === "Push is working.", `push decrypted to ${JSON.stringify(notice)}`);
+    for (const value of ["Push is working.", p256dh, base64UrlEncode(auth)]) {
+      const where = appearsOnTheWire(value);
+      assert(where === null, `the service saw the notification or the subscription keys in ${where}`);
+    }
+  });
+
+  await check("a device refused on the computer is turned away, until it is allowed again", async () => {
+    await zerohead("connect", "refuse", zhDevice.id);
+    await expectClose(zh.channel, 4401, "the refused device's session");
+    const turnedAway = await zhPhone.connect({ computerId: zhComputer.id, deviceId: zhDevice.id });
+    await expectClose(turnedAway, 4401, "a new session of the refused device");
+    await zerohead("connect", "allow", zhDevice.id);
+    zh = await openZerohead();
+    await zh.call("companies.list");
+  });
+
+  await check("after zerohead disconnect the device can no longer reach the computer", async () => {
+    const said = await zerohead("disconnect");
+    assert(said.includes("removed this computer"), `disconnect said: ${said}`);
+    await expectClose(zh.channel, 4003, "the session of a disconnected computer");
+    const connectsAfter = relayConnections();
+    await sleep(3_000);
+    assert(relayConnections() === connectsAfter, "the disconnected server connected to the relay again");
+    assert((await zhPhone.listComputers()).length === 0, "the disconnected computer is still listed");
+    const pass = await zhPhone.fetchAccessPass(zhComputer.id, zhDevice.id).catch((err: unknown) => err);
+    assert(
+      pass instanceof DeviceRequestError && pass.status === 404,
+      `a pass was issued for a disconnected computer: ${String(pass)}`,
+    );
+    const status = await zerohead("connect", "status");
+    assert(status.includes("Connect: not linked"), `status said: ${status}`);
+  });
+
+  await check("zerohead serve stops cleanly", async () => {
+    await stopServe();
+    assert(serve.exitCode === 0, `zerohead serve exited with ${serve.exitCode} ${serve.signalCode}\n${serveLog.slice(-1500)}`);
+  });
+
   // --- Everything the service handled ---------------------------------------------
   await check("no plaintext of any request, answer, notice or push ever reached the service", async () => {
     assert(proxy.frames.length > 20 && secrets.length > 5, "too little was recorded to conclude anything");

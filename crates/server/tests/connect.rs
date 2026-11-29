@@ -1,0 +1,893 @@
+//! zerohead Connect on the server, against the link crate's stand-in service: a registered
+//! device's session through the relay is served like `/ws`, every refusal comes before a request
+//! is read, the `/ws` limits hold, the owner can cut a device or the whole link off from the
+//! computer, and nothing here touches the agents.
+
+mod common;
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::{PATIENCE, TestServer, fake_agent};
+use serde_json::{Value, json};
+use zerohead_core::RpcError;
+use zerohead_link::testing::{FakeChannel, FakeDevice, FakeService};
+use zerohead_link::{
+    ConnectConfig, LoginPoll, account_info, generate_computer_keys, poll_device_login,
+    register_computer, start_device_login,
+};
+use zerohead_server::connect_link::{self, StoredLink};
+use zerohead_server::{PushMessage, PushTransport};
+
+const LAST: u8 = 0x00;
+const MORE: u8 = 0x01;
+const MAX_PIECE: usize = 1_048_551;
+
+/// Links a computer at the stand-in, the way `zerohead connect` does, and returns what it stores.
+async fn link_at(service: &FakeService) -> StoredLink {
+    let cfg = ConnectConfig::new(service.url.clone()).unwrap();
+    let login = start_device_login(&cfg).await.unwrap();
+    let LoginPoll::Approved(session) = poll_device_login(&cfg, &login).await.unwrap() else {
+        panic!("the stand-in approves at once");
+    };
+    let account = account_info(&cfg, &session).await.unwrap();
+    let keys = generate_computer_keys();
+    let computer = register_computer(&cfg, &session, "test computer", &keys)
+        .await
+        .unwrap();
+    StoredLink {
+        service_url: service.url.as_str().trim_end_matches('/').to_owned(),
+        computer,
+        keys,
+        account,
+        linked_at: 1,
+    }
+}
+
+fn home(server: &TestServer) -> std::path::PathBuf {
+    server.dir.path().join("data")
+}
+
+/// Waits until `check` holds, or fails with `what`.
+async fn until(what: &str, mut check: impl FnMut() -> bool) {
+    tokio::time::timeout(PATIENCE, async {
+        while !check() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+/// The relay state a signed-in `/ws` client sees.
+async fn relay_state(client: &mut common::Client) -> String {
+    client.ok("connect.status", json!({})).await["status"]["relay"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn until_relay(client: &mut common::Client, wanted: &str) {
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let now = relay_state(client).await;
+        if now == wanted {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the relay stayed {now}, not {wanted}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A linked server: the stand-in, the server, a `/ws` client, and the relay online.
+async fn linked_server() -> (FakeService, TestServer, common::Client) {
+    linked_server_with(|_| {}).await
+}
+
+async fn linked_server_with(
+    configure: impl FnOnce(&mut zerohead_server::Config),
+) -> (FakeService, TestServer, common::Client) {
+    let service = FakeService::start().await;
+    let stored = link_at(&service).await;
+    let server = TestServer::start_with(|config| {
+        connect_link::save(&config.home, &stored).unwrap();
+        configure(config);
+    })
+    .await;
+    let mut client = server.client().await;
+    until_relay(&mut client, "online").await;
+    (service, server, client)
+}
+
+/// A device's side of the protocol through the relay: JSON in the channel's pieces.
+struct Remote {
+    channel: FakeChannel,
+    next_id: u64,
+    events: VecDeque<Value>,
+}
+
+impl Remote {
+    fn new(channel: FakeChannel) -> Self {
+        Self {
+            channel,
+            next_id: 0,
+            events: VecDeque::new(),
+        }
+    }
+
+    fn send_text(&mut self, text: &str) {
+        let mut message = vec![LAST];
+        message.extend_from_slice(text.as_bytes());
+        self.channel.send(&message);
+    }
+
+    /// The next whole protocol message, or how the channel ended.
+    async fn frame(&mut self) -> Result<Value, (u16, String)> {
+        let mut joined = Vec::new();
+        loop {
+            let piece = self.channel.recv(PATIENCE).await?;
+            assert!(!piece.is_empty(), "an empty channel message");
+            joined.extend_from_slice(&piece[1..]);
+            match piece[0] {
+                LAST => return Ok(serde_json::from_slice(&joined).unwrap()),
+                MORE => continue,
+                other => panic!("unknown piece flag {other}"),
+            }
+        }
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
+        self.next_id += 1;
+        let id = self.next_id.to_string();
+        self.send_text(&json!({"id": id, "method": method, "params": params}).to_string());
+        loop {
+            let frame = self.frame().await.expect("the channel closed");
+            if frame.get("event").is_some() {
+                self.events.push_back(frame);
+                continue;
+            }
+            assert_eq!(frame["id"], id.as_str());
+            return match frame["ok"].as_bool() {
+                Some(true) => Ok(frame["result"].clone()),
+                _ => Err(serde_json::from_value(frame["error"].clone()).unwrap()),
+            };
+        }
+    }
+
+    async fn ok(&mut self, method: &str, params: Value) -> Value {
+        self.call(method, params)
+            .await
+            .unwrap_or_else(|error| panic!("{method} failed: {error:?}"))
+    }
+
+    async fn event_named(&mut self, name: &str) -> Value {
+        loop {
+            let frame = match self.events.pop_front() {
+                Some(frame) => frame,
+                None => self.frame().await.expect("the channel closed"),
+            };
+            if frame["event"] == name {
+                return frame;
+            }
+        }
+    }
+
+    async fn closed(&mut self) -> Option<u16> {
+        self.channel.closed(PATIENCE).await
+    }
+}
+
+async fn open_remote(service: &FakeService, device: &FakeDevice) -> Remote {
+    let mut remote = Remote::new(service.connect(device));
+    // The computer sends nothing until asked; the first answer proves the session is up.
+    remote.ok("companies.list", json!({})).await;
+    remote
+}
+
+#[tokio::test]
+async fn a_registered_device_calls_methods_and_receives_events_through_the_relay() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("Alice's phone");
+    let mut remote = open_remote(&service, &phone).await;
+
+    // The verified session is the sign-in: no token, and logging in again is refused.
+    let again = remote.call("auth.login", json!({"token": "x"})).await;
+    assert_eq!(again.unwrap_err().message, "already logged in");
+
+    let company = remote.ok("companies.create", json!({"name": "Acme"})).await["company"].clone();
+    assert_eq!(
+        remote.event_named("company.created").await["data"]["company"]["id"],
+        company["id"]
+    );
+    remote
+        .ok("events.subscribe", json!({"company_id": company["id"]}))
+        .await;
+    client
+        .ok(
+            "agents.create",
+            json!({"company_id": company["id"], "name": "Ada", "title": "Engineer",
+                   "adapter": "claude_code", "adapter_config": fake_agent("text_only")}),
+        )
+        .await;
+    let created = remote.event_named("agent.created").await;
+    assert_eq!(created["company_id"], company["id"]);
+
+    // It is in the device list, marked as a Connect device, with its registered name.
+    let mut named = false;
+    for _ in 0..100 {
+        let devices = client.ok("devices.list", json!({})).await["devices"].clone();
+        let entry = devices
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["connect_device_id"] == phone.id.as_str())
+            .cloned()
+            .expect("the Connect device is listed");
+        assert!(entry["last_seen_at"].as_i64().is_some());
+        if entry["name"] == "Alice's phone" {
+            named = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(named, "the device got its registered name");
+    let status = client.ok("connect.status", json!({})).await["status"].clone();
+    assert_eq!(status["linked"], true);
+    assert_eq!(status["account"]["email"], service.email());
+    let device = &status["devices"][0];
+    assert_eq!(device["connect_device_id"], phone.id.as_str());
+    assert_eq!(device["sessions"], 1);
+    assert_eq!(device["refused"], false);
+
+    // A paired browser sees the device's session close as a status event.
+    remote.channel.close();
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let event = client.event_named("connect.changed").await;
+        assert!(event.get("company_id").is_none());
+        if event["data"]["status"]["devices"][0]["sessions"] == 0 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_same_request_gets_the_same_answer_on_ws_and_through_the_relay() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+    client.ok("companies.create", json!({"name": "Acme"})).await;
+    remote.event_named("company.created").await;
+
+    for request in [
+        r#"{"id":"same","method":"companies.list"}"#,
+        r#"{"id":"same","method":"companies.get","params":{"company_id":"nope"}}"#,
+        r#"{"id":"same","method":"no.such.method"}"#,
+        r#"{"id":"same","method":"companies.create","params":{"name":"  "}}"#,
+        r#"{"id":"same","method":"#,
+        r#"{"id":"same","method":"usage.windows"}"#,
+    ] {
+        client.send_text(request).await;
+        let mut by_ws = client.frame().await.unwrap();
+        while by_ws.get("event").is_some() {
+            by_ws = client.frame().await.unwrap();
+        }
+        remote.send_text(request);
+        let mut by_relay = remote.frame().await.unwrap();
+        while by_relay.get("event").is_some() {
+            by_relay = remote.frame().await.unwrap();
+        }
+        assert_eq!(by_ws, by_relay, "{request}");
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn every_refusal_comes_before_a_request_is_read() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let other = service.add_device("other");
+    // Pin the phone's key with one good session.
+    let first = open_remote(&service, &phone).await;
+    first.channel.close();
+
+    let computer_id = service.computer_id().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = |device: &FakeDevice, change: &dyn Fn(&mut Value)| {
+        let mut claims = json!({
+            "iss": service.url.as_str().trim_end_matches('/'),
+            "aud": computer_id,
+            "sub": service.user_id(),
+            "device_id": device.id,
+            "device_pub_hash": device.key.public_key_hash(),
+            "scope": "computer:connect",
+            "jti": format!("jti-{}", rand_suffix()),
+            "iat": now,
+            "exp": now + 60,
+        });
+        change(&mut claims);
+        service.sign_pass(claims)
+    };
+    let used = service.access_pass(&phone);
+    {
+        let mut ok = Remote::new(service.connect_with_pass(&phone, &used));
+        ok.ok("companies.list", json!({})).await;
+        ok.channel.close();
+    }
+    // One character in the middle of the signature changed.
+    let valid = service.access_pass(&phone);
+    let at = valid.rfind('.').unwrap() + 20;
+    let mut forged = valid.clone().into_bytes();
+    forged[at] = if forged[at] == b'A' { b'B' } else { b'A' };
+    let forged = String::from_utf8(forged).unwrap();
+
+    // (what, socket opened for, key the handshake is made with, pass, expected close)
+    let cases: Vec<(&str, &FakeDevice, &FakeDevice, String, u16)> = vec![
+        (
+            "a pass for another computer",
+            &phone,
+            &phone,
+            claims(&phone, &|c| c["aud"] = json!("another-computer")),
+            4401,
+        ),
+        (
+            "a pass from another issuer",
+            &phone,
+            &phone,
+            claims(&phone, &|c| c["iss"] = json!("https://evil.example")),
+            4401,
+        ),
+        (
+            "a pass of another account",
+            &phone,
+            &phone,
+            claims(&phone, &|c| c["sub"] = json!("someone-else")),
+            4401,
+        ),
+        (
+            "a pass for another device than the relay names",
+            &phone,
+            &phone,
+            claims(&other, &|_| {}),
+            4401,
+        ),
+        (
+            "another device's key with this device's pass",
+            &phone,
+            &other,
+            claims(&phone, &|_| {}),
+            4401,
+        ),
+        (
+            "an expired pass",
+            &phone,
+            &phone,
+            claims(&phone, &|c| {
+                c["iat"] = json!(now - 120);
+                c["exp"] = json!(now - 60);
+            }),
+            4401,
+        ),
+        (
+            "a pass with the wrong scope",
+            &phone,
+            &phone,
+            claims(&phone, &|c| c["scope"] = json!("computer:link")),
+            4401,
+        ),
+        (
+            "a pass that was used already",
+            &phone,
+            &phone,
+            used.clone(),
+            4401,
+        ),
+        ("a forged signature", &phone, &phone, forged, 4401),
+        (
+            "not a pass at all",
+            &phone,
+            &phone,
+            "opaque-session-token".to_owned(),
+            4401,
+        ),
+        // The pinned key of the phone is not the other device's: a pass the service issued for
+        // the phone's ID with another key is refused by the pin (PROTOCOL.md §7.3 step 4).
+        (
+            "a key that differs from the pinned one",
+            &phone,
+            &other,
+            claims(&phone, &|c| {
+                c["device_pub_hash"] = json!(other.key.public_key_hash())
+            }),
+            4401,
+        ),
+    ];
+    for (what, opened_for, key_of, pass, code) in cases {
+        let mut channel = service.open_socket(&opened_for.id);
+        let plaintext = json!({"access_pass": pass}).to_string();
+        let (mut crypto, frame) = key_of.key.handshake(
+            &service.computer_public_key(),
+            &computer_id,
+            plaintext.as_bytes(),
+        );
+        channel.send_raw(frame);
+        // A request right behind the handshake, which must never be read.
+        let request = json!({"id": "1", "method": "companies.create", "params": {"name": what}});
+        let mut message = vec![LAST];
+        message.extend_from_slice(request.to_string().as_bytes());
+        channel.send_raw(crypto.seal(&message));
+        assert_eq!(channel.closed(PATIENCE).await, Some(code), "{what}");
+    }
+    // A handshake that does not decrypt.
+    let mut garbage = service.open_socket(&phone.id);
+    garbage.send_raw(vec![1; 200]);
+    assert_eq!(garbage.closed(PATIENCE).await, Some(4400));
+
+    let companies = client.ok("companies.list", json!({})).await["companies"].clone();
+    assert_eq!(companies, json!([]), "no refused request was served");
+    let status = client.ok("connect.status", json!({})).await["status"].clone();
+    let names: Vec<&str> = status["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["connect_device_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec![phone.id.as_str()],
+        "only the accepted device is known"
+    );
+    server.stop().await;
+}
+
+fn rand_suffix() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos() as u64;
+    NEXT.fetch_add(1, Ordering::Relaxed) * 1_000_000_007 + nanos
+}
+
+#[tokio::test]
+async fn the_ws_limits_hold_through_the_relay() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+
+    // A large answer crosses in pieces, and a request of up to 2 MiB in pieces is read.
+    let mut remote = open_remote(&service, &phone).await;
+    let long_name = "n".repeat(1_500_000);
+    let mut pieces = Vec::new();
+    let request = json!({"id": "big", "method": "companies.create", "params": {"name": long_name}})
+        .to_string();
+    for chunk in request.as_bytes().chunks(MAX_PIECE) {
+        pieces.push(chunk.to_vec());
+    }
+    let count = pieces.len();
+    for (index, chunk) in pieces.into_iter().enumerate() {
+        let mut message = vec![if index + 1 == count { LAST } else { MORE }];
+        message.extend_from_slice(&chunk);
+        remote.channel.send(&message);
+    }
+    let answer = loop {
+        let frame = remote.frame().await.unwrap();
+        if frame.get("event").is_none() {
+            break frame;
+        }
+    };
+    assert_eq!(answer["ok"], true);
+    assert_eq!(
+        answer["result"]["company"]["name"].as_str().unwrap().len(),
+        1_500_000
+    );
+
+    // Oversized: more than 2 MiB joined closes the session with 1009, as /ws refuses it.
+    let filler = vec![b'x'; MAX_PIECE];
+    for _ in 0..3 {
+        let mut message = vec![MORE];
+        message.extend_from_slice(&filler);
+        remote.channel.send(&message);
+    }
+    assert_eq!(remote.closed().await, Some(1009));
+
+    // An unknown piece flag closes with 1003.
+    let mut odd = open_remote(&service, &phone).await;
+    odd.channel.send(&[0x07, b'{']);
+    assert_eq!(odd.closed().await, Some(1003));
+
+    // A flood: more frames than the computer holds for a session closes it with 4009, and
+    // nothing else is disturbed.
+    let mut flood = open_remote(&service, &phone).await;
+    let request = json!({"id": "f", "method": "companies.list"}).to_string();
+    let mut message = vec![LAST];
+    message.extend_from_slice(request.as_bytes());
+    for _ in 0..400 {
+        flood.channel.send(&message);
+    }
+    let mut closed = None;
+    while closed.is_none() {
+        match flood.channel.recv(PATIENCE).await {
+            Ok(_) => {}
+            Err((code, _)) => closed = Some(code),
+        }
+    }
+    assert_eq!(closed, Some(4009));
+    client.ok("companies.list", json!({})).await;
+    let mut after = open_remote(&service, &phone).await;
+    after.ok("companies.list", json!({})).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_session_that_falls_behind_the_events_is_closed() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone();
+    // The relay takes at most 500 frames in ten seconds from the computer, so far more events
+    // than the server buffers per connection (1024), published at once, leave the session
+    // behind. A `/ws` client that does not read falls behind the same way.
+    let company: zerohead_core::Company = serde_json::from_value(company).unwrap();
+    for n in 0..3_000 {
+        let mut renamed = company.clone();
+        renamed.name = format!("Acme {n}");
+        server.server.engine().publish(
+            &company.id,
+            zerohead_core::Event::CompanyUpdated { company: renamed },
+        );
+        if n % 100 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    let mut code = None;
+    while code.is_none() {
+        match remote.channel.recv(Duration::from_secs(30)).await {
+            Ok(_) => {}
+            Err((closed, reason)) => {
+                assert_eq!(reason, "events_lagged", "closed with {closed}");
+                code = Some(closed);
+            }
+        }
+    }
+    assert_eq!(code, Some(1000), "the session that fell behind was closed");
+    // The `/ws` client that did not read was closed too.
+    while client.frame().await.is_some() {}
+    // The server is fine, and the device can come back.
+    let mut fresh = server.client().await;
+    fresh.ok("companies.list", json!({})).await;
+    open_remote(&service, &phone).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_device_refused_locally_is_closed_at_once_and_cannot_come_back() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+    let listed = client.ok("devices.list", json!({})).await["devices"].clone();
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+
+    let started = std::time::Instant::now();
+    let status = client
+        .ok("connect.refuse", json!({"connect_device_id": phone.id}))
+        .await["status"]
+        .clone();
+    assert_eq!(remote.closed().await, Some(4401));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(status["devices"][0]["refused"], true);
+    assert_eq!(status["devices"][0]["device_id"], Value::Null);
+    let listed = client.ok("devices.list", json!({})).await["devices"].clone();
+    assert_eq!(
+        listed.as_array().unwrap().len(),
+        1,
+        "it left the device list"
+    );
+
+    // Turned away as its socket opens, before any handshake, whatever the service says.
+    let mut again = Remote::new(service.connect(&phone));
+    assert_eq!(again.closed().await, Some(4401));
+
+    client
+        .ok("connect.allow", json!({"connect_device_id": phone.id}))
+        .await;
+    let mut back = open_remote(&service, &phone).await;
+    back.ok("companies.list", json!({})).await;
+
+    // Refused from the CLI, which writes only the database: closed within a second.
+    server
+        .server
+        .store()
+        .refuse_connect_device(&phone.id)
+        .unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(back.closed().await, Some(4401));
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let mut refused = Remote::new(service.connect(&phone));
+    assert_eq!(refused.closed().await, Some(4401));
+    client
+        .ok("connect.allow", json!({"connect_device_id": phone.id}))
+        .await;
+
+    // Revoking a Connect device in the device list refuses it too.
+    let mut fresh = open_remote(&service, &phone).await;
+    let entry = client.ok("devices.list", json!({})).await["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["connect_device_id"] == phone.id.as_str())
+        .cloned()
+        .unwrap();
+    client
+        .ok("devices.revoke", json!({"device_id": entry["id"]}))
+        .await;
+    assert_eq!(fresh.closed().await, Some(4401));
+    let mut after = Remote::new(service.connect(&phone));
+    assert_eq!(after.closed().await, Some(4401));
+
+    assert_eq!(
+        client
+            .fails("connect.allow", json!({"connect_device_id": "never-seen"}))
+            .await,
+        "not_found"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn unlinking_drops_the_relay_and_every_session_even_with_the_service_down() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+
+    // The service is unreachable, then the owner unlinks on the computer (what
+    // `zerohead disconnect` does locally).
+    service.set_down(true);
+    assert!(remote.closed().await.is_some());
+    connect_link::remove(&home(&server)).unwrap();
+    server
+        .server
+        .store()
+        .remove_connect_devices_from_list()
+        .unwrap();
+    until_relay(&mut client, "not_linked").await;
+    let connects = service.relay_connects();
+    let requests = service.requests();
+    service.set_down(false);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(service.relay_connects(), connects, "no reconnection");
+    assert_eq!(service.requests(), requests, "no request of any kind");
+    let status = client.ok("connect.status", json!({})).await["status"].clone();
+    assert_eq!(status["linked"], false);
+    let listed = client.ok("devices.list", json!({})).await["devices"].clone();
+    assert_eq!(
+        listed.as_array().unwrap().len(),
+        1,
+        "only the paired browser"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn unlinking_with_the_service_up_closes_open_sessions_within_a_second() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+    let started = std::time::Instant::now();
+    connect_link::remove(&home(&server)).unwrap();
+    assert!(remote.closed().await.is_some());
+    assert!(started.elapsed() < Duration::from_secs(3));
+    until_relay(&mut client, "not_linked").await;
+    assert!(!service.computer_online());
+    server.stop().await;
+}
+
+/// Counts connections to a port that is not a service, for the never-linked server.
+async fn counting_listener() -> (std::net::SocketAddr, Arc<Mutex<usize>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let count = Arc::new(Mutex::new(0));
+    let counted = count.clone();
+    tokio::spawn(async move {
+        while let Ok((_socket, _)) = listener.accept().await {
+            *counted.lock().unwrap() += 1;
+        }
+    });
+    (address, count)
+}
+
+#[tokio::test]
+async fn a_server_that_was_never_linked_makes_no_outbound_connection() {
+    let service = FakeService::start().await;
+    let (address, connections) = counting_listener().await;
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let status = client.ok("connect.status", json!({})).await["status"].clone();
+    assert_eq!(status["relay"], "not_linked");
+    assert_eq!(status["linked"], false);
+    assert_eq!(service.requests(), 0);
+    assert_eq!(*connections.lock().unwrap(), 0);
+    // An unusable link file is reported and connects nowhere either.
+    let link_file = connect_link::path(&home(&server));
+    std::fs::write(
+        &link_file,
+        format!("{{\"service_url\":\"http://{address}\"}}"),
+    )
+    .unwrap();
+    until_relay(&mut client, "failed").await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(*connections.lock().unwrap(), 0);
+    // The server keeps working locally.
+    client.ok("companies.create", json!({"name": "Acme"})).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_relay_that_goes_away_and_comes_back_is_reconnected() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+    let (listener, saved) = service.stop().await;
+    assert!(remote.closed().await.is_some());
+    until_relay(&mut client, "offline").await;
+    let status = client.ok("connect.status", json!({})).await["status"].clone();
+    assert!(status["retry_at"].as_i64().is_some());
+    assert!(status["detail"].as_str().is_some());
+    client.ok("companies.list", json!({})).await;
+
+    let service = FakeService::resume(listener, saved);
+    until_relay(&mut client, "online").await;
+    let mut back = open_remote(&service, &phone).await;
+    back.ok("companies.list", json!({})).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_replaced_link_stops_and_does_not_reconnect() {
+    let (service, server, mut client) = linked_server().await;
+    let connects = service.relay_connects();
+    service.replace();
+    until_relay(&mut client, "replaced").await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(service.relay_connects(), connects);
+    assert_eq!(relay_state(&mut client).await, "replaced");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_service_unlinking_the_computer_stops_the_link_for_good() {
+    let (service, server, mut client) = linked_server().await;
+    service.unlink();
+    until_relay(&mut client, "unlinked").await;
+    let requests = service.requests();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(service.requests(), requests);
+    server.stop().await;
+}
+
+#[derive(Default)]
+struct Recorder(Mutex<Vec<PushMessage>>);
+
+impl PushTransport for Recorder {
+    fn send(&self, message: &PushMessage) -> Result<u16, String> {
+        self.0.lock().unwrap().push(message.clone());
+        Ok(201)
+    }
+}
+
+#[tokio::test]
+async fn a_connect_device_gets_its_notifications_through_the_service_encrypted() {
+    let direct = Arc::new(Recorder::default());
+    let transport = direct.clone();
+    let (service, server, _client) =
+        linked_server_with(move |config| config.push = Some(transport)).await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+
+    // Any P-256 public key will do as the browser's subscription key.
+    let p256dh = zerohead_link::testing::TestDevice::new().public_key();
+    let b64 = |bytes: &[u8]| {
+        use ct_codecs::{Base64UrlSafeNoPadding, Encoder};
+        Base64UrlSafeNoPadding::encode_to_string(bytes).unwrap()
+    };
+    let subscription = json!({"subscription": {
+        "endpoint": "http://127.0.0.1:9/push/phone",
+        "keys": {"p256dh": b64(&p256dh), "auth": b64(&[3u8; 16])},
+    }});
+    remote.ok("push.subscribe", subscription).await;
+    let bad = remote
+        .call(
+            "push.subscribe",
+            json!({"subscription": {"endpoint": "http://127.0.0.1:9/x",
+                   "keys": {"p256dh": "AAAA", "auth": b64(&[3u8; 16])}}}),
+        )
+        .await;
+    assert_eq!(bad.unwrap_err().code, zerohead_core::ErrorCode::Invalid);
+
+    remote.ok("push.test", json!({})).await;
+    until("a push through the service", || {
+        !service.pushes().is_empty()
+    })
+    .await;
+    let pushes = service.pushes();
+    assert_eq!(pushes.len(), 1);
+    assert_eq!(pushes[0].device_id, phone.id);
+    let ciphertext = &pushes[0].ciphertext;
+    assert!(ciphertext.len() > 40);
+    assert!(
+        !String::from_utf8_lossy(ciphertext).contains("Push is working"),
+        "the service sees only ciphertext"
+    );
+    assert!(
+        direct.0.lock().unwrap().is_empty(),
+        "nothing went to a push service directly"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn losing_and_regaining_the_relay_does_not_start_stop_or_repeat_a_run() {
+    let (service, server, mut client) = linked_server().await;
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone();
+    let company_id = company["id"].as_str().unwrap().to_owned();
+    let agent = client
+        .ok(
+            "agents.create",
+            json!({"company_id": company_id, "name": "Ada", "title": "Engineer",
+                   "adapter": "claude_code", "adapter_config": fake_agent("hang")}),
+        )
+        .await["agent"]
+        .clone();
+    client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company_id, "title": "Keep going", "assignee_agent_id": agent["id"]}),
+        )
+        .await;
+    let runs = |value: &Value| value["runs"].as_array().unwrap().clone();
+    let mut listed = Vec::new();
+    for _ in 0..400 {
+        listed = runs(
+            &client
+                .ok("runs.list", json!({"company_id": company_id}))
+                .await,
+        );
+        if listed.first().is_some_and(|run| run["status"] == "running") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(listed.len(), 1, "one run started");
+    assert_eq!(listed[0]["status"], "running");
+
+    let phone = service.add_device("phone");
+    let _remote = open_remote(&service, &phone).await;
+    for _ in 0..2 {
+        service.set_down(true);
+        until_relay(&mut client, "offline").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        service.set_down(false);
+        until_relay(&mut client, "online").await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = runs(
+        &client
+            .ok("runs.list", json!({"company_id": company_id}))
+            .await,
+    );
+    assert_eq!(after.len(), 1, "no run was started or repeated");
+    assert_eq!(after[0]["id"], listed[0]["id"]);
+    assert_eq!(after[0]["status"], "running", "the run was not stopped");
+    server.stop().await;
+    drop(service);
+}

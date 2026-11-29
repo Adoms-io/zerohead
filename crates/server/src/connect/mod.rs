@@ -150,6 +150,11 @@ impl Connect {
 
     /// Sends `connect.changed` and leaves the status for the CLI. On a blocking thread.
     fn publish_blocking(&self) {
+        self.record_blocking(true);
+    }
+
+    /// Leaves the status for the CLI, and sends `connect.changed` when `announce` is set.
+    fn record_blocking(&self, announce: bool) {
         match self.status() {
             Ok(status) => {
                 if let Ok(json) = serde_json::to_string(&status)
@@ -157,16 +162,22 @@ impl Connect {
                 {
                     tracing::warn!(%error, "could not record the Connect status");
                 }
-                // An error only means nobody is listening.
-                let _ = self.events.send(status);
+                if announce {
+                    // An error only means nobody is listening.
+                    let _ = self.events.send(status);
+                }
             }
             Err(error) => tracing::error!(%error, "could not read the Connect status"),
         }
     }
 
     async fn publish(self: &Arc<Self>) {
+        self.record(true).await;
+    }
+
+    async fn record(self: &Arc<Self>, announce: bool) {
         let connect = self.clone();
-        let _ = tokio::task::spawn_blocking(move || connect.publish_blocking()).await;
+        let _ = tokio::task::spawn_blocking(move || connect.record_blocking(announce)).await;
     }
 
     /// Closes every open session of a device with `code`.
@@ -258,7 +269,10 @@ pub(crate) async fn supervise(state: AppState) {
             _ = tick.tick() => {}
             () = state.shutdown.cancelled() => break,
         }
-        let mut changed = std::mem::take(&mut first);
+        // The first look only records the status for the CLI: an install that is not linked
+        // has nothing to announce.
+        let record = std::mem::take(&mut first);
+        let mut changed = false;
 
         let home = connect.home.clone();
         let loaded = tokio::task::spawn_blocking(move || stored::load(&home))
@@ -359,6 +373,8 @@ pub(crate) async fn supervise(state: AppState) {
 
         if changed {
             connect.publish().await;
+        } else if record {
+            connect.record(false).await;
         }
     }
     if let Some(current) = running {
