@@ -758,4 +758,72 @@ fn summary_for_matches_relevant_pages_on_multi_word_text() {
         )
         .unwrap();
     assert!(summary.contains("knowledge/billing.md"), "{summary}");
+    assert!(
+        !summary.contains("## Billing"),
+        "summary_for must not render page titles as markdown headings:\n{summary}"
+    );
+}
+
+#[test]
+fn changes_with_root_commit_cursor_returns_empty_not_error() {
+    let (dir, repo) = setup();
+    let root = String::from_utf8(
+        std::process::Command::new("git")
+            .args([
+                "-C",
+                dir.path().join("memory").to_str().unwrap(),
+                "rev-parse",
+                "HEAD",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    repo.write("knowledge/a.md", "# A\nbody", &ada(), "first")
+        .unwrap();
+
+    let before_root = repo.changes(10, Some(&root)).unwrap();
+    assert!(
+        before_root.is_empty(),
+        "root commit as before cursor must return an empty page: {before_root:?}"
+    );
+}
+
+#[test]
+fn git_write_error_does_not_include_absolute_repo_path() {
+    let (dir, repo) = setup();
+    let repo_str = repo.repo_path().to_string_lossy().into_owned();
+    let dir_str = dir.path().to_string_lossy().into_owned();
+    // Create `.git/index.lock` so `git add` fails inside `commit_paths` on every OS (including root).
+    let lock_file = repo.repo_path().join(".git/index.lock");
+    fs::write(&lock_file, "locked").unwrap();
+    let error = repo
+        .write("knowledge/fail.md", "# Fail\nbody", &ada(), "should fail")
+        .unwrap_err();
+    let _ = fs::remove_file(&lock_file);
+
+    assert!(matches!(error, MemoryError::Git(_)), "{error:?}");
+    let text = error.to_string();
+    assert!(
+        !text.contains(&repo_str) && !text.contains(&dir_str),
+        "error text must not contain absolute repo path: {text}"
+    );
+    assert!(
+        text.contains("index.lock"),
+        "underlying git detail should still be preserved for server logs: {text}"
+    );
+}
+
+#[test]
+fn open_with_missing_git_returns_git_unavailable() {
+    let dir = tempdir().unwrap();
+    let missing_git = dir.path().join("definitely-missing-git-binary");
+    let err = match MemoryRepo::open_with_git(dir.path(), &missing_git) {
+        Ok(_) => panic!("expected GitUnavailable"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, MemoryError::GitUnavailable), "{err:?}");
 }
