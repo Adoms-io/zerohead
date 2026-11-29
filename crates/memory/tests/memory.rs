@@ -7,6 +7,18 @@ fn setup() -> (tempfile::TempDir, MemoryRepo) {
     let repo = MemoryRepo::open(dir.path()).unwrap();
     (dir, repo)
 }
+/// `git` for the commands these tests run themselves. It carries its own author and committer,
+/// because a machine with no git identity configured (a CI runner) refuses to commit without one.
+fn git() -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid");
+    command
+}
+
 fn ada() -> Author {
     Author {
         name: "Ada".into(),
@@ -85,7 +97,7 @@ fn conflicting_undo_leaves_repository_clean() {
     );
     assert!(
         String::from_utf8(
-            std::process::Command::new("git")
+            git()
                 .args([
                     "-C",
                     d.path().join("memory").to_str().unwrap(),
@@ -193,7 +205,7 @@ fn propose_approve_and_reject() {
     assert_eq!(c.author_id, ada().id);
     assert!(c.message.contains("proposal"));
     assert!(
-        std::process::Command::new("git")
+        git()
             .args([
                 "-C",
                 d.path().join("memory").to_str().unwrap(),
@@ -417,7 +429,7 @@ fn critical_git_commands_ignore_repository_local_hooks_and_excludes() {
     let excludes = d.path().join("exclude");
     fs::write(&excludes, "*.md\n").unwrap();
     let configure = |key: &str, value: &str| {
-        std::process::Command::new("git")
+        git()
             .args(["-C", repo.to_str().unwrap(), "config", key, value])
             .status()
             .unwrap();
@@ -565,7 +577,7 @@ fn minor_author_and_message_nul_are_typed_errors_not_panics() {
 #[test]
 fn minor_root_commit_cannot_be_undone() {
     let (d, r) = setup();
-    let head = std::process::Command::new("git")
+    let head = git()
         .args([
             "-C",
             d.path().join("memory").to_str().unwrap(),
@@ -583,12 +595,7 @@ fn minor_merge_commit_cannot_be_undone() {
     let (d, r) = setup();
     let repo = d.path().join("memory");
     let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(args)
-            .output()
-            .unwrap();
+        let output = git().arg("-C").arg(&repo).args(args).output().unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -698,7 +705,7 @@ fn important_list_and_reindex_reject_symlinked_memory_root_without_changing_inde
 fn minor_undo_of_unrepresented_commit_is_change_not_found() {
     let (d, r) = setup();
     let repo = d.path().join("memory");
-    let output = std::process::Command::new("git")
+    let output = git()
         .args([
             "-C",
             repo.to_str().unwrap(),
@@ -715,7 +722,7 @@ fn minor_undo_of_unrepresented_commit_is_change_not_found() {
         String::from_utf8_lossy(&output.stderr)
     );
     let id = String::from_utf8(
-        std::process::Command::new("git")
+        git()
             .args(["-C", repo.to_str().unwrap(), "rev-parse", "HEAD"])
             .output()
             .unwrap()
@@ -768,7 +775,7 @@ fn summary_for_matches_relevant_pages_on_multi_word_text() {
 fn changes_with_root_commit_cursor_returns_empty_not_error() {
     let (dir, repo) = setup();
     let root = String::from_utf8(
-        std::process::Command::new("git")
+        git()
             .args([
                 "-C",
                 dir.path().join("memory").to_str().unwrap(),
