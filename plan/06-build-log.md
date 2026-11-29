@@ -14,7 +14,7 @@ Each layer is a branch with its own pull request, stacked on the one above it in
 | Company memory | `build/03-memory` | — | Storage reviewed and fixed over three rounds. Server wiring built, in review. Screens being built | Tests only so far, on Linux |
 | Budgets and approvals | `build/04-budgets-approvals` | — | Being built | — |
 | More agents | `build/05-agents` | — | Parts built, not integrated: the Cursor sidecar, and captured OpenCode and Pi output | The sidecar is not reviewed |
-| zerohead Connect | `build/06-connect` | — | Parts built, not integrated: the hosted service (`connect/`) and the computer's client (`crates/link`) | Each reviewed and fixed, against each other on loopback only. Never deployed |
+| zerohead Connect | `build/06-connect` | — | Parts built, not integrated: the hosted service (`connect/`) and the computer's client (`crates/link`) | Each reviewed and fixed on its own. The client was tested against a stand-in for the service, never against the service itself. Never deployed |
 | Connectors | `build/07-connectors` | — | Not started | — |
 
 How the work was done: each piece was written by one AI model and reviewed by a different one (Claude, GPT, Grok and Gemini were used), with the findings sent back for fixing and then re-checked. A piece got at most two fix rounds; after that the orchestrating agent checked the result itself instead of ordering a third review.
@@ -62,7 +62,7 @@ Things built against mocks, captured output or documentation only, because they 
 - **Codex agent.** The real run reached zerohead's tools, but Codex refused to call them without an approval nobody was there to give. A setting that pre-approves zerohead's own tools was added. It has never been tried: the Codex CLI's usage limit was reached first. Treat the Codex adapter as unproven until its smoke test passes.
 - **Windows and macOS.** The foundation is green in CI on both. Nothing has been run by hand on either, and no installer exists yet.
 - **The web app** has been driven in headless Chromium at 360×740 and 1280×800 against the real server and the fake agent. It has not been opened on a real phone, installed as an app, or tried in Safari or Firefox.
-- **zerohead Connect.** The service has run only under the local Cloudflare Workers test runtime. It has never been deployed, sign-in has never been used with a real account, and no push message has gone through a real push service. Its encryption has not had a security review.
+- **zerohead Connect.** The service has run only under the local Cloudflare Workers test runtime. It has never been deployed, sign-in has never been used with a real account, and no push message has gone through a real push service. The computer's client was tested against a stand-in for the service, written from the protocol document: the client and the service have never been run against each other. The encryption has not had a security review.
 - **Cursor sidecar.** Written against the SDK's published types. Never run against a Cursor account.
 - **OpenCode and Pi.** Their output has been captured for the parsers; the adapters are not written.
 
