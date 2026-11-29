@@ -12,21 +12,31 @@ export function parseUnifiedDiff(diff: string): ParsedDiffLine[] {
   if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
     rawLines.pop();
   }
+  let inHunk = false;
   return rawLines.map((line): ParsedDiffLine => {
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+      return { kind: "meta", text: line };
+    }
     if (line.startsWith("@@")) {
+      inHunk = true;
       return { kind: "hunk", text: line };
     }
-    if (
-      line.startsWith("diff --git ") ||
-      line.startsWith("index ") ||
-      line.startsWith("--- ") ||
-      line.startsWith("+++ ") ||
-      line.startsWith("new file mode ") ||
-      line.startsWith("deleted file mode ") ||
-      line.startsWith("rename from ") ||
-      line.startsWith("rename to ")
-    ) {
-      return { kind: "meta", text: line };
+    if (!inHunk) {
+      if (
+        line.startsWith("index ") ||
+        line.startsWith("--- ") ||
+        line.startsWith("+++ ") ||
+        line.startsWith("new file mode ") ||
+        line.startsWith("deleted file mode ") ||
+        line.startsWith("old mode ") ||
+        line.startsWith("new mode ") ||
+        line.startsWith("similarity index ") ||
+        line.startsWith("rename from ") ||
+        line.startsWith("rename to ")
+      ) {
+        return { kind: "meta", text: line };
+      }
     }
     if (line.startsWith("+")) {
       return { kind: "add", text: line };

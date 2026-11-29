@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { useNavigate } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { ArrowLeft, Eye, Pencil, Save } from "lucide-react";
 import { useWriteMemoryPage } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { useMemoryUnsavedGuard } from "../components/memory/MemoryLayout";
+import { isApiError } from "../api/types";
+import { useUnsavedGuard } from "../components/UnsavedGuard";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
 import {
   Button,
@@ -26,7 +27,7 @@ import {
 export function MemoryNewPage() {
   const navigate = useNavigate();
   const { activeCompanyId } = useApi();
-  const { setUnsavedGuard, confirmLeave } = useMemoryUnsavedGuard();
+  const { setUnsavedGuard } = useUnsavedGuard();
   const writePage = useWriteMemoryPage();
 
   const [folder, setFolder] = useState<string>("decisions");
@@ -35,6 +36,7 @@ export function MemoryNewPage() {
   const [note, setNote] = useState("");
   const [editorMode, setEditorMode] = useState<"write" | "preview">("write");
   const [error, setError] = useState<string | null>(null);
+  const [conflictPath, setConflictPath] = useState<string | null>(null);
 
   const isDirty =
     fileName.trim().length > 0 ||
@@ -43,14 +45,7 @@ export function MemoryNewPage() {
 
   useEffect(() => {
     setUnsavedGuard(isDirty);
-    if (!isDirty) return;
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-      e.returnValue = "";
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
     return () => {
-      window.removeEventListener("beforeunload", onBeforeUnload);
       setUnsavedGuard(false);
     };
   }, [isDirty, setUnsavedGuard]);
@@ -59,46 +54,49 @@ export function MemoryNewPage() {
     ? normalizeNewMemoryPath(folder, fileName)
     : null;
 
-  function handleBack() {
-    confirmLeave(() => {
-      void navigate("/memory");
-    });
-  }
-
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (!activeCompanyId) return;
     const check = normalizeNewMemoryPath(folder, fileName);
     if (check.error || !check.path) {
       setError(check.error ?? "Invalid file name.");
+      setConflictPath(null);
       return;
     }
     setError(null);
+    setConflictPath(null);
     try {
       await writePage.mutateAsync({
         company_id: activeCompanyId,
         path: check.path,
         content,
+        base_revision: "absent",
         ...(note.trim() ? { message: note.trim() } : {}),
       });
       setUnsavedGuard(false);
       void navigate(memoryPageHref(check.path));
     } catch (err) {
-      setError(formatErrorMessage(err, "Could not create page."));
+      if (isApiError(err) && err.code === "conflict") {
+        setConflictPath(check.path);
+        setError(
+          `A page already exists at ${check.path}. Choose a different file name, or open the existing page to edit it.`,
+        );
+      } else {
+        setError(formatErrorMessage(err, "Could not create page."));
+      }
     }
   }
 
   return (
     <div className="space-y-4">
       <div>
-        <button
-          type="button"
-          onClick={handleBack}
-          className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-1 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+        <Link
+          to="/memory"
+          className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-1 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
           Pages
-        </button>
+        </Link>
       </div>
 
       <PageHeader
@@ -113,7 +111,10 @@ export function MemoryNewPage() {
               <Select
                 id="memory-new-folder"
                 value={folder}
-                onChange={(e) => setFolder(e.target.value)}
+                onChange={(e) => {
+                  setFolder(e.target.value);
+                  setConflictPath(null);
+                }}
                 disabled={writePage.isPending}
               >
                 {WRITABLE_MEMORY_FOLDERS.map((item) => (
@@ -138,7 +139,10 @@ export function MemoryNewPage() {
                 placeholder="stack-choices.md"
                 className="font-mono"
                 value={fileName}
-                onChange={(e) => setFileName(e.target.value)}
+                onChange={(e) => {
+                  setFileName(e.target.value);
+                  setConflictPath(null);
+                }}
                 disabled={writePage.isPending}
                 autoFocus
               />
@@ -222,13 +226,27 @@ export function MemoryNewPage() {
             />
           </Field>
 
-          {error ? <InlineAlert>{error}</InlineAlert> : null}
+          {error ? (
+            <InlineAlert>
+              <div className="space-y-1.5">
+                <p>{error}</p>
+                {conflictPath ? (
+                  <Link
+                    to={memoryPageHref(conflictPath)}
+                    className="inline-block font-medium underline underline-offset-2"
+                  >
+                    Open {conflictPath}
+                  </Link>
+                ) : null}
+              </div>
+            </InlineAlert>
+          ) : null}
 
           <div className="flex flex-wrap justify-end gap-2 pt-1">
             <Button
               variant="ghost"
               disabled={writePage.isPending}
-              onClick={handleBack}
+              onClick={() => void navigate("/memory")}
             >
               Cancel
             </Button>

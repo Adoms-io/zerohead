@@ -529,18 +529,29 @@ export function useMemorySearch(
   });
 }
 
-export function useMemoryChanges(companyId: CompanyId | null, limit = 50) {
+export function useMemoryChanges(
+  companyId: CompanyId | null,
+  options?: number | { limit?: number; path?: string | null },
+) {
   const { client } = useApi();
   const connected = useIsConnected();
+  const limit =
+    typeof options === "number" ? options : (options?.limit ?? 50);
+  const path =
+    typeof options === "object" && options !== null
+      ? (options.path?.trim() || null)
+      : null;
+
   return useInfiniteQuery<MemoryChangesResult>({
     queryKey: companyId
-      ? queryKeys.memoryChanges(companyId, limit)
+      ? queryKeys.memoryChanges(companyId, limit, path)
       : ["memory-changes", "none"],
     initialPageParam: undefined as string | undefined,
     queryFn: async ({ pageParam }) =>
       client.rpc("memory.changes", {
         company_id: companyId!,
         limit,
+        ...(path ? { path } : {}),
         ...(typeof pageParam === "string" ? { before: pageParam } : {}),
       }),
     getNextPageParam: (lastPage) => lastPage.next_before ?? undefined,
@@ -590,8 +601,8 @@ export function useWriteMemoryPage() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (params: MemoryWriteParams) =>
-      (await client.rpc("memory.write", params)).change,
-    onSuccess: (_change, params) => {
+      client.rpc("memory.write", params),
+    onSuccess: (result, params) => {
       const heading = params.content
         .split(/\r?\n/)
         .find((line) => line.startsWith("# ") && line.slice(2).trim().length > 0);
@@ -601,19 +612,30 @@ export function useWriteMemoryPage() {
           .pop()
           ?.replace(/\.md$/i, "") || params.path;
       const derivedTitle = heading ? heading.slice(2).trim() : fallbackTitle;
-      queryClient.setQueryData<MemoryPage>(
-        queryKeys.memoryPage(params.company_id, params.path),
-        {
-          path: params.path,
-          title: derivedTitle,
-          content: params.content,
-        },
-      );
+      const pageKey = queryKeys.memoryPage(params.company_id, params.path);
+      queryClient.setQueryData<MemoryPage>(pageKey, (prev) => ({
+        path: params.path,
+        title: derivedTitle,
+        content: params.content,
+        revision: result.revision,
+        changed_at: result.change.changed
+          ? result.change.changed_at
+          : (prev?.changed_at ?? result.change.changed_at),
+        changed_by: result.change.changed
+          ? {
+              id: result.change.author_id,
+              name: result.change.author_name,
+            }
+          : (prev?.changed_by ?? {
+              id: result.change.author_id,
+              name: result.change.author_name,
+            }),
+      }));
       void queryClient.invalidateQueries({
         queryKey: queryKeys.memoryPagesAll(params.company_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryPage(params.company_id, params.path),
+        queryKey: pageKey,
       });
       void queryClient.invalidateQueries({
         queryKey: queryKeys.memoryChangesAll(params.company_id),

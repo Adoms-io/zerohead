@@ -419,5 +419,85 @@ describe("applyEventToQueryCache", () => {
     );
     expect(loadedProposals).toHaveLength(1);
     expect(loadedProposals?.[0]?.id).toBe(proposal1.id);
+
+    // memory.proposal_resolved removes the settled proposal from loaded cache
+    applyEventToQueryCache(qc, {
+      company_id: "c1",
+      seq: 7,
+      event: "memory.proposal_resolved",
+      data: { proposal_id: proposal1.id, resolution: "rejected" },
+    });
+    expect(qc.getQueryData<MemoryProposal[]>(queryKeys.memoryProposals("c1"))).toEqual(
+      [],
+    );
+  });
+
+  it("handles memory.proposal_resolved on unloaded cache and respects path filters on memory.changed", () => {
+    const qc = new QueryClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+
+    // Unloaded proposals cache is invalidated, not seeded
+    applyEventToQueryCache(qc, {
+      company_id: "c1",
+      seq: 1,
+      event: "memory.proposal_resolved",
+      data: { proposal_id: "proposal-1-1", resolution: "approved" },
+    });
+    expect(qc.getQueryData(queryKeys.memoryProposals("c1"))).toBeUndefined();
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: queryKeys.memoryProposals("c1"),
+    });
+
+    // Path-filtered feed only accepts changes touching its path
+    const filteredKey = queryKeys.memoryChanges("c1", 50, "decisions/arch.md");
+    qc.setQueryData<InfiniteData<MemoryChangesResult, string | undefined>>(
+      filteredKey,
+      { pages: [{ changes: [], next_before: null }], pageParams: [undefined] },
+    );
+
+    const unrelated: MemoryChange = {
+      id: "aaa1111111111111111111111111111111111111",
+      author_name: "Ada",
+      author_id: "agent:agent-1",
+      message: "Unrelated change",
+      changed_at: 1000,
+      paths: [{ path: "knowledge/other.md", action: "added" }],
+      changed: true,
+    };
+    const matching: MemoryChange = {
+      id: "bbb2222222222222222222222222222222222222",
+      author_name: "user",
+      author_id: "user",
+      message: "Matching change",
+      changed_at: 2000,
+      paths: [{ path: "decisions/arch.md", action: "modified" }],
+      changed: true,
+    };
+
+    applyEventToQueryCache(qc, {
+      company_id: "c1",
+      seq: 2,
+      event: "memory.changed",
+      data: { change: unrelated },
+    });
+    expect(
+      qc.getQueryData<InfiniteData<MemoryChangesResult, string | undefined>>(
+        filteredKey,
+      )?.pages[0]?.changes,
+    ).toEqual([]);
+
+    applyEventToQueryCache(qc, {
+      company_id: "c1",
+      seq: 3,
+      event: "memory.changed",
+      data: { change: matching },
+    });
+    expect(
+      qc
+        .getQueryData<InfiniteData<MemoryChangesResult, string | undefined>>(
+          filteredKey,
+        )
+        ?.pages[0]?.changes.map((c) => c.id),
+    ).toEqual([matching.id]);
   });
 });

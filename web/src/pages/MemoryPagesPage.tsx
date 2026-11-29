@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { Link } from "react-router";
 import { BookOpen, ChevronRight, FileText, Folder, Plus } from "lucide-react";
-import { useMemoryChanges, useMemoryPages } from "../api/hooks";
+import { useAgents, useMemoryPages } from "../api/hooks";
 import { useApi } from "../api/provider";
 import {
   Button,
@@ -15,7 +15,7 @@ import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import {
   MEMORY_FOLDERS,
-  buildLastChangeByPath,
+  formatMemoryAuthor,
   groupMemoryPagesByFolder,
   memoryPageHref,
 } from "../lib/memory";
@@ -27,16 +27,12 @@ const FOLDER_META = new Map<string, { title: string; description: string }>(
 export function MemoryPagesPage() {
   const { activeCompanyId, connection, reconnectNow } = useApi();
   const pagesQuery = useMemoryPages(activeCompanyId);
-  const changesQuery = useMemoryChanges(activeCompanyId);
+  const agentsQuery = useAgents(activeCompanyId);
 
   const pages = pagesQuery.data ?? [];
-  const allChanges = useMemo(
-    () => (changesQuery.data?.pages ?? []).flatMap((p) => p.changes),
-    [changesQuery.data],
-  );
-  const lastChangeByPath = useMemo(
-    () => buildLastChangeByPath(allChanges),
-    [allChanges],
+  const agentsById = useMemo(
+    () => new Map((agentsQuery.data ?? []).map((a) => [a.id, a])),
+    [agentsQuery.data],
   );
   const groups = useMemo(() => groupMemoryPagesByFolder(pages), [pages]);
 
@@ -127,7 +123,14 @@ export function MemoryPagesPage() {
 
                 <ul className="divide-y divide-[var(--border)] overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
                   {group.pages.map((page) => {
-                    const lastChange = lastChangeByPath.get(page.path);
+                    const author = page.changed_by
+                      ? formatMemoryAuthor(
+                          page.changed_by.id,
+                          page.changed_by.name,
+                          agentsById,
+                        )
+                      : null;
+                    const changedAt = page.changed_at ?? null;
                     return (
                       <li key={page.path}>
                         <Link
@@ -150,14 +153,25 @@ export function MemoryPagesPage() {
                           </div>
 
                           <div className="flex shrink-0 items-center gap-2">
-                            {lastChange ? (
-                              <time
-                                dateTime={new Date(lastChange.changed_at).toISOString()}
-                                title={formatTimestamp(lastChange.changed_at)}
-                                className="text-xs text-[var(--text-muted)] tabular-nums"
-                              >
-                                {formatRelativeTime(lastChange.changed_at)}
-                              </time>
+                            {changedAt !== null ? (
+                              <span className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
+                                {author ? (
+                                  <span className="hidden max-w-[120px] truncate sm:inline">
+                                    {author} ·
+                                  </span>
+                                ) : null}
+                                <time
+                                  dateTime={new Date(changedAt).toISOString()}
+                                  title={
+                                    author
+                                      ? `${author} · ${formatTimestamp(changedAt)}`
+                                      : formatTimestamp(changedAt)
+                                  }
+                                  className="tabular-nums"
+                                >
+                                  {formatRelativeTime(changedAt)}
+                                </time>
+                              </span>
                             ) : null}
                             <ChevronRight
                               className="h-4 w-4 text-[var(--text-muted)]"

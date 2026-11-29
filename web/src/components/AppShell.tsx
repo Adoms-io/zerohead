@@ -24,6 +24,7 @@ import {
 } from "../lib/pwa";
 import { ConnectionPill } from "./Badges";
 import { CompanySwitcher } from "./CompanySwitcher";
+import { UnsavedGuardProvider } from "./UnsavedGuard";
 import { Button } from "./ui";
 
 const NAV_ITEMS = [
@@ -62,6 +63,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
           : "Disconnected from the zerohead server. Cached data may be out of date.";
 
   return (
+    <UnsavedGuardProvider>
     <div className="flex min-h-dvh flex-col bg-[var(--bg)] md:flex-row">
       {/* Desktop sidebar */}
       <aside className="hidden md:sticky md:top-0 md:flex md:h-dvh md:w-60 md:shrink-0 md:flex-col md:border-r md:border-[var(--border)] md:bg-[var(--surface)]">
@@ -254,5 +256,6 @@ export function AppShell({ companies }: { companies: Company[] }) {
         ))}
       </nav>
     </div>
+    </UnsavedGuardProvider>
   );
 }

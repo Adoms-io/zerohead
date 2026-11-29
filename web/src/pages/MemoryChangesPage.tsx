@@ -219,7 +219,7 @@ export function MemoryChangesPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const pathFilter = searchParams.get("path")?.trim() || null;
 
-  const changesQuery = useMemoryChanges(activeCompanyId);
+  const changesQuery = useMemoryChanges(activeCompanyId, { path: pathFilter });
   const agentsQuery = useAgents(activeCompanyId);
   const undoChange = useUndoMemoryChange();
 
@@ -233,7 +233,7 @@ export function MemoryChangesPage() {
     [agentsQuery.data],
   );
 
-  const allChanges = useMemo(() => {
+  const visibleChanges = useMemo(() => {
     const pages = changesQuery.data?.pages ?? [];
     const seen = new Set<string>();
     const list: MemoryChange[] = [];
@@ -247,13 +247,6 @@ export function MemoryChangesPage() {
     }
     return list;
   }, [changesQuery.data]);
-
-  const visibleChanges = useMemo(() => {
-    if (!pathFilter) return allChanges;
-    return allChanges.filter((change) =>
-      change.paths.some((p) => p.path === pathFilter),
-    );
-  }, [allChanges, pathFilter]);
 
   const isOfflineUnloaded =
     changesQuery.data === undefined &&
@@ -292,7 +285,7 @@ export function MemoryChangesPage() {
       {pathFilter ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-xs">
           <div className="min-w-0 text-[var(--text-secondary)]">
-            Showing loaded changes touching{" "}
+            Showing changes touching{" "}
             <Link
               to={memoryPageHref(pathFilter)}
               className="font-mono font-medium text-[var(--accent-text)] hover:underline break-all"
@@ -333,22 +326,23 @@ export function MemoryChangesPage() {
       ) : visibleChanges.length === 0 ? (
         <EmptyState
           icon={<History className="h-5 w-5" aria-hidden="true" />}
-          title={pathFilter ? "No loaded changes for this page" : "No changes yet"}
+          title={pathFilter ? "No changes for this page" : "No changes yet"}
           description={
             pathFilter
-              ? changesQuery.hasNextPage
-                ? "Load older changes to look further back in history, or clear the page filter."
-                : "No changes touching this page were found in history."
+              ? "No changes touching this page were found in history."
               : "Every page edit, agent note and automatic handoff will appear here."
           }
           action={
-            pathFilter && changesQuery.hasNextPage ? (
+            pathFilter ? (
               <Button
                 variant="secondary"
-                disabled={changesQuery.isFetchingNextPage}
-                onClick={() => void changesQuery.fetchNextPage()}
+                onClick={() => {
+                  const next = new URLSearchParams(searchParams);
+                  next.delete("path");
+                  setSearchParams(next);
+                }}
               >
-                {changesQuery.isFetchingNextPage ? "Loading older…" : "Load older"}
+                Show all changes
               </Button>
             ) : (
               <Link to="/memory/new">

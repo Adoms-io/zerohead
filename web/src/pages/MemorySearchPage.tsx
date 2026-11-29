@@ -127,9 +127,9 @@ export function MemorySearchPage() {
                     <p className="truncate pl-6 font-mono text-xs text-[var(--text-muted)]">
                       {hit.path}
                     </p>
-                    {hit.snippet ? (
+                    {hit.snippet.length > 0 ? (
                       <div className="pl-6 pt-0.5">
-                        <SearchSnippet snippet={hit.snippet} query={debouncedQuery} />
+                        <SearchSnippet parts={hit.snippet} />
                       </div>
                     ) : null}
                   </div>
