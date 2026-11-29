@@ -288,6 +288,11 @@ struct Inner {
     pushes: Mutex<Vec<RecordedPush>>,
     /// When each message from the computer's relay socket arrived, to check its rate.
     computer_frames: Mutex<Vec<std::time::Instant>>,
+    /// For each closed device socket, how many messages the computer had written before its
+    /// `CLOSE`.
+    close_positions: Mutex<HashMap<u32, usize>>,
+    /// Milliseconds the relay waits after reading each message from the computer.
+    read_delay_ms: AtomicUsize,
     sign_outs: AtomicUsize,
     fail_register: AtomicBool,
 }
@@ -340,6 +345,8 @@ impl FakeService {
             channels: Mutex::new(HashMap::new()),
             pushes: Mutex::new(Vec::new()),
             computer_frames: Mutex::new(Vec::new()),
+            close_positions: Mutex::new(HashMap::new()),
+            read_delay_ms: AtomicUsize::new(0),
             sign_outs: AtomicUsize::new(0),
             fail_register: AtomicBool::new(false),
         });
@@ -445,6 +452,28 @@ impl FakeService {
             most = most.max(end - start + 1);
         }
         most
+    }
+
+    /// Makes the relay read the computer's socket slowly, so the computer's writes back up.
+    pub fn set_read_delay(&self, delay: Duration) {
+        self.inner
+            .read_delay_ms
+            .store(delay.as_millis() as usize, Ordering::SeqCst);
+    }
+
+    /// Messages the computer has written to its relay socket so far.
+    pub fn computer_frame_count(&self) -> usize {
+        self.inner.computer_frames.lock().unwrap().len()
+    }
+
+    /// How many messages the computer had written when it closed device socket `conn_id`.
+    pub fn frames_before_close(&self, conn_id: u32) -> Option<usize> {
+        self.inner
+            .close_positions
+            .lock()
+            .unwrap()
+            .get(&conn_id)
+            .copied()
     }
 
     pub fn relay_connects(&self) -> usize {
@@ -915,11 +944,15 @@ async fn relay_socket(inner: Arc<Inner>, socket: WebSocket) {
         }
     });
     while let Some(Ok(message)) = stream.next().await {
-        inner
-            .computer_frames
-            .lock()
-            .unwrap()
-            .push(std::time::Instant::now());
+        let position = {
+            let mut frames = inner.computer_frames.lock().unwrap();
+            frames.push(std::time::Instant::now());
+            frames.len()
+        };
+        let delay = inner.read_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+        }
         let Message::Binary(bytes) = message else {
             if let Message::Close(_) = message {
                 break;
@@ -936,6 +969,11 @@ async fn relay_socket(inner: Arc<Inner>, socket: WebSocket) {
                 let _ = channel.send(FakeEvent::Data(frame.payload));
             }
             FrameType::Close => {
+                inner
+                    .close_positions
+                    .lock()
+                    .unwrap()
+                    .insert(frame.conn_id, position);
                 let close = CloseFrame::decode(&frame.payload).unwrap_or(CloseFrame {
                     code: 1000,
                     reason: String::new(),

@@ -264,3 +264,42 @@ async fn sockets_opened_quickly_by_a_refused_device_never_push_the_computer_past
     );
     link.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbound_frames_are_read_while_the_data_queue_is_full() {
+    let (service, _, _, link, mut sessions, pins) = start().await;
+    let busy = service.add_device("busy");
+    let mut channel = service.connect(&busy);
+    let session = sessions.recv().await.unwrap();
+    // Large frames and a relay that reads slowly keep the computer's data queue full.
+    service.set_read_delay(Duration::from_millis(2));
+    let sender = session.outgoing.clone();
+    let writer = tokio::spawn(async move {
+        for _ in 0..450u32 {
+            if sender.send(vec![7u8; 64 * 1024]).await.is_err() {
+                return;
+            }
+        }
+    });
+    for _ in 0..20 {
+        channel.recv(PATIENCE).await.expect("data is flowing");
+    }
+    // A refused device's socket opens while the queue is full of data; the computer reads its
+    // `OPEN` and closes it without waiting for the queue to drain.
+    let refused = service.add_device("refused");
+    pins.refused.lock().unwrap().insert(refused.id.clone());
+    let before = service.computer_frame_count();
+    let mut turned_away = service.open_socket(&refused.id);
+    assert_eq!(turned_away.closed(PATIENCE).await, Some(4401));
+    let at = service.frames_before_close(turned_away.conn_id).unwrap();
+    assert!(
+        // Measured: 3 with a fair `select!`, 61 when data had priority over inbound frames.
+        at - before < 30,
+        "the OPEN waited behind {} data frames",
+        at - before
+    );
+    service.set_read_delay(Duration::ZERO);
+    writer.await.unwrap();
+    drop(session);
+    link.shutdown().await;
+}

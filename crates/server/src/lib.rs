@@ -238,6 +238,13 @@ impl Server {
         &self.state.engine
     }
 
+    /// Sends `count` `connect.changed` events at once, more than a connection can hold, to test
+    /// that falling behind them does not close it.
+    #[doc(hidden)]
+    pub fn flood_connect_status_for_tests(&self, count: usize) {
+        self.state.connect.flood_status_for_tests(count);
+    }
+
     /// How often the server has read the Connect refusals (for tests: none while not linked).
     #[doc(hidden)]
     pub fn connect_refusal_reads(&self) -> usize {

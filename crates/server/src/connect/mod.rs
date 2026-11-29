@@ -38,7 +38,10 @@ use crate::rpc::{Failure, Outcome};
 const RECONCILE_EVERY: Duration = Duration::from_millis(500);
 /// Status changes closer together than this make one `connect.changed` and one write.
 const PUBLISH_DEBOUNCE: Duration = Duration::from_millis(200);
-/// How long a refusal waits for its sessions' closes to be written before it answers.
+/// How long a refusal waits for its sessions' closes before it answers anyway. A socket task in
+/// the middle of a write the network is not taking (up to the link's 30-second write limit) has
+/// not read the close yet; the frame it is writing may still go out after the answer, nothing
+/// after it does.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// The setting naming the computer the Connect entries in the device list belong to.
 const ENTRIES_SETTING: &str = "connect_entries_for";
@@ -106,6 +109,16 @@ impl Connect {
             }),
             dirty: Notify::new(),
             refusal_reads: AtomicUsize::new(0),
+        }
+    }
+
+    /// Sends `count` copies of the current status at once, without yielding (for the test that
+    /// a connection falling behind these events stays open). On a blocking thread.
+    pub(crate) fn flood_status_for_tests(&self, count: usize) {
+        if let Ok(status) = self.status() {
+            for _ in 0..count {
+                let _ = self.events.send(status.clone());
+            }
         }
     }
 
@@ -307,6 +320,19 @@ pub(crate) async fn supervise(state: AppState) {
             )),
             Err(error) => Some(format!("error|{error}")),
         };
+        // Started with nothing linked: the install may have been unlinked while the server was
+        // stopped, so the Connect entries left from that link go now. One read of a setting
+        // when there is nothing to do.
+        if record && next.is_none() {
+            let store = connect.store.clone();
+            if let Ok(Ok(removed)) =
+                tokio::task::spawn_blocking(move || keep_entries_for(&store, None)).await
+            {
+                for device in removed {
+                    let _ = state.revoked.send(device);
+                }
+            }
+        }
         if next != identity {
             identity = next;
             changed = true;
@@ -447,6 +473,10 @@ fn keep_entries_for(
 ) -> zerohead_store::Result<Vec<DeviceId>> {
     let owner = store.get_setting(ENTRIES_SETTING)?;
     if owner.as_deref() == computer_id && computer_id.is_some() {
+        return Ok(Vec::new());
+    }
+    // Nothing linked, and no entries were ever made for a link: nothing to remove or write.
+    if computer_id.is_none() && owner.as_deref().unwrap_or("").is_empty() {
         return Ok(Vec::new());
     }
     let removed = store.remove_connect_devices_from_list()?;
@@ -643,7 +673,7 @@ fn refuse_blocking(state: &AppState, connect_device_id: &str) -> Outcome<()> {
     let closing = state
         .connect
         .close_sessions_of(connect_device_id, 4401, "unauthorized");
-    // Answer only once nothing more can reach the device's sessions.
+    // Answer once the sessions are closed (nothing more can reach them), or after one second.
     if !closing.is_empty()
         && let Ok(runtime) = tokio::runtime::Handle::try_current()
     {

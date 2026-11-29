@@ -42,9 +42,12 @@ pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// (PROTOCOL.md §6.5). The link sends at most this many data frames per window and holds the rest, so
 /// a busy session waits (and its application sees the backpressure) instead of every device
 /// being dropped.
-/// The relay counts 10 seconds at arrival; the link counts 11 at sending, so frames that bunch
-/// up in transit cannot add up to more than the limit in any 10 seconds the relay sees.
-pub(crate) const OUTBOUND_WINDOW: Duration = Duration::from_secs(11);
+/// The relay counts a fixed 10 seconds at arrival (PROTOCOL.md §6.5); the link counts 16 at
+/// sending. Frames that reach the relay within 10 seconds were written within 10 seconds plus
+/// the spread of their transit delays, so while that spread is at most 6 seconds they were
+/// written within one 16-second window and cannot exceed the limit. Measured against the real
+/// relay code by `pnpm --dir connect interop` with frames held back in 5-second bunches.
+pub(crate) const OUTBOUND_WINDOW: Duration = Duration::from_secs(16);
 pub(crate) const OUTBOUND_LIMIT: usize = 500;
 /// Every frame the computer writes counts, data or not. Data stops at [`OUTBOUND_LIMIT`]; the
 /// room above it is kept for `CLOSE` frames, so a close goes out at once even when the data
@@ -554,8 +557,24 @@ async fn connect_once(
             .await;
             return ConnectEnd::Stopped;
         }
+        // Requested closes come first, ahead of anything the `select!` below may pick; the
+        // `select!` itself stays fair, so inbound frames are read while the data queue is full.
+        while let Ok(request) = control_rx.try_recv() {
+            if apply_close(
+                &mut sink,
+                stop,
+                write_timeout,
+                &mut pacer,
+                &mut live,
+                request,
+            )
+            .await
+            .is_err()
+            {
+                return ConnectEnd::Retryable { was_online: true };
+            }
+        }
         tokio::select! {
-            biased;
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
                     let close = WsCloseFrame {
@@ -571,16 +590,9 @@ async fn connect_once(
                 }
             }
             Some(request) = control_rx.recv() => {
-                // A requested close takes effect now: the session leaves the live set, so any of
-                // its data still queued is dropped by the session check below.
-                if live.get(&request.conn_id).is_some_and(|s| s.session_id == request.session_id) {
-                    live.remove(&request.conn_id);
-                    if send_close(&mut sink, stop, write_timeout, &mut pacer, request.conn_id, request.close.code, &request.close.reason).await.is_err() {
-                        let _ = request.done.send(());
-                        return ConnectEnd::Retryable { was_online: true };
-                    }
+                if apply_close(&mut sink, stop, write_timeout, &mut pacer, &mut live, request).await.is_err() {
+                    return ConnectEnd::Retryable { was_online: true };
                 }
-                let _ = request.done.send(());
             }
             () = tokio::time::sleep_until(pacer.next_room()), if pacer.waiting() => {
                 pacer.prune();
@@ -932,6 +944,40 @@ async fn connect_once(
             }
         }
     }
+}
+
+/// A requested close takes effect now: the session leaves the live set, so any of its data still
+/// queued is dropped by the session check, and its `CLOSE` is written outside the data budget.
+async fn apply_close<S>(
+    sink: &mut S,
+    stop: &mut watch::Receiver<bool>,
+    write_timeout: Duration,
+    pacer: &mut Pacer,
+    live: &mut HashMap<u32, LiveSession>,
+    request: CloseRequest,
+) -> Result<(), LinkError>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let mut written = Ok(());
+    if live
+        .get(&request.conn_id)
+        .is_some_and(|s| s.session_id == request.session_id)
+    {
+        live.remove(&request.conn_id);
+        written = send_close(
+            sink,
+            stop,
+            write_timeout,
+            pacer,
+            request.conn_id,
+            request.close.code,
+            &request.close.reason,
+        )
+        .await;
+    }
+    let _ = request.done.send(());
+    written
 }
 
 /// Carries one session's messages to the socket task, then a `1000` close once the session is

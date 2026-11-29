@@ -64,9 +64,12 @@ pub fn link(home: &Path, url: Option<&str>, relink: bool, name: Option<&str>) ->
     let url = connect_link::service_url(url).map_err(anyhow::Error::msg)?;
     let name = name.map(str::to_owned).unwrap_or_else(default_name);
     let previous = existing.ok().flatten();
-    if let Some(warning) =
-        key_file_warning(cfg!(windows), &absolute(home), profile_folder().as_deref())
-    {
+    if let Some(warning) = key_file_warning(
+        cfg!(windows),
+        &absolute(home),
+        profile_folder().as_deref(),
+        roaming_folder().as_deref(),
+    ) {
         eprintln!("WARNING: {warning}");
     }
 
@@ -233,9 +236,12 @@ pub fn disconnect(home: &Path) -> Result<()> {
 /// `zerohead connect status`
 pub fn status(home: &Path, server: SocketAddr) -> Result<()> {
     let linked = connect_link::load(home);
-    if let Some(warning) =
-        key_file_warning(cfg!(windows), &absolute(home), profile_folder().as_deref())
-    {
+    if let Some(warning) = key_file_warning(
+        cfg!(windows),
+        &absolute(home),
+        profile_folder().as_deref(),
+        roaming_folder().as_deref(),
+    ) {
         println!("Warning: {}", warning.lines().next().unwrap_or(warning));
     }
     match &linked {
@@ -329,17 +335,35 @@ fn absolute(path: &Path) -> std::path::PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// The user's roaming profile folder on Windows (`%APPDATA%`), which may be copied to a file
+/// server.
+fn roaming_folder() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+}
+
 /// The user's profile folder on Windows.
 fn profile_folder() -> Option<std::path::PathBuf> {
     std::env::var_os("USERPROFILE").map(std::path::PathBuf::from)
 }
 
 /// On Windows the link file's privacy rests on its folder's access list (zerohead sets none of
-/// its own). A data folder under the user's profile is private to the user; elsewhere it may
-/// not be. `None` when there is nothing to warn about.
-fn key_file_warning(windows: bool, home: &Path, profile: Option<&Path>) -> Option<&'static str> {
+/// its own). A data folder under the user's local profile is private to the user; one under the
+/// roaming profile may be copied to a file server, and one elsewhere may not be private at all.
+/// The check compares the paths' text: it does not follow a link or junction that leads out of
+/// the profile. `None` when there is nothing to warn about.
+fn key_file_warning(
+    windows: bool,
+    home: &Path,
+    profile: Option<&Path>,
+    roaming: Option<&Path>,
+) -> Option<&'static str> {
     if !windows {
         return None;
+    }
+    if roaming.is_some_and(|roaming| is_inside(home, roaming)) {
+        return Some(
+            "the data folder is in your roaming profile folder.\nThe file with this computer's Connect key may be copied to a file server with your roaming profile. Use a data folder in your local profile (%LOCALAPPDATA%\\zerohead, the default), for example with ZEROHEAD_HOME.",
+        );
     }
     if profile.is_some_and(|profile| is_inside(home, profile)) {
         return None;
@@ -369,13 +393,14 @@ mod tests {
     #[test]
     fn a_data_folder_outside_the_profile_is_warned_about_on_windows_only() {
         let profile = PathBuf::from("/Users/Alice");
+        let roaming = PathBuf::from("/Users/Alice/AppData/Roaming");
         for inside in [
             "/Users/Alice/AppData/Local/zerohead",
             "/users/alice/data",
             "/Users/Alice",
         ] {
             assert!(
-                key_file_warning(true, Path::new(inside), Some(&profile)).is_none(),
+                key_file_warning(true, Path::new(inside), Some(&profile), Some(&roaming)).is_none(),
                 "{inside}"
             );
         }
@@ -386,12 +411,31 @@ mod tests {
             "/Shared/zerohead",
         ] {
             assert!(
-                key_file_warning(true, Path::new(outside), Some(&profile)).is_some(),
+                key_file_warning(true, Path::new(outside), Some(&profile), Some(&roaming))
+                    .is_some(),
                 "{outside}"
             );
         }
-        assert!(key_file_warning(true, Path::new("/Users/Alice/x"), None).is_some());
-        assert!(key_file_warning(false, Path::new("/zerohead"), Some(&profile)).is_none());
+        assert!(key_file_warning(true, Path::new("/Users/Alice/x"), None, None).is_some());
+        assert!(key_file_warning(false, Path::new("/zerohead"), Some(&profile), None).is_none());
+        // Under the roaming folder, which is inside the profile, it warns too: also the old
+        // default when LOCALAPPDATA is missing.
+        let warning = key_file_warning(
+            true,
+            Path::new("/Users/Alice/AppData/Roaming/zerohead"),
+            Some(&profile),
+            Some(&roaming),
+        );
+        assert!(warning.is_some_and(|text| text.contains("roaming")));
+        assert!(
+            key_file_warning(
+                false,
+                Path::new("/Users/Alice/AppData/Roaming/zerohead"),
+                Some(&profile),
+                Some(&roaming)
+            )
+            .is_none()
+        );
     }
 
     fn status(linked: bool, relay: RelayState) -> ConnectStatus {
