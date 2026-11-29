@@ -9,6 +9,7 @@ import {
   FolderGit2,
   Loader2,
   Play,
+  Plug,
   RefreshCw,
   Settings,
   Wallet,
@@ -170,6 +171,19 @@ export function AppShell({ companies }: { companies: Company[] }) {
             <span>Spending</span>
           </NavLink>
           <NavLink
+            to="/connectors"
+            className={({ isActive }) =>
+              `flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                isActive
+                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+              }`
+            }
+          >
+            <Plug className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>Connectors</span>
+          </NavLink>
+          <NavLink
             to="/settings"
             className={({ isActive }) =>
               `flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
@@ -227,6 +241,13 @@ export function AppShell({ companies }: { companies: Company[] }) {
             className="flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] text-[var(--text-secondary)]"
           >
             <Wallet className="h-5 w-5" aria-hidden="true" />
+          </Link>
+          <Link
+            to="/connectors"
+            aria-label="Connectors"
+            className="flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] text-[var(--text-secondary)]"
+          >
+            <Plug className="h-5 w-5" aria-hidden="true" />
           </Link>
           <Link
             to="/settings"

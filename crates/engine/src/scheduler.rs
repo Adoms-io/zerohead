@@ -432,8 +432,19 @@ impl Engine {
             None => None,
         };
         let memory = self.memory_brief(company_id, brief.as_ref().map(|b| &b.task));
+        // A grant is read once per run, for the standing line about outside tools. A grant
+        // that cannot be read means no line, never a failed run.
+        let connectors = db
+            .list_connector_grants(None, Some(&agent.id))
+            .is_ok_and(|grants| !grants.is_empty());
         Ok((
-            prompt::build(agent, brief.as_ref(), approvals, memory.as_ref()),
+            prompt::build_with(
+                agent,
+                brief.as_ref(),
+                approvals,
+                memory.as_ref(),
+                connectors,
+            ),
             cwd,
         ))
     }

@@ -51,6 +51,10 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "costs.summary": { rows: [] },
   "usage.windows": { windows: [] },
   "activity.list": { activity: [] },
+  "connectors.presets": { presets: [] },
+  "connectors.list": { connectors: [] },
+  "connectors.grants": { grants: [] },
+  "connectors.calls": { calls: [] },
   "devices.list": { devices: [SAMPLE_DEVICE] },
 };
 

@@ -5,6 +5,7 @@
 //! zerohead-core` into `web/src/api/generated/`.
 
 pub mod connect;
+pub mod connectors;
 pub mod event;
 pub mod governance;
 pub mod ids;
@@ -13,6 +14,7 @@ pub mod rpc;
 pub mod run_event;
 
 pub use connect::*;
+pub use connectors::*;
 pub use event::{Event, EventFrame};
 pub use governance::*;
 pub use ids::*;

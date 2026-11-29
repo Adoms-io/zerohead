@@ -57,6 +57,8 @@ id!(
     IncidentId,
     ApprovalId,
     PushSubscriptionId,
+    ConnectorId,
+    ConnectorCallId,
 );
 
 #[cfg(test)]

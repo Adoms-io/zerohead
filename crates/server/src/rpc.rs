@@ -182,6 +182,34 @@ pub(crate) fn dispatch(
         "approvals.list" => call(raw, |p| crate::governance::approvals_list(state, p)),
         "approvals.get" => call(raw, |p| crate::governance::approvals_get(state, p)),
         "approvals.decide" => call(raw, |p| crate::governance::approvals_decide(state, p)),
+        "connectors.presets" => call(raw, |_: Empty| crate::connectors::presets()),
+        "connectors.list" => call(raw, |p| crate::connectors::list(state, p)),
+        "connectors.create" => {
+            let mut raw = raw;
+            let credential = crate::connectors::take_credential(&mut raw)?;
+            call(raw, |p| crate::connectors::create(state, p, credential))
+        }
+        "connectors.update" => {
+            let mut raw = raw;
+            let credential = crate::connectors::take_credential(&mut raw)?;
+            call(raw, |p| crate::connectors::update(state, p, credential))
+        }
+        "connectors.set_credential" => {
+            let mut raw = raw;
+            let credential = crate::connectors::take_credential(&mut raw)?
+                .ok_or_else(|| RpcError::invalid("send the credential as text"))?;
+            call(raw, |p| {
+                crate::connectors::set_credential(state, p, credential)
+            })
+        }
+        "connectors.delete" => call(raw, |p| crate::connectors::delete(state, p)),
+        "connectors.set_tool_approval" => {
+            call(raw, |p| crate::connectors::set_tool_approval(state, p))
+        }
+        "connectors.grant" => call(raw, |p| crate::connectors::grant(state, p)),
+        "connectors.revoke" => call(raw, |p| crate::connectors::revoke(state, p)),
+        "connectors.grants" => call(raw, |p| crate::connectors::grants(state, p)),
+        "connectors.calls" => call(raw, |p| crate::connectors::calls(state, p)),
         "push.public_key" => call(raw, |_: Empty| crate::push::public_key(state)),
         "push.subscribe" => call(raw, |p| crate::push::subscribe(state, device, p)),
         "push.unsubscribe" => call(raw, |p| crate::push::unsubscribe(state, device, p)),
