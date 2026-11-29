@@ -32,6 +32,9 @@ pub(crate) const MAX_CONCURRENT_CONNECTIONS: usize = 16;
 pub(crate) const MAX_DEVICE_ID_BYTES: usize = 36;
 const MAX_BACKOFF_SECS: u64 = 60;
 const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long one socket write may take. Long enough for a full-size frame on a
+/// slow link; short enough that a peer which stopped reading is noticed.
+pub(crate) const DEFAULT_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkStatus {
@@ -395,6 +398,7 @@ async fn connect_once(
     };
 
     let (mut sink, mut stream) = socket.split();
+    let write_timeout = cfg.ws_write_timeout;
     set_status(status, LinkStatus::Online);
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(64);
     let mut live: HashMap<u32, LiveSession> = HashMap::new();
@@ -445,12 +449,12 @@ async fn connect_once(
                                         };
                                         let Ok(encoded) = frame.encode() else {
                                             live.remove(&conn_id);
-                                            if send_close(&mut sink, conn_id, 4400, "decryption_failed").await.is_err() {
+                                            if send_close(&mut sink, stop, write_timeout, conn_id, 4400, "decryption_failed").await.is_err() {
                                                 return ConnectEnd::Retryable { was_online: true };
                                             }
                                             continue;
                                         };
-                                        if send_bounded(&mut sink, Message::Binary(encoded.into()))
+                                        if send_bounded(&mut sink, stop, write_timeout, Message::Binary(encoded.into()))
                                             .await
                                             .is_err()
                                         {
@@ -459,7 +463,7 @@ async fn connect_once(
                                     }
                                     Err(_) => {
                                         live.remove(&conn_id);
-                                        if send_close(&mut sink, conn_id, 4400, "decryption_failed").await.is_err() {
+                                        if send_close(&mut sink, stop, write_timeout, conn_id, 4400, "decryption_failed").await.is_err() {
                                             return ConnectEnd::Retryable { was_online: true };
                                         }
                                     }
@@ -469,7 +473,7 @@ async fn connect_once(
                         Outbound::Close { conn_id, session_id } => {
                             if live.get(&conn_id).is_some_and(|s| s.session_id == session_id) {
                                 live.remove(&conn_id);
-                                if send_close(&mut sink, conn_id, 1000, "normal_closure").await.is_err() {
+                                if send_close(&mut sink, stop, write_timeout, conn_id, 1000, "normal_closure").await.is_err() {
                                     return ConnectEnd::Retryable { was_online: true };
                                 }
                             }
@@ -486,7 +490,7 @@ async fn connect_once(
                 };
                 match message {
                     Message::Text(text) if text == "ping" => {
-                        if send_bounded(&mut sink, Message::Text("pong".into()))
+                        if send_bounded(&mut sink, stop, write_timeout, Message::Text("pong".into()))
                             .await
                             .is_err()
                         {
@@ -494,11 +498,11 @@ async fn connect_once(
                         }
                     }
                     Message::Text(_) => {
-                        let _ = close_ws(&mut sink, 1003, "unsupported_data").await;
+                        let _ = close_ws(&mut sink, stop, write_timeout, 1003, "unsupported_data").await;
                         return ConnectEnd::Retryable { was_online: true };
                     }
                     Message::Ping(payload) => {
-                        if send_bounded(&mut sink, Message::Pong(payload)).await.is_err() {
+                        if send_bounded(&mut sink, stop, write_timeout, Message::Pong(payload)).await.is_err() {
                             return ConnectEnd::Retryable { was_online: true };
                         }
                     }
@@ -511,32 +515,32 @@ async fn connect_once(
                     }
                     Message::Binary(bytes) => {
                         if bytes.len() > 5 + MAX_RELAY_PAYLOAD {
-                            let _ = close_ws(&mut sink, 1009, "message_too_big").await;
+                            let _ = close_ws(&mut sink, stop, write_timeout, 1009, "message_too_big").await;
                             return ConnectEnd::Retryable { was_online: true };
                         }
                         let frame = match Frame::decode(&bytes) {
                             Ok(frame) => frame,
                             Err(_) => {
-                                let _ = close_ws(&mut sink, 1002, "protocol_error").await;
+                                let _ = close_ws(&mut sink, stop, write_timeout, 1002, "protocol_error").await;
                                 return ConnectEnd::Retryable { was_online: true };
                             }
                         };
                         match frame.kind {
                             FrameType::Open => {
                                 if live.contains_key(&frame.conn_id) || expect_open.contains_key(&frame.conn_id) {
-                                    let _ = close_ws(&mut sink, 1002, "protocol_error").await;
+                                    let _ = close_ws(&mut sink, stop, write_timeout, 1002, "protocol_error").await;
                                     return ConnectEnd::Retryable { was_online: true };
                                 }
                                 if frame.payload.is_empty() || frame.payload.len() > MAX_DEVICE_ID_BYTES {
-                                    let _ = close_ws(&mut sink, 1002, "protocol_error").await;
+                                    let _ = close_ws(&mut sink, stop, write_timeout, 1002, "protocol_error").await;
                                     return ConnectEnd::Retryable { was_online: true };
                                 }
                                 let Ok(device_id) = String::from_utf8(frame.payload) else {
-                                    let _ = close_ws(&mut sink, 1002, "protocol_error").await;
+                                    let _ = close_ws(&mut sink, stop, write_timeout, 1002, "protocol_error").await;
                                     return ConnectEnd::Retryable { was_online: true };
                                 };
                                 if live.len() + expect_open.len() >= MAX_CONCURRENT_CONNECTIONS {
-                                    if send_close(&mut sink, frame.conn_id, 4008, "too_many_connections").await.is_err() {
+                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4008, "too_many_connections").await.is_err() {
                                         return ConnectEnd::Retryable { was_online: true };
                                     }
                                     continue;
@@ -564,7 +568,7 @@ async fn connect_once(
                                             let payload: HandshakePayload = match serde_json::from_slice(&plaintext) {
                                                 Ok(value) => value,
                                                 Err(_) => {
-                                                    if send_close(&mut sink, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4401, "unauthorized").await.is_err() {
                                                         return ConnectEnd::Retryable { was_online: true };
                                                     }
                                                     continue;
@@ -572,7 +576,7 @@ async fn connect_once(
                                             };
                                             drop(plaintext);
                                             if payload.access_pass.is_empty() {
-                                                if send_close(&mut sink, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                                if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4401, "unauthorized").await.is_err() {
                                                     return ConnectEnd::Retryable { was_online: true };
                                                 }
                                                 continue;
@@ -623,7 +627,7 @@ async fn connect_once(
                                             ) {
                                                 Ok(jti) => jti,
                                                 Err(_) => {
-                                                    if send_close(&mut sink, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4401, "unauthorized").await.is_err() {
                                                         return ConnectEnd::Retryable { was_online: true };
                                                     }
                                                     continue;
@@ -634,7 +638,7 @@ async fn connect_once(
                                             // Step 4 (§7.3): Local device-key consistency check before exporter.
                                             let existing_pin = pins.get(&device_id);
                                             if existing_pin.as_ref().is_some_and(|pinned| pinned != &public_key) {
-                                                if send_close(&mut sink, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                                if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4401, "unauthorized").await.is_err() {
                                                     return ConnectEnd::Retryable { was_online: true };
                                                 }
                                                 continue;
@@ -645,7 +649,7 @@ async fn connect_once(
                                                 Ok(secure) => secure,
                                                 Err(_) => {
                                                     verifier.rollback_jti(&jti);
-                                                    if send_close(&mut sink, frame.conn_id, 4400, "decryption_failed").await.is_err() {
+                                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4400, "decryption_failed").await.is_err() {
                                                         return ConnectEnd::Retryable { was_online: true };
                                                     }
                                                     continue;
@@ -696,24 +700,23 @@ async fn connect_once(
                                                         },
                                                     );
                                                 }
-                                                Err(mpsc::error::TrySendError::Full(_)) => {
-                                                    // The pass was accepted but no session was delivered.
-                                                    // Roll the jti back so the same device can retry.
+                                                Err(undelivered) => {
+                                                    // No session was handed over and nothing was sealed or
+                                                    // opened under this context, so the pass may be presented
+                                                    // again (PROTOCOL.md §5.2 rule 14). The device key is not pinned.
                                                     verifier.rollback_jti(&jti);
-                                                    if send_close(&mut sink, frame.conn_id, 4008, "too_many_connections").await.is_err() {
-                                                        return ConnectEnd::Retryable { was_online: true };
-                                                    }
-                                                }
-                                                Err(mpsc::error::TrySendError::Closed(_)) => {
-                                                    verifier.rollback_jti(&jti);
-                                                    if send_close(&mut sink, frame.conn_id, 1000, "normal_closure").await.is_err() {
+                                                    let (code, reason) = match undelivered {
+                                                        mpsc::error::TrySendError::Full(_) => (4008, "too_many_connections"),
+                                                        mpsc::error::TrySendError::Closed(_) => (1000, "normal_closure"),
+                                                    };
+                                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, code, reason).await.is_err() {
                                                         return ConnectEnd::Retryable { was_online: true };
                                                     }
                                                 }
                                             }
                                         }
                                         Err(_) => {
-                                            if send_close(&mut sink, frame.conn_id, 4400, "decryption_failed").await.is_err() {
+                                            if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4400, "decryption_failed").await.is_err() {
                                                 return ConnectEnd::Retryable { was_online: true };
                                             }
                                         }
@@ -725,13 +728,13 @@ async fn connect_once(
                                                 Ok(()) => {}
                                                 Err(mpsc::error::TrySendError::Full(_)) => {
                                                     live.remove(&frame.conn_id);
-                                                    if send_close(&mut sink, frame.conn_id, 4009, "rate_limited").await.is_err() {
+                                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4009, "rate_limited").await.is_err() {
                                                         return ConnectEnd::Retryable { was_online: true };
                                                     }
                                                 }
                                                 Err(mpsc::error::TrySendError::Closed(_)) => {
                                                     live.remove(&frame.conn_id);
-                                                    if send_close(&mut sink, frame.conn_id, 1000, "normal_closure").await.is_err() {
+                                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, 1000, "normal_closure").await.is_err() {
                                                         return ConnectEnd::Retryable { was_online: true };
                                                     }
                                                 }
@@ -739,7 +742,7 @@ async fn connect_once(
                                         }
                                         Err(_) => {
                                             live.remove(&frame.conn_id);
-                                            if send_close(&mut sink, frame.conn_id, 4400, "decryption_failed").await.is_err() {
+                                            if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4400, "decryption_failed").await.is_err() {
                                                 return ConnectEnd::Retryable { was_online: true };
                                             }
                                         }
@@ -763,7 +766,14 @@ fn establish(
     SecureChannel::open_handshake(keys, &link.computer_id, frame)
 }
 
-async fn send_close<S>(sink: &mut S, conn: u32, code: u16, reason: &str) -> Result<(), LinkError>
+async fn send_close<S>(
+    sink: &mut S,
+    stop: &mut watch::Receiver<bool>,
+    write_timeout: Duration,
+    conn: u32,
+    code: u16,
+    reason: &str,
+) -> Result<(), LinkError>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
@@ -776,10 +786,22 @@ where
         }
         .encode()?,
     };
-    send_bounded(sink, Message::Binary(frame.encode()?.into())).await
+    send_bounded(
+        sink,
+        stop,
+        write_timeout,
+        Message::Binary(frame.encode()?.into()),
+    )
+    .await
 }
 
-async fn close_ws<S>(sink: &mut S, code: u16, reason: &str) -> Result<(), LinkError>
+async fn close_ws<S>(
+    sink: &mut S,
+    stop: &mut watch::Receiver<bool>,
+    write_timeout: Duration,
+    code: u16,
+    reason: &str,
+) -> Result<(), LinkError>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
@@ -792,6 +814,8 @@ where
     };
     send_bounded(
         sink,
+        stop,
+        write_timeout,
         Message::Close(Some(WsCloseFrame {
             code,
             reason: reason.into(),
@@ -800,16 +824,27 @@ where
     .await
 }
 
-/// Bound every non-shutdown socket write. A peer that stops reading must not
-/// pin the connection task inside `Sink::send` forever. After a timeout the
-/// sink is not reused: tungstenite sends are not cancel-safe, and the caller
-/// drops the socket by leaving `connect_once`.
-async fn send_bounded<S>(sink: &mut S, message: Message) -> Result<(), LinkError>
+/// Every socket write outside shutdown goes through here. A peer that stops
+/// reading must not hold the connection task inside `Sink::send`: the write
+/// ends when `Link::shutdown` is called, or after `write_timeout`. Either way
+/// the caller leaves `connect_once` and drops the socket, because a tungstenite
+/// send that was cut short cannot be resumed.
+async fn send_bounded<S>(
+    sink: &mut S,
+    stop: &mut watch::Receiver<bool>,
+    write_timeout: Duration,
+    message: Message,
+) -> Result<(), LinkError>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
-    match tokio::time::timeout(SHUTDOWN_CLOSE_TIMEOUT, sink.send(message)).await {
-        Ok(Ok(())) => Ok(()),
+    match cancellable(
+        stop,
+        tokio::time::timeout(write_timeout, sink.send(message)),
+    )
+    .await
+    {
+        Some(Ok(Ok(()))) => Ok(()),
         _ => Err(LinkError::Request),
     }
 }

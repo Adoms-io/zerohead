@@ -645,6 +645,30 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     await ask(channel, secret("AFTER-LARGEST"));
   });
 
+  await check("the relay answers a keepalive ping and refuses any other text frame: close 1003", async () => {
+    const url = `${origin.replace("http", "ws")}/v1/relay/device/${computerId}?device_id=${deviceId}`;
+    const raw = nodeWebSocket(token)(url);
+    const received: unknown[] = [];
+    raw.addEventListener("message", (event) => received.push(event.data));
+    const closed = new Promise<{ code: number; reason: string }>((resolve) =>
+      raw.addEventListener("close", (event) => resolve({ code: event.code, reason: event.reason })),
+    );
+    await within(new Promise((resolve) => raw.addEventListener("open", resolve)), 15_000, "the socket to open");
+    raw.send("ping");
+    await within(
+      (async () => {
+        while (!received.includes("pong")) await sleep(20);
+      })(),
+      10_000,
+      "pong",
+    );
+    raw.send("hello");
+    const end = await within(closed, 10_000, "the relay to close the socket");
+    assert(end.code === 1003 && end.reason === "unsupported_data", `closed with ${end.code} ${end.reason}`);
+    // The computer is unaffected.
+    await ask(channel, secret("AFTER-TEXT-FRAME"));
+  });
+
   // --- Push ------------------------------------------------------------------
   await check("a push reaches the push service encrypted for the device's subscription", async () => {
     // What a browser's PushManager would hold: a key pair and a secret of its own.
@@ -1018,8 +1042,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       assert(where === null, `plaintext reached the service in ${where}`);
     }
     // Every binary frame on a device socket is either a handshake or sequence-numbered ciphertext.
-    for (const frame of proxy.frames.filter((f) => f.socket === "device")) {
-      assert(frame.binary, "a text frame crossed a device socket");
+    for (const frame of proxy.frames.filter((f) => f.socket === "device" && f.binary)) {
       assert(frame.data[0] === 0x01 || frame.data.readUInt32BE(0) === 0, "an unexpected frame crossed a device socket");
     }
   });

@@ -34,6 +34,7 @@ pub struct ConnectConfig {
     pub base_url: Url,
     pub(crate) client: reqwest::Client,
     pub(crate) ws_connect_timeout: Duration,
+    pub(crate) ws_write_timeout: Duration,
 }
 
 impl ConnectConfig {
@@ -51,6 +52,7 @@ impl ConnectConfig {
             base_url,
             client,
             ws_connect_timeout: DEFAULT_WS_CONNECT_TIMEOUT,
+            ws_write_timeout: relay::DEFAULT_WS_WRITE_TIMEOUT,
         })
     }
 
@@ -63,6 +65,12 @@ impl ConnectConfig {
     #[cfg(test)]
     pub(crate) fn with_ws_connect_timeout(mut self, timeout: Duration) -> Self {
         self.ws_connect_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ws_write_timeout(mut self, timeout: Duration) -> Self {
+        self.ws_write_timeout = timeout;
         self
     }
 }

@@ -3909,8 +3909,12 @@ fn handshake_plaintext_and_payload_are_zeroizing_and_strict() {
 // Review minors: bounded socket writes, jti rollback, oversized 401, claims parse
 // ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn relay_stalled_peer_bounds_outbound_send_during_shutdown() {
+/// A relay that completes one handshake and then never reads again, so the
+/// computer's socket writes block. Returns the link, the accepted session, and
+/// a counter of relay connections.
+async fn link_to_stalled_peer(
+    write_timeout: Option<Duration>,
+) -> (Link, Session, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let signing = SigningKey::from_bytes((&[0xA1u8; 32]).into()).unwrap();
     let computer = generate_computer_keys();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3930,6 +3934,8 @@ async fn relay_stalled_peer_bounds_outbound_send_during_shutdown() {
     );
     let hs = make_handshake(&computer, "stall-dev", &seed, &token);
     let jwks = json!({"keys": [jwk_json(&signing, "k")]});
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = connections.clone();
     let app = Router::new()
         .route("/v1/computers/me", get(fake_me))
         .route(
@@ -3943,8 +3949,10 @@ async fn relay_stalled_peer_bounds_outbound_send_during_shutdown() {
             "/v1/relay/computer",
             get(move |ws: WebSocketUpgrade| {
                 let hs = hs.clone();
+                let counter = counter.clone();
                 async move {
                     ws.on_upgrade(move |mut socket| async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
                         let open = Frame {
                             kind: FrameType::Open,
                             conn_id: 1,
@@ -3968,8 +3976,12 @@ async fn relay_stalled_peer_bounds_outbound_send_during_shutdown() {
             }),
         );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut cfg = ConnectConfig::new(base.parse().unwrap()).unwrap();
+    if let Some(timeout) = write_timeout {
+        cfg = cfg.with_ws_write_timeout(timeout);
+    }
     let (link, mut rx) = Link::start(
-        ConnectConfig::new(base.parse().unwrap()).unwrap(),
+        cfg,
         ComputerLink {
             computer_id: "computer-id".into(),
             user_id: "user-id".into(),
@@ -3982,6 +3994,12 @@ async fn relay_stalled_peer_bounds_outbound_send_during_shutdown() {
         .await
         .unwrap()
         .unwrap();
+    (link, session, connections, server)
+}
+
+/// Sends large messages until the outgoing queue stays full, which only
+/// happens once the connection task is stuck inside a socket write.
+async fn fill_until_the_socket_write_blocks(session: &Session) {
     let outgoing = session.outgoing.clone();
     tokio::spawn(async move {
         loop {
@@ -4003,16 +4021,37 @@ async fn relay_stalled_peer_bounds_outbound_send_during_shutdown() {
     })
     .await
     .expect("outbound queue never stayed full; the peer did not block a socket write");
+}
 
-    let started = std::time::Instant::now();
-    tokio::time::timeout(Duration::from_secs(6), link.shutdown())
+#[tokio::test]
+async fn relay_shutdown_interrupts_a_socket_write_to_a_stalled_peer() {
+    // The default 30 second write bound is in force, so only the stop signal
+    // can end the blocked write this quickly.
+    let (link, session, connections, server) = link_to_stalled_peer(None).await;
+    fill_until_the_socket_write_blocks(&session).await;
+    assert_eq!(link.status(), LinkStatus::Online);
+    tokio::time::timeout(Duration::from_secs(2), link.shutdown())
         .await
-        .expect("shutdown hung; outbound websocket sends are not time-bounded");
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed >= Duration::from_secs(1),
-        "shutdown returned in {elapsed:?}; the peer never blocked a socket write"
-    );
+        .expect("shutdown waited for a socket write to a peer that stopped reading");
+    assert_eq!(connections.load(Ordering::SeqCst), 1);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn relay_gives_up_on_a_socket_write_that_exceeds_the_write_timeout() {
+    let (link, session, connections, server) =
+        link_to_stalled_peer(Some(Duration::from_millis(400))).await;
+    fill_until_the_socket_write_blocks(&session).await;
+    // Without any shutdown, the stuck write ends and the link reconnects.
+    tokio::time::timeout(Duration::from_secs(6), async {
+        while connections.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the link stayed inside a socket write to a peer that stopped reading");
+    link.shutdown().await;
     server.abort();
     let _ = server.await;
 }

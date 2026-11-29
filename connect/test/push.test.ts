@@ -43,6 +43,10 @@ describe("Push Relay (RFC 8291 forwarding + RFC 8292 VAPID + SSRF allowlist)", (
       "http://fcm.googleapis.com/fcm/send/insecure",
       "https://evil.example/v2/send/sub-1",
       "https://127.0.0.1/internal",
+      // PUSH_ALLOW_LOOPBACK is not set here, so plain-http loopback stays refused.
+      "http://127.0.0.1:8787/push",
+      "http://localhost:9/push",
+      "http://[::1]:9/push",
       "https://169.254.169.254/latest/meta-data",
       "https://evil-fcm.googleapis.com/fcm/send/sub-1",
       "https://push.apple.com/bare-suffix-not-allowed",

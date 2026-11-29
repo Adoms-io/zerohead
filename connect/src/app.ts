@@ -26,6 +26,7 @@ import type { Env } from "./env.js";
 import { getIssuer } from "./env.js";
 import { ConnectError, errorResponse } from "./errors.js";
 import { renderDeviceApprovalPage } from "./pages/device.js";
+import { allowPushLoopback } from "./push/endpoint.js";
 import { sendPushNotification } from "./push/relay.js";
 import type { PushFetch } from "./push/relay.js";
 
@@ -463,7 +464,7 @@ export function createApp(options: AppOptions = {}) {
       deviceId,
       endpoint: body["endpoint"],
       extraAllowedHosts: c.env.PUSH_ALLOWED_EXTRA_HOSTS,
-      allowLoopback: c.env.PUSH_ALLOW_LOOPBACK === "1" || c.env.PUSH_ALLOW_LOOPBACK === "true",
+      allowLoopback: allowPushLoopback(c.env.PUSH_ALLOW_LOOPBACK),
     });
     return c.json({
       device_id: subscription.device_id,
