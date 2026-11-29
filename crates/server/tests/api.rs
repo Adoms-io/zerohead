@@ -557,7 +557,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 28);
+    assert_eq!(METHODS.len(), 39);
     server.stop().await;
 }
 
@@ -1423,5 +1423,351 @@ async fn a_starting_server_fails_the_runs_the_last_one_left_behind() {
         .await["runs"]
         .clone();
     assert_eq!(runs.as_array().unwrap().len(), 2);
+    server.stop().await;
+}
+
+// Memory
+
+#[tokio::test]
+async fn memory_api_covers_crud_search_paging_undo_conflict_proposals_and_events() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+
+    // Memory repo is opened lazily: creating the company has not created `<company>/memory` yet.
+    let memory_dir = server
+        .dir
+        .path()
+        .join("data")
+        .join("companies")
+        .join(&company_id)
+        .join("memory");
+    assert!(!memory_dir.exists(), "memory repo must open lazily");
+
+    // Empty list opens lazily and returns no pages.
+    let empty = client
+        .ok("memory.list", json!({"company_id": company_id}))
+        .await["pages"]
+        .clone();
+    assert_eq!(empty, json!([]));
+    assert!(memory_dir.is_dir());
+
+    // Write pages as the owner (authored as `user`), receiving memory.changed events.
+    let first = client
+        .ok(
+            "memory.write",
+            json!({
+                "company_id": company_id,
+                "path": "decisions/api.md",
+                "content": "# API Style\n\nUse snake_case JSON.\n",
+                "message": "Record API style",
+            }),
+        )
+        .await["change"]
+        .clone();
+    assert_eq!(first["author_id"], "user");
+    assert_eq!(first["author_name"], "user");
+    assert_eq!(first["changed"], true);
+    let ev1 = client.event_named("memory.changed").await;
+    assert_eq!(ev1["data"]["change"]["id"], first["id"]);
+
+    let second = client
+        .ok(
+            "memory.write",
+            json!({
+                "company_id": company_id,
+                "path": "knowledge/billing.md",
+                "content": "# Billing\n\nStripe webhooks use idempotency keys.\n",
+                "message": "Document webhooks",
+            }),
+        )
+        .await["change"]
+        .clone();
+    client.event_named("memory.changed").await;
+
+    let third = client
+        .ok(
+            "memory.write",
+            json!({
+                "company_id": company_id,
+                "path": "decisions/api.md",
+                "content": "# API Style\n\nUse snake_case JSON and UUIDv7 IDs.\n",
+                "message": "Add UUIDv7 rule",
+            }),
+        )
+        .await["change"]
+        .clone();
+    client.event_named("memory.changed").await;
+
+    // List (all and by folder), read, and search.
+    let all_pages = client
+        .ok("memory.list", json!({"company_id": company_id}))
+        .await["pages"]
+        .clone();
+    assert_eq!(
+        names(&all_pages, "path"),
+        ["decisions/api.md", "knowledge/billing.md"]
+    );
+    let decisions_only = client
+        .ok(
+            "memory.list",
+            json!({"company_id": company_id, "folder": "decisions"}),
+        )
+        .await["pages"]
+        .clone();
+    assert_eq!(names(&decisions_only, "path"), ["decisions/api.md"]);
+
+    let page = client
+        .ok(
+            "memory.read",
+            json!({"company_id": company_id, "path": "decisions/api.md"}),
+        )
+        .await["page"]
+        .clone();
+    assert_eq!(page["title"], "API Style");
+    assert!(page["content"].as_str().unwrap().contains("UUIDv7"));
+
+    let hits = client
+        .ok(
+            "memory.search",
+            json!({"company_id": company_id, "query": "idempotency", "limit": 5}),
+        )
+        .await["hits"]
+        .clone();
+    assert_eq!(hits.as_array().unwrap().len(), 1);
+    assert_eq!(hits[0]["path"], "knowledge/billing.md");
+
+    // Paged changes and change_diff.
+    let page1 = client
+        .ok(
+            "memory.changes",
+            json!({"company_id": company_id, "limit": 2}),
+        )
+        .await;
+    assert_eq!(
+        names(&page1["changes"], "id"),
+        [
+            third["id"].as_str().unwrap(),
+            second["id"].as_str().unwrap()
+        ]
+    );
+    let next_before = page1["next_before"].as_str().unwrap().to_owned();
+    let page2 = client
+        .ok(
+            "memory.changes",
+            json!({"company_id": company_id, "limit": 2, "before": next_before}),
+        )
+        .await;
+    assert_eq!(
+        names(&page2["changes"], "id"),
+        [first["id"].as_str().unwrap()]
+    );
+    assert!(page2.get("next_before").is_none());
+
+    let diff = client
+        .ok(
+            "memory.change_diff",
+            json!({"company_id": company_id, "change_id": third["id"]}),
+        )
+        .await;
+    assert_eq!(diff["change_id"], third["id"]);
+    assert!(diff["diff"].as_str().unwrap().contains("UUIDv7"));
+
+    // Undo conflict: undoing `first` conflicts with `third` on the same line.
+    assert_eq!(
+        client
+            .fails(
+                "memory.undo",
+                json!({"company_id": company_id, "change_id": first["id"]}),
+            )
+            .await,
+        "conflict"
+    );
+
+    // Clean undo of `third` reverts to `first`'s content and emits memory.changed.
+    let undone = client
+        .ok(
+            "memory.undo",
+            json!({"company_id": company_id, "change_id": third["id"]}),
+        )
+        .await["change"]
+        .clone();
+    assert_eq!(undone["author_id"], "user");
+    let undo_event = client.event_named("memory.changed").await;
+    assert_eq!(undo_event["data"]["change"]["id"], undone["id"]);
+    let reverted = client
+        .ok(
+            "memory.read",
+            json!({"company_id": company_id, "path": "decisions/api.md"}),
+        )
+        .await["page"]
+        .clone();
+    assert!(!reverted["content"].as_str().unwrap().contains("UUIDv7"));
+
+    // Delete page and verify it is gone and memory.changed is emitted.
+    let deleted = client
+        .ok(
+            "memory.delete",
+            json!({
+                "company_id": company_id,
+                "path": "knowledge/billing.md",
+                "message": "Remove billing note",
+            }),
+        )
+        .await["change"]
+        .clone();
+    let delete_event = client.event_named("memory.changed").await;
+    assert_eq!(delete_event["data"]["change"]["id"], deleted["id"]);
+    assert_eq!(
+        client
+            .fails(
+                "memory.read",
+                json!({"company_id": company_id, "path": "knowledge/billing.md"}),
+            )
+            .await,
+        "not_found"
+    );
+
+    // Proposals: list, approve (commits and emits memory.changed), reject (removes without commit).
+    let repo = server
+        .server
+        .engine()
+        .memory(&zerohead_core::CompanyId::from(company_id.as_str()))
+        .unwrap();
+    let agent_author = zerohead_memory::Author {
+        name: "Intern".into(),
+        id: "agent:intern-1".into(),
+    };
+    let p_approve = repo
+        .propose(
+            "skills/testing.md",
+            "# Testing\n\nAlways run cargo test.\n",
+            &agent_author,
+            "Add testing skill",
+        )
+        .unwrap();
+    let p_reject = repo
+        .propose(
+            "skills/bad.md",
+            "# Bad\n\nSkip tests.\n",
+            &agent_author,
+            "Bad advice",
+        )
+        .unwrap();
+
+    let proposals = client
+        .ok("memory.proposals", json!({"company_id": company_id}))
+        .await["proposals"]
+        .clone();
+    assert_eq!(
+        names(&proposals, "id"),
+        [p_approve.id.as_str(), p_reject.id.as_str()]
+    );
+
+    let approved = client
+        .ok(
+            "memory.approve",
+            json!({"company_id": company_id, "proposal_id": p_approve.id}),
+        )
+        .await["change"]
+        .clone();
+    assert_eq!(approved["author_id"], "agent:intern-1");
+    let approve_event = client.event_named("memory.changed").await;
+    assert_eq!(approve_event["data"]["change"]["id"], approved["id"]);
+    let skill = client
+        .ok(
+            "memory.read",
+            json!({"company_id": company_id, "path": "skills/testing.md"}),
+        )
+        .await["page"]
+        .clone();
+    assert!(skill["content"].as_str().unwrap().contains("cargo test"));
+
+    client
+        .ok(
+            "memory.reject",
+            json!({
+                "company_id": company_id,
+                "proposal_id": p_reject.id,
+                "reason": "We never skip tests",
+            }),
+        )
+        .await;
+    assert_eq!(
+        client
+            .fails(
+                "memory.read",
+                json!({"company_id": company_id, "path": "skills/bad.md"}),
+            )
+            .await,
+        "not_found"
+    );
+    let remaining = client
+        .ok("memory.proposals", json!({"company_id": company_id}))
+        .await["proposals"]
+        .clone();
+    assert_eq!(remaining, json!([]));
+
+    // Error code mapping: bad path/input -> invalid, missing page/change/proposal -> not_found.
+    assert_eq!(
+        client
+            .fails(
+                "memory.list",
+                json!({"company_id": company_id, "folder": "secrets"}),
+            )
+            .await,
+        "invalid"
+    );
+    assert_eq!(
+        client
+            .fails(
+                "memory.write",
+                json!({"company_id": company_id, "path": "../escape.md", "content": "x"}),
+            )
+            .await,
+        "invalid"
+    );
+    assert_eq!(
+        client
+            .fails(
+                "memory.read",
+                json!({"company_id": company_id, "path": "knowledge/missing.md"}),
+            )
+            .await,
+        "not_found"
+    );
+    assert_eq!(
+        client
+            .fails(
+                "memory.change_diff",
+                json!({"company_id": company_id, "change_id": "deadbeef"}),
+            )
+            .await,
+        "not_found"
+    );
+    assert_eq!(
+        client
+            .fails(
+                "memory.approve",
+                json!({"company_id": company_id, "proposal_id": "proposal-1-1"}),
+            )
+            .await,
+        "not_found"
+    );
+    assert_eq!(
+        client
+            .fails(
+                "memory.reject",
+                json!({"company_id": company_id, "proposal_id": "../bad"}),
+            )
+            .await,
+        "invalid"
+    );
+    assert_eq!(
+        client
+            .fails("memory.list", json!({"company_id": "../../nope"}))
+            .await,
+        "not_found"
+    );
+
     server.stop().await;
 }

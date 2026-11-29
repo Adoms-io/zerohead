@@ -21,6 +21,24 @@ import type { DevicesRevokeParams } from "./DevicesRevokeParams";
 import type { Empty } from "./Empty";
 import type { EventsSubscribeParams } from "./EventsSubscribeParams";
 import type { EventsUnsubscribeParams } from "./EventsUnsubscribeParams";
+import type { MemoryApproveParams } from "./MemoryApproveParams";
+import type { MemoryChangeDiffParams } from "./MemoryChangeDiffParams";
+import type { MemoryChangeDiffResult } from "./MemoryChangeDiffResult";
+import type { MemoryChangeResult } from "./MemoryChangeResult";
+import type { MemoryChangesParams } from "./MemoryChangesParams";
+import type { MemoryChangesResult } from "./MemoryChangesResult";
+import type { MemoryDeleteParams } from "./MemoryDeleteParams";
+import type { MemoryListParams } from "./MemoryListParams";
+import type { MemoryListResult } from "./MemoryListResult";
+import type { MemoryPageResult } from "./MemoryPageResult";
+import type { MemoryProposalsParams } from "./MemoryProposalsParams";
+import type { MemoryProposalsResult } from "./MemoryProposalsResult";
+import type { MemoryReadParams } from "./MemoryReadParams";
+import type { MemoryRejectParams } from "./MemoryRejectParams";
+import type { MemorySearchParams } from "./MemorySearchParams";
+import type { MemorySearchResult } from "./MemorySearchResult";
+import type { MemoryUndoParams } from "./MemoryUndoParams";
+import type { MemoryWriteParams } from "./MemoryWriteParams";
 import type { MethodDef } from "./MethodDef";
 import type { ProjectResult } from "./ProjectResult";
 import type { ProjectsCreateParams } from "./ProjectsCreateParams";
@@ -48,4 +66,4 @@ import type { TasksUpdateParams } from "./TasksUpdateParams";
  * Every method with its params and result types, exported so the web app can type its client
  * from the method name. Never built in Rust.
  */
-export type Methods = { "auth.login": MethodDef<AuthLoginParams, AuthLoginResult>, "events.subscribe": MethodDef<EventsSubscribeParams, Empty>, "events.unsubscribe": MethodDef<EventsUnsubscribeParams, Empty>, "devices.list": MethodDef<Empty, DevicesListResult>, "devices.revoke": MethodDef<DevicesRevokeParams, Empty>, "companies.list": MethodDef<Empty, CompaniesListResult>, "companies.create": MethodDef<CompaniesCreateParams, CompanyResult>, "companies.get": MethodDef<CompaniesGetParams, CompanyResult>, "companies.update": MethodDef<CompaniesUpdateParams, CompanyResult>, "projects.list": MethodDef<ProjectsListParams, ProjectsListResult>, "projects.create": MethodDef<ProjectsCreateParams, ProjectResult>, "projects.update": MethodDef<ProjectsUpdateParams, ProjectResult>, "agents.list": MethodDef<AgentsListParams, AgentsListResult>, "agents.get": MethodDef<AgentsGetParams, AgentResult>, "agents.create": MethodDef<AgentsCreateParams, AgentResult>, "agents.update": MethodDef<AgentsUpdateParams, AgentResult>, "agents.run_now": MethodDef<AgentsRunNowParams, Empty>, "tasks.list": MethodDef<TasksListParams, TasksListResult>, "tasks.get": MethodDef<TasksGetParams, TaskResult>, "tasks.create": MethodDef<TasksCreateParams, TaskResult>, "tasks.update": MethodDef<TasksUpdateParams, TaskResult>, "tasks.comment": MethodDef<TasksCommentParams, CommentResult>, "tasks.comments": MethodDef<TasksCommentsParams, TasksCommentsResult>, "runs.list": MethodDef<RunsListParams, RunsListResult>, "runs.get": MethodDef<RunsGetParams, RunResult>, "runs.log": MethodDef<RunsLogParams, RunsLogResult>, "runs.cancel": MethodDef<RunsCancelParams, Empty>, "activity.list": MethodDef<ActivityListParams, ActivityListResult>, };
+export type Methods = { "auth.login": MethodDef<AuthLoginParams, AuthLoginResult>, "events.subscribe": MethodDef<EventsSubscribeParams, Empty>, "events.unsubscribe": MethodDef<EventsUnsubscribeParams, Empty>, "devices.list": MethodDef<Empty, DevicesListResult>, "devices.revoke": MethodDef<DevicesRevokeParams, Empty>, "companies.list": MethodDef<Empty, CompaniesListResult>, "companies.create": MethodDef<CompaniesCreateParams, CompanyResult>, "companies.get": MethodDef<CompaniesGetParams, CompanyResult>, "companies.update": MethodDef<CompaniesUpdateParams, CompanyResult>, "projects.list": MethodDef<ProjectsListParams, ProjectsListResult>, "projects.create": MethodDef<ProjectsCreateParams, ProjectResult>, "projects.update": MethodDef<ProjectsUpdateParams, ProjectResult>, "agents.list": MethodDef<AgentsListParams, AgentsListResult>, "agents.get": MethodDef<AgentsGetParams, AgentResult>, "agents.create": MethodDef<AgentsCreateParams, AgentResult>, "agents.update": MethodDef<AgentsUpdateParams, AgentResult>, "agents.run_now": MethodDef<AgentsRunNowParams, Empty>, "tasks.list": MethodDef<TasksListParams, TasksListResult>, "tasks.get": MethodDef<TasksGetParams, TaskResult>, "tasks.create": MethodDef<TasksCreateParams, TaskResult>, "tasks.update": MethodDef<TasksUpdateParams, TaskResult>, "tasks.comment": MethodDef<TasksCommentParams, CommentResult>, "tasks.comments": MethodDef<TasksCommentsParams, TasksCommentsResult>, "runs.list": MethodDef<RunsListParams, RunsListResult>, "runs.get": MethodDef<RunsGetParams, RunResult>, "runs.log": MethodDef<RunsLogParams, RunsLogResult>, "runs.cancel": MethodDef<RunsCancelParams, Empty>, "activity.list": MethodDef<ActivityListParams, ActivityListResult>, "memory.list": MethodDef<MemoryListParams, MemoryListResult>, "memory.read": MethodDef<MemoryReadParams, MemoryPageResult>, "memory.write": MethodDef<MemoryWriteParams, MemoryChangeResult>, "memory.delete": MethodDef<MemoryDeleteParams, MemoryChangeResult>, "memory.search": MethodDef<MemorySearchParams, MemorySearchResult>, "memory.changes": MethodDef<MemoryChangesParams, MemoryChangesResult>, "memory.change_diff": MethodDef<MemoryChangeDiffParams, MemoryChangeDiffResult>, "memory.undo": MethodDef<MemoryUndoParams, MemoryChangeResult>, "memory.proposals": MethodDef<MemoryProposalsParams, MemoryProposalsResult>, "memory.approve": MethodDef<MemoryApproveParams, MemoryChangeResult>, "memory.reject": MethodDef<MemoryRejectParams, Empty>, };

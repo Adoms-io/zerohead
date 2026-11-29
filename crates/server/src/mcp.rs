@@ -8,6 +8,7 @@
 //! active, and everything a tool does is done as that run's agent.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -18,10 +19,15 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zerohead_core::{
-    Actor, AgentId, RpcError, Task, TaskId, TaskKind, TaskPriority, TaskStatus, enum_str,
-    parse_enum,
+    Actor, AgentId, AgentTrust, Event, RpcError, Task, TaskId, TaskKind, TaskPriority, TaskStatus,
+    enum_str, parse_enum,
 };
-use zerohead_engine::{RunContext, tree};
+use zerohead_engine::memory::{
+    author_for_agent, to_core_change, to_core_page, to_core_page_info, to_core_proposal,
+    to_core_search_hit,
+};
+use zerohead_engine::{EngineError, RunContext, tree};
+use zerohead_memory::{MemoryError, MemoryRepo};
 use zerohead_store::{CompanyDb, NewTask, TaskFilter, TaskPatch};
 
 use crate::AppState;
@@ -131,7 +137,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 5] = [
+const TOOLS: [Tool; 9] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -164,6 +170,31 @@ const TOOLS: [Tool; 5] = [
                       directly to you.",
         properties: r#"{"title": {"type": "string"}, "description": {"type": "string"}, "assignee_agent_id": {"type": "string"}, "parent_task_id": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}}"#,
         required: &["title"],
+    },
+    Tool {
+        name: "memory_search",
+        description: "Search company memory pages by full-text query.",
+        properties: r#"{"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}"#,
+        required: &["query"],
+    },
+    Tool {
+        name: "memory_list",
+        description: "List company memory pages, optionally restricted to one folder.",
+        properties: r#"{"folder": {"type": "string", "enum": ["decisions", "skills", "knowledge", "handoffs"]}}"#,
+        required: &[],
+    },
+    Tool {
+        name: "memory_read",
+        description: "Read a company memory page by its path.",
+        properties: r#"{"path": {"type": "string"}}"#,
+        required: &["path"],
+    },
+    Tool {
+        name: "memory_write",
+        description: "Create or update a company memory page under decisions/, skills/ or \
+                      knowledge/. Agents cannot write under handoffs/.",
+        properties: r#"{"path": {"type": "string"}, "content": {"type": "string"}, "message": {"type": "string"}}"#,
+        required: &["path", "content", "message"],
     },
 ];
 
@@ -204,19 +235,25 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         db: &db,
     };
     let task_id = arguments["task_id"].as_str().map(str::to_owned);
+    let memory_path = arguments["path"].as_str().map(str::to_owned);
     let outcome = match name {
         "task_get" => parse(arguments).and_then(|args| caller.task_get(args)),
         "task_list_mine" => parse(arguments).and_then(|args| caller.task_list_mine(args)),
         "task_comment" => parse(arguments).and_then(|args| caller.task_comment(args)),
         "task_set_status" => parse(arguments).and_then(|args| caller.task_set_status(args)),
         "task_create" => parse(arguments).and_then(|args| caller.task_create(args)),
+        "memory_search" => parse(arguments).and_then(|args| caller.memory_search(args)),
+        "memory_list" => parse(arguments).and_then(|args| caller.memory_list(args)),
+        "memory_read" => parse(arguments).and_then(|args| caller.memory_read(args)),
+        "memory_write" => parse(arguments).and_then(|args| caller.memory_write(args)),
         _ => Err(format!("unknown tool `{name}`")),
     };
 
     // Model output is an untrusted claim, so every call is on the record, refused ones too.
-    let (entity_type, entity_id) = match &task_id {
-        Some(task_id) => ("task", task_id.as_str()),
-        None => ("agent", context.agent_id.as_str()),
+    let (entity_type, entity_id) = match (&task_id, &memory_path) {
+        (Some(task_id), _) => ("task", task_id.as_str()),
+        (None, Some(path)) => ("memory", path.as_str()),
+        (None, None) => ("agent", context.agent_id.as_str()),
     };
     let details = json!({
         "run_id": context.run_id,
@@ -279,6 +316,29 @@ struct TaskCreate {
     assignee_agent_id: Option<AgentId>,
     parent_task_id: Option<TaskId>,
     priority: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MemorySearch {
+    query: String,
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct MemoryList {
+    folder: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MemoryRead {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct MemoryWrite {
+    path: String,
+    content: String,
+    message: String,
 }
 
 /// The agent behind a tool call.
@@ -447,6 +507,114 @@ impl Caller<'_> {
             .map_err(|error| error.to_string())?;
         Ok(summary(&task).to_string())
     }
+
+    fn memory(&self) -> Result<Arc<MemoryRepo>, String> {
+        self.state
+            .engine
+            .memory(&self.context.company_id)
+            .map_err(|error| match error {
+                EngineError::Memory(error) => memory_tool_error(error),
+                other => other.to_string(),
+            })
+    }
+
+    fn memory_search(&self, args: MemorySearch) -> ToolOutcome {
+        let limit = args.limit.unwrap_or(20).clamp(1, 100) as usize;
+        let repo = self.memory()?;
+        let hits: Vec<_> = repo
+            .search(&args.query, limit)
+            .map_err(memory_tool_error)?
+            .into_iter()
+            .map(to_core_search_hit)
+            .collect();
+        Ok(json!({"hits": hits}).to_string())
+    }
+
+    fn memory_list(&self, args: MemoryList) -> ToolOutcome {
+        let repo = self.memory()?;
+        let pages: Vec<_> = repo
+            .list(args.folder.as_deref())
+            .map_err(memory_tool_error)?
+            .into_iter()
+            .map(to_core_page_info)
+            .collect();
+        Ok(json!({"pages": pages}).to_string())
+    }
+
+    fn memory_read(&self, args: MemoryRead) -> ToolOutcome {
+        let repo = self.memory()?;
+        let page = to_core_page(repo.read(&args.path).map_err(memory_tool_error)?);
+        Ok(json!({"page": page}).to_string())
+    }
+
+    fn memory_write(&self, args: MemoryWrite) -> ToolOutcome {
+        if is_handoffs_path(&args.path) {
+            return Err(
+                "agents cannot write under handoffs/; zerohead writes handoffs automatically"
+                    .into(),
+            );
+        }
+        let message = args.message.trim();
+        if message.is_empty() {
+            return Err("message must not be empty".into());
+        }
+        let agent = self
+            .db
+            .get_agent(&self.context.agent_id)
+            .map_err(|error| error.to_string())?;
+        let author = author_for_agent(&agent);
+        let repo = self.memory()?;
+        match agent.trust {
+            AgentTrust::Trusted => {
+                let change = to_core_change(
+                    repo.write(&args.path, &args.content, &author, message)
+                        .map_err(memory_tool_error)?,
+                );
+                if change.changed {
+                    self.state.engine.publish(
+                        &self.context.company_id,
+                        Event::MemoryChanged {
+                            change: change.clone(),
+                        },
+                    );
+                }
+                Ok(json!({"status": "committed", "change": change}).to_string())
+            }
+            AgentTrust::Low => {
+                let proposal = to_core_proposal(
+                    repo.propose(&args.path, &args.content, &author, message)
+                        .map_err(memory_tool_error)?,
+                );
+                self.state.engine.publish(
+                    &self.context.company_id,
+                    Event::MemoryProposalCreated {
+                        proposal: proposal.clone(),
+                    },
+                );
+                Ok(json!({
+                    "status": "pending_approval",
+                    "message": "Proposed memory change saved and is waiting for the owner's approval.",
+                    "proposal_id": proposal.id,
+                    "path": proposal.path,
+                })
+                .to_string())
+            }
+        }
+    }
+}
+
+fn is_handoffs_path(path: &str) -> bool {
+    let trimmed = path.trim_start_matches('/');
+    trimmed == "handoffs" || trimmed.starts_with("handoffs/") || trimmed.starts_with("handoffs\\")
+}
+
+fn memory_tool_error(error: MemoryError) -> String {
+    match error {
+        MemoryError::GitUnavailable => {
+            "git is required for company memory; install git and make sure it is on PATH".into()
+        }
+        other => other.to_string(),
+    }
 }
 
 fn parse_status(name: &str) -> Result<TaskStatus, String> {
@@ -493,7 +661,11 @@ mod tests {
                 "task_list_mine",
                 "task_comment",
                 "task_set_status",
-                "task_create"
+                "task_create",
+                "memory_search",
+                "memory_list",
+                "memory_read",
+                "memory_write",
             ]
         );
         for tool in &tools {

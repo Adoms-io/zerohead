@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 zerohead-core.workspace = true
 zerohead-engine.workspace = true
+zerohead-memory.workspace = true
 zerohead-store.workspace = true
 axum.workspace = true
 serde.workspace = true

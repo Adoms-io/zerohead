@@ -111,7 +111,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 28] = [
+pub const METHODS: [&str; 39] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -140,6 +140,17 @@ pub const METHODS: [&str; 28] = [
     "runs.log",
     "runs.cancel",
     "activity.list",
+    "memory.list",
+    "memory.read",
+    "memory.write",
+    "memory.delete",
+    "memory.search",
+    "memory.changes",
+    "memory.change_diff",
+    "memory.undo",
+    "memory.proposals",
+    "memory.approve",
+    "memory.reject",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -599,6 +610,146 @@ pub struct ActivityListResult {
     pub activity: Vec<Activity>,
 }
 
+// Memory
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct MemoryListParams {
+    pub company_id: CompanyId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryListResult {
+    pub pages: Vec<MemoryPageInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryReadParams {
+    pub company_id: CompanyId,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryPageResult {
+    pub page: MemoryPage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct MemoryWriteParams {
+    pub company_id: CompanyId,
+    pub path: String,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct MemoryDeleteParams {
+    pub company_id: CompanyId,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryChangeResult {
+    pub change: MemoryChange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct MemorySearchParams {
+    pub company_id: CompanyId,
+    pub query: String,
+    /// Defaults to 50, at most 500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemorySearchResult {
+    pub hits: Vec<MemorySearchHit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct MemoryChangesParams {
+    pub company_id: CompanyId,
+    /// Newest first. Defaults to 50, at most 500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Return changes strictly older than this change ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryChangesResult {
+    pub changes: Vec<MemoryChange>,
+    /// Pass as `before` to load the next page; omitted when there are no older changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryChangeDiffParams {
+    pub company_id: CompanyId,
+    pub change_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryChangeDiffResult {
+    pub change_id: String,
+    pub diff: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryUndoParams {
+    pub company_id: CompanyId,
+    pub change_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryProposalsParams {
+    pub company_id: CompanyId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryProposalsResult {
+    pub proposals: Vec<MemoryProposal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryApproveParams {
+    pub company_id: CompanyId,
+    pub proposal_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct MemoryRejectParams {
+    pub company_id: CompanyId,
+    pub proposal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// The params and result types of one method. Only used to give the web app a typed method
 /// table; see [`Methods`].
 #[derive(TS)]
@@ -669,6 +820,28 @@ pub struct Methods {
     pub runs_cancel: MethodDef<RunsCancelParams, Empty>,
     #[ts(rename = "activity.list")]
     pub activity_list: MethodDef<ActivityListParams, ActivityListResult>,
+    #[ts(rename = "memory.list")]
+    pub memory_list: MethodDef<MemoryListParams, MemoryListResult>,
+    #[ts(rename = "memory.read")]
+    pub memory_read: MethodDef<MemoryReadParams, MemoryPageResult>,
+    #[ts(rename = "memory.write")]
+    pub memory_write: MethodDef<MemoryWriteParams, MemoryChangeResult>,
+    #[ts(rename = "memory.delete")]
+    pub memory_delete: MethodDef<MemoryDeleteParams, MemoryChangeResult>,
+    #[ts(rename = "memory.search")]
+    pub memory_search: MethodDef<MemorySearchParams, MemorySearchResult>,
+    #[ts(rename = "memory.changes")]
+    pub memory_changes: MethodDef<MemoryChangesParams, MemoryChangesResult>,
+    #[ts(rename = "memory.change_diff")]
+    pub memory_change_diff: MethodDef<MemoryChangeDiffParams, MemoryChangeDiffResult>,
+    #[ts(rename = "memory.undo")]
+    pub memory_undo: MethodDef<MemoryUndoParams, MemoryChangeResult>,
+    #[ts(rename = "memory.proposals")]
+    pub memory_proposals: MethodDef<MemoryProposalsParams, MemoryProposalsResult>,
+    #[ts(rename = "memory.approve")]
+    pub memory_approve: MethodDef<MemoryApproveParams, MemoryChangeResult>,
+    #[ts(rename = "memory.reject")]
+    pub memory_reject: MethodDef<MemoryRejectParams, Empty>,
 }
 
 #[cfg(test)]

@@ -194,7 +194,11 @@ async fn the_endpoint_works_only_with_the_token_of_an_active_run() {
             "task_list_mine",
             "task_comment",
             "task_set_status",
-            "task_create"
+            "task_create",
+            "memory_search",
+            "memory_list",
+            "memory_read",
+            "memory_write",
         ]
     );
     assert_eq!(
@@ -615,5 +619,213 @@ async fn every_tool_call_is_recorded_with_its_run() {
         .await["runs"]
         .clone();
     assert_eq!(runs.as_array().unwrap().len(), 1);
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn memory_tools_enforce_trust_paths_and_log_activity_without_waking() {
+    let mut org = org().await;
+    let company_id = org.company_id.clone();
+    org.client
+        .ok("events.subscribe", json!({"company_id": company_id}))
+        .await;
+
+    // Make Junior a low-trust agent; Boss stays trusted (default).
+    let junior_id = org.member("Junior").id.clone();
+    org.client
+        .ok(
+            "agents.update",
+            json!({"company_id": company_id, "agent_id": junior_id, "trust": "low"}),
+        )
+        .await;
+    org.client.event_named("agent.updated").await;
+
+    // Trusted agent writes directly, emits memory.changed, and can search/list/read it.
+    let boss_id = org.member("Boss").id.as_str().unwrap().to_owned();
+    let boss_run_id = org.task(&org.member("Boss").task.clone()).await["checkout_run_id"].clone();
+    let written = org
+        .tool(
+            "Boss",
+            "memory_write",
+            json!({
+                "path": "decisions/database.md",
+                "content": "# Database\n\nUse SQLite with WAL mode.\n",
+                "message": "Record database choice",
+            }),
+        )
+        .await
+        .unwrap();
+    let written: Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(written["status"], "committed");
+    assert_eq!(written["change"]["author_id"], format!("agent:{boss_id}"));
+    assert_eq!(written["change"]["author_name"], "Boss");
+
+    let changed_event = org.client.event_named("memory.changed").await;
+    assert_eq!(
+        changed_event["data"]["change"]["id"],
+        written["change"]["id"]
+    );
+
+    let listed = org
+        .tool("Boss", "memory_list", json!({"folder": "decisions"}))
+        .await
+        .unwrap();
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["pages"][0]["path"], "decisions/database.md");
+
+    let read = org
+        .tool(
+            "Boss",
+            "memory_read",
+            json!({"path": "decisions/database.md"}),
+        )
+        .await
+        .unwrap();
+    let read: Value = serde_json::from_str(&read).unwrap();
+    assert_eq!(read["page"]["title"], "Database");
+    assert!(
+        read["page"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("WAL mode")
+    );
+
+    let found = org
+        .tool(
+            "Boss",
+            "memory_search",
+            json!({"query": "SQLite", "limit": 5}),
+        )
+        .await
+        .unwrap();
+    let found: Value = serde_json::from_str(&found).unwrap();
+    assert_eq!(found["hits"][0]["path"], "decisions/database.md");
+
+    // Low-trust agent writes become proposals and are NOT committed.
+    let proposed = org
+        .tool(
+            "Junior",
+            "memory_write",
+            json!({
+                "path": "skills/deploy.md",
+                "content": "# Deploy\n\nRun cargo test first.\n",
+                "message": "Propose deploy skill",
+            }),
+        )
+        .await
+        .unwrap();
+    let proposed: Value = serde_json::from_str(&proposed).unwrap();
+    assert_eq!(proposed["status"], "pending_approval");
+    assert!(
+        proposed["message"]
+            .as_str()
+            .unwrap()
+            .contains("waiting for the owner's approval"),
+        "{proposed}"
+    );
+    let proposal_event = org.client.event_named("memory.proposal_created").await;
+    assert_eq!(
+        proposal_event["data"]["proposal"]["id"],
+        proposed["proposal_id"]
+    );
+    assert_eq!(
+        proposal_event["data"]["proposal"]["path"],
+        "skills/deploy.md"
+    );
+    assert!(
+        org.tool("Boss", "memory_read", json!({"path": "skills/deploy.md"}))
+            .await
+            .is_err(),
+        "a proposal must not be committed before approval"
+    );
+
+    // Agents cannot write under handoffs/ (trusted or low) and bad paths are rejected.
+    for (agent, path) in [
+        ("Boss", "handoffs/task-1.md"),
+        ("Junior", "handoffs/task-1.md"),
+        ("Boss", "../outside.md"),
+        ("Boss", "outside/page.md"),
+        ("Boss", "decisions/not-markdown.txt"),
+    ] {
+        let refused = org
+            .tool(
+                agent,
+                "memory_write",
+                json!({"path": path, "content": "nope", "message": "try"}),
+            )
+            .await
+            .unwrap_err();
+        if path.starts_with("handoffs/") {
+            assert!(
+                refused.contains("handoffs/"),
+                "expected handoffs refusal for {agent}: {refused}"
+            );
+        }
+    }
+
+    // Agents cannot delete or undo: those tools are not exposed.
+    for forbidden in ["memory_delete", "memory_undo"] {
+        let (_, resp) = rpc(
+            &org.url(),
+            Some(&org.member("Boss").token),
+            "tools/call",
+            json!({"name": forbidden, "arguments": {}}),
+        )
+        .await;
+        assert_eq!(resp["error"]["code"], -32602, "{forbidden}: {resp}");
+    }
+
+    // Every memory tool call (succeeded and refused) is in the activity log.
+    let activity = org
+        .client
+        .ok(
+            "activity.list",
+            json!({"company_id": company_id, "limit": 50}),
+        )
+        .await["activity"]
+        .clone();
+    let entries = activity.as_array().unwrap();
+    for expected in [
+        "tool.memory_write",
+        "tool.memory_list",
+        "tool.memory_read",
+        "tool.memory_search",
+    ] {
+        assert!(
+            entries.iter().any(|entry| entry["action"] == expected),
+            "missing {expected} in activity"
+        );
+    }
+    let refused_handoff = entries
+        .iter()
+        .find(|entry| {
+            entry["action"] == "tool.memory_write"
+                && entry["entity_id"] == "handoffs/task-1.md"
+                && entry["details"]["run_id"] == boss_run_id
+        })
+        .expect("refused handoffs write is logged");
+    assert_eq!(refused_handoff["details"]["ok"], false);
+
+    // Runaway check: memory writes did not create any extra wakeups or runs for Boss or Junior.
+    let boss_runs = org
+        .client
+        .ok(
+            "runs.list",
+            json!({"company_id": company_id, "agent_id": boss_id}),
+        )
+        .await["runs"]
+        .clone();
+    assert_eq!(boss_runs.as_array().unwrap().len(), 1);
+    let junior_runs = org
+        .client
+        .ok(
+            "runs.list",
+            json!({"company_id": company_id, "agent_id": junior_id}),
+        )
+        .await["runs"]
+        .clone();
+    assert_eq!(junior_runs.as_array().unwrap().len(), 1);
+
     org.server.stop().await;
 }

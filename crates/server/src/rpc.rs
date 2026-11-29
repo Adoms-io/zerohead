@@ -11,7 +11,12 @@ use zerohead_core::{
     Actor, Agent, AgentId, AgentTrust, CompanyId, Event, RpcError, TaskKind, TaskPriority,
     TaskStatus,
 };
+use zerohead_engine::memory::{
+    author_for_user, to_core_change, to_core_page, to_core_page_info, to_core_proposal,
+    to_core_search_hit,
+};
 use zerohead_engine::{EngineError, tree};
+use zerohead_memory::MemoryError;
 use zerohead_store::{CompanyDb, NewAgent, NewTask, RunFilter, StoreError, TaskFilter, TaskPatch};
 
 use crate::AppState;
@@ -39,12 +44,35 @@ impl From<StoreError> for Failure {
     }
 }
 
+impl From<MemoryError> for Failure {
+    fn from(error: MemoryError) -> Self {
+        Self(match error {
+            MemoryError::GitUnavailable => RpcError::internal(
+                "git is required for company memory; install git and make sure it is on PATH",
+            ),
+            MemoryError::InvalidPath(_)
+            | MemoryError::PageTooLarge
+            | MemoryError::InvalidInput(_)
+            | MemoryError::CannotUndo => RpcError::invalid(error.to_string()),
+            MemoryError::NotFound(_)
+            | MemoryError::ChangeNotFound(_)
+            | MemoryError::ProposalNotFound(_) => RpcError::not_found(error.to_string()),
+            MemoryError::Conflict => RpcError::conflict(error.to_string()),
+            other => {
+                tracing::error!(error = %other, "memory request failed");
+                RpcError::internal("internal error")
+            }
+        })
+    }
+}
+
 impl From<EngineError> for Failure {
     fn from(error: EngineError) -> Self {
         match error {
             EngineError::Invalid(message) => Self(RpcError::invalid(message)),
             EngineError::Conflict(message) => Self(RpcError::conflict(message)),
             EngineError::Store(error) => error.into(),
+            EngineError::Memory(error) => error.into(),
             other => {
                 tracing::error!(error = %other, "request failed");
                 Self(RpcError::internal("internal error"))
@@ -100,6 +128,17 @@ pub(crate) fn dispatch(state: &AppState, method: &str, raw: Value) -> Outcome<Va
         "runs.log" => call(raw, |p| runs_log(state, p)),
         "runs.cancel" => call(raw, |p| runs_cancel(state, p)),
         "activity.list" => call(raw, |p| activity_list(state, p)),
+        "memory.list" => call(raw, |p| memory_list(state, p)),
+        "memory.read" => call(raw, |p| memory_read(state, p)),
+        "memory.write" => call(raw, |p| memory_write(state, p)),
+        "memory.delete" => call(raw, |p| memory_delete(state, p)),
+        "memory.search" => call(raw, |p| memory_search(state, p)),
+        "memory.changes" => call(raw, |p| memory_changes(state, p)),
+        "memory.change_diff" => call(raw, |p| memory_change_diff(state, p)),
+        "memory.undo" => call(raw, |p| memory_undo(state, p)),
+        "memory.proposals" => call(raw, |p| memory_proposals(state, p)),
+        "memory.approve" => call(raw, |p| memory_approve(state, p)),
+        "memory.reject" => call(raw, |p| memory_reject(state, p)),
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -486,6 +525,188 @@ fn activity_list(state: &AppState, p: ActivityListParams) -> Outcome<ActivityLis
     })
 }
 
+// Memory
+
+fn memory_message(requested: Option<&str>, fallback: String) -> String {
+    match requested {
+        Some(message) if !message.trim().is_empty() => message.trim().to_owned(),
+        _ => fallback,
+    }
+}
+
+fn memory_list(state: &AppState, p: MemoryListParams) -> Outcome<MemoryListResult> {
+    let repo = state.engine.memory(&p.company_id)?;
+    let pages = repo
+        .list(p.folder.as_deref())?
+        .into_iter()
+        .map(to_core_page_info)
+        .collect();
+    Ok(MemoryListResult { pages })
+}
+
+fn memory_read(state: &AppState, p: MemoryReadParams) -> Outcome<MemoryPageResult> {
+    let repo = state.engine.memory(&p.company_id)?;
+    let page = to_core_page(repo.read(&p.path)?);
+    Ok(MemoryPageResult { page })
+}
+
+fn memory_write(state: &AppState, p: MemoryWriteParams) -> Outcome<MemoryChangeResult> {
+    let db = state.store.company(&p.company_id)?;
+    let repo = state.engine.memory(&p.company_id)?;
+    let message = memory_message(p.message.as_deref(), format!("Update {}", p.path));
+    let change = to_core_change(repo.write(&p.path, &p.content, &author_for_user(), &message)?);
+    if change.changed {
+        db.add_activity(
+            &Actor::User,
+            "memory.written",
+            "memory",
+            &p.path,
+            json!({"change_id": change.id}),
+        )?;
+        state.engine.publish(
+            &p.company_id,
+            Event::MemoryChanged {
+                change: change.clone(),
+            },
+        );
+    }
+    Ok(MemoryChangeResult { change })
+}
+
+fn memory_delete(state: &AppState, p: MemoryDeleteParams) -> Outcome<MemoryChangeResult> {
+    let db = state.store.company(&p.company_id)?;
+    let repo = state.engine.memory(&p.company_id)?;
+    let message = memory_message(p.message.as_deref(), format!("Delete {}", p.path));
+    let change = to_core_change(repo.delete(&p.path, &author_for_user(), &message)?);
+    if change.changed {
+        db.add_activity(
+            &Actor::User,
+            "memory.deleted",
+            "memory",
+            &p.path,
+            json!({"change_id": change.id}),
+        )?;
+        state.engine.publish(
+            &p.company_id,
+            Event::MemoryChanged {
+                change: change.clone(),
+            },
+        );
+    }
+    Ok(MemoryChangeResult { change })
+}
+
+fn memory_search(state: &AppState, p: MemorySearchParams) -> Outcome<MemorySearchResult> {
+    let repo = state.engine.memory(&p.company_id)?;
+    let hits = repo
+        .search(&p.query, limit(p.limit) as usize)?
+        .into_iter()
+        .map(to_core_search_hit)
+        .collect();
+    Ok(MemorySearchResult { hits })
+}
+
+fn memory_changes(state: &AppState, p: MemoryChangesParams) -> Outcome<MemoryChangesResult> {
+    let repo = state.engine.memory(&p.company_id)?;
+    let page_size = limit(p.limit) as usize;
+    let mut changes: Vec<_> = repo
+        .changes(page_size + 1, p.before.as_deref())?
+        .into_iter()
+        .map(to_core_change)
+        .collect();
+    let next_before = if changes.len() > page_size {
+        changes.truncate(page_size);
+        changes.last().map(|change| change.id.clone())
+    } else {
+        None
+    };
+    Ok(MemoryChangesResult {
+        changes,
+        next_before,
+    })
+}
+
+fn memory_change_diff(
+    state: &AppState,
+    p: MemoryChangeDiffParams,
+) -> Outcome<MemoryChangeDiffResult> {
+    let repo = state.engine.memory(&p.company_id)?;
+    let diff = repo.change_diff(&p.change_id)?;
+    Ok(MemoryChangeDiffResult {
+        change_id: p.change_id,
+        diff,
+    })
+}
+
+fn memory_undo(state: &AppState, p: MemoryUndoParams) -> Outcome<MemoryChangeResult> {
+    let db = state.store.company(&p.company_id)?;
+    let repo = state.engine.memory(&p.company_id)?;
+    let change = to_core_change(repo.undo(&p.change_id, &author_for_user())?);
+    if change.changed {
+        db.add_activity(
+            &Actor::User,
+            "memory.undone",
+            "memory",
+            &p.change_id,
+            json!({"change_id": change.id}),
+        )?;
+        state.engine.publish(
+            &p.company_id,
+            Event::MemoryChanged {
+                change: change.clone(),
+            },
+        );
+    }
+    Ok(MemoryChangeResult { change })
+}
+
+fn memory_proposals(state: &AppState, p: MemoryProposalsParams) -> Outcome<MemoryProposalsResult> {
+    let repo = state.engine.memory(&p.company_id)?;
+    let proposals = repo
+        .proposals()?
+        .into_iter()
+        .map(to_core_proposal)
+        .collect();
+    Ok(MemoryProposalsResult { proposals })
+}
+
+fn memory_approve(state: &AppState, p: MemoryApproveParams) -> Outcome<MemoryChangeResult> {
+    let db = state.store.company(&p.company_id)?;
+    let repo = state.engine.memory(&p.company_id)?;
+    let change = to_core_change(repo.approve(&p.proposal_id, &author_for_user())?);
+    if change.changed {
+        db.add_activity(
+            &Actor::User,
+            "memory.proposal_approved",
+            "memory",
+            &p.proposal_id,
+            json!({"change_id": change.id}),
+        )?;
+        state.engine.publish(
+            &p.company_id,
+            Event::MemoryChanged {
+                change: change.clone(),
+            },
+        );
+    }
+    Ok(MemoryChangeResult { change })
+}
+
+fn memory_reject(state: &AppState, p: MemoryRejectParams) -> Outcome<Empty> {
+    let db = state.store.company(&p.company_id)?;
+    let repo = state.engine.memory(&p.company_id)?;
+    let reason = p.reason.as_deref().unwrap_or("");
+    repo.reject(&p.proposal_id, &author_for_user(), reason)?;
+    db.add_activity(
+        &Actor::User,
+        "memory.proposal_rejected",
+        "memory",
+        &p.proposal_id,
+        json!({"reason": reason}),
+    )?;
+    Ok(Empty {})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,5 +717,53 @@ mod tests {
         assert_eq!(limit(Some(7)), 7);
         assert_eq!(limit(Some(0)), 1);
         assert_eq!(limit(Some(10_000)), 500);
+    }
+
+    #[test]
+    fn memory_errors_map_to_expected_rpc_codes_and_git_message() {
+        let missing_git = Failure::from(MemoryError::GitUnavailable).0;
+        assert_eq!(missing_git.code, zerohead_core::ErrorCode::Internal);
+        assert!(
+            missing_git
+                .message
+                .to_lowercase()
+                .contains("git is required"),
+            "{}",
+            missing_git.message
+        );
+        assert_eq!(
+            Failure::from(MemoryError::InvalidPath("bad".into())).0.code,
+            zerohead_core::ErrorCode::Invalid
+        );
+        assert_eq!(
+            Failure::from(MemoryError::InvalidInput("bad".into()))
+                .0
+                .code,
+            zerohead_core::ErrorCode::Invalid
+        );
+        assert_eq!(
+            Failure::from(MemoryError::PageTooLarge).0.code,
+            zerohead_core::ErrorCode::Invalid
+        );
+        assert_eq!(
+            Failure::from(MemoryError::NotFound("x".into())).0.code,
+            zerohead_core::ErrorCode::NotFound
+        );
+        assert_eq!(
+            Failure::from(MemoryError::ChangeNotFound("x".into()))
+                .0
+                .code,
+            zerohead_core::ErrorCode::NotFound
+        );
+        assert_eq!(
+            Failure::from(MemoryError::ProposalNotFound("x".into()))
+                .0
+                .code,
+            zerohead_core::ErrorCode::NotFound
+        );
+        assert_eq!(
+            Failure::from(MemoryError::Conflict).0.code,
+            zerohead_core::ErrorCode::Conflict
+        );
     }
 }
