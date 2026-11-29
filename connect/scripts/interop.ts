@@ -1129,12 +1129,13 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
   }
   const relayConnections = () => computerRequests().filter((r) => r.path === "/v1/relay/computer").length;
 
-  await check("zerohead serve that was never linked contacts no service", async () => {
-    const before = computerRequests().length;
-    await sleep(2_000);
-    assert(computerRequests().length === before, "an unlinked server made a request to the service");
+  // A server that was never linked does not know this service's address, so counting its
+  // requests here would prove nothing; that it contacts no service holds by construction (the
+  // server starts a link only from its link file). This checks that it starts unlinked.
+  await check("zerohead serve starts unlinked", async () => {
     const status = await zerohead("connect", "status");
     assert(status.includes("Connect: not linked"), `status said: ${status}`);
+    assert(status.includes("Server: running"), `status said: ${status}`);
   });
 
   await check("zerohead connect refuses an address that is not https", async () => {

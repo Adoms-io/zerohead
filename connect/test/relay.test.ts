@@ -380,11 +380,11 @@ describe("WebSocket Relay (Durable Objects Hibernation)", () => {
     });
     expect(listed.status).toBe(200);
     const body = (await listed.json()) as {
-      devices: Array<{ id: string; name: string; public_key_hash: string }>;
+      devices: Array<{ id: string; name: string }>;
     };
     expect(body.devices.map((device) => device.id)).toEqual(devices.map((device) => device.id));
     expect(body.devices[0]!.name.length).toBeGreaterThan(0);
-    expect(Object.keys(body.devices[0]!).sort()).toEqual(["id", "name", "public_key_hash"]);
+    expect(Object.keys(body.devices[0]!).sort()).toEqual(["id", "name"]);
 
     const asOwner = await apiFetch("/v1/computers/me/devices", { headers: { Cookie: owner.cookie } });
     expect(asOwner.status).toBe(401);

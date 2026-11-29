@@ -39,11 +39,67 @@ pub(crate) const DEFAULT_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// time a `/ws` connection has to sign in.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The relay closes a computer socket that sends more than 600 messages in 10 seconds
-/// (PROTOCOL.md §6.5). The link sends at most this many in any 10 seconds and holds the rest, so
+/// (PROTOCOL.md §6.5). The link sends at most this many data frames per window and holds the rest, so
 /// a busy session waits (and its application sees the backpressure) instead of every device
 /// being dropped.
-pub(crate) const OUTBOUND_WINDOW: Duration = Duration::from_secs(10);
+/// The relay counts 10 seconds at arrival; the link counts 11 at sending, so frames that bunch
+/// up in transit cannot add up to more than the limit in any 10 seconds the relay sees.
+pub(crate) const OUTBOUND_WINDOW: Duration = Duration::from_secs(11);
 pub(crate) const OUTBOUND_LIMIT: usize = 500;
+/// Every frame the computer writes counts, data or not. Data stops at [`OUTBOUND_LIMIT`]; the
+/// room above it is kept for `CLOSE` frames, so a close goes out at once even when the data
+/// budget is spent. Past this, a `CLOSE` waits for the window too, and the relay's 600 is never
+/// reached.
+pub(crate) const OUTBOUND_HARD_LIMIT: usize = 590;
+
+/// What the computer has written in the last [`OUTBOUND_WINDOW`], and the `CLOSE` frames that
+/// wait for room.
+#[derive(Default)]
+struct Pacer {
+    sent: VecDeque<Instant>,
+    deferred: VecDeque<(u32, CloseFrame)>,
+}
+
+impl Pacer {
+    fn prune(&mut self) {
+        let now = Instant::now();
+        while self
+            .sent
+            .front()
+            .is_some_and(|first| now.duration_since(*first) >= OUTBOUND_WINDOW)
+        {
+            self.sent.pop_front();
+        }
+    }
+
+    fn data_allowed(&self) -> bool {
+        self.sent.len() < OUTBOUND_LIMIT && self.deferred.is_empty()
+    }
+
+    fn control_allowed(&self) -> bool {
+        self.sent.len() < OUTBOUND_HARD_LIMIT
+    }
+
+    /// Whether something waits for the window to move.
+    fn waiting(&self) -> bool {
+        self.sent.len() >= OUTBOUND_LIMIT || !self.deferred.is_empty()
+    }
+
+    /// When the oldest counted frame leaves the window.
+    fn next_room(&self) -> Instant {
+        self.sent
+            .front()
+            .map_or_else(Instant::now, |first| *first + OUTBOUND_WINDOW)
+    }
+}
+
+/// A close requested for a live session, carried to the socket task outside the paced queue.
+pub(crate) struct CloseRequest {
+    conn_id: u32,
+    session_id: u64,
+    close: CloseFrame,
+    done: oneshot::Sender<()>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkStatus {
@@ -76,19 +132,16 @@ pub struct Session {
     pub device_id: String,
     pub incoming: mpsc::Receiver<Vec<u8>>,
     pub outgoing: mpsc::Sender<Vec<u8>>,
-    closer: oneshot::Sender<CloseFrame>,
+    closer: SessionCloser,
 }
 
 impl Session {
-    /// Ends the session with this close code, which the relay passes to the device. Messages
-    /// still queued in `outgoing` are dropped. Dropping the session instead closes it with
-    /// `1000` after the queued messages are sent.
-    pub fn close(self, code: u16, reason: &str) {
-        let mut reason = reason.to_owned();
-        while reason.len() > 123 {
-            reason.pop();
-        }
-        let _ = self.closer.send(CloseFrame { code, reason });
+    /// Ends the session at once with this close code, which the relay passes to the device: the
+    /// session leaves the link's live set, messages still queued for it are dropped and never
+    /// sent, and the `CLOSE` frame is written ahead of any data, outside the data budget.
+    /// Dropping the session instead closes it with `1000` after the queued messages are sent.
+    pub fn close(self, code: u16, reason: &str) -> CloseDone {
+        self.closer.close(code, reason)
     }
 
     /// A handle that ends the session like [`Session::close`], for a task that does not own it.
@@ -99,7 +152,7 @@ impl Session {
                 incoming: self.incoming,
                 outgoing: self.outgoing,
             },
-            SessionCloser(self.closer),
+            self.closer,
         )
     }
 }
@@ -111,16 +164,38 @@ pub struct SessionParts {
     pub outgoing: mpsc::Sender<Vec<u8>>,
 }
 
-/// Ends a session with a close code. Dropping it does nothing.
-pub struct SessionCloser(oneshot::Sender<CloseFrame>);
+/// Ends a session with a close code, like [`Session::close`]. Dropping it does nothing.
+pub struct SessionCloser {
+    control: mpsc::UnboundedSender<CloseRequest>,
+    conn_id: u32,
+    session_id: u64,
+}
 
 impl SessionCloser {
-    pub fn close(self, code: u16, reason: &str) {
+    pub fn close(self, code: u16, reason: &str) -> CloseDone {
         let mut reason = reason.to_owned();
         while reason.len() > 123 {
             reason.pop();
         }
-        let _ = self.0.send(CloseFrame { code, reason });
+        let (done, finished) = oneshot::channel();
+        let _ = self.control.send(CloseRequest {
+            conn_id: self.conn_id,
+            session_id: self.session_id,
+            close: CloseFrame { code, reason },
+            done,
+        });
+        CloseDone(finished)
+    }
+}
+
+/// Resolves once the socket task has taken the session out of its live set and written (or, past
+/// the relay's limit, queued) the `CLOSE` frame; also when the connection is already gone. From
+/// then on nothing more is sent to the device.
+pub struct CloseDone(oneshot::Receiver<()>);
+
+impl CloseDone {
+    pub async fn wait(self) {
+        let _ = self.0.await;
     }
 }
 
@@ -461,7 +536,8 @@ async fn connect_once(
     // Device sockets whose handshake has not arrived yet, with when they opened.
     let mut expect_open: HashMap<u32, (String, Instant)> = HashMap::new();
     let mut next_session_id = 1u64;
-    let mut sent_at: VecDeque<Instant> = VecDeque::new();
+    let mut pacer = Pacer::default();
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel::<CloseRequest>();
     let mut sweep = tokio::time::interval(Duration::from_secs(1));
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -479,6 +555,7 @@ async fn connect_once(
             return ConnectEnd::Stopped;
         }
         tokio::select! {
+            biased;
             changed = stop.changed() => {
                 if changed.is_err() || *stop.borrow() {
                     let close = WsCloseFrame {
@@ -493,12 +570,22 @@ async fn connect_once(
                     return ConnectEnd::Stopped;
                 }
             }
-            () = tokio::time::sleep_until(
-                sent_at.front().map_or_else(Instant::now, |first| *first + OUTBOUND_WINDOW)
-            ), if sent_at.len() >= OUTBOUND_LIMIT => {
-                let now = Instant::now();
-                while sent_at.front().is_some_and(|first| now.duration_since(*first) >= OUTBOUND_WINDOW) {
-                    sent_at.pop_front();
+            Some(request) = control_rx.recv() => {
+                // A requested close takes effect now: the session leaves the live set, so any of
+                // its data still queued is dropped by the session check below.
+                if live.get(&request.conn_id).is_some_and(|s| s.session_id == request.session_id) {
+                    live.remove(&request.conn_id);
+                    if send_close(&mut sink, stop, write_timeout, &mut pacer, request.conn_id, request.close.code, &request.close.reason).await.is_err() {
+                        let _ = request.done.send(());
+                        return ConnectEnd::Retryable { was_online: true };
+                    }
+                }
+                let _ = request.done.send(());
+            }
+            () = tokio::time::sleep_until(pacer.next_room()), if pacer.waiting() => {
+                pacer.prune();
+                if flush_deferred(&mut sink, stop, write_timeout, &mut pacer).await.is_err() {
+                    return ConnectEnd::Retryable { was_online: true };
                 }
             }
             _ = sweep.tick() => {
@@ -510,17 +597,16 @@ async fn connect_once(
                     .collect();
                 for conn_id in late {
                     expect_open.remove(&conn_id);
-                    if send_close(&mut sink, stop, write_timeout, conn_id, 4401, "unauthorized").await.is_err() {
+                    if send_close(&mut sink, stop, write_timeout, &mut pacer, conn_id, 4401, "unauthorized").await.is_err() {
                         return ConnectEnd::Retryable { was_online: true };
                     }
                 }
-                let now = Instant::now();
-                while sent_at.front().is_some_and(|first| now.duration_since(*first) >= OUTBOUND_WINDOW) {
-                    sent_at.pop_front();
+                pacer.prune();
+                if flush_deferred(&mut sink, stop, write_timeout, &mut pacer).await.is_err() {
+                    return ConnectEnd::Retryable { was_online: true };
                 }
             }
-            outbound = out_rx.recv(), if sent_at.len() < OUTBOUND_LIMIT => {
-                sent_at.push_back(Instant::now());
+            outbound = out_rx.recv(), if pacer.data_allowed() => {
                 if let Some(command) = outbound {
                     match command {
                         Outbound::Data { conn_id, session_id, payload } => {
@@ -536,12 +622,12 @@ async fn connect_once(
                                         };
                                         let Ok(encoded) = frame.encode() else {
                                             live.remove(&conn_id);
-                                            if send_close(&mut sink, stop, write_timeout, conn_id, 4400, "decryption_failed").await.is_err() {
+                                            if send_close(&mut sink, stop, write_timeout, &mut pacer, conn_id, 4400, "decryption_failed").await.is_err() {
                                                 return ConnectEnd::Retryable { was_online: true };
                                             }
                                             continue;
                                         };
-                                        if send_bounded(&mut sink, stop, write_timeout, Message::Binary(encoded.into()))
+                                        if send_bounded(&mut sink, stop, write_timeout, &mut pacer, Message::Binary(encoded.into()))
                                             .await
                                             .is_err()
                                         {
@@ -550,7 +636,7 @@ async fn connect_once(
                                     }
                                     Err(_) => {
                                         live.remove(&conn_id);
-                                        if send_close(&mut sink, stop, write_timeout, conn_id, 4400, "decryption_failed").await.is_err() {
+                                        if send_close(&mut sink, stop, write_timeout, &mut pacer, conn_id, 4400, "decryption_failed").await.is_err() {
                                             return ConnectEnd::Retryable { was_online: true };
                                         }
                                     }
@@ -560,7 +646,7 @@ async fn connect_once(
                         Outbound::Close { conn_id, session_id, close } => {
                             if live.get(&conn_id).is_some_and(|s| s.session_id == session_id) {
                                 live.remove(&conn_id);
-                                if send_close(&mut sink, stop, write_timeout, conn_id, close.code, &close.reason).await.is_err() {
+                                if send_close(&mut sink, stop, write_timeout, &mut pacer, conn_id, close.code, &close.reason).await.is_err() {
                                     return ConnectEnd::Retryable { was_online: true };
                                 }
                             }
@@ -577,7 +663,7 @@ async fn connect_once(
                 };
                 match message {
                     Message::Text(text) if text == "ping" => {
-                        if send_bounded(&mut sink, stop, write_timeout, Message::Text("pong".into()))
+                        if send_bounded(&mut sink, stop, write_timeout, &mut pacer, Message::Text("pong".into()))
                             .await
                             .is_err()
                         {
@@ -585,11 +671,11 @@ async fn connect_once(
                         }
                     }
                     Message::Text(_) => {
-                        let _ = close_ws(&mut sink, stop, write_timeout, 1003, "unsupported_data").await;
+                        let _ = close_ws(&mut sink, stop, write_timeout, &mut pacer, 1003, "unsupported_data").await;
                         return ConnectEnd::Retryable { was_online: true };
                     }
                     Message::Ping(payload) => {
-                        if send_bounded(&mut sink, stop, write_timeout, Message::Pong(payload)).await.is_err() {
+                        if send_bounded(&mut sink, stop, write_timeout, &mut pacer, Message::Pong(payload)).await.is_err() {
                             return ConnectEnd::Retryable { was_online: true };
                         }
                     }
@@ -602,28 +688,28 @@ async fn connect_once(
                     }
                     Message::Binary(bytes) => {
                         if bytes.len() > 5 + MAX_RELAY_PAYLOAD {
-                            let _ = close_ws(&mut sink, stop, write_timeout, 1009, "message_too_big").await;
+                            let _ = close_ws(&mut sink, stop, write_timeout, &mut pacer, 1009, "message_too_big").await;
                             return ConnectEnd::Retryable { was_online: true };
                         }
                         let frame = match Frame::decode(&bytes) {
                             Ok(frame) => frame,
                             Err(_) => {
-                                let _ = close_ws(&mut sink, stop, write_timeout, 1002, "protocol_error").await;
+                                let _ = close_ws(&mut sink, stop, write_timeout, &mut pacer, 1002, "protocol_error").await;
                                 return ConnectEnd::Retryable { was_online: true };
                             }
                         };
                         match frame.kind {
                             FrameType::Open => {
                                 if live.contains_key(&frame.conn_id) || expect_open.contains_key(&frame.conn_id) {
-                                    let _ = close_ws(&mut sink, stop, write_timeout, 1002, "protocol_error").await;
+                                    let _ = close_ws(&mut sink, stop, write_timeout, &mut pacer, 1002, "protocol_error").await;
                                     return ConnectEnd::Retryable { was_online: true };
                                 }
                                 if frame.payload.is_empty() || frame.payload.len() > MAX_DEVICE_ID_BYTES {
-                                    let _ = close_ws(&mut sink, stop, write_timeout, 1002, "protocol_error").await;
+                                    let _ = close_ws(&mut sink, stop, write_timeout, &mut pacer, 1002, "protocol_error").await;
                                     return ConnectEnd::Retryable { was_online: true };
                                 }
                                 let Ok(device_id) = String::from_utf8(frame.payload) else {
-                                    let _ = close_ws(&mut sink, stop, write_timeout, 1002, "protocol_error").await;
+                                    let _ = close_ws(&mut sink, stop, write_timeout, &mut pacer, 1002, "protocol_error").await;
                                     return ConnectEnd::Retryable { was_online: true };
                                 };
                                 // A device the owner refused on this computer is turned away
@@ -631,13 +717,13 @@ async fn connect_once(
                                 // session can only ever be accepted for the device the relay
                                 // names here (PROTOCOL.md §7.3 step 3), so this covers all of them.
                                 if pins.is_refused(&device_id) {
-                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                    if send_close(&mut sink, stop, write_timeout, &mut pacer, frame.conn_id, 4401, "unauthorized").await.is_err() {
                                         return ConnectEnd::Retryable { was_online: true };
                                     }
                                     continue;
                                 }
                                 if live.len() + expect_open.len() >= MAX_CONCURRENT_CONNECTIONS {
-                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4008, "too_many_connections").await.is_err() {
+                                    if send_close(&mut sink, stop, write_timeout, &mut pacer, frame.conn_id, 4008, "too_many_connections").await.is_err() {
                                         return ConnectEnd::Retryable { was_online: true };
                                     }
                                     continue;
@@ -665,7 +751,7 @@ async fn connect_once(
                                             let payload: HandshakePayload = match serde_json::from_slice(&plaintext) {
                                                 Ok(value) => value,
                                                 Err(_) => {
-                                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                                    if send_close(&mut sink, stop, write_timeout, &mut pacer, frame.conn_id, 4401, "unauthorized").await.is_err() {
                                                         return ConnectEnd::Retryable { was_online: true };
                                                     }
                                                     continue;
@@ -673,7 +759,7 @@ async fn connect_once(
                                             };
                                             drop(plaintext);
                                             if payload.access_pass.is_empty() {
-                                                if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                                if send_close(&mut sink, stop, write_timeout, &mut pacer, frame.conn_id, 4401, "unauthorized").await.is_err() {
                                                     return ConnectEnd::Retryable { was_online: true };
                                                 }
                                                 continue;
@@ -724,7 +810,7 @@ async fn connect_once(
                                             ) {
                                                 Ok(jti) => jti,
                                                 Err(_) => {
-                                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                                    if send_close(&mut sink, stop, write_timeout, &mut pacer, frame.conn_id, 4401, "unauthorized").await.is_err() {
                                                         return ConnectEnd::Retryable { was_online: true };
                                                     }
                                                     continue;
@@ -735,7 +821,7 @@ async fn connect_once(
                                             // Step 4 (§7.3): Local device-key consistency check before exporter.
                                             let existing_pin = pins.get(&device_id);
                                             if existing_pin.as_ref().is_some_and(|pinned| pinned != &public_key) {
-                                                if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                                if send_close(&mut sink, stop, write_timeout, &mut pacer, frame.conn_id, 4401, "unauthorized").await.is_err() {
                                                     return ConnectEnd::Retryable { was_online: true };
                                                 }
                                                 continue;
@@ -746,7 +832,7 @@ async fn connect_once(
                                                 Ok(secure) => secure,
                                                 Err(_) => {
                                                     verifier.rollback_jti(&jti);
-                                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4400, "decryption_failed").await.is_err() {
+                                                    if send_close(&mut sink, stop, write_timeout, &mut pacer, frame.conn_id, 4400, "decryption_failed").await.is_err() {
                                                         return ConnectEnd::Retryable { was_online: true };
                                                     }
                                                     continue;
@@ -755,20 +841,23 @@ async fn connect_once(
 
                                             let (incoming_tx, incoming_rx) = mpsc::channel(32);
                                             let (outgoing_tx, outgoing_rx) = mpsc::channel::<Vec<u8>>(32);
-                                            let (closer, close_rx) = oneshot::channel::<CloseFrame>();
+                                            let session_id = next_session_id;
+                                            next_session_id = next_session_id.wrapping_add(1);
                                             let session = crate::Session {
                                                 device_id: device_id.clone(),
                                                 incoming: incoming_rx,
                                                 outgoing: outgoing_tx,
-                                                closer,
+                                                closer: SessionCloser {
+                                                    control: control_tx.clone(),
+                                                    conn_id: frame.conn_id,
+                                                    session_id,
+                                                },
                                             };
                                             match sessions_tx.try_send(session) {
                                                 Ok(()) => {
                                                     if existing_pin.is_none() {
                                                         pins.pin(&device_id, &public_key);
                                                     }
-                                                    let session_id = next_session_id;
-                                                    next_session_id = next_session_id.wrapping_add(1);
                                                     let bridge = out_tx.clone();
                                                     let conn_id = frame.conn_id;
                                                     let bridge_task = tokio::spawn(bridge_session(
@@ -776,7 +865,6 @@ async fn connect_once(
                                                         conn_id,
                                                         session_id,
                                                         outgoing_rx,
-                                                        close_rx,
                                                     ));
                                                     live.insert(
                                                         frame.conn_id,
@@ -797,14 +885,14 @@ async fn connect_once(
                                                         mpsc::error::TrySendError::Full(_) => (4008, "too_many_connections"),
                                                         mpsc::error::TrySendError::Closed(_) => (1000, "normal_closure"),
                                                     };
-                                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, code, reason).await.is_err() {
+                                                    if send_close(&mut sink, stop, write_timeout, &mut pacer, frame.conn_id, code, reason).await.is_err() {
                                                         return ConnectEnd::Retryable { was_online: true };
                                                     }
                                                 }
                                             }
                                         }
                                         Err(_) => {
-                                            if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4400, "decryption_failed").await.is_err() {
+                                            if send_close(&mut sink, stop, write_timeout, &mut pacer, frame.conn_id, 4400, "decryption_failed").await.is_err() {
                                                 return ConnectEnd::Retryable { was_online: true };
                                             }
                                         }
@@ -816,13 +904,13 @@ async fn connect_once(
                                                 Ok(()) => {}
                                                 Err(mpsc::error::TrySendError::Full(_)) => {
                                                     live.remove(&frame.conn_id);
-                                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4009, "rate_limited").await.is_err() {
+                                                    if send_close(&mut sink, stop, write_timeout, &mut pacer, frame.conn_id, 4009, "rate_limited").await.is_err() {
                                                         return ConnectEnd::Retryable { was_online: true };
                                                     }
                                                 }
                                                 Err(mpsc::error::TrySendError::Closed(_)) => {
                                                     live.remove(&frame.conn_id);
-                                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, 1000, "normal_closure").await.is_err() {
+                                                    if send_close(&mut sink, stop, write_timeout, &mut pacer, frame.conn_id, 1000, "normal_closure").await.is_err() {
                                                         return ConnectEnd::Retryable { was_online: true };
                                                     }
                                                 }
@@ -830,7 +918,7 @@ async fn connect_once(
                                         }
                                         Err(_) => {
                                             live.remove(&frame.conn_id);
-                                            if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4400, "decryption_failed").await.is_err() {
+                                            if send_close(&mut sink, stop, write_timeout, &mut pacer, frame.conn_id, 4400, "decryption_failed").await.is_err() {
                                                 return ConnectEnd::Retryable { was_online: true };
                                             }
                                         }
@@ -846,61 +934,37 @@ async fn connect_once(
     }
 }
 
-/// Carries one session's messages to the socket task, then its close: the code given to
-/// [`Session::close`], or `1000` once the session is dropped and its queue is empty.
+/// Carries one session's messages to the socket task, then a `1000` close once the session is
+/// dropped and its queue is empty. A close with a code goes the other way ([`SessionCloser`]).
 async fn bridge_session(
     bridge: mpsc::Sender<Outbound>,
     conn_id: u32,
     session_id: u64,
     mut outgoing: mpsc::Receiver<Vec<u8>>,
-    close_rx: oneshot::Receiver<CloseFrame>,
 ) {
-    let mut close_rx = Some(close_rx);
-    loop {
-        let next = match close_rx.as_mut() {
-            Some(requested) => tokio::select! {
-                biased;
-                requested = requested => {
-                    close_rx = None;
-                    match requested {
-                        Ok(close) => Err(close),
-                        // Dropped without a code: carry on until the queue is empty.
-                        Err(_) => continue,
-                    }
-                }
-                payload = outgoing.recv() => payload.ok_or(CloseFrame { code: 1000, reason: "normal_closure".into() }),
-            },
-            None => outgoing.recv().await.ok_or(CloseFrame {
-                code: 1000,
-                reason: "normal_closure".into(),
-            }),
-        };
-        match next {
-            Ok(payload) => {
-                if bridge
-                    .send(Outbound::Data {
-                        conn_id,
-                        session_id,
-                        payload,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Err(close) => {
-                let _ = bridge
-                    .send(Outbound::Close {
-                        conn_id,
-                        session_id,
-                        close,
-                    })
-                    .await;
-                return;
-            }
+    while let Some(payload) = outgoing.recv().await {
+        if bridge
+            .send(Outbound::Data {
+                conn_id,
+                session_id,
+                payload,
+            })
+            .await
+            .is_err()
+        {
+            return;
         }
     }
+    let _ = bridge
+        .send(Outbound::Close {
+            conn_id,
+            session_id,
+            close: CloseFrame {
+                code: 1000,
+                reason: "normal_closure".into(),
+            },
+        })
+        .await;
 }
 
 fn establish(
@@ -911,10 +975,14 @@ fn establish(
     SecureChannel::open_handshake(keys, &link.computer_id, frame)
 }
 
+/// Closes one device socket. The `CLOSE` goes out now unless the computer is at the relay's
+/// limit, in which case it waits for room (ahead of any data).
+#[allow(clippy::too_many_arguments)]
 async fn send_close<S>(
     sink: &mut S,
     stop: &mut watch::Receiver<bool>,
     write_timeout: Duration,
+    pacer: &mut Pacer,
     conn: u32,
     code: u16,
     reason: &str,
@@ -922,6 +990,17 @@ async fn send_close<S>(
 where
     S: futures_util::Sink<Message> + Unpin,
 {
+    pacer.prune();
+    if !pacer.control_allowed() {
+        pacer.deferred.push_back((
+            conn,
+            CloseFrame {
+                code,
+                reason: reason.into(),
+            },
+        ));
+        return Ok(());
+    }
     let frame = Frame {
         kind: FrameType::Close,
         conn_id: conn,
@@ -935,15 +1014,45 @@ where
         sink,
         stop,
         write_timeout,
+        pacer,
         Message::Binary(frame.encode()?.into()),
     )
     .await
+}
+
+/// Sends the `CLOSE` frames that waited for room, as far as there is room.
+async fn flush_deferred<S>(
+    sink: &mut S,
+    stop: &mut watch::Receiver<bool>,
+    write_timeout: Duration,
+    pacer: &mut Pacer,
+) -> Result<(), LinkError>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    while pacer.control_allowed() {
+        let Some((conn, close)) = pacer.deferred.pop_front() else {
+            break;
+        };
+        send_close(
+            sink,
+            stop,
+            write_timeout,
+            pacer,
+            conn,
+            close.code,
+            &close.reason,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn close_ws<S>(
     sink: &mut S,
     stop: &mut watch::Receiver<bool>,
     write_timeout: Duration,
+    pacer: &mut Pacer,
     code: u16,
     reason: &str,
 ) -> Result<(), LinkError>
@@ -961,6 +1070,7 @@ where
         sink,
         stop,
         write_timeout,
+        pacer,
         Message::Close(Some(WsCloseFrame {
             code,
             reason: reason.into(),
@@ -974,15 +1084,18 @@ where
 /// ends when `Link::shutdown` is called, or after `write_timeout`. Either way
 /// the caller leaves `connect_once` and drops the socket, because a tungstenite
 /// send that was cut short cannot be resumed.
+/// Every write is counted in `pacer`, whatever it carries.
 async fn send_bounded<S>(
     sink: &mut S,
     stop: &mut watch::Receiver<bool>,
     write_timeout: Duration,
+    pacer: &mut Pacer,
     message: Message,
 ) -> Result<(), LinkError>
 where
     S: futures_util::Sink<Message> + Unpin,
 {
+    pacer.sent.push_back(Instant::now());
     match cancellable(
         stop,
         tokio::time::timeout(write_timeout, sink.send(message)),

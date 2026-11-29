@@ -220,8 +220,9 @@ pub(crate) async fn serve<T: Transport>(
             },
             event = install_events.recv() => match event {
                 Ok(status) => {
-                    if session.device.is_none() {
-                        continue;
+                    let Some(device) = &session.device else { continue };
+                    if !device_exists(state, device).await {
+                        return Ended::Revoked;
                     }
                     session.seq += 1;
                     let frame = InstallEventFrame {
@@ -232,7 +233,10 @@ pub(crate) async fn serve<T: Transport>(
                         return Ended::Gone;
                     }
                 }
-                Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => return Ended::Lagged,
+                // The status is a snapshot: a connection that fell behind gets the latest one
+                // next, and is not closed for it.
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return Ended::ServerStopping,
             },
             device = revoked.recv() => match device {
                 Ok(device) if session.device.as_ref() == Some(&device) => return Ended::Revoked,

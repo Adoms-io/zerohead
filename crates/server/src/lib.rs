@@ -219,6 +219,15 @@ impl Server {
         &self.state.engine
     }
 
+    /// How often the server has read the Connect refusals (for tests: none while not linked).
+    #[doc(hidden)]
+    pub fn connect_refusal_reads(&self) -> usize {
+        self.state
+            .connect
+            .refusal_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Stops listening, closes client connections, cancels every run and waits for all of it.
     pub async fn shutdown(self) {
         self.state.shutdown.cancel();

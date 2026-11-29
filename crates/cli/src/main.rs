@@ -101,10 +101,16 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let home = match cli.home {
         Some(home) => home,
-        None => choose_native_strategy()
-            .context("this system has no home directory; set ZEROHEAD_HOME")?
-            .data_dir()
-            .join("zerohead"),
+        None => default_data_parent(
+            cfg!(windows),
+            std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            || {
+                Ok(choose_native_strategy()
+                    .context("this system has no home directory; set ZEROHEAD_HOME")?
+                    .data_dir())
+            },
+        )?
+        .join("zerohead"),
     };
     match cli.command {
         Command::Serve {
@@ -187,6 +193,21 @@ fn pair(store: &Store, port: u16) -> Result<()> {
     Ok(())
 }
 
+/// Where the default data folder goes. On Windows that is the local profile folder
+/// (`%LOCALAPPDATA%`): the roaming one is copied to file servers where roaming profiles are
+/// used, and the data folder holds this computer's Connect key. Elsewhere, or when the
+/// variable is missing, the platform data directory.
+fn default_data_parent(
+    windows: bool,
+    local_app_data: Option<PathBuf>,
+    native: impl FnOnce() -> Result<PathBuf>,
+) -> Result<PathBuf> {
+    match local_app_data {
+        Some(local) if windows && !local.as_os_str().is_empty() => Ok(local),
+        _ => native(),
+    }
+}
+
 /// The server's `/api/health` answer, `None` when nothing answers at `address`.
 fn health(address: SocketAddr) -> Option<String> {
     let config = ureq::Agent::config_builder()
@@ -227,4 +248,33 @@ fn local_address(bind: IpAddr, port: u16) -> SocketAddr {
         ip => ip,
     };
     SocketAddr::new(ip, port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_windows_the_data_folder_is_in_the_local_profile_folder() {
+        let native = || Ok(PathBuf::from("roaming"));
+        let local = Some(PathBuf::from("local"));
+        assert_eq!(
+            default_data_parent(true, local.clone(), native).unwrap(),
+            PathBuf::from("local")
+        );
+        assert_eq!(
+            default_data_parent(true, None, native).unwrap(),
+            PathBuf::from("roaming"),
+            "without the variable, today's choice"
+        );
+        assert_eq!(
+            default_data_parent(true, Some(PathBuf::new()), native).unwrap(),
+            PathBuf::from("roaming")
+        );
+        assert_eq!(
+            default_data_parent(false, local, native).unwrap(),
+            PathBuf::from("roaming"),
+            "only Windows"
+        );
+    }
 }

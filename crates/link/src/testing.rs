@@ -286,6 +286,10 @@ struct Inner {
     next_conn: AtomicU32,
     channels: Mutex<HashMap<u32, mpsc::UnboundedSender<FakeEvent>>>,
     pushes: Mutex<Vec<RecordedPush>>,
+    /// When each message from the computer's relay socket arrived, to check its rate.
+    computer_frames: Mutex<Vec<std::time::Instant>>,
+    sign_outs: AtomicUsize,
+    fail_register: AtomicBool,
 }
 
 /// A stand-in Connect service on `127.0.0.1`. Dropping it stops it.
@@ -335,6 +339,9 @@ impl FakeService {
             next_conn: AtomicU32::new(1),
             channels: Mutex::new(HashMap::new()),
             pushes: Mutex::new(Vec::new()),
+            computer_frames: Mutex::new(Vec::new()),
+            sign_outs: AtomicUsize::new(0),
+            fail_register: AtomicBool::new(false),
         });
         Self::serve(listener, url, inner)
     }
@@ -343,6 +350,7 @@ impl FakeService {
         let app = Router::new()
             .route("/api/auth/device/code", post(device_code))
             .route("/api/auth/device/token", post(device_token))
+            .route("/api/auth/sign-out", post(sign_out))
             .route("/v1/me", get(me))
             .route("/v1/computers", post(register))
             .route("/v1/computers/me", get(computer_me).delete(unlink_me))
@@ -412,6 +420,31 @@ impl FakeService {
     /// HTTP requests and socket upgrades received so far.
     pub fn requests(&self) -> usize {
         self.inner.requests.load(Ordering::SeqCst)
+    }
+
+    /// Account sessions signed out with `POST /api/auth/sign-out`.
+    pub fn sign_outs(&self) -> usize {
+        self.inner.sign_outs.load(Ordering::SeqCst)
+    }
+
+    /// While set, `POST /v1/computers` fails with 500.
+    pub fn set_fail_register(&self, fail: bool) {
+        self.inner.fail_register.store(fail, Ordering::SeqCst);
+    }
+
+    /// The most messages the computer wrote to its relay socket in any `window`. The real relay
+    /// closes a computer that writes more than 600 in 10 seconds (PROTOCOL.md §6.5).
+    pub fn most_computer_frames_in(&self, window: Duration) -> usize {
+        let frames = self.inner.computer_frames.lock().unwrap().clone();
+        let mut most = 0;
+        let mut start = 0;
+        for end in 0..frames.len() {
+            while frames[end].duration_since(frames[start]) >= window {
+                start += 1;
+            }
+            most = most.max(end - start + 1);
+        }
+        most
     }
 
     pub fn relay_connects(&self) -> usize {
@@ -702,6 +735,14 @@ async fn device_token(State(inner): State<Arc<Inner>>) -> Response {
     }
 }
 
+async fn sign_out(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
+    if !session_ok(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    inner.sign_outs.fetch_add(1, Ordering::SeqCst);
+    Json(json!({"success": true})).into_response()
+}
+
 fn session_ok(headers: &HeaderMap) -> bool {
     bearer(headers).as_deref() == Some("account-session-secret")
 }
@@ -725,6 +766,9 @@ async fn register(
 ) -> Response {
     if !session_ok(&headers) {
         return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    if inner.fail_register.load(Ordering::SeqCst) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     }
     let mut computer = inner.computer.lock().unwrap();
     if computer.is_some() {
@@ -871,6 +915,11 @@ async fn relay_socket(inner: Arc<Inner>, socket: WebSocket) {
         }
     });
     while let Some(Ok(message)) = stream.next().await {
+        inner
+            .computer_frames
+            .lock()
+            .unwrap()
+            .push(std::time::Instant::now());
         let Message::Binary(bytes) = message else {
             if let Message::Close(_) = message {
                 break;

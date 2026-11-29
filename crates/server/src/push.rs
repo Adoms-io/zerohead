@@ -277,7 +277,15 @@ fn deliver(state: &AppState, notice: &Notice, only_device: Option<&DeviceId>) {
         }
     })
     .to_string();
-    let connect_devices = crate::connect::connect_device_ids(state);
+    // Fail closed: without knowing which devices are Connect devices, a Connect device's
+    // subscription (whose endpoint the computer never checked) could go to the direct sender.
+    let connect_devices = match crate::connect::connect_device_ids(state) {
+        Ok(devices) => devices,
+        Err(error) => {
+            tracing::error!(%error, "could not list devices; this notification was not sent");
+            return;
+        }
+    };
     for subscription in subscriptions {
         // A Connect device's notification goes through the service, encrypted here.
         if let Some(connect_device_id) = connect_devices.get(&subscription.device_id) {

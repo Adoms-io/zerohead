@@ -248,6 +248,30 @@ pub async fn unlink_computer(
     }
 }
 
+/// Signs an account session out (`POST /api/auth/sign-out`), once the computer has linked
+/// itself and no longer needs it (PROTOCOL.md §3.2 step 6).
+pub async fn sign_out(cfg: &ConnectConfig, session: &AccountSession) -> Result<(), LinkError> {
+    let url = cfg.endpoint("api/auth/sign-out")?;
+    let res = cfg
+        .client
+        .post(url)
+        .bearer_auth(&session.token)
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .map_err(|_| LinkError::Request)?;
+    let status = res.status();
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    let bytes = read_bounded_body(res, MAX_HTTP_RESPONSE_BYTES).await?;
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(map_error(status.as_u16(), &bytes))
+    }
+}
+
 /// Unlinks this computer with its own credential (`DELETE /v1/computers/me`), so the owner can
 /// cut the computer off without an account session. `Ok` also when the service no longer knows
 /// the computer (`401`): either way it is not linked any more.

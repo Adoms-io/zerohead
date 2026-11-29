@@ -201,3 +201,66 @@ async fn the_computer_lists_device_names_and_unlinks_itself_with_its_credential(
         Err(zerohead_link::LinkError::Unlinked)
     );
 }
+
+/// Sends `count` frames on `session` and waits until the device has `expected` of them.
+async fn spend_the_budget(session: &Session, channel: &mut zerohead_link::testing::FakeChannel) {
+    let sender = session.outgoing.clone();
+    tokio::spawn(async move {
+        for n in 0..600u32 {
+            if sender.send(n.to_be_bytes().to_vec()).await.is_err() {
+                return;
+            }
+        }
+    });
+    for _ in 0..500 {
+        channel.recv(PATIENCE).await.expect("a paced frame");
+    }
+    // The rest are held by the pacer: nothing more arrives now.
+    assert!(matches!(
+        channel.recv(Duration::from_millis(300)).await,
+        Err((0, _))
+    ));
+}
+
+#[tokio::test]
+async fn a_close_takes_effect_at_once_even_when_the_budget_is_spent() {
+    let (service, _, _, link, mut sessions, _) = start().await;
+    let device = service.add_device("phone");
+    let mut channel = service.connect(&device);
+    let session = sessions.recv().await.unwrap();
+    spend_the_budget(&session, &mut channel).await;
+
+    let started = std::time::Instant::now();
+    let (_parts, closer) = session.split();
+    closer.close(4401, "unauthorized").wait().await;
+    // Nothing that was queued for the session reaches the device after the close: its next
+    // event is the close itself.
+    assert_eq!(
+        channel.recv(Duration::from_millis(500)).await,
+        Err((4401, "unauthorized".into()))
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    link.shutdown().await;
+}
+
+#[tokio::test]
+async fn sockets_opened_quickly_by_a_refused_device_never_push_the_computer_past_the_relay_limit() {
+    let (service, _, _, link, _sessions, pins) = start().await;
+    let device = service.add_device("phone");
+    pins.refused.lock().unwrap().insert(device.id.clone());
+    let mut channels: Vec<_> = (0..700).map(|_| service.open_socket(&device.id)).collect();
+    // Every one of them is closed in the end, the ones past the limit when there is room.
+    for channel in &mut channels {
+        assert_eq!(channel.closed(Duration::from_secs(30)).await, Some(4401));
+    }
+    let most = service.most_computer_frames_in(Duration::from_secs(10));
+    assert!(
+        most <= 590,
+        "the computer wrote {most} frames in ten seconds"
+    );
+    link.shutdown().await;
+}

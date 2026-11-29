@@ -2,6 +2,8 @@
 //! stand-in Connect service on loopback.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 use zerohead_link::testing::FakeService;
 
@@ -79,6 +81,11 @@ async fn link_status_relink_and_disconnect_with_the_service_reachable() {
     assert!(run.stdout.contains("ABCD1234"), "{}", run.stdout);
     assert!(run.stdout.contains(service.email()), "{}", run.stdout);
     assert!(linked(home));
+    assert_eq!(
+        service.sign_outs(),
+        1,
+        "the account session is signed out after linking"
+    );
     let first = service.computer_id().expect("the computer was registered");
     let stored = std::fs::read_to_string(zerohead_server::connect_link::path(home)).unwrap();
     assert!(
@@ -199,4 +206,58 @@ async fn a_sign_in_that_is_never_approved_links_nothing() {
     assert!(run.is_err(), "it waits for the approval");
     assert!(!linked(dir.path()));
     assert!(service.computer_id().is_none());
+}
+
+#[tokio::test]
+async fn a_relink_that_cannot_register_again_says_the_computer_is_now_unlinked() {
+    let service = FakeService::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = service.url.as_str().trim_end_matches('/').to_owned();
+    assert!(zerohead(dir.path(), &["connect", "--url", &url]).await.ok);
+    service.set_fail_register(true);
+    let run = zerohead(dir.path(), &["connect", "--relink", "--url", &url]).await;
+    assert!(!run.ok);
+    assert!(run.stderr.contains("now unlinked"), "{}", run.stderr);
+    assert!(
+        run.stderr
+            .contains(&format!("zerohead connect --url {url}")),
+        "{}",
+        run.stderr
+    );
+    assert!(
+        !linked(dir.path()),
+        "the dead link is not left looking usable"
+    );
+    assert!(service.computer_id().is_none());
+    assert_eq!(
+        service.sign_outs(),
+        2,
+        "the session is signed out on failure too"
+    );
+
+    // As the message says, linking again works.
+    service.set_fail_register(false);
+    assert!(zerohead(dir.path(), &["connect", "--url", &url]).await.ok);
+}
+
+#[tokio::test]
+async fn the_sign_in_keeps_waiting_through_a_service_that_does_not_answer_for_a_while() {
+    let service = Arc::new(FakeService::start().await);
+    service.set_approve(false);
+    let dir = tempfile::tempdir().unwrap();
+    let url = service.url.as_str().trim_end_matches('/').to_owned();
+    let home = dir.path().to_path_buf();
+    let linking = tokio::spawn(async move { zerohead(&home, &["connect", "--url", &url]).await });
+    // The CLI has its code and polls; the service then fails for a few polls.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    service.set_down(true);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    service.set_down(false);
+    service.set_approve(true);
+    let run = tokio::time::timeout(Duration::from_secs(20), linking)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(run.ok, "{}{}", run.stdout, run.stderr);
+    assert!(linked(dir.path()));
 }

@@ -284,7 +284,7 @@ Allowed `client_id` values: `"zerohead-cli"`, `"zerohead-server"`.
 
 #### `GET /v1/computers/me/devices`
 - **Auth:** Computer Credential
-- **Response `200`:** `{"devices": [{"id": "uuid", "name": "Alice's iPhone", "public_key_hash": "<43-char base64url>"}]}`: every device registered to the computer's account, oldest first.
+- **Response `200`:** `{"devices": [{"id": "uuid", "name": "Alice's iPhone"}]}`: every device registered to the computer's account, oldest first.
 - **Errors:** `401 unauthenticated`.
 - **Why it exists:** the access pass names a device by ID only, and the computer shows the owner each device under the name it was registered with. The computer calls it after it has accepted a session, never to decide whether to accept one.
 
@@ -545,7 +545,7 @@ RFC 9180 HPKE **Auth Mode** (`mode_auth = 0x02`):
 | Mode | `mode_auth` (asymmetric sender auth) | `0x02` | Authenticates sender `skS` to recipient `skR` |
 
 - **Protocol version byte:** `0x01`.
-- **Long-lived computer key pair (`skR`, `pkR`):** Generated on the computer as a NIST P-256 ECDH/DHKEM key pair. Its 65-byte uncompressed public key `pkR` is registered with Connect (`POST /v1/computers`) and pinned by the device on first link. `skR` MUST be stored in OS-protected or 0600-permissioned local storage and never transmitted.
+- **Long-lived computer key pair (`skR`, `pkR`):** Generated on the computer as a NIST P-256 ECDH/DHKEM key pair. Its 65-byte uncompressed public key `pkR` is registered with Connect (`POST /v1/computers`) and pinned by the device on first link. `skR` MUST be stored in OS-protected or 0600-permissioned local storage and never transmitted. zerohead keeps it in `connect-link.json` in its data folder. On Linux and macOS that file is owner-only (mode 0600). On Windows zerohead sets no access list of its own: the file's privacy rests on the access list of the folder it is in. The default data folder there is the user's local profile folder (`%LOCALAPPDATA%\zerohead`), and `zerohead connect` warns when the data folder is outside the user's profile folder.
 - **Long-lived device key pair (`skS`, `pkS`):** The device's registered key is a NIST P-256 **ECDH** key pair used as the HPKE `mode_auth` sender key:
   - **Web client creation & storage requirements:**
     1. Generate with WebCrypto as **non-extractable**:
@@ -716,6 +716,7 @@ Before receiving Message 0, the computer has already received `OPEN(conn_id, UTF
 - **What a stolen device private key `skS` allows:** Impersonating that registered device to the computer **if** the attacker also obtains a valid access pass (e.g., via a stolen account session or a stolen 60-second pass). On its own, `skS` does **not** decrypt past recorded sessions from that device (each session uses a fresh ephemeral key `skE`, and `skS` alone cannot compute `DH(skE, pkR)`), and does not bypass Connect account authentication required to mint new access passes.
 - **Account compromise (registering a new device):** An attacker with the account's password/session cannot impersonate an *existing* registered device (no `skS`), but can register a *new* attacker-controlled device with their own key pair (if plan quota allows, or after deleting an existing device, which immediately disconnects it with `4004` and is visible in the device list).
 - **Trust in the Connect service for first-use key distribution and hosted PWA code:** The phone learns `computer_public_key` from the Connect API on first link (pinning detects later substitution, not initial MITM), and the hosted PWA JavaScript is served by zerohead.
+- **What the computer's credential reveals:** its holder can list the ID and name of every device registered to the account (`GET /v1/computers/me/devices`), including devices that never connected to this computer.
 - **Metadata & traffic analysis:** The relay observes `computer_id`, `device_id`, `pkS`, connection timestamps, message counts, and ciphertext lengths.
 - **Endpoint compromise:** Compromise of either the computer or the phone exposes plaintext and credentials.
 - **Not independently audited:** As stated above, **this design has not been security reviewed.**
