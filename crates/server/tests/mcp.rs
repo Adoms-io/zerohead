@@ -739,11 +739,43 @@ async fn memory_tools_enforce_trust_paths_and_log_activity_without_waking() {
             .is_err(),
         "a proposal must not be committed before approval"
     );
+    let proposal_search: Value = serde_json::from_str(
+        &org.tool("Boss", "memory_search", json!({"query": "deploy"}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        proposal_search["hits"],
+        json!([]),
+        "unapproved proposal must not appear in search"
+    );
 
     // Agents cannot write under handoffs/ (trusted or low) and bad paths are rejected.
     for (agent, path) in [
         ("Boss", "handoffs/task-1.md"),
         ("Junior", "handoffs/task-1.md"),
+        ("Boss", "handoffs/sub/x.md"),
+        ("Boss", "handoffs//x.md"),
+        ("Boss", r"handoffs\x.md"),
+        ("Boss", r"handoffs/x.md\"),
+        ("Boss", "/handoffs/x.md"),
+        ("Boss", "//handoffs/x.md"),
+        ("Boss", "handoffs/../handoffs/x.md"),
+        ("Boss", "handoffs/./x.md"),
+        ("Boss", "handoffs/x.md."),
+        ("Boss", "handoffs/x.md "),
+        ("Boss", "handoffs/x.md..."),
+        ("Boss", "handoffs/x.md\n"),
+        ("Boss", "handoffs/CON.md"),
+        ("Boss", "Handoffs/x.md"),
+        ("Boss", "HANDOFFS/x.md"),
+        ("Boss", "./handoffs/x.md"),
+        ("Boss", "decisions/../handoffs/x.md"),
+        ("Boss", "knowledge/../../handoffs/x.md"),
+        ("Boss", " handoffs/x.md"),
+        ("Boss", "handoffs /x.md"),
+        ("Boss", "h\u{0430}ndoffs/x.md"),
         ("Boss", "../outside.md"),
         ("Boss", "outside/page.md"),
         ("Boss", "decisions/not-markdown.txt"),
@@ -756,13 +788,24 @@ async fn memory_tools_enforce_trust_paths_and_log_activity_without_waking() {
             )
             .await
             .unwrap_err();
-        if path.starts_with("handoffs/") {
+        if path == "handoffs/task-1.md" || path == "handoffs/sub/x.md" {
             assert!(
                 refused.contains("handoffs/"),
-                "expected handoffs refusal for {agent}: {refused}"
+                "expected handoffs refusal for {agent} on {path:?}: {refused}"
             );
         }
     }
+    let handoffs_after: Value = serde_json::from_str(
+        &org.tool("Boss", "memory_list", json!({"folder": "handoffs"}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        handoffs_after["pages"],
+        json!([]),
+        "no handoff variant may create a page under handoffs/"
+    );
 
     // Agents cannot delete or undo: those tools are not exposed.
     for forbidden in ["memory_delete", "memory_undo"] {
@@ -781,7 +824,7 @@ async fn memory_tools_enforce_trust_paths_and_log_activity_without_waking() {
         .client
         .ok(
             "activity.list",
-            json!({"company_id": company_id, "limit": 50}),
+            json!({"company_id": company_id, "limit": 200}),
         )
         .await["activity"]
         .clone();
@@ -797,6 +840,28 @@ async fn memory_tools_enforce_trust_paths_and_log_activity_without_waking() {
             "missing {expected} in activity"
         );
     }
+    let succeeded_write = entries
+        .iter()
+        .find(|entry| {
+            entry["action"] == "tool.memory_write"
+                && entry["entity_id"] == "decisions/database.md"
+                && entry["details"]["run_id"] == boss_run_id
+        })
+        .expect("successful memory_write is logged");
+    assert_eq!(succeeded_write["details"]["ok"], true);
+    assert_eq!(succeeded_write["details"]["error"], Value::Null);
+
+    let junior_actor = format!("agent:{}", junior_id.as_str().unwrap());
+    let proposed_write = entries
+        .iter()
+        .find(|entry| {
+            entry["action"] == "tool.memory_write"
+                && entry["entity_id"] == "skills/deploy.md"
+                && entry["actor"] == junior_actor
+        })
+        .expect("successful low-trust memory_write proposal is logged");
+    assert_eq!(proposed_write["details"]["ok"], true);
+
     let refused_handoff = entries
         .iter()
         .find(|entry| {
@@ -826,6 +891,85 @@ async fn memory_tools_enforce_trust_paths_and_log_activity_without_waking() {
         .await["runs"]
         .clone();
     assert_eq!(junior_runs.as_array().unwrap().len(), 1);
+
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn mcp_memory_git_failure_redacts_paths_and_internal_detail() {
+    let org = org().await;
+    let company_id = zerohead_core::CompanyId::from(org.company_id.as_str());
+    let repo = org.server.server.engine().memory(&company_id).unwrap();
+    let lock_file = repo.repo_path().join(".git/index.lock");
+    std::fs::write(&lock_file, "locked").unwrap();
+
+    let err = org
+        .tool(
+            "Boss",
+            "memory_write",
+            json!({
+                "path": "knowledge/blocked.md",
+                "content": "# Blocked\nbody\n",
+                "message": "try write during git failure",
+            }),
+        )
+        .await
+        .unwrap_err();
+    let _ = std::fs::remove_file(&lock_file);
+
+    assert_eq!(err, "company memory is unavailable right now");
+    let data_dir = org.server.dir.path().to_string_lossy();
+    assert!(
+        !err.contains(data_dir.as_ref()),
+        "MCP tool error leaked data dir path: {err}"
+    );
+    assert!(
+        !err.contains("index.lock"),
+        "MCP tool error leaked git internal detail: {err}"
+    );
+
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn mcp_memory_tools_report_missing_git_clearly() {
+    let org = org().await;
+    let company_id = zerohead_core::CompanyId::from(org.company_id.as_str());
+    let missing_git = org.server.dir.path().join("definitely-missing-git");
+    org.server
+        .server
+        .engine()
+        .set_memory_git_for_test(&company_id, &missing_git);
+
+    let list_err = org
+        .tool("Boss", "memory_list", json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        list_err.to_lowercase().contains("git is required"),
+        "expected git-is-required message from memory_list: {list_err}"
+    );
+    assert!(
+        !list_err.contains(org.server.dir.path().to_string_lossy().as_ref()),
+        "error must not contain data directory path: {list_err}"
+    );
+
+    let write_err = org
+        .tool(
+            "Boss",
+            "memory_write",
+            json!({
+                "path": "knowledge/note.md",
+                "content": "# Note\nbody",
+                "message": "add note",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        write_err.to_lowercase().contains("git is required"),
+        "expected git-is-required message from memory_write: {write_err}"
+    );
 
     org.server.stop().await;
 }

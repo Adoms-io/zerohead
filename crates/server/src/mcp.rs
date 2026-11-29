@@ -27,7 +27,7 @@ use zerohead_engine::memory::{
     to_core_search_hit,
 };
 use zerohead_engine::{EngineError, RunContext, tree};
-use zerohead_memory::{MemoryError, MemoryRepo};
+use zerohead_memory::MemoryRepo;
 use zerohead_store::{CompanyDb, NewTask, TaskFilter, TaskPatch};
 
 use crate::AppState;
@@ -509,12 +509,22 @@ impl Caller<'_> {
     }
 
     fn memory(&self) -> Result<Arc<MemoryRepo>, String> {
+        let repo_path = self
+            .state
+            .store
+            .company_dir(&self.context.company_id)
+            .join("memory");
         self.state
             .engine
             .memory(&self.context.company_id)
             .map_err(|error| match error {
-                EngineError::Memory(error) => memory_tool_error(error),
-                other => other.to_string(),
+                EngineError::Memory(error) => {
+                    crate::rpc::map_memory_error(error, Some(&repo_path)).message
+                }
+                other => {
+                    tracing::error!(%other, repo = %repo_path.display(), "memory open failed");
+                    "company memory is unavailable right now".into()
+                }
             })
     }
 
@@ -523,7 +533,7 @@ impl Caller<'_> {
         let repo = self.memory()?;
         let hits: Vec<_> = repo
             .search(&args.query, limit)
-            .map_err(memory_tool_error)?
+            .map_err(|error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message)?
             .into_iter()
             .map(to_core_search_hit)
             .collect();
@@ -534,7 +544,7 @@ impl Caller<'_> {
         let repo = self.memory()?;
         let pages: Vec<_> = repo
             .list(args.folder.as_deref())
-            .map_err(memory_tool_error)?
+            .map_err(|error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message)?
             .into_iter()
             .map(to_core_page_info)
             .collect();
@@ -543,12 +553,16 @@ impl Caller<'_> {
 
     fn memory_read(&self, args: MemoryRead) -> ToolOutcome {
         let repo = self.memory()?;
-        let page = to_core_page(repo.read(&args.path).map_err(memory_tool_error)?);
+        let page = to_core_page(repo.read(&args.path).map_err(|error| {
+            crate::rpc::map_memory_error(error, Some(repo.repo_path())).message
+        })?);
         Ok(json!({"page": page}).to_string())
     }
 
     fn memory_write(&self, args: MemoryWrite) -> ToolOutcome {
-        if is_handoffs_path(&args.path) {
+        let path = zerohead_memory::validate_path(&args.path)
+            .map_err(|error| crate::rpc::map_memory_error(error, None).message)?;
+        if is_handoffs_path(&path) {
             return Err(
                 "agents cannot write under handoffs/; zerohead writes handoffs automatically"
                     .into(),
@@ -566,10 +580,10 @@ impl Caller<'_> {
         let repo = self.memory()?;
         match agent.trust {
             AgentTrust::Trusted => {
-                let change = to_core_change(
-                    repo.write(&args.path, &args.content, &author, message)
-                        .map_err(memory_tool_error)?,
-                );
+                let change =
+                    to_core_change(repo.write(&path, &args.content, &author, message).map_err(
+                        |error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message,
+                    )?);
                 if change.changed {
                     self.state.engine.publish(
                         &self.context.company_id,
@@ -582,8 +596,10 @@ impl Caller<'_> {
             }
             AgentTrust::Low => {
                 let proposal = to_core_proposal(
-                    repo.propose(&args.path, &args.content, &author, message)
-                        .map_err(memory_tool_error)?,
+                    repo.propose(&path, &args.content, &author, message)
+                        .map_err(|error| {
+                            crate::rpc::map_memory_error(error, Some(repo.repo_path())).message
+                        })?,
                 );
                 self.state.engine.publish(
                     &self.context.company_id,
@@ -603,18 +619,13 @@ impl Caller<'_> {
     }
 }
 
-fn is_handoffs_path(path: &str) -> bool {
-    let trimmed = path.trim_start_matches('/');
-    trimmed == "handoffs" || trimmed.starts_with("handoffs/") || trimmed.starts_with("handoffs\\")
-}
-
-fn memory_tool_error(error: MemoryError) -> String {
-    match error {
-        MemoryError::GitUnavailable => {
-            "git is required for company memory; install git and make sure it is on PATH".into()
-        }
-        other => other.to_string(),
-    }
+/// Checks whether a validated memory path targets the engine-owned `handoffs/` folder,
+/// comparing the top-level folder name without regard to case.
+fn is_handoffs_path(validated_path: &str) -> bool {
+    validated_path
+        .split('/')
+        .next()
+        .is_some_and(|folder| folder.eq_ignore_ascii_case("handoffs"))
 }
 
 fn parse_status(name: &str) -> Result<TaskStatus, String> {
@@ -684,11 +695,11 @@ mod tests {
     }
 
     #[test]
-    fn missing_git_error_for_tools_says_git_is_required() {
-        let message = memory_tool_error(MemoryError::GitUnavailable);
-        assert!(
-            message.to_lowercase().contains("git is required"),
-            "{message}"
-        );
+    fn handoffs_guard_checks_folder_case_insensitively() {
+        assert!(is_handoffs_path("handoffs/task-1.md"));
+        assert!(is_handoffs_path("Handoffs/task-1.md"));
+        assert!(is_handoffs_path("HANDOFFS/sub/task-1.md"));
+        assert!(!is_handoffs_path("decisions/handoffs.md"));
+        assert!(!is_handoffs_path("knowledge/handoffs/note.md"));
     }
 }

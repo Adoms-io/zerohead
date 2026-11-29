@@ -2,11 +2,13 @@
 //! prompt summaries and automatic task handoffs.
 
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use zerohead_core::{
-    Actor, Agent, CompanyId, Event, MemoryAuthor, MemoryChange, MemoryChangedPath, MemoryPage,
-    MemoryPageInfo, MemoryPathAction, MemoryProposal, MemorySearchHit, Run, Task, enum_str, now_ms,
+    Actor, Agent, AgentTrust, CompanyId, Event, MemoryAuthor, MemoryChange, MemoryChangedPath,
+    MemoryPage, MemoryPageInfo, MemoryPathAction, MemoryProposal, MemorySearchHit, Run, Task,
+    enum_str, now_ms,
 };
 use zerohead_memory::{
     Author, Change, ChangedPath, MemoryError, MemoryRepo, Page, PageInfo, PathAction, Proposal,
@@ -24,9 +26,15 @@ pub(crate) const PROMPT_HANDOFF_MAX_CHARS: usize = 4_000;
 /// Character cap for the run's final result text stored in a handoff page.
 pub(crate) const HANDOFF_RESULT_MAX_CHARS: usize = 8_000;
 
+#[derive(Default)]
+pub(crate) struct MemorySlotState {
+    repo: Option<Arc<MemoryRepo>>,
+    git_program: Option<PathBuf>,
+}
+
 /// Per-company lazy slot so concurrent opens for the same company serialize without blocking
 /// other companies, and a failed open (e.g. missing `git`) can be retried later.
-pub(crate) type MemorySlot = Arc<Mutex<Option<Arc<MemoryRepo>>>>;
+pub(crate) type MemorySlot = Arc<Mutex<MemorySlotState>>;
 
 impl Engine {
     /// Opens (lazily) and returns the company's [`MemoryRepo`]. Fails with `NotFound` if the
@@ -36,16 +44,36 @@ impl Engine {
         let slot = {
             let mut map = lock(&self.inner.memory);
             map.entry(company_id.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(None)))
+                .or_insert_with(|| Arc::new(Mutex::new(MemorySlotState::default())))
                 .clone()
         };
         let mut guard = lock(&slot);
-        if let Some(repo) = guard.as_ref() {
+        if let Some(repo) = guard.repo.as_ref() {
             return Ok(repo.clone());
         }
-        let repo = Arc::new(MemoryRepo::open(&self.inner.store.company_dir(company_id))?);
-        *guard = Some(repo.clone());
+        let company_dir = self.inner.store.company_dir(company_id);
+        let repo = match guard.git_program.as_deref() {
+            Some(git) => MemoryRepo::open_with_git(&company_dir, git)?,
+            None => MemoryRepo::open(&company_dir)?,
+        };
+        let repo = Arc::new(repo);
+        guard.repo = Some(repo.clone());
         Ok(repo)
+    }
+
+    /// Overrides the `git` executable path used for one company's memory repository, so tests can
+    /// exercise missing-`git` behavior without mutating the process environment.
+    #[doc(hidden)]
+    pub fn set_memory_git_for_test(&self, company_id: &CompanyId, git_program: impl Into<PathBuf>) {
+        let slot = {
+            let mut map = lock(&self.inner.memory);
+            map.entry(company_id.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(MemorySlotState::default())))
+                .clone()
+        };
+        let mut guard = lock(&slot);
+        guard.git_program = Some(git_program.into());
+        guard.repo = None;
     }
 
     /// Reads the relevant summary and (when present) the task's handoff for a run's prompt.
@@ -149,6 +177,9 @@ impl Engine {
                 return;
             }
         };
+        if agent.trust == AgentTrust::Low {
+            return;
+        }
         let repo = match self.memory(company_id) {
             Ok(repo) => repo,
             Err(error) => {
@@ -165,11 +196,14 @@ impl Engine {
         let path = handoff_path(task.number);
         let finished_at = format_utc_ms(run.finished_at.unwrap_or_else(now_ms));
         let outcome = enum_str(&run.status);
+        let task_title = sanitize_single_line(&task.title, "untitled");
+        let agent_name = sanitize_single_line(&agent.name, "agent");
+        let agent_title = sanitize_single_line(&agent.title, "agent");
         let capped_result = truncate_chars(result_text, HANDOFF_RESULT_MAX_CHARS);
         let mut content = String::new();
-        let _ = writeln!(content, "# Handoff: Task #{} — {}", task.number, task.title);
+        let _ = writeln!(content, "# Handoff: Task #{} — {}", task.number, task_title);
         let _ = writeln!(content);
-        let _ = writeln!(content, "- Agent: {} ({})", agent.name, agent.title);
+        let _ = writeln!(content, "- Agent: {agent_name} ({agent_title})");
         let _ = writeln!(content, "- Outcome: {outcome}");
         let _ = writeln!(content, "- Finished: {finished_at}");
         let _ = writeln!(content);
@@ -177,7 +211,6 @@ impl Engine {
         let _ = writeln!(content);
         let _ = writeln!(content, "{capped_result}");
 
-        let agent_name = sanitize_single_line(&agent.name, "agent");
         let message = format!("Handoff for task #{} ({agent_name})", task.number);
         match repo.write(&path, &content, &author_for_system(), &message) {
             Ok(change) => {
@@ -300,7 +333,13 @@ pub fn to_core_proposal(proposal: Proposal) -> MemoryProposal {
 fn sanitize_single_line(text: &str, fallback: &str) -> String {
     let cleaned: String = text
         .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .map(|ch| {
+            if ch.is_control() || ch == '\u{2028}' || ch == '\u{2029}' {
+                ' '
+            } else {
+                ch
+            }
+        })
         .collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {

@@ -1769,5 +1769,129 @@ async fn memory_api_covers_crud_search_paging_undo_conflict_proposals_and_events
         "not_found"
     );
 
+    // Paging with the repository's root (first) commit as `before` returns an empty page,
+    // with no `next_before` and no error.
+    let root_commit = String::from_utf8(
+        std::process::Command::new("git")
+            .args([
+                "-C",
+                memory_dir.to_str().unwrap(),
+                "rev-list",
+                "--max-parents=0",
+                "HEAD",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    let before_root = client
+        .ok(
+            "memory.changes",
+            json!({"company_id": company_id, "limit": 10, "before": root_commit}),
+        )
+        .await;
+    assert_eq!(before_root["changes"], json!([]));
+    assert!(
+        before_root.get("next_before").is_none(),
+        "no next_before expected on empty root cursor page: {before_root}"
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn ws_memory_git_failure_redacts_paths_and_internal_detail() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+
+    let repo = server
+        .server
+        .engine()
+        .memory(&zerohead_core::CompanyId::from(company_id.as_str()))
+        .unwrap();
+    let lock_file = repo.repo_path().join(".git/index.lock");
+    std::fs::write(&lock_file, "locked").unwrap();
+
+    let err = client
+        .call(
+            "memory.write",
+            json!({
+                "company_id": company_id,
+                "path": "knowledge/blocked.md",
+                "content": "# Blocked\nbody\n",
+                "message": "try write during git failure",
+            }),
+        )
+        .await
+        .unwrap_err();
+    let _ = std::fs::remove_file(&lock_file);
+
+    assert_eq!(err.code, zerohead_core::ErrorCode::Internal);
+    assert_eq!(err.message, "company memory is unavailable right now");
+    let data_dir = server.dir.path().to_string_lossy();
+    assert!(
+        !err.message.contains(data_dir.as_ref()),
+        "/ws error leaked data dir path: {:?}",
+        err
+    );
+    assert!(
+        !err.message.contains("index.lock"),
+        "/ws error leaked git internal detail: {:?}",
+        err
+    );
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn ws_memory_methods_report_missing_git_clearly() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+
+    let missing_git = server.dir.path().join("definitely-missing-git");
+    server.server.engine().set_memory_git_for_test(
+        &zerohead_core::CompanyId::from(company_id.as_str()),
+        &missing_git,
+    );
+
+    let list_err = client
+        .call("memory.list", json!({"company_id": company_id}))
+        .await
+        .unwrap_err();
+    assert_eq!(list_err.code, zerohead_core::ErrorCode::Internal);
+    assert!(
+        list_err.message.to_lowercase().contains("git is required"),
+        "expected git-is-required message: {:?}",
+        list_err
+    );
+    assert!(
+        !list_err
+            .message
+            .contains(server.dir.path().to_string_lossy().as_ref()),
+        "/ws missing-git error must not leak data dir path: {:?}",
+        list_err
+    );
+
+    let write_err = client
+        .call(
+            "memory.write",
+            json!({
+                "company_id": company_id,
+                "path": "knowledge/note.md",
+                "content": "# Note\nbody",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(write_err.code, zerohead_core::ErrorCode::Internal);
+    assert!(
+        write_err.message.to_lowercase().contains("git is required"),
+        "expected git-is-required message: {:?}",
+        write_err
+    );
+
     server.stop().await;
 }

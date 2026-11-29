@@ -108,12 +108,22 @@ pub struct MemoryRepo {
     repo: PathBuf,
     index: PathBuf,
     pending: PathBuf,
+    git_program: PathBuf,
     gate: Mutex<()>,
 }
 
 impl MemoryRepo {
     /// Opens or initializes a company's memory directory and synchronizes it with git.
     pub fn open(company_dir: &Path) -> Result<Self, MemoryError> {
+        Self::open_with_git(company_dir, "git")
+    }
+
+    /// Opens or initializes a company's memory directory using an explicit `git` executable path.
+    pub fn open_with_git(
+        company_dir: &Path,
+        git_program: impl Into<PathBuf>,
+    ) -> Result<Self, MemoryError> {
+        let git_program = git_program.into();
         let company_dir = company_dir.to_path_buf();
         fs::create_dir_all(&company_dir)?;
         let repo = company_dir.join("memory");
@@ -142,9 +152,10 @@ impl MemoryRepo {
         }
         init_git_isolation_files(&repo)?;
         if !repo.join(".git/HEAD").exists() {
-            git_run(&repo, &["init", "-b", "main"], None)?;
+            git_run(&repo, &git_program, &["init", "-b", "main"], None)?;
             git_run(
                 &repo,
+                &git_program,
                 &[
                     "-c",
                     "user.name=zerohead",
@@ -166,6 +177,7 @@ impl MemoryRepo {
             repo,
             index,
             pending,
+            git_program,
             gate: Mutex::new(()),
         };
         result.init_index()?;
@@ -174,12 +186,17 @@ impl MemoryRepo {
         Ok(result)
     }
 
+    /// Path to the company's memory git repository on disk, for server-side logging.
+    pub fn repo_path(&self) -> &Path {
+        &self.repo
+    }
+
     pub fn read(&self, path: &str) -> Result<Page, MemoryError> {
         let path = validate_path(path)?;
         let _guard = self.lock()?;
         let full = self.repo.join(&path);
         ensure_repo_root(&self.repo)?;
-        ensure_no_symlink(&self.repo, &full)?;
+        ensure_no_symlink(&self.repo, &path, &full)?;
         let content = fs::read_to_string(&full).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 MemoryError::NotFound(path.clone())
@@ -231,12 +248,17 @@ impl MemoryRepo {
         validate_message(message)?;
         let _guard = self.lock()?;
         let full = self.repo.join(&path);
-        ensure_page_parent_no_symlink(&self.repo, &full)?;
+        ensure_page_parent_no_symlink(&self.repo, &path, &full)?;
         self.sync_external_locked()?;
-        if git_output(&self.repo, &["show", &format!("HEAD:{path}")], None)
-            .ok()
-            .map(|o| o.stdout.as_slice() == content.as_bytes())
-            .unwrap_or(false)
+        if git_output(
+            &self.repo,
+            &self.git_program,
+            &["show", &format!("HEAD:{path}")],
+            None,
+        )
+        .ok()
+        .map(|o| o.stdout.as_slice() == content.as_bytes())
+        .unwrap_or(false)
         {
             return self.no_change(author, message, &path);
         }
@@ -255,7 +277,7 @@ impl MemoryRepo {
         validate_message(message)?;
         let _guard = self.lock()?;
         let full = self.repo.join(&path);
-        ensure_no_symlink(&self.repo, &full)?;
+        ensure_no_symlink(&self.repo, &path, &full)?;
         if fs::symlink_metadata(&full).is_err() {
             return Err(MemoryError::NotFound(path));
         }
@@ -267,7 +289,15 @@ impl MemoryRepo {
     pub fn changes(&self, limit: usize, before: Option<&str>) -> Result<Vec<Change>, MemoryError> {
         let _guard = self.lock()?;
         if let Some(id) = before {
-            ensure_commit(&self.repo, id)?;
+            ensure_commit(&self.repo, &self.git_program, id)?;
+            let parents = git_text(
+                &self.repo,
+                &self.git_program,
+                &["rev-list", "--parents", "-n", "1", id],
+            )?;
+            if parents.split_whitespace().count() < 2 {
+                return Ok(Vec::new());
+            }
         }
         let mut args = vec![
             "log",
@@ -280,15 +310,16 @@ impl MemoryRepo {
             before_owned = format!("{id}^");
             args.push(&before_owned);
         }
-        let out = git_output(&self.repo, &args, None)?;
-        parse_log(&self.repo, &out.stdout, limit)
+        let out = git_output(&self.repo, &self.git_program, &args, None)?;
+        parse_log(&self.repo, &self.git_program, &out.stdout, limit)
     }
 
     pub fn change_diff(&self, change_id: &str) -> Result<String, MemoryError> {
         let _guard = self.lock()?;
-        ensure_commit(&self.repo, change_id)?;
+        ensure_commit(&self.repo, &self.git_program, change_id)?;
         let out = git_output(
             &self.repo,
+            &self.git_program,
             &["show", "--format=", "--no-ext-diff", change_id],
             None,
         )?;
@@ -299,20 +330,25 @@ impl MemoryRepo {
         validate_author(author)?;
         let _guard = self.lock()?;
         self.sync_external_locked()?;
-        ensure_commit(&self.repo, change_id)?;
-        let parents = git_text(&self.repo, &["rev-list", "--parents", "-n", "1", change_id])?;
+        ensure_commit(&self.repo, &self.git_program, change_id)?;
+        let parents = git_text(
+            &self.repo,
+            &self.git_program,
+            &["rev-list", "--parents", "-n", "1", change_id],
+        )?;
         if parents.split_whitespace().count() != 2 {
             return Err(MemoryError::CannotUndo);
         }
         let original = self.get_change(change_id)?;
         let revert = git_output(
             &self.repo,
+            &self.git_program,
             &["revert", "--no-edit", "--no-commit", change_id],
             Some(author),
         );
         if let Err(error) = revert {
             let conflict = self.repo.join(".git/REVERT_HEAD").exists();
-            let _ = git_run(&self.repo, &["revert", "--abort"], None);
+            let _ = git_run(&self.repo, &self.git_program, &["revert", "--abort"], None);
             return if conflict {
                 Err(MemoryError::Conflict)
             } else {
@@ -323,7 +359,7 @@ impl MemoryRepo {
         match self.commit_all(author, &msg) {
             Ok(change) => Ok(change),
             Err(e) => {
-                let _ = git_run(&self.repo, &["revert", "--abort"], None);
+                let _ = git_run(&self.repo, &self.git_program, &["revert", "--abort"], None);
                 Err(e)
             }
         }
@@ -396,7 +432,7 @@ impl MemoryRepo {
             if !seen.insert(page.0.clone()) {
                 continue;
             }
-            let entry = format!("## {}\n{} — {}\n\n", page.1, page.0, page.2);
+            let entry = format!("{} ({})\n{}\n\n", page.1, page.0, page.2);
             if output.chars().count() + entry.chars().count() <= max_chars {
                 output.push_str(&entry);
             } else if output.is_empty() {
@@ -490,9 +526,10 @@ impl MemoryRepo {
         validate_message(&proposal.message)?;
         self.sync_external_locked()?;
         let file = self.repo.join(&proposal_path);
-        ensure_page_parent_no_symlink(&self.repo, &file)?;
+        ensure_page_parent_no_symlink(&self.repo, &proposal_path, &file)?;
         let previous = git_output(
             &self.repo,
+            &self.git_program,
             &["show", &format!("HEAD:{proposal_path}")],
             None,
         )
@@ -512,10 +549,20 @@ impl MemoryRepo {
             Err(error) => {
                 if let Some(bytes) = previous {
                     let _ = atomic_write_page(&self.repo, &proposal_path, &bytes);
-                    let _ = git_run(&self.repo, &["add", "--", &proposal_path], None);
+                    let _ = git_run(
+                        &self.repo,
+                        &self.git_program,
+                        &["add", "--", &proposal_path],
+                        None,
+                    );
                 } else {
                     let _ = fs::remove_file(&file);
-                    let _ = git_run(&self.repo, &["reset", "--", &proposal_path], None);
+                    let _ = git_run(
+                        &self.repo,
+                        &self.git_program,
+                        &["reset", "--", &proposal_path],
+                        None,
+                    );
                 }
                 return Err(error);
             }
@@ -553,6 +600,7 @@ impl MemoryRepo {
     fn sync_external_locked(&self) -> Result<Option<Change>, MemoryError> {
         let out = git_output(
             &self.repo,
+            &self.git_program,
             &["status", "--porcelain", "--untracked-files=all"],
             None,
         )?;
@@ -589,7 +637,7 @@ impl MemoryRepo {
             })
             .optional()?;
         drop(conn);
-        let head = git_text(&self.repo, &["rev-parse", "HEAD"])?;
+        let head = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])?;
         if saved.as_deref() != Some(head.trim()) {
             self.reindex_locked()?;
         }
@@ -611,7 +659,7 @@ impl MemoryRepo {
                 params![p.path, p.title, content],
             )?;
         }
-        let head = git_text(&self.repo, &["rev-parse", "HEAD"])?;
+        let head = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])?;
         transaction.execute(
             "INSERT OR REPLACE INTO metadata(key,value) VALUES('head',?1)",
             [head.trim()],
@@ -628,17 +676,24 @@ impl MemoryRepo {
         let mut add = vec!["add", "--"];
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         add.extend(refs);
-        git_run(&self.repo, &add, None).map_err(|e| {
-            MemoryError::Git(format!(
-                "stage paths in {} (exists={}): {e}",
-                self.repo.display(),
-                self.repo.join(".git").exists()
-            ))
+        git_run(&self.repo, &self.git_program, &add, None).map_err(|e| {
+            wrap_git_error(
+                &format!(
+                    "stage paths (git_dir_exists={})",
+                    self.repo.join(".git").exists()
+                ),
+                e,
+            )
         })?;
         self.commit_selected(author, message, paths)
     }
     fn commit_all(&self, author: &Author, message: &str) -> Result<Change, MemoryError> {
-        let status = git_output(&self.repo, &["status", "--porcelain"], None)?;
+        let status = git_output(
+            &self.repo,
+            &self.git_program,
+            &["status", "--porcelain"],
+            None,
+        )?;
         if status.stdout.is_empty() {
             return self.no_change(author, message, "");
         };
@@ -650,8 +705,8 @@ impl MemoryRepo {
             format!("{subject}\n\n{body}\n\nZerohead-Author-Id: {}", author.id)
         };
         let author_email = email_for(&author.id);
-        git_run(&self.repo, &["add", "-A", "--"], None)
-            .map_err(|e| MemoryError::Git(format!("stage all: {e}")))?;
+        git_run(&self.repo, &self.git_program, &["add", "-A", "--"], None)
+            .map_err(|e| wrap_git_error("stage all", e))?;
         let env = vec![
             ("GIT_AUTHOR_NAME", author.name.as_str()),
             ("GIT_AUTHOR_EMAIL", author_email.as_str()),
@@ -660,12 +715,13 @@ impl MemoryRepo {
         ];
         git_run(
             &self.repo,
+            &self.git_program,
             &["commit", "--no-verify", "-m", &full],
             Some((&env, author)),
         )
-        .map_err(|e| MemoryError::Git(format!("commit: {e}")))?;
+        .map_err(|e| wrap_git_error("commit", e))?;
         self.reindex_locked()?;
-        let id = git_text(&self.repo, &["rev-parse", "HEAD"])?;
+        let id = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])?;
         self.get_change(id.trim())
     }
     fn commit_selected(
@@ -674,7 +730,12 @@ impl MemoryRepo {
         message: &str,
         paths: &[String],
     ) -> Result<Change, MemoryError> {
-        let status = git_output(&self.repo, &["status", "--porcelain"], None)?;
+        let status = git_output(
+            &self.repo,
+            &self.git_program,
+            &["status", "--porcelain"],
+            None,
+        )?;
         if status.stdout.is_empty() {
             return self.no_change(author, message, "");
         }
@@ -695,14 +756,14 @@ impl MemoryRepo {
         let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
         let mut args = vec!["commit", "--no-verify", "--only", "-m", &full, "--"];
         args.extend(refs);
-        git_run(&self.repo, &args, Some((&env, author)))
-            .map_err(|e| MemoryError::Git(format!("commit: {e}")))?;
+        git_run(&self.repo, &self.git_program, &args, Some((&env, author)))
+            .map_err(|e| wrap_git_error("commit", e))?;
         self.reindex_locked()?;
-        let id = git_text(&self.repo, &["rev-parse", "HEAD"])?;
+        let id = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])?;
         self.get_change(id.trim())
     }
     fn no_change(&self, a: &Author, m: &str, path: &str) -> Result<Change, MemoryError> {
-        let head = git_text(&self.repo, &["rev-parse", "HEAD"])?;
+        let head = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])?;
         Ok(Change {
             id: head.trim().into(),
             author_name: a.name.clone(),
@@ -723,6 +784,7 @@ impl MemoryRepo {
     fn get_change(&self, id: &str) -> Result<Change, MemoryError> {
         let out = git_output(
             &self.repo,
+            &self.git_program,
             &[
                 "log",
                 "-1",
@@ -733,7 +795,7 @@ impl MemoryRepo {
             ],
             None,
         )?;
-        parse_log(&self.repo, &out.stdout, 1)?
+        parse_log(&self.repo, &self.git_program, &out.stdout, 1)?
             .into_iter()
             .next()
             .ok_or_else(|| MemoryError::ChangeNotFound(id.into()))
@@ -741,6 +803,7 @@ impl MemoryRepo {
     fn recent_decisions(&self, n: usize) -> Result<Vec<(String, String, String)>, MemoryError> {
         let output = git_output(
             &self.repo,
+            &self.git_program,
             &["log", "-z", "--format=", "--name-only", "--", "decisions/"],
             None,
         )?;
@@ -766,8 +829,34 @@ impl MemoryRepo {
     }
 }
 
-fn git_output(repo: &Path, args: &[&str], _author: Option<&Author>) -> Result<Output, MemoryError> {
-    let mut cmd = git_command(repo, args);
+fn wrap_git_error(context: &str, error: MemoryError) -> MemoryError {
+    match error {
+        MemoryError::Git(detail) => MemoryError::Git(format!("{context}: {detail}")),
+        other => other,
+    }
+}
+
+fn redact_repo_path(repo: &Path, text: &str) -> String {
+    let raw = repo.to_string_lossy();
+    let mut out = if raw.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(raw.as_ref(), "<memory>")
+    };
+    let slash = raw.replace('\\', "/");
+    if !slash.is_empty() && slash != raw {
+        out = out.replace(&slash, "<memory>");
+    }
+    out
+}
+
+fn git_output(
+    repo: &Path,
+    git_program: &Path,
+    args: &[&str],
+    _author: Option<&Author>,
+) -> Result<Output, MemoryError> {
+    let mut cmd = git_command(repo, git_program, args);
     let out = cmd.output().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             MemoryError::GitUnavailable
@@ -776,18 +865,18 @@ fn git_output(repo: &Path, args: &[&str], _author: Option<&Author>) -> Result<Ou
         }
     })?;
     if !out.status.success() {
-        return Err(MemoryError::Git(
-            String::from_utf8_lossy(&out.stderr).trim().into(),
-        ));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(MemoryError::Git(redact_repo_path(repo, stderr.trim())));
     }
     Ok(out)
 }
 fn git_run(
     repo: &Path,
+    git_program: &Path,
     args: &[&str],
     extra: Option<(&[(&str, &str)], &Author)>,
 ) -> Result<(), MemoryError> {
-    let mut cmd = git_command(repo, args);
+    let mut cmd = git_command(repo, git_program, args);
     if let Some((env, _)) = extra {
         for (k, v) in env {
             cmd.env(k, v);
@@ -803,13 +892,12 @@ fn git_run(
     if out.status.success() {
         Ok(())
     } else {
-        Err(MemoryError::Git(
-            String::from_utf8_lossy(&out.stderr).trim().into(),
-        ))
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Err(MemoryError::Git(redact_repo_path(repo, stderr.trim())))
     }
 }
-fn git_command(repo: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
+fn git_command(repo: &Path, git_program: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(git_program);
     cmd.env_clear();
     for (key, value) in std::env::vars_os() {
         let name = key.to_string_lossy();
@@ -850,10 +938,11 @@ fn init_git_isolation_files(repo: &Path) -> Result<(), MemoryError> {
     fs::write(repo.join(".git/info/exclude"), PAGE_TEMP_EXCLUDE)?;
     Ok(())
 }
-fn git_text(repo: &Path, args: &[&str]) -> Result<String, MemoryError> {
-    Ok(String::from_utf8_lossy(&git_output(repo, args, None)?.stdout).into_owned())
+fn git_text(repo: &Path, git_program: &Path, args: &[&str]) -> Result<String, MemoryError> {
+    Ok(String::from_utf8_lossy(&git_output(repo, git_program, args, None)?.stdout).into_owned())
 }
-fn validate_path(path: &str) -> Result<String, MemoryError> {
+/// Validates a memory page path and returns the exact path string the memory crate will operate on.
+pub fn validate_path(path: &str) -> Result<String, MemoryError> {
     let fail = || MemoryError::InvalidPath(path.into());
     if path.is_empty() || path.starts_with('/') || path.contains('\\') || !path.ends_with(".md") {
         return Err(fail());
@@ -892,19 +981,17 @@ fn is_reserved_device(component: &str) -> bool {
             && (stem.starts_with("COM") || stem.starts_with("LPT"))
             && matches!(stem.as_bytes()[3], b'1'..=b'9'))
 }
-fn ensure_no_symlink(repo: &Path, full: &Path) -> Result<(), MemoryError> {
+fn ensure_no_symlink(repo: &Path, path: &str, full: &Path) -> Result<(), MemoryError> {
     ensure_repo_root(repo)?;
     let relative = full
         .strip_prefix(repo)
-        .map_err(|_| MemoryError::InvalidPath(full.display().to_string()))?;
+        .map_err(|_| MemoryError::InvalidPath(path.into()))?;
     let mut current = repo.to_path_buf();
     for component in relative.components() {
         current.push(component.as_os_str());
         match fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(MemoryError::InvalidPath(
-                    relative.to_string_lossy().into_owned(),
-                ));
+                return Err(MemoryError::InvalidPath(path.into()));
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -913,19 +1000,17 @@ fn ensure_no_symlink(repo: &Path, full: &Path) -> Result<(), MemoryError> {
     }
     Ok(())
 }
-fn ensure_page_parent_no_symlink(repo: &Path, full: &Path) -> Result<(), MemoryError> {
+fn ensure_page_parent_no_symlink(repo: &Path, path: &str, full: &Path) -> Result<(), MemoryError> {
     ensure_repo_root(repo)?;
     let relative = full
         .strip_prefix(repo)
-        .map_err(|_| MemoryError::InvalidPath(full.display().to_string()))?;
+        .map_err(|_| MemoryError::InvalidPath(path.into()))?;
     let mut parent = repo.to_path_buf();
     for component in relative.parent().into_iter().flat_map(Path::components) {
         parent.push(component.as_os_str());
         match fs::symlink_metadata(&parent) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                return Err(MemoryError::InvalidPath(
-                    relative.to_string_lossy().into_owned(),
-                ));
+                return Err(MemoryError::InvalidPath(path.into()));
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -940,7 +1025,7 @@ fn atomic_write_page(repo: &Path, path: &str, bytes: &[u8]) -> Result<(), Memory
         .parent()
         .ok_or_else(|| MemoryError::InvalidPath(path.into()))?;
     fs::create_dir_all(parent)?;
-    ensure_page_parent_no_symlink(repo, &full)?;
+    ensure_page_parent_no_symlink(repo, path, &full)?;
 
     let file_name = full
         .file_name()
@@ -982,7 +1067,7 @@ fn atomic_write_page(repo: &Path, path: &str, bytes: &[u8]) -> Result<(), Memory
 
         // Recheck the containing directories and inspect the destination immediately
         // before rename. Rename replaces a leaf symlink or hard link without following it.
-        ensure_page_parent_no_symlink(repo, &full)?;
+        ensure_page_parent_no_symlink(repo, path, &full)?;
         match fs::symlink_metadata(&full) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
                 return Err(MemoryError::InvalidPath(path.into()));
@@ -1142,15 +1227,28 @@ fn excerpt(s: &str) -> String {
     let compact = s.split_whitespace().collect::<Vec<_>>().join(" ");
     compact.chars().take(240).collect()
 }
-fn ensure_commit(repo: &Path, id: &str) -> Result<(), MemoryError> {
+fn ensure_commit(repo: &Path, git_program: &Path, id: &str) -> Result<(), MemoryError> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(MemoryError::ChangeNotFound(id.into()));
     }
-    git_output(repo, &["cat-file", "-e", &format!("{id}^{{commit}}")], None)
-        .map_err(|_| MemoryError::ChangeNotFound(id.into()))?;
+    git_output(
+        repo,
+        git_program,
+        &["cat-file", "-e", &format!("{id}^{{commit}}")],
+        None,
+    )
+    .map_err(|error| match error {
+        MemoryError::GitUnavailable => MemoryError::GitUnavailable,
+        _ => MemoryError::ChangeNotFound(id.into()),
+    })?;
     Ok(())
 }
-fn parse_log(repo: &Path, data: &[u8], limit: usize) -> Result<Vec<Change>, MemoryError> {
+fn parse_log(
+    repo: &Path,
+    git_program: &Path,
+    data: &[u8],
+    limit: usize,
+) -> Result<Vec<Change>, MemoryError> {
     let text = String::from_utf8_lossy(data);
     let mut changes = Vec::new();
     let fields: Vec<&str> = text.split('\0').filter(|s| !s.is_empty()).collect();
@@ -1213,7 +1311,7 @@ fn parse_log(repo: &Path, data: &[u8], limit: usize) -> Result<Vec<Change>, Memo
             changes.push(Change {
                 id: id.into(),
                 author_name: name,
-                author_id: author_id_from_commit(repo, id).unwrap_or(aid),
+                author_id: author_id_from_commit(repo, git_program, id).unwrap_or(aid),
                 message,
                 changed_at: ts,
                 paths,
@@ -1235,8 +1333,8 @@ fn git_id_from_email(email: &str) -> String {
     }
 }
 
-fn author_id_from_commit(repo: &Path, id: &str) -> Option<String> {
-    let text = git_text(repo, &["show", "-s", "--format=%B", id]).ok()?;
+fn author_id_from_commit(repo: &Path, git_program: &Path, id: &str) -> Option<String> {
+    let text = git_text(repo, git_program, &["show", "-s", "--format=%B", id]).ok()?;
     text.lines().rev().find_map(|line| {
         line.strip_prefix("Zerohead-Author-Id: ")
             .map(str::to_string)
@@ -1249,7 +1347,7 @@ mod command_tests {
 
     #[test]
     fn git_command_clears_inherited_git_environment_and_sets_isolation_flags() {
-        let command = git_command(Path::new("memory"), &["status"]);
+        let command = git_command(Path::new("memory"), Path::new("git"), &["status"]);
         let envs: Vec<_> = command.get_envs().collect();
         assert!(
             envs.iter()
@@ -1292,7 +1390,7 @@ mod command_tests {
 
     #[test]
     fn git_command_builder_sets_c_locale() {
-        let command = git_command(Path::new("memory"), &["status"]);
+        let command = git_command(Path::new("memory"), Path::new("git"), &["status"]);
         let envs: Vec<_> = command.get_envs().collect();
         for name in ["LC_ALL", "LANGUAGE"] {
             let value = envs

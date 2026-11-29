@@ -44,25 +44,46 @@ impl From<StoreError> for Failure {
     }
 }
 
+/// Maps a memory error to what a caller (over `/ws` or `/mcp`) is told. Internal failures
+/// (git, I/O, database, JSON) are passed in full to `log` and replaced with a generic message.
+pub(crate) fn map_memory_error_with(
+    error: MemoryError,
+    log: impl FnOnce(&MemoryError),
+) -> RpcError {
+    match error {
+        MemoryError::GitUnavailable => RpcError::internal(
+            "git is required for company memory; install git and make sure it is on PATH",
+        ),
+        MemoryError::InvalidPath(path) => {
+            RpcError::invalid(format!("invalid memory page path: {path}"))
+        }
+        MemoryError::PageTooLarge | MemoryError::InvalidInput(_) | MemoryError::CannotUndo => {
+            RpcError::invalid(error.to_string())
+        }
+        MemoryError::NotFound(_)
+        | MemoryError::ChangeNotFound(_)
+        | MemoryError::ProposalNotFound(_) => RpcError::not_found(error.to_string()),
+        MemoryError::Conflict => RpcError::conflict(error.to_string()),
+        other => {
+            log(&other);
+            RpcError::internal("company memory is unavailable right now")
+        }
+    }
+}
+
+/// Maps a memory error to the caller-facing [`RpcError`] and logs internal details on the server.
+pub(crate) fn map_memory_error(error: MemoryError, repo_path: Option<&Path>) -> RpcError {
+    map_memory_error_with(error, |detail| match repo_path {
+        Some(path) => {
+            tracing::error!(error = %detail, repo = %path.display(), "memory request failed")
+        }
+        None => tracing::error!(error = %detail, "memory request failed"),
+    })
+}
+
 impl From<MemoryError> for Failure {
     fn from(error: MemoryError) -> Self {
-        Self(match error {
-            MemoryError::GitUnavailable => RpcError::internal(
-                "git is required for company memory; install git and make sure it is on PATH",
-            ),
-            MemoryError::InvalidPath(_)
-            | MemoryError::PageTooLarge
-            | MemoryError::InvalidInput(_)
-            | MemoryError::CannotUndo => RpcError::invalid(error.to_string()),
-            MemoryError::NotFound(_)
-            | MemoryError::ChangeNotFound(_)
-            | MemoryError::ProposalNotFound(_) => RpcError::not_found(error.to_string()),
-            MemoryError::Conflict => RpcError::conflict(error.to_string()),
-            other => {
-                tracing::error!(error = %other, "memory request failed");
-                RpcError::internal("internal error")
-            }
-        })
+        Self(map_memory_error(error, None))
     }
 }
 
@@ -527,6 +548,24 @@ fn activity_list(state: &AppState, p: ActivityListParams) -> Outcome<ActivityLis
 
 // Memory
 
+fn open_memory(
+    state: &AppState,
+    company_id: &CompanyId,
+) -> Outcome<std::sync::Arc<zerohead_memory::MemoryRepo>> {
+    let repo_path = state.store.company_dir(company_id).join("memory");
+    state
+        .engine
+        .memory(company_id)
+        .map_err(|error| match error {
+            EngineError::Memory(error) => Failure(map_memory_error(error, Some(&repo_path))),
+            other => Failure::from(other),
+        })
+}
+
+fn memory_err(repo: &zerohead_memory::MemoryRepo) -> impl FnOnce(MemoryError) -> Failure + '_ {
+    move |error| Failure(map_memory_error(error, Some(repo.repo_path())))
+}
+
 fn memory_message(requested: Option<&str>, fallback: String) -> String {
     match requested {
         Some(message) if !message.trim().is_empty() => message.trim().to_owned(),
@@ -535,9 +574,10 @@ fn memory_message(requested: Option<&str>, fallback: String) -> String {
 }
 
 fn memory_list(state: &AppState, p: MemoryListParams) -> Outcome<MemoryListResult> {
-    let repo = state.engine.memory(&p.company_id)?;
+    let repo = open_memory(state, &p.company_id)?;
     let pages = repo
-        .list(p.folder.as_deref())?
+        .list(p.folder.as_deref())
+        .map_err(memory_err(&repo))?
         .into_iter()
         .map(to_core_page_info)
         .collect();
@@ -545,16 +585,19 @@ fn memory_list(state: &AppState, p: MemoryListParams) -> Outcome<MemoryListResul
 }
 
 fn memory_read(state: &AppState, p: MemoryReadParams) -> Outcome<MemoryPageResult> {
-    let repo = state.engine.memory(&p.company_id)?;
-    let page = to_core_page(repo.read(&p.path)?);
+    let repo = open_memory(state, &p.company_id)?;
+    let page = to_core_page(repo.read(&p.path).map_err(memory_err(&repo))?);
     Ok(MemoryPageResult { page })
 }
 
 fn memory_write(state: &AppState, p: MemoryWriteParams) -> Outcome<MemoryChangeResult> {
     let db = state.store.company(&p.company_id)?;
-    let repo = state.engine.memory(&p.company_id)?;
+    let repo = open_memory(state, &p.company_id)?;
     let message = memory_message(p.message.as_deref(), format!("Update {}", p.path));
-    let change = to_core_change(repo.write(&p.path, &p.content, &author_for_user(), &message)?);
+    let change = to_core_change(
+        repo.write(&p.path, &p.content, &author_for_user(), &message)
+            .map_err(memory_err(&repo))?,
+    );
     if change.changed {
         db.add_activity(
             &Actor::User,
@@ -575,9 +618,12 @@ fn memory_write(state: &AppState, p: MemoryWriteParams) -> Outcome<MemoryChangeR
 
 fn memory_delete(state: &AppState, p: MemoryDeleteParams) -> Outcome<MemoryChangeResult> {
     let db = state.store.company(&p.company_id)?;
-    let repo = state.engine.memory(&p.company_id)?;
+    let repo = open_memory(state, &p.company_id)?;
     let message = memory_message(p.message.as_deref(), format!("Delete {}", p.path));
-    let change = to_core_change(repo.delete(&p.path, &author_for_user(), &message)?);
+    let change = to_core_change(
+        repo.delete(&p.path, &author_for_user(), &message)
+            .map_err(memory_err(&repo))?,
+    );
     if change.changed {
         db.add_activity(
             &Actor::User,
@@ -597,9 +643,10 @@ fn memory_delete(state: &AppState, p: MemoryDeleteParams) -> Outcome<MemoryChang
 }
 
 fn memory_search(state: &AppState, p: MemorySearchParams) -> Outcome<MemorySearchResult> {
-    let repo = state.engine.memory(&p.company_id)?;
+    let repo = open_memory(state, &p.company_id)?;
     let hits = repo
-        .search(&p.query, limit(p.limit) as usize)?
+        .search(&p.query, limit(p.limit) as usize)
+        .map_err(memory_err(&repo))?
         .into_iter()
         .map(to_core_search_hit)
         .collect();
@@ -607,10 +654,11 @@ fn memory_search(state: &AppState, p: MemorySearchParams) -> Outcome<MemorySearc
 }
 
 fn memory_changes(state: &AppState, p: MemoryChangesParams) -> Outcome<MemoryChangesResult> {
-    let repo = state.engine.memory(&p.company_id)?;
+    let repo = open_memory(state, &p.company_id)?;
     let page_size = limit(p.limit) as usize;
     let mut changes: Vec<_> = repo
-        .changes(page_size + 1, p.before.as_deref())?
+        .changes(page_size + 1, p.before.as_deref())
+        .map_err(memory_err(&repo))?
         .into_iter()
         .map(to_core_change)
         .collect();
@@ -630,8 +678,8 @@ fn memory_change_diff(
     state: &AppState,
     p: MemoryChangeDiffParams,
 ) -> Outcome<MemoryChangeDiffResult> {
-    let repo = state.engine.memory(&p.company_id)?;
-    let diff = repo.change_diff(&p.change_id)?;
+    let repo = open_memory(state, &p.company_id)?;
+    let diff = repo.change_diff(&p.change_id).map_err(memory_err(&repo))?;
     Ok(MemoryChangeDiffResult {
         change_id: p.change_id,
         diff,
@@ -640,8 +688,11 @@ fn memory_change_diff(
 
 fn memory_undo(state: &AppState, p: MemoryUndoParams) -> Outcome<MemoryChangeResult> {
     let db = state.store.company(&p.company_id)?;
-    let repo = state.engine.memory(&p.company_id)?;
-    let change = to_core_change(repo.undo(&p.change_id, &author_for_user())?);
+    let repo = open_memory(state, &p.company_id)?;
+    let change = to_core_change(
+        repo.undo(&p.change_id, &author_for_user())
+            .map_err(memory_err(&repo))?,
+    );
     if change.changed {
         db.add_activity(
             &Actor::User,
@@ -661,9 +712,10 @@ fn memory_undo(state: &AppState, p: MemoryUndoParams) -> Outcome<MemoryChangeRes
 }
 
 fn memory_proposals(state: &AppState, p: MemoryProposalsParams) -> Outcome<MemoryProposalsResult> {
-    let repo = state.engine.memory(&p.company_id)?;
+    let repo = open_memory(state, &p.company_id)?;
     let proposals = repo
-        .proposals()?
+        .proposals()
+        .map_err(memory_err(&repo))?
         .into_iter()
         .map(to_core_proposal)
         .collect();
@@ -672,8 +724,11 @@ fn memory_proposals(state: &AppState, p: MemoryProposalsParams) -> Outcome<Memor
 
 fn memory_approve(state: &AppState, p: MemoryApproveParams) -> Outcome<MemoryChangeResult> {
     let db = state.store.company(&p.company_id)?;
-    let repo = state.engine.memory(&p.company_id)?;
-    let change = to_core_change(repo.approve(&p.proposal_id, &author_for_user())?);
+    let repo = open_memory(state, &p.company_id)?;
+    let change = to_core_change(
+        repo.approve(&p.proposal_id, &author_for_user())
+            .map_err(memory_err(&repo))?,
+    );
     if change.changed {
         db.add_activity(
             &Actor::User,
@@ -694,9 +749,10 @@ fn memory_approve(state: &AppState, p: MemoryApproveParams) -> Outcome<MemoryCha
 
 fn memory_reject(state: &AppState, p: MemoryRejectParams) -> Outcome<Empty> {
     let db = state.store.company(&p.company_id)?;
-    let repo = state.engine.memory(&p.company_id)?;
+    let repo = open_memory(state, &p.company_id)?;
     let reason = p.reason.as_deref().unwrap_or("");
-    repo.reject(&p.proposal_id, &author_for_user(), reason)?;
+    repo.reject(&p.proposal_id, &author_for_user(), reason)
+        .map_err(memory_err(&repo))?;
     db.add_activity(
         &Actor::User,
         "memory.proposal_rejected",
@@ -721,7 +777,9 @@ mod tests {
 
     #[test]
     fn memory_errors_map_to_expected_rpc_codes_and_git_message() {
-        let missing_git = Failure::from(MemoryError::GitUnavailable).0;
+        let missing_git = map_memory_error_with(MemoryError::GitUnavailable, |_| {
+            panic!("GitUnavailable should not log as an unexpected internal error");
+        });
         assert_eq!(missing_git.code, zerohead_core::ErrorCode::Internal);
         assert!(
             missing_git
@@ -731,10 +789,13 @@ mod tests {
             "{}",
             missing_git.message
         );
-        assert_eq!(
-            Failure::from(MemoryError::InvalidPath("bad".into())).0.code,
-            zerohead_core::ErrorCode::Invalid
-        );
+        let invalid_path =
+            map_memory_error_with(MemoryError::InvalidPath("../escape.md".into()), |_| {
+                panic!("InvalidPath should not log as internal error");
+            });
+        assert_eq!(invalid_path.code, zerohead_core::ErrorCode::Invalid);
+        assert!(invalid_path.message.contains("../escape.md"));
+
         assert_eq!(
             Failure::from(MemoryError::InvalidInput("bad".into()))
                 .0
@@ -743,6 +804,10 @@ mod tests {
         );
         assert_eq!(
             Failure::from(MemoryError::PageTooLarge).0.code,
+            zerohead_core::ErrorCode::Invalid
+        );
+        assert_eq!(
+            Failure::from(MemoryError::CannotUndo).0.code,
             zerohead_core::ErrorCode::Invalid
         );
         assert_eq!(
@@ -765,5 +830,33 @@ mod tests {
             Failure::from(MemoryError::Conflict).0.code,
             zerohead_core::ErrorCode::Conflict
         );
+
+        // Internal failures (git, I/O, database, JSON) log full detail and redact the caller message.
+        let mut logged = Vec::new();
+        let git_err = map_memory_error_with(
+            MemoryError::Git("stage paths: insufficient permission for /secret/path".into()),
+            |detail| logged.push(detail.to_string()),
+        );
+        assert_eq!(git_err.code, zerohead_core::ErrorCode::Internal);
+        assert_eq!(git_err.message, "company memory is unavailable right now");
+        assert!(!git_err.message.contains("/secret/path"));
+        assert_eq!(logged.len(), 1);
+        assert!(
+            logged[0].contains("insufficient permission for /secret/path"),
+            "full detail must reach server log: {:?}",
+            logged
+        );
+
+        let mut io_logged = None;
+        let io_err = map_memory_error_with(
+            MemoryError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "permission denied on /var/lib/zerohead",
+            )),
+            |detail| io_logged = Some(detail.to_string()),
+        );
+        assert_eq!(io_err.code, zerohead_core::ErrorCode::Internal);
+        assert_eq!(io_err.message, "company memory is unavailable right now");
+        assert!(io_logged.as_deref().unwrap().contains("/var/lib/zerohead"));
     }
 }
