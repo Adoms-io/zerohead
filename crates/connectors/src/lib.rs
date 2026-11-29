@@ -9,7 +9,7 @@
 //!
 //! - [`Gateway::tools_for`] lists what one agent may see.
 //! - [`Gateway::call`] handles a call an agent made; [`Gateway::call_approved`] makes one the
-//!   owner approved.
+//!   owner approved, at most once: the caller marks the approval used before the call.
 //! - [`Gateway::inspect`] shows the owner what a connector's server offers.
 //! - [`seal`] and [`open`] keep credentials encrypted at rest.
 //! - [`presets`] are GitHub, Slack and Google Workspace as data.

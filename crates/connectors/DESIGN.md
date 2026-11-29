@@ -21,7 +21,7 @@ Five properties decide everything below.
 |---|---|---|
 | 1 | Credentials never reach an agent | A credential is only handed to the outgoing connection. Everything that comes back is redacted, calls that carry a credential are refused, and the code that talks to outside servers logs nothing (section 7). |
 | 2 | Outside text is untrusted | Only a tool's name, description and argument schema are passed on, under a reserved name prefix, cleaned and size-capped (sections 5 and 6). |
-| 3 | Default deny | No grant, no tools: nothing listed, nothing callable, the outside server not even contacted (section 8). |
+| 3 | Default deny | No grant, or a grant that names no tools: nothing listed, nothing callable, the outside server not even contacted, so its credential is not sent either (section 8). |
 | 4 | Nothing here starts a run, and every call ends | The crate only acts when called. Connecting, listing and calling each have a time limit, and every operation takes a cancel token (section 4). |
 | 5 | Every call leaves a record | Every path through `Gateway::call` returns a `CallRecord`: allowed, denied, needs approval, failed, timed out, cancelled (section 9). |
 
@@ -70,8 +70,11 @@ the operating system's credential store.
 - The credential is sealed with XChaCha20-Poly1305 (the `chacha20poly1305` crate) under a
   random 32-byte key. Each sealing uses a fresh random 24-byte nonce. The stored form is
   `v1.` followed by base64url of nonce and ciphertext.
-- The place it is stored (`<company id>/<connector id>`) is bound in as associated data, so
-  a sealed credential copied onto another connector or another company does not open.
+- The place it is stored (the company's ID and the connector's ID) is bound in as associated
+  data, so a sealed credential copied onto another connector or another company does not
+  open. The place is a list of parts, `seal(key, &[company_id, connector_id], secret)`, and
+  each part is bound with its length, so `["a/b", "c"]` and `["a", "b/c"]` are different
+  places whatever characters an ID has.
 - The key file is created on first use, private to the user (mode 0600 on Unix; on Windows
   it inherits the data folder's permissions), and is never overwritten. A damaged key file
   is an error, not a reason to make a new key.
@@ -140,7 +143,7 @@ so in their status.
 |---|---|
 | No redirect is followed | A credential goes to the address the owner gave and nowhere else |
 | No proxy is used | A proxy from the environment would see the credential on loopback connections. Proxy support is later |
-| A failed request is never sent again automatically | A repeated tool call could do its work twice |
+| A failed request is never sent again automatically | A repeated tool call could do its work twice. One exception, in the SDK and left as it is: when a server ends an event stream early after sending an event ID and a retry time, the SDK asks for the rest of the stream with a `GET` and `Last-Event-Id`. That `GET` goes to the owner's address with the credential, as everything does, and it never repeats the `POST` that carried the call. A test makes a server do this and counts one `tools/call` |
 | One session per operation: connect, list, (call), close | Nothing is left open between runs, and a broken session cannot poison the next call. Costs one handshake per operation |
 | A call always reads the tool list first, on the same session | The call is refused if the server no longer lists the tool, and the SDK can send the headers a tool's schema asks for |
 | No client capabilities are declared | The client answers no sampling, no questions to a person, no file roots |
@@ -150,6 +153,9 @@ so in their status.
 `Limits`. Every operation takes a `CancellationToken`. A time limit or cancel drops the
 request, which is how the server is told to stop. Closing a session is given 2 s. The SDK's
 own 10 s wait before it falls back to the old handshake sits inside the connect limit.
+When a server of the older revision hands out a session, every later request carries its ID
+and closing the session sends a `DELETE`; that close is given its 2 s even when the call was
+cancelled, so a cancelled operation on such a server can take that long to finish.
 
 ## 5. Tool names
 
@@ -195,8 +201,8 @@ text; a result with no text falls back to its structured content as JSON.
   and then the text.
 
 Descriptions are flattened to one line. Characters that cannot be seen (control characters,
-zero-width and direction marks, the Unicode tag block) are removed everywhere, so text
-cannot hide from a person reviewing it.
+zero-width and direction marks, variation selectors, the Unicode tag block) are removed
+everywhere, so text cannot hide from a person reviewing it.
 
 **What this does not do.** It does not detect or block instruction-like text. A tool
 description that says "ignore your instructions" reaches the agent, marked as outside text
@@ -211,7 +217,7 @@ prompt already does for company memory.
 | What | Cap | Over the cap |
 |---|---|---|
 | A description | 1,024 bytes | Cut, with `…` |
-| An argument schema | 16 KiB | The tool is refused |
+| An argument schema | 16 KiB, and 32 levels of nesting | The tool is refused as too large |
 | Tools from one connector | 128 | The rest are refused |
 | Connector tools one agent sees | 256 | The rest are left out and counted |
 | Pages of a tool list | 16 | Listing fails |
@@ -244,11 +250,27 @@ connection and the vault.
 
 The second line is redaction of everything that comes back or is written down.
 
-- Every description, schema, tool name shown to the owner, result, error line, summary and
-  record passes through a redactor built from the credentials of **all** the company's
-  connectors, not just the one in use.
-- JSON is redacted by value (strings and keys), so escaping cannot hide a credential.
-  Redaction always happens before any cut, so a cut cannot leave a piece behind.
+- **One door.** Everything that leaves the crate toward an agent or into a record goes
+  through `Redactor::show` (or `show_value`, which does the same to every string and key of
+  a JSON value): tool output of every content kind, structured content, error text, the
+  call record's summaries, tool names and descriptions. No other code in the crate cleans,
+  cuts or redacts text; `clean_line`, `clean_text` and `cut` are private to the module that
+  holds the door.
+- **In that door, removing credentials is the first step, on the value exactly as the
+  server sent it.** Then the text is tidied (invisible characters, whitespace), then
+  credentials are removed once more (tidying can join the two halves of a credential the
+  server split with an invisible character), then the text is cut to its size limit. JSON
+  is never written out first: values are walked and redacted string by string, and only
+  then serialised. So no cut, no JSON escaping and no collapsing of spaces can turn a
+  credential into something that no longer matches, and no cut can leave a piece behind.
+- A credential is found in the forms a transformation can give it, always whole: as it is,
+  with runs of spaces collapsed, JSON-escaped, percent-encoded, in base64 (standard and
+  URL-safe, with and without padding), and in any letter case. These forms are searched in
+  every text that goes through the door, including a protocol error the server sent.
+- A credential is removed from *every* connector of the company, not just the one in use,
+  by `tools_for` and `call`. `Gateway::inspect` is the exception: it takes the one
+  connector the owner is looking at, which may not be saved yet, and knows only its
+  credential. Its answer is for the owner's settings screen, never for an agent.
 - A tool whose name repeats a credential is refused, because names are passed on unchanged.
 - A call whose name or arguments repeat a credential is refused and goes nowhere. An agent
   has no business holding one, and this also stops an agent passing one connector's
@@ -271,12 +293,15 @@ read the credential out, including the credential of a connector it holds no gra
 match on the whole value tells an agent nothing it did not already have. A test makes a
 right and a wrong guess and checks that the two cannot be told apart.
 
-**What that gives up.** Pieces of a credential, and transformed copies (base64, reversed,
-split up), are not caught. Nothing in this crate produces a piece: that is what "redact
-before cutting" and "use none of the SDK's error text" are for, and the tests check every
-returned value for any 8 characters of the credential. What remains is a server that sets
-out to leak its own key in pieces. That server already holds the key, and the party this
-design defends against is the agent. **Owner's call:** this trade.
+**What that gives up.** Pieces of a credential, and copies that are reversed, split up or
+encoded some other way, are not caught. Nothing in this crate produces a piece: that is
+what "remove first, cut last" and "use none of the SDK's error text" are for, and the tests
+check every returned value for any 8 characters of the credential, through every content
+kind, through JSON, through a cut and through a credential with spaces, quotes and
+backslashes in it. What remains is a server that sets out to leak its own key in pieces.
+That server already holds the key, and the party this design defends against is the agent.
+A credential made mostly of spaces is not matched in its collapsed form when that form would
+be shorter than 8 characters. **Owner's call:** this trade.
 
 Credentials shorter than 8 characters are refused when the connector is created, because
 they would also match ordinary words.
@@ -285,7 +310,8 @@ they would also match ordinary words.
 
 **Grants.** Default deny. A grant names an agent, a connector, and either the whole
 connector or a set of tool names (the server's own names, matched exactly). Several grants
-for the same agent and connector add up. A grant is checked when tools are listed and again
+for the same agent and connector add up. **A grant that names no tools covers nothing**, so
+it reaches nothing: the server is not contacted for it and its credential is not sent. A grant is checked when tools are listed and again
 on every call, from the `Access` the server passes in with that call, so a grant removed
 between listing and calling is honoured.
 
@@ -308,25 +334,27 @@ decided first, so a refused call never leaves this computer.
 4. The arguments must be a JSON object within the size limit, and must not repeat a
    credential.
 5. If the tool needs approval and this is not an approved call, stop.
-6. Connect, read the tool list, and call the tool if the server lists it.
+6. For an approved call, claim the approval (below). If that fails, stop.
+7. Connect, read the tool list, and call the tool if the server lists it.
 
 **What `Gateway::call` returns**: always a `CallReport { outcome, record }`.
 
 | `outcome` | When | Contacted the server? | What the wiring does |
 |---|---|---|---|
 | `Completed(ToolOutput)` | The tool ran. `is_error` is the tool's own error flag | Yes | Return `text` with `isError = is_error` |
-| `Denied(UnknownTool)` | Steps 1 and 6 | Only at step 6 | Return the agent text as an error |
+| `Denied(UnknownTool)` | Steps 1 and 7 | Only at step 7 | Return the agent text as an error |
 | `Denied(ConnectorOff)` | Step 2 | No | Same |
 | `Denied(NotGranted)` | Step 3 | No | Same |
 | `Denied(BadArguments)` | Step 4 | No | Same |
 | `NeedsApproval(ApprovalRequest)` | Step 5 | No, not even a connection | Create an approval (below) and tell the agent |
-| `Failed(Failure)` | Step 6 did not produce a result | Yes, or tried to | Return the agent text as an error |
+| `Failed(Failure)` | Step 7 did not produce a result | Yes, or tried to | Return the agent text as an error |
 
 `outcome.for_agent()` gives the text and the error flag for each case, so the wording lives
 in one place. An agent is told the same thing for an unknown tool, a tool it was not granted
 and a connector that is off: it cannot use guesses to learn what exists.
 
-A `Failure` has a `kind` (`timed_out`, `cancelled`, `unauthorized`, `unreachable`,
+`Denied(ApprovalMismatch)` and `Denied(ApprovalUsed)` come only from `call_approved`. A
+`Failure` is also a `std::error::Error`, and has a `kind` (`timed_out`, `cancelled`, `unauthorized`, `unreachable`,
 `protocol`, `too_large`, `unsupported`), the `stage` it happened in (`connect`, `list`,
 `call`), and one line of `detail`.
 
@@ -335,31 +363,51 @@ later make the call: the agent, the connector's ID and name, the tool, the expos
 **exact arguments**, their digest, and a short redacted summary for the approval card. It is
 plain data and can be stored as JSON.
 
-Once the owner approves, the server calls **`Gateway::call_approved(access, &request)`**.
-It skips only step 5. The connector must still exist and be on, the grant must still stand,
-the server must still list the tool, and the arguments must still match their digest, so an
-approval is for those arguments only. Agents cannot reach it: the tool endpoint only ever
-calls `Gateway::call`.
+Once the owner approves, the server calls
+**`Gateway::call_approved(access, &request, claim, &cancel)`**. It skips only step 5. The
+connector must still exist and be on, the grant must still stand, the request must describe
+a tool of that connector under the name an agent would use, the server must still list the
+tool, and the arguments must still match their digest, so an approval is for those
+arguments only. Agents cannot reach it: the tool endpoint only ever calls `Gateway::call`.
+
+**An approval makes at most one call, and is marked used before the call.** `claim` is an
+async closure the server passes in. The gateway awaits it after every check that needs no
+outside server has passed and before it contacts the outside server. It must mark the
+approval used in **one atomic step that fails if the approval was already used**, and say
+whether it succeeded: in SQL, `UPDATE approvals SET used_at = ? WHERE id = ? AND used_at IS
+NULL`, true when one row changed. Not "read, call, then write": two calls arriving together
+would both read "unused", and both would run.
+
+- `claim` returns `false` (already used, or the store failed): nothing is sent and the
+  report is `Denied(ApprovalUsed)`. A store that cannot be written is "not claimed".
+- `claim` returns `true` and the call then fails (the server is down, the tool is gone,
+  the call times out): the approval stays used. The call may have reached the outside tool,
+  so it is not made again; the agent asks, and the owner approves, again.
+- A call refused before the claim (connector off, grant gone, arguments changed) does not
+  run `claim`, so it does not spend the approval.
 
 **Recommended flow for the wiring task**, which keeps the call inside a run (property 4):
 
 1. `call` returns `NeedsApproval`. The server stores the request as a pending approval and
    tells the agent that the call waits for the owner. The run ends in its own time.
 2. The owner approves. The engine wakes the agent with the existing `approval` reason.
-3. In its next run the agent makes the same call. The server finds an approved, unused
-   approval for the same agent, exposed name and `arguments_digest`, calls `call_approved`
-   with the stored request, and marks the approval used.
+3. In its next run the agent makes the same call. The server computes
+   `arguments_digest(&arguments)` of the repeated call (an omitted `arguments` is `null`,
+   and the digest treats `null` and `{}` as the same, as the request did), finds an
+   approved, unused approval for the same agent, exposed name and digest, and calls
+   `call_approved` with the stored request and a `claim` that does the atomic update above.
 
 Approval is asked before the server is contacted, so an agent with a whole-connector grant
 can raise a request for a tool that does not exist. The wiring should keep one pending
 approval per agent, exposed name and digest, and the approved call then fails as "unknown
-tool" without harm.
+tool" without harm, though the approval is spent.
 
 The digest is a SHA-256 over the arguments with object keys in order, so key order does not
-matter and nothing else is ignored. **Owner's call:** the alternative is to make the call
-the moment the owner approves, outside any run, and attach the result to the task. It is
-quicker for the owner and breaks "a connector call happens only inside a run".
-`call_approved` serves either.
+matter and nothing else is ignored, except that no arguments, `null` and an empty object are
+the same arguments. **Owner's call:** the alternative is to make the call the moment the
+owner approves, outside any run, and attach the result to the task. It is quicker for the
+owner and breaks "a connector call happens only inside a run". `call_approved` serves
+either.
 
 ## 9. The record of a call
 
@@ -374,9 +422,9 @@ Every `CallReport` carries a `CallRecord`, for the server to store.
 | `status` | `ok`, `tool_error`, `denied`, `needs_approval`, `failed`, `timed_out`, `cancelled` |
 | `detail` | Why it was denied or failed |
 | `approved` | The call ran on the owner's approval |
-| `arguments_digest` | SHA-256 of the arguments |
+| `arguments_digest` | SHA-256 of the arguments. Empty when the arguments were over the size limit and nothing was made of them (the summary then says so) |
 | `arguments_summary` | Every key; short values whole; long strings by their first 64 characters and length; at most 512 bytes; redacted |
-| `result_summary`, `result_bytes` | The first 512 bytes of the result, and its full size |
+| `result_summary`, `result_bytes` | The first 512 bytes of the text handed to the agent, which begins with the one-line label, and the size of the outside text before it was cut, not counting the label |
 
 The record never holds full arguments or a full result. The server adds the run's ID when it
 stores the record; this crate does not know about runs. A record exists only if the call's
@@ -440,7 +488,9 @@ pasted token is only good for a test. Second, Google's servers ask a person to c
 sensitive actions through MCP form elicitation, which this client declines. zerohead's own
 approval would have to stand in for it, or answer it, and that is not designed.
 **Unconfirmed:** whether a client that declines elicitation can use the sensitive tools at
-all.
+all. Google's documentation also lists `/mcp/v1self` endpoints for clients that do not
+support form elicitation, which leave out the tools that need a confirmation instead of
+failing on a declined one. Not read in full and not used; worth a look when OAuth is built.
 
 ## 11. Left out of this version
 
@@ -472,16 +522,16 @@ all.
 | `Gateway::new(Limits)` | One per install. Owns the HTTP client and two silent threads |
 | `Gateway::tools_for(&Access, agent_id, &cancel) -> Listing` | The connector tools one agent may see. Never fails: connectors that could not be listed are in `problems` |
 | `Gateway::call(&Access, CallRequest, &cancel) -> CallReport` | A call an agent made |
-| `Gateway::call_approved(&Access, &ApprovalRequest, &cancel) -> CallReport` | A call the owner approved |
-| `Gateway::inspect(&Connector, &cancel) -> Result<Catalog, Failure>` | Everything a server offers, with refused tools and reasons, for the settings screen and for testing a new connector |
+| `Gateway::call_approved(&Access, &ApprovalRequest, claim, &cancel) -> CallReport` | A call the owner approved. `claim` is an async closure that marks the approval used atomically and answers whether it did (section 8) |
+| `Gateway::inspect(&Connector, &cancel) -> Result<Catalog, Failure>` | Everything a server offers, with refused tools and reasons, for the settings screen and for testing a new connector. Redacts that one connector's credential only (section 7) |
 | `Access::new(connectors, grants)` | One company's connectors and grants, built from the database for each request |
 | `Connector::new(ConnectorConfig, Option<Secret>)` | Checks everything in section 2. `ConnectorConfig` is the storable, non-secret part |
 | `Grant`, `GrantScope`, `ApprovalRule`, `AuthScheme` | Storable as JSON |
-| `SecretKey::load_or_create(path)`, `seal`, `open` | Credentials at rest. `SecretKey::decode` and `encode` are for a server that keeps the key elsewhere |
+| `SecretKey::load_or_create(path)`, `seal(key, &[company_id, connector_id], secret)`, `open` | Credentials at rest. `SecretKey::decode` and `encode` are for a server that keeps the key elsewhere |
 | `presets()` and `Preset::connector(server, id)` | The three presets, and the connector each of their servers becomes |
 | `is_connector_tool(name)`, `TOOL_PREFIX` | Routing at the tool endpoint |
 | `ExposedTool::to_mcp()`, `CallOutcome::for_agent()` | The exact JSON and text for the endpoint's answers |
-| `arguments_digest(&Value)` | Matching a repeated call to an approval |
+| `arguments_digest(&Value)` | Matching a repeated call to an approval. `null` and `{}` give one digest |
 
 **Proposed tables** in `company.sqlite`, as new migrations (not built here)
 
@@ -492,7 +542,11 @@ all.
 | `connector_calls` | `id`, `run_id`, and every field of `CallRecord` |
 
 Approvals should use the approvals layer's own table, with the `ApprovalRequest` stored as
-JSON and a `used_at` column so one approval makes one call.
+JSON and a `used_at` column so one approval makes one call: `claim` is the single statement
+`UPDATE ... SET used_at = ? WHERE id = ? AND used_at IS NULL` (section 8). An approval names
+a connector by its ID only, so the wiring must retire (or mark used) the pending and unused
+approvals of a connector when the owner changes its address, its credential or its
+authentication: an approval given for one server must not run against another.
 
 **Proposed server methods** (not built here): `connectors.list`, `connectors.create`,
 `connectors.update`, `connectors.delete`, `connectors.inspect`, `connectors.presets`,
@@ -535,6 +589,8 @@ set.
 No OpenSSL and no native TLS anywhere in the tree. Of the packages this adds to
 `Cargo.lock`, all are MIT, Apache-2.0, BSD or ISC, or offer one of those, except Unicode
 data tables under **Unicode-3.0** (permissive and OSI-approved, but not on the project's
-list), which `rmcp` and `reqwest` both need for handling web addresses. **Owner's call:**
-whether that is acceptable. Avoiding it means no `rmcp` and no `reqwest`, and a hand-written
+list), which `rmcp` and `reqwest` both need for handling web addresses, and `webpki-root-certs`
+under **CDLA-Permissive-2.0**, a dependency of the TLS verifier that is only built for
+`wasm32` and so is in `Cargo.lock` but in no build for Linux, macOS or Windows. **Owner's
+call:** whether that is acceptable. Avoiding it means no `rmcp` and no `reqwest`, and a hand-written
 client for two protocol revisions. The task report lists every new package's licence.

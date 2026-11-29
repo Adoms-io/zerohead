@@ -25,6 +25,7 @@ This crate is not wired into the server yet.
 - A credential is safe from agents only as far as the agent cannot read the owner's files.
   Anything running as the owner's user can read the key file and the database.
 - Redaction finds whole credentials only. Matching pieces would let an agent guess a
-  credential one character at a time. So it does not find pieces or transformed copies; the
-  crate itself never produces a piece.
+  credential one character at a time. So it finds a whole credential (as it is, with
+  spaces collapsed, JSON-escaped, percent-encoded, in base64, in any letter case) and not
+  pieces, reversed or split copies; the crate itself never produces a piece.
 - Nothing here has been run against GitHub, Slack or Google.
