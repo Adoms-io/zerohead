@@ -1,0 +1,39 @@
+//! Connectors: outside MCP servers, re-exposed to a company's agents under zerohead's rules.
+//!
+//! An owner registers an outside MCP server with a company. zerohead connects to it as a
+//! client, holds its credential, and offers its tools to the company's agents through
+//! zerohead's own tool endpoint: nothing unless granted, an approval flag per tool, size
+//! caps on everything the server says, and a record of every call. `DESIGN.md` has the
+//! reasoning; this crate is the library, with no database, no server methods and no
+//! knowledge of runs. Those come in through [`Access`] and go out through [`CallReport`].
+//!
+//! - [`Gateway::tools_for`] lists what one agent may see.
+//! - [`Gateway::call`] handles a call an agent made; [`Gateway::call_approved`] makes one the
+//!   owner approved.
+//! - [`Gateway::inspect`] shows the owner what a connector's server offers.
+//! - [`seal`] and [`open`] keep credentials encrypted at rest.
+//! - [`presets`] are GitHub, Slack and Google Workspace as data.
+
+mod catalog;
+mod config;
+mod gateway;
+mod presets;
+mod secret;
+mod upstream;
+mod vault;
+
+pub use catalog::{
+    Catalog, CatalogTool, ExposedTool, SkipReason, SkippedTool, ToolOutput, arguments_digest,
+};
+pub use config::{
+    Access, ApprovalRule, AuthScheme, ConfigError, Connector, ConnectorConfig, Grant, GrantScope,
+    Limits, MAX_EXPOSED_NAME, TOOL_PREFIX, is_connector_tool,
+};
+pub use gateway::{
+    ApprovalRequest, CallOutcome, CallRecord, CallReport, CallRequest, CallStatus, Denial, Gateway,
+    GatewayError, Listing, Problem,
+};
+pub use presets::{Preset, PresetServer, PresetStatus, presets};
+pub use secret::{MIN_SECRET_LEN, Secret};
+pub use upstream::{Failure, FailureKind, Stage};
+pub use vault::{SecretKey, VaultError, open, seal};
