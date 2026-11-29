@@ -355,6 +355,7 @@ fn try_ask_approval(format: Format, args: &[String], prompt: &str) -> Result<(),
             "title": title,
             "details": format!("The fake agent is asking the owner to approve task {task_id}."),
             "kind": "plan",
+            "task_id": task_id,
         }),
     )?;
     Ok(())

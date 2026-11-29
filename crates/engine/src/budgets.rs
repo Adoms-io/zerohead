@@ -81,14 +81,13 @@ pub(super) struct UsageReport {
     pub cost_e7: Option<i64>,
 }
 
-/// `true` when this budget refuses a new run: priced spend plus the reservation is over the
-/// limit, or a hard stop has already been reached. Equal to the limit is allowed when the
-/// reservation is zero and the hard stop is off.
+/// `true` when this budget refuses a new run: priced spend plus the reservation would pass the
+/// limit, or the limit is already reached. A budget with hard stop off only warns.
 fn start_refused(budget: &Budget, spend: i64) -> bool {
     let spend = i128::from(spend);
     let limit = i128::from(budget.limit_e7);
     let reservation = i128::from(budget.reservation_e7);
-    spend + reservation > limit || (budget.hard_stop && spend >= limit)
+    budget.hard_stop && (spend + reservation > limit || spend >= limit)
 }
 
 fn warning_reached(budget: &Budget, spend: i64) -> bool {
@@ -283,7 +282,8 @@ impl Engine {
     }
 
     /// Stores one cost row, then warns or hard-stops. A failure here must not be treated as
-    /// success: the caller blocks further runs.
+    /// success: the caller blocks further runs, and a cost row that could not be written stops
+    /// every run until the server restarts.
     pub(super) fn note_usage(
         &self,
         company_id: &CompanyId,
@@ -292,17 +292,27 @@ impl Engine {
         run_id: &RunId,
         usage: UsageReport,
     ) -> Result<()> {
-        let agent = db.get_agent(agent_id)?;
-        let model = model_name(&agent.adapter_config).map(str::to_owned);
-        db.insert_cost(&zerohead_store::NewCost {
-            run_id,
-            agent_id,
-            adapter: agent.adapter,
-            model: model.as_deref(),
-            input_tokens: as_i64_tokens(usage.input_tokens),
-            output_tokens: as_i64_tokens(usage.output_tokens),
-            cost_e7: usage.cost_e7,
-        })?;
+        // Spend that cannot be recorded is spend nobody can count. Nothing starts until restart.
+        let recorded = db.get_agent(agent_id).and_then(|agent| {
+            let model = model_name(&agent.adapter_config).map(str::to_owned);
+            db.insert_cost(&zerohead_store::NewCost {
+                run_id,
+                agent_id,
+                adapter: agent.adapter,
+                model: model.as_deref(),
+                input_tokens: as_i64_tokens(usage.input_tokens),
+                output_tokens: as_i64_tokens(usage.output_tokens),
+                cost_e7: usage.cost_e7,
+            })?;
+            Ok(agent)
+        });
+        let agent = match recorded {
+            Ok(agent) => agent,
+            Err(error) => {
+                self.set_budget_fault();
+                return Err(error.into());
+            }
+        };
         if usage.cost_e7.is_none() {
             return Ok(());
         }
@@ -352,27 +362,17 @@ impl Engine {
         let mut hard_stopped = false;
         for budget in applicable(&budgets, &agent.id) {
             let spend = spend_for(db, budget, &agent.id, from, to)?;
-            if warning_reached(budget, spend) {
-                self.record_incident(
-                    company_id,
-                    db,
-                    budget,
-                    Some(&agent.id),
-                    BudgetIncidentKind::Warning,
-                    &month,
-                )?;
+            // Crossing the limit says more than crossing the warning line, so it says only that.
+            let (kind, reached) =
+                if budget.hard_stop && i128::from(spend) >= i128::from(budget.limit_e7) {
+                    (BudgetIncidentKind::Stop, true)
+                } else {
+                    (BudgetIncidentKind::Warning, warning_reached(budget, spend))
+                };
+            if reached {
+                self.record_incident(company_id, db, budget, Some(&agent.id), kind, &month)?;
             }
-            if budget.hard_stop && i128::from(spend) >= i128::from(budget.limit_e7) {
-                self.record_incident(
-                    company_id,
-                    db,
-                    budget,
-                    Some(&agent.id),
-                    BudgetIncidentKind::Stop,
-                    &month,
-                )?;
-                hard_stopped = true;
-            }
+            hard_stopped |= kind == BudgetIncidentKind::Stop && reached;
         }
         if hard_stopped {
             self.fail_closed_budget(company_id, db, &agent.id)?;

@@ -1,8 +1,6 @@
 //! Approval requests. Deciding one wakes the requesting agent and writes a decision page.
 //! Nothing else in this module wakes an agent.
 
-use std::fmt::Write as _;
-
 use zerohead_core::{
     Actor, AgentId, Approval, ApprovalDecision, ApprovalId, ApprovalStatus, CompanyId, Event,
     RunId, TaskId, enum_str,
@@ -12,6 +10,10 @@ use zerohead_store::{ApprovalRequest, CompanyDb};
 use crate::budgets::format_utc;
 use crate::memory::{author_for_user, to_core_change};
 use crate::{Engine, EngineError, Result};
+
+const MAX_TITLE_CHARS: usize = 200;
+const MAX_KIND_CHARS: usize = 50;
+const MAX_DETAILS_CHARS: usize = 20_000;
 
 const WAIT: &str =
     "Approval requested. Stop and wait for the owner. Do not continue until they decide.";
@@ -46,17 +48,26 @@ impl Engine {
 
     /// Records an approval for the run that asked, and blocks that run's task when it has one.
     pub fn request_approval(&self, company_id: &CompanyId, ask: ApprovalAsk) -> Result<Approval> {
-        let title = ask.title.trim().to_owned();
+        // One line each, so a title or kind cannot pose as structure in a prompt or a page.
+        let title = ask.title.split_whitespace().collect::<Vec<_>>().join(" ");
         if title.is_empty() {
             return Err(EngineError::Invalid("an approval needs a title".into()));
         }
         let kind = ask
             .kind
             .as_deref()
-            .map(str::trim)
+            .map(|kind| kind.split_whitespace().collect::<Vec<_>>().join(" "))
             .filter(|kind| !kind.is_empty())
-            .unwrap_or("approval")
-            .to_owned();
+            .unwrap_or_else(|| "approval".into());
+        if title.chars().count() > MAX_TITLE_CHARS
+            || kind.chars().count() > MAX_KIND_CHARS
+            || ask.details.chars().count() > MAX_DETAILS_CHARS
+        {
+            return Err(EngineError::Invalid(format!(
+                "an approval title is at most {MAX_TITLE_CHARS} characters, its kind \
+                 {MAX_KIND_CHARS} and its details {MAX_DETAILS_CHARS}"
+            )));
+        }
         let db = self.inner.store.company(company_id)?;
         let approval = db.request_approval(&ApprovalRequest {
             kind,
@@ -114,19 +125,6 @@ impl Engine {
         Ok(approval)
     }
 
-    /// Text appended to a prompt when this run should see decisions. Empty when there are none.
-    /// Marks the decisions as delivered.
-    pub(super) fn approval_notes(
-        &self,
-        db: &CompanyDb,
-        agent_id: &AgentId,
-        task_id: Option<&TaskId>,
-        run_id: &RunId,
-    ) -> Result<String> {
-        let notes = db.take_approval_notes(agent_id, task_id, run_id)?;
-        Ok(format_approval_notes(&notes))
-    }
-
     fn write_decision_page(&self, company_id: &CompanyId, db: &CompanyDb, approval: &Approval) {
         let repo = match self.memory(company_id) {
             Ok(repo) => repo,
@@ -175,36 +173,6 @@ impl Engine {
             }
         }
     }
-}
-
-pub(super) fn format_approval_notes(notes: &[Approval]) -> String {
-    if notes.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("\n## Approval decisions\n\n");
-    for approval in notes {
-        let verb = match approval.status {
-            ApprovalStatus::Approved => "approved",
-            ApprovalStatus::Rejected => "rejected",
-            ApprovalStatus::Pending => continue,
-        };
-        let _ = writeln!(
-            out,
-            "The owner {verb} \"{}\" ({}).",
-            approval.title, approval.kind
-        );
-        match approval.reason.as_deref() {
-            Some(reason) => {
-                let _ = writeln!(out, "Reason: {reason}");
-            }
-            None => {
-                let _ = writeln!(out, "Reason: No reason was given.");
-            }
-        }
-        let _ = writeln!(out);
-    }
-    out.push_str("Follow these decisions. Do not request the same approval again.\n");
-    out
 }
 
 fn decision_page(approval: &Approval, agent_name: &str) -> String {

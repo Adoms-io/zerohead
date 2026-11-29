@@ -123,7 +123,7 @@ struct Inner {
     tick_lock: tokio::sync::Mutex<()>,
     ticker: Mutex<Option<JoinHandle<()>>>,
     stop: CancellationToken,
-    /// A budget write failed closed. Stays set until the process restarts.
+    /// A cost row could not be written, so spend is unknown. Stays set until the process restarts.
     budget_fault: Mutex<bool>,
     /// A usage-window write failed closed. Cleared when a later read succeeds.
     usage_fault: Mutex<bool>,

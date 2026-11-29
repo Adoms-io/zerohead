@@ -267,11 +267,13 @@ async fn cost_rows_keep_unpriced_tokens_out_of_the_priced_total() {
     let mut statement = conn
         .prepare("SELECT model, cost_e7 FROM costs ORDER BY rowid")
         .unwrap();
-    let stored: Vec<(Option<String>, Option<i64>)> = statement
+    // Two agents run at once, so the insertion order is not fixed.
+    let mut stored: Vec<(Option<String>, Option<i64>)> = statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
         .unwrap()
         .map(|row| row.unwrap())
         .collect();
+    stored.sort_by_key(|(_, cost)| std::cmp::Reverse(*cost));
     assert_eq!(
         stored,
         vec![
@@ -409,7 +411,7 @@ async fn a_reservation_refuses_the_run_and_leaves_the_wakeup_pending() {
 }
 
 #[tokio::test]
-async fn a_warning_fires_once_and_the_current_run_finishes_past_a_hard_stop() {
+async fn a_warning_fires_once_and_a_budget_without_hard_stop_never_blocks() {
     let h = harness();
     let ada = h.agent("Ada");
     h.budget(BudgetScope::Company, None, 10_000_000, false, Some(0));
@@ -430,18 +432,45 @@ async fn a_warning_fires_once_and_the_current_run_finishes_past_a_hard_stop() {
     h.wake(&ada, None);
     h.run_once().await;
     assert_eq!(h.runs().len(), 2);
+    assert_eq!(incident_count(&h, BudgetIncidentKind::Warning), 1, "once");
+    assert_eq!(incident_count(&h, BudgetIncidentKind::Stop), 0);
+
+    // Spend is now past the limit, but a budget with hard stop off only warns.
+    h.enqueue(succeeded(vec![]));
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 3);
+    assert!(!h.db.get_agent(&ada.id).unwrap().budget_blocked);
+    assert_eq!(incident_count(&h, BudgetIncidentKind::Blocked), 0);
+}
+
+#[tokio::test]
+async fn the_current_run_finishes_past_a_hard_stop_and_the_next_one_does_not_start() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.budget(BudgetScope::Company, None, 10_000_000, true, Some(0));
+    h.enqueue(priced(9_000_000));
+    h.task("First", &ada);
+    h.run_once().await;
     assert_eq!(incident_count(&h, BudgetIncidentKind::Warning), 1);
     assert_eq!(incident_count(&h, BudgetIncidentKind::Stop), 0);
+    assert!(!h.db.get_agent(&ada.id).unwrap().budget_blocked);
+
+    // Spend 9M, reservation 0: this run starts, crosses the limit, and finishes.
+    h.enqueue(priced(9_000_000));
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2);
+    assert_eq!(h.runs()[1].status, RunStatus::Succeeded);
+    assert_eq!(incident_count(&h, BudgetIncidentKind::Warning), 1);
+    assert_eq!(incident_count(&h, BudgetIncidentKind::Stop), 1);
+    assert!(h.db.get_agent(&ada.id).unwrap().budget_blocked);
 
     h.enqueue(succeeded(vec![]));
     h.wake(&ada, None);
     h.run_once().await;
-    assert_eq!(
-        h.runs().len(),
-        2,
-        "spend plus a zero reservation is over the limit"
-    );
-    assert!(h.db.get_agent(&ada.id).unwrap().budget_blocked);
+    assert_eq!(h.runs().len(), 2, "the hard stop blocks the next run");
+    assert_eq!(h.db.pending_wakeups().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -495,12 +524,12 @@ async fn unpriced_usage_does_not_count_and_both_budget_scopes_apply() {
 
     let loose = h.engine.list_budgets(&h.company.id).unwrap();
     h.engine.delete_budget(&h.company.id, &loose[0].id).unwrap();
-    h.budget(BudgetScope::Company, None, 5_000_000, false, Some(0));
+    h.budget(BudgetScope::Company, None, 5_000_000, true, Some(0));
     h.budget(
         BudgetScope::Agent,
         Some(&ada.id),
         100_000_000,
-        false,
+        true,
         Some(0),
     );
     h.enqueue(priced(6_000_000));
@@ -520,8 +549,8 @@ async fn unpriced_usage_does_not_count_and_both_budget_scopes_apply() {
         0
     );
 
-    h.budget(BudgetScope::Company, None, 100_000_000, false, Some(0));
-    h.budget(BudgetScope::Agent, Some(&ada.id), 5_000_000, false, Some(0));
+    h.budget(BudgetScope::Company, None, 100_000_000, true, Some(0));
+    h.budget(BudgetScope::Agent, Some(&ada.id), 5_000_000, true, Some(0));
     h.run_once().await;
     assert!(!h.db.get_agent(&bea.id).unwrap().budget_blocked);
     assert_eq!(
@@ -653,7 +682,7 @@ async fn a_full_usage_window_holds_only_that_adapter_until_it_resets() {
 }
 
 #[tokio::test]
-async fn a_window_with_no_reset_holds_until_a_later_observation_is_under_full() {
+async fn a_full_window_with_no_reset_time_holds_for_one_hour() {
     let h = harness();
     let ada = h.agent("Ada");
     h.enqueue(succeeded(vec![RunEvent::UsageWindow {
@@ -663,26 +692,26 @@ async fn a_window_with_no_reset_holds_until_a_later_observation_is_under_full() 
     }]));
     h.task("Held", &ada);
     h.run_once().await;
+    let observed = h.engine.list_usage_windows().unwrap()[0].observed_at;
+    let hour = 60 * 60 * 1000;
+
     h.wake(&ada, None);
-    h.run_at(now_ms() + 32 * DAY_MS).await;
+    h.run_at(observed + hour / 2).await;
     assert_eq!(
         h.db.get_agent(&ada.id).unwrap().usage_limited_until,
-        Some(i64::MAX)
+        Some(observed + hour)
     );
     assert_eq!(h.runs().len(), 1);
 
-    h.store
-        .upsert_usage_window(AdapterKind::ClaudeCode, "five_hour", 40.0, None, now_ms())
-        .unwrap();
     h.enqueue(succeeded(vec![]));
-    h.run_once().await;
+    h.run_at(observed + hour + 1).await;
     assert!(
         h.db.get_agent(&ada.id)
             .unwrap()
             .usage_limited_until
             .is_none()
     );
-    assert_eq!(h.runs().len(), 2);
+    assert_eq!(h.runs().len(), 2, "the hold ends without a new observation");
 }
 
 #[tokio::test]
@@ -762,12 +791,12 @@ async fn deciding_an_approval_wakes_the_agent_once_with_the_decision_in_the_prom
     let prompt = h.spec(1).prompt;
     assert!(prompt.contains("## Approval decisions"), "{prompt}");
     assert!(
-        prompt.contains("The owner rejected \"Already blocked\" (plan)."),
+        prompt.contains("The owner rejected your request \"Already blocked\" (plan)."),
         "{prompt}"
     );
     assert!(prompt.contains("Reason: not yet"), "{prompt}");
     assert!(
-        prompt.contains("The owner approved \"Ship it\" (plan)."),
+        prompt.contains("The owner approved your request \"Ship it\" (plan)."),
         "{prompt}"
     );
     assert!(prompt.contains("Reason: looks good"), "{prompt}");
@@ -835,5 +864,97 @@ async fn an_agent_cannot_leave_more_than_five_approvals_waiting() {
             .unwrap()
             .len(),
         5
+    );
+}
+
+fn company_sql(h: &Harness, sql: &str) {
+    let path = h.store.company_dir(&h.company.id).join("company.sqlite");
+    Connection::open(path).unwrap().execute_batch(sql).unwrap();
+}
+
+#[tokio::test]
+async fn a_budget_check_that_cannot_be_made_starts_no_run() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let task = h.task("Held back", &ada);
+    company_sql(&h, "ALTER TABLE budgets RENAME TO budgets_gone");
+
+    h.run_once().await;
+    assert!(h.runs().is_empty(), "no budget table, no run");
+    assert_eq!(h.db.pending_wakeups().unwrap().len(), 1);
+    assert!(
+        h.engine
+            .run_now(&h.company.id, &ada.id, Some(&task.id))
+            .is_err(),
+        "run_now fails when the check fails"
+    );
+    h.run_once().await;
+    assert!(h.runs().is_empty());
+
+    company_sql(&h, "ALTER TABLE budgets_gone RENAME TO budgets");
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1, "the run starts once the check works");
+}
+
+#[tokio::test]
+async fn a_cost_table_that_cannot_be_read_starts_no_run() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.budget(BudgetScope::Company, None, 1_000_000_000, true, None);
+    h.task("Held back", &ada);
+    company_sql(&h, "ALTER TABLE costs RENAME TO costs_gone");
+
+    h.run_once().await;
+    assert!(h.runs().is_empty(), "spend cannot be read, so no run");
+    assert_eq!(h.db.pending_wakeups().unwrap().len(), 1);
+
+    company_sql(&h, "ALTER TABLE costs_gone RENAME TO costs");
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1);
+}
+
+#[tokio::test]
+async fn unreadable_subscription_usage_starts_no_run_for_any_company() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.task("Held back", &ada);
+    let path = h._dir.path().join("instance.sqlite");
+    let instance = Connection::open(path).unwrap();
+    instance
+        .execute_batch("ALTER TABLE usage_windows RENAME TO usage_windows_gone")
+        .unwrap();
+
+    h.run_once().await;
+    assert!(h.runs().is_empty(), "usage cannot be read, so no run");
+    assert_eq!(h.db.pending_wakeups().unwrap().len(), 1);
+
+    instance
+        .execute_batch("ALTER TABLE usage_windows_gone RENAME TO usage_windows")
+        .unwrap();
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1);
+}
+
+#[tokio::test]
+async fn a_usage_that_cannot_be_recorded_does_not_start_another_run() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.enqueue(priced(1));
+    h.task("First", &ada);
+    // The cost insert fails for this run's Usage event; reads of spend still work.
+    company_sql(
+        &h,
+        "CREATE TRIGGER no_costs BEFORE INSERT ON costs BEGIN SELECT RAISE(ABORT, 'full'); END",
+    );
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1);
+    assert!(h.db.get_agent(&ada.id).unwrap().budget_blocked);
+
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(
+        h.runs().len(),
+        1,
+        "the agent stays blocked on the next tick"
     );
 }

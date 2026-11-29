@@ -1,7 +1,7 @@
 //! Install-level subscription usage windows.
 //!
-//! A window at or above 100% holds every agent on that adapter until its reset time. A reset
-//! time of none holds until a later observation is under 100%.
+//! A window at or above 100% holds every agent on that adapter until its reset time. A window
+//! that reports no reset time holds for [`UNKNOWN_RESET_MS`] after it was observed.
 
 use std::collections::{HashMap, HashSet};
 
@@ -18,21 +18,26 @@ pub(super) struct UsageTransition {
     pub resets_at: Option<i64>,
 }
 
-fn holds(window: &UsageWindow, now: i64) -> bool {
-    window.used_pct >= 100.0 && window.resets_at.is_none_or(|resets| resets > now)
+/// How long a full window with no reset time holds its adapter. Nothing else would ever clear
+/// it, because a held adapter starts no runs to observe a lower figure.
+const UNKNOWN_RESET_MS: i64 = 3_600_000;
+
+fn reset_at(window: &UsageWindow) -> i64 {
+    window
+        .resets_at
+        .unwrap_or_else(|| window.observed_at.saturating_add(UNKNOWN_RESET_MS))
 }
 
-/// The full window whose reset is furthest away. No reset means it does not end.
+fn holds(window: &UsageWindow, now: i64) -> bool {
+    window.used_pct >= 100.0 && reset_at(window) > now
+}
+
+/// The full window whose reset is furthest away.
 fn fullest(windows: &[UsageWindow], now: i64) -> Option<&UsageWindow> {
     windows
         .iter()
         .filter(|window| holds(window, now))
-        .max_by(|left, right| match (left.resets_at, right.resets_at) {
-            (None, None) => std::cmp::Ordering::Equal,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (Some(left), Some(right)) => left.cmp(&right),
-        })
+        .max_by_key(|window| reset_at(window))
 }
 
 impl Engine {
@@ -81,7 +86,7 @@ impl Engine {
                     true,
                     Some(window.label.as_str()),
                     Some(window.used_pct),
-                    window.resets_at,
+                    Some(reset_at(window)),
                 )?;
                 if !was_limited {
                     transitions.push(UsageTransition {
@@ -89,7 +94,7 @@ impl Engine {
                         became_limited: true,
                         label: window.label.clone(),
                         used_pct: window.used_pct,
-                        resets_at: window.resets_at,
+                        resets_at: Some(reset_at(window)),
                     });
                 }
             } else if was_limited {
@@ -133,19 +138,13 @@ impl Engine {
         Ok(())
     }
 
-    /// When the adapter is full: the reset time, or [`i64::MAX`] when the reset time is unknown.
+    /// When the adapter is full: the time its limit ends.
     pub(super) fn usage_hold_until(&self, adapter: AdapterKind, now: i64) -> Result<Option<i64>> {
-        let Some(state) = self.inner.store.usage_limit(adapter)? else {
-            return Ok(None);
-        };
-        if !state.limited {
-            return Ok(None);
-        }
-        match state.resets_at {
-            Some(resets) if resets > now => Ok(Some(resets)),
-            Some(_) => Ok(None),
-            None => Ok(Some(i64::MAX)),
-        }
+        let state = self.inner.store.usage_limit(adapter)?;
+        Ok(state
+            .filter(|state| state.limited)
+            .and_then(|state| state.resets_at)
+            .filter(|resets| *resets > now))
     }
 
     pub(super) fn set_usage_fault(&self) {

@@ -2391,6 +2391,7 @@ dependencies = [
  "aes-gcm",
  "async-trait",
  "axum",
+ "ct-codecs",
  "futures-util",
  "getrandom 0.4.3",
  "hkdf",

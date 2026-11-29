@@ -22,9 +22,10 @@ tokio.workspace = true
 tokio-util.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
+ct-codecs = "1"
 getrandom.workspace = true
 sad-web-push = { version = "0.11", default-features = false }
-p256 = { version = "0.14", features = ["ecdh", "getrandom", "pem", "std"], default-features = false }
+p256 = { version = "0.14", features = ["ecdh"], default-features = false }
 ureq = { workspace = true, features = ["rustls"] }
 
 [dev-dependencies]
@@ -38,6 +39,5 @@ tempfile.workspace = true
 tokio-tungstenite.workspace = true
 aes-gcm = "0.11"
 hkdf = "0.13"
-p256 = { version = "0.14", features = ["ecdh"], default-features = false }
 sha2.workspace = true
 ureq.workspace = true

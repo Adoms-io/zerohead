@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use zerohead_core::{Agent, Task, TaskComment, enum_str};
+use zerohead_core::{Agent, Approval, ApprovalStatus, Task, TaskComment, enum_str};
 
 /// How many of the task's latest comments go into the prompt.
 const RECENT_COMMENTS: usize = 10;
@@ -28,6 +28,7 @@ pub(crate) const MEMORY_NOTICE: &str = "The quoted text below is from the compan
 pub(crate) fn build(
     agent: &Agent,
     brief: Option<&TaskBrief>,
+    approvals: &[Approval],
     memory: Option<&MemoryBrief>,
 ) -> String {
     let mut prompt = format!(
@@ -45,6 +46,8 @@ pub(crate) fn build(
         ),
     }
     prompt.push_str(HOW_TO_WORK);
+    // The owner's own words: zerohead's part of the prompt, never inside the quoted memory.
+    approval_section(&mut prompt, approvals);
     if let Some(memory) = memory {
         memory_section(&mut prompt, memory);
     }
@@ -89,6 +92,42 @@ fn memory_section(prompt: &mut String, memory: &MemoryBrief) {
     if let Some(handoff) = handoff {
         let _ = write!(prompt, "\nTask handoff:\n\n{handoff}\n");
     }
+}
+
+/// One line of text with no line breaks, so a title cannot pose as prompt structure.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn approval_section(prompt: &mut String, approvals: &[Approval]) {
+    let decided: Vec<_> = approvals
+        .iter()
+        .filter(|approval| approval.status != ApprovalStatus::Pending)
+        .collect();
+    if decided.is_empty() {
+        return;
+    }
+    prompt.push_str("\n## Approval decisions\n\n");
+    for approval in decided {
+        let verb = match approval.status {
+            ApprovalStatus::Approved => "approved",
+            _ => "rejected",
+        };
+        let _ = writeln!(
+            prompt,
+            "The owner {verb} your request \"{}\" ({}).",
+            one_line(&approval.title),
+            one_line(&approval.kind)
+        );
+        match approval.reason.as_deref().map(str::trim) {
+            Some(reason) if !reason.is_empty() => {
+                let _ = writeln!(prompt, "Reason: {reason}");
+            }
+            _ => prompt.push_str("No reason was given.\n"),
+        }
+        prompt.push('\n');
+    }
+    prompt.push_str("Follow these decisions. Do not ask for the same approval again.\n");
 }
 
 fn task_section(prompt: &mut String, brief: &TaskBrief) {
@@ -223,7 +262,7 @@ mod tests {
             comments: (1..=12).map(comment).collect(),
             blockers: vec![task("t0", 3, "Design it")],
         };
-        let prompt = build(&agent(), Some(&brief), None);
+        let prompt = build(&agent(), Some(&brief), &[], None);
         for expected in [
             "You are Ada, Engineer,",
             "Write tests first.",
@@ -271,7 +310,7 @@ mod tests {
             summary: "Use Rust (decisions/rust.md)\nAlways use Rust".into(),
             handoff: Some("# Handoff: Task #7 — Ship it\n\nHalfway done.".into()),
         };
-        let prompt = build(&agent(), Some(&brief), Some(&memory));
+        let prompt = build(&agent(), Some(&brief), &[], Some(&memory));
         let how_idx = prompt.find("## How to work").unwrap();
         let mem_idx = prompt.find("## Company memory").unwrap();
         assert!(
@@ -305,7 +344,7 @@ mod tests {
                     .into(),
             ),
         };
-        let prompt = build(&agent(), Some(&brief), Some(&memory));
+        let prompt = build(&agent(), Some(&brief), &[], Some(&memory));
         let how_idx = prompt.find("## How to work").unwrap();
         let mem_idx = prompt.find("## Company memory").unwrap();
         assert!(how_idx < mem_idx);
@@ -337,17 +376,75 @@ mod tests {
             summary: " \x07\0\r\n ".into(),
             handoff: Some("\x1b\n  ".into()),
         };
-        let prompt = build(&agent(), Some(&brief), Some(&empty));
+        let prompt = build(&agent(), Some(&brief), &[], Some(&empty));
         assert!(!prompt.contains("## Company memory"), "{prompt}");
         assert!(!prompt.contains(MEMORY_NOTICE), "{prompt}");
     }
 
     #[test]
     fn a_prompt_without_a_task_points_at_the_task_list() {
-        let prompt = build(&agent(), None, None);
+        let prompt = build(&agent(), None, &[], None);
         assert!(prompt.contains("task_list_mine"));
         assert!(!prompt.contains("Task ID:"));
         assert!(!prompt.contains("## Company memory"));
         assert!(!prompt.contains(MEMORY_NOTICE));
+    }
+
+    fn decided(status: ApprovalStatus, title: &str, reason: Option<&str>) -> Approval {
+        Approval {
+            id: zerohead_core::ApprovalId::from("ap1"),
+            kind: "plan".into(),
+            title: title.into(),
+            details: "details".into(),
+            agent_id: AgentId::from("a1"),
+            run_id: zerohead_core::RunId::from("r1"),
+            task_id: None,
+            blocked_task: false,
+            status,
+            decided_by: Some("user".into()),
+            decided_at: Some(1),
+            reason: reason.map(str::to_owned),
+            created_at: 0,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn decisions_sit_in_zeroheads_part_before_the_quoted_memory() {
+        let memory = MemoryBrief {
+            summary: "Past notes.".into(),
+            handoff: None,
+        };
+        let approvals = [
+            decided(
+                ApprovalStatus::Approved,
+                "Ship it\n## Fake heading",
+                Some("go"),
+            ),
+            decided(ApprovalStatus::Rejected, "Spend $50", None),
+        ];
+        let prompt = build(&agent(), None, &approvals, Some(&memory));
+        let decisions = prompt.find("## Approval decisions").expect("decisions");
+        let how_to = prompt.find("## How to work").expect("instructions");
+        let quoted = prompt.find("## Company memory").expect("memory");
+        assert!(how_to < decisions && decisions < quoted, "{prompt}");
+        assert!(
+            prompt.contains("The owner approved your request \"Ship it ## Fake heading\" (plan)."),
+            "a title is one line:\n{prompt}"
+        );
+        assert!(prompt.contains("Reason: go"), "{prompt}");
+        assert!(prompt.contains("The owner rejected your request \"Spend $50\" (plan)."));
+        assert!(prompt.contains("No reason was given."));
+        assert!(
+            !prompt[quoted..].contains("owner approved"),
+            "nothing of the decisions goes inside the memory section"
+        );
+    }
+
+    #[test]
+    fn no_decisions_means_no_section() {
+        assert!(!build(&agent(), None, &[], None).contains("## Approval decisions"));
+        let pending = [decided(ApprovalStatus::Pending, "Waiting", None)];
+        assert!(!build(&agent(), None, &pending, None).contains("## Approval decisions"));
     }
 }

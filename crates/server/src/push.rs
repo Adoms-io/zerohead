@@ -6,6 +6,7 @@
 
 use std::time::Duration;
 
+use ct_codecs::{Base64UrlSafeNoPadding, Encoder};
 use sad_web_push::{
     ContentEncoding, SubscriptionInfo, VapidSignatureBuilder, WebPushMessageBuilder,
 };
@@ -367,29 +368,5 @@ fn build_message(
 }
 
 fn base64url(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    let mut index = 0;
-    while index + 3 <= bytes.len() {
-        let chunk = ((bytes[index] as u32) << 16)
-            | ((bytes[index + 1] as u32) << 8)
-            | bytes[index + 2] as u32;
-        out.push(ALPHABET[(chunk >> 18) as usize] as char);
-        out.push(ALPHABET[((chunk >> 12) & 63) as usize] as char);
-        out.push(ALPHABET[((chunk >> 6) & 63) as usize] as char);
-        out.push(ALPHABET[(chunk & 63) as usize] as char);
-        index += 3;
-    }
-    if index < bytes.len() {
-        let mut chunk = (bytes[index] as u32) << 16;
-        if index + 1 < bytes.len() {
-            chunk |= (bytes[index + 1] as u32) << 8;
-        }
-        out.push(ALPHABET[(chunk >> 18) as usize] as char);
-        out.push(ALPHABET[((chunk >> 12) & 63) as usize] as char);
-        if index + 1 < bytes.len() {
-            out.push(ALPHABET[((chunk >> 6) & 63) as usize] as char);
-        }
-    }
-    out
+    Base64UrlSafeNoPadding::encode_to_string(bytes).unwrap_or_default()
 }

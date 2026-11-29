@@ -205,18 +205,14 @@ impl CompanyDb {
         self.get_approval(id)
     }
 
-    /// Decided approvals for this agent and task that no run has been shown yet. Marks them as
-    /// included in `run_id` so the next run does not repeat them.
-    pub fn take_approval_notes(
+    /// Decided approvals for this agent and task that no run has been shown yet.
+    pub fn approval_notes(
         &self,
         agent_id: &AgentId,
         task_id: Option<&TaskId>,
-        run_id: &RunId,
     ) -> Result<Vec<Approval>> {
-        let now = now_ms();
-        let mut conn = self.conn();
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut statement = tx.prepare(
+        let conn = self.conn();
+        let mut statement = conn.prepare(
             "SELECT * FROM approvals
              WHERE agent_id = ?1
                AND status IN ('approved', 'rejected')
@@ -224,14 +220,19 @@ impl CompanyDb {
                AND ((?2 IS NULL AND task_id IS NULL) OR task_id = ?2)
              ORDER BY id",
         )?;
-        let notes = statement
-            .query_map(
-                params![agent_id.as_str(), task_id.map(TaskId::as_str)],
-                approval_from_row,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(statement);
-        for approval in &notes {
+        let notes = statement.query_map(
+            params![agent_id.as_str(), task_id.map(TaskId::as_str)],
+            approval_from_row,
+        )?;
+        Ok(notes.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Marks decisions as shown to `run_id`, all or none, so the next run does not repeat them.
+    pub fn mark_approvals_included(&self, approvals: &[Approval], run_id: &RunId) -> Result<()> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for approval in approvals {
             let updated = tx.execute(
                 "UPDATE approvals SET included_in_run_id = ?2, updated_at = ?3
                  WHERE id = ?1 AND included_in_run_id IS NULL",
@@ -245,7 +246,7 @@ impl CompanyDb {
             }
         }
         tx.commit()?;
-        Ok(notes)
+        Ok(())
     }
 }
 

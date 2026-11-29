@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use common::{Client, TestServer, fake_agent, next_run, post};
+use ct_codecs::{Base64UrlSafeNoPadding, Decoder, Encoder};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use zerohead_core::{AdapterKind, RunEvent, RunOutcome, now_ms};
@@ -905,67 +906,9 @@ fn decrypt(body: &[u8], ua: &p256::SecretKey, auth: &[u8]) -> Vec<u8> {
 }
 
 fn b64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::new();
-    let mut index = 0;
-    while index + 3 <= bytes.len() {
-        let chunk = ((bytes[index] as u32) << 16)
-            | ((bytes[index + 1] as u32) << 8)
-            | bytes[index + 2] as u32;
-        out.push(ALPHABET[(chunk >> 18) as usize] as char);
-        out.push(ALPHABET[((chunk >> 12) & 63) as usize] as char);
-        out.push(ALPHABET[((chunk >> 6) & 63) as usize] as char);
-        out.push(ALPHABET[(chunk & 63) as usize] as char);
-        index += 3;
-    }
-    if index < bytes.len() {
-        let mut chunk = (bytes[index] as u32) << 16;
-        if index + 1 < bytes.len() {
-            chunk |= (bytes[index + 1] as u32) << 8;
-        }
-        out.push(ALPHABET[(chunk >> 18) as usize] as char);
-        out.push(ALPHABET[((chunk >> 12) & 63) as usize] as char);
-        if index + 1 < bytes.len() {
-            out.push(ALPHABET[((chunk >> 6) & 63) as usize] as char);
-        }
-    }
-    out
+    Base64UrlSafeNoPadding::encode_to_string(bytes).unwrap()
 }
 
 fn b64_decode(text: &str) -> Vec<u8> {
-    fn value(byte: u8) -> u8 {
-        match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'-' => 62,
-            b'_' => 63,
-            _ => panic!("bad base64url"),
-        }
-    }
-    let bytes = text.as_bytes();
-    let mut out = Vec::new();
-    let mut index = 0;
-    while index + 4 <= bytes.len() {
-        let chunk = ((value(bytes[index]) as u32) << 18)
-            | ((value(bytes[index + 1]) as u32) << 12)
-            | ((value(bytes[index + 2]) as u32) << 6)
-            | value(bytes[index + 3]) as u32;
-        out.push((chunk >> 16) as u8);
-        out.push((chunk >> 8) as u8);
-        out.push(chunk as u8);
-        index += 4;
-    }
-    if index < bytes.len() {
-        let mut chunk = (value(bytes[index]) as u32) << 18;
-        if index + 1 < bytes.len() {
-            chunk |= (value(bytes[index + 1]) as u32) << 12;
-        }
-        out.push((chunk >> 16) as u8);
-        if index + 2 < bytes.len() {
-            chunk |= (value(bytes[index + 2]) as u32) << 6;
-            out.push((chunk >> 8) as u8);
-        }
-    }
-    out
+    Base64UrlSafeNoPadding::decode_to_vec(text, None).unwrap()
 }

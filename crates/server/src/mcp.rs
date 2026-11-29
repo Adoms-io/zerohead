@@ -199,8 +199,9 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: "approval_request",
         description: "Ask the owner to approve something, then stop and wait. When you are \
-                      working on a task, that task is blocked until they decide.",
-        properties: r#"{"title": {"type": "string"}, "details": {"type": "string"}, "kind": {"type": "string"}}"#,
+                      working on a task, that task is blocked until they decide. Pass your own \
+                      task as task_id, or leave it out.",
+        properties: r#"{"title": {"type": "string"}, "details": {"type": "string"}, "kind": {"type": "string"}, "task_id": {"type": "string"}}"#,
         required: &["title", "details"],
     },
 ];
@@ -357,6 +358,7 @@ struct ApprovalRequestArgs {
     title: String,
     details: String,
     kind: Option<String>,
+    task_id: Option<TaskId>,
 }
 
 /// The agent behind a tool call.
@@ -374,6 +376,11 @@ impl Caller<'_> {
     /// Asks the owner to decide, and tells this run to stop. The activity row is written
     /// with the approval, in the same transaction.
     fn approval_request(&self, args: ApprovalRequestArgs) -> ToolOutcome {
+        if let Some(task_id) = &args.task_id
+            && self.context.task_id.as_ref() != Some(task_id)
+        {
+            return Err("you can only ask for approval on the task this run is about".into());
+        }
         let approval = self
             .state
             .engine

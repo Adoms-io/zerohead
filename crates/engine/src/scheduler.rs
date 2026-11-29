@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use serde_json::json;
 use tokio::sync::mpsc::{self, Receiver};
 use zerohead_core::{
-    Actor, Agent, AgentId, AgentStatus, CompanyId, Event, Run, RunEvent, RunId, RunOutcome,
-    RunStatus, Task, WakeReason, now_ms,
+    Actor, Agent, AgentId, AgentStatus, Approval, CompanyId, Event, Run, RunEvent, RunId,
+    RunOutcome, RunStatus, Task, WakeReason, now_ms,
 };
 use zerohead_runner::{CancelHandle, McpEndpoint, RunHandle, RunSpec};
 use zerohead_store::{CompanyDb, RunFinish, new_token};
@@ -277,21 +277,21 @@ impl Engine {
                 agent_id: agent.id.clone(),
                 task_id: wakeup.task_id,
             };
-            match self.brief(company_id, db, &agent, task) {
-                Ok((mut prompt, cwd)) => {
-                    if cwd.is_ok() {
-                        match self.approval_notes(
-                            db,
-                            &agent.id,
-                            context.task_id.as_ref(),
-                            &context.run_id,
-                        ) {
-                            Ok(notes) => prompt.push_str(&notes),
-                            Err(error) => {
-                                self.finish(&context, db, failed(error.to_string()))?;
-                                continue;
-                            }
-                        }
+            let notes = match db.approval_notes(&agent.id, context.task_id.as_ref()) {
+                Ok(notes) => notes,
+                Err(error) => {
+                    self.finish(&context, db, failed(error.to_string()))?;
+                    continue;
+                }
+            };
+            match self.brief(company_id, db, &agent, task, &notes) {
+                Ok((prompt, cwd)) => {
+                    // Decisions count as shown only when the run can start with them.
+                    if cwd.is_ok()
+                        && let Err(error) = db.mark_approvals_included(&notes, &context.run_id)
+                    {
+                        self.finish(&context, db, failed(error.to_string()))?;
+                        continue;
                     }
                     planned.push(Planned {
                         context,
@@ -314,6 +314,7 @@ impl Engine {
         db: &CompanyDb,
         agent: &Agent,
         task: Option<Task>,
+        approvals: &[Approval],
     ) -> Result<(String, std::result::Result<PathBuf, String>)> {
         let project = match task.as_ref().and_then(|task| task.project_id.as_ref()) {
             Some(project_id) => Some(db.get_project(project_id)?),
@@ -350,7 +351,10 @@ impl Engine {
             None => None,
         };
         let memory = self.memory_brief(company_id, brief.as_ref().map(|b| &b.task));
-        Ok((prompt::build(agent, brief.as_ref(), memory.as_ref()), cwd))
+        Ok((
+            prompt::build(agent, brief.as_ref(), approvals, memory.as_ref()),
+            cwd,
+        ))
     }
 
     /// Starts the agent and a thread that pumps its events.
