@@ -15,6 +15,7 @@ import type {
   AgentsUpdateParams,
   CompaniesCreateParams,
   CompaniesUpdateParams,
+  Company,
   CompanyId,
   DeviceId,
   MemoryApproveParams,
@@ -98,6 +99,10 @@ export function useCreateCompany() {
       (await client.rpc("companies.create", params)).company,
     onSuccess: (company) => {
       queryClient.setQueryData(queryKeys.company(company.id), company);
+      queryClient.setQueryData<Company[]>(queryKeys.companies(), (prev) => {
+        if (!prev) return prev;
+        return prev.some((c) => c.id === company.id) ? prev : [...prev, company];
+      });
       void queryClient.invalidateQueries({ queryKey: queryKeys.companies() });
     },
   });
