@@ -434,7 +434,6 @@ mod tests {
             "Key With Spaces/9999+=",
             "Key%20With%20%20Spaces%2F9999%2B%3D",
             "Key+With++Spaces%2F9999%2B%3D",
-            "Key With  Spaces/9999+=".replace('"', "\"").as_str(),
             &STANDARD.encode("Key With  Spaces/9999+="),
             &STANDARD_NO_PAD.encode("Key With  Spaces/9999+="),
             &URL_SAFE.encode("Key With  Spaces/9999+="),

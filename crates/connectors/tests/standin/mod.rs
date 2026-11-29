@@ -137,6 +137,11 @@ impl Standin {
         }
     }
 
+    /// A cheap, `Send` view of what the server has heard, for code that waits on it.
+    pub fn handle(&self) -> Heard {
+        Heard(self.shared.clone())
+    }
+
     pub fn trick(&self, change: impl FnOnce(&mut Tricks)) {
         change(&mut self.shared.tricks.lock().unwrap());
     }
@@ -174,6 +179,29 @@ impl Standin {
 
     pub fn forget(&self) {
         self.shared.seen.lock().unwrap().clear();
+    }
+}
+
+/// What a [`Standin`] has heard, usable from another task.
+#[derive(Clone)]
+pub struct Heard(Arc<Shared>);
+
+impl Heard {
+    pub fn methods(&self) -> Vec<String> {
+        self.0
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|seen| seen.method.clone())
+            .collect()
+    }
+
+    pub fn calls(&self) -> usize {
+        self.methods()
+            .iter()
+            .filter(|method| *method == "tools/call")
+            .count()
     }
 }
 

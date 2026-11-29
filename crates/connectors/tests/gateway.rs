@@ -1185,15 +1185,30 @@ async fn a_slow_tool_inside_the_limit_still_answers() {
     assert!(report.record.duration_ms >= 150);
 }
 
-/// Cancels `token` shortly after the call starts, and checks the call ends as cancelled.
-async fn cancelled_during(access: &Access, stage: Stage) {
-    let gateway = gateway();
-    let token = CancellationToken::new();
+/// Waits until `reached` says the server has received what the stage under test sends, then
+/// cancels `token`. On a busy machine a fixed delay can fire during an earlier stage.
+fn cancel_when(token: &CancellationToken, reached: impl Fn() -> bool + Send + 'static) {
     let canceller = token.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        let give_up = Instant::now() + PROMPT;
+        while !reached() && Instant::now() < give_up {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
         canceller.cancel();
     });
+}
+
+/// Cancels `token` once the call has reached `stage`, and checks the call ends as cancelled.
+/// `reached` says whether it has.
+async fn cancelled_during(
+    access: &Access,
+    stage: Stage,
+    reached: impl Fn() -> bool + Send + 'static,
+) {
+    let gateway = gateway();
+    let token = CancellationToken::new();
+    cancel_when(&token, reached);
     let request = CallRequest {
         agent_id: AGENT.to_owned(),
         tool: "x_s_hang".to_owned(),
@@ -1218,21 +1233,29 @@ async fn cancelled_during(access: &Access, stage: Stage) {
 async fn a_cancel_while_connecting_ends_the_call() {
     let server = silent().await;
     let access = access(vec![connector("s", &server.url)], vec![whole("s")]);
-    cancelled_during(&access, Stage::Connect).await;
+    cancelled_during(&access, Stage::Connect, || true).await;
 }
 
 #[tokio::test]
 async fn a_cancel_while_listing_ends_the_call() {
     let server = Standin::start(Era::Modern).await;
     server.trick(|tricks| tricks.hang_on = Some("tools/list"));
-    cancelled_during(&open_access(&server), Stage::List).await;
+    let heard = server.handle();
+    cancelled_during(&open_access(&server), Stage::List, move || {
+        heard.methods().contains(&"tools/list".to_owned())
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn a_cancel_while_calling_ends_the_call_in_both_revisions() {
     for era in [Era::Modern, Era::Legacy] {
         let server = Standin::start(era).await;
-        cancelled_during(&open_access(&server), Stage::Call).await;
+        let heard = server.handle();
+        cancelled_during(&open_access(&server), Stage::Call, move || {
+            heard.calls() > 0
+        })
+        .await;
         assert_eq!(server.calls(), 1);
     }
 }
@@ -1969,16 +1992,12 @@ async fn a_listing_that_is_cancelled_while_waiting_ends_with_the_reason() {
     let access = open_access(&server);
     let gateway = gateway();
     let token = CancellationToken::new();
-    let canceller = {
-        let token = token.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            token.cancel();
-        })
-    };
+    let heard = server.handle();
+    cancel_when(&token, move || {
+        heard.methods().contains(&"tools/list".to_owned())
+    });
     let started = Instant::now();
     let listing = gateway.tools_for(&access, AGENT, &token).await;
-    canceller.await.unwrap();
     assert!(listing.tools.is_empty());
     assert_eq!(listing.problems[0].failure.kind, FailureKind::Cancelled);
     assert_eq!(listing.problems[0].failure.stage, Stage::List);

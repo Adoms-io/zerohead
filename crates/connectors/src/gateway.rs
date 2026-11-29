@@ -322,7 +322,7 @@ impl Gateway {
         };
         match self.check(access, call, &mut attempt) {
             Ok(ready) => self.execute(ready, &mut attempt, cancel).await,
-            Err(report) => report,
+            Err(report) => *report,
         }
     }
 
@@ -391,7 +391,7 @@ impl Gateway {
         };
         let ready = match self.check(access, call, &mut attempt) {
             Ok(ready) => ready,
-            Err(report) => return report,
+            Err(report) => return *report,
         };
         if !claim().await {
             return attempt.denied(
@@ -408,30 +408,37 @@ impl Gateway {
         access: &Access,
         call: Call<'a>,
         attempt: &mut Attempt,
-    ) -> Result<Ready<'a>, CallReport> {
+    ) -> Result<Ready<'a>, Box<CallReport>> {
         let config = call.connector.config();
         attempt.note(call.connector, call.tool);
         if !config.enabled {
-            return Err(attempt.denied(Denial::ConnectorOff, "the connector is switched off"));
+            return Err(Box::new(
+                attempt.denied(Denial::ConnectorOff, "the connector is switched off"),
+            ));
         }
         if !access.allows(call.agent_id, &config.id, call.tool) {
-            return Err(
-                attempt.denied(Denial::NotGranted, "the agent holds no grant for this tool")
-            );
+            return Err(Box::new(attempt.denied(
+                Denial::NotGranted,
+                "the agent holds no grant for this tool",
+            )));
         }
         let Value::Object(arguments) = call.arguments else {
-            return Err(attempt.denied(Denial::BadArguments, "the arguments are not an object"));
+            return Err(Box::new(
+                attempt.denied(Denial::BadArguments, "the arguments are not an object"),
+            ));
         };
         if attempt.too_large {
-            return Err(attempt.denied(Denial::BadArguments, "the arguments are too large"));
+            return Err(Box::new(
+                attempt.denied(Denial::BadArguments, "the arguments are too large"),
+            ));
         }
         // An agent has no business holding a credential. If one turns up in its arguments it
         // goes nowhere: not to this server, not to another connector's, not into storage.
         if attempt.carries_credential {
-            return Err(attempt.denied(
+            return Err(Box::new(attempt.denied(
                 Denial::BadArguments,
                 "the arguments repeat a connector's credential",
-            ));
+            )));
         }
         if !call.approved && config.approval.needs_approval(call.tool) {
             let request = ApprovalRequest {
@@ -444,11 +451,11 @@ impl Gateway {
                 arguments_summary: attempt.record.arguments_summary.clone(),
                 arguments: Value::Object(arguments),
             };
-            return Err(attempt.finish(
+            return Err(Box::new(attempt.finish(
                 CallOutcome::NeedsApproval(request),
                 CallStatus::NeedsApproval,
                 Some("the tool needs the owner's approval".to_owned()),
-            ));
+            )));
         }
         Ok(Ready {
             connector: call.connector,
