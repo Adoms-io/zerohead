@@ -45,17 +45,23 @@ const world = vi.hoisted(() => ({
   connect: vi.fn(),
   listComputers: vi.fn(),
   register: vi.fn(),
+  /** Every device client the app made: a new key needs a new one. */
+  clients: [] as unknown[],
 }));
 
 vi.mock("./service", async (original) => ({
   ...(await original<typeof import("./service")>()),
-  createDeviceClient: () => ({
-    publicKey: async () => new Uint8Array([1, 2, 3]),
-    register: world.register,
-    listComputers: world.listComputers,
-    connect: world.connect,
-    setPushSubscription: async () => undefined,
-  }),
+  createDeviceClient: () => {
+    const client = {
+      publicKey: async () => new Uint8Array([1, 2, 3]),
+      register: world.register,
+      listComputers: world.listComputers,
+      connect: world.connect,
+      setPushSubscription: async () => undefined,
+    };
+    world.clients.push(client);
+    return client;
+  },
   getAccount: async () => {
     if (world.failAccount) throw new TypeError("Failed to fetch");
     return world.account;
@@ -79,11 +85,15 @@ vi.mock("./service", async (original) => ({
 import HostedApp from "./HostedApp";
 
 /** A computer behind the channel: it answers what the app asks, as zerohead would. */
-function computerBehind(channel: FakeChannel) {
+function computerBehind(channel: FakeChannel, answers: Record<string, unknown> = {}) {
   const original = channel.send.bind(channel);
   channel.send = async (message: Uint8Array) => {
     await original(message);
     const request = JSON.parse(new TextDecoder().decode(message.subarray(1))) as { id: string; method: string };
+    if (request.method in answers) {
+      channel.deliver(JSON.stringify({ id: request.id, ...(answers[request.method] as object) }));
+      return;
+    }
     const results: Record<string, unknown> = {
       "connect.status": { status: { linked: true, service_url: "https://connect.test", computer_id: "comp-1", account: null, relay: "online", detail: null, retry_at: null, devices: [] } },
       "devices.list": { devices: [{ id: "local-1", name: "Pixel 9", created_at: 1, last_seen_at: 2, connect_device_id: "dev-9" }] },
@@ -109,6 +119,7 @@ beforeEach(() => {
   world.forgot = [];
   world.signedOut = 0;
   world.failAccount = false;
+  world.clients.length = 0;
   world.connect.mockReset();
   world.listComputers.mockReset().mockResolvedValue([COMPUTER]);
   world.register.mockReset().mockResolvedValue(DEVICE);
@@ -206,6 +217,21 @@ describe("the hosted app", () => {
     await waitFor(() => expect(world.connect.mock.calls.length).toBeGreaterThan(1));
   });
 
+  it("a computer that says it no longer knows this device shows the refused screen, never the pairing page", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.connect.mockImplementation(async () =>
+      computerBehind(new FakeChannel(), {
+        "companies.list": { ok: false, error: { code: "unauthenticated", message: "this device was revoked" } },
+      }),
+    );
+    mountApp();
+    expect(await screen.findByText(/refused by the computer/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Allow command")).toHaveTextContent("zerohead connect allow dev-9");
+    expect(screen.queryByText(/Pair this device to connect/)).toBeNull();
+    expect(screen.queryByLabelText("Pairing code")).toBeNull();
+  });
+
   it("signing out ends the session at the service and returns to sign in; the device stays registered", async () => {
     world.account = ACCOUNT;
     world.devices = [{ ...DEVICE, public_key: "AQID" }];
@@ -230,5 +256,10 @@ describe("the hosted app", () => {
     await user.click(screen.getByRole("button", { name: "Forget it" }));
     expect(await screen.findByRole("heading", { name: "This device" })).toBeInTheDocument();
     expect(world.forgot).toEqual(["dev-9"]);
+    // The old client still holds the old key in memory: registering and looking the device up
+    // again must use a new one, or the registration would be for a key that is no longer stored.
+    expect(world.clients.length).toBe(2);
+    await user.click(screen.getByRole("button", { name: /Register this device/ }));
+    expect(world.register).toHaveBeenCalledTimes(1);
   });
 });

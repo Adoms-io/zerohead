@@ -308,6 +308,11 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     .find((message) => message.target?.name === "interop_computer" && message.executable)?.executable;
   assert(computerBinary, "cargo did not report the interop_computer executable");
 
+  // The service serves the hosted web app (wrangler refuses to start without its folder), so it
+  // is built first: `pnpm --dir web install` once, then this.
+  console.log("building the hosted web app (web/), which the service serves");
+  await run("pnpm", ["--dir", path.join(repoRoot, "web"), "build:hosted"], { cwd: repoRoot });
+
   // --- Start the service behind the recording proxy ------------------------
   const servicePort = await freePort();
   const proxy = new RecordingProxy(servicePort);

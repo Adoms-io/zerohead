@@ -530,6 +530,33 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       company = second;
     });
 
+    await check(`${viewport.name}: every other screen of the app runs under the policy`, async () => {
+      // Memory with a rendered Markdown page, the sheets of Agents and Projects, and the rest.
+      await page.goto("/memory/new");
+      await page.getByLabel("File name").fill("hosted-notes.md");
+      await page.getByLabel("Markdown content").fill("# Hosted heading\n\nA **bold** line, a list:\n\n- one\n- two\n\n[a link](https://example.com)");
+      await page.getByRole("button", { name: "Create page" }).click();
+      await page.getByRole("heading", { name: "Hosted heading" }).first().waitFor({ timeout: 30_000 });
+      await shot("07c-memory-page");
+      for (const route of ["/memory", "/memory/search", "/memory/changes", "/memory/proposals", "/agents", "/runs", "/projects", "/activity", "/approvals", "/budgets", "/budgets/costs", "/usage"]) {
+        await page.goto(route);
+        await page.locator("h1").first().waitFor({ timeout: 30_000 });
+      }
+      await page.goto("/agents");
+      await page.getByRole("button", { name: "New agent" }).first().click();
+      await page.getByRole("dialog").waitFor();
+      await shot("07d-new-agent-sheet");
+      await page.keyboard.press("Escape");
+      await page.getByRole("dialog").waitFor({ state: "hidden" });
+      await page.goto("/projects");
+      await page.getByRole("button", { name: "New project" }).first().click();
+      await page.getByRole("dialog").waitFor();
+      await page.keyboard.press("Escape");
+      await page.getByRole("dialog").waitFor({ state: "hidden" });
+      const reported = await violations();
+      assert(reported.length === 0, `the policy blocked: ${reported.join("; ")}`);
+    });
+
     // ---- Remote access -----------------------------------------------------------------
     await check(`${viewport.name}: Remote access shows the link, the relay and this device`, async () => {
       await page.goto("/settings");
@@ -625,6 +652,25 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       await visible(company).waitFor({ timeout: 90_000 });
     });
 
+    await check(`${viewport.name}: revoking this device from its own Settings ends the session with the refused screen`, async () => {
+      await page.goto("/settings");
+      const row = page.locator("li").filter({ hasText: `Interop ${viewport.name}` }).filter({ hasText: "This device" }).filter({ hasText: "Paired" });
+      await row.getByRole("button", { name: /Revoke/ }).click();
+      await row.getByText(/ends your own session/).waitFor();
+      await row.getByRole("button", { name: /Confirm revoke/ }).click();
+      await page.getByTestId("connection-problem").waitFor({ timeout: 30_000 });
+      assert((await page.getByTestId("connection-problem").getAttribute("data-kind")) === "refused", "not shown as refused");
+      // Never the pairing page of the app the computer serves.
+      assert(!(await page.getByText(/Pair this device to connect/).isVisible()), "the pairing page was shown");
+      assert((await page.getByLabel("Pairing code").count()) === 0, "a pairing form was shown");
+      await shot("10b-revoked-itself");
+      const deviceId = String((((await accountApi("GET", "/v1/devices"))["devices"] as Json[])[0] as Json)["id"]);
+      await zerohead("connect", "allow", deviceId);
+      await sleep(1_500);
+      await page.getByRole("button", { name: /Try again/ }).click();
+      await visible(company).waitFor({ timeout: 30_000 });
+    });
+
     // ---- Refuse, and allow --------------------------------------------------------------------
     await check(`${viewport.name}: a device refused on the computer sees why, does not reconnect, and returns once allowed`, async () => {
       await page.goto("/tasks");
@@ -700,6 +746,52 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
         return count;
       });
       assert(keys === 1, "the key was removed on sign out");
+    });
+
+    await check(`${viewport.name}: signing in again reuses the device; forgetting it removes the key, and registering again survives a reload`, async () => {
+      /** The public half of the key this browser holds now, as the service writes it. */
+      const storedPublicKey = () =>
+        page.evaluate(async () => {
+          const open = indexedDB.open("zerohead-connect");
+          const db = await new Promise<IDBDatabase>((resolve) => (open.onsuccess = () => resolve(open.result)));
+          const pair = await new Promise<{ publicKey: CryptoKey } | undefined>((resolve) => {
+            const request = db.transaction("device-key").objectStore("device-key").get("device");
+            request.onsuccess = () => resolve(request.result);
+          });
+          db.close();
+          if (!pair) return null;
+          const raw = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+          return btoa(String.fromCharCode(...raw)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+        });
+      await page.getByLabel("Email").fill(account.email);
+      await page.getByLabel("Password").fill(account.password);
+      await page.getByRole("button", { name: "Sign in" }).last().click();
+      // The same device: no registration screen, and the only computer opens.
+      await visible(company).waitFor({ timeout: 30_000 });
+      const before = ((await accountApi("GET", "/v1/devices"))["devices"] as Json[]) ?? [];
+      assert(before.length === 1, "signing in registered another device");
+      assert(before[0]!["public_key"] === (await storedPublicKey()), "the registered device is not this browser's key");
+
+      await page.goto("/settings");
+      await page.getByRole("button", { name: /Forget this device…/ }).click();
+      await page.getByRole("button", { name: "Forget this device", exact: true }).click();
+      await page.locator("h1", { hasText: "This device" }).waitFor({ timeout: 30_000 });
+      assert((((await accountApi("GET", "/v1/devices"))["devices"] as Json[]) ?? []).length === 0, "the registration was not removed");
+      // The old key is gone; what is stored now is a new one, made for the next registration.
+      const fresh = await storedPublicKey();
+      assert(fresh !== null && fresh !== before[0]!["public_key"], "the old key was not removed");
+
+      // The new key is what gets registered, and the browser still knows it after a reload (no plan limit against its own orphan).
+      await page.getByLabel("Device name").fill(`Interop ${viewport.name} again`);
+      await page.getByRole("button", { name: /Register this device/ }).click();
+      await visible(company).waitFor({ timeout: 30_000 });
+      assert((await storedPublicKey()) === fresh, "registering changed the key");
+      await page.reload();
+      await visible(company).waitFor({ timeout: 30_000 });
+      assert(!(await page.getByTestId("device-limit").isVisible().catch(() => false)), "the plan's limit was hit by this browser's own registration");
+      const registered = ((await accountApi("GET", "/v1/devices"))["devices"] as Json[]) ?? [];
+      assert(registered.length === 1 && registered[0]!["name"] === `Interop ${viewport.name} again`, "the registration is not this browser's");
+      assert(registered[0]!["public_key"] === fresh, "the registration is for a key this browser does not hold");
     });
 
     await check(`${viewport.name}: throughout, no console error, no policy violation, nothing from another address`, async () => {

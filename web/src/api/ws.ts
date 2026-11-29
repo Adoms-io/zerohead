@@ -611,6 +611,10 @@ export class ZeroheadClient {
           this.stop(problemOf("server_outdated"));
           return;
         }
+        if (error instanceof ApiError && error.code === "unauthenticated") {
+          this.stop(problemOf("refused"));
+          return;
+        }
         // A refusal shows up as a close, which `handleRelayClose` handles; anything else retries.
         const message = error instanceof Error ? error.message : "The computer did not answer";
         this.closeSocketOnly();
@@ -754,7 +758,10 @@ export class ZeroheadClient {
         const apiError = new ApiError(response.error);
         pending.reject(apiError);
         if (apiError.code === "unauthenticated" && pending.method !== "auth.login") {
-          this.handleRevoked(apiError.message);
+          // Through the relay there is no pairing to redo: the computer says this device is no
+          // longer one of its devices (refused or revoked while the session was open).
+          if (this.relay) this.stop(problemOf("refused"));
+          else this.handleRevoked(apiError.message);
         }
       }
       this.flushQueue();

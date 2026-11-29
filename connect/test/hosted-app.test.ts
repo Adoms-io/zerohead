@@ -134,7 +134,13 @@ describe("the hosted app", () => {
       "public, max-age=31536000, immutable",
     );
     expect((await get("/assets/index-Qrs456tuv.css")).headers.get("cache-control")).toContain("immutable");
-    expect(appHeaders("https://x.test", "/assets/missing-Abc123xyz.js")["Cache-Control"]).toContain("immutable");
+    // What was not found is never kept: not the 404, and not the app's page standing in for a file.
+    expect((await get("/assets/missing-Abc123xyz.js")).headers.get("cache-control")).toBe("no-store");
+    const stood = await get("/assets/missing-Abc123xyz.js", navigate);
+    expect(await stood.text()).toContain('<div id="root">');
+    expect(stood.headers.get("cache-control")).toBe("no-store");
+    expect(appHeaders("https://x.test", { immutable: true })["Cache-Control"]).toContain("immutable");
+    expect(appHeaders("https://x.test")["Cache-Control"]).toBe("no-store");
   });
 
   it("still refuses a /v1 request from another origin", async () => {

@@ -51,9 +51,12 @@ function isHashed(pathname: string): boolean {
  * `origin` is the service's own address (`BETTER_AUTH_URL`), not what a proxy in front of it
  * says: it is the address the owner trusts, and the one the Origin checks use.
  */
-export function appHeaders(origin: string, pathname: string, nonce?: string): Record<string, string> {
+export function appHeaders(
+  origin: string,
+  options: { nonce?: string; immutable?: boolean } = {},
+): Record<string, string> {
   return {
-    "Content-Security-Policy": contentSecurityPolicy(origin, nonce),
+    "Content-Security-Policy": contentSecurityPolicy(origin, options.nonce),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
@@ -61,8 +64,9 @@ export function appHeaders(origin: string, pathname: string, nonce?: string): Re
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin",
     // The page, the manifest and the service worker are always fetched fresh, so the hosted app
-    // is always the latest. Only hashed files are kept.
-    "Cache-Control": isHashed(pathname) ? "public, max-age=31536000, immutable" : "no-store",
+    // is always the latest. Only a hashed file that was really found is kept: a missing chunk
+    // during a rollout (a 404, or the app's page standing in for it) must not stick for a year.
+    "Cache-Control": options.immutable ? "public, max-age=31536000, immutable" : "no-store",
   };
 }
 
@@ -101,7 +105,8 @@ export async function serveApp(request: Request, env: Env): Promise<Response> {
   // The page carries a fresh nonce, in its policy and in a <meta> element the app reads once.
   const isPage = (headers.get("content-type") ?? "").includes("text/html");
   const nonce = isPage ? randomNonce() : undefined;
-  for (const [name, value] of Object.entries(appHeaders(new URL(getIssuer(env)).origin, url.pathname, nonce))) {
+  const immutable = response.status === 200 && !isPage && isHashed(url.pathname);
+  for (const [name, value] of Object.entries(appHeaders(new URL(getIssuer(env)).origin, { nonce, immutable }))) {
     headers.set(name, value);
   }
   if (nonce && request.method === "GET") {

@@ -389,14 +389,45 @@ describe("ZeroheadClient through the relay", () => {
     });
   });
 
-  it("through the relay a request answered `unauthenticated` is not a pairing problem", async () => {
-    const client = createClient();
-    client.connectRelay();
-    const ws = sockets[0]!;
-    await verify(ws);
-    const call = client.rpc("companies.list");
-    ws.replyError("3", "forbidden", "no");
-    await expect(call).rejects.toBeInstanceOf(ApiError);
-    expect(client.getSnapshot().state).toBe("connected");
+  describe("a computer that no longer knows this device", () => {
+    it("answering `unauthenticated` (the device was refused or revoked while the session was open) is a refusal, never a pairing problem", async () => {
+      const client = createClient();
+      client.connectRelay();
+      const ws = sockets[0]!;
+      await verify(ws);
+      const call = client.rpc("companies.list");
+      const rejected = expect(call).rejects.toBeInstanceOf(ApiError);
+      ws.replyError("3", "unauthenticated", "this device was revoked");
+      await rejected;
+      const snapshot = client.getSnapshot();
+      expect(snapshot.state).toBe("blocked");
+      expect(snapshot.state).not.toBe("revoked");
+      expect(snapshot.problem?.kind).toBe("refused");
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(sockets).toHaveLength(1);
+    });
+
+    it("the same while the session is being checked", async () => {
+      const client = createClient();
+      client.connectRelay();
+      const ws = sockets[0]!;
+      ws.triggerOpen();
+      ws.replyError("1", "unauthenticated", "unknown or revoked device token");
+      ws.replyOk("2", { devices: [] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.getSnapshot().state).toBe("blocked");
+      expect(client.getSnapshot().problem?.kind).toBe("refused");
+    });
+
+    it("an ordinary refusal of a request is just an error", async () => {
+      const client = createClient();
+      client.connectRelay();
+      const ws = sockets[0]!;
+      await verify(ws);
+      const call = client.rpc("companies.list");
+      ws.replyError("3", "forbidden", "no");
+      await expect(call).rejects.toBeInstanceOf(ApiError);
+      expect(client.getSnapshot().state).toBe("connected");
+    });
   });
 });

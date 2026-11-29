@@ -74,13 +74,18 @@ async function dropBrowserPushSubscription(): Promise<void> {
  */
 export default function HostedApp() {
   const queryClient = useQueryClient();
-  const deviceClient = useMemo(() => createDeviceClient(), []);
+  // The device library keeps the key pair in memory once it has it. After "forget this device" the
+  // key is gone from the browser, so the next one has to start from nothing.
+  const deviceClientRef = useRef<DeviceClient>(null as unknown as DeviceClient);
+  if (!deviceClientRef.current) deviceClientRef.current = createDeviceClient();
+  const deviceClient = deviceClientRef.current;
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
   const [autoOpen, setAutoOpen] = useState(true);
   const generation = useRef(0);
 
   const load = useCallback(async () => {
     const mine = ++generation.current;
+    const deviceClient = deviceClientRef.current;
     setPhase({ kind: "loading" });
     try {
       const account = await getAccount();
@@ -96,7 +101,7 @@ export default function HostedApp() {
       if (mine !== generation.current) return;
       setPhase({ kind: "unreachable", message: accountErrorMessage(error) });
     }
-  }, [deviceClient]);
+  }, []);
 
   useEffect(() => {
     void load();
@@ -114,6 +119,7 @@ export default function HostedApp() {
     async (deviceId: string | null) => {
       await dropBrowserPushSubscription();
       await forgetDeviceAtService(deviceId);
+      deviceClientRef.current = createDeviceClient();
       queryClient.clear();
       writeLastComputer(null);
       setAutoOpen(true);
