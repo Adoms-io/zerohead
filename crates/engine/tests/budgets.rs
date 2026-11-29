@@ -1701,9 +1701,12 @@ async fn an_exhausted_window_that_cannot_be_stored_still_holds_its_adapter() {
     );
     h.run_once().await;
     assert!(
-        h.engine.list_usage_windows().unwrap().is_empty(),
+        h.store.list_usage_windows().unwrap().is_empty(),
         "it could not be stored"
     );
+    let shown = h.engine.list_usage_windows().unwrap();
+    assert_eq!(shown.len(), 1, "but the owner can see it, and clear it");
+    assert_eq!(shown[0].label, "five_hour");
 
     h.wake(&ada, None);
     h.run_once().await;
@@ -2121,4 +2124,75 @@ async fn a_decision_page_is_never_written_over_an_existing_page() {
         "{}",
         page.content
     );
+}
+
+#[tokio::test]
+async fn an_unsaved_window_can_be_cleared_by_the_owner() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.enqueue(succeeded(vec![RunEvent::UsageWindow {
+        label: "five_hour".into(),
+        used_pct: 100.0,
+        resets_at: Some(now_ms() + 60 * 60 * 1000),
+    }]));
+    h.task("First", &ada);
+    instance_sql(
+        &h,
+        "CREATE TRIGGER no_windows BEFORE INSERT ON usage_windows
+         BEGIN SELECT RAISE(ABORT, 'full'); END",
+    );
+    h.run_once().await;
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1);
+
+    let mut events = h.engine.subscribe();
+    assert!(
+        h.engine
+            .clear_usage_window(AdapterKind::ClaudeCode, "five_hour")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        drain(&mut events)
+            .iter()
+            .any(|published| matches!(published.event, Event::UsageCleared { .. }))
+    );
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 2);
+}
+
+#[tokio::test]
+async fn a_stored_fault_keeps_its_reason_when_a_budget_also_holds_the_agent() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let bea = h.agent("Bea");
+    h.budget(BudgetScope::Company, None, 10_000_000, true, Some(0));
+    // Ada's run is still going when Bea's report cannot be recorded.
+    let gate = h.enqueue_gated(priced(15_000_000));
+    h.enqueue(priced(1));
+    h.task("A", &ada);
+    h.task("B", &bea);
+    failing_costs(&h);
+    company_sql(
+        &h,
+        "CREATE TRIGGER no_fault BEFORE INSERT ON spend_fault BEGIN SELECT RAISE(ABORT, 'x'); END",
+    );
+    h.tick_only().await;
+    while h.engine.spend_fault(&h.company.id).unwrap().is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The fault reaches the database, so it leaves memory; then Ada's report crosses the limit.
+    company_sql(&h, "DROP TRIGGER no_fault");
+    h.tick_only().await;
+    assert!(h.db.spend_fault().unwrap().is_some());
+    company_sql(&h, "DROP TRIGGER no_costs");
+    gate.add_permits(1);
+    tokio::time::timeout(PATIENCE, h.engine.idle())
+        .await
+        .unwrap();
+    assert_eq!(incident_count(&h, BudgetIncidentKind::Stop), 1);
+    let held = h.db.get_agent(&ada.id).unwrap();
+    assert!(held.budget_blocked);
+    assert_eq!(held.hold_reason.as_deref(), Some(SPEND_FAULT_HOLD_REASON));
 }

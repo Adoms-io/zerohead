@@ -433,7 +433,13 @@ impl Engine {
         };
         let events = match started {
             Ok(run) => {
-                self.mark_started(&context, &decisions);
+                let engine = self.clone();
+                let started_context = context.clone();
+                // A database write, so off the async threads.
+                let _ = tokio::task::spawn_blocking(move || {
+                    engine.mark_started(&started_context, &decisions);
+                })
+                .await;
                 // Pass a cancel on to the adapter. `finish` also cancels, which ends this task.
                 let adapter_cancel = run.cancel;
                 tokio::spawn(async move {

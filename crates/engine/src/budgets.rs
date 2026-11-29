@@ -507,7 +507,11 @@ impl Engine {
         agent_id: &AgentId,
     ) -> Result<()> {
         let agent = db.get_agent(agent_id)?;
-        let fault = lock(&self.inner.spend_faults).contains_key(company_id);
+        // Unreadable counts as no fault here: the agent is being held either way.
+        let fault = self
+            .fault_in(company_id, db)
+            .map(|fault| fault.is_some())
+            .unwrap_or(false);
         let reason = hold_reason(fault, true, agent.usage_limited_until.is_some());
         if agent.budget_blocked && agent.hold_reason == reason {
             return Ok(());
@@ -575,20 +579,22 @@ impl Engine {
     }
 
     /// Stores the faults that were held in memory, as soon as their company's database allows.
+    /// The lock is held across each write, so an acknowledgement cannot slip in between.
     pub(super) fn store_pending_faults(&self) {
-        let pending: Vec<(CompanyId, SpendFault)> = lock(&self.inner.spend_faults)
+        let mut memory = lock(&self.inner.spend_faults);
+        let stored: Vec<CompanyId> = memory
             .iter()
-            .map(|(company, fault)| (company.clone(), fault.clone()))
+            .filter(|(company_id, fault)| {
+                self.inner
+                    .store
+                    .company(company_id)
+                    .and_then(|db| db.raise_spend_fault(fault))
+                    .is_ok()
+            })
+            .map(|(company_id, _)| company_id.clone())
             .collect();
-        for (company_id, fault) in pending {
-            let stored = self
-                .inner
-                .store
-                .company(&company_id)
-                .and_then(|db| db.raise_spend_fault(&fault));
-            if stored.is_ok() {
-                lock(&self.inner.spend_faults).remove(&company_id);
-            }
+        for company_id in stored {
+            memory.remove(&company_id);
         }
     }
 

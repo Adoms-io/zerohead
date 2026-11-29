@@ -192,8 +192,7 @@ const TOOLS: [Tool; 10] = [
     Tool {
         name: "memory_write",
         description: "Create or update a company memory page under decisions/, skills/ or \
-                      knowledge/. Agents cannot write under handoffs/ or to decisions/ \
-                      pages named approval-*; zerohead writes those.",
+                      knowledge/. Agents cannot write under handoffs/.",
         properties: r#"{"path": {"type": "string"}, "content": {"type": "string"}, "message": {"type": "string"}}"#,
         required: &["path", "content", "message"],
     },

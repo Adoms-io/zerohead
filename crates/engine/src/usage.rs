@@ -53,8 +53,17 @@ fn fullest(windows: &[UsageWindow], now: i64) -> Option<&UsageWindow> {
 }
 
 impl Engine {
+    /// The latest observation of each window, including a full one that could not be stored,
+    /// so the owner can see it and clear it.
     pub fn list_usage_windows(&self) -> Result<Vec<UsageWindow>> {
-        Ok(self.inner.store.list_usage_windows()?)
+        let mut windows = self.windows_with_unsaved()?;
+        windows.sort_by_cached_key(|window| {
+            (
+                zerohead_core::enum_str(&window.adapter),
+                window.label.clone(),
+            )
+        });
+        Ok(windows)
     }
 
     pub(super) fn observe_usage(
