@@ -182,7 +182,7 @@ export function RunDetailPage() {
           <div>
             <dt className="text-[var(--text-muted)]">Cost</dt>
             <dd className="mt-0.5 font-medium text-[var(--text)] tabular-nums">
-              {cost ?? "—"}
+              {cost ?? (tokens ? "No price reported" : "—")}
             </dd>
           </div>
         </dl>

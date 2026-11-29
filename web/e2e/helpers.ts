@@ -1,0 +1,231 @@
+import fs from "node:fs";
+import path from "node:path";
+import { expect, type Page } from "@playwright/test";
+import { WEB_DIR } from "./server";
+
+export const VIEWPORTS = [
+  { name: "phone", width: 360, height: 740, isPhone: true },
+  { name: "desktop", width: 1280, height: 800, isPhone: false },
+] as const;
+export type Viewport = (typeof VIEWPORTS)[number];
+
+const LOCAL_SCREENSHOT_DIR = path.join(WEB_DIR, "e2e", "screenshots");
+// Optional second folder every screenshot is also copied to.
+const SHARED_SCREENSHOT_DIR = process.env.ZEROHEAD_E2E_SCREENSHOT_COPY_DIR;
+
+export function ensureScreenshotDirs(): void {
+  fs.mkdirSync(LOCAL_SCREENSHOT_DIR, { recursive: true });
+  if (!SHARED_SCREENSHOT_DIR) return;
+  try {
+    fs.mkdirSync(SHARED_SCREENSHOT_DIR, { recursive: true });
+  } catch {
+    // Only copy to the shared dir if it is reachable
+  }
+}
+
+export async function saveScreenshot(page: Page, filename: string): Promise<void> {
+  const localPath = path.join(LOCAL_SCREENSHOT_DIR, filename);
+  // Grow the window to the whole page first, so the sticky header and bottom bar sit at the
+  // top and bottom of the picture instead of floating over the middle of it.
+  const original = page.viewportSize();
+  await page.evaluate(() => window.scrollTo(0, 0));
+  if (original) {
+    const height = await page.evaluate(() => document.documentElement.scrollHeight);
+    await page.setViewportSize({ width: original.width, height: Math.max(original.height, Math.min(height, 6000)) });
+    await page.waitForTimeout(150);
+  }
+  await page.screenshot({ path: localPath, fullPage: true, animations: "disabled" });
+  if (original) await page.setViewportSize(original);
+  try {
+    if (SHARED_SCREENSHOT_DIR && fs.existsSync(SHARED_SCREENSHOT_DIR)) {
+      fs.copyFileSync(localPath, path.join(SHARED_SCREENSHOT_DIR, filename));
+    }
+  } catch {
+    // Ignore copy failures
+  }
+}
+
+/** Takes a dark-theme screenshot and puts the page back to the light theme. */
+export async function saveDarkScreenshot(page: Page, filename: string): Promise<void> {
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(11, 15, 23)");
+  await saveScreenshot(page, filename);
+  await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
+  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(248, 250, 252)");
+}
+
+/**
+ * Collects what must stay empty over a whole session: console errors, failed requests, and any
+ * request to a host other than the zerohead server (which also catches a push service).
+ */
+export function watchPage(page: Page) {
+  const consoleErrors: string[] = [];
+  const failedRequests: string[] = [];
+  const externalRequests: string[] = [];
+  const state = { allowedHost: null as string | null, paused: false };
+
+  page.on("console", (msg) => {
+    if (msg.type() === "error" && !state.paused) consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => {
+    if (!state.paused) consoleErrors.push(`pageerror: ${err.message}`);
+  });
+  page.on("request", (req) => {
+    if (!state.allowedHost) return;
+    try {
+      const parsed = new URL(req.url());
+      if (["http:", "https:", "ws:", "wss:"].includes(parsed.protocol)) {
+        if (parsed.host !== state.allowedHost) {
+          externalRequests.push(`${req.method()} ${req.url()}`);
+        }
+      }
+    } catch {
+      // not a URL scheme we care about
+    }
+  });
+  page.on("requestfailed", (req) => {
+    if (!state.paused) {
+      failedRequests.push(`${req.method()} ${req.url()} (${req.failure()?.errorText ?? "failed"})`);
+    }
+  });
+  page.on("response", (res) => {
+    if (!state.paused && res.status() >= 400) failedRequests.push(`${res.status()} ${res.url()}`);
+  });
+
+  return {
+    setAllowedHost(host: string) {
+      state.allowedHost = host;
+    },
+    assertClean() {
+      expect(consoleErrors, `console errors: ${consoleErrors.join("; ")}`).toEqual([]);
+      expect(failedRequests, `failed requests: ${failedRequests.join("; ")}`).toEqual([]);
+      expect(
+        externalRequests,
+        `requests to another host: ${externalRequests.join("; ")}`,
+      ).toEqual([]);
+    },
+  };
+}
+
+/**
+ * No horizontal scrolling, nothing wider than the screen, inputs at 16px (no iOS zoom), and on a
+ * phone every button, field and navigation link is at least 44px tall.
+ */
+export async function assertScreenLayout(
+  page: Page,
+  screenName: string,
+  viewport: { width: number; height: number; isPhone: boolean },
+): Promise<void> {
+  const bottomNav = page.locator('nav[aria-label="Primary navigation"]');
+  const desktopNav = page.locator('nav[aria-label="Main navigation"]');
+  if (viewport.isPhone) {
+    await expect(bottomNav, `${screenName}: bottom nav visible on phone`).toBeVisible();
+    await expect(desktopNav, `${screenName}: sidebar hidden on phone`).toBeHidden();
+  } else {
+    await expect(desktopNav, `${screenName}: sidebar visible on desktop`).toBeVisible();
+    await expect(bottomNav, `${screenName}: bottom nav hidden on desktop`).toBeHidden();
+  }
+
+  const audit = await page.evaluate((isPhone) => {
+    const vw = window.innerWidth;
+    const offenders: Array<{ tag: string; text: string; right: number; width: number }> = [];
+    const smallInputs: Array<{ tag: string; id: string; fontSize: number }> = [];
+    const smallTargets: Array<{ tag: string; text: string; height: number; width: number }> = [];
+
+    for (const el of Array.from(document.querySelectorAll("*"))) {
+      const htmlEl = el as HTMLElement;
+      const style = window.getComputedStyle(htmlEl);
+      if (
+        style.display === "none" ||
+        style.visibility === "hidden" ||
+        style.opacity === "0" ||
+        htmlEl.classList.contains("sr-only")
+      ) {
+        continue;
+      }
+      const rect = htmlEl.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) continue;
+
+      if (rect.right > vw + 2 || rect.width > vw + 2) {
+        let parent = htmlEl.parentElement;
+        let insideScrollX = false;
+        while (parent) {
+          const ps = window.getComputedStyle(parent);
+          if (ps.overflowX === "auto" || ps.overflowX === "scroll" || ps.overflowX === "hidden") {
+            insideScrollX = true;
+            break;
+          }
+          parent = parent.parentElement;
+        }
+        if (!insideScrollX) {
+          offenders.push({
+            tag: htmlEl.tagName.toLowerCase(),
+            text: (htmlEl.innerText || "").slice(0, 40),
+            right: Math.round(rect.right),
+            width: Math.round(rect.width),
+          });
+        }
+      }
+
+      const tag = htmlEl.tagName.toLowerCase();
+      const inputType = (htmlEl as HTMLInputElement).type;
+      if (tag === "input" || tag === "select" || tag === "textarea") {
+        if (inputType !== "checkbox" && inputType !== "radio" && inputType !== "hidden") {
+          const fontSize = parseFloat(style.fontSize);
+          if (fontSize < 16) {
+            smallInputs.push({ tag, id: htmlEl.id || htmlEl.getAttribute("name") || "", fontSize });
+          }
+        }
+      }
+
+      if (isPhone) {
+        const isTarget =
+          tag === "button" ||
+          tag === "select" ||
+          tag === "textarea" ||
+          (tag === "input" && inputType !== "hidden" && inputType !== "checkbox") ||
+          (tag === "a" && htmlEl.closest("nav") !== null);
+        // A checkbox is its label's tap target, which is checked as a label below.
+        const isCheckboxLabel = tag === "label" && htmlEl.querySelector('input[type="checkbox"]');
+        if ((isTarget || isCheckboxLabel) && rect.height < 43.5) {
+          smallTargets.push({
+            tag,
+            text: (htmlEl.innerText || htmlEl.getAttribute("aria-label") || "").slice(0, 40),
+            height: Math.round(rect.height),
+            width: Math.round(rect.width),
+          });
+        }
+      }
+    }
+
+    return {
+      vw,
+      scrollWidth: document.documentElement.scrollWidth,
+      bodyScrollWidth: document.body.scrollWidth,
+      offenders: offenders.slice(0, 5),
+      smallInputs,
+      smallTargets: smallTargets.slice(0, 8),
+    };
+  }, viewport.isPhone);
+
+  expect(
+    audit.scrollWidth,
+    `${screenName}: horizontal scroll (scrollWidth=${audit.scrollWidth} > vw=${audit.vw})`,
+  ).toBeLessThanOrEqual(audit.vw);
+  expect(
+    audit.bodyScrollWidth,
+    `${screenName}: body horizontal scroll (${audit.bodyScrollWidth} > vw=${audit.vw})`,
+  ).toBeLessThanOrEqual(audit.vw);
+  expect(
+    audit.offenders,
+    `${screenName}: elements wider than viewport: ${JSON.stringify(audit.offenders)}`,
+  ).toEqual([]);
+  expect(
+    audit.smallInputs,
+    `${screenName}: inputs below 16px (triggers iOS zoom): ${JSON.stringify(audit.smallInputs)}`,
+  ).toEqual([]);
+  expect(
+    audit.smallTargets,
+    `${screenName}: tap targets under 44px: ${JSON.stringify(audit.smallTargets)}`,
+  ).toEqual([]);
+}

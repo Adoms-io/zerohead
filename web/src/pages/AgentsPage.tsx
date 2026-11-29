@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import { Bot, Clock, Play, Plus } from "lucide-react";
 import {
   useAgents,
+  useApprovals,
   useCreateAgent,
   useRunAgentNow,
 } from "../api/hooks";
@@ -10,6 +11,7 @@ import { useApi } from "../api/provider";
 import type { Agent, AgentId } from "../api/types";
 import { AgentForm } from "../components/AgentForm";
 import { AgentStatusBadge } from "../components/Badges";
+import { HoldNotice } from "../components/governance/HoldNotice";
 import { Sheet } from "../components/Sheet";
 import {
   Button,
@@ -21,6 +23,7 @@ import {
   PageHeader,
 } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
+import { agentHolds, pendingByAgent, runNowErrorMessage } from "../lib/governance";
 import {
   ADAPTER_LABELS,
   formatHeartbeat,
@@ -51,6 +54,7 @@ function buildOrgTree(agents: Agent[]): OrgNode[] {
 export function AgentsPage() {
   const { activeCompanyId, connection, reconnectNow } = useApi();
   const agentsQuery = useAgents(activeCompanyId);
+  const pendingApprovalsQuery = useApprovals(activeCompanyId, "pending");
   const createAgent = useCreateAgent();
   const runAgentNow = useRunAgentNow();
 
@@ -77,7 +81,7 @@ export function AgentsPage() {
       });
       setNotice(`Wakeup queued for ${agent.name}.`);
     } catch (err) {
-      setRunError(formatErrorMessage(err, `Could not start ${agent.name}.`));
+      setRunError(runNowErrorMessage(err, `Could not start ${agent.name}.`));
     }
   }
 
@@ -85,6 +89,11 @@ export function AgentsPage() {
     const { agent, children } = node;
     const cfg = getAdapterConfigRecord(agent.adapter_config);
     const model = typeof cfg.model === "string" ? cfg.model : null;
+    const holds = agentHolds(
+      agent,
+      Date.now(),
+      pendingByAgent(pendingApprovalsQuery.data).get(agent.id) ?? 0,
+    );
 
     return (
       <li key={agent.id} className="space-y-2">
@@ -139,6 +148,14 @@ export function AgentsPage() {
             </Button>
           </div>
         </div>
+
+        {holds.length > 0 ? (
+          <div
+            style={depth > 0 ? { marginLeft: `${Math.min(depth, 4) * 16}px` } : undefined}
+          >
+            <HoldNotice holds={holds} compact />
+          </div>
+        ) : null}
 
         {children.length > 0 ? (
           <ul className="space-y-2">

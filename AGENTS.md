@@ -33,8 +33,8 @@ day one, and its main edge is living company memory (see `plan/02` §4).
 the Rust workspace (including `memory` wired into prompts, `/mcp` tools, automatic
 handoffs and `/ws` API), the Claude Code and Codex adapters, and the web app
 (including the memory screens). The server also has cost records, monthly dollar
-budgets, subscription usage windows, approvals and Web Push (`plan/05` §3, §7); their
-web screens are not built yet.
+budgets, subscription usage windows, approvals and Web Push (`plan/05` §3, §7); the web
+app has their screens too (approvals, spending, usage, held agents, notifications).
 Next: the rest of `plan/04-first-build.md`; `plan/06-build-log.md` tracks each
 layer.
 
@@ -51,7 +51,7 @@ layer.
 | `plan/05-technical-design.md` | The contract code is built against: layout, conventions, client protocol, schema, adapter interface, engine rules |
 | `plan/06-build-log.md` | Status of each layer, decisions made during the build, and what isn't verified live |
 | `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `memory`, `engine`, `server`, `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
-| `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand |
+| `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand. `web/public/push-sw.js` is the Web Push and notification-tap code, imported by the generated service worker (`importScripts` in `web/vite.config.ts`) |
 | `crates/runner/ADAPTER-NOTES.md` | Real CLI flags the Claude Code and Codex adapters are written against |
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
@@ -61,7 +61,7 @@ layer.
 ## Stack
 
 Built so far: the Rust server (`crates/`, including company memory) and the web
-app (`web/`, including company memory screens). Connect, the other agents and
+app (`web/`, including the company memory, approvals, spending and notification screens). Connect, the other agents and
 the connectors are planned.
 
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,

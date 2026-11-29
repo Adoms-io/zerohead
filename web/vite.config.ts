@@ -67,6 +67,8 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ["**/*.{js,css,html,ico,png,svg,woff2}"],
+        // Push and notification-tap handlers (see public/push-sw.js).
+        importScripts: ["push-sw.js"],
         navigateFallback: "/index.html",
         navigateFallbackDenylist: [/^\/api\//, /^\/ws$/, /^\/mcp$/],
         runtimeCaching: [

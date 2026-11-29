@@ -2,6 +2,7 @@ import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import type {
   Agent,
   AgentId,
+  Approval,
   Company,
   CompanyId,
   EventFrame,
@@ -72,6 +73,21 @@ export const queryKeys = {
     ["memory-change-diff", companyId, changeId] as const,
   memoryProposals: (companyId: CompanyId) =>
     ["memory-proposals", companyId] as const,
+  approvalsAll: (companyId: CompanyId) => ["approvals", companyId] as const,
+  /** `status` is "pending" or "all" (every status, newest first). */
+  approvals: (companyId: CompanyId, status: "pending" | "all") =>
+    ["approvals", companyId, status] as const,
+  approval: (companyId: CompanyId, approvalId: string) =>
+    ["approval", companyId, approvalId] as const,
+  budgets: (companyId: CompanyId) => ["budgets", companyId] as const,
+  costsAll: (companyId: CompanyId) => ["costs", companyId] as const,
+  costs: (
+    companyId: CompanyId,
+    from: number,
+    to: number,
+    groupBy: "agent" | "day",
+  ) => ["costs", companyId, from, to, groupBy] as const,
+  usageWindows: () => ["usage-windows"] as const,
 };
 
 /**
@@ -215,6 +231,7 @@ export function applyEventToQueryCache(
       updateLoadedRunLists(queryClient, companyId, run);
       void queryClient.invalidateQueries({ queryKey: queryKeys.runsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.costsAll(companyId) });
       return;
     }
 
@@ -224,8 +241,12 @@ export function applyEventToQueryCache(
         queryKeys.runLog(companyId, run_id),
         (prev) => (prev ? mergeRunLogEntries(prev, [entry]) : prev),
       );
+      if (entry.event.type === "usage_window") {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.usageWindows() });
+      }
       if (entry.event.type === "usage") {
         const usage = entry.event;
+        void queryClient.invalidateQueries({ queryKey: queryKeys.costsAll(companyId) });
         queryClient.setQueryData<Run>(queryKeys.run(companyId, run_id), (prev) =>
           prev
             ? {
@@ -345,5 +366,73 @@ export function applyEventToQueryCache(
       });
       return;
     }
+
+    case "approval.requested":
+    case "approval.decided": {
+      const approval: Approval = frame.data.approval;
+      applyApprovalToLists(queryClient, companyId, approval);
+      queryClient.setQueryData<Approval>(
+        queryKeys.approval(companyId, approval.id),
+        approval,
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      if (frame.event === "approval.decided") {
+        // Deciding unblocks the task, wakes the agent and writes a memory page.
+        void queryClient.invalidateQueries({ queryKey: queryKeys.tasksAll(companyId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.memoryPagesAll(companyId) });
+      }
+      return;
+    }
+
+    case "budget.incident": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.budgets(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.costsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
+      return;
+    }
+
+    case "usage.limited":
+    case "usage.cleared": {
+      // Usage windows belong to the whole install, not to one company.
+      void queryClient.invalidateQueries({ queryKey: queryKeys.usageWindows() });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
+      return;
+    }
+  }
+}
+
+/**
+ * Applies an approval to every approvals list that is already loaded: it joins the lists it
+ * belongs to (pending, or all) and leaves the ones it no longer fits. A list that is not
+ * loaded is only invalidated, so a live event never makes a partial list.
+ */
+function applyApprovalToLists(
+  queryClient: QueryClient,
+  companyId: CompanyId,
+  approval: Approval,
+): void {
+  const cached = queryClient.getQueriesData<Approval[]>({
+    queryKey: queryKeys.approvalsAll(companyId),
+  });
+  if (cached.length === 0) return;
+  for (const [key, prev] of cached) {
+    if (!prev) {
+      void queryClient.invalidateQueries({ queryKey: key, exact: true });
+      continue;
+    }
+    const wanted = key[2] === "pending" ? approval.status === "pending" : true;
+    if (!wanted) {
+      queryClient.setQueryData<Approval[]>(
+        key,
+        prev.filter((a) => a.id !== approval.id),
+      );
+      continue;
+    }
+    const next = upsertIfLoaded(prev, approval, true) ?? prev;
+    queryClient.setQueryData<Approval[]>(
+      key,
+      [...next].sort((a, b) => b.created_at - a.created_at),
+    );
   }
 }

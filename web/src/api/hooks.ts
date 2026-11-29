@@ -13,10 +13,17 @@ import type {
   AgentsCreateParams,
   AgentsRunNowParams,
   AgentsUpdateParams,
+  Approval,
+  ApprovalsDecideParams,
+  Budget,
+  BudgetsDeleteParams,
+  BudgetsSetParams,
   CompaniesCreateParams,
   CompaniesUpdateParams,
   Company,
   CompanyId,
+  CostGroup,
+  CostSummaryRow,
   DeviceId,
   MemoryApproveParams,
   MemoryChangeDiffResult,
@@ -43,6 +50,7 @@ import type {
   TasksCommentParams,
   TasksCreateParams,
   TasksUpdateParams,
+  UsageWindow,
 } from "./types";
 
 function useIsConnected(): boolean {
@@ -739,5 +747,161 @@ export function useRejectMemoryProposal() {
       );
       void queryClient.invalidateQueries({ queryKey: proposalsKey });
     },
+  });
+}
+
+// Approvals
+
+/**
+ * `pending` is the owner's inbox. `all` is every approval, newest first (the decided history
+ * is the part of it that is not pending). Both are live lists, see `applyApprovalToLists`.
+ */
+export function useApprovals(
+  companyId: CompanyId | null,
+  status: "pending" | "all",
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Approval[]>({
+    queryKey: companyId
+      ? queryKeys.approvals(companyId, status)
+      : ["approvals", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("approvals.list", {
+          company_id: companyId!,
+          ...(status === "pending" ? { status: "pending" as const } : {}),
+          limit: status === "pending" ? 500 : 200,
+        })
+      ).approvals,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useApproval(
+  companyId: CompanyId | null,
+  approvalId: string | null,
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Approval>({
+    queryKey:
+      companyId && approvalId
+        ? queryKeys.approval(companyId, approvalId)
+        : ["approval", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("approvals.get", {
+          company_id: companyId!,
+          approval_id: approvalId!,
+        })
+      ).approval,
+    enabled: connected && Boolean(companyId) && Boolean(approvalId),
+  });
+}
+
+export function useDecideApproval() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ApprovalsDecideParams) =>
+      (await client.rpc("approvals.decide", params)).approval,
+    onSuccess: (approval, params) => {
+      queryClient.setQueryData(
+        queryKeys.approval(params.company_id, approval.id),
+        approval,
+      );
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.approvalsAll(params.company_id),
+      });
+    },
+    onError: (_error, params) => {
+      // "Already decided" and "not found" mean this screen is out of date.
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.approvalsAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.approval(params.company_id, params.approval_id),
+      });
+    },
+  });
+}
+
+// Budgets, costs and subscription usage
+
+export function useBudgets(companyId: CompanyId | null) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Budget[]>({
+    queryKey: companyId ? queryKeys.budgets(companyId) : ["budgets", "none"],
+    queryFn: async () =>
+      (await client.rpc("budgets.list", { company_id: companyId! })).budgets,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+function invalidateAfterBudgetChange(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: CompanyId,
+) {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.budgets(companyId) });
+  // A changed budget releases or holds agents.
+  void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+}
+
+export function useSetBudget() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: BudgetsSetParams) =>
+      (await client.rpc("budgets.set", params)).budget,
+    onSuccess: (_budget, params) =>
+      invalidateAfterBudgetChange(queryClient, params.company_id),
+  });
+}
+
+export function useDeleteBudget() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: BudgetsDeleteParams) =>
+      client.rpc("budgets.delete", params),
+    onSuccess: (_res, params) =>
+      invalidateAfterBudgetChange(queryClient, params.company_id),
+  });
+}
+
+export function useCostsSummary(
+  companyId: CompanyId | null,
+  range: { from: number; to: number },
+  groupBy: CostGroup,
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<CostSummaryRow[]>({
+    queryKey: companyId
+      ? queryKeys.costs(companyId, range.from, range.to, groupBy)
+      : ["costs", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("costs.summary", {
+          company_id: companyId!,
+          from: range.from,
+          to: range.to,
+          group_by: groupBy,
+        })
+      ).rows,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useUsageWindows() {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<UsageWindow[]>({
+    queryKey: queryKeys.usageWindows(),
+    queryFn: async () => (await client.rpc("usage.windows")).windows,
+    enabled: connected,
   });
 }

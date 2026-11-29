@@ -11,6 +11,7 @@ import {
 import {
   useAgent,
   useAgents,
+  useApprovals,
   useCreateTask,
   useProjects,
   useRunAgentNow,
@@ -21,6 +22,7 @@ import {
 import { useApi } from "../api/provider";
 import { AgentForm } from "../components/AgentForm";
 import { AgentStatusBadge, AgentTrustBadge } from "../components/Badges";
+import { HoldNotice } from "../components/governance/HoldNotice";
 import { Sheet } from "../components/Sheet";
 import { TaskCreateForm } from "../components/TaskCreateForm";
 import { AgentRunsCard } from "../components/agent/AgentRunsCard";
@@ -34,6 +36,7 @@ import {
   OfflineState,
 } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
+import { agentHolds, pendingByAgent, runNowErrorMessage } from "../lib/governance";
 import {
   ADAPTER_LABELS,
   formatHeartbeat,
@@ -57,6 +60,7 @@ export function AgentDetailPage() {
     agentId ? { agent_id: agentId } : undefined,
   );
 
+  const pendingApprovalsQuery = useApprovals(activeCompanyId, "pending");
   const updateAgent = useUpdateAgent();
   const runAgentNow = useRunAgentNow();
   const createTask = useCreateTask();
@@ -151,7 +155,7 @@ export function AgentDetailPage() {
       });
       setNotice(`Wakeup queued for ${agent.name}.`);
     } catch (err) {
-      setActionError(formatErrorMessage(err, "Could not run agent."));
+      setActionError(runNowErrorMessage(err, "Could not run agent."));
     }
   }
 
@@ -209,6 +213,14 @@ export function AgentDetailPage() {
 
       {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
       {actionError ? <InlineAlert>{actionError}</InlineAlert> : null}
+
+      <HoldNotice
+        holds={agentHolds(
+          agent,
+          Date.now(),
+          pendingByAgent(pendingApprovalsQuery.data).get(agent.id) ?? 0,
+        )}
+      />
 
       <Card className="space-y-3 p-4">
         <div className="flex flex-wrap items-center gap-2">
