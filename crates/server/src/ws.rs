@@ -25,14 +25,18 @@ const MAX_UNAUTHENTICATED: usize = 64;
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) async fn upgrade(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
-    let reserved =
-        state
-            .unauthenticated_sockets
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < MAX_UNAUTHENTICATED).then_some(count + 1)
-            });
-    if reserved.is_err() {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    // Reserve a slot unless the cap is reached. A plain compare-and-swap loop: it reads the
+    // same on every Rust version (`fetch_update` was renamed in newer ones).
+    let slots = &state.unauthenticated_sockets;
+    let mut count = slots.load(Ordering::Acquire);
+    loop {
+        if count >= MAX_UNAUTHENTICATED {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        match slots.compare_exchange_weak(count, count + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(current) => count = current,
+        }
     }
     let guard = UnauthenticatedSocket {
         state: state.clone(),
