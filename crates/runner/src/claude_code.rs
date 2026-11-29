@@ -195,6 +195,8 @@ mod tests {
     fn spec() -> RunSpec {
         RunSpec {
             run_id: "r1".into(),
+            agent_id: "agent-1".into(),
+            task_id: None,
             adapter: AdapterKind::ClaudeCode,
             config: json!(null),
             cwd: PathBuf::from("."),

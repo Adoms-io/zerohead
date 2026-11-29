@@ -13,14 +13,17 @@ workspace = true
 zerohead-core.workspace = true
 async-trait.workspace = true
 process-wrap.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+url.workspace = true
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tempfile.workspace = true
 which = "8"
 
 [dev-dependencies]
+axum.workspace = true
 zerohead-fake-agent.workspace = true

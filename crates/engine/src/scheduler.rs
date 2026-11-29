@@ -445,9 +445,10 @@ impl Engine {
             Ok(cwd) => {
                 let engine = self.clone();
                 let run_id = context.run_id.clone();
+                let task_id = context.task_id.as_ref().map(ToString::to_string);
                 let start = tokio::spawn(async move {
                     engine
-                        .start_adapter(&run_id, &agent, cwd, prompt, token)
+                        .start_adapter(&run_id, task_id, &agent, cwd, prompt, token)
                         .await
                 })
                 .await;
@@ -529,6 +530,7 @@ impl Engine {
     async fn start_adapter(
         &self,
         run_id: &RunId,
+        task_id: Option<String>,
         agent: &Agent,
         cwd: PathBuf,
         prompt: String,
@@ -538,6 +540,8 @@ impl Engine {
         let adapter = (config.adapters)(agent.adapter).map_err(|error| error.to_string())?;
         let spec = RunSpec {
             run_id: run_id.to_string(),
+            agent_id: agent.id.to_string(),
+            task_id,
             adapter: agent.adapter,
             config: agent.adapter_config.clone(),
             cwd,

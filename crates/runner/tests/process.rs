@@ -21,6 +21,8 @@ const SENTINEL: &str = "sekret-token-should-not-leak";
 fn spec(kind: AdapterKind, scenario: &str, timeout: Duration) -> RunSpec {
     RunSpec {
         run_id: "run-1".into(),
+        agent_id: "agent-1".into(),
+        task_id: None,
         adapter: kind,
         config: json!({
             "command": zerohead_fake_agent::binary_path(),
@@ -741,6 +743,33 @@ async fn a_failed_run_keeps_only_the_last_4kib_of_stderr() {
         );
         assert!(error.contains("tail-79-"), "{kind:?} {error}");
         assert!(!error.contains("head-0-"), "{kind:?} {error}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_run_keeps_no_leading_fragment_of_a_secret_in_its_stderr_tail() {
+    for kind in ADAPTERS {
+        let events =
+            all_events(start(with_secret(kind, "leak_long_line_fail", PATIENCE)).await).await;
+        let Some(RunEvent::Finished {
+            outcome: RunOutcome::Failed,
+            error: Some(error),
+            ..
+        }) = events.last()
+        else {
+            panic!("{kind:?} {events:?}");
+        };
+        assert!(
+            error.starts_with("exited with code 1: z"),
+            "{kind:?} {}",
+            &error[..40]
+        );
+        // The token started 8 bytes before the cut, so its last characters led the kept text.
+        for len in 4..=SENTINEL.len() {
+            let fragment = &SENTINEL[SENTINEL.len() - len..];
+            assert!(!error.contains(fragment), "{kind:?} {fragment}");
+        }
+        assert_no_secret(&events, kind, "leak_long_line_fail");
     }
 }
 

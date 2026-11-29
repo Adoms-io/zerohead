@@ -211,7 +211,11 @@ fn failure_text(
         return message;
     }
     if status.success() {
-        return "the agent exited before it finished".to_owned();
+        // What the program printed on stderr usually says why (Pi with no API key, say).
+        return match stderr_tail {
+            Some(line) => format!("the agent exited before it finished: {line}"),
+            None => "the agent exited before it finished".to_owned(),
+        };
     }
     let exit = match status.code() {
         Some(code) => format!("exited with code {code}"),
@@ -270,7 +274,7 @@ async fn read_stderr(
             continue;
         }
         if !line.trim().is_empty() {
-            push_tail(&mut tail, &line);
+            push_tail(&mut tail, &line, &secrets);
         }
         let line = redact_stored(&line, &secrets);
         let _ = events.send(RunEvent::Stderr { line }).await;
@@ -314,7 +318,7 @@ fn redact_stored(text: &str, secrets: &[String]) -> String {
     text
 }
 
-fn truncate_to(text: &mut String, max: usize) {
+pub(crate) fn truncate_to(text: &mut String, max: usize) {
     if text.len() <= max {
         return;
     }
@@ -325,7 +329,9 @@ fn truncate_to(text: &mut String, max: usize) {
     text.truncate(end);
 }
 
-fn push_tail(tail: &mut String, line: &str) {
+/// Keeps the last [`STDERR_TAIL`] bytes. The front is cut at a line break when there is one. A
+/// cut inside a line may land inside a secret, so a leading fragment of one is removed.
+fn push_tail(tail: &mut String, line: &str, secrets: &[String]) {
     if !tail.is_empty() {
         tail.push('\n');
     }
@@ -337,10 +343,17 @@ fn push_tail(tail: &mut String, line: &str) {
     while !tail.is_char_boundary(start) {
         start += 1;
     }
-    if let Some(offset) = tail[start..].find('\n') {
-        start += offset + 1;
-    }
+    let mid_line = match tail[start..].find('\n') {
+        Some(offset) => {
+            start += offset + 1;
+            false
+        }
+        None => !tail[..start].ends_with('\n'),
+    };
     tail.replace_range(..start, "");
+    if mid_line {
+        redact::strip_leading_partial_secret(tail, secrets);
+    }
 }
 
 fn redact_event(event: &mut RunEvent, secrets: &[String]) {
@@ -590,11 +603,40 @@ mod tests {
     fn stderr_tail_keeps_the_last_4kib() {
         let mut tail = String::new();
         for index in 0..200 {
-            push_tail(&mut tail, &format!("line-{index}-{}", "x".repeat(80)));
+            push_tail(&mut tail, &format!("line-{index}-{}", "x".repeat(80)), &[]);
         }
         assert!(tail.len() <= STDERR_TAIL, "{}", tail.len());
         assert!(tail.contains("line-199-"));
         assert!(!tail.contains("line-0-"));
+    }
+
+    #[test]
+    fn a_secret_cut_by_the_front_of_the_stderr_tail_leaves_no_fragment() {
+        for secret in [
+            "sekret-token-should-not-leak",
+            &"7f3a9c1e5b2d48a0".repeat(4),
+        ] {
+            let secrets = [secret.to_owned()];
+            // One long line; the secret starts 8 bytes before the front cut.
+            let line = format!(
+                "{}{secret}{}",
+                "q".repeat(500),
+                "z".repeat(STDERR_TAIL + 8 - secret.len())
+            );
+            let mut tail = String::new();
+            push_tail(&mut tail, &line, &secrets);
+            assert_eq!(
+                tail.len(),
+                STDERR_TAIL - (secret.len() - 8),
+                "{}",
+                tail.len()
+            );
+            assert!(tail.starts_with('z'), "{}", &tail[..20]);
+            for len in 4..=secret.len() {
+                let fragment = &secret[secret.len() - len..];
+                assert!(!tail.contains(fragment), "{fragment}");
+            }
+        }
     }
 
     #[tokio::test]

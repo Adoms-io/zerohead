@@ -194,6 +194,8 @@ mod tests {
     fn spec() -> RunSpec {
         RunSpec {
             run_id: "r1".into(),
+            agent_id: "agent-1".into(),
+            task_id: None,
             adapter: AdapterKind::Codex,
             config: serde_json::json!(null),
             cwd: PathBuf::from("/work/project"),

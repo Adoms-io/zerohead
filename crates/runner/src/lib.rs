@@ -6,9 +6,15 @@ mod claude_code;
 pub mod claude_stream;
 mod codex;
 mod codex_stream;
+pub mod http;
 mod mcp_file;
+mod opencode;
+pub mod opencode_stream;
+mod pi;
+pub mod pi_stream;
 pub mod platform;
 mod process;
+mod process_adapter;
 mod redact;
 mod summary;
 
@@ -21,12 +27,20 @@ use tokio_util::sync::CancellationToken;
 
 pub use claude_code::ClaudeCode;
 pub use codex::Codex;
+pub use http::Http;
+pub use opencode::Opencode;
+pub use pi::Pi;
+pub use process_adapter::Process;
 pub use zerohead_core::{AdapterKind, RunEvent, RunOutcome};
 
 /// Everything needed to start one run.
 #[derive(Debug, Clone)]
 pub struct RunSpec {
     pub run_id: String,
+    /// The agent this run belongs to.
+    pub agent_id: String,
+    /// The task this run works on. Some runs (an idle check-in, say) have none.
+    pub task_id: Option<String>,
     pub adapter: AdapterKind,
     /// Adapter-specific: command override, model, env, and the other keys that adapter accepts.
     pub config: serde_json::Value,
@@ -52,6 +66,9 @@ pub enum RunnerError {
     Unsupported(AdapterKind),
     #[error("invalid adapter config: {0}")]
     InvalidConfig(String),
+    /// The adapter cannot pass this prompt to its program safely.
+    #[error("the prompt cannot be sent: {0}")]
+    InvalidPrompt(String),
     /// The program is not on `PATH` (or the configured path does not exist).
     #[error("could not find `{command}`. {hint}")]
     MissingCommand { command: String, hint: String },
@@ -104,6 +121,10 @@ pub fn adapter(kind: AdapterKind) -> Result<Arc<dyn AgentAdapter>, RunnerError> 
     match kind {
         AdapterKind::ClaudeCode => Ok(Arc::new(ClaudeCode)),
         AdapterKind::Codex => Ok(Arc::new(Codex)),
+        AdapterKind::Opencode => Ok(Arc::new(Opencode)),
+        AdapterKind::Pi => Ok(Arc::new(Pi)),
+        AdapterKind::Http => Ok(Arc::new(Http)),
+        AdapterKind::Process => Ok(Arc::new(Process)),
         other => Err(RunnerError::Unsupported(other)),
     }
 }
@@ -113,25 +134,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn claude_code_and_codex_are_supported() {
-        assert_eq!(
-            adapter(AdapterKind::ClaudeCode).unwrap().kind(),
-            AdapterKind::ClaudeCode
-        );
-        assert_eq!(
-            adapter(AdapterKind::Codex).unwrap().kind(),
-            AdapterKind::Codex
-        );
+    fn supported_and_unsupported_adapters() {
         for kind in [
+            AdapterKind::ClaudeCode,
+            AdapterKind::Codex,
             AdapterKind::Opencode,
-            AdapterKind::Cursor,
             AdapterKind::Pi,
             AdapterKind::Http,
             AdapterKind::Process,
         ] {
-            let error = adapter(kind).err().expect("unsupported").to_string();
-            assert!(error.contains("not supported yet"), "{error}");
-            assert!(error.contains(&zerohead_core::enum_str(&kind)), "{error}");
+            assert_eq!(adapter(kind).unwrap().kind(), kind);
         }
+        let error = adapter(AdapterKind::Cursor)
+            .err()
+            .expect("unsupported")
+            .to_string();
+        assert!(error.contains("not supported yet"), "{error}");
+        assert!(error.contains("cursor"), "{error}");
     }
 }
