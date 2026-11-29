@@ -23,7 +23,6 @@ impl PrivateFile {
         self.file.path()
     }
 
-    #[cfg(test)]
     pub(crate) fn dir(&self) -> &Path {
         self.dir.path()
     }

@@ -168,7 +168,7 @@ fn cost_e7(line: &str) -> Option<i64> {
     decimal_to_e7(json_number(line, "total_cost_usd")?)
 }
 
-fn json_number<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn json_number<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let pattern = format!("\"{key}\"");
     let mut search = line;
     while let Some(index) = search.find(&pattern) {
@@ -196,7 +196,7 @@ fn json_number<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     None
 }
 
-fn decimal_to_e7(text: &str) -> Option<i64> {
+pub(crate) fn decimal_to_e7(text: &str) -> Option<i64> {
     let text = text.trim();
     if text.is_empty() {
         return None;
@@ -264,7 +264,7 @@ fn blocks(message: &Value) -> &[Value] {
 }
 
 /// A tool result's content is a string or a list of text blocks.
-fn content_text(content: &Value) -> String {
+pub(crate) fn content_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
         Value::Array(parts) => parts

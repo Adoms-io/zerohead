@@ -43,6 +43,7 @@ const ECHO_PROMPT: &str = "ZEROHEAD_FAKE_ECHO_PROMPT";
 enum Format {
     Claude,
     Codex,
+    Opencode,
     Plain,
 }
 
@@ -56,11 +57,16 @@ fn main() -> ExitCode {
         Format::Plain
     } else if args.first().map(String::as_str) == Some("exec") {
         Format::Codex
+    } else if args.first().map(String::as_str) == Some("run") {
+        Format::Opencode
     } else {
         Format::Claude
     };
     write_report(&args, format);
-    let prompt = read_prompt();
+    let prompt = match format {
+        Format::Opencode => args.last().cloned().unwrap_or_default(),
+        _ => read_prompt(),
+    };
     if matches!(format, Format::Codex) {
         // The real CLI prints this whenever stdin is closed. It is not a failure.
         eprintln!("Reading additional input from stdin...");
@@ -79,6 +85,7 @@ fn main() -> ExitCode {
         "reap_leaves" => reap_leaves(),
         "partial" => partial(format),
         "invalid_utf8" => invalid_utf8(format, &prompt),
+        "opencode_unknown" => opencode_unknown(),
         other => {
             eprintln!("zerohead-fake-agent: unknown scenario `{other}`");
             ExitCode::from(2)
@@ -112,6 +119,10 @@ fn text_only(format: Format, prompt: &str) -> ExitCode {
             agent_message(&reply);
             turn_completed();
         }
+        Format::Opencode => {
+            opencode_text(&reply);
+            opencode_step_finish();
+        }
         Format::Plain => {
             for line in reply.lines() {
                 raw_line(line);
@@ -131,7 +142,7 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
             thread_started();
             turn_started();
         }
-        Format::Plain => {}
+        Format::Opencode | Format::Plain => {}
     }
     match try_complete_task(format, args, prompt) {
         Ok(()) => {
@@ -141,6 +152,10 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     agent_message("Task completed.");
                     turn_completed();
                 }
+                Format::Opencode => {
+                    opencode_text("Task completed.");
+                    opencode_step_finish();
+                }
                 Format::Plain => raw_line("Task completed."),
             }
             ExitCode::SUCCESS
@@ -149,6 +164,9 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
             match format {
                 Format::Claude => result(true, &error),
                 Format::Codex => emit(json!({"type": "error", "message": error})),
+                Format::Opencode => {
+                    emit(json!({"type": "error", "error": {"message": error}}));
+                }
                 Format::Plain => eprintln!("{error}"),
             }
             ExitCode::FAILURE
@@ -168,6 +186,7 @@ fn try_complete_task(format: Format, args: &[String], prompt: &str) -> Result<()
             Mcp::from_config(value_of(args, "--mcp-config").ok_or("no --mcp-config argument")?)?
         }
         Format::Codex => Mcp::from_codex_args(args)?,
+        Format::Opencode => Mcp::from_opencode_env()?,
         Format::Plain => Mcp::from_process_env()?,
     };
 
@@ -204,7 +223,7 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
             thread_started();
             turn_started();
         }
-        Format::Plain => {}
+        Format::Opencode | Format::Plain => {}
     }
     match try_write_memory(format, args, prompt) {
         Ok(()) => {
@@ -214,6 +233,10 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     agent_message("Memory updated and task completed.");
                     turn_completed();
                 }
+                Format::Opencode => {
+                    opencode_text("Memory updated and task completed.");
+                    opencode_step_finish();
+                }
                 Format::Plain => raw_line("Memory updated and task completed."),
             }
             ExitCode::SUCCESS
@@ -222,6 +245,9 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
             match format {
                 Format::Claude => result(true, &error),
                 Format::Codex => emit(json!({"type": "error", "message": error})),
+                Format::Opencode => {
+                    emit(json!({"type": "error", "error": {"message": error}}));
+                }
                 Format::Plain => eprintln!("{error}"),
             }
             ExitCode::FAILURE
@@ -241,6 +267,7 @@ fn try_write_memory(format: Format, args: &[String], prompt: &str) -> Result<(),
             Mcp::from_config(value_of(args, "--mcp-config").ok_or("no --mcp-config argument")?)?
         }
         Format::Codex => Mcp::from_codex_args(args)?,
+        Format::Opencode => Mcp::from_opencode_env()?,
         Format::Plain => Mcp::from_process_env()?,
     };
 
@@ -290,7 +317,7 @@ fn fail(format: Format) -> ExitCode {
             thread_started();
             emit(json!({"type": "error", "message": "zerohead-fake-agent: failing on purpose"}));
         }
-        Format::Plain => {}
+        Format::Opencode | Format::Plain => {}
     }
     eprintln!("zerohead-fake-agent: failing on purpose");
     ExitCode::FAILURE
@@ -303,7 +330,7 @@ fn hang(format: Format) -> ExitCode {
             init();
         }
         Format::Codex => thread_started(),
-        Format::Plain => {}
+        Format::Opencode | Format::Plain => {}
     }
     let leaf = std::env::current_exe().and_then(|exe| {
         Command::new(exe)
@@ -332,7 +359,7 @@ fn no_turn(format: Format) -> ExitCode {
     match format {
         Format::Claude => init(),
         Format::Codex => thread_started(),
-        Format::Plain => {}
+        Format::Opencode | Format::Plain => {}
     }
     ExitCode::SUCCESS
 }
@@ -377,6 +404,14 @@ fn leak(format: Format, args: &[String], fail: bool) -> ExitCode {
                 emit(json!({"type": "error", "message": blob}));
             } else {
                 turn_completed();
+            }
+        }
+        Format::Opencode => {
+            opencode_text(&blob);
+            if fail {
+                emit(json!({"type": "error", "error": {"message": blob}}));
+            } else {
+                opencode_step_finish();
             }
         }
         Format::Plain => {
@@ -461,6 +496,9 @@ fn partial(format: Format) -> ExitCode {
         Format::Codex => {
             r#"{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":2}}"#
         }
+        Format::Opencode => {
+            r#"{"type":"text","sessionID":"fake-session","part":{"text":"partial-ok"}}"#
+        }
         Format::Plain => "partial-ok",
     };
     let mut stdout = std::io::stdout();
@@ -525,7 +563,7 @@ fn codex_tool(summary: &str) {
 
 fn discover_token(format: Format, args: &[String]) -> String {
     match format {
-        Format::Codex => std::env::var("ZEROHEAD_MCP_TOKEN").unwrap_or_default(),
+        Format::Codex | Format::Opencode => std::env::var("ZEROHEAD_MCP_TOKEN").unwrap_or_default(),
         Format::Claude => {
             let Some(config) = value_of(args, "--mcp-config") else {
                 return String::new();
@@ -550,17 +588,35 @@ fn write_report(args: &[String], format: Format) {
     };
     let token = discover_token(format, args);
     let argv_has_token = !token.is_empty() && args.iter().any(|arg| arg.contains(&token));
-    let mcp_path = match format {
-        Format::Plain => std::env::var("ZEROHEAD_MCP_TOKEN_FILE")
-            .ok()
-            .map(std::path::PathBuf::from),
-        _ => value_of(args, "--mcp-config")
-            .filter(|value| !value.trim_start().starts_with('{'))
-            .map(std::path::PathBuf::from),
+    let (mcp_path, dir) = match format {
+        Format::Plain => {
+            let p = std::env::var("ZEROHEAD_MCP_TOKEN_FILE")
+                .ok()
+                .map(std::path::PathBuf::from);
+            let d = p
+                .as_ref()
+                .and_then(|path| path.parent().map(std::path::Path::to_path_buf));
+            (p, d)
+        }
+        Format::Opencode => {
+            let d = std::env::var("XDG_CONFIG_HOME")
+                .ok()
+                .map(std::path::PathBuf::from);
+            let p = d
+                .as_ref()
+                .map(|root| root.join("opencode").join("opencode.json"));
+            (p, d)
+        }
+        _ => {
+            let p = value_of(args, "--mcp-config")
+                .filter(|value| !value.trim_start().starts_with('{'))
+                .map(std::path::PathBuf::from);
+            let d = p
+                .as_ref()
+                .and_then(|path| path.parent().map(std::path::Path::to_path_buf));
+            (p, d)
+        }
     };
-    let dir = mcp_path
-        .as_ref()
-        .and_then(|path| path.parent().map(std::path::Path::to_path_buf));
     let token_in_file = mcp_path.as_ref().is_some_and(|path| {
         std::fs::read_to_string(path)
             .ok()
@@ -573,6 +629,7 @@ fn write_report(args: &[String], format: Format) {
         "mode": mcp_path.as_deref().and_then(file_mode),
         "dir_mode": dir.as_deref().and_then(file_mode),
         "token_in_file": token_in_file,
+        "token_in_env": !token.is_empty() && std::env::var("ZEROHEAD_MCP_TOKEN").ok().as_deref() == Some(token.as_str()),
         "run_id": std::env::var("ZEROHEAD_RUN_ID").ok(),
         "mcp_url": std::env::var("ZEROHEAD_MCP_URL").ok(),
     });
@@ -610,8 +667,35 @@ fn speak(format: Format, text: &str) {
     match format {
         Format::Claude => say(text),
         Format::Codex => agent_message(text),
+        Format::Opencode => opencode_text(text),
         Format::Plain => raw_line(text),
     }
+}
+
+fn opencode_text(text: &str) {
+    emit(json!({
+        "type": "text",
+        "sessionID": "fake-session",
+        "part": {"text": text}
+    }));
+}
+
+fn opencode_step_finish() {
+    emit(json!({
+        "type": "step_finish",
+        "sessionID": "fake-session",
+        "part": {
+            "cost": 0.0123,
+            "tokens": {"input": 10, "output": 5}
+        }
+    }));
+}
+
+fn opencode_unknown() -> ExitCode {
+    emit(json!({"type": "future_v2_event", "payload": {"count": 3}}));
+    raw_line("not-json malformed {line");
+    opencode_text("Recognized line.");
+    ExitCode::SUCCESS
 }
 
 // Output.
@@ -761,6 +845,29 @@ impl Mcp {
         })
     }
 
+    /// Reads the OpenCode v2 config from `$XDG_CONFIG_HOME/opencode/opencode.json` and expands
+    /// `{env:VAR}` in the Authorization header.
+    fn from_opencode_env() -> Result<Self, String> {
+        let root = std::env::var("XDG_CONFIG_HOME").map_err(|_| "XDG_CONFIG_HOME is not set")?;
+        let path = std::path::PathBuf::from(root)
+            .join("opencode")
+            .join("opencode.json");
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("bad opencode.json: {error}"))?;
+        let config: Value =
+            serde_json::from_str(&text).map_err(|error| format!("bad opencode.json: {error}"))?;
+        let server = &config["mcp"]["servers"]["zerohead"];
+        let url = server["url"]
+            .as_str()
+            .ok_or("opencode.json has no mcp.servers.zerohead.url")?
+            .to_owned();
+        let raw_auth = server["headers"]["Authorization"]
+            .as_str()
+            .ok_or("opencode.json has no Authorization header")?;
+        let authorization = expand_opencode_env(raw_auth)?;
+        Ok(Self { url, authorization })
+    }
+
     /// Reads the URL and private token file path from the `process` adapter's environment.
     fn from_process_env() -> Result<Self, String> {
         let url = std::env::var("ZEROHEAD_MCP_URL").map_err(|_| "ZEROHEAD_MCP_URL is not set")?;
@@ -869,6 +976,21 @@ impl Mcp {
                     }
                 }));
             }
+            Format::Opencode => {
+                emit(json!({
+                    "type": "tool_use",
+                    "sessionID": "fake-session",
+                    "part": {
+                        "callID": format!("call_{name}"),
+                        "tool": format!("mcp__zerohead__{name}"),
+                        "state": {
+                            "status": if is_error { "error" } else { "completed" },
+                            "input": arguments,
+                            "output": text,
+                        }
+                    }
+                }));
+            }
             Format::Plain => {
                 raw_line(&format!("tool {name}: {text}"));
             }
@@ -900,4 +1022,23 @@ fn unquote_toml(value: &str) -> String {
         }
     }
     out
+}
+
+/// Expands `{env:NAME}` placeholders in OpenCode config strings.
+fn expand_opencode_env(input: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = input;
+    while let Some(start) = rest.find("{env:") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 5..];
+        let Some(end) = after.find('}') else {
+            return Err("unterminated {env:...} placeholder".to_owned());
+        };
+        let var = &after[..end];
+        let value = std::env::var(var).map_err(|_| format!("{var} is not set"))?;
+        out.push_str(&value);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
