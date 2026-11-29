@@ -8,7 +8,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use zerohead_core::rpc::*;
 use zerohead_core::{
-    Actor, Agent, AgentId, CompanyId, Event, RpcError, TaskKind, TaskPriority, TaskStatus,
+    Actor, Agent, AgentId, AgentTrust, CompanyId, Event, RpcError, TaskKind, TaskPriority,
+    TaskStatus,
 };
 use zerohead_engine::{EngineError, tree};
 use zerohead_store::{CompanyDb, NewAgent, NewTask, RunFilter, StoreError, TaskFilter, TaskPatch};
@@ -315,6 +316,7 @@ fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult
         reports_to: p.reports_to,
         adapter: p.adapter,
         adapter_config,
+        trust: p.trust.unwrap_or(AgentTrust::Trusted),
         heartbeat_interval_s: p.heartbeat_interval_s,
         instructions: p.instructions.unwrap_or_default(),
     })?;
@@ -346,6 +348,9 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
     }
     if let Some(status) = p.status {
         agent.status = status;
+    }
+    if let Some(trust) = p.trust {
+        agent.trust = trust;
     }
     if let Some(heartbeat_interval_s) = p.heartbeat_interval_s {
         check_heartbeat(heartbeat_interval_s)?;

@@ -9,8 +9,9 @@ use rusqlite::Connection;
 use serde_json::json;
 use tokio::sync::mpsc;
 use zerohead_core::{
-    Actor, AdapterKind, Agent, AgentStatus, Company, Event, Run, RunEvent, RunId, RunOutcome,
-    RunStatus, Task, TaskId, TaskKind, TaskPriority, TaskStatus, WakeReason, WakeupStatus,
+    Actor, AdapterKind, Agent, AgentStatus, AgentTrust, Company, Event, Run, RunEvent, RunId,
+    RunOutcome, RunStatus, Task, TaskId, TaskKind, TaskPriority, TaskStatus, WakeReason,
+    WakeupStatus,
 };
 use zerohead_engine::{Engine, EngineConfig, EngineError, Published};
 use zerohead_runner::{AgentAdapter, CancelHandle, RunHandle, RunSpec, RunnerError};
@@ -187,6 +188,7 @@ impl Harness {
             reports_to: None,
             adapter: AdapterKind::ClaudeCode,
             adapter_config: json!({}),
+            trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
         };

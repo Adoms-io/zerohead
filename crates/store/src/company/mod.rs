@@ -9,8 +9,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use zerohead_core::{
-    Activity, ActivityId, Actor, AdapterKind, Agent, AgentId, AgentStatus, Project, ProjectId,
-    enum_str, now_ms,
+    Activity, ActivityId, Actor, AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, Project,
+    ProjectId, enum_str, now_ms,
 };
 
 use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
@@ -24,6 +24,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0002_pending_wakeups_index.sql"),
     include_str!("../../migrations/company/0003_agent_limits_and_heartbeat.sql"),
     include_str!("../../migrations/company/0004_run_process.sql"),
+    include_str!("../../migrations/company/0005_agent_trust.sql"),
 ];
 
 pub struct CompanyDb {
@@ -38,6 +39,7 @@ pub struct NewAgent {
     pub reports_to: Option<AgentId>,
     pub adapter: AdapterKind,
     pub adapter_config: serde_json::Value,
+    pub trust: AgentTrust,
     pub heartbeat_interval_s: Option<i64>,
     pub instructions: String,
 }
@@ -106,9 +108,9 @@ impl CompanyDb {
         let id = AgentId::new();
         let now = now_ms();
         self.conn().execute(
-            "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config,
+            "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
                  heartbeat_interval_s, instructions, created_at, updated_at, heartbeat_set_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10)",
             params![
                 id.as_str(),
                 new.name,
@@ -116,6 +118,7 @@ impl CompanyDb {
                 new.reports_to.as_ref().map(AgentId::as_str),
                 enum_str(&new.adapter),
                 new.adapter_config.to_string(),
+                enum_str(&new.trust),
                 new.heartbeat_interval_s,
                 new.instructions,
                 now,
@@ -146,9 +149,9 @@ impl CompanyDb {
     pub fn save_agent(&self, agent: &Agent) -> Result<Agent> {
         self.conn().execute(
             "UPDATE agents SET name = ?2, title = ?3, reports_to = ?4, adapter = ?5,
-                 adapter_config = ?6, status = ?7, heartbeat_interval_s = ?8, instructions = ?9,
-                 updated_at = ?10,
-                 heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?8 THEN ?10 ELSE heartbeat_set_at END
+                 adapter_config = ?6, status = ?7, trust = ?8, heartbeat_interval_s = ?9,
+                 instructions = ?10, updated_at = ?11,
+                 heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?9 THEN ?11 ELSE heartbeat_set_at END
              WHERE id = ?1",
             params![
                 agent.id.as_str(),
@@ -158,6 +161,7 @@ impl CompanyDb {
                 enum_str(&agent.adapter),
                 agent.adapter_config.to_string(),
                 enum_str(&agent.status),
+                enum_str(&agent.trust),
                 agent.heartbeat_interval_s,
                 agent.instructions,
                 now_ms(),
@@ -290,6 +294,7 @@ fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         adapter: get_enum(row, "adapter")?,
         adapter_config: get_json(row, "adapter_config")?,
         status: get_enum(row, "status")?,
+        trust: get_enum(row, "trust")?,
         heartbeat_interval_s: row.get("heartbeat_interval_s")?,
         limited_until: row.get("limited_until")?,
         instructions: row.get("instructions")?,
@@ -328,6 +333,7 @@ pub(crate) mod tests {
             reports_to: reports_to.cloned(),
             adapter: AdapterKind::ClaudeCode,
             adapter_config: json!({}),
+            trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
         }
@@ -423,15 +429,18 @@ pub(crate) mod tests {
             .create_agent(new_agent("Worker", Some(&boss.id)))
             .unwrap();
         assert_eq!(worker.status, AgentStatus::Active);
+        assert_eq!(worker.trust, AgentTrust::Trusted);
         assert_eq!(worker.reports_to.as_ref(), Some(&boss.id));
 
         worker.title = "Designer".into();
         worker.adapter_config = json!({"command": "x"});
+        worker.trust = AgentTrust::Low;
         worker.heartbeat_interval_s = Some(600);
         worker.reports_to = None;
         let saved = db.save_agent(&worker).unwrap();
         assert_eq!(saved.title, "Designer");
         assert_eq!(saved.adapter_config, json!({"command": "x"}));
+        assert_eq!(saved.trust, AgentTrust::Low);
         assert_eq!(saved.heartbeat_interval_s, Some(600));
         assert_eq!(saved.reports_to, None);
 

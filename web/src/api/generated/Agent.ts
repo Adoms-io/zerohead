@@ -2,13 +2,14 @@
 import type { AdapterKind } from "./AdapterKind";
 import type { AgentId } from "./AgentId";
 import type { AgentStatus } from "./AgentStatus";
+import type { AgentTrust } from "./AgentTrust";
 import type { JsonValue } from "./serde_json/JsonValue";
 
 export type Agent = { id: AgentId, name: string, title: string, reports_to: AgentId | null, adapter: AdapterKind, 
 /**
  * Adapter-specific settings, such as a `command` override.
  */
-adapter_config: JsonValue, status: AgentStatus, 
+adapter_config: JsonValue, status: AgentStatus, trust: AgentTrust, 
 /**
  * `null` means the agent only runs when woken.
  */

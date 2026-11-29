@@ -337,6 +337,9 @@ pub struct AgentsCreateParams {
     pub adapter: AdapterKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_config: Option<serde_json::Value>,
+    /// Defaults to `trusted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<AgentTrust>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_interval_s: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -366,6 +369,8 @@ pub struct AgentsUpdateParams {
     pub adapter_config: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<AgentStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<AgentTrust>,
     /// `null` turns the heartbeat off.
     #[serde(
         default,

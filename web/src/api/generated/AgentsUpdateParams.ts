@@ -2,6 +2,7 @@
 import type { AdapterKind } from "./AdapterKind";
 import type { AgentId } from "./AgentId";
 import type { AgentStatus } from "./AgentStatus";
+import type { AgentTrust } from "./AgentTrust";
 import type { CompanyId } from "./CompanyId";
 import type { JsonValue } from "./serde_json/JsonValue";
 
@@ -9,7 +10,7 @@ export type AgentsUpdateParams = { company_id: CompanyId, agent_id: AgentId, nam
 /**
  * `null` moves the agent to the top of the tree.
  */
-reports_to?: AgentId | null, adapter?: AdapterKind, adapter_config?: JsonValue, status?: AgentStatus, 
+reports_to?: AgentId | null, adapter?: AdapterKind, adapter_config?: JsonValue, status?: AgentStatus, trust?: AgentTrust, 
 /**
  * `null` turns the heartbeat off.
  */

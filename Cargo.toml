@@ -14,6 +14,7 @@ publish = false
 zerohead-core = { path = "crates/core" }
 zerohead-store = { path = "crates/store" }
 zerohead-runner = { path = "crates/runner" }
+zerohead-memory = { path = "crates/memory" }
 zerohead-engine = { path = "crates/engine" }
 zerohead-server = { path = "crates/server" }
 zerohead-fake-agent = { path = "crates/fake-agent" }

@@ -89,8 +89,8 @@ you stop. You are run again when someone assigns you a task or comments on one o
 mod tests {
     use super::*;
     use zerohead_core::{
-        Actor, AdapterKind, AgentId, AgentStatus, CommentId, TaskId, TaskKind, TaskPriority,
-        TaskStatus,
+        Actor, AdapterKind, AgentId, AgentStatus, AgentTrust, CommentId, TaskId, TaskKind,
+        TaskPriority, TaskStatus,
     };
 
     fn agent() -> Agent {
@@ -102,6 +102,7 @@ mod tests {
             adapter: AdapterKind::ClaudeCode,
             adapter_config: serde_json::json!({}),
             status: AgentStatus::Active,
+            trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             limited_until: None,
             instructions: "Write tests first.".into(),

@@ -574,7 +574,7 @@ fn heartbeat_due(agent: &Agent, last_run_at: Option<i64>, heartbeat_set_at: i64,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zerohead_core::AdapterKind;
+    use zerohead_core::{AdapterKind, AgentTrust};
 
     #[test]
     fn a_heartbeat_is_due_once_the_interval_has_passed() {
@@ -586,6 +586,7 @@ mod tests {
             adapter: AdapterKind::ClaudeCode,
             adapter_config: json!({}),
             status: AgentStatus::Active,
+            trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             limited_until: None,
             instructions: String::new(),

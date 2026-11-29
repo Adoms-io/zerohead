@@ -77,6 +77,15 @@ pub enum AgentStatus {
     Paused,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AgentTrust {
+    #[default]
+    Trusted,
+    Low,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -201,6 +210,7 @@ pub struct Agent {
     /// Adapter-specific settings, such as a `command` override.
     pub adapter_config: serde_json::Value,
     pub status: AgentStatus,
+    pub trust: AgentTrust,
     /// `null` means the agent only runs when woken.
     pub heartbeat_interval_s: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,6 +317,8 @@ mod tests {
             (enum_str(&AdapterKind::ClaudeCode), "claude_code"),
             (enum_str(&AdapterKind::Opencode), "opencode"),
             (enum_str(&AgentStatus::Paused), "paused"),
+            (enum_str(&AgentTrust::Trusted), "trusted"),
+            (enum_str(&AgentTrust::Low), "low"),
             (enum_str(&WakeReason::Assignment), "assignment"),
         ];
         for (actual, expected) in cases {

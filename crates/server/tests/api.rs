@@ -9,7 +9,9 @@ use common::{Client, HoldingAdapter, TestServer, get, next_run, post, post_text}
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use zerohead_core::rpc::METHODS;
-use zerohead_core::{Actor, AdapterKind, DeviceId, TaskKind, TaskPriority, TaskStatus, WakeReason};
+use zerohead_core::{
+    Actor, AdapterKind, AgentTrust, DeviceId, TaskKind, TaskPriority, TaskStatus, WakeReason,
+};
 use zerohead_server::PAIRING_CODE_LIFETIME;
 use zerohead_store::{NewAgent, NewTask, Store};
 
@@ -809,16 +811,47 @@ async fn agents_can_be_created_and_updated_and_stay_a_tree() {
     let junior = agent(&mut client, &company_id, "Junior", Some(&worker["id"])).await;
     assert_eq!(worker["reports_to"], boss["id"]);
     assert_eq!(
-        (&worker["status"], &worker["adapter_config"]),
-        (&json!("active"), &json!({}))
+        (
+            &worker["status"],
+            &worker["trust"],
+            &worker["adapter_config"]
+        ),
+        (&json!("active"), &json!("trusted"), &json!({}))
     );
     assert_eq!(worker["heartbeat_interval_s"], Value::Null);
+
+    let intern = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": company_id,
+                "name": "Intern",
+                "title": "Intern",
+                "adapter": "claude_code",
+                "trust": "low",
+            }),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(intern["trust"], "low");
+    assert_eq!(
+        client
+            .ok(
+                "agents.get",
+                json!({"company_id": company_id, "agent_id": intern["id"]}),
+            )
+            .await["agent"]["trust"],
+        "low"
+    );
 
     let listed = client
         .ok("agents.list", json!({"company_id": company_id}))
         .await["agents"]
         .clone();
-    assert_eq!(names(&listed, "name"), ["Boss", "Worker", "Junior"]);
+    assert_eq!(
+        names(&listed, "name"),
+        ["Boss", "Worker", "Junior", "Intern"]
+    );
     let by_id = json!({"company_id": company_id, "agent_id": worker["id"]});
     assert_eq!(
         client.ok("agents.get", by_id.clone()).await["agent"],
@@ -839,6 +872,7 @@ async fn agents_can_be_created_and_updated_and_stay_a_tree() {
             update(json!({
                 "title": "Designer",
                 "status": "paused",
+                "trust": "low",
                 "heartbeat_interval_s": 600,
                 "instructions": "Be kind.",
                 "adapter_config": {"model": "opus"},
@@ -847,8 +881,8 @@ async fn agents_can_be_created_and_updated_and_stay_a_tree() {
         .await["agent"]
         .clone();
     assert_eq!(
-        (&changed["title"], &changed["status"]),
-        (&json!("Designer"), &json!("paused"))
+        (&changed["title"], &changed["status"], &changed["trust"]),
+        (&json!("Designer"), &json!("paused"), &json!("low"))
     );
     assert_eq!(changed["heartbeat_interval_s"], 600);
     assert_eq!(changed["adapter_config"], json!({"model": "opus"}));
@@ -904,6 +938,7 @@ async fn agents_can_be_created_and_updated_and_stay_a_tree() {
         json!({"adapter_config": "claude"}),
         json!({"adapter": "telepathy"}),
         json!({"status": "asleep"}),
+        json!({"trust": "root"}),
     ] {
         assert_eq!(
             client.fails("agents.update", update(bad.clone())).await,
@@ -1307,6 +1342,7 @@ async fn a_starting_server_fails_the_runs_the_last_one_left_behind() {
                 reports_to: None,
                 adapter: AdapterKind::ClaudeCode,
                 adapter_config: json!({}),
+                trust: AgentTrust::Trusted,
                 heartbeat_interval_s: None,
                 instructions: String::new(),
             })

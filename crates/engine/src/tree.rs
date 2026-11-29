@@ -28,7 +28,7 @@ pub fn subtree(agents: &[Agent], root: &AgentId) -> HashSet<AgentId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zerohead_core::{AdapterKind, AgentStatus};
+    use zerohead_core::{AdapterKind, AgentStatus, AgentTrust};
 
     fn agent(id: &str, reports_to: Option<&str>) -> Agent {
         Agent {
@@ -39,6 +39,7 @@ mod tests {
             adapter: AdapterKind::ClaudeCode,
             adapter_config: serde_json::json!({}),
             status: AgentStatus::Active,
+            trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             limited_until: None,
             instructions: String::new(),

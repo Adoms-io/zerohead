@@ -1,0 +1,1 @@
+ALTER TABLE agents ADD COLUMN trust TEXT NOT NULL DEFAULT 'trusted';
