@@ -72,6 +72,8 @@ export class RecordingProxy {
   readonly requests: HttpRecord[] = [];
   readonly frames: FrameRecord[] = [];
   readonly closes: CloseRecord[] = [];
+  /** Requests the proxy itself could not forward. A healthy run has none. */
+  readonly errors: string[] = [];
   /**
    * One-shot. Called for each frame; the first time it returns bytes, those
    * bytes go on the wire instead and the hook is cleared.
@@ -84,6 +86,8 @@ export class RecordingProxy {
 
   constructor(private readonly upstreamPort: number) {
     this.server.on("upgrade", (req, socket, head) => this.upgrade(req, socket, head));
+    // A real edge keeps an idle connection far longer than Node's default 5 seconds.
+    this.server.keepAliveTimeout = 120_000;
   }
 
   async listen(): Promise<number> {
@@ -125,6 +129,8 @@ export class RecordingProxy {
       if (cookies.length > 0) res.setHeader("set-cookie", cookies);
       res.writeHead(upstream.status).end(responseBody);
     } catch (err) {
+      const cause = err instanceof Error && err.cause ? ` (${String(err.cause)})` : "";
+      this.errors.push(`${method} ${req.url}: ${String(err)}${cause}`);
       res.writeHead(502).end(String(err));
     }
   }

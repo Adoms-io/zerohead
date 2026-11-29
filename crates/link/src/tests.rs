@@ -1441,6 +1441,76 @@ async fn device_code_and_link_routes_enforce_first_poll_interval_and_auth() {
     let _ = server.await;
 }
 
+/// The service answers `slow_down` when two polls reach it less than `interval`
+/// apart (it measures from when it handled the previous one). A first poll that
+/// is slow to be handled must therefore push the next one back: the wait starts
+/// when the answer arrives, not when the request was sent.
+#[tokio::test]
+async fn device_code_poll_waits_a_full_interval_after_the_previous_answer() {
+    const INTERVAL: Duration = Duration::from_secs(1);
+    let handled: Arc<std::sync::Mutex<Vec<std::time::Instant>>> = Arc::default();
+    let seen = handled.clone();
+    let token = move || {
+        let seen = seen.clone();
+        async move {
+            let first = seen.lock().unwrap().is_empty();
+            if first {
+                // The first poll takes a while to be handled; the second does not.
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+            let now = std::time::Instant::now();
+            let previous = seen.lock().unwrap().last().copied();
+            seen.lock().unwrap().push(now);
+            match previous {
+                None => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "authorization_pending"})),
+                ),
+                // The service's rule, as in Better Auth's device authorization plugin.
+                Some(previous) if now.duration_since(previous) < INTERVAL => {
+                    (StatusCode::BAD_REQUEST, Json(json!({"error": "slow_down"})))
+                }
+                Some(_) => (
+                    StatusCode::OK,
+                    Json(json!({"access_token": "session-secret", "expires_in": 604800})),
+                ),
+            }
+        }
+    };
+    let app = Router::new()
+        .route(
+            "/api/auth/device/code",
+            post(|| async {
+                Json(json!({
+                    "device_code": "device-secret", "user_code": "CODE1234",
+                    "verification_uri": "http://127.0.0.1/device",
+                    "verification_uri_complete": "http://127.0.0.1/device?user_code=CODE1234",
+                    "expires_in": 900, "interval": 1,
+                }))
+            }),
+        )
+        .route("/api/auth/device/token", post(token));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = ConnectConfig::new(base.parse().unwrap()).unwrap();
+
+    let login = start_device_login(&cfg).await.unwrap();
+    assert_eq!(
+        poll_device_login(&cfg, &login).await.unwrap(),
+        LoginPoll::Pending
+    );
+    let second = poll_device_login(&cfg, &login).await.unwrap();
+    assert!(
+        matches!(second, LoginPoll::Approved(_)),
+        "the second poll reached the service too early: {second:?}"
+    );
+    let handled = handled.lock().unwrap().clone();
+    assert!(handled[1].duration_since(handled[0]) >= INTERVAL);
+    server.abort();
+    let _ = server.await;
+}
+
 #[tokio::test]
 async fn device_code_poll_maps_slow_down_denied_expired_and_rejects_empty_token() {
     for (mode, expected) in [

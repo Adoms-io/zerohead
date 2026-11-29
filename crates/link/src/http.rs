@@ -145,6 +145,10 @@ pub async fn poll_device_login(
         return Err(LinkError::Request);
     }
     let bytes = read_bounded_body(response, MAX_HTTP_RESPONSE_BYTES).await?;
+    // The service counts the interval from when it handled this poll, so the
+    // wait starts now, when its answer is in, not when the request was sent.
+    timing.next_poll =
+        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(timing.interval));
     if status.is_success() {
         let token: TokenResponse =
             serde_json::from_slice(&bytes).map_err(|_| LinkError::InvalidResponse)?;

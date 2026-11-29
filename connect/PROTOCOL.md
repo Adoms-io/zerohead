@@ -122,7 +122,7 @@ Allowed `client_id` values: `"zerohead-cli"`, `"zerohead-server"`.
    - Errors: `400 invalid_request` / `expired_token`, `401 unauthenticated`, `403 invalid_origin` / `access_denied` (another user claimed the code).
 
 5. **Computer polls for the token:**
-   - `POST /api/auth/device/token` (Public), waiting at least `interval` seconds between attempts.
+   - `POST /api/auth/device/token` (Public). The service answers `slow_down` when a poll reaches it less than `interval` seconds after it handled the previous one. The computer therefore waits at least `interval` seconds **after receiving the previous answer** before it sends the next poll; counting from when it sent the previous request is not enough, because that request may have been slow to arrive.
    - Request:
      ```json
      {

@@ -408,6 +408,12 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
   }
 
   diagnostics = () => [
+    "last requests seen by the proxy:",
+    ...proxy.requests.slice(-8).map((r) => {
+      const refusal = r.status >= 400 ? ` ${r.responseBody.toString().slice(0, 120)}` : "";
+      return `  ${r.from}: ${r.method} ${r.path.split("?")[0]} ${r.status}${refusal}`;
+    }),
+    ...(proxy.errors.length ? ["requests the proxy could not forward:", ...proxy.errors.map((e) => `  ${e}`)] : []),
     "last socket closes seen by the proxy:",
     ...proxy.closes.slice(-6).map((c) => `  ${c.socket} socket closed by the ${c.by}: ${c.code} ${c.reason}`),
     ...(serviceLog.trim() ? ["service log:", serviceLog.trim().slice(-2000)] : []),
@@ -501,6 +507,12 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     computerId = String(registered["computer_id"]);
     computerPublicKey = base64UrlEncode(Buffer.from(String(registered["public_key"]), "hex"));
     await computer.next("status", (event) => event["status"] === "online");
+    // The client never polls sooner than the service allows (PROTOCOL.md §3.2 step 5).
+    const polls = proxy.requests.filter((r) => r.path === "/api/auth/device/token");
+    assert(
+      polls.every((r) => !r.responseBody.includes("slow_down")),
+      "the service told the client to slow down its polling",
+    );
   });
 
   await check("the proxy attributes the computer's own requests to the computer", async () => {
