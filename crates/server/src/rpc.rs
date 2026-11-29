@@ -8,8 +8,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use zerohead_core::rpc::*;
 use zerohead_core::{
-    Actor, Agent, AgentId, AgentTrust, CompanyId, Event, MemoryProposalResolution, RpcError,
-    TaskKind, TaskPriority, TaskStatus,
+    Actor, Agent, AgentId, AgentTrust, CompanyId, DeviceId, Event, MemoryProposalResolution,
+    RpcError, TaskKind, TaskPriority, TaskStatus,
 };
 use zerohead_engine::memory::{
     author_for_user, to_core_change, to_core_page, to_core_page_info, to_core_proposal,
@@ -94,6 +94,7 @@ impl From<EngineError> for Failure {
         match error {
             EngineError::Invalid(message) => Self(RpcError::invalid(message)),
             EngineError::Conflict(message) => Self(RpcError::conflict(message)),
+            EngineError::BudgetExceeded(message) => Self(RpcError::budget_exceeded(message)),
             EngineError::Store(error) => error.into(),
             EngineError::Memory(error) => error.into(),
             other => {
@@ -104,7 +105,7 @@ impl From<EngineError> for Failure {
     }
 }
 
-type Outcome<T> = Result<T, Failure>;
+pub(crate) type Outcome<T> = Result<T, Failure>;
 
 /// Reads a method's params.
 pub(crate) fn params<P: DeserializeOwned>(raw: Value) -> Outcome<P> {
@@ -124,7 +125,12 @@ fn call<P: DeserializeOwned, R: Serialize>(
     result(method(params(raw)?)?)
 }
 
-pub(crate) fn dispatch(state: &AppState, method: &str, raw: Value) -> Outcome<Value> {
+pub(crate) fn dispatch(
+    state: &AppState,
+    device: &DeviceId,
+    method: &str,
+    raw: Value,
+) -> Outcome<Value> {
     match method {
         "devices.list" => call(raw, |_: Empty| devices_list(state)),
         "devices.revoke" => call(raw, |p| devices_revoke(state, p)),
@@ -162,6 +168,18 @@ pub(crate) fn dispatch(state: &AppState, method: &str, raw: Value) -> Outcome<Va
         "memory.proposals" => call(raw, |p| memory_proposals(state, p)),
         "memory.approve" => call(raw, |p| memory_approve(state, p)),
         "memory.reject" => call(raw, |p| memory_reject(state, p)),
+        "costs.summary" => call(raw, |p| crate::governance::costs_summary(state, p)),
+        "budgets.list" => call(raw, |p| crate::governance::budgets_list(state, p)),
+        "budgets.set" => call(raw, |p| crate::governance::budgets_set(state, p)),
+        "budgets.delete" => call(raw, |p| crate::governance::budgets_delete(state, p)),
+        "usage.windows" => call(raw, |_: Empty| crate::governance::usage_windows(state)),
+        "approvals.list" => call(raw, |p| crate::governance::approvals_list(state, p)),
+        "approvals.get" => call(raw, |p| crate::governance::approvals_get(state, p)),
+        "approvals.decide" => call(raw, |p| crate::governance::approvals_decide(state, p)),
+        "push.public_key" => call(raw, |_: Empty| crate::push::public_key(state)),
+        "push.subscribe" => call(raw, |p| crate::push::subscribe(state, device, p)),
+        "push.unsubscribe" => call(raw, |p| crate::push::unsubscribe(state, device, p)),
+        "push.test" => call(raw, |_: Empty| crate::push::test(state, device)),
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -176,7 +194,7 @@ fn required(text: &str, what: &str) -> Outcome<String> {
 }
 
 /// How many rows a list returns: 50 unless asked, never more than 500.
-fn limit(requested: Option<u32>) -> u32 {
+pub(crate) fn limit(requested: Option<u32>) -> u32 {
     requested.unwrap_or(50).clamp(1, 500)
 }
 

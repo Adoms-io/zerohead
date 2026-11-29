@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::governance::{Approval, BudgetIncident};
 use crate::ids::*;
 use crate::model::*;
 use crate::run_event::RunLogEntry;
@@ -45,6 +46,21 @@ pub enum Event {
         proposal_id: String,
         resolution: MemoryProposalResolution,
     },
+    #[serde(rename = "budget.incident")]
+    BudgetIncident { incident: BudgetIncident },
+    #[serde(rename = "usage.limited")]
+    UsageLimited {
+        adapter: AdapterKind,
+        label: String,
+        used_pct: f32,
+        resets_at: Option<i64>,
+    },
+    #[serde(rename = "usage.cleared")]
+    UsageCleared { adapter: AdapterKind },
+    #[serde(rename = "approval.requested")]
+    ApprovalRequested { approval: Approval },
+    #[serde(rename = "approval.decided")]
+    ApprovalDecided { approval: Approval },
 }
 
 impl Event {

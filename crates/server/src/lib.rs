@@ -1,14 +1,20 @@
 //! The zerohead server: the client protocol over a WebSocket at `/ws`, pairing and health over
 //! plain HTTP, the agent tool endpoint at `/mcp`, and the web app at everything else.
 
+mod governance;
 mod http;
 mod mcp;
+mod push;
 mod rpc;
 mod ws;
 
+pub use push::{PushMessage, PushTransport};
+
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
@@ -43,6 +49,9 @@ pub struct Config {
     pub allowed_hosts: Vec<String>,
     /// Scheduler settings. `mcp_url` is filled in by the server.
     pub engine: EngineConfig,
+    /// Where push messages go. `None` uses the built-in HTTPS sender, which runs only when a
+    /// subscription exists.
+    pub push: Option<Arc<dyn PushTransport>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -70,6 +79,9 @@ pub(crate) struct AppState {
     pub port: u16,
     pub unauthenticated_sockets: Arc<AtomicUsize>,
     pub pairing_failures: Arc<Mutex<PairingFailures>>,
+    pub push: Arc<dyn PushTransport>,
+    /// Last usage-limit push per adapter, so one transition notifies once.
+    pub usage_notices: Arc<StdMutex<HashMap<String, String>>>,
 }
 
 pub(crate) struct PairingFailures {
@@ -133,13 +145,20 @@ impl Server {
         };
         let engine = Engine::new(store.clone(), engine_config);
         engine.recover()?;
+        let events = engine.subscribe();
         engine.start();
+        let push = config
+            .push
+            .clone()
+            .unwrap_or_else(|| Arc::new(push::UreqPush) as Arc<dyn PushTransport>);
 
         let state = AppState {
             store,
             engine,
             revoked: broadcast::channel(16).0,
             shutdown: CancellationToken::new(),
+            push,
+            usage_notices: Arc::new(StdMutex::new(HashMap::new())),
             allowed_hosts: Arc::new(
                 config
                     .allowed_hosts
@@ -152,6 +171,8 @@ impl Server {
             unauthenticated_sockets: Arc::new(AtomicUsize::new(0)),
             pairing_failures: Arc::new(Mutex::new(PairingFailures::new())),
         };
+        let push_state = state.clone();
+        tokio::spawn(async move { push::listen(push_state, events).await });
         let app = router(state.clone(), &config.web_dir);
         let stop = state.shutdown.clone();
         let serving = tokio::spawn(async move {

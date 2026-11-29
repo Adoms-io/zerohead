@@ -10,6 +10,12 @@
 //!   `--mcp-config`. Codex reads the URL from `-c mcp_servers.zerohead.url=…` and the bearer
 //!   token from the environment variable named by
 //!   `-c mcp_servers.zerohead.bearer_token_env_var=…`.
+//! - `spend`: succeed and report a priced `Usage`. The Claude result line includes
+//!   `total_cost_usd` taken from `ZEROHEAD_FAKE_COST_USD` (default `1.00`) as raw decimal text.
+//!   Codex streams have no price field, so that path reports unpriced usage.
+//! - `ask_approval`: call `approval_request` for the task named in the prompt (`Task ID: <id>`),
+//!   kind `plan`, title from `ZEROHEAD_FAKE_APPROVAL_TITLE` (default `Approve this task`), then
+//!   end.
 //! - `fail`: exit with code 1.
 //! - `hang`: start a child process and run until killed. The child holds a TCP port open, so a
 //!   test can see whether the whole process tree died.
@@ -66,6 +72,8 @@ fn main() -> ExitCode {
         "text_only" => text_only(format, &prompt),
         "complete_task" => complete_task(format, &args, &prompt),
         "write_memory" => write_memory(format, &args, &prompt),
+        "spend" => spend(format),
+        "ask_approval" => ask_approval(format, &args, &prompt),
         "fail" => fail(format),
         "hang" => hang(format),
         "no_turn" => no_turn(format),
@@ -262,6 +270,112 @@ fn try_write_memory(format: Format, args: &[String], prompt: &str) -> Result<(),
         json!({"task_id": task_id, "status": "done"}),
     )?;
     Ok(())
+}
+
+fn spend(format: Format) -> ExitCode {
+    let cost = std::env::var("ZEROHEAD_FAKE_COST_USD").unwrap_or_else(|_| "1.00".into());
+    let cost = if cost.trim().is_empty() {
+        "1.00".to_owned()
+    } else {
+        cost
+    };
+    match format {
+        Format::Claude => {
+            claude_noise();
+            init();
+            say("Reporting spend.");
+            // Decimal text, not a float: the runner converts this exact spelling to e7.
+            raw_line(&format!(
+                r#"{{"type":"result","subtype":"success","is_error":false,"result":"spent","total_cost_usd":{cost},"usage":{{"input_tokens":10,"output_tokens":5}}}}"#
+            ));
+        }
+        Format::Codex => {
+            thread_started();
+            turn_started();
+            agent_message("Reporting spend.");
+            turn_completed();
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn ask_approval(format: Format, args: &[String], prompt: &str) -> ExitCode {
+    match format {
+        Format::Claude => {
+            claude_noise();
+            init();
+        }
+        Format::Codex => {
+            thread_started();
+            turn_started();
+        }
+    }
+    match try_ask_approval(format, args, prompt) {
+        Ok(()) => {
+            match format {
+                Format::Claude => result(false, "Approval requested."),
+                Format::Codex => {
+                    agent_message("Approval requested.");
+                    turn_completed();
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            match format {
+                Format::Claude => result(true, &error),
+                Format::Codex => emit(json!({"type": "error", "message": error})),
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn try_ask_approval(format: Format, args: &[String], prompt: &str) -> Result<(), String> {
+    let task_id = task_id_from_prompt(prompt)?;
+    let title = std::env::var("ZEROHEAD_FAKE_APPROVAL_TITLE")
+        .ok()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| "Approve this task".to_owned());
+    let mcp = mcp_from(format, args)?;
+    mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "zerohead-fake-agent", "version": env!("CARGO_PKG_VERSION")}
+        }),
+    )?;
+    mcp.notify("notifications/initialized")?;
+    speak(format, "I will ask the owner to approve this task.");
+    mcp.tool(
+        format,
+        "approval_request",
+        json!({
+            "title": title,
+            "details": format!("The fake agent is asking the owner to approve task {task_id}."),
+            "kind": "plan",
+        }),
+    )?;
+    Ok(())
+}
+
+fn task_id_from_prompt(prompt: &str) -> Result<&str, String> {
+    prompt
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Task ID: "))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "the prompt names no task (`Task ID: <id>`)".into())
+}
+
+fn mcp_from(format: Format, args: &[String]) -> Result<Mcp, String> {
+    match format {
+        Format::Claude => {
+            Mcp::from_config(value_of(args, "--mcp-config").ok_or("no --mcp-config argument")?)
+        }
+        Format::Codex => Mcp::from_codex_args(args),
+    }
 }
 
 fn fail(format: Format) -> ExitCode {

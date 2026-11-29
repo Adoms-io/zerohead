@@ -142,6 +142,8 @@ blockers cannot be set to done.
 - memory_list: list memory pages, optionally in one folder.
 - memory_read: read a memory page by path.
 - memory_write: create or update a memory page under decisions/, skills/ or knowledge/.
+- approval_request: ask the owner to approve something before you continue. This blocks your \
+current task. Stop and wait after you call it; you are run again when they decide.
 
 Using company memory:
 - Search memory before starting work.
@@ -174,6 +176,9 @@ mod tests {
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             limited_until: None,
+            budget_blocked: false,
+            usage_limited_until: None,
+            hold_reason: None,
             instructions: "Write tests first.".into(),
             created_at: 0,
             updated_at: 0,

@@ -113,6 +113,29 @@ impl Engine {
     }
 
     fn plan(&self, now: i64) -> Result<Vec<Planned>> {
+        if self.budget_faulted() {
+            tracing::error!("budget check failed closed; no runs will start until restart");
+            return Ok(vec![]);
+        }
+        if self.usage_faulted() {
+            tracing::warn!("subscription usage was unreadable on an earlier tick; checking again");
+        }
+        let transitions = match self.sync_usage_limits(now) {
+            Ok(transitions) => {
+                self.clear_usage_fault();
+                transitions
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not read subscription usage; no runs will start");
+                self.set_usage_fault();
+                return Ok(vec![]);
+            }
+        };
+        if let Err(error) = self.publish_usage_transitions(&transitions) {
+            tracing::error!(%error, "could not publish a usage limit; no runs will start");
+            self.set_usage_fault();
+            return Ok(vec![]);
+        }
         let active = lock(&self.inner.active).len();
         let mut free = self.inner.config.max_runs.saturating_sub(active);
         let mut planned = Vec::new();
@@ -178,6 +201,17 @@ impl Engine {
             {
                 db.add_wakeup(&agent.id, None, WakeReason::Schedule)?;
             }
+            let agent = match self.apply_holds(company_id, db, &agent, now) {
+                Ok(agent) => agent,
+                Err(error) => {
+                    tracing::error!(
+                        company = %company_id,
+                        %error,
+                        "could not check budgets; no runs will start for this company"
+                    );
+                    return Ok(());
+                }
+            };
             agents.insert(agent.id.clone(), agent);
         }
 
@@ -223,6 +257,15 @@ impl Engine {
             if agent.limited_until.is_some_and(|until| now < until) {
                 continue;
             }
+            if agent.budget_blocked {
+                if let Err(error) = self.note_budget_blocks(company_id, db, &agent, now) {
+                    tracing::error!(%error, agent = %agent.id, "could not record a budget block");
+                }
+                continue;
+            }
+            if agent.usage_limited_until.is_some_and(|until| now < until) {
+                continue;
+            }
             // Checks the task out. `None` means another run still holds it: try again later.
             let Some(run) = db.claim_wakeup(&wakeup)? else {
                 continue;
@@ -235,12 +278,28 @@ impl Engine {
                 task_id: wakeup.task_id,
             };
             match self.brief(company_id, db, &agent, task) {
-                Ok((prompt, cwd)) => planned.push(Planned {
-                    context,
-                    agent,
-                    prompt,
-                    cwd,
-                }),
+                Ok((mut prompt, cwd)) => {
+                    if cwd.is_ok() {
+                        match self.approval_notes(
+                            db,
+                            &agent.id,
+                            context.task_id.as_ref(),
+                            &context.run_id,
+                        ) {
+                            Ok(notes) => prompt.push_str(&notes),
+                            Err(error) => {
+                                self.finish(&context, db, failed(error.to_string()))?;
+                                continue;
+                            }
+                        }
+                    }
+                    planned.push(Planned {
+                        context,
+                        agent,
+                        prompt,
+                        cwd,
+                    });
+                }
                 // The run is already claimed, so it must not be left queued.
                 Err(error) => self.finish(&context, db, failed(error.to_string()))?,
             }
@@ -451,12 +510,70 @@ impl Engine {
                     input_tokens,
                     output_tokens,
                     cost_e7,
-                } => db.set_run_usage(
-                    &context.run_id,
-                    *input_tokens as i64,
-                    *output_tokens as i64,
-                    *cost_e7,
-                )?,
+                } => {
+                    db.set_run_usage(
+                        &context.run_id,
+                        *input_tokens as i64,
+                        *output_tokens as i64,
+                        *cost_e7,
+                    )?;
+                    if let Err(error) = self.note_usage(
+                        company_id,
+                        db,
+                        &context.agent_id,
+                        &context.run_id,
+                        crate::budgets::UsageReport {
+                            input_tokens: *input_tokens,
+                            output_tokens: *output_tokens,
+                            cost_e7: *cost_e7,
+                        },
+                    ) {
+                        tracing::error!(
+                            run = %context.run_id,
+                            %error,
+                            "could not record usage; blocking further runs"
+                        );
+                        if let Err(block_error) =
+                            self.fail_closed_budget(company_id, db, &context.agent_id)
+                        {
+                            tracing::error!(
+                                %block_error,
+                                "could not mark the agent budget-blocked"
+                            );
+                            self.set_budget_fault();
+                        }
+                    }
+                }
+                RunEvent::UsageWindow {
+                    label,
+                    used_pct,
+                    resets_at,
+                } => match db.get_agent(&context.agent_id) {
+                    Ok(agent) => {
+                        if let Err(error) =
+                            self.observe_usage(agent.adapter, label, *used_pct, *resets_at)
+                        {
+                            tracing::error!(
+                                run = %context.run_id,
+                                %error,
+                                "could not store a usage window"
+                            );
+                            if let Err(error) =
+                                self.observe_usage(agent.adapter, "unreadable", 100.0, None)
+                            {
+                                tracing::error!(
+                                    %error,
+                                    "could not record an unreadable usage window"
+                                );
+                                self.set_usage_fault();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "could not load the agent for a usage window");
+                        self.set_usage_fault();
+                    }
+                },
                 RunEvent::Finished {
                     outcome,
                     exit_code,
@@ -591,6 +708,9 @@ mod tests {
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             limited_until: None,
+            budget_blocked: false,
+            usage_limited_until: None,
+            hold_reason: None,
             instructions: String::new(),
             created_at: 1_000_000,
             updated_at: 1_000_000,
