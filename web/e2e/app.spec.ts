@@ -9,11 +9,12 @@ import {
 } from "./server";
 
 const LOCAL_SCREENSHOT_DIR = path.join(WEB_DIR, "e2e", "screenshots");
-const SHARED_SCREENSHOT_DIR =
-  "/home/jawad/projects/zerohead/.superpowers/sdd/first-build/screenshots";
+// Optional second folder every screenshot is also copied to.
+const SHARED_SCREENSHOT_DIR = process.env.ZEROHEAD_E2E_SCREENSHOT_COPY_DIR;
 
 function ensureScreenshotDirs(): void {
   fs.mkdirSync(LOCAL_SCREENSHOT_DIR, { recursive: true });
+  if (!SHARED_SCREENSHOT_DIR) return;
   try {
     fs.mkdirSync(SHARED_SCREENSHOT_DIR, { recursive: true });
   } catch {
@@ -25,7 +26,7 @@ async function saveScreenshot(page: Page, filename: string): Promise<void> {
   const localPath = path.join(LOCAL_SCREENSHOT_DIR, filename);
   await page.screenshot({ path: localPath, fullPage: true, animations: "disabled" });
   try {
-    if (fs.existsSync(SHARED_SCREENSHOT_DIR)) {
+    if (SHARED_SCREENSHOT_DIR && fs.existsSync(SHARED_SCREENSHOT_DIR)) {
       fs.copyFileSync(localPath, path.join(SHARED_SCREENSHOT_DIR, filename));
     }
   } catch {
