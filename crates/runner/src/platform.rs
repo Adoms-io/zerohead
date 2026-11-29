@@ -384,6 +384,8 @@ fn linux_snapshot() -> io::Result<Vec<Proc>> {
 
 /// `pid (comm) state ppid ... starttime`. `comm` can itself contain spaces and parentheses, so
 /// the split is the last `)`. `starttime` is field 22, which is index 19 of what follows.
+// Only Linux reads `/proc`; the test of the parsing itself runs everywhere.
+#[cfg(any(target_os = "linux", test))]
 fn parse_stat(stat: &str) -> io::Result<(u128, u32)> {
     let rest = stat
         .rsplit_once(')')
