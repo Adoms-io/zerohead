@@ -338,20 +338,42 @@ async fn read_bounded_body(
 }
 
 /// The start of a non-2xx body, safe to store. It reads a little past the cap so that a secret
-/// that starts inside the cap is whole when it is replaced. The whole text is redacted first and
-/// cut second, and a fragment of a secret left at the cut is removed.
+/// that starts inside the cap is whole when it is replaced. See [`snippet_text`] for the rest.
 async fn error_snippet(response: &mut reqwest::Response, secrets: &[String]) -> String {
     let longest = secrets.iter().map(String::len).max().unwrap_or(0);
     let limit = ERROR_SNIPPET_CAP + longest;
     let mut bytes = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
-        let take = chunk.len().min(limit - bytes.len());
-        bytes.extend_from_slice(&chunk[..take]);
-        if bytes.len() >= limit {
-            break;
+    let mut cut = false;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(limit - bytes.len());
+                bytes.extend_from_slice(&chunk[..take]);
+                if bytes.len() >= limit {
+                    cut = true;
+                    break;
+                }
+            }
+            Ok(None) => break,
+            // A broken connection ends the body early too, possibly inside a secret.
+            Err(_) => {
+                cut = true;
+                break;
+            }
         }
     }
-    let mut text = redact(&String::from_utf8_lossy(&bytes), secrets);
+    snippet_text(&bytes, cut, secrets)
+}
+
+/// Turns the bytes read from an error body into the text that is stored. Every cut is followed
+/// by the removal of a partial secret at the cut, whatever the length is afterwards: `cut` says
+/// the read stopped early (before redaction), and the cap cuts after redaction.
+fn snippet_text(bytes: &[u8], cut: bool, secrets: &[String]) -> String {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    if cut {
+        strip_partial_secret(&mut text, secrets);
+    }
+    let mut text = redact(&text, secrets);
     if text.len() > ERROR_SNIPPET_CAP {
         truncate_to(&mut text, ERROR_SNIPPET_CAP);
         strip_partial_secret(&mut text, secrets);
@@ -455,6 +477,24 @@ mod tests {
         for raw in withheld {
             let url = Url::parse(raw).unwrap();
             assert!(!may_send_token(&url), "must withhold token for {raw}");
+        }
+    }
+
+    #[test]
+    fn a_cut_read_never_keeps_part_of_a_secret_whatever_redaction_leaves() {
+        for secret in [
+            "sekret-mcp-token-9f3c".to_owned(),
+            "7f3a9c1e5b2d48a0".repeat(4),
+            "Bearer top-secret-api-key-9f3c".to_owned(),
+        ] {
+            let secrets = [secret.clone()];
+            // Whole copies shrink the text well under the cap; the last copy is cut mid-way.
+            let body = format!("{secret} x {secret} x {}", &secret[..secret.len() - 3]);
+            let text = snippet_text(body.as_bytes(), true, &secrets);
+            assert_eq!(text, "[redacted] x [redacted] x ");
+            // Not cut: a text that merely ends like the start of a secret is left alone.
+            let text = snippet_text(body.as_bytes(), false, &secrets);
+            assert!(text.ends_with(&secret[..secret.len() - 3]), "{text}");
         }
     }
 

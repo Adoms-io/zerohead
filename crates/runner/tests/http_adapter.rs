@@ -23,6 +23,8 @@ use zerohead_runner::{
 const PATIENCE: Duration = Duration::from_secs(30);
 const MCP_TOKEN: &str = "sekret-mcp-token-9f3c";
 const HEADER_SECRET: &str = "Bearer top-secret-api-key-9f3c";
+/// The shape of a real per-run token: 64 hex characters.
+const LONG_TOKEN: &str = "7f3a9c1e5b2d48a07f3a9c1e5b2d48a07f3a9c1e5b2d48a07f3a9c1e5b2d48a0";
 
 #[derive(Default)]
 struct ServerState {
@@ -52,6 +54,7 @@ impl TestHttpServer {
             .route("/redirect-target", any(redirect_target))
             .route("/oversized", post(oversized))
             .route("/error-long", post(error_long))
+            .route("/error-read-cut/{kind}", post(error_read_cut))
             .route("/slow", post(slow))
             .with_state(Arc::clone(&state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -161,6 +164,32 @@ async fn error_long() -> impl IntoResponse {
     )
 }
 
+/// The secret a read-cut error body is made of, and the longest secret of the run that uses it.
+fn read_cut_secret(kind: &str) -> (&'static str, usize) {
+    match kind {
+        "token" => (MCP_TOKEN, HEADER_SECRET.len()),
+        "long" => (LONG_TOKEN, LONG_TOKEN.len()),
+        _ => (HEADER_SECRET, HEADER_SECRET.len()),
+    }
+}
+
+/// An error body full of whole copies of a secret, with one more copy that starts 8 bytes before
+/// the point where the adapter stops reading. Redaction shrinks the rest far under the 4 KiB cap,
+/// so only a strip at the read cut can remove the fragment of the last copy.
+async fn error_read_cut(Path(kind): Path<String>) -> impl IntoResponse {
+    let (secret, longest) = read_cut_secret(&kind);
+    let limit = 4096 + longest;
+    let mut body = String::new();
+    while body.len() + secret.len() + 10 <= limit - 8 {
+        body.push_str(secret);
+        body.push_str(&"a".repeat(10));
+    }
+    body.push_str(&"a".repeat(limit - 8 - body.len()));
+    body.push_str(secret);
+    body.push_str(&"a".repeat(1000));
+    (StatusCode::INTERNAL_SERVER_ERROR, body)
+}
+
 async fn oversized() -> impl IntoResponse {
     let big = "a".repeat(MAX_RESPONSE_BYTES + 64);
     (StatusCode::OK, big)
@@ -173,6 +202,10 @@ async fn slow(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
 }
 
 fn spec(url: String, timeout: Duration) -> RunSpec {
+    spec_with_token(url, timeout, MCP_TOKEN)
+}
+
+fn spec_with_token(url: String, timeout: Duration, token: &str) -> RunSpec {
     RunSpec {
         run_id: "run-http-1".into(),
         agent_id: "agent-7".into(),
@@ -189,7 +222,7 @@ fn spec(url: String, timeout: Duration) -> RunSpec {
         system_append: Some("Be concise.".into()),
         mcp: Some(McpEndpoint {
             url: "http://127.0.0.1:4747/mcp".into(),
-            token: MCP_TOKEN.into(),
+            token: token.into(),
         }),
         env: Vec::new(),
         resume_session: None,
@@ -422,6 +455,44 @@ async fn an_error_snippet_cut_inside_a_secret_keeps_no_part_of_it() {
         assert!(!error.contains(&MCP_TOKEN[..len]), "{}", &MCP_TOKEN[..len]);
     }
     assert!(error.len() <= "HTTP 500: ".len() + 4096);
+}
+
+#[tokio::test]
+async fn a_secret_cut_by_the_read_limit_keeps_no_part_of_it_even_when_redaction_shrinks_the_text() {
+    let server = TestHttpServer::start().await;
+    // The run's secrets are its MCP token and its header value. Each is tried as the cut one.
+    for (kind, token, secret) in [
+        ("token", MCP_TOKEN, MCP_TOKEN),
+        ("long", LONG_TOKEN, LONG_TOKEN),
+        ("header", MCP_TOKEN, HEADER_SECRET),
+    ] {
+        let url = server.url(&format!("/error-read-cut/{kind}"));
+        let events = all_events(start(spec_with_token(url, PATIENCE, token)).await).await;
+        let Some(RunEvent::Finished {
+            outcome: RunOutcome::Failed,
+            error: Some(error),
+            ..
+        }) = events.last()
+        else {
+            panic!("{kind}: {events:?}");
+        };
+        assert!(
+            error.contains("[redacted]"),
+            "{kind}: the copies are replaced"
+        );
+        assert!(
+            error.len() < 4096,
+            "{kind}: redaction must shrink it ({})",
+            error.len()
+        );
+        for len in 3..=secret.len() {
+            assert!(
+                !error.contains(&secret[..len]),
+                "{kind}: {}",
+                &secret[..len]
+            );
+        }
+    }
 }
 
 #[tokio::test]
