@@ -415,6 +415,16 @@ mod tests {
     }
 
     #[test]
+    fn a_credential_that_tidying_would_change_is_removed_first() {
+        // Tidying drops the invisible character, so after it this text no longer matches.
+        let r = redactor(&["ab\u{200B}cdefghij"]);
+        for shape in [Shape::Line, Shape::Text] {
+            let shown = r.show("x ab\u{200B}cdefghij y", shape, 1000);
+            assert_eq!(shown.text, "x [redacted] y");
+        }
+    }
+
+    #[test]
     fn the_forms_a_whole_credential_travels_in_are_found_too() {
         let r = redactor(&["Key With  Spaces/9999+="]);
         for form in [
@@ -433,6 +443,24 @@ mod tests {
             assert_eq!(r.text(&format!("a {form} b")), "a [redacted] b", "{form}");
             assert!(r.finds(form), "{form}");
         }
+        // A credential whose JSON form and whose base64 forms all differ from each other.
+        let odd = ">>>>>>>?????>>>>?\"\\a";
+        assert_ne!(STANDARD.encode(odd), URL_SAFE.encode(odd));
+        assert_ne!(STANDARD.encode(odd), STANDARD_NO_PAD.encode(odd));
+        let r = redactor(&[odd]);
+        for form in [
+            serde_json::to_string(odd)
+                .unwrap()
+                .trim_matches('"')
+                .to_owned(),
+            STANDARD.encode(odd),
+            STANDARD_NO_PAD.encode(odd),
+            URL_SAFE.encode(odd),
+            URL_SAFE_NO_PAD.encode(odd),
+        ] {
+            assert_eq!(r.text(&format!("a {form} b")), "a [redacted] b", "{form}");
+        }
+        let r = redactor(&["Key With  Spaces/9999+="]);
         // Still only whole credentials.
         assert_eq!(r.text("Key With  Spaces"), "Key With  Spaces");
         assert!(!r.finds("Key With  Spaces/9999+"));
