@@ -1,0 +1,49 @@
+{
+  "description": "A session whose handshake and device->computer frames were produced by the device library (connect/device/session.ts). The ephemeral seed is recorded so the library reproduces them exactly; crates/link opens them and seals the same computer->device frames.",
+  "protocol_version": 1,
+  "computer_id": "01950000-0000-7000-8000-000000000002",
+  "computer_ikm_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "computer_private_key_hex": "c4a9b2ed5595907ca64a481ea78cf93a047ef7153f7d70121b2552b9b6f07cee",
+  "computer_public_key_hex": "04cfb264d85c7eb276cf60773c461d722e25b64bf345d077c1a8b10c05b8decb45b7ad849cce5e9660102f3f368afd22fe797caf6c3a9cbcbe7657b27bbcddfdb1",
+  "device_ikm_hex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+  "device_private_key_hex": "3f7851fb94c9cc4cadb85ce58cb875b98508d138eb89510f3097db9a80641444",
+  "device_public_key_hex": "04c1c2f5142333a5af857db225369758c149e7c63a803a9d85abac5b39f49b178e733304398af98a6da5ba2b1813ea73f9d2bd165fba4c4374ed0caa934f97e544",
+  "device_public_key_sha256_base64url": "qkf-d3TJuvOyuDBSzkboebxSaigx4r6WQW4i0KmpDTk",
+  "ephemeral_ikm_hex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f",
+  "access_pass": "device-vector.access-pass.placeholder",
+  "handshake_plaintext_utf8": "{\"access_pass\":\"device-vector.access-pass.placeholder\"}",
+  "handshake_wire_frame_hex": "01045864aa8afdd60e38f39ec9a28d9719c273654690310c5c268bc70adecad75975d2a3cfff4abb3f373a0c725ba9bc936a5b1936074c13c9089d130fa79672a55704c1c2f5142333a5af857db225369758c149e7c63a803a9d85abac5b39f49b178e733304398af98a6da5ba2b1813ea73f9d2bd165fba4c4374ed0caa934f97e544142145769cb06b61584636ae9b555d0cc20896009d3b990e7714710a34c43abda5df3a38c080c2abb80a7144012140750e9ca41eb971ffbbe63dce7cbd930e86308924be64157e",
+  "exporter": {
+    "c2d_key_hex": "f1e847cd48927773612213dc41cc3a93982be4737a0170318004308e6e1c2578",
+    "c2d_base_nonce_hex": "abd2c08b85e7814ffff12cf3"
+  },
+  "device_to_computer_messages": [
+    {
+      "seq": 1,
+      "plaintext_utf8": "{\"id\":\"1\",\"method\":\"ping\",\"params\":{}}",
+      "wire_frame_hex": "000000000000000184f4c79d6c7c14984e4766902289436f2e5bb5a20fd4586642b1c91474e89dfce04ce7fc3af7f959528607c800ce42d7cfec4d8cdedc"
+    },
+    {
+      "seq": 2,
+      "plaintext_utf8": "{\"id\":\"2\",\"method\":\"echo\",\"params\":{\"text\":\"héllo ✓\"}}",
+      "wire_frame_hex": "000000000000000250020e176248ae26ef4b5f6068c2ef44491a2c3bd2a031e77b46cca349a38da2ab64023783b28de60a4bc8eba0348f9c6b87f3e8ebf519c6151a078e4412342d6f5de480912e06c1cf"
+    }
+  ],
+  "computer_to_device_messages": [
+    {
+      "seq": 0,
+      "plaintext_utf8": "{\"id\":\"1\",\"ok\":true,\"result\":\"pong\"}",
+      "wire_frame_hex": "00000000000000000b3d70962485a2d0f6ba4d9f4e1dd853a084c0cf3ca312ed73767e96c3f205b33c15dcaf643e925fe9c28a1ec3e47fd376ad9a84"
+    },
+    {
+      "seq": 1,
+      "plaintext_utf8": "{\"event\":\"notice\",\"text\":\"unsolicited\"}",
+      "wire_frame_hex": "00000000000000010dcc8b84695043e16e5ec2562589572647692a276fd39dfaef8cb9ba410a60febaf839157b9b15be9e9389a5981cc4ecc0bac80af2dad8"
+    },
+    {
+      "seq": 2,
+      "plaintext_utf8": "{\"id\":\"2\",\"ok\":true,\"result\":{\"text\":\"héllo ✓\"}}",
+      "wire_frame_hex": "00000000000000023bd440fad5c6bc7b22f7945136ad4bfac7c3d51aa3656072126903f63f2e8afd1c17d8508ddf3684e51a134c4efb4d9e09ad6687a73b29eca942b848ffd05b8e530707"
+    }
+  ]
+}
