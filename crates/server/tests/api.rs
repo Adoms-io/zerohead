@@ -539,6 +539,7 @@ async fn every_method_in_the_design_is_implemented() {
             "devices.list"
                 | "companies.list"
                 | "usage.windows"
+                | "connectors.presets"
                 | "push.public_key"
                 | "push.unsubscribe"
         );
@@ -564,7 +565,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 54);
+    assert_eq!(METHODS.len(), 66);
     server.stop().await;
 }
 

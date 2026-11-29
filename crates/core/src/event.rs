@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::connectors::{Connector, ConnectorCall, ConnectorGrant};
 use crate::governance::{Approval, BudgetIncident, SpendFault};
 use crate::ids::*;
 use crate::model::*;
@@ -65,6 +66,21 @@ pub enum Event {
     ApprovalRequested { approval: Approval },
     #[serde(rename = "approval.decided")]
     ApprovalDecided { approval: Approval },
+    #[serde(rename = "connector.created")]
+    ConnectorCreated { connector: Connector },
+    #[serde(rename = "connector.updated")]
+    ConnectorUpdated { connector: Connector },
+    #[serde(rename = "connector.deleted")]
+    ConnectorDeleted { connector_id: ConnectorId },
+    #[serde(rename = "connector.granted")]
+    ConnectorGranted { grant: ConnectorGrant },
+    #[serde(rename = "connector.revoked")]
+    ConnectorRevoked {
+        connector_id: ConnectorId,
+        agent_id: AgentId,
+    },
+    #[serde(rename = "connector.call")]
+    ConnectorCall { call: ConnectorCall },
 }
 
 impl Event {

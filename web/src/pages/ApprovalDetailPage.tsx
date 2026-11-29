@@ -19,6 +19,7 @@ import {
 import { useApi } from "../api/provider";
 import type { Actor, ApprovalDecision } from "../api/types";
 import { useUnsavedGuard } from "../components/UnsavedGuard";
+import { ExternalActionCard } from "../components/connectors/ExternalActionCard";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
 import {
   Button,
@@ -216,17 +217,21 @@ function ApprovalDetailView({ approvalId }: { approvalId: string | undefined }) 
           Asked {formatTimestamp(approval.created_at)}
         </p>
 
-        <div className="border-t border-[var(--border)] pt-3">
-          <h2 className="mb-1 text-xs font-semibold tracking-wide text-[var(--text-muted)] uppercase">
-            Details written by the agent
-          </h2>
-          {approval.details.trim() ? (
-            <SafeMarkdown content={approval.details} />
-          ) : (
-            <p className="text-sm text-[var(--text-muted)]">The agent gave no details.</p>
-          )}
-        </div>
+        {approval.external ? null : (
+          <div className="border-t border-[var(--border)] pt-3">
+            <h2 className="mb-1 text-xs font-semibold tracking-wide text-[var(--text-muted)] uppercase">
+              Details written by the agent
+            </h2>
+            {approval.details.trim() ? (
+              <SafeMarkdown content={approval.details} />
+            ) : (
+              <p className="text-sm text-[var(--text-muted)]">The agent gave no details.</p>
+            )}
+          </div>
+        )}
       </Card>
+
+      {approval.external ? <ExternalActionCard approval={approval} /> : null}
 
       {approval.status === "pending" ? (
         <Card className="space-y-3 p-4">

@@ -4,6 +4,7 @@
 //! TypeScript types for the web app are generated from this crate by `cargo test -p
 //! zerohead-core` into `web/src/api/generated/`.
 
+pub mod connectors;
 pub mod event;
 pub mod governance;
 pub mod ids;
@@ -11,6 +12,7 @@ pub mod model;
 pub mod rpc;
 pub mod run_event;
 
+pub use connectors::*;
 pub use event::{Event, EventFrame};
 pub use governance::*;
 pub use ids::*;

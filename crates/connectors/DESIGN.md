@@ -265,8 +265,10 @@ The second line is redaction of everything that comes back or is written down.
   then serialised. So no cut, no JSON escaping and no collapsing of spaces can turn a
   credential into something that no longer matches, and no cut can leave a piece behind.
 - A credential is found in the forms a transformation can give it, always whole: as it is,
-  with runs of spaces collapsed, JSON-escaped, percent-encoded, in base64 (standard and
-  URL-safe, with and without padding), and in any letter case. These forms are searched in
+  with runs of spaces collapsed, JSON-escaped (including the way Go's `encoding/json` writes
+  `<`, `>` and `&`, as `\u003c`, `\u003e` and `\u0026`), percent-encoded, in base64 (standard and
+  URL-safe, with and without padding), and in any letter case. Other `\uXXXX` escapes are
+  not matched: a server that writes every character that way is not covered. These forms are searched in
   every text that goes through the door, including a protocol error the server sent.
 - A credential is removed from *every* connector of the company, not just the one in use,
   by `tools_for` and `call`. `Gateway::inspect` is the exception: it takes the one
@@ -375,8 +377,8 @@ arguments only. Agents cannot reach it: the tool endpoint only ever calls `Gatew
 async closure the server passes in. The gateway awaits it after every check that needs no
 outside server has passed and before it contacts the outside server. It must mark the
 approval used in **one atomic step that fails if the approval was already used**, and say
-whether it succeeded: in SQL, `UPDATE approvals SET used_at = ? WHERE id = ? AND used_at IS
-NULL`, true when one row changed. Not "read, call, then write": two calls arriving together
+whether it succeeded: in SQL, `UPDATE approvals SET used_at = ? WHERE id = ? AND status =
+'approved' AND used_at IS NULL`, true when one row changed. Not "read, call, then write": two calls arriving together
 would both read "unused", and both would run.
 
 - `claim` returns `false` (already used, or the store failed): nothing is sent and the
@@ -547,7 +549,7 @@ failing on a declined one. Not read in full and not used; worth a look when OAut
 
 Approvals should use the approvals layer's own table, with the `ApprovalRequest` stored as
 JSON and a `used_at` column so one approval makes one call: `claim` is the single statement
-`UPDATE ... SET used_at = ? WHERE id = ? AND used_at IS NULL` (section 8). An approval names
+`UPDATE ... SET used_at = ? WHERE id = ? AND status = 'approved' AND used_at IS NULL` (section 8). An approval names
 a connector by its ID only, so the wiring must retire (or mark used) the pending and unused
 approvals of a connector when the owner changes its address, its credential or its
 authentication: an approval given for one server must not run against another.

@@ -84,11 +84,23 @@ pub(crate) async fn handle(
     match method.as_str() {
         "initialize" => success(id, initialize(&params)).into_response(),
         "ping" => success(id, json!({})).into_response(),
-        "tools/list" => success(id, json!({"tools": tool_list()})).into_response(),
+        "tools/list" => {
+            // zerohead's own tools first, then what the agent was granted on connectors.
+            let mut tools = tool_list();
+            tools.extend(crate::connectors::agent_tools(&state, &context).await);
+            success(id, json!({"tools": tools})).into_response()
+        }
         "tools/call" => {
             let Some(name) = params["name"].as_str().map(str::to_owned) else {
                 return failure(id, INVALID_PARAMS, "no tool name").into_response();
             };
+            // The reserved space `x_` is the connectors'. Whatever happens to such a call, the
+            // agent gets a tool result, never a protocol error that tells it what exists.
+            if zerohead_connectors::is_connector_tool(&name) {
+                let arguments = params["arguments"].clone();
+                let outcome = crate::connectors::agent_call(state, context, name, arguments).await;
+                return success(id, tool_result(outcome)).into_response();
+            }
             if !TOOLS.iter().any(|tool| tool.name == name) {
                 let message = format!("unknown tool `{name}`");
                 return failure(id, INVALID_PARAMS, &message).into_response();
@@ -722,6 +734,17 @@ mod tests {
         let unknown = initialize(&json!({"protocolVersion": "2099-01-01"}));
         assert_eq!(unknown["protocolVersion"], PROTOCOL_VERSIONS[0]);
         assert_eq!(initialize(&json!({}))["serverInfo"]["name"], "zerohead");
+    }
+
+    #[test]
+    fn none_of_zeroheads_own_tools_is_in_the_connectors_name_space() {
+        for tool in &TOOLS {
+            assert!(
+                !zerohead_connectors::is_connector_tool(tool.name),
+                "{} would collide with a connector's tool",
+                tool.name
+            );
+        }
     }
 
     #[test]

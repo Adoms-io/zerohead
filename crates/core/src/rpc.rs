@@ -4,6 +4,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
+use crate::connectors::*;
 use crate::governance::*;
 use crate::ids::*;
 use crate::model::*;
@@ -122,7 +123,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 54] = [
+pub const METHODS: [&str; 66] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -173,6 +174,18 @@ pub const METHODS: [&str; 54] = [
     "approvals.list",
     "approvals.get",
     "approvals.decide",
+    "connectors.presets",
+    "connectors.list",
+    "connectors.create",
+    "connectors.update",
+    "connectors.set_credential",
+    "connectors.delete",
+    "connectors.test",
+    "connectors.set_tool_approval",
+    "connectors.grant",
+    "connectors.revoke",
+    "connectors.grants",
+    "connectors.calls",
     "push.public_key",
     "push.subscribe",
     "push.unsubscribe",
@@ -906,6 +919,30 @@ pub struct Methods {
     pub approvals_get: MethodDef<ApprovalsGetParams, ApprovalResult>,
     #[ts(rename = "approvals.decide")]
     pub approvals_decide: MethodDef<ApprovalsDecideParams, ApprovalResult>,
+    #[ts(rename = "connectors.presets")]
+    pub connectors_presets: MethodDef<Empty, ConnectorsPresetsResult>,
+    #[ts(rename = "connectors.list")]
+    pub connectors_list: MethodDef<ConnectorsListParams, ConnectorsListResult>,
+    #[ts(rename = "connectors.create")]
+    pub connectors_create: MethodDef<ConnectorsCreateParams, ConnectorResult>,
+    #[ts(rename = "connectors.update")]
+    pub connectors_update: MethodDef<ConnectorsUpdateParams, ConnectorResult>,
+    #[ts(rename = "connectors.set_credential")]
+    pub connectors_set_credential: MethodDef<ConnectorsSetCredentialParams, ConnectorResult>,
+    #[ts(rename = "connectors.delete")]
+    pub connectors_delete: MethodDef<ConnectorsDeleteParams, Empty>,
+    #[ts(rename = "connectors.test")]
+    pub connectors_test: MethodDef<ConnectorsTestParams, ConnectorTestResult>,
+    #[ts(rename = "connectors.set_tool_approval")]
+    pub connectors_set_tool_approval: MethodDef<ConnectorsSetToolApprovalParams, ConnectorResult>,
+    #[ts(rename = "connectors.grant")]
+    pub connectors_grant: MethodDef<ConnectorsGrantParams, ConnectorGrantResult>,
+    #[ts(rename = "connectors.revoke")]
+    pub connectors_revoke: MethodDef<ConnectorsRevokeParams, Empty>,
+    #[ts(rename = "connectors.grants")]
+    pub connectors_grants: MethodDef<ConnectorsGrantsParams, ConnectorsGrantsResult>,
+    #[ts(rename = "connectors.calls")]
+    pub connectors_calls: MethodDef<ConnectorsCallsParams, ConnectorsCallsResult>,
     #[ts(rename = "push.public_key")]
     pub push_public_key: MethodDef<Empty, PushPublicKeyResult>,
     #[ts(rename = "push.subscribe")]

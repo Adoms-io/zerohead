@@ -194,6 +194,23 @@ impl Engine {
             .map(|run| run.context.clone())
     }
 
+    /// A token that is cancelled when the run is cancelled or ends, whatever the reason (the
+    /// owner, a timeout, a shutdown). A call to an outside server made for the run holds it, so
+    /// the call cannot outlive the run. `None` when the run is not active. Cancel the token
+    /// when done with it, or its watcher lives until the run ends. Needs a tokio runtime.
+    pub fn run_cancel_token(&self, run_id: &RunId) -> Option<CancellationToken> {
+        let run_cancel = lock(&self.inner.active).get(run_id)?.cancel.clone();
+        let token = CancellationToken::new();
+        let watcher = token.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = run_cancel.cancelled() => watcher.cancel(),
+                () = watcher.cancelled() => {}
+            }
+        });
+        Some(token)
+    }
+
     /// Stops a run: kills its process tree. The run then finishes as `cancelled`.
     pub fn cancel_run(&self, company_id: &CompanyId, run_id: &RunId) -> Result<()> {
         // Looked up first, so an unknown run is "not found" rather than "not running".

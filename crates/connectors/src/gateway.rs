@@ -345,7 +345,7 @@ impl Gateway {
     /// **An approval makes at most one call.** Once every check that needs no outside server
     /// has passed, and before the outside server is contacted, the gateway awaits `claim`.
     /// `claim` must mark the approval used in one atomic step that fails if it was already
-    /// used (in SQL, `UPDATE ... SET used_at = ? WHERE id = ? AND used_at IS NULL`, true
+    /// used (in SQL, `UPDATE ... SET used_at = ? WHERE id = ? AND status = 'approved' AND used_at IS NULL`, true
     /// when one row changed), and answer whether it succeeded. If it answers `false`, for
     /// any reason, nothing is sent and the report is `Denied(ApprovalUsed)`. If it answers
     /// `true` and the call then fails, the approval stays used and the agent must ask again:

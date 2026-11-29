@@ -1,9 +1,11 @@
 //! Approval requests. The pending cap and the task block commit together.
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use zerohead_core::{
     ActivityId, AgentId, Approval, ApprovalDecision, ApprovalId, ApprovalStatus,
-    MAX_PENDING_APPROVALS, RunId, TaskId, WakeReason, WakeupId, enum_str, now_ms, parse_enum,
+    EXTERNAL_APPROVAL_TTL_MS, ExternalAction, MAX_PENDING_APPROVALS, RunId, TaskId, WakeReason,
+    WakeupId, enum_str, now_ms, parse_enum,
 };
 
 use super::CompanyDb;
@@ -22,14 +24,70 @@ pub struct ApprovalRequest {
     pub actor: String,
 }
 
+/// The outside call an approval of kind `external_action` is about, as stored. It holds the
+/// exact arguments: approving means approving these and no others. The connector's gateway
+/// takes it back as it is, to make the call. Its fields are the gateway's own
+/// `ApprovalRequest`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternalRequest {
+    pub agent_id: String,
+    pub connector_id: String,
+    pub connector_name: String,
+    pub tool: String,
+    pub exposed_name: String,
+    pub arguments: serde_json::Value,
+    pub arguments_digest: String,
+    pub arguments_summary: String,
+}
+
 impl CompanyDb {
     /// Inserts a pending approval. At most five may wait per agent. When `task_id` names this
     /// run's task and that task is open and not already blocked, the task becomes `blocked`.
     pub fn request_approval(&self, request: &ApprovalRequest) -> Result<Approval> {
+        Ok(self.insert_approval(request, None)?.0)
+    }
+
+    /// Like [`CompanyDb::request_approval`], for an outside call. When this agent already has a
+    /// pending approval for the same connector, tool and arguments, that one is returned
+    /// (with `false`) and nothing is added, so asking twice neither fills the five places nor
+    /// makes the owner decide twice.
+    pub fn request_external_approval(
+        &self,
+        request: &ApprovalRequest,
+        external: &ExternalRequest,
+    ) -> Result<(Approval, bool)> {
+        self.insert_approval(request, Some(external))
+    }
+
+    fn insert_approval(
+        &self,
+        request: &ApprovalRequest,
+        external: Option<&ExternalRequest>,
+    ) -> Result<(Approval, bool)> {
         let now = now_ms();
         let id = ApprovalId::new();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(external) = external {
+            let existing = tx
+                .query_row(
+                    "SELECT * FROM approvals
+                     WHERE agent_id = ?1 AND external_connector_id = ?2 AND external_tool = ?3
+                       AND external_digest = ?4 AND external IS NOT NULL
+                       AND status = 'pending' AND used_at IS NULL",
+                    params![
+                        request.agent_id.as_str(),
+                        external.connector_id,
+                        external.tool,
+                        external.arguments_digest,
+                    ],
+                    approval_from_row,
+                )
+                .optional()?;
+            if let Some(existing) = existing {
+                return Ok((existing, false));
+            }
+        }
         let pending: i64 = tx.query_row(
             "SELECT COUNT(*) FROM approvals WHERE agent_id = ?1 AND status = 'pending'",
             [request.agent_id.as_str()],
@@ -53,10 +111,15 @@ impl CompanyDb {
             }
             None => false,
         };
+        let external_json = external
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| StoreError::Conflict(error.to_string()))?;
         tx.execute(
             "INSERT INTO approvals (id, kind, title, details, agent_id, run_id, task_id,
-                 blocked_task, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9)",
+                 blocked_task, status, created_at, updated_at, external, external_connector_id,
+                 external_tool, external_digest)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?9, ?10, ?11, ?12, ?13)",
             params![
                 id.as_str(),
                 request.kind,
@@ -67,6 +130,10 @@ impl CompanyDb {
                 request.task_id.as_ref().map(TaskId::as_str),
                 i64::from(blocked_task),
                 now,
+                external_json,
+                external.map(|external| external.connector_id.as_str()),
+                external.map(|external| external.tool.as_str()),
+                external.map(|external| external.arguments_digest.as_str()),
             ],
         )?;
         let (entity_type, entity_id) = match &request.task_id {
@@ -92,7 +159,60 @@ impl CompanyDb {
         )?;
         tx.commit()?;
         drop(conn);
-        self.get_approval(&id)
+        Ok((self.get_approval(&id)?, true))
+    }
+
+    /// The oldest approved, unused, unexpired approval of this agent for this connector, tool
+    /// and arguments (by digest), with the call it was given for. Nothing else matches: a
+    /// pending, rejected, used or expired approval authorises nothing.
+    pub fn usable_external_approval(
+        &self,
+        agent_id: &AgentId,
+        connector_id: &str,
+        tool: &str,
+        digest: &str,
+    ) -> Result<Option<(ApprovalId, ExternalRequest)>> {
+        let found = self
+            .conn()
+            .query_row(
+                "SELECT id, external FROM approvals
+                 WHERE agent_id = ?1 AND external_connector_id = ?2 AND external_tool = ?3
+                   AND external_digest = ?4 AND external IS NOT NULL
+                   AND status = 'approved' AND used_at IS NULL AND decided_at > ?5
+                 ORDER BY decided_at, id LIMIT 1",
+                params![
+                    agent_id.as_str(),
+                    connector_id,
+                    tool,
+                    digest,
+                    now_ms() - EXTERNAL_APPROVAL_TTL_MS,
+                ],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        found
+            .map(|(id, external)| {
+                let external = serde_json::from_str(&external).map_err(|error| {
+                    StoreError::Conflict(format!("approval {id} holds an unreadable call: {error}"))
+                })?;
+                Ok((ApprovalId::from(id), external))
+            })
+            .transpose()
+    }
+
+    /// Spends an approval, in one statement that succeeds for one caller only: it must be
+    /// approved, not yet used, not expired, and an outside call's. `true` when this caller
+    /// spent it. Never "read, then write": two calls arriving together would both read
+    /// "unused".
+    pub fn claim_external_approval(&self, id: &ApprovalId) -> Result<bool> {
+        let now = now_ms();
+        let changed = self.conn().execute(
+            "UPDATE approvals SET used_at = ?2, updated_at = ?2
+             WHERE id = ?1 AND status = 'approved' AND used_at IS NULL
+               AND external IS NOT NULL AND decided_at > ?3",
+            params![id.as_str(), now, now - EXTERNAL_APPROVAL_TTL_MS],
+        )?;
+        Ok(changed == 1)
     }
 
     pub fn get_approval(&self, id: &ApprovalId) -> Result<Approval> {
@@ -252,6 +372,27 @@ impl CompanyDb {
 
 fn approval_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Approval> {
     let status: String = row.get("status")?;
+    let status: ApprovalStatus = parse_enum(&status).ok_or_else(|| bad_value("status", &status))?;
+    let decided_at: Option<i64> = row.get("decided_at")?;
+    let external = match row.get::<_, Option<String>>("external")? {
+        Some(text) => {
+            let request: ExternalRequest =
+                serde_json::from_str(&text).map_err(|_| bad_value("external", "not JSON"))?;
+            Some(ExternalAction {
+                connector_id: request.connector_id.into(),
+                connector_name: request.connector_name,
+                tool: request.tool,
+                exposed_name: request.exposed_name,
+                arguments_summary: request.arguments_summary,
+                arguments_digest: request.arguments_digest,
+                used_at: row.get("used_at")?,
+                expires_at: (status == ApprovalStatus::Approved)
+                    .then(|| decided_at.map(|at| at + EXTERNAL_APPROVAL_TTL_MS))
+                    .flatten(),
+            })
+        }
+        None => None,
+    };
     Ok(Approval {
         id: row.get::<_, String>("id")?.into(),
         kind: row.get("kind")?,
@@ -261,10 +402,11 @@ fn approval_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Approval> {
         run_id: row.get::<_, String>("run_id")?.into(),
         task_id: get_opt_id(row, "task_id")?,
         blocked_task: row.get::<_, i64>("blocked_task")? != 0,
-        status: parse_enum(&status).ok_or_else(|| bad_value("status", &status))?,
+        status,
         decided_by: row.get("decided_by")?,
-        decided_at: row.get("decided_at")?,
+        decided_at,
         reason: row.get("reason")?,
+        external,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })

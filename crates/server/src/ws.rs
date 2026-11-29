@@ -234,6 +234,20 @@ async fn handle(
             session.subscriptions.remove(&company_id);
             rpc::result(Empty {})
         }
+        "connectors.test" => {
+            let test_params: zerohead_core::ConnectorsTestParams = params(raw)?;
+            let checked = state.clone();
+            blocking(move || {
+                if !checked.store.device_exists(&device)? {
+                    return Err(RpcError::unauthenticated("this device was revoked").into());
+                }
+                Ok(())
+            })
+            .await?;
+            // The one method that talks to an outside server, so it is not run on a blocking
+            // thread: it waits, and the gateway's own limits end the wait.
+            rpc::result(crate::connectors::test(&state, test_params).await?)
+        }
         _ => {
             blocking(move || {
                 // A device revoked a moment ago may still have its socket open.

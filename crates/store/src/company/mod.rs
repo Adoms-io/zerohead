@@ -3,6 +3,7 @@
 
 mod approvals;
 mod budgets;
+mod connectors;
 mod costs;
 mod faults;
 mod runs;
@@ -20,7 +21,8 @@ use zerohead_core::{
 use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
 use crate::{Result, StoreError};
 
-pub use approvals::ApprovalRequest;
+pub use approvals::{ApprovalRequest, ExternalRequest};
+pub use connectors::{ConnectorPatch, NewConnector, NewConnectorCall, StoredConnector};
 pub use costs::{BudgetPosition, NewCost, NewEstimate};
 pub use runs::{RecordedProcess, RunFilter, RunFinish};
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
@@ -32,6 +34,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0004_run_process.sql"),
     include_str!("../../migrations/company/0005_agent_trust.sql"),
     include_str!("../../migrations/company/0006_budgets_approvals.sql"),
+    include_str!("../../migrations/company/0007_connectors.sql"),
 ];
 
 pub struct CompanyDb {

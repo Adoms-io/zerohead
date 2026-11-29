@@ -97,15 +97,30 @@ impl Redactor {
             }
             let collapsed = Zeroizing::new(value.split_whitespace().collect::<Vec<_>>().join(" "));
             for form in [value, collapsed.as_str()] {
+                // A collapsed form that is too short would match ordinary words, so it is
+                // not searched for, in any encoding.
+                if form.len() < MIN_SECRET_LEN {
+                    continue;
+                }
                 // The JSON form of a string, without the quotes that go around it.
                 let json = Zeroizing::new(serde_json::to_string(form).unwrap_or_default());
                 let json_inner = json
                     .get(1..json.len().saturating_sub(1))
                     .unwrap_or_default();
+                // Go's encoding/json writes `<`, `>` and `&` as \u003c, \u003e and \u0026
+                // (GitHub's server is written in Go), so a credential holding one can come
+                // back inside JSON text in that form too.
+                let go_json = Zeroizing::new(
+                    json_inner
+                        .replace('<', "\\u003c")
+                        .replace('>', "\\u003e")
+                        .replace('&', "\\u0026"),
+                );
                 let percent = Zeroizing::new(percent_encode(form));
                 for variant in [
                     Zeroizing::new(form.to_owned()),
                     Zeroizing::new(json_inner.to_owned()),
+                    go_json,
                     Zeroizing::new(percent.replace("%20", "+")),
                     percent.clone(),
                     Zeroizing::new(STANDARD.encode(form)),
@@ -482,6 +497,28 @@ mod tests {
         assert!(r.finds_value(&serde_json::json!({"a": [{"Key With  Spaces/9999+=": 1}]})));
         assert!(r.finds_value(&serde_json::json!(["x", ["Key With  Spaces/9999+="]])));
         assert!(!r.finds_value(&serde_json::json!({"a": 12345678, "b": null, "c": "x"})));
+    }
+
+    #[test]
+    fn a_collapsed_form_too_short_to_search_for_is_not_searched_for_in_any_encoding() {
+        // Collapsed it is `! !`, 3 bytes, whose percent form `%21%20%21` is 9.
+        let r = redactor(&["!      !"]);
+        let text = "a ! ! b %21%20%21 c";
+        assert_eq!(r.text(text), text);
+        // The whole credential is still found.
+        assert_eq!(r.text("a !      ! b"), "a [redacted] b");
+        // A 5 byte collapsed form whose base64 form is 8.
+        let r = redactor(&["a  b  c   x"]);
+        assert_eq!(r.text("ysbiigm= a%20b%20c"), "ysbiigm= a%20b%20c");
+    }
+
+    #[test]
+    fn a_credential_is_found_in_the_way_go_writes_json() {
+        let r = redactor(&["tok_a<b&c>d/123456"]);
+        // encoding/json in Go: `<`, `>` and `&` become \u003c, \u003e and \u0026.
+        let text = r#"{"token":"tok_a\u003cb\u0026c\u003ed/123456"}"#;
+        assert_eq!(r.text(text), r#"{"token":"[redacted]"}"#);
+        assert_eq!(r.text("tok_a\\u003Cb\\u0026c\\u003Ed/123456"), "[redacted]");
     }
 
     #[test]

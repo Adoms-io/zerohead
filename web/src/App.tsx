@@ -73,6 +73,14 @@ const ApprovalDetailPage = lazy(() =>
     default: m.ApprovalDetailPage,
   })),
 );
+const ConnectorsPage = lazy(() =>
+  import("./pages/ConnectorsPage").then((m) => ({ default: m.ConnectorsPage })),
+);
+const ConnectorDetailPage = lazy(() =>
+  import("./pages/ConnectorDetailPage").then((m) => ({
+    default: m.ConnectorDetailPage,
+  })),
+);
 const SpendLayout = lazy(() =>
   import("./components/spending/SpendLayout").then((m) => ({
     default: m.SpendLayout,
@@ -353,6 +361,22 @@ export const appRoutes: RouteObject[] = [
         element: (
           <Suspense fallback={<RouteFallback />}>
             <ApprovalDetailPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "connectors",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <ConnectorsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "connectors/:connectorId",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <ConnectorDetailPage />
           </Suspense>
         ),
       },

@@ -1,0 +1,577 @@
+import { useMemo, useState } from "react";
+import { Link, useNavigate, useParams } from "react-router";
+import { ArrowLeft, CheckCircle2, KeyRound, PlugZap, Trash2 } from "lucide-react";
+import {
+  useAgents,
+  useConnectorGrants,
+  useConnectors,
+  useDeleteConnector,
+  useGrantConnector,
+  useRevokeConnector,
+  useSetConnectorCredential,
+  useSetToolApproval,
+  useTestConnector,
+  useUpdateConnector,
+} from "../api/hooks";
+import { useApi } from "../api/provider";
+import type {
+  Agent,
+  CompanyId,
+  Connector,
+  ConnectorGrantScope,
+  ConnectorTestResult,
+} from "../api/types";
+import { ConnectorCalls } from "../components/connectors/ConnectorCalls";
+import {
+  Button,
+  Card,
+  ErrorState,
+  Field,
+  InlineAlert,
+  Input,
+  LoadingState,
+  OfflineState,
+  Select,
+} from "../components/ui";
+import {
+  capOutsideText,
+  describeApproval,
+  describeAuth,
+  describeScope,
+  describeTestFailure,
+  needsApproval,
+  parseToolNames,
+} from "../lib/connectors";
+import { formatErrorMessage } from "../lib/errors";
+
+export function ConnectorDetailPage() {
+  const { connectorId } = useParams<{ connectorId: string }>();
+  const { activeCompanyId } = useApi();
+  return (
+    <ConnectorDetailView
+      key={`${activeCompanyId ?? ""}:${connectorId ?? ""}`}
+      connectorId={connectorId}
+    />
+  );
+}
+
+function ConnectorDetailView({ connectorId }: { connectorId: string | undefined }) {
+  const { activeCompanyId, connection, reconnectNow } = useApi();
+  const connectorsQuery = useConnectors(activeCompanyId);
+  const connector = connectorsQuery.data?.find((c) => c.id === connectorId);
+
+  const back = (
+    <Link
+      to="/connectors"
+      className="inline-flex min-h-11 items-center gap-1.5 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
+    >
+      <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+      Connectors
+    </Link>
+  );
+
+  if (connectorsQuery.isLoading) return <LoadingState label="Loading connector…" />;
+  if (!connector && !connectorsQuery.isError && connection.state !== "connected") {
+    return (
+      <div className="space-y-4">
+        {back}
+        <OfflineState resource="this connector" onReconnect={reconnectNow} />
+      </div>
+    );
+  }
+  if (connectorsQuery.isError || !connector || !activeCompanyId) {
+    return (
+      <div className="space-y-4">
+        {back}
+        <ErrorState
+          title="Could not load the connector"
+          message={formatErrorMessage(
+            connectorsQuery.error,
+            "This connector may have been removed.",
+          )}
+          onRetry={() => void connectorsQuery.refetch()}
+        />
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-4">
+      {back}
+      <Header companyId={activeCompanyId} connector={connector} />
+      <ToolsCard companyId={activeCompanyId} connector={connector} />
+      <AccessCard companyId={activeCompanyId} connector={connector} />
+      <section aria-labelledby="calls-heading" className="space-y-2.5">
+        <h2 id="calls-heading" className="text-sm font-semibold text-[var(--text)]">
+          Calls
+        </h2>
+        <ConnectorCalls filter={{ connector_id: connector.id }} />
+      </section>
+      <RemoveCard companyId={activeCompanyId} connector={connector} />
+    </div>
+  );
+}
+
+function Header({ companyId, connector }: { companyId: CompanyId; connector: Connector }) {
+  const update = useUpdateConnector();
+  const setCredential = useSetConnectorCredential();
+  const [replacing, setReplacing] = useState(false);
+  const [credential, setCredentialText] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  async function toggle() {
+    setError(null);
+    setNotice(null);
+    try {
+      await update.mutateAsync({
+        company_id: companyId,
+        connector_id: connector.id,
+        enabled: !connector.enabled,
+      });
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not change the connector."));
+    }
+  }
+
+  async function replace(event: React.FormEvent) {
+    event.preventDefault();
+    setError(null);
+    setNotice(null);
+    try {
+      await setCredential.mutateAsync({
+        company_id: companyId,
+        connector_id: connector.id,
+        credential,
+      });
+      // Nothing of it stays in the page.
+      setCredentialText("");
+      setReplacing(false);
+      setNotice("Credential replaced. Approvals given before are no longer usable.");
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not replace the credential."));
+    }
+  }
+
+  return (
+    <Card className="space-y-3 p-4">
+      {error ? <InlineAlert>{error}</InlineAlert> : null}
+      {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <h1 className="text-lg font-semibold break-words text-[var(--text)]">
+          {connector.name}
+        </h1>
+        <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-secondary)]">
+          x_{connector.slug}_
+        </span>
+        {connector.preset ? (
+          <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)]">
+            preset
+          </span>
+        ) : null}
+        <span
+          className={`rounded px-1.5 py-0.5 text-xs font-semibold ${
+            connector.enabled
+              ? "bg-[var(--success-soft)] text-[var(--success)]"
+              : "bg-[var(--warning-soft)] text-[var(--warning)]"
+          }`}
+        >
+          {connector.enabled ? "On" : "Off"}
+        </span>
+      </div>
+      <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
+        <div className="sm:col-span-2">
+          <dt className="text-xs text-[var(--text-muted)]">Address</dt>
+          <dd className="mt-0.5 font-mono text-xs break-all text-[var(--text-secondary)]">
+            {connector.url}
+          </dd>
+        </div>
+        <div>
+          <dt className="text-xs text-[var(--text-muted)]">Authentication</dt>
+          <dd className="mt-0.5 text-[var(--text)]">{describeAuth(connector.auth)}</dd>
+        </div>
+        {connector.auth.type !== "none" ? (
+          <div>
+            <dt className="text-xs text-[var(--text-muted)]">Credential</dt>
+            <dd className="mt-0.5 flex items-center gap-2 text-[var(--text)]">
+              <KeyRound className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
+              <span data-testid="credential-state">
+                {connector.credential_set ? "Set" : "Not set"}
+              </span>
+              {!replacing ? (
+                <Button size="sm" variant="secondary" onClick={() => setReplacing(true)}>
+                  Replace
+                </Button>
+              ) : null}
+            </dd>
+          </div>
+        ) : null}
+      </dl>
+      {replacing ? (
+        <form
+          onSubmit={(event) => void replace(event)}
+          className="space-y-2.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-subtle)] p-3"
+        >
+          <Field
+            label="New credential"
+            htmlFor="replace-credential"
+            hint="Typed once. The old one is deleted, and approvals given for it stop working."
+          >
+            <Input
+              id="replace-credential"
+              type="password"
+              autoComplete="new-password"
+              value={credential}
+              required
+              onChange={(event) => setCredentialText(event.target.value)}
+            />
+          </Field>
+          <div className="grid grid-cols-2 gap-2">
+            <Button
+              variant="ghost"
+              disabled={setCredential.isPending}
+              onClick={() => {
+                setCredentialText("");
+                setReplacing(false);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" variant="primary" disabled={setCredential.isPending}>
+              {setCredential.isPending ? "Saving…" : "Save credential"}
+            </Button>
+          </div>
+        </form>
+      ) : null}
+      <div className="border-t border-[var(--border)] pt-3">
+        <Button size="sm" variant="secondary" disabled={update.isPending} onClick={() => void toggle()}>
+          {connector.enabled ? "Turn off" : "Turn on"}
+        </Button>
+        <p className="mt-1.5 text-xs text-[var(--text-muted)]">
+          {connector.enabled
+            ? "Turned off, its tools disappear for every agent and calls are refused."
+            : "Off: no agent sees its tools and calls are refused."}
+        </p>
+      </div>
+    </Card>
+  );
+}
+
+function ToolsCard({ companyId, connector }: { companyId: CompanyId; connector: Connector }) {
+  const test = useTestConnector();
+  const setApproval = useSetToolApproval();
+  const update = useUpdateConnector();
+  const [error, setError] = useState<string | null>(null);
+  const result: ConnectorTestResult | undefined = test.data;
+
+  async function runTest() {
+    setError(null);
+    try {
+      await test.mutateAsync({ company_id: companyId, connector_id: connector.id });
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not test the connector."));
+    }
+  }
+
+  async function toggle(tool: string, next: boolean) {
+    setError(null);
+    try {
+      await setApproval.mutateAsync({
+        company_id: companyId,
+        connector_id: connector.id,
+        tool,
+        needs_approval: next,
+      });
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not change the approval setting."));
+    }
+  }
+
+  async function requireAll() {
+    setError(null);
+    try {
+      await update.mutateAsync({
+        company_id: companyId,
+        connector_id: connector.id,
+        approval: { type: "always" },
+      });
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not change the approval setting."));
+    }
+  }
+
+  return (
+    <Card className="space-y-3 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold text-[var(--text)]">Tools</h2>
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={test.isPending}
+          onClick={() => void runTest()}
+        >
+          <PlugZap className="h-3.5 w-3.5" aria-hidden="true" />
+          {test.isPending ? "Testing…" : "Test connection"}
+        </Button>
+      </div>
+      {error ? <InlineAlert>{error}</InlineAlert> : null}
+      <p className="text-sm text-[var(--text-secondary)]" data-testid="approval-rule">
+        {describeApproval(connector.approval)}
+      </p>
+      {connector.approval.type !== "always" ? (
+        <Button size="sm" variant="ghost" disabled={update.isPending} onClick={() => void requireAll()}>
+          Require approval for every tool
+        </Button>
+      ) : null}
+
+      {result && !result.ok && result.error ? (
+        <InlineAlert data-testid="test-failure">{describeTestFailure(result.error)}</InlineAlert>
+      ) : null}
+      {result?.ok ? (
+        <div className="space-y-2.5">
+          <InlineAlert tone="success">
+            <span className="inline-flex items-center gap-1.5">
+              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+              Connected. The server offers {result.tools.length} tool
+              {result.tools.length === 1 ? "" : "s"} zerohead can pass on.
+            </span>
+          </InlineAlert>
+          {result.tools.length > 0 ? (
+            <ul
+              aria-label="Tools of this connector"
+              className="divide-y divide-[var(--border)] overflow-hidden rounded-xl border border-[var(--border)]"
+            >
+              {result.tools.map((tool) => {
+                const needs = needsApproval(connector.approval, tool.name);
+                return (
+                  <li key={tool.name} className="space-y-1 px-3 py-2.5" data-testid="connector-tool">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="font-mono text-sm font-medium break-all text-[var(--text)]">
+                        {tool.name}
+                      </span>
+                      <label className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          className="h-5 w-9 cursor-pointer accent-[var(--accent-solid)]"
+                          aria-label={`Needs my approval: ${tool.name}`}
+                          checked={needs}
+                          disabled={setApproval.isPending}
+                          onChange={(event) => void toggle(tool.name, event.target.checked)}
+                        />
+                        Needs my approval
+                      </label>
+                    </div>
+                    <p className="text-xs break-words text-[var(--text-muted)]">
+                      {capOutsideText(tool.description) || "No description."}
+                    </p>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+          {result.skipped_total > 0 ? (
+            <p className="text-xs text-[var(--text-muted)]">
+              {result.skipped_total} tool{result.skipped_total === 1 ? "" : "s"} not passed on
+              (zerohead only accepts plain names of a sensible size):{" "}
+              {result.skipped.map((s) => `${s.name} (${s.reason.replace(/_/g, " ")})`).join(", ")}
+            </p>
+          ) : null}
+          <p className="text-xs text-[var(--text-muted)]">
+            Descriptions are the server's own words, shown here as plain text.
+          </p>
+        </div>
+      ) : null}
+    </Card>
+  );
+}
+
+function AccessCard({ companyId, connector }: { companyId: CompanyId; connector: Connector }) {
+  const agentsQuery = useAgents(companyId);
+  const grantsQuery = useConnectorGrants(companyId, { connector_id: connector.id });
+  const grant = useGrantConnector();
+  const revoke = useRevokeConnector();
+  const agents: Agent[] = agentsQuery.data ?? [];
+  const names = useMemo(() => new Map(agents.map((a) => [a.id, a.name])), [agents]);
+  const [agentId, setAgentId] = useState("");
+  const [whole, setWhole] = useState(true);
+  const [toolText, setToolText] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    setError(null);
+    const tools = parseToolNames(toolText);
+    if (!whole && tools.length === 0) {
+      setError("Name at least one tool, or grant the whole connector.");
+      return;
+    }
+    const scope: ConnectorGrantScope = whole
+      ? { type: "connector" }
+      : { type: "tools", tools };
+    try {
+      await grant.mutateAsync({
+        company_id: companyId,
+        connector_id: connector.id,
+        agent_id: agentId,
+        scope,
+      });
+      setToolText("");
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not grant access."));
+    }
+  }
+
+  async function remove(id: string) {
+    setError(null);
+    try {
+      await revoke.mutateAsync({
+        company_id: companyId,
+        connector_id: connector.id,
+        agent_id: id,
+      });
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not take the access away."));
+    }
+  }
+
+  const grants = grantsQuery.data ?? [];
+  return (
+    <Card className="space-y-3 p-4">
+      <h2 className="text-sm font-semibold text-[var(--text)]">Who may use it</h2>
+      <p className="text-xs text-[var(--text-muted)]">
+        An agent sees and can call nothing from a connector until you grant it.
+      </p>
+      {error ? <InlineAlert>{error}</InlineAlert> : null}
+      {grants.length === 0 ? (
+        <p className="text-sm text-[var(--text-secondary)]">No agent may use this connector.</p>
+      ) : (
+        <ul className="divide-y divide-[var(--border)] overflow-hidden rounded-xl border border-[var(--border)]">
+          {grants.map((g) => (
+            <li key={g.agent_id} className="flex items-center justify-between gap-3 px-3 py-2">
+              <div className="min-w-0 text-sm">
+                <Link
+                  to={`/agents/${g.agent_id}`}
+                  className="font-medium text-[var(--accent-text)] hover:underline"
+                >
+                  {names.get(g.agent_id) ?? `Agent ${g.agent_id.slice(0, 8)}`}
+                </Link>
+                <p className="text-xs break-words text-[var(--text-muted)]">
+                  {describeScope(g.scope)}
+                </p>
+              </div>
+              <Button
+                size="sm"
+                variant="ghost"
+                aria-label={`Take access away from ${names.get(g.agent_id) ?? g.agent_id}`}
+                disabled={revoke.isPending}
+                onClick={() => void remove(g.agent_id)}
+              >
+                Revoke
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <form
+        onSubmit={(event) => void submit(event)}
+        className="space-y-3 border-t border-[var(--border)] pt-3"
+      >
+        <h3 className="text-xs font-semibold tracking-wide text-[var(--text-muted)] uppercase">
+          Give an agent access
+        </h3>
+        <Field label="Agent" htmlFor="grant-agent">
+          <Select
+            id="grant-agent"
+            value={agentId}
+            required
+            onChange={(event) => setAgentId(event.target.value)}
+          >
+            <option value="">Choose an agent…</option>
+            {agents.map((a) => (
+              <option key={a.id} value={a.id}>
+                {a.name}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        <fieldset className="space-y-1.5">
+          <legend className="text-sm font-medium text-[var(--text)]">What it may use</legend>
+          <label className="flex min-h-11 items-center gap-2 text-sm text-[var(--text)]">
+            <input type="radio" name="grant-scope" checked={whole} onChange={() => setWhole(true)} />
+            Every tool of this connector
+          </label>
+          <label className="flex min-h-11 items-center gap-2 text-sm text-[var(--text)]">
+            <input type="radio" name="grant-scope" checked={!whole} onChange={() => setWhole(false)} />
+            Only the tools I name
+          </label>
+        </fieldset>
+        {!whole ? (
+          <Field
+            label="Tool names"
+            htmlFor="grant-tools"
+            hint="Separated by commas. Test the connection to see the names."
+          >
+            <Input
+              id="grant-tools"
+              value={toolText}
+              autoCapitalize="none"
+              onChange={(event) => setToolText(event.target.value)}
+            />
+          </Field>
+        ) : null}
+        <Button type="submit" variant="primary" disabled={grant.isPending || !agentId}>
+          {grant.isPending ? "Saving…" : "Grant access"}
+        </Button>
+      </form>
+    </Card>
+  );
+}
+
+function RemoveCard({ companyId, connector }: { companyId: CompanyId; connector: Connector }) {
+  const remove = useDeleteConnector();
+  const navigate = useNavigate();
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function confirm() {
+    setError(null);
+    try {
+      await remove.mutateAsync({ company_id: companyId, connector_id: connector.id });
+      void navigate("/connectors");
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not remove the connector."));
+      setConfirming(false);
+    }
+  }
+
+  return (
+    <Card className="space-y-2.5 p-4">
+      {error ? <InlineAlert>{error}</InlineAlert> : null}
+      {!confirming ? (
+        <Button variant="danger" size="sm" onClick={() => setConfirming(true)}>
+          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+          Remove connector
+        </Button>
+      ) : (
+        <div
+          role="group"
+          aria-label="Confirm removing the connector"
+          className="space-y-2.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-subtle)] p-3"
+        >
+          <p className="text-sm text-[var(--text)]">
+            Remove {connector.name}? Its credential and every grant are deleted, and approvals
+            waiting on it stop working. The history of its calls stays.
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            <Button variant="ghost" disabled={remove.isPending} onClick={() => setConfirming(false)}>
+              Keep it
+            </Button>
+            <Button variant="danger" disabled={remove.isPending} onClick={() => void confirm()}>
+              {remove.isPending ? "Removing…" : "Remove it"}
+            </Button>
+          </div>
+        </div>
+      )}
+    </Card>
+  );
+}

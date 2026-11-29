@@ -16,6 +16,13 @@
 //! - `ask_approval`: call `approval_request` for the task named in the prompt (`Task ID: <id>`),
 //!   kind `plan`, title from `ZEROHEAD_FAKE_APPROVAL_TITLE` (default `Approve this task`), then
 //!   end.
+//! - `use_connector`: through the run's MCP server, list the tools, call one connector tool (the
+//!   first whose name starts with `x_`, or the one named by `ZEROHEAD_FAKE_CONNECTOR_TOOL`) with
+//!   fixed arguments (`{"text": "hello from the fake agent"}`, or the JSON in
+//!   `ZEROHEAD_FAKE_CONNECTOR_ARGS`), comment what came back on the task named in the prompt, and
+//!   end. When the answer says the call is waiting for the owner's approval, end without a
+//!   comment; run again after the owner decides, it makes the same call. With no connector tool
+//!   listed it says so on the task and ends.
 //! - `fail`: exit with code 1.
 //! - `hang`: start a child process and run until killed. The child holds a TCP port open, so a
 //!   test can see whether the whole process tree died.
@@ -92,6 +99,7 @@ fn main() -> ExitCode {
         "write_memory" => write_memory(format, &args, &prompt),
         "spend" => spend(format),
         "ask_approval" => ask_approval(format, &args, &prompt),
+        "use_connector" => use_connector(format, &args, &prompt),
         "fail" => fail(format),
         "hang" => hang(format),
         "no_turn" => no_turn(format),
@@ -446,6 +454,128 @@ fn try_ask_approval(format: Format, args: &[String], prompt: &str) -> Result<(),
         }),
     )?;
     Ok(())
+}
+
+/// What a connector call says when it waits for the owner. Matches zerohead's own wording.
+const WAITING_FOR_APPROVAL: &str = "needs the owner's approval, so it has not been made";
+
+fn use_connector(format: Format, args: &[String], prompt: &str) -> ExitCode {
+    match format {
+        Format::Claude => {
+            claude_noise();
+            init();
+        }
+        Format::Codex => {
+            thread_started();
+            turn_started();
+        }
+        Format::Pi => pi_start(),
+        Format::Opencode | Format::Plain => {}
+    }
+    let said = match try_use_connector(format, args, prompt) {
+        Ok(said) => said,
+        Err(error) => {
+            match format {
+                Format::Claude => result(true, &error),
+                Format::Codex => emit(json!({"type": "error", "message": error})),
+                Format::Opencode => emit(json!({"type": "error", "error": {"message": error}})),
+                Format::Pi => {
+                    pi_error_end(&error);
+                    pi_settle(false);
+                }
+                Format::Plain => eprintln!("{error}"),
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+    match format {
+        Format::Claude => result(false, &said),
+        Format::Codex => {
+            agent_message(&said);
+            turn_completed();
+        }
+        Format::Opencode => {
+            opencode_text(&said);
+            opencode_step_finish();
+        }
+        Format::Pi => {
+            pi_text(&said, true);
+            pi_settle(false);
+        }
+        Format::Plain => raw_line(&said),
+    }
+    ExitCode::SUCCESS
+}
+
+fn try_use_connector(format: Format, args: &[String], prompt: &str) -> Result<String, String> {
+    let task_id = task_id_from_prompt(prompt)?;
+    let mcp = match format {
+        Format::Claude => {
+            Mcp::from_config(value_of(args, "--mcp-config").ok_or("no --mcp-config argument")?)?
+        }
+        Format::Codex => Mcp::from_codex_args(args)?,
+        Format::Opencode => Mcp::from_opencode_env()?,
+        Format::Pi => Mcp::from_pi_args(args)?,
+        Format::Plain => Mcp::from_process_env()?,
+    };
+    mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "zerohead-fake-agent", "version": env!("CARGO_PKG_VERSION")}
+        }),
+    )?;
+    mcp.notify("notifications/initialized")?;
+    let listed = mcp.request("tools/list", json!({}))?;
+    let names: Vec<&str> = listed["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let wanted = std::env::var("ZEROHEAD_FAKE_CONNECTOR_TOOL").ok();
+    let chosen = match &wanted {
+        // A named tool is called whether or not it is listed: that is how a test makes an
+        // agent guess a name.
+        Some(name) => Some(name.as_str()),
+        None => names.iter().copied().find(|name| name.starts_with("x_")),
+    };
+    let Some(tool) = chosen else {
+        speak(format, "No connector tool is available to me.");
+        mcp.tool(
+            format,
+            "task_comment",
+            json!({"task_id": task_id, "body": "No connector tool is available to me."}),
+        )?;
+        return Ok("No connector tool is available.".into());
+    };
+    let arguments = match std::env::var("ZEROHEAD_FAKE_CONNECTOR_ARGS") {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|error| format!("bad ZEROHEAD_FAKE_CONNECTOR_ARGS: {error}"))?,
+        Err(_) => json!({"text": "hello from the fake agent"}),
+    };
+    speak(format, &format!("I will call {tool}."));
+    let outcome = mcp.tool_text(format, tool, arguments);
+    let text = match &outcome {
+        Ok(text) | Err(text) => text.clone(),
+    };
+    if outcome.is_ok() && text.contains(WAITING_FOR_APPROVAL) {
+        return Ok("Waiting for the owner's approval.".into());
+    }
+    let body = match outcome {
+        Ok(_) => format!("Connector result: {text}"),
+        Err(_) => format!("Connector error: {text}"),
+    };
+    mcp.tool(
+        format,
+        "task_comment",
+        json!({"task_id": task_id, "body": body}),
+    )?;
+    Ok("Connector call finished.".into())
 }
 
 fn task_id_from_prompt(prompt: &str) -> Result<&str, String> {
@@ -1249,6 +1379,14 @@ impl Mcp {
 
     /// Calls a tool and prints the call and its result in the active CLI's shape.
     fn tool(&self, format: Format, name: &str, arguments: Value) -> Result<(), String> {
+        self.tool_text(format, name, arguments)
+            .map(drop)
+            .map_err(|error| format!("{name} failed: {error}"))
+    }
+
+    /// Like [`Mcp::tool`], and returns the tool's text: `Ok` for a result, `Err` for a tool
+    /// error (or a failed request).
+    fn tool_text(&self, format: Format, name: &str, arguments: Value) -> Result<String, String> {
         let outcome = self
             .request("tools/call", json!({"name": name, "arguments": arguments}))
             .and_then(|result| {
@@ -1349,8 +1487,6 @@ impl Mcp {
             }
         }
         outcome
-            .map(drop)
-            .map_err(|error| format!("{name} failed: {error}"))
     }
 }
 

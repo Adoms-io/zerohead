@@ -110,8 +110,13 @@ fn sanitise(
     if !valid_tool(name) || redactor.finds(name) {
         return Err(SkipReason::BadName);
     }
-    if exposed_name(slug, name).is_none() {
+    let Some(exposed) = exposed_name(slug, name) else {
         return Err(SkipReason::NameTooLong);
+    };
+    // The agent sees the exposed name, so a credential equal to that is as bad as one equal
+    // to the tool's own name.
+    if redactor.finds(&exposed) {
+        return Err(SkipReason::BadName);
     }
     if seen.contains(name) {
         return Err(SkipReason::Duplicate);
@@ -562,6 +567,17 @@ mod tests {
         let built = catalog("s", &[raw], &limits(), &redactor);
         assert_eq!(built.tools[0].description, "use [redacted] now");
         assert_eq!(built.tools[0].input_schema["description"], "[redacted]");
+    }
+
+    #[test]
+    fn a_credential_equal_to_the_exposed_name_keeps_the_tool_out_of_the_list() {
+        // The credential is the name the agent would see, not the tool's own name.
+        let secret = Secret::new("x_s_echo");
+        let redactor = Redactor::new([&secret]);
+        let raw = json!({"name": "echo", "description": "d", "inputSchema": {"type": "object"}});
+        let built = catalog("s", &[raw], &limits(), &redactor);
+        assert!(built.tools.is_empty());
+        assert_eq!(built.skipped[0].reason, SkipReason::BadName);
     }
 
     #[test]

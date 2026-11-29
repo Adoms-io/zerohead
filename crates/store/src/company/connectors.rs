@@ -1,0 +1,901 @@
+//! Connectors, their grants and the record of every call. A credential is kept sealed, as the
+//! text `zerohead-connectors` produced; this crate never opens it and never returns it in a
+//! [`Connector`], only in a [`StoredConnector`] that nothing sends to a client.
+
+use std::collections::BTreeMap;
+
+use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use zerohead_core::{
+    Activity, ActivityId, Actor, AgentId, Connector, ConnectorApproval, ConnectorAuth,
+    ConnectorCall, ConnectorCallId, ConnectorCallStatus, ConnectorGrant, ConnectorGrantScope,
+    ConnectorId, RunId, enum_str, now_ms,
+};
+
+use super::CompanyDb;
+use crate::db::{bad_value, get_enum, get_id, get_opt_id};
+use crate::{Result, StoreError};
+
+/// A connector and its sealed credential. Only the server's own code uses this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredConnector {
+    pub connector: Connector,
+    pub sealed: Option<String>,
+}
+
+/// What `create_connector` needs. The ID is made first because the credential is sealed under
+/// it.
+#[derive(Debug, Clone)]
+pub struct NewConnector {
+    pub id: ConnectorId,
+    pub slug: String,
+    pub name: String,
+    pub url: String,
+    pub auth: ConnectorAuth,
+    pub headers: BTreeMap<String, String>,
+    pub enabled: bool,
+    pub approval: ConnectorApproval,
+    pub preset: Option<String>,
+    pub sealed: Option<String>,
+}
+
+/// What to change. `None` leaves a field alone. `sealed: Some(None)` removes the credential.
+#[derive(Debug, Clone, Default)]
+pub struct ConnectorPatch {
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub auth: Option<ConnectorAuth>,
+    pub headers: Option<BTreeMap<String, String>>,
+    pub enabled: Option<bool>,
+    pub approval: Option<ConnectorApproval>,
+    pub sealed: Option<Option<String>>,
+    /// The address, the credential or the authentication changes: an approval given for one
+    /// server must not run against another, so every unused approval of this connector is
+    /// spent in the same transaction.
+    pub retire_approvals: bool,
+}
+
+/// What `record_connector_call` stores.
+#[derive(Debug, Clone)]
+pub struct NewConnectorCall {
+    pub run_id: Option<RunId>,
+    pub agent_id: AgentId,
+    pub exposed_name: String,
+    pub connector_id: Option<ConnectorId>,
+    pub tool: Option<String>,
+    pub started_at: i64,
+    pub duration_ms: i64,
+    pub status: ConnectorCallStatus,
+    pub detail: Option<String>,
+    pub approved: bool,
+    pub approval_id: Option<zerohead_core::ApprovalId>,
+    pub arguments_digest: String,
+    pub arguments_summary: String,
+    pub result_summary: Option<String>,
+    pub result_bytes: Option<i64>,
+}
+
+fn json_error(error: serde_json::Error) -> StoreError {
+    StoreError::Conflict(format!("could not store a connector setting: {error}"))
+}
+
+impl CompanyDb {
+    pub fn create_connector(&self, new: NewConnector) -> Result<Connector> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM connectors WHERE slug = ?1)",
+            [&new.slug],
+            |row| row.get(0),
+        )?;
+        if taken {
+            return Err(StoreError::Conflict(format!(
+                "another connector already uses the short name `{}`",
+                new.slug
+            )));
+        }
+        tx.execute(
+            "INSERT INTO connectors (id, slug, name, url, auth, credential_sealed, headers,
+                 enabled, approval, preset, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                new.id.as_str(),
+                new.slug,
+                new.name,
+                new.url,
+                serde_json::to_string(&new.auth).map_err(json_error)?,
+                new.sealed,
+                serde_json::to_string(&new.headers).map_err(json_error)?,
+                i64::from(new.enabled),
+                serde_json::to_string(&new.approval).map_err(json_error)?,
+                new.preset,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.get_connector(&new.id)
+    }
+
+    pub fn get_connector(&self, id: &ConnectorId) -> Result<Connector> {
+        Ok(self.get_stored_connector(id)?.connector)
+    }
+
+    pub fn get_stored_connector(&self, id: &ConnectorId) -> Result<StoredConnector> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM connectors WHERE id = ?1",
+                [id.as_str()],
+                stored_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("connector {id}")))
+    }
+
+    /// Oldest first.
+    pub fn list_connectors(&self) -> Result<Vec<Connector>> {
+        Ok(self
+            .list_stored_connectors()?
+            .into_iter()
+            .map(|stored| stored.connector)
+            .collect())
+    }
+
+    pub fn list_stored_connectors(&self) -> Result<Vec<StoredConnector>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare("SELECT * FROM connectors ORDER BY id")?;
+        let rows = statement.query_map([], stored_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn update_connector(&self, id: &ConnectorId, patch: ConnectorPatch) -> Result<Connector> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut stored = tx
+            .query_row(
+                "SELECT * FROM connectors WHERE id = ?1",
+                [id.as_str()],
+                stored_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("connector {id}")))?;
+        let connector = &mut stored.connector;
+        if let Some(name) = patch.name {
+            connector.name = name;
+        }
+        if let Some(url) = patch.url {
+            connector.url = url;
+        }
+        if let Some(auth) = patch.auth {
+            connector.auth = auth;
+        }
+        if let Some(headers) = patch.headers {
+            connector.headers = headers;
+        }
+        if let Some(enabled) = patch.enabled {
+            connector.enabled = enabled;
+        }
+        if let Some(approval) = patch.approval {
+            connector.approval = approval;
+        }
+        if let Some(sealed) = patch.sealed {
+            stored.sealed = sealed;
+        }
+        let connector = &stored.connector;
+        tx.execute(
+            "UPDATE connectors SET name = ?2, url = ?3, auth = ?4, credential_sealed = ?5,
+                 headers = ?6, enabled = ?7, approval = ?8, updated_at = ?9
+             WHERE id = ?1",
+            params![
+                id.as_str(),
+                connector.name,
+                connector.url,
+                serde_json::to_string(&connector.auth).map_err(json_error)?,
+                stored.sealed,
+                serde_json::to_string(&connector.headers).map_err(json_error)?,
+                i64::from(connector.enabled),
+                serde_json::to_string(&connector.approval).map_err(json_error)?,
+                now,
+            ],
+        )?;
+        if patch.retire_approvals {
+            retire_approvals(&tx, id, now)?;
+        }
+        tx.commit()?;
+        drop(conn);
+        self.get_connector(id)
+    }
+
+    /// Removes the connector with its credential and its grants, and spends every unused
+    /// approval for it. The record of its calls stays.
+    pub fn delete_connector(&self, id: &ConnectorId) -> Result<()> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        retire_approvals(&tx, id, now)?;
+        tx.execute(
+            "DELETE FROM connector_grants WHERE connector_id = ?1",
+            [id.as_str()],
+        )?;
+        let removed = tx.execute("DELETE FROM connectors WHERE id = ?1", [id.as_str()])?;
+        if removed == 0 {
+            return Err(StoreError::NotFound(format!("connector {id}")));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // Grants
+
+    /// Gives the agent a grant on the connector, or replaces the one it has.
+    pub fn set_connector_grant(
+        &self,
+        agent_id: &AgentId,
+        connector_id: &ConnectorId,
+        scope: &ConnectorGrantScope,
+    ) -> Result<ConnectorGrant> {
+        let now = now_ms();
+        self.conn().execute(
+            "INSERT INTO connector_grants (agent_id, connector_id, scope, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (agent_id, connector_id) DO UPDATE SET scope = excluded.scope",
+            params![
+                agent_id.as_str(),
+                connector_id.as_str(),
+                serde_json::to_string(scope).map_err(json_error)?,
+                now,
+            ],
+        )?;
+        self.get_connector_grant(agent_id, connector_id)?
+            .ok_or_else(|| StoreError::NotFound("the grant".into()))
+    }
+
+    pub fn get_connector_grant(
+        &self,
+        agent_id: &AgentId,
+        connector_id: &ConnectorId,
+    ) -> Result<Option<ConnectorGrant>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT * FROM connector_grants WHERE agent_id = ?1 AND connector_id = ?2",
+                params![agent_id.as_str(), connector_id.as_str()],
+                grant_from_row,
+            )
+            .optional()?)
+    }
+
+    /// Whether there was a grant to remove.
+    pub fn delete_connector_grant(
+        &self,
+        agent_id: &AgentId,
+        connector_id: &ConnectorId,
+    ) -> Result<bool> {
+        Ok(self.conn().execute(
+            "DELETE FROM connector_grants WHERE agent_id = ?1 AND connector_id = ?2",
+            params![agent_id.as_str(), connector_id.as_str()],
+        )? > 0)
+    }
+
+    pub fn list_connector_grants(
+        &self,
+        connector_id: Option<&ConnectorId>,
+        agent_id: Option<&AgentId>,
+    ) -> Result<Vec<ConnectorGrant>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT * FROM connector_grants
+             WHERE (?1 IS NULL OR connector_id = ?1) AND (?2 IS NULL OR agent_id = ?2)
+             ORDER BY connector_id, agent_id",
+        )?;
+        let grants = statement.query_map(
+            params![
+                connector_id.map(ConnectorId::as_str),
+                agent_id.map(AgentId::as_str)
+            ],
+            grant_from_row,
+        )?;
+        Ok(grants.collect::<rusqlite::Result<_>>()?)
+    }
+
+    // Calls
+
+    /// Writes the record of a call and its `tool.<name>` activity row together.
+    pub fn record_connector_call(
+        &self,
+        new: NewConnectorCall,
+        activity: Option<(&Actor, &str, serde_json::Value)>,
+    ) -> Result<(ConnectorCall, Option<Activity>)> {
+        let now = now_ms();
+        let id = ConnectorCallId::new();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO connector_calls (id, run_id, agent_id, exposed_name, connector_id, tool,
+                 started_at, duration_ms, status, detail, approved, approval_id,
+                 arguments_digest, arguments_summary, result_summary, result_bytes, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![
+                id.as_str(),
+                new.run_id.as_ref().map(RunId::as_str),
+                new.agent_id.as_str(),
+                new.exposed_name,
+                new.connector_id.as_ref().map(ConnectorId::as_str),
+                new.tool,
+                new.started_at,
+                new.duration_ms.max(0),
+                enum_str(&new.status),
+                new.detail,
+                i64::from(new.approved),
+                new.approval_id.as_ref().map(|id| id.as_str()),
+                new.arguments_digest,
+                new.arguments_summary,
+                new.result_summary,
+                new.result_bytes,
+                now,
+            ],
+        )?;
+        let activity = match activity {
+            Some((actor, action, details)) => {
+                let entity_id = new
+                    .connector_id
+                    .as_ref()
+                    .map_or_else(|| new.agent_id.to_string(), ToString::to_string);
+                let activity = Activity {
+                    id: ActivityId::new(),
+                    actor: actor.clone(),
+                    action: action.to_owned(),
+                    entity_type: "connector".to_owned(),
+                    entity_id,
+                    details,
+                    created_at: now,
+                };
+                tx.execute(
+                    "INSERT INTO activity (id, actor, action, entity_type, entity_id, details,
+                         created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        activity.id.as_str(),
+                        activity.actor.to_string(),
+                        activity.action,
+                        activity.entity_type,
+                        activity.entity_id,
+                        activity.details.to_string(),
+                        activity.created_at,
+                    ],
+                )?;
+                Some(activity)
+            }
+            None => None,
+        };
+        tx.commit()?;
+        drop(conn);
+        Ok((self.get_connector_call(&id)?, activity))
+    }
+
+    pub fn get_connector_call(&self, id: &ConnectorCallId) -> Result<ConnectorCall> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM connector_calls WHERE id = ?1",
+                [id.as_str()],
+                call_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("connector call {id}")))
+    }
+
+    /// Newest first, strictly older than `before` when it is given.
+    pub fn list_connector_calls(
+        &self,
+        connector_id: Option<&ConnectorId>,
+        agent_id: Option<&AgentId>,
+        limit: u32,
+        before: Option<&ConnectorCallId>,
+    ) -> Result<Vec<ConnectorCall>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT * FROM connector_calls
+             WHERE (?1 IS NULL OR connector_id = ?1) AND (?2 IS NULL OR agent_id = ?2)
+               AND (?3 IS NULL OR id < ?3)
+             ORDER BY id DESC LIMIT ?4",
+        )?;
+        let calls = statement.query_map(
+            params![
+                connector_id.map(ConnectorId::as_str),
+                agent_id.map(AgentId::as_str),
+                before.map(ConnectorCallId::as_str),
+                limit
+            ],
+            call_from_row,
+        )?;
+        Ok(calls.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// Spends every approval of this connector that has not been used: approved ones can no longer
+/// be claimed, and pending ones can still be decided but authorise nothing.
+fn retire_approvals(tx: &Transaction<'_>, connector_id: &ConnectorId, now: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE approvals SET used_at = ?2, updated_at = ?2
+         WHERE external_connector_id = ?1 AND external IS NOT NULL AND used_at IS NULL
+           AND status IN ('pending', 'approved')",
+        params![connector_id.as_str(), now],
+    )?;
+    Ok(())
+}
+
+fn json_column<T: serde::de::DeserializeOwned>(row: &Row<'_>, column: &str) -> rusqlite::Result<T> {
+    let text: String = row.get(column)?;
+    serde_json::from_str(&text).map_err(|_| bad_value(column, "not valid JSON"))
+}
+
+fn stored_from_row(row: &Row<'_>) -> rusqlite::Result<StoredConnector> {
+    let sealed: Option<String> = row.get("credential_sealed")?;
+    Ok(StoredConnector {
+        connector: Connector {
+            id: get_id(row, "id")?,
+            slug: row.get("slug")?,
+            name: row.get("name")?,
+            url: row.get("url")?,
+            auth: json_column(row, "auth")?,
+            headers: json_column(row, "headers")?,
+            enabled: row.get::<_, i64>("enabled")? != 0,
+            approval: json_column(row, "approval")?,
+            preset: row.get("preset")?,
+            credential_set: sealed.is_some(),
+            created_at: row.get("created_at")?,
+            updated_at: row.get("updated_at")?,
+        },
+        sealed,
+    })
+}
+
+fn grant_from_row(row: &Row<'_>) -> rusqlite::Result<ConnectorGrant> {
+    Ok(ConnectorGrant {
+        agent_id: get_id(row, "agent_id")?,
+        connector_id: get_id(row, "connector_id")?,
+        scope: json_column(row, "scope")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn call_from_row(row: &Row<'_>) -> rusqlite::Result<ConnectorCall> {
+    Ok(ConnectorCall {
+        id: get_id(row, "id")?,
+        run_id: get_opt_id(row, "run_id")?,
+        agent_id: get_id(row, "agent_id")?,
+        exposed_name: row.get("exposed_name")?,
+        connector_id: get_opt_id(row, "connector_id")?,
+        tool: row.get("tool")?,
+        started_at: row.get("started_at")?,
+        duration_ms: row.get("duration_ms")?,
+        status: get_enum(row, "status")?,
+        detail: row.get("detail")?,
+        approved: row.get::<_, i64>("approved")? != 0,
+        approval_id: get_opt_id(row, "approval_id")?,
+        arguments_digest: row.get("arguments_digest")?,
+        arguments_summary: row.get("arguments_summary")?,
+        result_summary: row.get("result_summary")?,
+        result_bytes: row.get("result_bytes")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use zerohead_core::{ApprovalDecision, ApprovalStatus, WakeReason};
+
+    use super::*;
+    use crate::company::ApprovalRequest;
+    use crate::company::ExternalRequest;
+    use crate::company::tests::{company_db, new_agent};
+
+    fn new_connector(slug: &str) -> NewConnector {
+        NewConnector {
+            id: ConnectorId::new(),
+            slug: slug.into(),
+            name: format!("{slug} server"),
+            url: "http://127.0.0.1:9/mcp".into(),
+            auth: ConnectorAuth::Bearer,
+            headers: BTreeMap::new(),
+            enabled: true,
+            approval: ConnectorApproval::Always,
+            preset: None,
+            sealed: Some("v1.sealed-text".into()),
+        }
+    }
+
+    fn external(connector: &Connector, agent: &AgentId, args: &str) -> ExternalRequest {
+        ExternalRequest {
+            agent_id: agent.to_string(),
+            connector_id: connector.id.to_string(),
+            connector_name: connector.name.clone(),
+            tool: "echo".into(),
+            exposed_name: format!("x_{}_echo", connector.slug),
+            arguments: serde_json::json!({"text": args}),
+            arguments_digest: format!("digest-{args}"),
+            arguments_summary: format!("text: {args}"),
+        }
+    }
+
+    /// An agent with a run, which an approval needs.
+    fn agent_with_run(db: &CompanyDb) -> (AgentId, RunId) {
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        db.add_wakeup(&agent.id, None, WakeReason::Manual).unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        (agent.id, run.id)
+    }
+
+    fn ask(
+        db: &CompanyDb,
+        agent: &AgentId,
+        run: &RunId,
+        ext: &ExternalRequest,
+    ) -> (zerohead_core::Approval, bool) {
+        db.request_external_approval(
+            &ApprovalRequest {
+                kind: "external_action".into(),
+                title: "Run echo".into(),
+                details: ext.arguments_summary.clone(),
+                agent_id: agent.clone(),
+                run_id: run.clone(),
+                task_id: None,
+                actor: Actor::Agent(agent.clone()).to_string(),
+            },
+            ext,
+        )
+        .unwrap()
+    }
+
+    fn decide(db: &CompanyDb, id: &zerohead_core::ApprovalId, decision: ApprovalDecision) {
+        db.decide_approval(id, decision, None, "user").unwrap();
+    }
+
+    #[test]
+    fn a_connector_is_created_changed_and_listed_without_its_credential() {
+        let (_dir, db) = company_db();
+        let created = db.create_connector(new_connector("gh")).unwrap();
+        assert!(created.credential_set);
+        let text = serde_json::to_string(&created).unwrap();
+        assert!(!text.contains("sealed"), "{text}");
+        assert!(matches!(
+            db.create_connector(new_connector("gh")),
+            Err(StoreError::Conflict(_))
+        ));
+        let changed = db
+            .update_connector(
+                &created.id,
+                ConnectorPatch {
+                    name: Some("GitHub".into()),
+                    enabled: Some(false),
+                    approval: Some(ConnectorApproval::Never),
+                    ..ConnectorPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(changed.name, "GitHub");
+        assert!(!changed.enabled);
+        assert_eq!(changed.approval, ConnectorApproval::Never);
+        assert_eq!(db.list_connectors().unwrap(), vec![changed]);
+        // The credential is only handed out with the stored form.
+        let stored = db.get_stored_connector(&created.id).unwrap();
+        assert_eq!(stored.sealed.as_deref(), Some("v1.sealed-text"));
+        let cleared = db
+            .update_connector(
+                &created.id,
+                ConnectorPatch {
+                    sealed: Some(None),
+                    ..ConnectorPatch::default()
+                },
+            )
+            .unwrap();
+        assert!(!cleared.credential_set);
+        assert!(matches!(
+            db.get_connector(&ConnectorId::from("nope")),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn removing_a_connector_removes_its_credential_and_grants_and_keeps_the_record() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let connector = db.create_connector(new_connector("gh")).unwrap();
+        db.set_connector_grant(&agent.id, &connector.id, &ConnectorGrantScope::Connector)
+            .unwrap();
+        let (call, _) = db
+            .record_connector_call(
+                NewConnectorCall {
+                    run_id: None,
+                    agent_id: agent.id.clone(),
+                    exposed_name: "x_gh_echo".into(),
+                    connector_id: Some(connector.id.clone()),
+                    tool: Some("echo".into()),
+                    started_at: 1,
+                    duration_ms: 2,
+                    status: ConnectorCallStatus::Ok,
+                    detail: None,
+                    approved: false,
+                    approval_id: None,
+                    arguments_digest: "d".into(),
+                    arguments_summary: "s".into(),
+                    result_summary: Some("r".into()),
+                    result_bytes: Some(1),
+                },
+                None,
+            )
+            .unwrap();
+        db.delete_connector(&connector.id).unwrap();
+        assert!(db.list_connectors().unwrap().is_empty());
+        assert!(db.list_connector_grants(None, None).unwrap().is_empty());
+        let credentials: i64 = db
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM connectors WHERE credential_sealed IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(credentials, 0);
+        assert_eq!(
+            db.get_connector_call(&call.id).unwrap().exposed_name,
+            "x_gh_echo"
+        );
+        assert!(matches!(
+            db.delete_connector(&connector.id),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn grants_are_set_replaced_listed_and_removed() {
+        let (_dir, db) = company_db();
+        let a = db.create_agent(new_agent("A", None)).unwrap();
+        let b = db.create_agent(new_agent("B", None)).unwrap();
+        let one = db.create_connector(new_connector("one")).unwrap();
+        let two = db.create_connector(new_connector("two")).unwrap();
+        let tools = ConnectorGrantScope::Tools(["echo".to_owned()].into());
+        db.set_connector_grant(&a.id, &one.id, &ConnectorGrantScope::Connector)
+            .unwrap();
+        db.set_connector_grant(&a.id, &two.id, &tools).unwrap();
+        db.set_connector_grant(&b.id, &one.id, &tools).unwrap();
+        // Setting it again replaces the scope.
+        let replaced = db.set_connector_grant(&a.id, &one.id, &tools).unwrap();
+        assert_eq!(replaced.scope, tools);
+        assert_eq!(db.list_connector_grants(None, None).unwrap().len(), 3);
+        assert_eq!(
+            db.list_connector_grants(Some(&one.id), None).unwrap().len(),
+            2
+        );
+        assert_eq!(
+            db.list_connector_grants(None, Some(&a.id)).unwrap().len(),
+            2
+        );
+        assert!(db.delete_connector_grant(&a.id, &one.id).unwrap());
+        assert!(!db.delete_connector_grant(&a.id, &one.id).unwrap());
+        assert_eq!(
+            db.list_connector_grants(None, Some(&a.id)).unwrap().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn calls_page_newest_first_and_each_can_carry_its_activity_row() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let mut ids = Vec::new();
+        for n in 0..5 {
+            let (call, activity) = db
+                .record_connector_call(
+                    NewConnectorCall {
+                        run_id: None,
+                        agent_id: agent.id.clone(),
+                        exposed_name: format!("x_gh_t{n}"),
+                        connector_id: None,
+                        tool: None,
+                        started_at: n,
+                        duration_ms: 0,
+                        status: ConnectorCallStatus::Denied,
+                        detail: Some("no".into()),
+                        approved: false,
+                        approval_id: None,
+                        arguments_digest: String::new(),
+                        arguments_summary: String::new(),
+                        result_summary: None,
+                        result_bytes: None,
+                    },
+                    Some((
+                        &Actor::Agent(agent.id.clone()),
+                        &format!("tool.x_gh_t{n}"),
+                        serde_json::json!({"ok": false}),
+                    )),
+                )
+                .unwrap();
+            assert!(activity.is_some());
+            ids.push(call.id);
+        }
+        let first = db.list_connector_calls(None, None, 2, None).unwrap();
+        assert_eq!(
+            first.iter().map(|c| &c.id).collect::<Vec<_>>(),
+            [&ids[4], &ids[3]]
+        );
+        let next = db
+            .list_connector_calls(None, None, 10, Some(&ids[3]))
+            .unwrap();
+        assert_eq!(next.len(), 3);
+        assert_eq!(
+            db.list_connector_calls(None, Some(&AgentId::from("other")), 10, None)
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(db.list_activity(50).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn an_approval_is_matched_by_agent_connector_tool_and_arguments_and_spent_once() {
+        let (_dir, db) = company_db();
+        let (agent, run) = agent_with_run(&db);
+        let connector = db.create_connector(new_connector("gh")).unwrap();
+        let ext = external(&connector, &agent, "a");
+        let (pending, created) = ask(&db, &agent, &run, &ext);
+        assert!(created);
+        assert_eq!(pending.external.as_ref().unwrap().exposed_name, "x_gh_echo");
+        // Asking again returns the same one, and the cap is not touched.
+        let (again, created) = ask(&db, &agent, &run, &ext);
+        assert!(!created && again.id == pending.id);
+        // Pending, it authorises nothing, and nothing can claim it.
+        let find = |digest: &str| {
+            db.usable_external_approval(&agent, connector.id.as_str(), "echo", digest)
+                .unwrap()
+        };
+        assert!(find(&ext.arguments_digest).is_none());
+        assert!(!db.claim_external_approval(&pending.id).unwrap());
+
+        decide(&db, &pending.id, ApprovalDecision::Approved);
+        assert!(
+            find("digest-other").is_none(),
+            "other arguments do not match"
+        );
+        let (found, stored) = find(&ext.arguments_digest).unwrap();
+        assert_eq!(found, pending.id);
+        assert_eq!(stored, ext);
+        assert!(
+            db.usable_external_approval(
+                &AgentId::from("someone else"),
+                connector.id.as_str(),
+                "echo",
+                &ext.arguments_digest
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(db.claim_external_approval(&found).unwrap());
+        assert!(!db.claim_external_approval(&found).unwrap());
+        assert!(find(&ext.arguments_digest).is_none(), "spent");
+        let spent = db.get_approval(&found).unwrap();
+        assert!(spent.external.unwrap().used_at.is_some());
+
+        // The same call can be asked for again, as a new approval.
+        let (fresh, created) = ask(&db, &agent, &run, &ext);
+        assert!(created && fresh.id != pending.id);
+    }
+
+    #[test]
+    fn a_rejected_or_expired_or_retired_approval_authorises_nothing() {
+        let (_dir, db) = company_db();
+        let (agent, run) = agent_with_run(&db);
+        let connector = db.create_connector(new_connector("gh")).unwrap();
+        let rejected = ask(&db, &agent, &run, &external(&connector, &agent, "r")).0;
+        decide(&db, &rejected.id, ApprovalDecision::Rejected);
+        assert_eq!(
+            db.get_approval(&rejected.id).unwrap().status,
+            ApprovalStatus::Rejected
+        );
+        assert!(!db.claim_external_approval(&rejected.id).unwrap());
+
+        let expired = ask(&db, &agent, &run, &external(&connector, &agent, "e")).0;
+        decide(&db, &expired.id, ApprovalDecision::Approved);
+        db.conn()
+            .execute(
+                "UPDATE approvals SET decided_at = decided_at - ?2 WHERE id = ?1",
+                params![
+                    expired.id.as_str(),
+                    zerohead_core::EXTERNAL_APPROVAL_TTL_MS + 1
+                ],
+            )
+            .unwrap();
+        assert!(!db.claim_external_approval(&expired.id).unwrap());
+        assert!(
+            db.usable_external_approval(&agent, connector.id.as_str(), "echo", "digest-e")
+                .unwrap()
+                .is_none()
+        );
+
+        let retired = ask(&db, &agent, &run, &external(&connector, &agent, "x")).0;
+        decide(&db, &retired.id, ApprovalDecision::Approved);
+        db.update_connector(
+            &connector.id,
+            ConnectorPatch {
+                url: Some("http://127.0.0.1:10/mcp".into()),
+                retire_approvals: true,
+                ..ConnectorPatch::default()
+            },
+        )
+        .unwrap();
+        assert!(!db.claim_external_approval(&retired.id).unwrap());
+
+        // A pending one is retired too, and a fresh request is a new approval.
+        let pending = ask(&db, &agent, &run, &external(&connector, &agent, "p")).0;
+        db.delete_connector(&connector.id).unwrap();
+        decide(&db, &pending.id, ApprovalDecision::Approved);
+        assert!(!db.claim_external_approval(&pending.id).unwrap());
+    }
+
+    #[test]
+    fn two_callers_racing_for_one_approval_see_exactly_one_win() {
+        let (_dir, db) = company_db();
+        let db = Arc::new(db);
+        let (agent, run) = agent_with_run(&db);
+        let connector = db.create_connector(new_connector("gh")).unwrap();
+        for round in 0..25 {
+            let approval = ask(
+                &db,
+                &agent,
+                &run,
+                &external(&connector, &agent, &format!("r{round}")),
+            )
+            .0;
+            decide(&db, &approval.id, ApprovalDecision::Approved);
+            let winners: usize = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| {
+                        let db = db.clone();
+                        let id = approval.id.clone();
+                        scope.spawn(move || db.claim_external_approval(&id).unwrap())
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| usize::from(handle.join().unwrap()))
+                    .sum()
+            });
+            assert_eq!(winners, 1, "round {round}");
+        }
+    }
+
+    #[test]
+    fn five_pending_approvals_is_the_cap_and_a_repeat_is_not_a_sixth() {
+        let (_dir, db) = company_db();
+        let (agent, run) = agent_with_run(&db);
+        let connector = db.create_connector(new_connector("gh")).unwrap();
+        for n in 0..5 {
+            ask(
+                &db,
+                &agent,
+                &run,
+                &external(&connector, &agent, &format!("n{n}")),
+            );
+        }
+        // The same call asked again is the same approval, not a sixth.
+        let (_, created) = ask(&db, &agent, &run, &external(&connector, &agent, "n0"));
+        assert!(!created);
+        let sixth = db.request_external_approval(
+            &ApprovalRequest {
+                kind: "external_action".into(),
+                title: "t".into(),
+                details: "d".into(),
+                agent_id: agent.clone(),
+                run_id: run.clone(),
+                task_id: None,
+                actor: "agent".into(),
+            },
+            &external(&connector, &agent, "n5"),
+        );
+        assert!(matches!(sixth, Err(StoreError::Conflict(_))));
+    }
+}

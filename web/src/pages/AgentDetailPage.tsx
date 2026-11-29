@@ -26,6 +26,7 @@ import { HoldNotice } from "../components/governance/HoldNotice";
 import { Sheet } from "../components/Sheet";
 import { TaskCreateForm } from "../components/TaskCreateForm";
 import { AgentRunsCard } from "../components/agent/AgentRunsCard";
+import { AgentConnectorsCard } from "../components/connectors/AgentConnectorsCard";
 import { AgentTasksCard } from "../components/agent/AgentTasksCard";
 import {
   Button,
@@ -329,6 +330,8 @@ export function AgentDetailPage() {
           loading={runsQuery.isLoading}
         />
       </div>
+
+      <AgentConnectorsCard agentId={agent.id} />
 
       <Sheet
         open={editOpen}
