@@ -450,7 +450,10 @@ async fn connect_once(
                                             }
                                             continue;
                                         };
-                                        if sink.send(Message::Binary(encoded.into())).await.is_err() {
+                                        if send_bounded(&mut sink, Message::Binary(encoded.into()))
+                                            .await
+                                            .is_err()
+                                        {
                                             return ConnectEnd::Retryable { was_online: true };
                                         }
                                     }
@@ -483,7 +486,10 @@ async fn connect_once(
                 };
                 match message {
                     Message::Text(text) if text == "ping" => {
-                        if sink.send(Message::Text("pong".into())).await.is_err() {
+                        if send_bounded(&mut sink, Message::Text("pong".into()))
+                            .await
+                            .is_err()
+                        {
                             return ConnectEnd::Retryable { was_online: true };
                         }
                     }
@@ -492,7 +498,7 @@ async fn connect_once(
                         return ConnectEnd::Retryable { was_online: true };
                     }
                     Message::Ping(payload) => {
-                        if sink.send(Message::Pong(payload)).await.is_err() {
+                        if send_bounded(&mut sink, Message::Pong(payload)).await.is_err() {
                             return ConnectEnd::Retryable { was_online: true };
                         }
                     }
@@ -691,11 +697,15 @@ async fn connect_once(
                                                     );
                                                 }
                                                 Err(mpsc::error::TrySendError::Full(_)) => {
+                                                    // The pass was accepted but no session was delivered.
+                                                    // Roll the jti back so the same device can retry.
+                                                    verifier.rollback_jti(&jti);
                                                     if send_close(&mut sink, frame.conn_id, 4008, "too_many_connections").await.is_err() {
                                                         return ConnectEnd::Retryable { was_online: true };
                                                     }
                                                 }
                                                 Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                    verifier.rollback_jti(&jti);
                                                     if send_close(&mut sink, frame.conn_id, 1000, "normal_closure").await.is_err() {
                                                         return ConnectEnd::Retryable { was_online: true };
                                                     }
@@ -766,9 +776,7 @@ where
         }
         .encode()?,
     };
-    sink.send(Message::Binary(frame.encode()?.into()))
-        .await
-        .map_err(|_| LinkError::Request)
+    send_bounded(sink, Message::Binary(frame.encode()?.into())).await
 }
 
 async fn close_ws<S>(sink: &mut S, code: u16, reason: &str) -> Result<(), LinkError>
@@ -782,12 +790,28 @@ where
         1009 => CloseCode::Size,
         c => CloseCode::Library(c),
     };
-    sink.send(Message::Close(Some(WsCloseFrame {
-        code,
-        reason: reason.into(),
-    })))
+    send_bounded(
+        sink,
+        Message::Close(Some(WsCloseFrame {
+            code,
+            reason: reason.into(),
+        })),
+    )
     .await
-    .map_err(|_| LinkError::Request)
+}
+
+/// Bound every non-shutdown socket write. A peer that stops reading must not
+/// pin the connection task inside `Sink::send` forever. After a timeout the
+/// sink is not reused: tungstenite sends are not cancel-safe, and the caller
+/// drops the socket by leaving `connect_once`.
+async fn send_bounded<S>(sink: &mut S, message: Message) -> Result<(), LinkError>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    match tokio::time::timeout(SHUTDOWN_CLOSE_TIMEOUT, sink.send(message)).await {
+        Ok(Ok(())) => Ok(()),
+        _ => Err(LinkError::Request),
+    }
 }
 
 fn unix_now() -> u64 {

@@ -298,6 +298,11 @@ pub async fn send_push(
     if status.is_redirection() {
         return Err(LinkError::Request);
     }
+    // 401 means the computer credential is dead. Check it before reading the
+    // body so an oversized 401 cannot be reported as InvalidResponse.
+    if status.as_u16() == 401 {
+        return Err(LinkError::Unlinked);
+    }
     let bytes = read_bounded_body(response, MAX_HTTP_RESPONSE_BYTES).await?;
     if status.is_success() {
         let v: serde_json::Value =

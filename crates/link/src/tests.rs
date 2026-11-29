@@ -864,6 +864,7 @@ fn verifier_enforces_bindings_signature_integer_times_replay_restart_and_skew_cl
         json!({"alg":"ES256","typ":"zerohead-access-pass+jwt"}),
         json!({"alg":"ES256","typ":"zerohead-access-pass+jwt","kid":"unknown"}),
         json!({"alg":"ES256","typ":"zerohead-access-pass+jwt","kid":"kid","crit":["exp"]}),
+        json!({"alg":"ES256","typ":"zerohead-access-pass+jwt","kid":"kid","crit":null}),
     ];
     for invalid_header in invalid_headers {
         assert!(
@@ -3849,4 +3850,393 @@ fn handshake_plaintext_and_payload_are_zeroizing_and_strict() {
     assert!(serde_json::from_slice::<crate::relay::HandshakePayload>(b"[]").is_err());
     assert!(serde_json::from_slice::<crate::relay::HandshakePayload>(b"\"str\"").is_err());
     assert!(serde_json::from_slice::<crate::relay::HandshakePayload>(b"{}").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Review minors: bounded socket writes, jti rollback, oversized 401, claims parse
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn relay_stalled_peer_bounds_outbound_send_during_shutdown() {
+    let signing = SigningKey::from_bytes((&[0xA1u8; 32]).into()).unwrap();
+    let computer = generate_computer_keys();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let now = now_unix_secs().max(AccessPassVerifier::process_started_secs());
+    let seed = [0xA2u8; 32];
+    let (_, pk) = key_from_ikm(&seed);
+    let token = signed_token(
+        json!({"alg":"ES256","typ":"zerohead-access-pass+jwt","kid":"k"}),
+        json!({
+            "iss": base, "aud": "computer-id", "sub": "user-id",
+            "device_id": "stall-dev", "device_pub_hash": crate::crypto::hash_b64(&pk),
+            "scope": "computer:connect", "jti": unique_jti("stall"),
+            "iat": now, "exp": now + 60,
+        }),
+        &signing,
+    );
+    let hs = make_handshake(&computer, "stall-dev", &seed, &token);
+    let jwks = json!({"keys": [jwk_json(&signing, "k")]});
+    let app = Router::new()
+        .route("/v1/computers/me", get(fake_me))
+        .route(
+            "/.well-known/jwks.json",
+            get(move || {
+                let jwks = jwks.clone();
+                async move { Json(jwks) }
+            }),
+        )
+        .route(
+            "/v1/relay/computer",
+            get(move |ws: WebSocketUpgrade| {
+                let hs = hs.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let open = Frame {
+                            kind: FrameType::Open,
+                            conn_id: 1,
+                            payload: b"stall-dev".to_vec(),
+                        }
+                        .encode()
+                        .unwrap();
+                        let data = Frame {
+                            kind: FrameType::Data,
+                            conn_id: 1,
+                            payload: hs,
+                        }
+                        .encode()
+                        .unwrap();
+                        let _ = socket.send(AxumWsMessage::Binary(open.into())).await;
+                        let _ = socket.send(AxumWsMessage::Binary(data.into())).await;
+                        // Never read. The computer's next socket write has to block.
+                        std::future::pending::<()>().await;
+                    })
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (link, mut rx) = Link::start(
+        ConnectConfig::new(base.parse().unwrap()).unwrap(),
+        ComputerLink {
+            computer_id: "computer-id".into(),
+            user_id: "user-id".into(),
+            credential: "credential-secret".into(),
+        },
+        computer,
+        Arc::new(MemoryPins::default()),
+    );
+    let session = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let outgoing = session.outgoing.clone();
+    tokio::spawn(async move {
+        loop {
+            if outgoing.send(vec![0x61; 1_000_000]).await.is_err() {
+                return;
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if session.outgoing.try_send(vec![0x62; 1_000_000]).is_err() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                if session.outgoing.try_send(vec![0x63; 256]).is_err() {
+                    break;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("outbound queue never stayed full; the peer did not block a socket write");
+
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(6), link.shutdown())
+        .await
+        .expect("shutdown hung; outbound websocket sends are not time-bounded");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(1),
+        "shutdown returned in {elapsed:?}; the peer never blocked a socket write"
+    );
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn relay_full_sessions_channel_rolls_back_jti_for_a_later_retry() {
+    let signing = SigningKey::from_bytes((&[0xB1u8; 32]).into()).unwrap();
+    let computer = generate_computer_keys();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let now = now_unix_secs().max(AccessPassVerifier::process_started_secs());
+
+    let mut handshakes = Vec::new();
+    for i in 1u32..=17 {
+        let seed = [i as u8 + 140; 32];
+        let (_, pk) = key_from_ikm(&seed);
+        let dev = format!("retry-dev-{i}");
+        let token = signed_token(
+            json!({"alg":"ES256","typ":"zerohead-access-pass+jwt","kid":"k"}),
+            json!({
+                "iss": base, "aud": "computer-id", "sub": "user-id",
+                "device_id": dev, "device_pub_hash": crate::crypto::hash_b64(&pk),
+                "scope": "computer:connect", "jti": unique_jti(&dev),
+                "iat": now, "exp": now + 60,
+            }),
+            &signing,
+        );
+        handshakes.push((i, dev, make_handshake(&computer, "d", &seed, &token)));
+    }
+
+    let closes = Arc::new(std::sync::Mutex::new(Vec::<(u32, u16)>::new()));
+    let (retry_tx, retry_rx) = tokio::sync::watch::channel(false);
+    let cl = closes.clone();
+    let jwks = json!({"keys": [jwk_json(&signing, "k")]});
+    let app = Router::new()
+        .route("/v1/computers/me", get(fake_me))
+        .route(
+            "/.well-known/jwks.json",
+            get(move || {
+                let jwks = jwks.clone();
+                async move { Json(jwks) }
+            }),
+        )
+        .route(
+            "/v1/relay/computer",
+            get(move |ws: WebSocketUpgrade| {
+                let handshakes = handshakes.clone();
+                let cl = cl.clone();
+                let mut retry_rx = retry_rx.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        for (conn_id, dev, hs) in handshakes.iter().take(16) {
+                            let open = Frame {
+                                kind: FrameType::Open,
+                                conn_id: *conn_id,
+                                payload: dev.as_bytes().to_vec(),
+                            }
+                            .encode()
+                            .unwrap();
+                            let data = Frame {
+                                kind: FrameType::Data,
+                                conn_id: *conn_id,
+                                payload: hs.clone(),
+                            }
+                            .encode()
+                            .unwrap();
+                            let _ = socket.send(AxumWsMessage::Binary(open.into())).await;
+                            let _ = socket.send(AxumWsMessage::Binary(data.into())).await;
+                        }
+                        let close_first = Frame {
+                            kind: FrameType::Close,
+                            conn_id: 1,
+                            payload: vec![],
+                        }
+                        .encode()
+                        .unwrap();
+                        let _ = socket.send(AxumWsMessage::Binary(close_first.into())).await;
+                        let (conn_id, dev, hs) = &handshakes[16];
+                        let send_seventeen = |conn_id: u32, dev: &str, hs: &[u8]| {
+                            let open = Frame {
+                                kind: FrameType::Open,
+                                conn_id,
+                                payload: dev.as_bytes().to_vec(),
+                            }
+                            .encode()
+                            .unwrap();
+                            let data = Frame {
+                                kind: FrameType::Data,
+                                conn_id,
+                                payload: hs.to_vec(),
+                            }
+                            .encode()
+                            .unwrap();
+                            (open, data)
+                        };
+                        let (open, data) = send_seventeen(*conn_id, dev, hs);
+                        let _ = socket.send(AxumWsMessage::Binary(open.into())).await;
+                        let _ = socket.send(AxumWsMessage::Binary(data.into())).await;
+
+                        // Read closes while waiting. The resend happens only after the
+                        // test has observed 4008 and freed a session slot.
+                        let mut resent = false;
+                        loop {
+                            tokio::select! {
+                                changed = retry_rx.changed(), if !resent => {
+                                    if changed.is_err() {
+                                        break;
+                                    }
+                                    resent = true;
+                                    let (conn_id, dev, hs) = &handshakes[16];
+                                    let (open, data) = send_seventeen(*conn_id, dev, hs);
+                                    let _ = socket.send(AxumWsMessage::Binary(open.into())).await;
+                                    let _ = socket.send(AxumWsMessage::Binary(data.into())).await;
+                                }
+                                msg = socket.recv() => {
+                                    let Some(Ok(msg)) = msg else { break };
+                                    if let AxumWsMessage::Binary(bytes) = msg
+                                        && let Ok(frame) = Frame::decode(&bytes)
+                                        && frame.kind == FrameType::Close
+                                    {
+                                        let code = CloseFrame::decode(&frame.payload).unwrap().code;
+                                        cl.lock().unwrap().push((frame.conn_id, code));
+                                    }
+                                }
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let pins = Arc::new(MemoryPins::default());
+    let (link, mut rx) = Link::start(
+        ConnectConfig::new(base.parse().unwrap()).unwrap(),
+        ComputerLink {
+            computer_id: "computer-id".into(),
+            user_id: "user-id".into(),
+            credential: "credential-secret".into(),
+        },
+        computer,
+        pins.clone(),
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if closes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, code)| *id == 17 && *code == 4008)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("conn 17 was not refused while the sessions channel was full");
+    assert!(pins.get("retry-dev-17").is_none());
+
+    let _freed = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    retry_tx.send(true).unwrap();
+
+    let retried = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let session = rx.recv().await.unwrap();
+            if session.device_id == "retry-dev-17" {
+                break session;
+            }
+        }
+    })
+    .await
+    .expect("replayed handshake was refused; jti was not rolled back");
+    assert_eq!(retried.device_id, "retry-dev-17");
+    assert!(
+        pins.get("retry-dev-17").is_some(),
+        "a delivered retry must pin the device key"
+    );
+    assert!(
+        !closes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, code)| *id == 17 && *code == 4401),
+        "rolled-back jti must not be treated as a replay"
+    );
+
+    link.shutdown().await;
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn push_oversized_unauthorized_body_is_unlinked() {
+    use web_push_native::{Auth, p256::SecretKey};
+    let secret = SecretKey::from_slice(&[9u8; 32]).unwrap();
+    let public = secret.public_key().to_sec1_bytes();
+    let _auth = Auth::clone_from_slice(&[3u8; 16]);
+    let subscription = PushKeys {
+        endpoint: "https://updates.push.services.mozilla.com/wpush/v1/test"
+            .parse()
+            .unwrap(),
+        p256dh: URL_SAFE_NO_PAD.encode(public),
+        auth: URL_SAFE_NO_PAD.encode([3u8; 16]),
+    };
+    let link = ComputerLink {
+        computer_id: "computer-id".into(),
+        user_id: "user-id".into(),
+        credential: "credential-secret".into(),
+    };
+    let app = Router::new().route(
+        "/v1/push/send",
+        post(|| async {
+            (
+                StatusCode::UNAUTHORIZED,
+                "x".repeat(MAX_HTTP_RESPONSE_BYTES + 1024),
+            )
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let config = ConnectConfig::new(url.parse().unwrap()).unwrap();
+    let err = send_push(
+        &config,
+        &link,
+        "device-id",
+        &subscription,
+        b"notice",
+        60,
+        Urgency::Normal,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err, LinkError::Unlinked);
+    server.abort();
+    let _ = server.await;
+}
+
+#[test]
+fn access_pass_claims_parse_goes_through_parse_claims() {
+    let signing = SigningKey::from_bytes((&[0xC1u8; 32]).into()).unwrap();
+    let jwk = make_jwk(&signing, "kid-parse");
+    let verifier = AccessPassVerifier::new();
+    let now = now_unix_secs().max(AccessPassVerifier::process_started_secs());
+    let bindings = AccessPassBindings {
+        expected_issuer: "https://connect.example",
+        expected_computer_id: "computer",
+        expected_user_id: "user",
+        expected_device_id: "device",
+        expected_device_pub_hash: "1234567890123456789012345678901234567890123",
+    };
+    let token = signed_token(
+        json!({"alg":"ES256","typ":"zerohead-access-pass+jwt","kid":"kid-parse"}),
+        json!({
+            "iss": bindings.expected_issuer,
+            "aud": bindings.expected_computer_id,
+            "sub": bindings.expected_user_id,
+            "device_id": bindings.expected_device_id,
+            "device_pub_hash": bindings.expected_device_pub_hash,
+            "scope": "computer:connect",
+            "jti": unique_jti("parse-claims"),
+            "iat": now,
+            "exp": now + 60,
+        }),
+        &signing,
+    );
+    let _ = crate::crypto::take_parse_claims_calls();
+    verifier
+        .verify(&token, std::slice::from_ref(&jwk), &bindings, now, 0)
+        .unwrap();
+    let calls = crate::crypto::take_parse_claims_calls();
+    assert!(
+        calls >= 1,
+        "claims must be parsed by parse_claims, calls={calls}"
+    );
 }

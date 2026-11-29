@@ -357,28 +357,39 @@ impl AccessPassVerifier {
             return Err(LinkError::Rejected);
         }
         let header_bytes = Zeroizing::new(decode(pieces[0])?);
-        let claims_bytes = Zeroizing::new(decode(pieces[1])?);
+        let mut claims_bytes = Zeroizing::new(decode(pieces[1])?);
         let header: Value =
             serde_json::from_slice(&header_bytes).map_err(|_| LinkError::Rejected)?;
-        let claims: Value =
-            serde_json::from_slice(&claims_bytes).map_err(|_| LinkError::Rejected)?;
-        if !header.is_object() || !claims.is_object() {
+        if !header.is_object() {
             return Err(LinkError::Rejected);
         }
         let sig = decode(pieces[2])?;
         if sig.len() != 64 {
             return Err(LinkError::Rejected);
         }
+        // `crit` present, including JSON null, is rejected. The header Value is
+        // dropped as soon as alg, typ, and kid have been copied out.
         if header.get("crit").is_some() {
             return Err(LinkError::Rejected);
         }
-        if header["alg"] != "ES256" || header["typ"] != "zerohead-access-pass+jwt" {
+        let alg_ok = header.get("alg").and_then(Value::as_str) == Some("ES256");
+        let typ_ok = header.get("typ").and_then(Value::as_str) == Some("zerohead-access-pass+jwt");
+        let kid = header
+            .get("kid")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        drop(header);
+        drop(header_bytes);
+        if !alg_ok || !typ_ok {
             return Err(LinkError::Rejected);
         }
-        let kid = header["kid"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-            .ok_or(LinkError::Rejected)?;
+        let kid = kid.ok_or(LinkError::Rejected)?;
+        // Claims live in a zeroizing struct, not a `serde_json::Value` that
+        // would keep a second copy of the payload until this function returns.
+        let mut claims = parse_claims(&claims_bytes)?;
+        claims_bytes.zeroize();
+        drop(claims_bytes);
         let jwk = jwks
             .iter()
             .find(|k| {
@@ -410,19 +421,19 @@ impl AccessPassVerifier {
                 &signature,
             )
             .map_err(|_| LinkError::Rejected)?;
-        if claims["iss"].as_str() != Some(bindings.expected_issuer)
-            || claims["aud"].as_str() != Some(bindings.expected_computer_id)
-            || claims["sub"].as_str() != Some(bindings.expected_user_id)
-            || claims["sub"].as_str().is_none_or(str::is_empty)
-            || claims["device_id"].as_str() != Some(bindings.expected_device_id)
-            || claims["device_id"].as_str().is_none_or(str::is_empty)
-            || claims["device_pub_hash"].as_str() != Some(bindings.expected_device_pub_hash)
-            || claims["scope"] != "computer:connect"
+        if claims.iss != bindings.expected_issuer
+            || claims.aud != bindings.expected_computer_id
+            || claims.sub != bindings.expected_user_id
+            || claims.sub.is_empty()
+            || claims.device_id != bindings.expected_device_id
+            || claims.device_id.is_empty()
+            || claims.device_pub_hash != bindings.expected_device_pub_hash
+            || claims.scope != "computer:connect"
         {
             return Err(LinkError::Rejected);
         }
-        let iat = json_integer(&claims["iat"]).ok_or(LinkError::Rejected)?;
-        let exp = json_integer(&claims["exp"]).ok_or(LinkError::Rejected)?;
+        let iat = claims.iat;
+        let exp = claims.exp;
         if exp <= iat
             || exp - iat > 300
             || now >= exp.saturating_add(skew)
@@ -431,18 +442,19 @@ impl AccessPassVerifier {
         {
             return Err(LinkError::Rejected);
         }
-        let jti = claims["jti"]
-            .as_str()
-            .filter(|x| !x.is_empty())
-            .ok_or(LinkError::Rejected)?;
+        if claims.jti.is_empty() {
+            return Err(LinkError::Rejected);
+        }
+        let jti = claims.jti.clone();
         let mut replay = self.state.replay.lock().map_err(|_| LinkError::Crypto)?;
         let prune_before = now.min(now_secs());
         replay.retain(|_, expiry| *expiry > prune_before);
-        if replay.contains_key(jti) {
+        if replay.contains_key(&jti) {
             return Err(LinkError::Rejected);
         }
-        replay.insert(jti.to_owned(), exp.saturating_add(skew));
-        Ok(jti.to_owned())
+        replay.insert(jti.clone(), exp.saturating_add(skew));
+        claims.zeroize();
+        Ok(jti)
     }
 
     pub(crate) fn rollback_jti(&self, jti: &str) {
@@ -479,6 +491,46 @@ pub(crate) fn parse_jwks_document(raw: &[u8]) -> Result<Vec<Jwk>, LinkError> {
     Ok(keys)
 }
 
+#[derive(Deserialize, Zeroize)]
+#[zeroize(drop)]
+struct PassClaims {
+    iss: String,
+    aud: String,
+    sub: String,
+    device_id: String,
+    device_pub_hash: String,
+    scope: String,
+    jti: String,
+    #[serde(deserialize_with = "de_u64")]
+    iat: u64,
+    #[serde(deserialize_with = "de_u64")]
+    exp: u64,
+}
+
+fn de_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    json_integer(&value).ok_or_else(|| serde::de::Error::custom("expected integer"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static PARSE_CLAIMS_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn parse_claims(bytes: &[u8]) -> Result<PassClaims, LinkError> {
+    #[cfg(test)]
+    PARSE_CLAIMS_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
+    serde_json::from_slice(bytes).map_err(|_| LinkError::Rejected)
+}
+
+#[cfg(test)]
+pub(crate) fn take_parse_claims_calls() -> u32 {
+    PARSE_CLAIMS_CALLS.with(|calls| calls.replace(0))
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -505,4 +557,22 @@ fn decode(input: &str) -> Result<Vec<u8>, LinkError> {
     URL_SAFE_NO_PAD
         .decode(input)
         .map_err(|_| LinkError::Rejected)
+}
+
+#[cfg(test)]
+#[test]
+fn pass_claims_zeroize_clears_jti() {
+    let mut claims = PassClaims {
+        iss: "iss".into(),
+        aud: "aud".into(),
+        sub: "sub".into(),
+        device_id: "device".into(),
+        device_pub_hash: "hash".into(),
+        scope: "computer:connect".into(),
+        jti: "secret-jti".into(),
+        iat: 1,
+        exp: 61,
+    };
+    claims.zeroize();
+    assert!(claims.jti.is_empty());
 }
