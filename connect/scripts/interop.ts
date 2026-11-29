@@ -801,10 +801,19 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
   const stillValid = (pass: AccessPass, what: string) =>
     assert(pass.expires_at - Date.now() > 5_000, `${what} would prove expiry, not this check: the pass is too old`);
 
+  // A session opened just now, so its pass is certainly still valid when it is replayed.
+  let usedPass: AccessPass | undefined;
   await check("a recorded first handshake message, replayed, is refused: close 4401", async () => {
-    const recorded = proxy.frames.find((f) => f.socket === "device" && f.direction === "to-service" && f.binary);
+    usedPass = await device.fetchAccessPass(computerId, deviceId);
+    const mark = proxy.frames.length;
+    channel = await device.connect({ computerId, deviceId, accessPass: usedPass });
+    await computer.next("session");
+    await ask(channel, secret("BEFORE-REPLAY"));
+    const recorded = proxy.frames
+      .slice(mark)
+      .find((f) => f.socket === "device" && f.direction === "to-service" && f.binary);
     assert(recorded && recorded.data[0] === 0x01 && recorded.data.length >= 147, "no handshake was recorded");
-    stillValid(firstPass, "the replay");
+    stillValid(usedPass, "the replay");
     const before = { sessions: sessions(), requests: proxy.requests.length };
     const url = `${origin.replace("http", "ws")}/v1/relay/device/${computerId}?device_id=${deviceId}`;
     const replay = nodeWebSocket(token)(url);
@@ -814,11 +823,14 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     assert(code === 4401, `the replayed handshake closed with ${code}`);
     assert(sessions() === before.sessions, "the computer accepted a replayed handshake");
     assert(computerRequests(before.requests).length === 0, "the computer contacted the service");
+    // The session the handshake really belongs to is untouched.
+    await ask(channel, secret("AFTER-REPLAY"));
   });
 
   await check("a pass that was already used once is refused on a fresh handshake", async () => {
-    stillValid(firstPass, "the reuse");
-    await refused(firstPass, "the reused pass");
+    assert(usedPass, "no pass has been used");
+    stillValid(usedPass, "the reuse");
+    await refused(usedPass, "the reused pass");
   });
 
   // A second account, with a computer that is registered but never connects.
