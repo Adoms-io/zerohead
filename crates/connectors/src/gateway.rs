@@ -278,8 +278,12 @@ impl Gateway {
         request: CallRequest,
         cancel: &CancellationToken,
     ) -> CallReport {
-        let mut attempt =
-            Attempt::start(access, &request.agent_id, &request.tool, &request.arguments);
+        // No arguments means an empty object, here and in everything derived from them.
+        let arguments = match request.arguments {
+            Value::Null => Value::Object(Map::new()),
+            given => given,
+        };
+        let mut attempt = Attempt::start(access, &request.agent_id, &request.tool, &arguments);
         // No tool is ever listed under a name that repeats a credential, so a call by such a
         // name is a guess, and nothing of it may travel further.
         if attempt.redactor.text(&request.tool) != request.tool {
@@ -296,7 +300,7 @@ impl Gateway {
             agent_id: &request.agent_id,
             tool,
             exposed_name: &request.tool,
-            arguments: request.arguments,
+            arguments,
             approved: false,
         };
         self.run(access, call, &mut attempt, cancel).await
@@ -356,13 +360,11 @@ impl Gateway {
         if !access.allows(call.agent_id, &config.id, call.tool) {
             return attempt.denied(Denial::NotGranted, "the agent holds no grant for this tool");
         }
-        let arguments = match call.arguments {
-            Value::Null => Map::new(),
-            Value::Object(map) => map,
-            _ => return attempt.denied(Denial::BadArguments, "the arguments are not an object"),
+        let Value::Object(arguments) = call.arguments else {
+            return attempt.denied(Denial::BadArguments, "the arguments are not an object");
         };
-        let arguments = Value::Object(arguments);
-        if arguments.to_string().len() > self.limits.max_arguments_bytes {
+        let size = serde_json::to_string(&arguments).map_or(usize::MAX, |text| text.len());
+        if size > self.limits.max_arguments_bytes {
             return attempt.denied(Denial::BadArguments, "the arguments are too large");
         }
         // An agent has no business holding a credential. If one turns up in its arguments it
@@ -382,7 +384,7 @@ impl Gateway {
                 exposed_name: call.exposed_name.to_owned(),
                 arguments_digest: attempt.record.arguments_digest.clone(),
                 arguments_summary: attempt.record.arguments_summary.clone(),
-                arguments,
+                arguments: Value::Object(arguments),
             };
             return attempt.finish(
                 CallOutcome::NeedsApproval(request),
@@ -390,10 +392,6 @@ impl Gateway {
                 Some("the tool needs the owner's approval".to_owned()),
             );
         }
-        let Value::Object(arguments) = arguments else {
-            unreachable!("built as an object above");
-        };
-
         let called = self
             .upstream
             .call(

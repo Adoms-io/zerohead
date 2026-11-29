@@ -972,6 +972,22 @@ async fn a_flagged_tool_is_not_called_and_the_answer_says_what_to_ask_for() {
 }
 
 #[tokio::test]
+async fn a_call_with_no_arguments_can_be_approved_too() {
+    let server = Standin::start(Era::Modern).await;
+    let gateway = gateway();
+    let access = approval_access(&server, ApprovalRule::Always, vec![whole("s")]);
+    let report = call(&gateway, &access, "x_s_echo", Value::Null).await;
+    let CallOutcome::NeedsApproval(request) = &report.outcome else {
+        panic!("expected an approval request, got {:?}", report.outcome);
+    };
+    assert_eq!(request.arguments, json!({}));
+    let report = gateway
+        .call_approved(&access, request, &CancellationToken::new())
+        .await;
+    assert!(completed(&report).ends_with("\n{}"), "{:?}", report.outcome);
+}
+
+#[tokio::test]
 async fn every_approval_rule_decides_as_it_says() {
     let server = Standin::start(Era::Modern).await;
     let gateway = gateway();
