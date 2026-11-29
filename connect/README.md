@@ -63,6 +63,16 @@ pnpm run generate:vectors
 
 ---
 
+## End-to-end interop
+
+```bash
+pnpm --dir connect interop
+```
+
+Local only. Not part of CI. The command starts the real Worker on a loopback port with a fresh local database, creates an account through the real sign-up path, links a computer with the real `zerohead-link` client, and opens a session with `connect/device`. It checks that the relay only carries ciphertext, a tampered frame closes `4400`, a replayed handshake and a bad access pass close `4401` without the computer asking the service (an unknown signing key may refresh `/.well-known/jwks.json` once), a removed device is refused, the free plan rejects a second computer and a second device with `plan_limit_exceeded`, a second connection for the same computer replaces the first and that client stops, and a push reaches a local stand-in encrypted so the service never sees the text.
+
+This proves those checks on this machine. It does not prove a deployment. There is no Cloudflare account, no real email, and no real push service. `PUSH_ALLOW_LOOPBACK=1` is set only inside this run so the stand-in can use `http://127.0.0.1` with an explicit port.
+
 ## Deploying to Cloudflare (Owner Steps)
 
 Do not run these steps during automated/local test runs. When ready to deploy to production:

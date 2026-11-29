@@ -12,7 +12,8 @@
     "types": "wrangler types",
     "db:migrate:local": "wrangler d1 migrations apply zerohead-connect --local",
     "generate:vectors": "tsx scripts/generate-vectors.ts",
-    "generate:dev-vars": "tsx scripts/generate-dev-vars.ts"
+    "generate:dev-vars": "tsx scripts/generate-dev-vars.ts",
+    "interop": "tsx scripts/interop.ts"
   },
   "dependencies": {
     "@hpke/core": "^1.10.0",
