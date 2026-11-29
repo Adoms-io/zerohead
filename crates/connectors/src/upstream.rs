@@ -2,6 +2,12 @@
 //!
 //! This is the only place a credential is used. A session lives for one operation: connect,
 //! list the tools, maybe call one, close. Nothing is kept open between operations.
+//!
+//! All of it runs on a runtime of its own whose threads log nothing. The SDK prints every
+//! message it receives at trace level, and a server can repeat a credential back, so the
+//! only way to be sure no log line carries one is to give those threads no logger at all.
+//! The same separation means a server that makes the SDK work hard, or panic, does so away
+//! from the caller's threads.
 //
 // ponytail: one session per operation costs a handshake each time. Keep one session per
 // connector if the delay ever matters; the HTTP connection itself is already reused.
@@ -29,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
+use crate::catalog::{Catalog, catalog};
 use crate::config::{Connector, Limits};
 use crate::secret::{Redactor, clean_line, cut};
 
@@ -92,7 +99,7 @@ impl Failure {
 
 /// The HTTP client every connector shares. It follows no redirects, so a credential is never
 /// sent anywhere but the address the owner gave, and it uses no proxy.
-pub(crate) fn http_client(limits: &Limits) -> Result<reqwest::Client, reqwest::Error> {
+fn http_client(limits: &Limits) -> Result<reqwest::Client, reqwest::Error> {
     // rustls needs a crypto provider chosen once per process. If the program already chose
     // one, that choice stands and this does nothing.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -102,6 +109,157 @@ pub(crate) fn http_client(limits: &Limits) -> Result<reqwest::Client, reqwest::E
         .connect_timeout(limits.connect_timeout)
         .user_agent(concat!("zerohead/", env!("CARGO_PKG_VERSION")))
         .build()
+}
+
+/// Everything that talks to outside servers, on its own silent runtime.
+#[derive(Clone)]
+pub(crate) struct Upstream {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    /// Taken out only to shut it down.
+    runtime: Option<tokio::runtime::Runtime>,
+    http: reqwest::Client,
+    limits: Limits,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // Without waiting, so that dropping a gateway inside async code is allowed.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+impl fmt::Debug for Upstream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Upstream")
+    }
+}
+
+/// Stops the task when whoever waits for it goes away.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Upstream {
+    pub(crate) fn new(limits: Limits) -> Result<Self, String> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("zerohead-connectors")
+            .enable_all()
+            .on_thread_start(|| {
+                // Kept for the life of the thread: nothing these threads log goes anywhere.
+                std::mem::forget(tracing::subscriber::set_default(
+                    tracing::subscriber::NoSubscriber::default(),
+                ));
+            })
+            .build()
+            .map_err(|error| error.to_string())?;
+        let http = http_client(&limits).map_err(|error| error.to_string())?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                runtime: Some(runtime),
+                http,
+                limits,
+            }),
+        })
+    }
+
+    /// Runs `work` on the silent runtime and waits for it.
+    async fn quietly<T: Send + 'static>(
+        &self,
+        stage: Stage,
+        work: impl Future<Output = Result<T, Failure>> + Send + 'static,
+    ) -> Result<T, Failure> {
+        let stopped = || {
+            Failure::new(
+                FailureKind::Protocol,
+                stage,
+                "the connector's client stopped unexpectedly",
+            )
+        };
+        let Some(runtime) = &self.inner.runtime else {
+            return Err(stopped());
+        };
+        let mut task = AbortOnDrop(runtime.spawn(work));
+        // A panic inside the SDK ends here, as a failed call.
+        (&mut task.0).await.unwrap_or_else(|_| Err(stopped()))
+    }
+
+    /// Connects, reads the tool list and closes.
+    pub(crate) async fn catalog(
+        &self,
+        connector: &Connector,
+        redactor: &Redactor,
+        cancel: &CancellationToken,
+    ) -> Result<Catalog, Failure> {
+        let (inner, connector) = (self.inner.clone(), connector.clone());
+        let (redactor, cancel) = (redactor.clone(), cancel.clone());
+        self.quietly(Stage::Connect, async move {
+            let (session, catalog) = inner.open(&connector, &redactor, &cancel).await?;
+            session.close().await;
+            Ok(catalog)
+        })
+        .await
+    }
+
+    /// Connects, reads the tool list, and calls `tool` if the server lists it in a form
+    /// that can be exposed. `None` means it does not, and nothing was called. Reading the
+    /// list first on the same session is also what lets the SDK send the headers a tool's
+    /// schema asks for.
+    pub(crate) async fn call(
+        &self,
+        connector: &Connector,
+        redactor: &Redactor,
+        tool: &str,
+        arguments: Map<String, Value>,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Value>, Failure> {
+        let (inner, connector, tool) = (self.inner.clone(), connector.clone(), tool.to_owned());
+        let (redactor, cancel) = (redactor.clone(), cancel.clone());
+        self.quietly(Stage::Connect, async move {
+            let (session, catalog) = inner.open(&connector, &redactor, &cancel).await?;
+            if !catalog.tools.iter().any(|listed| listed.name == tool) {
+                session.close().await;
+                return Ok(None);
+            }
+            let called = session
+                .call(&tool, arguments, &inner.limits, &redactor, &cancel)
+                .await;
+            session.close().await;
+            called.map(Some)
+        })
+        .await
+    }
+}
+
+impl Inner {
+    async fn open(
+        &self,
+        connector: &Connector,
+        redactor: &Redactor,
+        cancel: &CancellationToken,
+    ) -> Result<(Session, Catalog), Failure> {
+        let session =
+            Session::connect(&self.http, connector, &self.limits, redactor, cancel).await?;
+        match session.list(&self.limits, redactor, cancel).await {
+            Ok(raw) => {
+                let catalog = catalog(&connector.config().slug, &raw, &self.limits, redactor);
+                Ok((session, catalog))
+            }
+            Err(failure) => {
+                session.close().await;
+                Err(failure)
+            }
+        }
+    }
 }
 
 /// Runs one stage under its time limit and the caller's cancel.
@@ -126,12 +284,12 @@ async fn bounded<T>(
     }
 }
 
-pub(crate) struct Session {
+struct Session {
     service: RunningService<RoleClient, ClientConfig>,
 }
 
 impl Session {
-    pub(crate) async fn connect(
+    async fn connect(
         http: &reqwest::Client,
         connector: &Connector,
         limits: &Limits,
@@ -177,7 +335,7 @@ impl Session {
     }
 
     /// The server's tools as raw JSON objects, in the server's order.
-    pub(crate) async fn list(
+    async fn list(
         &self,
         limits: &Limits,
         redactor: &Redactor,
@@ -202,7 +360,7 @@ impl Session {
 
     /// Calls one tool and returns the raw result. Dropping the request, which is what a
     /// timeout or cancel does, tells the server to stop.
-    pub(crate) async fn call(
+    async fn call(
         &self,
         tool: &str,
         arguments: Map<String, Value>,
@@ -231,7 +389,7 @@ impl Session {
         }
     }
 
-    pub(crate) async fn close(mut self) {
+    async fn close(mut self) {
         let _ = self.service.close_with_timeout(CLOSE_TIMEOUT).await;
     }
 }

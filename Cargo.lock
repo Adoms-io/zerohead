@@ -2699,6 +2699,7 @@ dependencies = [
  "chacha20poly1305",
  "futures-util",
  "http",
+ "log",
  "reqwest",
  "rmcp",
  "rustls",
@@ -2709,6 +2710,8 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "tracing",
+ "tracing-subscriber",
  "zeroize",
 ]
 

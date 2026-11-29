@@ -484,6 +484,230 @@ mod tests {
         }
     }
 
+    fn config(url: &str) -> ConnectorConfig {
+        ConnectorConfig {
+            id: "c1".into(),
+            slug: "github".into(),
+            name: "GitHub".into(),
+            url: url.into(),
+            auth: AuthScheme::Bearer,
+            headers: BTreeMap::new(),
+            enabled: true,
+            approval: ApprovalRule::default(),
+        }
+    }
+
+    fn build(config: ConnectorConfig) -> Result<Connector, ConfigError> {
+        Connector::new(config, Some(Secret::new("tok_ABCDEFGHIJKLMNOP")))
+    }
+
+    #[test]
+    fn an_address_must_be_https_or_this_computer_and_carry_no_secret() {
+        for good in [
+            "https://api.example.test/mcp/",
+            "http://127.0.0.1:8000/mcp",
+            "http://localhost:8000/mcp",
+            "http://[::1]:8000/mcp",
+            "HTTPS://Example.Test",
+        ] {
+            assert!(build(config(good)).is_ok(), "{good}");
+        }
+        for bad in [
+            "http://example.test/mcp",
+            "http://192.168.1.10/mcp",
+            "http://localhost.example.test/mcp",
+            "ftp://example.test/",
+            "file:///etc/passwd",
+            "example.test/mcp",
+            "",
+        ] {
+            assert_eq!(build(config(bad)).unwrap_err(), ConfigError::Url, "{bad}");
+        }
+        for leaky in [
+            "https://user:pass@example.test/mcp",
+            "https://token@example.test/mcp",
+            "https://example.test/mcp?api_key=abc",
+            "https://example.test/mcp#frag",
+        ] {
+            assert_eq!(
+                build(config(leaky)).unwrap_err(),
+                ConfigError::UrlCarriesSecret,
+                "{leaky}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_short_name_is_lowercase_letters_and_digits() {
+        for good in ["a", "github", "g2", "abcdefghijkl"] {
+            let mut c = config("https://e.test");
+            c.slug = good.into();
+            assert!(build(c).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "GitHub",
+            "git_hub",
+            "git-hub",
+            "2g",
+            "abcdefghijklm",
+            "gité",
+        ] {
+            let mut c = config("https://e.test");
+            c.slug = bad.into();
+            assert_eq!(build(c).unwrap_err(), ConfigError::Slug, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_credential_must_match_the_scheme_and_be_long_enough_to_redact() {
+        let plain = config("https://e.test");
+        let with = |secret: &str| Connector::new(plain.clone(), Some(Secret::new(secret)));
+        assert_eq!(with("short").unwrap_err(), ConfigError::Credential);
+        assert_eq!(
+            with("has a\nnewline in it\n").unwrap_err(),
+            ConfigError::Credential
+        );
+        assert_eq!(with(" leading-space").unwrap_err(), ConfigError::Credential);
+        assert_eq!(
+            with("clé-secrète-longue").unwrap_err(),
+            ConfigError::Credential
+        );
+        assert_eq!(
+            with("two words here").unwrap_err(),
+            ConfigError::BearerToken
+        );
+        assert_eq!(
+            Connector::new(plain.clone(), None).unwrap_err(),
+            ConfigError::CredentialMissing
+        );
+        let mut open = plain.clone();
+        open.auth = AuthScheme::None;
+        assert_eq!(
+            Connector::new(open, Some(Secret::new("tok_ABCDEFGHIJKLMNOP"))).unwrap_err(),
+            ConfigError::CredentialUnexpected
+        );
+        // A header credential may contain spaces, as in `Basic dXNlcjpwYXNz`.
+        let mut header = plain.clone();
+        header.auth = AuthScheme::Header {
+            name: "Authorization".into(),
+        };
+        assert!(Connector::new(header, Some(Secret::new("Basic dXNlcjpwYXNz"))).is_ok());
+        // No error text above could hold a credential: the errors carry no such field.
+        assert!(!format!("{:?}", with("short").unwrap_err()).contains("short"));
+    }
+
+    #[test]
+    fn headers_cannot_take_over_the_connection_or_smuggle_a_credential() {
+        for (name, extra_ok, auth_ok) in [
+            ("X-MCP-Readonly", true, true),
+            ("X-Api-Key", true, true),
+            ("Authorization", false, true),
+            ("Cookie", false, true),
+            ("Host", false, false),
+            ("Content-Type", false, false),
+            ("Accept", false, false),
+            ("Mcp-Session-Id", false, false),
+            ("Mcp-Method", false, false),
+            ("bad name", false, false),
+            ("", false, false),
+        ] {
+            let mut extra = config("https://e.test");
+            extra.headers.insert(name.into(), "v".into());
+            assert_eq!(build(extra).is_ok(), extra_ok, "extra header {name:?}");
+            let mut auth = config("https://e.test");
+            auth.auth = AuthScheme::Header { name: name.into() };
+            assert_eq!(build(auth).is_ok(), auth_ok, "credential header {name:?}");
+        }
+        let mut bad_value = config("https://e.test");
+        bad_value.headers.insert("X-A".into(), "line\nbreak".into());
+        assert_eq!(
+            build(bad_value).unwrap_err(),
+            ConfigError::HeaderValue("X-A".into())
+        );
+        // The same header cannot be both the credential and an extra.
+        let mut twice = config("https://e.test");
+        twice.auth = AuthScheme::Header {
+            name: "X-Api-Key".into(),
+        };
+        twice.headers.insert("x-api-key".into(), "v".into());
+        assert_eq!(
+            build(twice).unwrap_err(),
+            ConfigError::HeaderName("x-api-key".into())
+        );
+    }
+
+    #[test]
+    fn grants_are_per_agent_and_add_up() {
+        let connector = build(config("https://e.test")).unwrap();
+        let grant = |agent: &str, scope: GrantScope| Grant {
+            agent_id: agent.into(),
+            connector_id: "c1".into(),
+            scope,
+        };
+        let tools =
+            |names: &[&str]| GrantScope::Tools(names.iter().map(|n| n.to_string()).collect());
+        let access = Access::new(
+            vec![connector],
+            vec![
+                grant("a", tools(&["read"])),
+                grant("a", tools(&["search"])),
+                grant("b", GrantScope::Connector),
+                Grant {
+                    agent_id: "c".into(),
+                    connector_id: "other".into(),
+                    scope: GrantScope::Connector,
+                },
+            ],
+        )
+        .unwrap();
+        assert!(access.allows("a", "c1", "read") && access.allows("a", "c1", "search"));
+        assert!(!access.allows("a", "c1", "write"));
+        assert!(access.allows("b", "c1", "anything"));
+        assert!(!access.allows("c", "c1", "read") && !access.reaches("c", "c1"));
+        assert!(!access.allows("nobody", "c1", "read"));
+        // Names are exact: no patterns, no case folding.
+        assert!(!access.allows("a", "c1", "READ") && !access.allows("a", "c1", "*"));
+    }
+
+    #[test]
+    fn a_stored_connector_reads_back_and_fills_in_safe_defaults() {
+        let stored = r#"{"id":"c1","slug":"gh","name":"GitHub","url":"https://e.test"}"#;
+        let config: ConnectorConfig = serde_json::from_str(stored).unwrap();
+        assert_eq!(config.auth, AuthScheme::None);
+        assert_eq!(config.approval, ApprovalRule::Always);
+        assert!(config.enabled);
+        let full = ConnectorConfig {
+            auth: AuthScheme::Header {
+                name: "X-Api-Key".into(),
+            },
+            approval: ApprovalRule::AllExcept(["read".to_owned()].into()),
+            ..config
+        };
+        let text = serde_json::to_string(&full).unwrap();
+        assert!(
+            text.contains(r#""auth":{"type":"header","name":"X-Api-Key"}"#),
+            "{text}"
+        );
+        assert!(
+            text.contains(r#""approval":{"type":"all_except","tools":["read"]}"#),
+            "{text}"
+        );
+        assert_eq!(
+            serde_json::from_str::<ConnectorConfig>(&text).unwrap(),
+            full
+        );
+        let grant = Grant {
+            agent_id: "a".into(),
+            connector_id: "c1".into(),
+            scope: GrantScope::Connector,
+        };
+        assert_eq!(
+            serde_json::to_string(&grant).unwrap(),
+            r#"{"agent_id":"a","connector_id":"c1","scope":{"type":"connector"}}"#
+        );
+    }
+
     #[test]
     fn odd_tool_names_are_refused_not_altered() {
         let long = "a".repeat(MAX_EXPOSED_NAME);

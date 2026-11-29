@@ -144,3 +144,120 @@ pub fn open(key: &SecretKey, context: &str, sealed: &str) -> Result<Secret, Vaul
     let text = std::str::from_utf8(&plain).map_err(|_| VaultError::CannotOpen)?;
     Ok(Secret::new(text))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "tok_ABCDEFGHIJKLMNOP";
+
+    #[test]
+    fn a_sealed_credential_opens_with_the_same_key_and_place() {
+        let key = SecretKey::generate();
+        let sealed = seal(&key, "company-1/connector-1", &Secret::new(TOKEN)).unwrap();
+        let opened = open(&key, "company-1/connector-1", &sealed).unwrap();
+        assert_eq!(opened, Secret::new(TOKEN));
+        // Sealing twice gives different text, so equal credentials cannot be spotted.
+        let again = seal(&key, "company-1/connector-1", &Secret::new(TOKEN)).unwrap();
+        assert_ne!(sealed, again);
+    }
+
+    #[test]
+    fn the_stored_form_does_not_contain_the_credential() {
+        let key = SecretKey::generate();
+        let sealed = seal(&key, "c", &Secret::new(TOKEN)).unwrap();
+        assert!(sealed.starts_with("v1."));
+        assert!(!sealed.contains(TOKEN));
+        let raw = URL_SAFE_NO_PAD.decode(&sealed[3..]).unwrap();
+        assert!(
+            !raw.windows(8)
+                .any(|window| TOKEN.as_bytes().windows(8).any(|w| w == window))
+        );
+        assert!(!sealed.contains(&URL_SAFE_NO_PAD.encode(TOKEN)));
+    }
+
+    #[test]
+    fn a_wrong_key_a_wrong_place_and_damage_all_fail_cleanly() {
+        let key = SecretKey::generate();
+        let sealed = seal(&key, "company-1/connector-1", &Secret::new(TOKEN)).unwrap();
+        let fails = |result: Result<Secret, VaultError>| {
+            let error = result.unwrap_err();
+            assert!(matches!(error, VaultError::CannotOpen), "{error:?}");
+            assert!(!error.to_string().contains(TOKEN));
+        };
+        fails(open(
+            &SecretKey::generate(),
+            "company-1/connector-1",
+            &sealed,
+        ));
+        // Copied onto another connector, or another company.
+        fails(open(&key, "company-1/connector-2", &sealed));
+        fails(open(&key, "company-2/connector-1", &sealed));
+        // One character changed.
+        let mut damaged = sealed.clone().into_bytes();
+        let last = damaged.len() - 1;
+        damaged[last] = if damaged[last] == b'A' { b'B' } else { b'A' };
+        fails(open(
+            &key,
+            "company-1/connector-1",
+            &String::from_utf8(damaged).unwrap(),
+        ));
+        for malformed in [
+            "",
+            "v1.",
+            "v2.AAAA",
+            "plain text",
+            "v1.not base64!",
+            &sealed[..20],
+        ] {
+            let error = open(&key, "company-1/connector-1", malformed).unwrap_err();
+            assert!(
+                matches!(error, VaultError::Malformed),
+                "{malformed:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_file_is_created_once_and_read_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("connector.key");
+        let first = SecretKey::load_or_create(&path).unwrap();
+        let second = SecretKey::load_or_create(&path).unwrap();
+        assert_eq!(first.encode(), second.encode());
+        // What one seals the other opens, and the file holds the key's text form.
+        let sealed = seal(&first, "c", &Secret::new(TOKEN)).unwrap();
+        assert_eq!(open(&second, "c", &sealed).unwrap(), Secret::new(TOKEN));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, *first.encode());
+        assert_eq!(
+            SecretKey::decode(&format!("{text}\n")).unwrap().encode(),
+            first.encode()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn a_damaged_key_file_is_an_error_and_is_left_alone() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("connector.key");
+        std::fs::write(&path, "not a key").unwrap();
+        assert!(matches!(
+            SecretKey::load_or_create(&path),
+            Err(VaultError::BadKey)
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a key");
+        assert!(matches!(SecretKey::decode("AAAA"), Err(VaultError::BadKey)));
+    }
+
+    #[test]
+    fn a_key_never_prints() {
+        let key = SecretKey::generate();
+        assert_eq!(format!("{key:?}"), "SecretKey([redacted])");
+    }
+}

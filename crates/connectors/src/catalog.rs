@@ -33,7 +33,8 @@ pub struct CatalogTool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SkipReason {
-    /// No name, or a name with characters outside `A-Z a-z 0-9 _ -`.
+    /// No name, a name with characters outside `A-Z a-z 0-9 _ -`, or a name that repeats a
+    /// credential.
     BadName,
     /// The exposed name would be longer than agents' tools accept.
     NameTooLong,
@@ -95,7 +96,8 @@ fn sanitise(
     redactor: &Redactor,
 ) -> Result<CatalogTool, SkipReason> {
     let name = raw["name"].as_str().unwrap_or("");
-    if !valid_tool(name) {
+    // A name is passed on as it is, so one that repeats a credential cannot be passed on.
+    if !valid_tool(name) || redactor.text(name) != name {
         return Err(SkipReason::BadName);
     }
     if exposed_name(slug, name).is_none() {

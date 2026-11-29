@@ -6,7 +6,8 @@
 //! 1. the name must be a connector tool name that leads to a connector of this company;
 //! 2. the connector must be switched on;
 //! 3. the agent must hold a grant that covers the tool;
-//! 4. the arguments must be a JSON object within the size limit;
+//! 4. the arguments must be a JSON object within the size limit, and must not repeat a
+//!    credential of any of the company's connectors;
 //! 5. a tool that needs approval stops here, unless the owner approved this exact call;
 //! 6. only then: connect, read the tool list, and call the tool if the server still lists it.
 //!
@@ -21,19 +22,18 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{
-    Catalog, ExposedTool, ToolOutput, arguments_digest, catalog, expose, output, summarise,
-    summarise_text,
+    Catalog, ExposedTool, ToolOutput, arguments_digest, expose, output, summarise, summarise_text,
 };
 use crate::config::{Access, Connector, Limits, split_exposed};
 use crate::secret::{Redactor, clean_line, cut};
-use crate::upstream::{Failure, FailureKind, Session, http_client};
+use crate::upstream::{Failure, FailureKind, Upstream};
 
 const MAX_SHOWN_NAME: usize = 64;
 
 #[derive(Debug, Error)]
 pub enum GatewayError {
-    #[error("the HTTP client could not be set up: {0}")]
-    Http(String),
+    #[error("the client for outside servers could not be set up: {0}")]
+    Setup(String),
 }
 
 /// One agent's request to call a connector tool, as it arrived at the tool endpoint.
@@ -58,7 +58,8 @@ pub enum Denial {
     ConnectorOff,
     /// The agent holds no grant that covers this tool.
     NotGranted,
-    /// The arguments are not a JSON object, or are larger than the limit.
+    /// The arguments are not a JSON object, are larger than the limit, or repeat a
+    /// connector's credential.
     BadArguments,
     /// An approved call whose arguments no longer match what was approved.
     ApprovalMismatch,
@@ -104,7 +105,9 @@ impl CallOutcome {
         match self {
             Self::Completed(out) => (out.text.clone(), out.is_error),
             Self::Denied(Denial::BadArguments) => (
-                "The arguments must be a JSON object within the size limit.".to_owned(),
+                "The arguments were refused: they must be a JSON object within the size limit, \
+                 and must not contain a connector's credential."
+                    .to_owned(),
                 true,
             ),
             Self::Denied(_) => ("That is not a tool you can use.".to_owned(), true),
@@ -185,17 +188,19 @@ pub struct Listing {
 }
 
 /// Connects to outside MCP servers for one install. It holds no connector, grant or
-/// credential: those arrive with every request, as an [`Access`].
+/// credential: those arrive with every request, as an [`Access`]. It owns two threads, on
+/// which all the talking to outside servers happens; they stop when the last copy of the
+/// gateway is dropped.
 #[derive(Debug, Clone)]
 pub struct Gateway {
-    http: reqwest::Client,
+    upstream: Upstream,
     limits: Limits,
 }
 
 impl Gateway {
     pub fn new(limits: Limits) -> Result<Self, GatewayError> {
-        let http = http_client(&limits).map_err(|error| GatewayError::Http(error.to_string()))?;
-        Ok(Self { http, limits })
+        let upstream = Upstream::new(limits.clone()).map_err(GatewayError::Setup)?;
+        Ok(Self { upstream, limits })
     }
 
     pub fn limits(&self) -> &Limits {
@@ -210,9 +215,7 @@ impl Gateway {
         cancel: &CancellationToken,
     ) -> Result<Catalog, Failure> {
         let redactor = Redactor::new(connector.credential());
-        let (session, catalog) = self.open(connector, &redactor, cancel).await?;
-        session.close().await;
-        Ok(catalog)
+        self.upstream.catalog(connector, &redactor, cancel).await
     }
 
     /// The tools `agent_id` may see, from every connector it holds a grant on. Connectors
@@ -231,15 +234,11 @@ impl Gateway {
             .filter(|c| c.config().enabled && access.reaches(agent_id, &c.config().id))
             .collect();
         reachable.sort_by(|a, b| a.config().slug.cmp(&b.config().slug));
-        let catalogs = join_all(reachable.iter().map(|connector| async {
-            match self.open(connector, &redactor, cancel).await {
-                Ok((session, catalog)) => {
-                    session.close().await;
-                    Ok(catalog)
-                }
-                Err(failure) => Err(failure),
-            }
-        }))
+        let catalogs = join_all(
+            reachable
+                .iter()
+                .map(|connector| self.upstream.catalog(connector, &redactor, cancel)),
+        )
         .await;
 
         let mut listing = Listing::default();
@@ -281,6 +280,11 @@ impl Gateway {
     ) -> CallReport {
         let mut attempt =
             Attempt::start(access, &request.agent_id, &request.tool, &request.arguments);
+        // No tool is ever listed under a name that repeats a credential, so a call by such a
+        // name is a guess, and nothing of it may travel further.
+        if attempt.redactor.text(&request.tool) != request.tool {
+            return attempt.denied(Denial::UnknownTool, "the name repeats a credential");
+        }
         let Some((slug, tool)) = split_exposed(&request.tool) else {
             return attempt.denied(Denial::UnknownTool, "not a connector tool name");
         };
@@ -361,6 +365,14 @@ impl Gateway {
         if arguments.to_string().len() > self.limits.max_arguments_bytes {
             return attempt.denied(Denial::BadArguments, "the arguments are too large");
         }
+        // An agent has no business holding a credential. If one turns up in its arguments it
+        // goes nowhere: not to this server, not to another connector's, not into storage.
+        if attempt.carries_credential {
+            return attempt.denied(
+                Denial::BadArguments,
+                "the arguments repeat a connector's credential",
+            );
+        }
         if !call.approved && config.approval.needs_approval(call.tool) {
             let request = ApprovalRequest {
                 agent_id: call.agent_id.to_owned(),
@@ -382,22 +394,19 @@ impl Gateway {
             unreachable!("built as an object above");
         };
 
-        let redactor = &attempt.redactor;
-        let (session, catalog) = match self.open(call.connector, redactor, cancel).await {
-            Ok(opened) => opened,
-            Err(failure) => return attempt.failed(failure),
-        };
-        if !catalog.tools.iter().any(|listed| listed.name == call.tool) {
-            session.close().await;
-            return attempt.denied(Denial::UnknownTool, "the server does not list this tool");
-        }
-        let called = session
-            .call(call.tool, arguments, &self.limits, redactor, cancel)
+        let called = self
+            .upstream
+            .call(
+                call.connector,
+                &attempt.redactor,
+                call.tool,
+                arguments,
+                cancel,
+            )
             .await;
-        session.close().await;
         match called {
-            Ok(raw) => {
-                let out = output(&config.slug, &raw, &self.limits, redactor);
+            Ok(Some(raw)) => {
+                let out = output(&config.slug, &raw, &self.limits, &attempt.redactor);
                 attempt.record.result_summary = Some(summarise_text(&out.text));
                 attempt.record.result_bytes = Some(out.bytes as u64);
                 let status = if out.is_error {
@@ -407,29 +416,8 @@ impl Gateway {
                 };
                 attempt.finish(CallOutcome::Completed(out), status, None)
             }
+            Ok(None) => attempt.denied(Denial::UnknownTool, "the server does not list this tool"),
             Err(failure) => attempt.failed(failure),
-        }
-    }
-
-    /// Connects and reads the tool list. Every call does this on its own session, which is
-    /// also what lets the SDK send the headers a tool's schema asks for.
-    async fn open(
-        &self,
-        connector: &Connector,
-        redactor: &Redactor,
-        cancel: &CancellationToken,
-    ) -> Result<(Session, Catalog), Failure> {
-        let limits = &self.limits;
-        let session = Session::connect(&self.http, connector, limits, redactor, cancel).await?;
-        match session.list(limits, redactor, cancel).await {
-            Ok(raw) => {
-                let catalog = catalog(&connector.config().slug, &raw, limits, redactor);
-                Ok((session, catalog))
-            }
-            Err(failure) => {
-                session.close().await;
-                Err(failure)
-            }
         }
     }
 }
@@ -448,6 +436,8 @@ struct Call<'a> {
 struct Attempt {
     record: CallRecord,
     redactor: Redactor,
+    /// The arguments contain a credential of one of the company's connectors.
+    carries_credential: bool,
     clock: Instant,
 }
 
@@ -459,6 +449,9 @@ impl Attempt {
         let started_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as i64);
+        let mut redacted = arguments.clone();
+        redactor.value(&mut redacted);
+        let carries_credential = redacted != *arguments;
         let record = CallRecord {
             agent_id: agent_id.to_owned(),
             exposed_name: shown,
@@ -477,6 +470,7 @@ impl Attempt {
         Self {
             record,
             redactor,
+            carries_credential,
             clock: Instant::now(),
         }
     }
@@ -484,7 +478,7 @@ impl Attempt {
     /// Records which connector and tool the name led to.
     fn note(&mut self, connector: &Connector, tool: &str) {
         self.record.connector_id = Some(connector.config().id.clone());
-        self.record.tool = Some(tool.to_owned());
+        self.record.tool = Some(self.redactor.text(tool));
     }
 
     fn finish(

@@ -29,7 +29,10 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+tracing.workspace = true
 zeroize = "1"
 
 [dev-dependencies]
 axum.workspace = true
+log = "0.4"
+tracing-subscriber.workspace = true
