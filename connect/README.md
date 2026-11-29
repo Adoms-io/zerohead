@@ -71,7 +71,7 @@ pnpm run generate:device-vector    # the third
 pnpm --dir connect interop
 ```
 
-One command, on this machine only, not part of CI. It needs the Rust toolchain (it builds `crates/link` and `zerohead`) and takes about three minutes, one of which is spent waiting for a 60-second pass to expire.
+One command, on this machine only, not part of CI. It needs the Rust toolchain (it builds `crates/link` and `zerohead`) and takes about four minutes, one of which is spent waiting for a 60-second pass to expire.
 
 It runs the three real parts against each other over loopback:
 

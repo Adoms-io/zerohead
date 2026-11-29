@@ -386,11 +386,15 @@ async fn start(state: &AppState, link: stored::StoredLink) -> Result<Running, St
     let url = stored::service_url(&link.service_url)?;
     let cfg = ConnectConfig::new(url).map_err(|error| error.to_string())?;
     let store = state.store.clone();
-    let keys = tokio::task::spawn_blocking(move || store.connect_pins())
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?;
+    let (keys, refused) = tokio::task::spawn_blocking(move || {
+        Ok::<_, zerohead_store::StoreError>((store.connect_pins()?, store.connect_refused()?))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| error.to_string())?;
     let connect = state.connect.clone();
+    // Refusals are in place before the first socket can open.
+    *connect.refused() = refused;
     let pins = Arc::new(Pins {
         store: state.store.clone(),
         keys: Mutex::new(keys),
@@ -477,7 +481,7 @@ async fn serve_session(state: AppState, active: Arc<Active>, session: Session) {
         tokio::spawn(look_up_names(connect.clone(), active));
     }
 
-    let (code, reason) = remote::serve(&state, device.id, parts).await;
+    let ((code, reason), transport) = remote::serve(&state, device.id, parts).await;
 
     let closer = connect
         .lock()
@@ -487,6 +491,7 @@ async fn serve_session(state: AppState, active: Arc<Active>, session: Session) {
     if let Some(closer) = closer {
         closer.close(code, reason);
     }
+    drop(transport);
     let store = state.store.clone();
     let _ =
         tokio::task::spawn_blocking(move || store.connect_device_seen(&connect_device_id)).await;

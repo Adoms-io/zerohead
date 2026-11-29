@@ -94,20 +94,23 @@ impl Transport for RemoteTransport {
     }
 }
 
-/// Serves a session as `device` until it ends, and says how to close it.
+/// Serves a session as `device` until it ends, and says how to close it. The transport comes
+/// back with the code: the caller closes the session before dropping it, because a dropped
+/// transport alone would close the session with `1000` and lose the code.
 pub(crate) async fn serve(
     state: &AppState,
     device: DeviceId,
     parts: SessionParts,
-) -> (u16, &'static str) {
+) -> ((u16, &'static str), RemoteTransport) {
     let mut transport = RemoteTransport::new(parts);
     let ended = ws::serve(&mut transport, state, ws::Session::signed_in(device), None).await;
-    transport.refused.unwrap_or(match ended {
+    let code = transport.refused.unwrap_or(match ended {
         Ended::Revoked => (4401, "unauthorized"),
         Ended::Lagged => (1000, "events_lagged"),
         Ended::ServerStopping => (1000, "server_stopping"),
         Ended::Gone | Ended::LoginTimeout => (1000, "normal_closure"),
-    })
+    });
+    (code, transport)
 }
 
 #[cfg(test)]
