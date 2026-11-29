@@ -111,4 +111,19 @@ describe("SearchSnippet", () => {
     expect(marks).toEqual(["SQLite", "storage"]);
     expect(container.textContent).toContain("<script>alert(1)</script>");
   });
+
+  it("preserves literal Markdown brackets when query terms are provided", () => {
+    const { container } = render(
+      <SearchSnippet
+        snippet="nightly [snapshots]. ![Architecture diagram](https://example.com/a.png)"
+        query="snapshots"
+      />,
+    );
+
+    const marks = Array.from(container.querySelectorAll("mark")).map(
+      (el) => el.textContent,
+    );
+    expect(marks).toEqual(["snapshots"]);
+    expect(container.textContent).toContain("![Architecture diagram]");
+  });
 });

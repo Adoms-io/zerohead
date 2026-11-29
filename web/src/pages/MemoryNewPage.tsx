@@ -157,7 +157,7 @@ export function MemoryNewPage() {
                   type="button"
                   aria-pressed={editorMode === "write"}
                   onClick={() => setEditorMode("write")}
-                  className={`inline-flex min-h-9 items-center gap-1.5 rounded-md px-3 text-xs font-medium cursor-pointer ${
+                  className={`inline-flex min-h-11 sm:min-h-9 items-center gap-1.5 rounded-md px-3 text-xs font-medium cursor-pointer ${
                     editorMode === "write"
                       ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
                       : "text-[var(--text-secondary)] hover:text-[var(--text)]"
@@ -170,7 +170,7 @@ export function MemoryNewPage() {
                   type="button"
                   aria-pressed={editorMode === "preview"}
                   onClick={() => setEditorMode("preview")}
-                  className={`inline-flex min-h-9 items-center gap-1.5 rounded-md px-3 text-xs font-medium cursor-pointer ${
+                  className={`inline-flex min-h-11 sm:min-h-9 items-center gap-1.5 rounded-md px-3 text-xs font-medium cursor-pointer ${
                     editorMode === "preview"
                       ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
                       : "text-[var(--text-secondary)] hover:text-[var(--text)]"

@@ -249,7 +249,7 @@ export function TaskDetailPage() {
           </div>
           <Link
             to={memoryPageHref(handoffPath)}
-            className="inline-flex min-h-9 items-center gap-1 font-medium text-[var(--accent-text)] underline underline-offset-2"
+            className="inline-flex min-h-11 sm:min-h-9 items-center gap-1 font-medium text-[var(--accent-text)] underline underline-offset-2"
           >
             Handoff
             <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />

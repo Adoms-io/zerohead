@@ -52,7 +52,13 @@ export interface RunningServer {
   cleanup: () => void;
 }
 
-export async function startZeroheadServer(): Promise<RunningServer> {
+export interface StartServerOptions {
+  fakeScenario?: string;
+}
+
+export async function startZeroheadServer(
+  options: StartServerOptions = {},
+): Promise<RunningServer> {
   ensureBinariesBuilt();
 
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zerohead-web-e2e-"));
@@ -82,7 +88,7 @@ export async function startZeroheadServer(): Promise<RunningServer> {
       cwd: REPO_ROOT,
       env: {
         ...process.env,
-        ZEROHEAD_FAKE_SCENARIO: "complete_task",
+        ZEROHEAD_FAKE_SCENARIO: options.fakeScenario ?? "complete_task",
       },
       stdio: ["ignore", "pipe", "pipe"],
     },

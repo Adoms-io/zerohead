@@ -97,7 +97,7 @@ export function MemoryLayout({ children }: { children?: ReactNode }) {
       <div className="space-y-4">
         <nav
           aria-label="Memory sections"
-          className="grid grid-cols-4 gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1"
+          className="flex items-center gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1"
         >
           {TABS.map(({ to, label, icon: Icon, match }) => {
             const active = isTabActive(match);
@@ -108,14 +108,14 @@ export function MemoryLayout({ children }: { children?: ReactNode }) {
                 to={to}
                 onClick={(e) => handleTabClick(e, to)}
                 aria-current={active ? "page" : undefined}
-                className={`flex min-h-11 items-center justify-center gap-1 rounded-lg px-1 py-2 text-xs font-medium transition-colors sm:gap-1.5 sm:px-3 sm:text-sm ${
+                className={`flex min-h-11 flex-auto items-center justify-center gap-1 rounded-lg px-2 py-2 text-xs font-medium whitespace-nowrap transition-colors sm:flex-1 sm:gap-1.5 sm:px-3 sm:text-sm ${
                   active
                     ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
                     : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
                 }`}
               >
                 <Icon className="hidden h-4 w-4 shrink-0 sm:block" aria-hidden="true" />
-                <span className="truncate">{label}</span>
+                <span>{label}</span>
                 {showBadge ? (
                   <span
                     aria-label={`${pendingCount} pending proposal${pendingCount === 1 ? "" : "s"}`}

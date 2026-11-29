@@ -53,10 +53,12 @@ export function MemorySearchPage() {
         />
         <Input
           id="memory-search-input"
-          type="search"
+          type="text"
+          inputMode="search"
+          role="searchbox"
           aria-label="Search memory pages"
           placeholder="Search decisions, skills, knowledge…"
-          className="pl-10 pr-11"
+          className="pl-10 pr-12"
           value={input}
           onChange={(e) => setInput(e.target.value)}
           autoFocus
@@ -69,7 +71,7 @@ export function MemorySearchPage() {
               setInput("");
               setDebouncedQuery("");
             }}
-            className="absolute top-1/2 right-1 flex h-10 w-10 -translate-y-1/2 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer"
+            className="absolute top-1/2 right-0.5 flex h-11 w-11 -translate-y-1/2 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -127,7 +129,7 @@ export function MemorySearchPage() {
                     </p>
                     {hit.snippet ? (
                       <div className="pl-6 pt-0.5">
-                        <SearchSnippet snippet={hit.snippet} />
+                        <SearchSnippet snippet={hit.snippet} query={debouncedQuery} />
                       </div>
                     ) : null}
                   </div>

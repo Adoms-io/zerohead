@@ -85,7 +85,7 @@ function ProposalCard({
             type="button"
             aria-pressed={viewMode === "rendered"}
             onClick={() => setViewMode("rendered")}
-            className={`inline-flex min-h-9 items-center gap-1 rounded-md px-2.5 text-xs font-medium cursor-pointer ${
+            className={`inline-flex min-h-11 sm:min-h-9 items-center gap-1 rounded-md px-2.5 text-xs font-medium cursor-pointer ${
               viewMode === "rendered"
                 ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
                 : "text-[var(--text-secondary)] hover:text-[var(--text)]"
@@ -98,7 +98,7 @@ function ProposalCard({
             type="button"
             aria-pressed={viewMode === "raw"}
             onClick={() => setViewMode("raw")}
-            className={`inline-flex min-h-9 items-center gap-1 rounded-md px-2.5 text-xs font-medium cursor-pointer ${
+            className={`inline-flex min-h-11 sm:min-h-9 items-center gap-1 rounded-md px-2.5 text-xs font-medium cursor-pointer ${
               viewMode === "raw"
                 ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
                 : "text-[var(--text-secondary)] hover:text-[var(--text)]"

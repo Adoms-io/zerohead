@@ -592,6 +592,23 @@ export function useWriteMemoryPage() {
     mutationFn: async (params: MemoryWriteParams) =>
       (await client.rpc("memory.write", params)).change,
     onSuccess: (_change, params) => {
+      const heading = params.content
+        .split(/\r?\n/)
+        .find((line) => line.startsWith("# ") && line.slice(2).trim().length > 0);
+      const fallbackTitle =
+        params.path
+          .split("/")
+          .pop()
+          ?.replace(/\.md$/i, "") || params.path;
+      const derivedTitle = heading ? heading.slice(2).trim() : fallbackTitle;
+      queryClient.setQueryData<MemoryPage>(
+        queryKeys.memoryPage(params.company_id, params.path),
+        {
+          path: params.path,
+          title: derivedTitle,
+          content: params.content,
+        },
+      );
       void queryClient.invalidateQueries({
         queryKey: queryKeys.memoryPagesAll(params.company_id),
       });

@@ -492,4 +492,375 @@ for (const vp of VIEWPORTS) {
       }
     }
   });
+
+  test(`company memory flow and security audit at ${vp.name} (${vp.width}x${vp.height})`, async ({
+    browser,
+  }) => {
+    ensureScreenshotDirs();
+    let server: RunningServer | null = null;
+    const context = await browser.newContext({
+      viewport: { width: vp.width, height: vp.height },
+      colorScheme: "light",
+      serviceWorkers: "allow",
+    });
+    const page = await context.newPage();
+
+    const consoleErrors: string[] = [];
+    const failedRequests: string[] = [];
+    const externalRequests: string[] = [];
+    let allowedHost: string | null = null;
+
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        consoleErrors.push(msg.text());
+      }
+    });
+    page.on("pageerror", (err) => {
+      consoleErrors.push(`pageerror: ${err.message}`);
+    });
+    page.on("request", (req) => {
+      if (!allowedHost) return;
+      try {
+        const parsed = new URL(req.url());
+        if (
+          parsed.protocol === "http:" ||
+          parsed.protocol === "https:" ||
+          parsed.protocol === "ws:" ||
+          parsed.protocol === "wss:"
+        ) {
+          if (parsed.host !== allowedHost) {
+            externalRequests.push(`${req.method()} ${req.url()}`);
+          }
+        }
+      } catch {
+        // Ignore non-URL schemes
+      }
+    });
+    page.on("requestfailed", (req) => {
+      failedRequests.push(
+        `${req.method()} ${req.url()} (${req.failure()?.errorText ?? "failed"})`,
+      );
+    });
+    page.on("response", (res) => {
+      if (res.status() >= 400) {
+        failedRequests.push(`${res.status()} ${res.url()}`);
+      }
+    });
+
+    const navLocator = () =>
+      vp.isPhone
+        ? page.locator('nav[aria-label="Primary navigation"]')
+        : page.locator('nav[aria-label="Main navigation"]');
+
+    try {
+      server = await startZeroheadServer({ fakeScenario: "write_memory" });
+      allowedHost = new URL(server.baseUrl).host;
+
+      // Pair and create company + project
+      await page.goto(`${server.baseUrl}/pair#code=${server.pairingCode}`);
+      await expect(page.getByText("Create your first company")).toBeVisible();
+      await page.getByLabel("Company name").fill("Memory Labs");
+      await page.getByRole("button", { name: "Create company" }).click();
+      await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
+
+      await navLocator().getByRole("link", { name: "Projects" }).click();
+      await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "New project" }).click();
+      await page.getByLabel("Name").fill("Core Repo");
+      await page.getByLabel("Working folder").fill(server.projectDir);
+      await page.getByRole("button", { name: "Create project" }).click();
+      await expect(page.getByText("Core Repo")).toBeVisible();
+
+      // 1. Owner writes a page, edits it, finds it by search, and sees both changes in the feed
+      await navLocator().getByRole("link", { name: /Memory/ }).click();
+      await expect(page.getByText("Company memory is empty")).toBeVisible();
+      await assertScreenLayout(page, `${vp.name}-memory-empty`, vp);
+
+      await page.getByRole("button", { name: "Write the first page" }).click();
+      await expect(
+        page.getByRole("heading", { name: "New memory page", exact: true }),
+      ).toBeVisible();
+      await page.getByLabel("Folder").selectOption("decisions");
+      await page.getByLabel("File name").fill("database");
+      await page
+        .getByLabel("Markdown content")
+        .fill(
+          [
+            "# Database Choice",
+            "",
+            "We use SQLite per company for clean isolation.",
+            "",
+            "![Architecture diagram](https://external-tracker.invalid/pixel.png)",
+            "",
+            "[Unsafe action](javascript:alert(1))",
+            "",
+            "<script>window.__xss = 1;</script>",
+          ].join("\n"),
+        );
+      await page.getByLabel("Change note (optional)").fill("Document SQLite decision");
+      await page.getByRole("button", { name: "Create page" }).click();
+
+      // Verify rendered page and security guarantees (zero <img>, zero <script>, safe link)
+      await expect(
+        page.getByRole("heading", { name: "Database Choice", exact: true }).first(),
+      ).toBeVisible();
+      await expect(page.getByText("decisions/database.md")).toBeVisible();
+      expect(await page.locator("main img").count()).toBe(0);
+      expect(await page.locator("main script").count()).toBe(0);
+      const imgAsLink = page.getByRole("link", { name: "Architecture diagram" });
+      await expect(imgAsLink).toHaveAttribute(
+        "href",
+        "https://external-tracker.invalid/pixel.png",
+      );
+      await expect(imgAsLink).toHaveAttribute("target", "_blank");
+      await expect(imgAsLink).toHaveAttribute("rel", "noopener noreferrer");
+      expect(await page.getByRole("link", { name: "Unsafe action" }).count()).toBe(0);
+      await expect(page.getByText("Unsafe action")).toBeVisible();
+
+      // Edit the page and capture editor screenshot
+      await page.getByRole("button", { name: "Edit" }).click();
+      const editorArea = page.getByLabel("Markdown content");
+      await expect(editorArea).toBeVisible();
+      await editorArea.fill(
+        [
+          "# Database Choice",
+          "",
+          "We use SQLite per company for clean isolation.",
+          "",
+          "Backup schedule: nightly encrypted snapshots.",
+          "",
+          "![Architecture diagram](https://external-tracker.invalid/pixel.png)",
+        ].join("\n"),
+      );
+      await page.getByLabel("Change note (optional)").fill("Add backup schedule");
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await assertScreenLayout(page, `${vp.name}-memory-editor`, vp);
+      await saveScreenshot(page, `${vp.name}-memory-editor-light.png`);
+
+      await page.getByRole("button", { name: "Save page" }).click();
+      await expect(
+        page.getByText("Backup schedule: nightly encrypted snapshots."),
+      ).toBeVisible();
+      await page.evaluate(() => window.scrollTo(0, 0));
+
+      // Light + dark screenshots of an opened memory page
+      await assertScreenLayout(page, `${vp.name}-memory-page-light`, vp);
+      await saveScreenshot(page, `${vp.name}-memory-page-light.png`);
+      await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+      await expect(page.locator("body")).toHaveCSS(
+        "background-color",
+        "rgb(11, 15, 23)",
+      );
+      await assertScreenLayout(page, `${vp.name}-memory-page-dark`, vp);
+      await saveScreenshot(page, `${vp.name}-memory-page-dark.png`);
+      await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
+      await expect(page.locator("body")).toHaveCSS(
+        "background-color",
+        "rgb(248, 250, 252)",
+      );
+
+      // Find it by search
+      await page
+        .locator('nav[aria-label="Memory sections"]')
+        .getByRole("link", { name: "Search" })
+        .click();
+      await page.getByLabel("Search memory pages").fill("snapshots");
+      await expect(page.getByText("Database Choice")).toBeVisible();
+      await expect(page.getByText("decisions/database.md")).toBeVisible();
+      await expect(page.locator("main mark", { hasText: "snapshots" })).toBeVisible();
+      await assertScreenLayout(page, `${vp.name}-memory-search`, vp);
+      await saveScreenshot(page, `${vp.name}-memory-search-light.png`);
+
+      // Verify both owner changes appear in the change feed
+      await page
+        .locator('nav[aria-label="Memory sections"]')
+        .getByRole("link", { name: "Changes" })
+        .click();
+      const changesFeed = page.getByRole("list", { name: "Memory change feed" });
+      await expect(changesFeed.getByText("Add backup schedule")).toBeVisible();
+      await expect(changesFeed.getByText("Document SQLite decision")).toBeVisible();
+
+      // 2. Trusted agent run with write_memory adds a page and a handoff, both appearing live
+      await navLocator().getByRole("link", { name: "Agents" }).click();
+      await page.getByRole("button", { name: "New agent" }).click();
+      await page.getByLabel("Name").fill("Ada");
+      await page.getByLabel("Title").fill("Staff Engineer");
+      await page.getByLabel("Adapter").selectOption("claude_code");
+      await page.getByLabel("Command override").fill(FAKE_AGENT_BIN);
+      await page.getByLabel("Memory trust").selectOption("trusted");
+      await page.getByRole("button", { name: "Create agent" }).click();
+      await expect(page.getByRole("link", { name: /Ada/ })).toBeVisible();
+
+      await navLocator().getByRole("link", { name: "Tasks" }).click();
+      await page.getByRole("button", { name: "New task" }).click();
+      const taskDialog1 = page.getByRole("dialog");
+      await taskDialog1.getByLabel("Title").fill("Document runtime notes");
+      await taskDialog1
+        .getByLabel("Assignee", { exact: true })
+        .selectOption({ label: "Ada — Staff Engineer" });
+      await taskDialog1
+        .getByLabel("Project", { exact: true })
+        .selectOption({ label: "Core Repo" });
+      await taskDialog1.getByRole("button", { name: "Create task" }).click();
+
+      // Immediately open Memory Pages to verify live updates without reload
+      await navLocator().getByRole("link", { name: /Memory/ }).click();
+      await expect(page.getByText("Fake Agent Note")).toBeVisible({ timeout: 30_000 });
+      await expect(
+        page.getByText(/Handoff: Task #1 — Document runtime notes/),
+      ).toBeVisible({ timeout: 30_000 });
+
+      // Light + dark screenshots of Pages list
+      await assertScreenLayout(page, `${vp.name}-memory-pages-light`, vp);
+      await saveScreenshot(page, `${vp.name}-memory-pages-light.png`);
+      await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+      await expect(page.locator("body")).toHaveCSS(
+        "background-color",
+        "rgb(11, 15, 23)",
+      );
+      await assertScreenLayout(page, `${vp.name}-memory-pages-dark`, vp);
+      await saveScreenshot(page, `${vp.name}-memory-pages-dark.png`);
+      await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
+      await expect(page.locator("body")).toHaveCSS(
+        "background-color",
+        "rgb(248, 250, 252)",
+      );
+
+      // Verify Handoff link on Task #1 detail opens the handoff page
+      await navLocator().getByRole("link", { name: "Tasks" }).click();
+      await page.getByRole("link", { name: /Document runtime notes/ }).click();
+      await expect(page.getByRole("link", { name: "Handoff" })).toBeVisible();
+      await page.getByRole("link", { name: "Handoff" }).click();
+      await expect(page.getByText("handoffs/task-1.md")).toBeVisible();
+      await expect(
+        page.getByText(/written automatically by zerohead and is replaced after each run/i),
+      ).toBeVisible();
+
+      // 3. Owner opens the agent's change, sees the diff, undoes it, and the page is gone
+      await page
+        .locator('nav[aria-label="Memory sections"]')
+        .getByRole("link", { name: "Changes" })
+        .click();
+      const agentChangeItem = page
+        .getByRole("list", { name: "Memory change feed" })
+        .locator("> li")
+        .filter({ hasText: "Record note from fake agent" })
+        .first();
+      await expect(agentChangeItem).toBeVisible();
+      await expect(agentChangeItem.getByText("Ada", { exact: true })).toBeVisible();
+      await assertScreenLayout(page, `${vp.name}-memory-changes`, vp);
+      await saveScreenshot(page, `${vp.name}-memory-changes-light.png`);
+
+      await agentChangeItem.getByRole("button", { name: "View diff" }).click();
+      await expect(agentChangeItem.getByText("+# Fake Agent Note")).toBeVisible();
+      await assertScreenLayout(page, `${vp.name}-memory-diff`, vp);
+      await saveScreenshot(page, `${vp.name}-memory-diff-light.png`);
+
+      await agentChangeItem.getByRole("button", { name: "Undo change" }).click();
+      const undoDialog = page.getByRole("dialog");
+      await expect(
+        undoDialog.getByRole("heading", { name: "Undo this change?" }),
+      ).toBeVisible();
+      await undoDialog.getByRole("button", { name: "Undo change" }).click();
+      await expect(
+        page
+          .getByRole("list", { name: "Memory change feed" })
+          .getByText("Undo: Record note from fake agent"),
+      ).toBeVisible({ timeout: 15_000 });
+
+      await page
+        .locator('nav[aria-label="Memory sections"]')
+        .getByRole("link", { name: "Pages" })
+        .click();
+      await expect(page.getByText("Database Choice")).toBeVisible();
+      await expect(page.getByText("Fake Agent Note")).toBeHidden();
+
+      // 4. Low-trust agent run produces a proposal, badge shows it, and owner approves it
+      await navLocator().getByRole("link", { name: "Agents" }).click();
+      await page.getByRole("button", { name: "New agent" }).click();
+      await page.getByLabel("Name").fill("Junior");
+      await page.getByLabel("Title").fill("Apprentice");
+      await page.getByLabel("Adapter").selectOption("claude_code");
+      await page.getByLabel("Command override").fill(FAKE_AGENT_BIN);
+      await page.getByLabel("Memory trust").selectOption("low");
+      await page.getByRole("button", { name: "Create agent" }).click();
+      await expect(page.getByRole("link", { name: /Junior/ })).toBeVisible();
+
+      // Confirm agent detail screen shows trust level
+      await page.getByRole("link", { name: /Junior/ }).first().click();
+      await expect(page.getByText("Low trust")).toBeVisible();
+      await expect(page.getByText("Low (waits for approval)")).toBeVisible();
+
+      // Assign a task to Junior to trigger a proposal
+      await navLocator().getByRole("link", { name: "Tasks" }).click();
+      await page.getByRole("button", { name: "New task" }).click();
+      const taskDialog2 = page.getByRole("dialog");
+      await taskDialog2.getByLabel("Title").fill("Propose knowledge update");
+      await taskDialog2
+        .getByLabel("Assignee", { exact: true })
+        .selectOption({ label: "Junior — Apprentice" });
+      await taskDialog2
+        .getByLabel("Project", { exact: true })
+        .selectOption({ label: "Core Repo" });
+      await taskDialog2.getByRole("button", { name: "Create task" }).click();
+
+      // Badge on Memory navigation entry shows 1 pending proposal live
+      const navBadge = page.getByTestId(
+        vp.isPhone
+          ? "memory-proposals-badge-mobile"
+          : "memory-proposals-badge-desktop",
+      );
+      await expect(navBadge).toHaveText("1", { timeout: 30_000 });
+
+      await navLocator().getByRole("link", { name: /Memory/ }).click();
+      await page
+        .locator('nav[aria-label="Memory sections"]')
+        .getByRole("link", { name: /Proposals/ })
+        .click();
+      await expect(page.getByText("knowledge/fake-agent-note.md")).toBeVisible();
+      await expect(page.getByText("Record note from fake agent")).toBeVisible();
+      await expect(
+        page.getByRole("heading", { name: "Fake Agent Note", exact: true }),
+      ).toBeVisible();
+      await assertScreenLayout(page, `${vp.name}-memory-proposals`, vp);
+      await saveScreenshot(page, `${vp.name}-memory-proposals-light.png`);
+
+      // Approve the proposal
+      await page.getByRole("button", { name: "Approve" }).click();
+      await expect(page.getByText("No pending proposals")).toBeVisible();
+      await expect(navBadge).toBeHidden();
+
+      // Approved page appears in Pages and change appears in Changes
+      await page
+        .locator('nav[aria-label="Memory sections"]')
+        .getByRole("link", { name: "Pages" })
+        .click();
+      await expect(page.getByText("Fake Agent Note")).toBeVisible();
+
+      await page
+        .locator('nav[aria-label="Memory sections"]')
+        .getByRole("link", { name: "Changes" })
+        .click();
+      await expect(
+        page
+          .getByRole("list", { name: "Memory change feed" })
+          .locator("> li")
+          .first(),
+      ).toContainText("Record note from fake agent");
+
+      // 5. Zero console errors, zero failed requests, and zero requests to any external host
+      expect(consoleErrors, `console errors: ${consoleErrors.join("; ")}`).toEqual([]);
+      expect(failedRequests, `failed requests: ${failedRequests.join("; ")}`).toEqual([]);
+      expect(
+        externalRequests,
+        `unexpected requests to external hosts: ${externalRequests.join("; ")}`,
+      ).toEqual([]);
+    } finally {
+      await context.close();
+      if (server) {
+        await server.stop();
+        server.cleanup();
+      }
+    }
+  });
 }
