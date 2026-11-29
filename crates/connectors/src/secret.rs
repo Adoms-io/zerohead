@@ -4,16 +4,15 @@
 //! This module is the second: every piece of text that leaves the crate passes through a
 //! [`Redactor`] built from the credentials in play.
 
-use std::collections::HashSet;
 use std::fmt;
 
 use serde_json::Value;
 use zeroize::Zeroizing;
 
-/// What replaces a credential, or a piece of one, in text.
+/// What replaces a credential in text.
 pub(crate) const REDACTED: &str = "[redacted]";
 
-/// The shortest credential accepted, and the shortest piece of one that redaction finds.
+/// The shortest credential accepted. A shorter one would also match ordinary words.
 pub const MIN_SECRET_LEN: usize = 8;
 
 /// A credential held in memory. It has no `Serialize`, its `Debug` prints nothing of the value,
@@ -38,56 +37,73 @@ impl fmt::Debug for Secret {
     }
 }
 
-/// Finds credentials in text, whole or in part.
+/// Finds whole credentials in text.
 ///
-/// It knows every run of [`MIN_SECRET_LEN`] bytes of every credential, so a credential that
-/// was cut somewhere upstream is still caught as long as 8 of its characters survive
-/// together. Shorter pieces, and transformed copies (base64, reversed, split up), are not
-/// caught: the server on the other end already holds the credential, so this guards against
-/// reflection by accident, not against a server that sets out to leak its own key.
+/// **Whole, and only whole, on purpose.** Agents choose some of the text this runs over: a
+/// tool's arguments, a tool's name, anything a tool echoes back. If a piece of a credential
+/// were enough to match, an agent that knows a public prefix could try one next character at
+/// a time and watch which guess gets redacted or refused, and read the credential out. A
+/// match on the whole value tells an agent nothing it did not already have.
+///
+/// So this does not catch pieces, or transformed copies (base64, reversed, split up). It
+/// does not need to catch pieces cut by this crate, because every cut here happens after
+/// redaction, and no text is taken from anything upstream that cuts first.
 #[derive(Clone, Default)]
 pub(crate) struct Redactor {
-    windows: HashSet<[u8; MIN_SECRET_LEN]>,
+    secrets: Vec<Secret>,
 }
 
 impl Redactor {
     pub(crate) fn new<'a>(secrets: impl IntoIterator<Item = &'a Secret>) -> Self {
-        let mut windows = HashSet::new();
-        for secret in secrets {
-            for window in secret.expose().as_bytes().windows(MIN_SECRET_LEN) {
-                let mut key = [0u8; MIN_SECRET_LEN];
-                key.copy_from_slice(window);
-                windows.insert(key);
-            }
-        }
-        Self { windows }
+        let secrets = secrets
+            .into_iter()
+            .filter(|secret| secret.expose().len() >= MIN_SECRET_LEN)
+            .cloned()
+            .collect();
+        Self { secrets }
     }
 
-    /// `text` with every credential, and every piece of one of 8 characters or more, replaced.
+    /// `text` with every copy of every credential replaced.
     pub(crate) fn text(&self, text: &str) -> String {
-        let bytes = text.as_bytes();
-        if self.windows.is_empty() || bytes.len() < MIN_SECRET_LEN {
+        // Every copy of every credential, found on the text as it came, so that replacing
+        // one cannot hide another that overlaps it.
+        let mut found: Vec<(usize, usize)> = Vec::new();
+        for secret in &self.secrets {
+            let needle = secret.expose();
+            let mut from = 0;
+            while let Some(at) = text[from..].find(needle) {
+                let start = from + at;
+                found.push((start, start + needle.len()));
+                // One character on, not past the match, so a copy that overlaps is found.
+                from = start + text[start..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        if found.is_empty() {
             return text.to_owned();
         }
+        found.sort_unstable();
         let mut out = String::with_capacity(text.len());
-        // `done` is how far `text` has been dealt with, either copied or replaced. Credentials
-        // are ASCII, so every match starts and ends on a character boundary.
+        // `done` is how far `text` has been dealt with, either copied or replaced.
         let mut done = 0;
-        let mut in_run = false;
-        for start in 0..=bytes.len() - MIN_SECRET_LEN {
-            if !self.windows.contains(&bytes[start..start + MIN_SECRET_LEN]) {
-                continue;
-            }
-            // Matches that overlap or touch are one run, and a run gets one marker.
-            if !in_run || start > done {
+        let mut marked = false;
+        for (start, end) in found {
+            // Copies that overlap or touch get one marker between them.
+            if !marked || start > done {
                 out.push_str(&text[done..start]);
                 out.push_str(REDACTED);
-                in_run = true;
+                marked = true;
             }
-            done = start + MIN_SECRET_LEN;
+            done = done.max(end);
         }
         out.push_str(&text[done..]);
         out
+    }
+
+    /// Whether `text` holds a whole credential.
+    pub(crate) fn finds(&self, text: &str) -> bool {
+        self.secrets
+            .iter()
+            .any(|secret| text.contains(secret.expose()))
     }
 
     /// Redacts every string and every object key inside `value`. Walking the value, rather
@@ -181,33 +197,58 @@ mod tests {
     }
 
     #[test]
-    fn whole_credentials_and_pieces_of_them_are_replaced() {
+    fn every_copy_of_a_whole_credential_is_replaced() {
         let r = redactor(&["tok_ABCDEFGHIJKLMNOP"]);
         assert_eq!(r.text("a tok_ABCDEFGHIJKLMNOP b"), "a [redacted] b");
-        // Twice, back to back, and at both ends.
+        assert_eq!(r.text("tok_ABCDEFGHIJKLMNOP"), "[redacted]");
+        assert_eq!(
+            r.text("tok_ABCDEFGHIJKLMNOP, tok_ABCDEFGHIJKLMNOP."),
+            "[redacted], [redacted]."
+        );
+        // Back to back is one run, with one marker.
         assert_eq!(
             r.text("tok_ABCDEFGHIJKLMNOPtok_ABCDEFGHIJKLMNOP"),
             "[redacted]"
         );
-        assert_eq!(r.text("tok_ABCDEFGHIJKLMNOP"), "[redacted]");
-        // A piece cut out of the middle, and a prefix left by a cut upstream.
-        assert_eq!(r.text("x EFGHIJKLMN y"), "x [redacted] y");
-        assert_eq!(r.text("error: tok_ABCD"), "error: [redacted]");
-        // Two separate pieces get two markers, with the text between them kept.
-        assert_eq!(
-            r.text("tok_ABCD and IJKLMNOP."),
-            "[redacted] and [redacted]."
-        );
-        // Seven characters are below what can be told apart from ordinary text.
-        assert_eq!(r.text("tok_ABC"), "tok_ABC");
         assert_eq!(r.text("nothing here"), "nothing here");
+        assert!(r.finds("x tok_ABCDEFGHIJKLMNOP y") && !r.finds("x tok_ABCDEFGHIJKLMNO y"));
+    }
+
+    #[test]
+    fn a_piece_of_a_credential_is_not_matched_because_that_would_be_an_oracle() {
+        // If a piece matched, an agent could guess the next character and watch.
+        let r = redactor(&["tok_ABCDEFGHIJKLMNOP"]);
+        for piece in [
+            "tok_ABCDEFGHIJKLMNO",
+            "ok_ABCDEFGHIJKLMNOP",
+            "ABCDEFGH",
+            "tok_ABCD",
+        ] {
+            assert_eq!(r.text(piece), piece);
+            assert!(!r.finds(piece));
+        }
+    }
+
+    #[test]
+    fn credentials_that_overlap_in_the_text_are_both_gone() {
+        // One ends where the other begins, and one contains itself shifted by a character.
+        let r = redactor(&["abcdefgh-shared", "shared-ijklmnop", "aaaaaaaa"]);
+        assert_eq!(r.text("x abcdefgh-shared-ijklmnop y"), "x [redacted] y");
+        assert_eq!(r.text("x aaaaaaaaa y"), "x [redacted] y");
+        // A credential too short to tell from ordinary words is not used at all.
+        assert_eq!(redactor(&["short"]).text("a short word"), "a short word");
     }
 
     #[test]
     fn text_around_a_match_keeps_its_non_ascii_characters() {
         let r = redactor(&["secret-value-1234"]);
         assert_eq!(r.text("é secret-value-1234 ü"), "é [redacted] ü");
-        assert_eq!(r.text("日本secret-v語"), "日本[redacted]語");
+        assert_eq!(r.text("日本secret-value-1234語"), "日本[redacted]語");
+        // A credential that is not ASCII is matched on character boundaries too.
+        assert_eq!(
+            redactor(&["clé-secrète"]).text("la clé-secrète."),
+            "la [redacted]."
+        );
     }
 
     #[test]

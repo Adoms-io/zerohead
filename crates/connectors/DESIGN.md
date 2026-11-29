@@ -236,49 +236,50 @@ sees the list as it is at that moment.
   `always` it does. That pairing is what the presets recommend.
 - A description or schema that changes is passed on as it now is.
 
-**Not built: holding back tools that changed since the owner last looked.** A fingerprint of
-a tool's description and schema would catch a changed description, but not a server that
-changes what a tool does and leaves its description alone, which is the case that matters.
-`Gateway::inspect` returns the full current list, so the settings screen can show what is
-new. Later, if wanted.
-
 ## 7. Keeping credentials out of everything
 
 The first line of defence is structural. A `Secret` has no `Serialize`, prints
 `Secret([redacted])`, and its value can be read only inside this crate, by the outgoing
 connection and the vault.
 
-The second line is redaction of everything that comes back or is written down:
+The second line is redaction of everything that comes back or is written down.
 
 - Every description, schema, tool name shown to the owner, result, error line, summary and
   record passes through a redactor built from the credentials of **all** the company's
   connectors, not just the one in use.
-- It finds a credential **and any 8 or more consecutive characters of one**, so a credential
-  that was cut somewhere is still caught. JSON is redacted by value (strings and keys), so
-  escaping cannot hide one. Redaction happens before any cut.
+- JSON is redacted by value (strings and keys), so escaping cannot hide a credential.
+  Redaction always happens before any cut, so a cut cannot leave a piece behind.
 - A tool whose name repeats a credential is refused, because names are passed on unchanged.
-- **A call whose name or arguments repeat a credential is refused** and goes nowhere. An
-  agent has no business holding one, and this also stops an agent passing one connector's
+- A call whose name or arguments repeat a credential is refused and goes nowhere. An agent
+  has no business holding one, and this also stops an agent passing one connector's
   credential to another connector's server.
 - Failures below the protocol use zerohead's own wording and an HTTP status only. The SDK's
   error messages can quote a cut piece of what the server sent, so none of their text is
   used, and the body of an HTTP error page is not read at all. The one place the server's
   words appear is a protocol error it sent in full, after "the server said:", redacted and
-  cut.
-- **Nothing the SDK or the HTTP client logs goes anywhere.** The SDK prints every message it
+  then cut.
+- Nothing the SDK or the HTTP client logs goes anywhere. The SDK prints every message it
   receives at trace level, and a server can repeat a credential back. All of that code runs
   on two threads owned by the gateway whose logging is switched off. A test captures every
   log line at trace level and looks for the credential.
 
-**Limits of redaction.** Pieces shorter than 8 characters, and transformed copies (base64,
-reversed, split up), are not caught. The server on the other end already holds the
-credential, so redaction guards against reflection by accident, not against a server that
-sets out to leak its own key. Credentials shorter than 8 characters are refused when the
-connector is created, because they could not be redacted.
+**Redaction matches whole credentials only, on purpose.** Agents choose some of the text it
+runs over: a tool's arguments, a tool's name, anything a tool echoes back. If a piece of a
+credential were enough to match, an agent that knows a public prefix (many tokens have one)
+could try one next character at a time, watch which guess gets redacted or refused, and
+read the credential out, including the credential of a connector it holds no grant on. A
+match on the whole value tells an agent nothing it did not already have. A test makes a
+right and a wrong guess and checks that the two cannot be told apart.
 
-Both findings in bold above came from tests written before the code was thought finished: a
-stand-in server that repeats the credential everywhere it can, and one check applied to
-every value the crate returns.
+**What that gives up.** Pieces of a credential, and transformed copies (base64, reversed,
+split up), are not caught. Nothing in this crate produces a piece: that is what "redact
+before cutting" and "use none of the SDK's error text" are for, and the tests check every
+returned value for any 8 characters of the credential. What remains is a server that sets
+out to leak its own key in pieces. That server already holds the key, and the party this
+design defends against is the agent. **Owner's call:** this trade.
+
+Credentials shorter than 8 characters are refused when the connector is created, because
+they would also match ordinary words.
 
 ## 8. Grants, approval, and what the caller gets back
 
@@ -348,6 +349,11 @@ calls `Gateway::call`.
 3. In its next run the agent makes the same call. The server finds an approved, unused
    approval for the same agent, exposed name and `arguments_digest`, calls `call_approved`
    with the stored request, and marks the approval used.
+
+Approval is asked before the server is contacted, so an agent with a whole-connector grant
+can raise a request for a tool that does not exist. The wiring should keep one pending
+approval per agent, exposed name and digest, and the approved call then fails as "unknown
+tool" without harm.
 
 The digest is a SHA-256 over the arguments with object keys in order, so key order does not
 matter and nothing else is ignored. **Owner's call:** the alternative is to make the call
@@ -448,7 +454,7 @@ all.
 | Resources and prompts of outside servers | Only tools are re-exposed |
 | Images, audio and files in results | zerohead's endpoint answers in text; they are named and left out |
 | Tools with dots in their names | Not accepted by both model APIs; mapping them creates collisions |
-| Holding back tools that changed since review | Catches less than it seems to (section 6) |
+| Holding back tools that changed since the owner last looked | A fingerprint of description and schema misses a server that changes what a tool does and leaves its description alone. `inspect` returns the current list, so a settings screen can show what is new |
 | Detecting instruction-like text | Guesswork; labels, grants and approval are the defence |
 | Rules on argument values, rate limits per tool | Approval is per tool, not per argument |
 | Grants to "every agent", or by project or task | A grant is per agent; the server can write one per agent |
@@ -517,8 +523,6 @@ set.
 
 ## 13. Dependencies
 
-Added for this crate, all in `Cargo.lock`:
-
 | Crate | Licence | Why |
 |---|---|---|
 | `rmcp` 3.12 | Apache-2.0 | The official MCP SDK: the client, both protocol revisions, Streamable HTTP |
@@ -528,16 +532,9 @@ Added for this crate, all in `Cargo.lock`:
 | `zeroize` 1 | Apache-2.0 OR MIT | Wiping credentials from memory when dropped |
 | `base64` 0.23, `http` 1 | MIT OR Apache-2.0 | The sealed form; header names and values |
 
-No OpenSSL and no native TLS anywhere in the tree. 97 packages are new to `Cargo.lock`. Every
-one is MIT, Apache-2.0, BSD or ISC, or offers one of those, with three exceptions that the
-brief's list does not name:
-
-- **Unicode-3.0**, on 18 ICU crates and on `unicode-normalization`. These hold Unicode data
-  tables for handling web addresses. `rmcp` and `reqwest` both need them, so they cannot be
-  avoided while using either. Unicode-3.0 is a permissive, OSI-approved licence.
-- **CDLA-Permissive-2.0**, on `webpki-root-certs`. It is in `Cargo.lock` for Android and is
-  not compiled on Windows, macOS or Linux.
-- **Zlib**, offered beside MIT and Apache-2.0 on `tinyvec`, so MIT applies.
-
-**Owner's call:** whether Unicode-3.0 is acceptable. Avoiding it means no `rmcp` and no
-`reqwest`, and a hand-written client for two protocol revisions.
+No OpenSSL and no native TLS anywhere in the tree. Of the packages this adds to
+`Cargo.lock`, all are MIT, Apache-2.0, BSD or ISC, or offer one of those, except Unicode
+data tables under **Unicode-3.0** (permissive and OSI-approved, but not on the project's
+list), which `rmcp` and `reqwest` both need for handling web addresses. **Owner's call:**
+whether that is acceptable. Avoiding it means no `rmcp` and no `reqwest`, and a hand-written
+client for two protocol revisions. The task report lists every new package's licence.

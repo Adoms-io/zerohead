@@ -286,7 +286,7 @@ impl Gateway {
         let mut attempt = Attempt::start(access, &request.agent_id, &request.tool, &arguments);
         // No tool is ever listed under a name that repeats a credential, so a call by such a
         // name is a guess, and nothing of it may travel further.
-        if attempt.redactor.text(&request.tool) != request.tool {
+        if attempt.redactor.finds(&request.tool) {
             return attempt.denied(Denial::UnknownTool, "the name repeats a credential");
         }
         let Some((slug, tool)) = split_exposed(&request.tool) else {

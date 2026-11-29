@@ -97,7 +97,7 @@ fn sanitise(
 ) -> Result<CatalogTool, SkipReason> {
     let name = raw["name"].as_str().unwrap_or("");
     // A name is passed on as it is, so one that repeats a credential cannot be passed on.
-    if !valid_tool(name) || redactor.text(name) != name {
+    if !valid_tool(name) || redactor.finds(name) {
         return Err(SkipReason::BadName);
     }
     if exposed_name(slug, name).is_none() {

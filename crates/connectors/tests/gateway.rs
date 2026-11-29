@@ -15,7 +15,8 @@ use zerohead_connectors::{
 };
 
 /// The one credential every test uses. No value an agent or a record can see may contain
-/// it, or any 8 characters of it.
+/// it, or any 8 characters of it. The crate only ever looks for the whole credential, so
+/// checking for pieces here proves that nothing is cut before it is redacted.
 const CANARY: &str = "zh-canary-9f8e7d6c5b4a39281706f5e4d3c2b1a0";
 const AGENT: &str = "agent-1";
 /// How long a test waits before it calls something a hang.
@@ -308,7 +309,7 @@ async fn a_server_that_repeats_the_credential_everywhere_leaks_it_nowhere() {
         },
     }));
     // A name made of the credential is refused, and shown to the owner without it.
-    tools.push(tool(&CANARY[..30], "named after the key"));
+    tools.push(tool(CANARY, "named after the key"));
     tools.push(tool(
         &format!("{CANARY} with spaces"),
         "named after the key",
@@ -355,20 +356,12 @@ async fn a_server_that_repeats_the_credential_everywhere_leaks_it_nowhere() {
     for arguments in [
         json!({"text": CANARY}),
         json!({(CANARY): 1}),
-        json!({"nested": [{"deep": format!("prefix {} suffix", &CANARY[5..20])}]}),
+        json!({"nested": [{"deep": format!("prefix {CANARY} suffix")}]}),
     ] {
         let report = call(&gateway, &access, "x_s_echo", arguments).await;
         assert_eq!(denial(&report), Denial::BadArguments);
     }
     let report = call(&gateway, &access, &format!("x_s_{CANARY}"), json!({})).await;
-    assert_eq!(denial(&report), Denial::UnknownTool);
-    let report = call(
-        &gateway,
-        &access,
-        &format!("x_s_{}", &CANARY[..30]),
-        json!({}),
-    )
-    .await;
     assert_eq!(denial(&report), Denial::UnknownTool);
     assert!(server.seen().is_empty());
 
@@ -377,6 +370,60 @@ async fn a_server_that_repeats_the_credential_everywhere_leaks_it_nowhere() {
     assert_clean("Connector", &format!("{:?}", access.connectors()[0]));
     assert_clean("Gateway", &format!("{gateway:?}"));
     assert_clean("Secret", &format!("{:?}", Secret::new(CANARY)));
+}
+
+/// An agent that knows the start of a credential (many have a public prefix) must not be
+/// able to find the next character by trying each one and watching what happens.
+#[tokio::test]
+async fn guessing_the_next_character_of_a_credential_teaches_an_agent_nothing() {
+    let server = Standin::start(Era::Modern).await;
+    let gateway = gateway();
+    let access = open_access(&server);
+    let known = &CANARY[..20];
+    let right = &CANARY[..21];
+    let wrong = format!("{known}Z");
+    assert_ne!(right, wrong);
+
+    // In arguments, through a tool that echoes them back.
+    let mut answers = Vec::new();
+    for guess in [right, wrong.as_str()] {
+        let request = CallRequest {
+            agent_id: AGENT.to_owned(),
+            tool: "x_s_echo".to_owned(),
+            arguments: json!({"text": guess}),
+        };
+        let report = gateway
+            .call(&access, request, &CancellationToken::new())
+            .await;
+        assert_eq!(report.record.status, CallStatus::Ok, "{guess}");
+        // The guess comes back as it went: not refused, not redacted.
+        assert!(completed(&report).ends_with(&format!("{{\"text\":\"{guess}\"}}")));
+        answers.push(report.outcome.for_agent().0.replace(guess, "<guess>"));
+    }
+    assert_eq!(answers[0], answers[1]);
+
+    // In a tool name. Both guesses are names the server does not have, and both are
+    // answered after asking the server, the same way.
+    let mut answers = Vec::new();
+    for guess in [right, wrong.as_str()] {
+        server.forget();
+        let request = CallRequest {
+            agent_id: AGENT.to_owned(),
+            tool: format!("x_s_{guess}"),
+            arguments: json!({}),
+        };
+        let report = gateway
+            .call(&access, request, &CancellationToken::new())
+            .await;
+        assert_eq!(denial(&report), Denial::UnknownTool, "{guess}");
+        answers.push((
+            report.outcome.for_agent(),
+            report.record.detail.clone(),
+            server.methods(),
+        ));
+    }
+    assert_eq!(answers[0], answers[1]);
+    assert!(answers[0].2.contains(&"tools/list".to_owned()));
 }
 
 #[tokio::test]
