@@ -32,8 +32,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      # The version is pinned (here and in rust-toolchain.toml) so a new Rust release cannot
+      # break CI overnight with a new lint or deprecation. Bump both together, on purpose.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.98.1
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@v2
