@@ -6,8 +6,11 @@ mod claude_code;
 pub mod claude_stream;
 mod codex;
 mod codex_stream;
+mod guard;
+mod mcp_file;
 pub mod platform;
 mod process;
+mod redact;
 mod summary;
 
 use std::path::PathBuf;

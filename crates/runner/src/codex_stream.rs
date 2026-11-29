@@ -213,6 +213,19 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_without_usage_still_reports_usage() {
+        let events = Parser::default().line(r#"{"type":"turn.completed"}"#);
+        assert_eq!(
+            events,
+            vec![RunEvent::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_e7: None,
+            }]
+        );
+    }
+
+    #[test]
     fn the_text_fixture() {
         let (events, parser) = parse_fixture("text.jsonl");
         assert_eq!(

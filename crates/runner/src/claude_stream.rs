@@ -109,9 +109,7 @@ impl Parser {
 
         let usage = &message["usage"];
         let cost = cost_e7(line);
-        if !usage.is_object() && cost.is_none() {
-            return Vec::new();
-        }
+        // A result with neither counts nor a price still reports usage, as zeros and no cost.
         vec![RunEvent::Usage {
             input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
             output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
@@ -509,6 +507,19 @@ mod tests {
                 name: "task_comment".into(),
                 ok: true,
                 summary: "saved".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_result_without_usage_or_cost_still_reports_usage() {
+        let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"Done."}"#;
+        assert_eq!(
+            Parser::default().line(line),
+            vec![RunEvent::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_e7: None,
             }]
         );
     }

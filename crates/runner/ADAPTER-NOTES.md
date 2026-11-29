@@ -456,13 +456,29 @@ Not performed. **Proven by help text** (`help.txt` lines 136–187 and `auth-hel
 
 `cursor` 3.32.4 is installed. Help and version only: `tests/fixtures/cursor/help/`. `cursor --help` is the editor launcher (diff, goto, extensions, tunnel). It has no headless prompt and no JSON stdout mode. No live run.
 
+## Unattended Codex MCP tools
+
+`codex exec` cannot show an approval prompt. On Codex 0.172.0 the binary's own message for that case is `MCP tool call cancelled: interactive approval is unavailable in exec mode`. A model may paraphrase that as "approval is unavailable". The earlier zerohead smoke reached `/mcp`, tried `mcp__zerohead__task_comment`, and stopped on that refusal. Shell commands were already in the `workspace-write` sandbox.
+
+What the installed help and the CLI itself show:
+
+- `codex exec --help` has `--sandbox read-only|workspace-write|danger-full-access`, `--approve-for-me`, and `--dangerously-bypass-approvals-and-sandbox`. It does not have `-a` / `--ask-for-approval` (that flag is top-level only; a live `exec` run with `-a never` exited 2).
+- `-c key=value` overrides `~/.codex/config.toml`. The value is parsed as TOML.
+- `codex doctor` on this machine reports approval policy `OnRequest`, filesystem sandbox restricted, and ChatGPT auth with no API key. `~/.codex/config.toml` sets no model, sandbox, or MCP server.
+- Strings in the 0.172.0 binary name the per-server modes `prompt`, `writes`, and `approve` (`AppToolApproval`). `approve` means pre-approve, not "ask". `writes` still asks for a tool that is not read-only. A global `approval_policy=never` does not by itself allow an unannotated MCP tool. Missing tool annotations are treated as risky.
+- The config key added for this in Codex 0.122 (openai/codex PR 20750, issues 17843 and 16501) is `mcp_servers.<name>.default_tools_approval_mode`. `approve` skips review in every permission mode. Per-tool `mcp_servers.<name>.tools.<tool>.approval_mode` exists and was not needed for the smallest change.
+
+Choice: whenever an MCP endpoint is configured, including resume, the adapter adds `-c mcp_servers.zerohead.default_tools_approval_mode="approve"`, quoted with the same TOML basic string as the URL. It does not pass `--dangerously-bypass-approvals-and-sandbox`, does not set global `approval_policy`, and does not pass `--ignore-user-config` (auth still uses `CODEX_HOME`, and a user per-tool override was not observed). `--approve-for-me` is a larger change: it routes every approval, including shell, through automatic review. Shell stays `--sandbox workspace-write` (omitted on resume, as before).
+
+Real smoke, 1 of 8 allowed runs, Codex 0.172.0, `ZEROHEAD_REAL_AGENTS=1 cargo test -p zerohead-server --test real_agents -- --ignored --nocapture real_codex`. The process started, emitted a session id (`01a22420-a0df-7e01-90cb-543db586a9de`), and the rollout (`~/.codex/sessions/2026/11/29/rollout-2026-11-29T02-47-27-01a22420-a0df-7e01-90cb-543db586a9de.jsonl`) records `source: exec`, `cli_version: 0.172.0`, `sandbox_policy.type: workspace-write`, network restricted, and `approval_policy: never` (exec's own recorded policy; the adapter did not pass `approval_policy`). `world_state.tools` contains the key `mcp__zerohead`. The turn then ended with `usage_limit_exceeded` and no agent message: "You've hit your usage limit... try again at Dec 28th, 2026 1:02 AM." No tool was called, so this run does not prove that `approve` lets the model call zerohead. No second run: the reset is a month away, auth is the ChatGPT subscription, and the same command would fail the same way. The tool-call proof remains to be verified by a real run after the limit resets. If that run still refuses, the next step is per-tool `mcp_servers.zerohead.tools.<name>.approval_mode="approve"`, and only after that the server's `tools/list` annotations (`readOnlyHint: true` for reads; for writes both `destructiveHint: false` and `openWorldHint: false`).
+
 ## Adapter command lines
 
-What `claude_code` and `codex` build now. The argv order is locked by tests. Per-run MCP for both CLIs is **unverified against the real CLIs**: the shapes below come from the captured help text and the docs cited above, and the fake agent accepts them. A later supervised run is what exercises a real CLI.
+What `claude_code` and `codex` build now. The argv order is locked by tests.
 
 ### Claude Code
 
-The prompt is written to stdin and stdin is then closed. It is not an argument. Help lists `[prompt]` as optional and describes `-p` as useful for pipes (`help.txt`); it does **not** explicitly say an omitted prompt is read from stdin. That behavior is **unverified against the real CLI**. `--verbose` is kept because the captured runs used it; whether stream-json requires it is **from docs, unverified locally**. `--permission-prompts` is not passed (it is not an adapter config key).
+The prompt is written to stdin and stdin is then closed. It is not an argument. An earlier real run of this adapter finished a task end to end, which is what showed that print mode reads stdin. This fix round did not run Claude. `--verbose` is kept because the captured runs used it. `--permission-prompts` is not passed.
 
 ```
 claude -p \
@@ -474,22 +490,27 @@ claude -p \
   [--resume <session id>] \
   [--max-turns <n>] \
   [--allowedTools <allowed_tools>] \
-  [--mcp-config <json>] \
+  [--mcp-config <private file>] \
+  [--setting-sources project,local] \
   [--strict-mcp-config] \
   [user args...]
 ```
 
 `<mode>` defaults to `bypassPermissions`. Accepted values, from the captured help: `acceptEdits`, `auto`, `bypassPermissions`, `manual`, `dontAsk`, `plan`. Unknown config keys are rejected.
 
-`--strict-mcp-config` is always passed unless `inherit_user_mcp` is true, including when there is no `--mcp-config`. The MCP JSON is `{"mcpServers":{"zerohead":{"type":"http","url":"<url>","headers":{"Authorization":"Bearer <token>"}}}}`. The token is on this command line because the CLI's HTTP header config has nowhere else to put it. It must not appear in an event, an error, or a log line. Spawn and missing-command errors name only the program.
+`config` keys: `command` (default `claude`), `model`, `permission_mode`, `allowed_tools`, `max_turns`, `inherit_user_mcp` (default false), `inherit_user_settings` (default false), `args`, `env`, `secrets`.
 
-`--max-turns` is accepted by the CLI (the captured runs passed it) even though it is absent from the captured `--help`. `allowed_tools` is one string, passed as one `--allowedTools` argument (the spelling in the captured tool run).
+`--setting-sources project,local` is passed unless `inherit_user_settings` is true, so the owner's user settings, plugins, and hooks are not loaded. Project and local settings still load. **To be verified by a real run.** The earlier successful smoke loaded personal plugins because this flag was not passed.
 
-Working directory is the process cwd. There is no cwd flag.
+`--strict-mcp-config` is passed unless `inherit_user_mcp` is true, including when there is no MCP endpoint. When there is one, the JSON `{"mcpServers":{"zerohead":{"type":"http","url":"<url>","headers":{"Authorization":"Bearer <token>"}}}}` is written to a private file and `--mcp-config` receives that path, not the JSON. The file is created only after the executable resolves. On Unix the directory is mode `0700` and the file is mode `0600`, under the temp dir, named `zerohead-mcp-<32 hex chars>/mcp.json`. On Windows the directory is restricted to the current user with `icacls`; if that fails the file is deleted and the run fails. The file and its directory are removed when the run ends, including failure, cancel, and timeout, and also when spawn fails after the file was created. The token is not an argument. **The private file is proven by the fake agent, including `/proc/<pid>/cmdline` during a hang. A real Claude run of this path is still to be verified.**
 
-A `result` line's `total_cost_usd` is converted to e7 from the raw JSON decimal text (half away from zero), not via `f64`. Absent or null is `None`. `rate_limit_event` `utilization` is a 0–1 fraction; `used_pct` is that fraction in percent, rounded to one decimal (`((utilization * 1000).round() / 10)`). `resetsAt` is unix seconds and is stored as milliseconds. When `unifiedWindows` is present, the top-level `rateLimitType` window is not also emitted. Windows are `five_hour` then `seven_day`.
+`--max-turns` is accepted by the CLI (the captured runs passed it) even though it is absent from the captured `--help`. `allowed_tools` is one string, passed as one `--allowedTools` argument.
 
-Exit 0 with no `result` line is still success. A non-`success` subtype (`error_max_turns`) is a failure even when `is_error` is false. Non-zero exit with no result uses the last stderr line: `exited with code N: <line>`.
+Working directory is the process cwd. There is no cwd flag. `args` cannot set `--mcp-config`, `--strict-mcp-config`, `--permission-mode`, `--dangerously-skip-permissions`, `--output-format`, `--setting-sources`, `--settings`, `--permission-prompts`, `--add-dir`, or `--worktree`. The error is `invalid adapter config: args cannot set \`<flag>\`; the adapter sets it`. `--resume`, `--bare`, `--safe-mode`, `--max-budget-usd`, and `--verbose` stay allowed.
+
+A `result` line always emits `Usage`. Missing token counts are zero. A `result` line's `total_cost_usd` is converted to e7 from the raw JSON decimal text (half away from zero), not via `f64`. Absent or null is `cost_e7: None`. `rate_limit_event` `utilization` is a 0–1 fraction; `used_pct` is that fraction in percent, rounded to one decimal (`((utilization * 1000).round() / 10)`). `resetsAt` is unix seconds and is stored as milliseconds. When `unifiedWindows` is present, the top-level `rateLimitType` window is not also emitted. Windows are `five_hour` then `seven_day`.
+
+Exit 0 with no `result` line is still success. A non-`success` subtype (`error_max_turns`) is a failure even when `is_error` is false. Non-zero exit with no result uses the stderr tail: `exited with code N: <tail>`.
 
 ### Codex
 
@@ -505,6 +526,7 @@ codex exec \
   [--sandbox <mode> | --dangerously-bypass-approvals-and-sandbox] \
   [-c mcp_servers.zerohead.url="<toml basic string>"] \
   [-c mcp_servers.zerohead.bearer_token_env_var="ZEROHEAD_MCP_TOKEN"] \
+  [-c mcp_servers.zerohead.default_tools_approval_mode="approve"] \
   [user args...] \
   -
 ```
@@ -517,7 +539,9 @@ codex exec resume \
   --skip-git-repo-check \
   [-m <model>] \
   [--dangerously-bypass-approvals-and-sandbox] \
-  [-c ...] \
+  [-c mcp_servers.zerohead.url=...] \
+  [-c mcp_servers.zerohead.bearer_token_env_var="ZEROHEAD_MCP_TOKEN"] \
+  [-c mcp_servers.zerohead.default_tools_approval_mode="approve"] \
   [user args...] \
   <session id> \
   -
@@ -543,12 +567,24 @@ Codex has no system-prompt flag. `system_append` is prepended to the prompt:
 <prompt>
 ```
 
-The bearer token is the environment variable `ZEROHEAD_MCP_TOKEN`, set on the child after the user's env so it wins. It is never an argument. The URL is a TOML basic string (`\` and `"` escaped). Per-run `-c` MCP overrides are **unverified against the real CLI**.
+The bearer token is the environment variable `ZEROHEAD_MCP_TOKEN`, set on the child after the user's env so it wins. It is never an argument. The URL is a TOML basic string (`\` and `"` escaped). The three `-c` overrides are passed only when the run has an MCP endpoint, including on resume. The earlier real run connected with the URL and bearer overrides. The approval override was on the command line of the usage-limited smoke above; that run accepted the command and kept `workspace-write`, and it did not reach a tool call.
 
-`turn.completed` becomes `Usage` with `cost_e7: None` (Codex reports no price). Success requires exit 0, a `turn.completed`, and no error event. Exit 0 without `turn.completed` is a failure: `the agent exited before it finished`. `type: error` and types ending in `.failed` supply the failure message and emit no event of their own. `result_text` is the last `agent_message`.
+`config` keys: `command` (default `codex`), `model`, `sandbox` (default `workspace-write`), `bypass_approvals_and_sandbox` (default false), `args`, `env`, `secrets`.
+
+`args` cannot set `--dangerously-bypass-approvals-and-sandbox`, `-s` / `--sandbox`, `--approve-for-me`, `-a` / `--ask-for-approval`, `--json`, `-C` / `--cd`, `--add-dir`, `--worktree`, `--ignore-user-config`, or `-p` / `--profile`. `-c` / `--config` is rejected when the key starts with `mcp_servers`, `sandbox`, or `approval_policy`, and when it has no value. Other `-c` keys, such as a model override, stay allowed. `--ephemeral` stays allowed. `--jsonl` does not match `--json`.
+
+`turn.completed` always becomes `Usage`. Missing token counts are zero, and `cost_e7` is `None` (Codex reports no price). Success requires exit 0, a `turn.completed`, and no error event. Exit 0 without `turn.completed` is a failure: `the agent exited before it finished`. `type: error` and types ending in `.failed` supply the failure message and emit no event of their own. `result_text` is the last `agent_message`.
 
 ### Shared
 
 Both adapters resolve the executable with the `which` crate (`PATH`, and `PATHEXT` on Windows). A missing program is `could not find \`<command>\`. <hint>`, and the hint says to install the CLI or set `command` to a full path. On Windows the child is started with `CREATE_NO_WINDOW` (`0x08000000`). A `.cmd` shim is started by passing the resolved path to `Command::new` and relying on Rust's batch-argument escaping (Rust 1.77+). Arguments are not joined into a `cmd /c` string. **None of the Windows behavior has been run**; this workspace is Linux.
 
 The prompt is stdin for both, so a prompt longer than the Windows command-line limit (~32,000 characters) is not an argument. A 40,000-character prompt is covered by the command-line tests.
+
+Before a stdout or stderr line is parsed or stored, every copy of the run's MCP token and of `config.secrets` is replaced with `[redacted]`. Longer secrets are replaced first. The same replacement is applied again to each event's text fields before it is sent. Empty secrets are skipped. A secret cut in half by the line cap is not stored: a trailing prefix of a secret is stripped before the marker. There is one implementation, `runner::redact`, used from the process supervisor.
+
+One line is kept only up to 64 KiB, including the marker `…[truncated]`. Bytes after that are discarded, not buffered. Invalid UTF-8 is replaced, then the line is capped. The stderr text on a failed `Finished` is the last 4 KiB of those lines. A final line with no newline is still parsed.
+
+After a cancel or timeout the supervisor waits at most 10 seconds for the process to exit, then emits `Finished` and drops the wait. It does not wait again.
+
+`runner::platform::process_start_time(pid)` reads the start time of a running process. `kill_process_tree(pid, started_at)` kills that process and the processes it started only when a process with that id and start time still exists, and returns whether it killed it. A gone process is `Ok(false)`. On Linux the start time is clock ticks from `/proc/<pid>/stat` field 22. Elsewhere it is seconds since the unix epoch, from sysinfo. The id is checked again immediately before the signal. A reuse in that gap that lands on the same tick (Linux) or the same second (macOS and Windows) can still be killed. The start time is not a field of `RunEvent`.

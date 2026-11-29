@@ -14,6 +14,15 @@
 //! - `hang`: start a child process and run until killed. The child holds a TCP port open, so a
 //!   test can see whether the whole process tree died.
 //! - `no_turn`: exit 0 without a Claude `result` line or a Codex `turn.completed`.
+//! - `leak`: print the MCP token and `ZEROHEAD_FAKE_EXTRA` on stdout, stderr, in a tool summary
+//!   and in the final result.
+//! - `leak_fail`: the same, and the run fails with those secrets in the error.
+//! - `flood`: write 10 MiB with no newline on stdout and on stderr.
+//! - `partial`: a valid final line with no trailing newline.
+//! - `invalid_utf8`: a stderr line containing a byte that is not UTF-8.
+//!
+//! `ZEROHEAD_FAKE_REPORT`, when set, is a path. At startup the process writes a JSON object
+//! there describing its arguments and the MCP config file. The token itself is never written.
 //!
 //! The prompt is read from stdin until EOF. `ZEROHEAD_FAKE_ECHO_PROMPT=1` makes `text_only` reply
 //! with that prompt.
@@ -40,12 +49,13 @@ fn main() -> ExitCode {
     if scenario == "hang_leaf" {
         return hang_leaf();
     }
-    let prompt = read_prompt();
     let format = if args.first().map(String::as_str) == Some("exec") {
         Format::Codex
     } else {
         Format::Claude
     };
+    write_report(&args, format);
+    let prompt = read_prompt();
     if matches!(format, Format::Codex) {
         // The real CLI prints this whenever stdin is closed. It is not a failure.
         eprintln!("Reading additional input from stdin...");
@@ -56,6 +66,11 @@ fn main() -> ExitCode {
         "fail" => fail(format),
         "hang" => hang(format),
         "no_turn" => no_turn(format),
+        "leak" => leak(format, &args, false),
+        "leak_fail" => leak(format, &args, true),
+        "flood" => flood(),
+        "partial" => partial(format),
+        "invalid_utf8" => invalid_utf8(format, &prompt),
         other => {
             eprintln!("zerohead-fake-agent: unknown scenario `{other}`");
             ExitCode::from(2)
@@ -232,6 +247,181 @@ fn hang_leaf() -> ExitCode {
     sleep_forever()
 }
 
+const EXTRA: &str = "ZEROHEAD_FAKE_EXTRA";
+const REPORT: &str = "ZEROHEAD_FAKE_REPORT";
+
+fn leak(format: Format, args: &[String], fail: bool) -> ExitCode {
+    let token = discover_token(format, args);
+    let extra = std::env::var(EXTRA).unwrap_or_default();
+    let blob = format!("token={token} extra={extra}");
+    eprintln!("stderr {blob}");
+    match format {
+        Format::Claude => {
+            init();
+            say(&blob);
+            claude_tool(&blob);
+            result(fail, &blob);
+        }
+        Format::Codex => {
+            thread_started();
+            turn_started();
+            agent_message(&blob);
+            codex_tool(&blob);
+            if fail {
+                emit(json!({"type": "error", "message": blob}));
+            } else {
+                turn_completed();
+            }
+        }
+    }
+    if fail {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn flood() -> ExitCode {
+    let chunk = vec![b'x'; 1024 * 1024];
+    let mut stdout = std::io::stdout();
+    let mut stderr = std::io::stderr();
+    for _ in 0..10 {
+        let _ = stdout.write_all(&chunk);
+        let _ = stderr.write_all(&chunk);
+    }
+    let _ = stdout.flush();
+    let _ = stderr.flush();
+    ExitCode::SUCCESS
+}
+
+fn partial(format: Format) -> ExitCode {
+    let line = match format {
+        Format::Claude => {
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"partial-ok","usage":{"input_tokens":1,"output_tokens":2}}"#
+        }
+        Format::Codex => {
+            r#"{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":2}}"#
+        }
+    };
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(line.as_bytes());
+    let _ = stdout.flush();
+    ExitCode::SUCCESS
+}
+
+fn invalid_utf8(format: Format, prompt: &str) -> ExitCode {
+    let mut stderr = std::io::stderr();
+    let _ = stderr.write_all(b"pre\xffpost\n");
+    let _ = stderr.flush();
+    text_only(format, prompt)
+}
+
+fn claude_tool(summary: &str) {
+    emit(json!({
+        "type": "assistant",
+        "message": {"content": [{
+            "type": "tool_use",
+            "id": "toolu_leak",
+            "name": "mcp__zerohead__task_comment",
+            "input": {"note": summary}
+        }]}
+    }));
+    emit(json!({
+        "type": "user",
+        "message": {"content": [{
+            "type": "tool_result",
+            "tool_use_id": "toolu_leak",
+            "is_error": false,
+            "content": summary
+        }]}
+    }));
+}
+
+fn codex_tool(summary: &str) {
+    emit(json!({
+        "type": "item.started",
+        "item": {
+            "id": "item_tool",
+            "type": "mcp_tool_call",
+            "server": "zerohead",
+            "tool": "task_comment",
+            "arguments": {"note": summary},
+            "status": "in_progress"
+        }
+    }));
+    emit(json!({
+        "type": "item.completed",
+        "item": {
+            "id": "item_tool",
+            "type": "mcp_tool_call",
+            "server": "zerohead",
+            "tool": "task_comment",
+            "arguments": {"note": summary},
+            "result": summary,
+            "status": "completed"
+        }
+    }));
+}
+
+fn discover_token(format: Format, args: &[String]) -> String {
+    match format {
+        Format::Codex => std::env::var("ZEROHEAD_MCP_TOKEN").unwrap_or_default(),
+        Format::Claude => {
+            let Some(config) = value_of(args, "--mcp-config") else {
+                return String::new();
+            };
+            Mcp::from_config(config)
+                .ok()
+                .map(|mcp| mcp.token())
+                .unwrap_or_default()
+        }
+    }
+}
+
+/// Writes what a test can check without ever copying the token into the file.
+fn write_report(args: &[String], format: Format) {
+    let Ok(path) = std::env::var(REPORT) else {
+        return;
+    };
+    let token = discover_token(format, args);
+    let argv_has_token = !token.is_empty() && args.iter().any(|arg| arg.contains(&token));
+    let mcp_arg =
+        value_of(args, "--mcp-config").filter(|value| !value.trim_start().starts_with('{'));
+    let mcp_path = mcp_arg.map(std::path::PathBuf::from);
+    let dir = mcp_path
+        .as_ref()
+        .and_then(|path| path.parent().map(std::path::Path::to_path_buf));
+    let token_in_file = mcp_path.as_ref().is_some_and(|path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .is_some_and(|text| !token.is_empty() && text.contains(&token))
+    });
+    let body = json!({
+        "argv_has_token": argv_has_token,
+        "mcp_config_path": mcp_path,
+        "dir": dir,
+        "mode": mcp_path.as_deref().and_then(file_mode),
+        "dir_mode": dir.as_deref().and_then(file_mode),
+        "token_in_file": token_in_file,
+    });
+    let _ = std::fs::write(path, body.to_string());
+}
+
+fn file_mode(path: &std::path::Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| meta.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 fn sleep_forever() -> ! {
     loop {
         std::thread::sleep(Duration::from_secs(3600));
@@ -339,10 +529,23 @@ struct Mcp {
 }
 
 impl Mcp {
-    /// Reads the zerohead server out of the `--mcp-config` JSON.
+    fn token(&self) -> String {
+        self.authorization
+            .strip_prefix("Bearer ")
+            .unwrap_or(&self.authorization)
+            .to_owned()
+    }
+
+    /// Reads the zerohead server out of the `--mcp-config` JSON, or out of a file when the
+    /// argument is a path.
     fn from_config(config: &str) -> Result<Self, String> {
+        let text = if config.trim_start().starts_with('{') {
+            config.to_owned()
+        } else {
+            std::fs::read_to_string(config).map_err(|error| format!("bad --mcp-config: {error}"))?
+        };
         let config: Value =
-            serde_json::from_str(config).map_err(|error| format!("bad --mcp-config: {error}"))?;
+            serde_json::from_str(&text).map_err(|error| format!("bad --mcp-config: {error}"))?;
         let server = &config["mcpServers"]["zerohead"];
         let field = |value: &Value, name: &str| {
             let text = value
