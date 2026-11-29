@@ -87,6 +87,7 @@ pub(crate) fn error(error: RpcError) -> Response {
         ErrorCode::Invalid => StatusCode::BAD_REQUEST,
         ErrorCode::Conflict => StatusCode::CONFLICT,
         ErrorCode::BudgetExceeded => StatusCode::PAYMENT_REQUIRED,
+        ErrorCode::BudgetFault => StatusCode::LOCKED,
         ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(ErrorBody { error })).into_response()

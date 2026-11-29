@@ -1,5 +1,6 @@
 -- Cost rows, monthly budgets, budget incidents and approval requests.
--- A null cost is unpriced. It is never stored as zero.
+-- A null cost is unpriced. It is never stored as zero. No amount, token count, limit or
+-- reservation is ever negative: a negative number would lower spend.
 
 ALTER TABLE agents ADD COLUMN budget_blocked INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE agents ADD COLUMN usage_limited_until INTEGER;
@@ -11,10 +12,14 @@ CREATE TABLE costs (
     agent_id      TEXT NOT NULL REFERENCES agents (id),
     adapter       TEXT NOT NULL,
     model         TEXT,
-    input_tokens  INTEGER NOT NULL,
-    output_tokens INTEGER NOT NULL,
-    cost_e7       INTEGER,
-    created_at    INTEGER NOT NULL
+    input_tokens  INTEGER NOT NULL CHECK (input_tokens >= 0),
+    output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+    cost_e7       INTEGER CHECK (cost_e7 IS NULL OR cost_e7 >= 0),
+    -- 1: zerohead's charge for a run that ended without any usage report (the largest
+    -- reservation that applied to it). Counted toward budgets like priced spend, reported apart.
+    estimate      INTEGER NOT NULL DEFAULT 0 CHECK (estimate IN (0, 1)),
+    created_at    INTEGER NOT NULL,
+    CHECK (estimate = 0 OR cost_e7 IS NOT NULL)
 );
 
 CREATE INDEX costs_agent_created ON costs (agent_id, created_at);
@@ -24,10 +29,10 @@ CREATE TABLE budgets (
     id             TEXT PRIMARY KEY,
     scope          TEXT NOT NULL CHECK (scope IN ('company', 'agent')),
     agent_id       TEXT REFERENCES agents (id),
-    limit_e7       INTEGER NOT NULL,
-    warn_percent   INTEGER NOT NULL DEFAULT 80,
+    limit_e7       INTEGER NOT NULL CHECK (limit_e7 >= 0),
+    warn_percent   INTEGER NOT NULL DEFAULT 80 CHECK (warn_percent BETWEEN 1 AND 100),
     hard_stop      INTEGER NOT NULL DEFAULT 1,
-    reservation_e7 INTEGER NOT NULL,
+    reservation_e7 INTEGER NOT NULL CHECK (reservation_e7 >= 0),
     created_at     INTEGER NOT NULL,
     updated_at     INTEGER NOT NULL,
     CHECK (
@@ -75,3 +80,12 @@ CREATE TABLE approvals (
 );
 
 CREATE INDEX approvals_agent_status ON approvals (agent_id, status);
+
+-- Set while spend could not be recorded: no run starts in this company until the owner
+-- acknowledges it. At most one row.
+CREATE TABLE spend_fault (
+    id        INTEGER PRIMARY KEY CHECK (id = 1),
+    run_id    TEXT,
+    detail    TEXT NOT NULL,
+    raised_at INTEGER NOT NULL
+);

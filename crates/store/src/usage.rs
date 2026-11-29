@@ -30,6 +30,15 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets one window. `false` when there was none.
+    pub fn delete_usage_window(&self, adapter: AdapterKind, label: &str) -> Result<bool> {
+        let deleted = self.conn().execute(
+            "DELETE FROM usage_windows WHERE adapter = ?1 AND label = ?2",
+            params![enum_str(&adapter), label],
+        )?;
+        Ok(deleted == 1)
+    }
+
     pub fn list_usage_windows(&self) -> Result<Vec<UsageWindow>> {
         let conn = self.conn();
         let mut statement = conn.prepare("SELECT * FROM usage_windows ORDER BY adapter, label")?;

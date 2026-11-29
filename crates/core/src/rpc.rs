@@ -67,6 +67,8 @@ pub enum ErrorCode {
     Invalid,
     Conflict,
     BudgetExceeded,
+    /// Spend could not be recorded for the company; the owner must acknowledge it.
+    BudgetFault,
     Internal,
 }
 
@@ -113,10 +115,14 @@ impl RpcError {
     pub fn budget_exceeded(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::BudgetExceeded, message)
     }
+
+    pub fn budget_fault(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::BudgetFault, message)
+    }
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 51] = [
+pub const METHODS: [&str; 53] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -160,7 +166,9 @@ pub const METHODS: [&str; 51] = [
     "budgets.list",
     "budgets.set",
     "budgets.delete",
+    "budgets.acknowledge_fault",
     "usage.windows",
+    "usage.clear",
     "approvals.list",
     "approvals.get",
     "approvals.decide",
@@ -883,8 +891,12 @@ pub struct Methods {
     pub budgets_set: MethodDef<BudgetsSetParams, BudgetResult>,
     #[ts(rename = "budgets.delete")]
     pub budgets_delete: MethodDef<BudgetsDeleteParams, Empty>,
+    #[ts(rename = "budgets.acknowledge_fault")]
+    pub budgets_acknowledge_fault: MethodDef<BudgetsAcknowledgeFaultParams, Empty>,
     #[ts(rename = "usage.windows")]
     pub usage_windows: MethodDef<Empty, UsageWindowsResult>,
+    #[ts(rename = "usage.clear")]
+    pub usage_clear: MethodDef<UsageClearParams, UsageWindowsResult>,
     #[ts(rename = "approvals.list")]
     pub approvals_list: MethodDef<ApprovalsListParams, ApprovalsListResult>,
     #[ts(rename = "approvals.get")]

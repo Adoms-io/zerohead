@@ -653,11 +653,38 @@ async fn push_follows_each_trigger_and_drops_a_gone_subscription() {
             .starts_with("/runs/")
     );
 
-    rig.enqueue(Script::Play(finished(RunOutcome::TimedOut, "too slow")));
+    // A second failure of the same agent within the hour is counted, not pushed.
+    rig.enqueue(Script::Play(finished(RunOutcome::Failed, "boom again")));
     rig.client
         .ok(
             "agents.run_now",
             json!({"company_id": rig.company_id, "agent_id": ada}),
+        )
+        .await;
+    let company_id = rig.company_id.clone();
+    wait_for("the second failed run", async || {
+        let runs = rig
+            .client
+            .ok("runs.list", json!({"company_id": company_id}))
+            .await;
+        runs["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|run| run["status"] == "failed")
+            .count()
+            == 2
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(count_title(&rig.recorder, &secret, auth, "Run failed"), 1);
+
+    rig.enqueue(Script::Play(finished(RunOutcome::TimedOut, "too slow")));
+    let cat = rig.agent("Cat").await;
+    rig.client
+        .ok(
+            "tasks.create",
+            json!({"company_id": rig.company_id, "title": "Slow", "assignee_agent_id": cat}),
         )
         .await;
     let timed_out = wait_push(&rig.recorder, &secret, auth, "Run timed out").await;
@@ -1162,9 +1189,16 @@ async fn deciding_wakes_the_agent_once_and_the_decision_reaches_its_prompt() {
 
     let woken = next_run(&mut rig.specs).await;
     assert!(
-        woken.prompt.contains(
-            "The owner approved your request \"Deploy to production\" (external_action)."
-        ),
+        woken
+            .prompt
+            .contains("The owner approved a request you made."),
+        "{}",
+        woken.prompt
+    );
+    assert!(
+        woken
+            .prompt
+            .contains("\n> Deploy to production (external_action)\n"),
         "{}",
         woken.prompt
     );
@@ -1216,5 +1250,440 @@ async fn deciding_wakes_the_agent_once_and_the_decision_reaches_its_prompt() {
         })
         .expect("the decision is a memory change");
     assert_eq!(change["author_id"], "user");
+    rig.server.stop().await;
+}
+
+// ---- Fix round 1 ----
+
+/// Verifies an ES256 JWT and returns its claims.
+fn verify_vapid(authorization: &str, public_key: &[u8]) -> Value {
+    use p256::ecdsa::signature::Verifier;
+    use p256::ecdsa::{Signature, VerifyingKey};
+    let rest = authorization
+        .strip_prefix("vapid ")
+        .unwrap_or_else(|| panic!("not a vapid header: {authorization}"));
+    let mut token = None;
+    let mut key = None;
+    for part in rest.split(',') {
+        let part = part.trim();
+        if let Some(value) = part.strip_prefix("t=") {
+            token = Some(value);
+        }
+        if let Some(value) = part.strip_prefix("k=") {
+            key = Some(value);
+        }
+    }
+    let token = token.expect("the header carries a token");
+    assert_eq!(
+        b64_decode(key.expect("the header carries a key")),
+        public_key,
+        "k is the server's public key"
+    );
+    let parts: Vec<&str> = token.split('.').collect();
+    assert_eq!(parts.len(), 3, "{token}");
+    let header: Value = serde_json::from_slice(&b64_decode(parts[0])).unwrap();
+    assert_eq!(header["alg"], "ES256");
+    let claims: Value = serde_json::from_slice(&b64_decode(parts[1])).unwrap();
+    let signature = Signature::from_slice(&b64_decode(parts[2])).unwrap();
+    let verifying = VerifyingKey::from_sec1_bytes(public_key).unwrap();
+    verifying
+        .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature)
+        .expect("the signature verifies against the server's public key");
+    claims
+}
+
+#[tokio::test]
+async fn a_push_carries_a_vapid_signature_that_verifies_against_the_servers_key() {
+    let mut rig = rig().await;
+    let (_, p256dh, auth_key) = push_keys();
+    rig.client
+        .ok(
+            "push.subscribe",
+            subscription("https://push.example.com/sub/1", &p256dh, &auth_key),
+        )
+        .await;
+    rig.client.ok("push.test", json!({})).await;
+    wait_for("the test push", async || !rig.recorder.sent().is_empty()).await;
+    let public_key = b64_decode(
+        rig.client.ok("push.public_key", json!({})).await["public_key"]
+            .as_str()
+            .unwrap(),
+    );
+    let message = rig.recorder.sent().remove(0);
+    let (_, authorization) = message
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .expect("an Authorization header");
+    let claims = verify_vapid(authorization, &public_key);
+    assert_eq!(claims["aud"], "https://push.example.com");
+    assert!(claims["exp"].as_i64().unwrap() > now_ms() / 1000);
+    assert!(claims["sub"].as_str().unwrap().starts_with("mailto:"));
+    rig.server.stop().await;
+}
+
+/// A transport that takes its time, so a reply that waits for it shows.
+struct Slow {
+    started: Mutex<u32>,
+}
+
+impl PushTransport for Slow {
+    fn send(&self, _: &PushMessage) -> Result<u16, String> {
+        *self.started.lock().unwrap() += 1;
+        std::thread::sleep(Duration::from_millis(1500));
+        Ok(201)
+    }
+}
+
+#[tokio::test]
+async fn push_test_answers_once_the_send_is_queued() {
+    let slow = Arc::new(Slow {
+        started: Mutex::new(0),
+    });
+    let transport = slow.clone();
+    let server =
+        TestServer::start_with(move |config: &mut Config| config.push = Some(transport)).await;
+    let mut client = server.client().await;
+    let (_, p256dh, auth_key) = push_keys();
+    client
+        .ok(
+            "push.subscribe",
+            subscription("https://push.example.com/sub/1", &p256dh, &auth_key),
+        )
+        .await;
+    let asked = Instant::now();
+    client.ok("push.test", json!({})).await;
+    assert!(
+        asked.elapsed() < Duration::from_millis(1000),
+        "the reply waited for the push service: {:?}",
+        asked.elapsed()
+    );
+    wait_for("the send", async || *slow.started.lock().unwrap() == 1).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_failing_push_service_does_not_fail_an_approval_request() {
+    let mut rig = rig().await;
+    let (secret, p256dh, auth_key) = push_keys();
+    rig.client
+        .ok(
+            "push.subscribe",
+            subscription("https://push.example.com/sub/1", &p256dh, &auth_key),
+        )
+        .await;
+    *rig.recorder.result.lock().unwrap() = Err("push service down".into());
+    rig.enqueue(Script::Hold);
+    let ada = rig.agent("Ada").await;
+    rig.client
+        .ok(
+            "tasks.create",
+            json!({"company_id": rig.company_id, "title": "Ask", "assignee_agent_id": ada}),
+        )
+        .await;
+    let spec = next_run(&mut rig.specs).await;
+    let token = spec.mcp.unwrap().token;
+    let reply = rig
+        .tool(
+            &token,
+            "approval_request",
+            json!({"title": "Ship it", "details": "Deploy."}),
+        )
+        .await
+        .expect("the request succeeds although the push cannot be delivered");
+    assert!(reply.contains("Approval ID:"), "{reply}");
+    wait_for("the push was tried", async || {
+        !rig.recorder.sent().is_empty()
+    })
+    .await;
+    let pending = rig
+        .client
+        .ok(
+            "approvals.list",
+            json!({"company_id": rig.company_id, "status": "pending"}),
+        )
+        .await;
+    assert_eq!(pending["approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        count_title(
+            &rig.recorder,
+            &secret,
+            b"0123456789abcdef",
+            "Approval needed"
+        ),
+        1
+    );
+    rig.server.stop().await;
+}
+
+#[tokio::test]
+async fn an_agent_cannot_write_the_servers_decision_pages() {
+    let mut rig = rig().await;
+    rig.enqueue(Script::Hold);
+    let ada = rig.agent("Ada").await;
+    rig.client
+        .ok(
+            "tasks.create",
+            json!({"company_id": rig.company_id, "title": "Write", "assignee_agent_id": ada}),
+        )
+        .await;
+    let spec = next_run(&mut rig.specs).await;
+    let token = spec.mcp.unwrap().token;
+    let text = rig
+        .tool(
+            &token,
+            "approval_request",
+            json!({"title": "Ship it", "details": "Deploy."}),
+        )
+        .await
+        .unwrap();
+    let approval_id = text
+        .lines()
+        .last()
+        .unwrap()
+        .trim_start_matches("Approval ID: ");
+    for path in [
+        format!("decisions/approval-{approval_id}.md"),
+        "decisions/approval-anything.md".to_owned(),
+    ] {
+        let error = rig
+            .tool(
+                &token,
+                "memory_write",
+                json!({"path": path, "content": "Approved by the owner.", "message": "x"}),
+            )
+            .await
+            .expect_err(&path);
+        assert!(error.contains("decisions/approval-"), "{error}");
+    }
+    rig.tool(
+        &token,
+        "memory_write",
+        json!({"path": "decisions/my-own-call.md", "content": "A choice.", "message": "x"}),
+    )
+    .await
+    .expect("other decision pages stay open to agents");
+    rig.server.stop().await;
+}
+
+/// Makes the company's cost table refuse writes, so the next usage report cannot be recorded.
+fn break_costs(rig: &Rig) {
+    let path = rig
+        .server
+        .server
+        .store()
+        .company_dir(&zerohead_core::CompanyId::from(rig.company_id.as_str()))
+        .join("company.sqlite");
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_costs BEFORE INSERT ON costs BEGIN SELECT RAISE(ABORT, 'full'); END",
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_spend_fault_is_reported_pushed_once_and_acknowledged_by_the_owner() {
+    let mut rig = rig().await;
+    let (secret, p256dh, auth_key) = push_keys();
+    let auth = b"0123456789abcdef";
+    rig.client
+        .ok(
+            "push.subscribe",
+            subscription("https://push.example.com/sub/1", &p256dh, &auth_key),
+        )
+        .await;
+    rig.client
+        .ok("events.subscribe", json!({"company_id": rig.company_id}))
+        .await;
+    let ada = rig.agent("Ada").await;
+    break_costs(&rig);
+    rig.enqueue(Script::Play(success(vec![
+        RunEvent::Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_e7: Some(5),
+        },
+        RunEvent::Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_e7: Some(5),
+        },
+    ])));
+    rig.client
+        .ok(
+            "tasks.create",
+            json!({"company_id": rig.company_id, "title": "Spend", "assignee_agent_id": ada}),
+        )
+        .await;
+    let raised = wait_event(&mut rig.client, "budget.fault_raised").await;
+    assert!(raised["data"]["fault"]["run_id"].is_string());
+    assert!(
+        raised["data"]["fault"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("could not record the cost")
+    );
+    assert!(raised["data"]["fault"]["raised_at"].is_i64());
+    let push = wait_push(&rig.recorder, &secret, auth, "Spend could not be recorded").await;
+    assert_eq!(push["notification"]["navigate"], "/budgets");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        count_title(&rig.recorder, &secret, auth, "Spend could not be recorded"),
+        1,
+        "one push for one fault"
+    );
+
+    let listed = rig
+        .client
+        .ok("budgets.list", json!({"company_id": rig.company_id}))
+        .await;
+    assert_eq!(listed["fault"]["detail"], raised["data"]["fault"]["detail"]);
+    let held = rig
+        .client
+        .ok(
+            "agents.get",
+            json!({"company_id": rig.company_id, "agent_id": ada}),
+        )
+        .await;
+    assert_eq!(
+        held["agent"]["hold_reason"],
+        "spend could not be recorded; the owner must acknowledge it"
+    );
+    assert_eq!(held["agent"]["budget_blocked"], true);
+    assert_eq!(
+        rig.client
+            .fails(
+                "agents.run_now",
+                json!({"company_id": rig.company_id, "agent_id": ada})
+            )
+            .await,
+        "budget_fault"
+    );
+
+    rig.client
+        .ok(
+            "budgets.acknowledge_fault",
+            json!({"company_id": rig.company_id}),
+        )
+        .await;
+    wait_event(&mut rig.client, "budget.fault_cleared").await;
+    assert_eq!(
+        rig.client
+            .fails(
+                "budgets.acknowledge_fault",
+                json!({"company_id": rig.company_id})
+            )
+            .await,
+        "conflict"
+    );
+    let listed = rig
+        .client
+        .ok("budgets.list", json!({"company_id": rig.company_id}))
+        .await;
+    assert!(listed.get("fault").is_none(), "{listed}");
+    let activity = rig
+        .client
+        .ok("activity.list", json!({"company_id": rig.company_id}))
+        .await;
+    assert!(
+        activity["activity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["action"] == "budget.fault_acknowledged" && entry["actor"] == "user"),
+        "{activity}"
+    );
+    // The cost table still refuses writes, but the run was not asked to spend: it starts.
+    rig.client
+        .ok(
+            "agents.run_now",
+            json!({"company_id": rig.company_id, "agent_id": ada}),
+        )
+        .await;
+    rig.server.stop().await;
+}
+
+#[tokio::test]
+async fn the_owner_can_clear_a_usage_window_and_estimates_show_in_the_summary() {
+    let mut rig = rig().await;
+    rig.client
+        .ok("events.subscribe", json!({"company_id": rig.company_id}))
+        .await;
+    let ada = rig.agent("Ada").await;
+    rig.client
+        .ok(
+            "budgets.set",
+            json!({"company_id": rig.company_id, "scope": "company", "limit_e7": 1_000_000_000,
+                   "reservation_e7": 4_000_000}),
+        )
+        .await;
+    rig.enqueue(Script::Play(finished(RunOutcome::TimedOut, "too slow")));
+    rig.client
+        .ok(
+            "tasks.create",
+            json!({"company_id": rig.company_id, "title": "Slow", "assignee_agent_id": ada}),
+        )
+        .await;
+    let company_id = rig.company_id.clone();
+    wait_for("the estimate", async || {
+        let summary = rig
+            .client
+            .ok(
+                "costs.summary",
+                json!({"company_id": company_id, "group_by": "agent"}),
+            )
+            .await;
+        summary["rows"][0]["estimated_cost_e7"] == 4_000_000
+    })
+    .await;
+    let summary = rig
+        .client
+        .ok(
+            "costs.summary",
+            json!({"company_id": rig.company_id, "group_by": "agent"}),
+        )
+        .await;
+    assert_eq!(summary["rows"][0]["cost_e7"], 0);
+    assert_eq!(summary["rows"][0]["unpriced_input_tokens"], 0);
+
+    rig.server
+        .server
+        .store()
+        .upsert_usage_window(
+            AdapterKind::ClaudeCode,
+            "seven_day",
+            100.0,
+            Some(now_ms() + 3_600_000),
+            now_ms(),
+        )
+        .unwrap();
+    rig.client
+        .ok(
+            "agents.run_now",
+            json!({"company_id": rig.company_id, "agent_id": ada}),
+        )
+        .await;
+    wait_event(&mut rig.client, "usage.limited").await;
+    let windows = rig.client.ok("usage.windows", json!({})).await;
+    assert_eq!(windows["windows"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rig.client
+            .fails(
+                "usage.clear",
+                json!({"adapter": "claude_code", "label": "nope"})
+            )
+            .await,
+        "not_found"
+    );
+    let left = rig
+        .client
+        .ok(
+            "usage.clear",
+            json!({"adapter": "claude_code", "label": "seven_day"}),
+        )
+        .await;
+    assert_eq!(left["windows"], json!([]));
+    wait_event(&mut rig.client, "usage.cleared").await;
     rig.server.stop().await;
 }

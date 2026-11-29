@@ -82,6 +82,8 @@ pub(crate) struct AppState {
     pub push: Arc<dyn PushTransport>,
     /// Last usage-limit push per adapter, so one transition notifies once.
     pub usage_notices: Arc<StdMutex<HashMap<String, String>>>,
+    /// When each agent's last run-failure push went out, and how many failures it swallowed.
+    pub run_failures: Arc<StdMutex<push::FailureLimiter>>,
 }
 
 pub(crate) struct PairingFailures {
@@ -159,6 +161,7 @@ impl Server {
             shutdown: CancellationToken::new(),
             push,
             usage_notices: Arc::new(StdMutex::new(HashMap::new())),
+            run_failures: Arc::new(StdMutex::new(push::FailureLimiter::default())),
             allowed_hosts: Arc::new(
                 config
                     .allowed_hosts

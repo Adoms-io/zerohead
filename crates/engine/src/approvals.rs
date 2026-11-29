@@ -15,6 +15,7 @@ const MAX_TITLE_CHARS: usize = 200;
 const MAX_KIND_CHARS: usize = 50;
 const MAX_DETAILS_CHARS: usize = 20_000;
 const MAX_REASON_CHARS: usize = 2_000;
+const MAX_DECISION_PAGE_NAMES: u32 = 50;
 
 const WAIT: &str =
     "Approval requested. Stop and wait for the owner. Do not continue until they decide.";
@@ -151,7 +152,10 @@ impl Engine {
                 "unknown".into()
             }
         };
-        let path = format!("decisions/approval-{}.md", approval.id);
+        // Never over an existing page: the record of what the owner decided is not rewritten.
+        let Some(path) = unused_decision_path(&repo, approval) else {
+            return;
+        };
         let content = decision_page(approval, &agent_name);
         let message = format!(
             "Decide approval {}: {}",
@@ -179,6 +183,27 @@ impl Engine {
             }
         }
     }
+}
+
+/// `decisions/approval-<id>.md`, or the first of `-2`, `-3`, ... that no page uses yet. `None`
+/// when that cannot be told: nothing is written.
+fn unused_decision_path(repo: &zerohead_memory::MemoryRepo, approval: &Approval) -> Option<String> {
+    for attempt in 1..=MAX_DECISION_PAGE_NAMES {
+        let path = match attempt {
+            1 => format!("decisions/approval-{}.md", approval.id),
+            n => format!("decisions/approval-{}-{n}.md", approval.id),
+        };
+        match repo.read(&path) {
+            Err(zerohead_memory::MemoryError::NotFound(_)) => return Some(path),
+            Ok(_) => continue,
+            Err(error) => {
+                tracing::warn!(approval = %approval.id, %error, "could not check for an existing decision page");
+                return None;
+            }
+        }
+    }
+    tracing::warn!(approval = %approval.id, "every decision page name is taken");
+    None
 }
 
 fn decision_page(approval: &Approval, agent_name: &str) -> String {

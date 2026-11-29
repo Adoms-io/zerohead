@@ -4,6 +4,7 @@
 //! reports as gone (404 or 410) is deleted. Nothing here contacts a push service unless a
 //! subscription is stored.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use ct_codecs::{Base64UrlSafeNoPadding, Encoder};
@@ -12,7 +13,7 @@ use sad_web_push::{
 };
 use serde_json::json;
 use tokio::sync::broadcast;
-use zerohead_core::{BudgetIncidentKind, DeviceId, Event, RunStatus, enum_str};
+use zerohead_core::{AgentId, BudgetIncidentKind, DeviceId, Event, RunStatus, enum_str, now_ms};
 use zerohead_engine::Published;
 use zerohead_store::{StoredSubscription, VAPID_PRIVATE_SETTING};
 
@@ -24,6 +25,34 @@ const TTL: u32 = 86_400;
 const MAX_NOTICE_CHARS: usize = 200;
 const MAX_FIELD_CHARS: usize = 2048;
 const VAPID_SUBJECT: &str = "mailto:zerohead@localhost";
+/// At most one push for failed or timed-out runs per agent in this long.
+const FAILURE_PUSH_WINDOW_MS: i64 = 60 * 60 * 1000;
+
+/// Keeps a failing agent from pushing once per failed run. The first failure pushes; the ones
+/// that follow within the hour are counted; the first one after the hour pushes again and says
+/// how many were held.
+#[derive(Default)]
+pub(crate) struct FailureLimiter {
+    agents: HashMap<AgentId, (i64, u32)>,
+}
+
+impl FailureLimiter {
+    /// `Some(n)`: push now, with `n` failures held since the last push. `None`: hold this one.
+    fn admit(&mut self, agent: &AgentId, now: i64) -> Option<u32> {
+        let Some((pushed_at, held)) = self.agents.get_mut(agent) else {
+            self.agents.insert(agent.clone(), (now, 0));
+            return Some(0);
+        };
+        if now.saturating_sub(*pushed_at) >= FAILURE_PUSH_WINDOW_MS {
+            let missed = std::mem::take(held);
+            *pushed_at = now;
+            Some(missed)
+        } else {
+            *held += 1;
+            None
+        }
+    }
+}
 
 /// One encrypted notification, ready for an HTTP POST.
 #[derive(Clone, Debug)]
@@ -83,7 +112,10 @@ pub(crate) async fn listen(state: AppState, mut events: broadcast::Receiver<Publ
                             }));
                         }
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        tracing::warn!(missed, "the push listener fell behind and dropped events; some notifications were not sent");
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -104,17 +136,32 @@ fn notice_for(state: &AppState, event: &Event) -> Option<Notice> {
                 RunStatus::TimedOut => ("Run timed out", format!("/runs/{}", run.id)),
                 _ => return None,
             };
+            let held = state
+                .run_failures
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .admit(&run.agent_id, now_ms())?;
             let body = run
                 .error
                 .as_deref()
                 .and_then(|error| error.lines().find(|line| !line.trim().is_empty()))
                 .unwrap_or("The run did not finish.");
+            let body = match held {
+                0 => body.to_owned(),
+                1 => format!("{body} (1 more failed run since the last notice.)"),
+                n => format!("{body} ({n} more failed runs since the last notice.)"),
+            };
             Some(Notice {
                 title: title.into(),
-                body: body.to_owned(),
+                body,
                 navigate,
             })
         }
+        Event::BudgetFaultRaised { .. } => Some(Notice {
+            title: "Spend could not be recorded".into(),
+            body: "Runs are held in a company until you acknowledge it.".into(),
+            navigate: "/budgets".into(),
+        }),
         Event::BudgetIncident { incident } => {
             let body = match incident.kind {
                 BudgetIncidentKind::Warning => {
@@ -323,19 +370,31 @@ pub(crate) fn test(state: &AppState, device: &DeviceId) -> rpc::Outcome<zerohead
             zerohead_core::RpcError::invalid("this device has no push subscription").into(),
         );
     }
-    deliver(
-        state,
-        &Notice {
-            title: "Test".into(),
-            body: "Push is working.".into(),
-            navigate: "/".into(),
-        },
-        Some(device),
-    );
+    // Queued, like every other push: a slow push service must not hold up the reply.
+    let state = state.clone();
+    let device = device.clone();
+    drop(tokio::task::spawn_blocking(move || {
+        deliver(
+            &state,
+            &Notice {
+                title: "Test".into(),
+                body: "Push is working.".into(),
+                navigate: "/".into(),
+            },
+            Some(&device),
+        );
+    }));
     Ok(zerohead_core::rpc::Empty {})
 }
 
 fn vapid_private(state: &AppState) -> Result<String, String> {
+    if let Some(stored) = state
+        .store
+        .get_setting(VAPID_PRIVATE_SETTING)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(stored);
+    }
     let generated = generate_private_key()?;
     state
         .store
@@ -396,4 +455,28 @@ fn build_message(
 
 fn base64url(bytes: &[u8]) -> String {
     Base64UrlSafeNoPadding::encode_to_string(bytes).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_failures_push_once_an_hour_per_agent_and_the_next_push_counts_the_rest() {
+        let mut limiter = FailureLimiter::default();
+        let ada = AgentId::from("ada");
+        let bea = AgentId::from("bea");
+        let hour = FAILURE_PUSH_WINDOW_MS;
+        assert_eq!(limiter.admit(&ada, 1_000), Some(0));
+        assert_eq!(limiter.admit(&ada, 2_000), None);
+        assert_eq!(limiter.admit(&ada, 1_000 + hour - 1), None);
+        assert_eq!(
+            limiter.admit(&bea, 3_000),
+            Some(0),
+            "another agent has its own hour"
+        );
+        assert_eq!(limiter.admit(&ada, 1_000 + hour), Some(2), "two were held");
+        assert_eq!(limiter.admit(&ada, 1_000 + hour + 1), None);
+        assert_eq!(limiter.admit(&ada, 1_000 + 2 * hour), Some(1));
+    }
 }

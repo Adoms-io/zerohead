@@ -11,8 +11,8 @@ mod secret;
 mod usage;
 
 pub use company::{
-    ApprovalRequest, CompanyDb, NewAgent, NewCost, NewTask, RecordedProcess, RunFilter, RunFinish,
-    TaskFilter, TaskPatch,
+    ApprovalRequest, BudgetPosition, CompanyDb, NewAgent, NewCost, NewEstimate, NewTask,
+    RecordedProcess, RunFilter, RunFinish, TaskFilter, TaskPatch,
 };
 pub use instance::Store;
 pub use push::{StoredSubscription, VAPID_PRIVATE_SETTING};

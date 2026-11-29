@@ -127,7 +127,10 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
   spends the owner's subscription. When a budget or usage check cannot be made, the
   run does not start. Nothing that only reports (incidents, events, pushes, decision
   pages) may wake an agent; only an approval decision does, once. Unpriced usage
-  (`cost_e7` null) is never $0 and never counts toward a dollar budget.
+  (`cost_e7` null) is never $0 and never counts toward a dollar budget. Runs still
+  going keep their reservation, a run that ends with no usage report is charged an
+  estimate, and spend that cannot be recorded stops that company until the owner
+  acknowledges it (`plan/05` §7).
 - **Cross-platform from day one:** CI runs on Windows, macOS and Linux. Keep
   OS-specific code in the runner's platform module (see `plan/03`).
 - **Git workflow:** every change, docs included, goes on its own branch with a

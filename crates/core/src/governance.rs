@@ -77,10 +77,30 @@ pub struct CostSummaryRow {
     /// UTC day `YYYY-MM-DD` when grouped by day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub day: Option<String>,
+    /// Priced spend reported by the agents.
     pub cost_e7: i64,
+    /// What runs that ended without any usage report were charged, at the largest reservation
+    /// that applied to them. Counted toward budgets exactly like `cost_e7`, but kept apart.
+    pub estimated_cost_e7: i64,
     pub unpriced_input_tokens: i64,
     pub unpriced_output_tokens: i64,
 }
+
+/// Spend that could not be recorded for a company. While it is set no run starts in that company.
+/// Only the owner clears it (`budgets.acknowledge_fault`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct SpendFault {
+    pub raised_at: i64,
+    /// The run whose spend could not be recorded, when one is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    pub detail: String,
+}
+
+/// The reason an agent shows while its company has a [`SpendFault`].
+pub const SPEND_FAULT_HOLD_REASON: &str =
+    "spend could not be recorded; the owner must acknowledge it";
 
 /// The latest observation of one subscription usage window, for the whole install.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -192,9 +212,26 @@ pub struct BudgetsListParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[ts(export, optional_fields)]
 pub struct BudgetsListResult {
     pub budgets: Vec<Budget>,
+    /// Set while spend could not be recorded for this company.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fault: Option<SpendFault>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BudgetsAcknowledgeFaultParams {
+    pub company_id: CompanyId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UsageClearParams {
+    pub adapter: AdapterKind,
+    /// The window's label as `usage.windows` shows it.
+    pub label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

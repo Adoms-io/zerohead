@@ -184,6 +184,10 @@ impl Engine {
             )));
         }
         let now = now_ms();
+        // Never answers success for a run that cannot start.
+        if self.fault_in(company_id, &db)?.is_some() {
+            return Err(Self::spend_fault_error());
+        }
         match self.budget_blocks_agent(&db, agent_id, now) {
             Ok(true) => {
                 if let Err(error) = self.fail_closed_budget(company_id, &db, agent_id) {

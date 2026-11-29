@@ -8,4 +8,13 @@ export type CostSummaryRow = { agent_id?: AgentId | null,
 /**
  * UTC day `YYYY-MM-DD` when grouped by day.
  */
-day?: string | null, cost_e7: number, unpriced_input_tokens: number, unpriced_output_tokens: number, };
+day?: string | null, 
+/**
+ * Priced spend reported by the agents.
+ */
+cost_e7: number, 
+/**
+ * What runs that ended without any usage report were charged, at the largest reservation
+ * that applied to them. Counted toward budgets exactly like `cost_e7`, but kept apart.
+ */
+estimated_cost_e7: number, unpriced_input_tokens: number, unpriced_output_tokens: number, };

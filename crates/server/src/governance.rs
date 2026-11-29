@@ -2,8 +2,9 @@
 
 use zerohead_core::{
     ApprovalResult, ApprovalsDecideParams, ApprovalsGetParams, ApprovalsListParams,
-    ApprovalsListResult, BudgetResult, BudgetsDeleteParams, BudgetsListParams, BudgetsListResult,
-    BudgetsSetParams, CostsSummaryParams, CostsSummaryResult, UsageWindowsResult,
+    ApprovalsListResult, BudgetResult, BudgetsAcknowledgeFaultParams, BudgetsDeleteParams,
+    BudgetsListParams, BudgetsListResult, BudgetsSetParams, CostsSummaryParams, CostsSummaryResult,
+    UsageClearParams, UsageWindowsResult,
 };
 
 use crate::AppState;
@@ -23,6 +24,7 @@ pub(crate) fn budgets_list(
 ) -> rpc::Outcome<BudgetsListResult> {
     Ok(BudgetsListResult {
         budgets: state.engine.list_budgets(&params.company_id)?,
+        fault: state.engine.spend_fault(&params.company_id)?,
     })
 }
 
@@ -44,6 +46,25 @@ pub(crate) fn budgets_delete(
         .engine
         .delete_budget(&params.company_id, &params.budget_id)?;
     Ok(zerohead_core::rpc::Empty {})
+}
+
+pub(crate) fn budgets_acknowledge_fault(
+    state: &AppState,
+    params: BudgetsAcknowledgeFaultParams,
+) -> rpc::Outcome<zerohead_core::rpc::Empty> {
+    state.engine.acknowledge_spend_fault(&params.company_id)?;
+    Ok(zerohead_core::rpc::Empty {})
+}
+
+pub(crate) fn usage_clear(
+    state: &AppState,
+    params: UsageClearParams,
+) -> rpc::Outcome<UsageWindowsResult> {
+    Ok(UsageWindowsResult {
+        windows: state
+            .engine
+            .clear_usage_window(params.adapter, &params.label)?,
+    })
 }
 
 pub(crate) fn usage_windows(state: &AppState) -> rpc::Outcome<UsageWindowsResult> {
