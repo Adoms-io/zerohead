@@ -769,9 +769,10 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
 
   // --- The pacing margin, against the real relay code --------------------------
   await check("the computer sends at its full budget, bunched by 5 seconds, and the relay keeps it connected", async () => {
-    // Three windows' worth of the link's data budget (500 per 16 s), while every frame the
-    // computer writes is held back and reaches the relay in one bunch every 5 seconds, as
-    // after a stalled network. The relay closes a computer that sends 600 in its 10 s.
+    // Three windows' worth of the link's data budget (500 per 16 s), while the frames the
+    // computer writes are held back by up to 5 seconds and reach the relay in bunches, as after
+    // a stalled network. The relay closes a computer that sends 600 in its 10 s. With the link's
+    // old 11 s window this check fails.
     const total = 1_500;
     const closesBefore = proxy.closes.length;
     const statusesBefore = computer.count("status");
@@ -786,6 +787,13 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       }
     })();
     const releasing = (async () => {
+      // The worst case for a 5 s spread first: the first window's frames are held for 5 s,
+      // and the next window's go straight through, so both reach the relay as close together
+      // as the link's window allows. Then frames are bunched every 5 s for the rest.
+      await sleep(5_000);
+      proxy.release("computer", "to-service", true);
+      await sleep(13_000);
+      proxy.hold("computer", "to-service");
       while (received < total) {
         await sleep(5_000);
         proxy.release("computer", "to-service");
