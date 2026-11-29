@@ -627,6 +627,67 @@ async fn a_failed_run_leaves_a_system_comment_and_is_not_retried() {
     assert_eq!(h.runs().len(), 1, "a failed run is never retried");
 }
 
+/// Agent events do not only come from the agent handlers: the scheduler publishes one when an
+/// agent is rate limited. Whoever publishes, a client must only get masked settings.
+#[tokio::test]
+async fn an_agent_event_from_the_scheduler_carries_masked_settings() {
+    let h = harness_with(Mode::Succeed, |config| config.runs_per_hour = 1);
+    let secret = "sk-scheduler-secret-4711";
+    let agent = h.agent_with("Ada", |new| {
+        new.adapter_config = json!({
+            "env": {"API_KEY": secret}, "secrets": [secret], "model": "opus",
+        });
+    });
+    let mut events = h.engine.subscribe();
+
+    h.engine.run_now(&h.company.id, &agent.id, None).unwrap();
+    h.run_once().await;
+    h.engine.run_now(&h.company.id, &agent.id, None).unwrap();
+    h.run_once().await;
+
+    let seen = drain(&mut events);
+    let updated: Vec<_> = seen
+        .iter()
+        .filter_map(|event| match event {
+            Event::AgentUpdated { agent } => Some(agent.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !updated.is_empty(),
+        "the scheduler announces the rate limit: {seen:?}"
+    );
+    for agent in &updated {
+        assert_eq!(
+            agent.adapter_config,
+            json!({"model": "opus", "env": {"API_KEY": {"set": true}}})
+        );
+    }
+    assert!(!format!("{seen:?}").contains(secret), "{seen:?}");
+    // The stored settings are untouched.
+    assert_eq!(
+        h.db.get_agent(&agent.id).unwrap().adapter_config["env"]["API_KEY"],
+        secret
+    );
+
+    // And whatever else publishes an agent, `publish` itself is what masks it.
+    let mut raw = h.db.get_agent(&agent.id).unwrap();
+    raw.adapter = AdapterKind::Http;
+    raw.adapter_config =
+        json!({"url": "https://user:url-secret-99@host.test/", "headers": {"A": secret}});
+    for event in [
+        Event::AgentCreated { agent: raw.clone() },
+        Event::AgentUpdated { agent: raw },
+    ] {
+        h.engine.publish(&h.company.id, event);
+    }
+    let seen = drain(&mut events);
+    assert_eq!(seen.len(), 2);
+    assert!(
+        !format!("{seen:?}").contains(secret) && !format!("{seen:?}").contains("url-secret-99")
+    );
+}
+
 #[tokio::test]
 async fn the_thirteenth_run_is_delayed_until_the_oldest_run_leaves_the_window() {
     let h = harness(Mode::Succeed);

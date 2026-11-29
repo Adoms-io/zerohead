@@ -71,16 +71,6 @@ export const ADAPTER_LABELS: Record<AdapterKind, string> = {
   process: "Process",
 };
 
-export const ADAPTER_KINDS: AdapterKind[] = [
-  "claude_code",
-  "codex",
-  "opencode",
-  "cursor",
-  "pi",
-  "http",
-  "process",
-];
-
 export function formatRelativeTime(timestampMs: number | null | undefined): string {
   if (!timestampMs) return "Never";
   const diffMs = Date.now() - timestampMs;

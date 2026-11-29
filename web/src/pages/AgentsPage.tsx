@@ -10,6 +10,7 @@ import {
 import { useApi } from "../api/provider";
 import type { Agent, AgentId } from "../api/types";
 import { AgentForm } from "../components/AgentForm";
+import { useUnsavedGuard } from "../components/UnsavedGuard";
 import { AgentStatusBadge } from "../components/Badges";
 import { HoldNotice } from "../components/governance/HoldNotice";
 import { Sheet } from "../components/Sheet";
@@ -56,6 +57,7 @@ export function AgentsPage() {
   const agentsQuery = useAgents(activeCompanyId);
   const pendingApprovalsQuery = useApprovals(activeCompanyId, "pending");
   const createAgent = useCreateAgent();
+  const { confirmLeave } = useUnsavedGuard();
   const runAgentNow = useRunAgentNow();
 
   const [createOpen, setCreateOpen] = useState(false);
@@ -225,7 +227,9 @@ export function AgentsPage() {
       {activeCompanyId ? (
         <Sheet
           open={createOpen}
-          onOpenChange={setCreateOpen}
+          onOpenChange={(open) =>
+            open ? setCreateOpen(true) : confirmLeave(() => setCreateOpen(false))
+          }
           title="New agent"
           description="Configure the agent's role, adapter and reporting line."
         >

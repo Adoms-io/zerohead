@@ -48,8 +48,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # Every test runs even after one fails, so one run shows every failure on a system.
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       # The core tests write the TypeScript types. Regenerating them from nothing must give
       # exactly what is committed: no changed, missing or left-over file.

@@ -135,6 +135,7 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
   going keep their reservation, a run that ends with no usage report is charged an
   estimate, and spend that cannot be recorded stops that company until the owner
   acknowledges it (`plan/05` §7).
+- **Secrets stay on the server:** an agent's `env` and `headers` values are never sent to any client (answers, events, activity log, errors, run log); a client sees `{"set": true}` and sends it back to keep a value. Rules are in `plan/05` §5 ("Agent settings and secrets"); the settings of each adapter are listed in `engine::agent_config` and mirrored in `web/src/lib/agentSettings.ts`. Keep both in step with the adapters in `crates/runner`.
 - **Cross-platform from day one:** CI runs on Windows, macOS and Linux. Keep
   OS-specific code in the runner's platform module (see `plan/03`).
 - **Git workflow:** every change, docs included, goes on its own branch with a

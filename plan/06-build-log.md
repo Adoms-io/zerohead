@@ -1,6 +1,6 @@
 # 06 — Build Log
 
-Status of the first build, the decisions made while building it, and what has and hasn't been verified. Updated at every layer boundary. Last updated 2026-11-29, with budgets and approvals.
+Status of the first build, the decisions made while building it, and what has and hasn't been verified. Updated at every layer boundary. Last updated 2026-11-30, with the remaining agents.
 
 ## Status by layer
 
@@ -12,12 +12,12 @@ Each layer is a branch with its own pull request, stacked on the one above it in
 | Foundation | `build/01-foundation` | #3 | Open. CI green on Linux, Windows and macOS | Two independent reviews, a fix round, and a re-review that approved it |
 | Core loop | `build/02-core-loop` | #4 | Open. CI green on Linux, Windows and macOS | Adapters and web app each reviewed twice, with two fix rounds each. One real Claude Code run. The web app driven in a real headless browser at phone and desktop sizes |
 | Company memory | `build/03-memory` | #5 | Open. CI green on Linux, Windows and macOS | Storage reviewed and fixed over three rounds. Server wiring reviewed and fixed. Screens reviewed and fixed over two rounds. Then a final review of the whole layer and one last fix round. Screens driven in a real headless browser at phone and desktop sizes |
-| Budgets and approvals | `build/04-budgets-approvals` | #6 | Open | Server reviewed, fixed and re-checked. Screens reviewed and fixed. One round then finished both sides together, followed by a last re-check. Screens driven in a real headless browser at phone and desktop sizes |
-| More agents | `build/05-agents` | — | Built, not integrated: script, HTTP, OpenCode and Pi adapters, and the Cursor sidecar | Adapters reviewed and fixed over two rounds. Sidecar reviewed, fixed and approved |
-| zerohead Connect | `build/06-connect` | — | Parts built, not integrated: the hosted service (`connect/`), the computer's client (`crates/link`) and the device library (`connect/device/`). A one-command run of all three on one machine passes | Each part reviewed. The end-to-end run reviewed; its fixes are pending. Never deployed |
-| Connectors | `build/07-connectors` | — | Designed, and the gateway built as a standalone crate (`crates/connectors`). Not integrated | Reviewed; the fixes are being re-checked. Nothing contacted a real service |
+| Budgets and approvals | `build/04-budgets-approvals` | #6 | Open. CI green on Linux, Windows and macOS | Server reviewed, fixed and re-checked. Screens reviewed and fixed. One round then finished both sides together, followed by a last re-check. Screens driven in a real headless browser at phone and desktop sizes |
+| More agents | `build/05-agents` | #7 | Open. Script, HTTP, OpenCode and Pi adapters, and settings for every kind of agent in the app | Adapters reviewed and fixed over two rounds. Agent settings reviewed, fixed and re-checked. Screens driven in a real headless browser at phone and desktop sizes. The Cursor sidecar is reviewed and approved, but stays on its own branch until question 3 is answered |
+| zerohead Connect | `build/06-connect` | — | Built, not integrated: the hosted service (`connect/`), the computer's client (`crates/link`), the device library (`connect/device/`) and the server's side (`zerohead connect`, sessions through the relay). A one-command run of all of them on one machine passes | Each part reviewed. The end-to-end run reviewed, fixed and approved. The server's side is under review. Never deployed |
+| Connectors | `build/07-connectors` | — | Built, not integrated: the gateway (`crates/connectors`) and its wiring into the server and the app | Gateway reviewed, fixed and approved. Wiring reviewed; its fixes are in progress. Nothing contacted a real service |
 
-How the work was done: each piece was written by one AI model and reviewed by a different one (Claude, GPT, Grok and Gemini were used), with the findings sent back for fixing and then re-checked. A piece got at most two fix rounds; after that the orchestrating agent checked the result itself instead of ordering a third review.
+How the work was done: each piece was written by one AI model and reviewed by a different one (Claude, GPT, Grok and Gemini were used; the later layers were built and reviewed by different Claude models), with the findings sent back for fixing and then re-checked. A piece got at most two fix rounds; after that the orchestrating agent checked the result itself instead of ordering a third review.
 
 ## What works in the core loop
 
@@ -25,7 +25,7 @@ Run `cargo run -p zerohead -- serve`, pair a browser with `cargo run -p zerohead
 
 ## Decisions made during the build
 
-Made by the orchestrating agent while the owner was away (night of 2026-11-28). Each can be reversed; the cost of reversing is noted where it isn't trivial.
+Made by the orchestrating agent while the owner was away (from the night of 2026-11-28 on). Each can be reversed; the cost of reversing is noted where it isn't trivial.
 
 | # | Decision | Why | Cost to reverse |
 |---|---|---|---|
@@ -68,6 +68,12 @@ Made by the orchestrating agent while the owner was away (night of 2026-11-28). 
 | 37 | The pages that record approval decisions are written only by the server. Agents cannot write or replace them. | The record of what the owner approved must not be editable by the agent that asked. | Low |
 | 38 | A budget with "stop at the limit" switched off never holds a run; it only warns. | It is what the setting says. See question 10 | Low |
 | 39 | Web Push is sent with `sad-web-push`, pinned to one exact version. | The established alternatives need OpenSSL or bring a second, older set of cryptography libraries. It is a new fork from a new publisher. See question 11 | Low |
+| 40 | Agent processes are started with this computer's own addresses added to `NO_PROXY`. | An agent behind a proxy must still reach zerohead's tools directly, and the per-run token must not pass through the proxy. | Low |
+| 41 | The values of an agent's environment variables and headers never leave the server once saved. The app sees only that a value is set, and sends that marker back to keep it. | They are API keys and tokens. A paired device, the activity log or an error message must not be a way to read them. | Low |
+| 42 | An HTTP agent's address with a user name or password in it is refused. Credentials go in headers. | The address is shown on every paired device, so it must not carry a secret. A key in the address's query is not detected; the form says the address is not secret. | Low |
+| 43 | A saved secret shorter than 8 characters is not removed from what an agent prints. The form warns when one is typed. | Removing short strings would blank out ordinary words in every log. See question 13 | Low |
+| 44 | An agent of a kind that has no adapter yet (Cursor) cannot be saved, and the form does not offer that kind. | A saved agent that can never run only fails later. | None |
+| 45 | The fix for a scheduler fault from the core loop is in this layer (#7), not in #4. An agent created while the scheduler was in the middle of a pass could lose its wakeup, and then not run until something woke it again. | The fault was found during this layer, when a test failed in about 7% of runs on a heavily loaded machine. Putting the fix into #4 would re-run CI on four pull requests. | None: merging the stack up to #7 brings the fix |
 
 ## Not verified live
 
@@ -81,6 +87,7 @@ Things built against mocks, captured output or documentation only, because they 
 - **zerohead Connect.** The service, the computer's client and the device library now run against each other on one machine, over loopback, in one command. Nothing has been deployed, sign-in has never been used with a real account, and no push message has gone through a real push service. The device library has run only in Node, never in a browser. The encryption has not had a security review by a person.
 - **Cursor sidecar.** Written against the SDK's published types. Never run against a Cursor account.
 - **OpenCode and Pi.** The adapters are written from documentation and captured help text. Neither CLI has ever been run. OpenCode's output format in particular is assumed, not observed.
+- **Script and HTTP agents.** Both have run only against the test agent and a test server on this machine.
 
 ## Questions for the owner
 
@@ -98,3 +105,4 @@ None of these block the build; each has a default in place.
 10. **Budgets that only warn** (decision 38). With "stop at the limit" off, a budget never holds a run. Is that what you want, or should it still hold a run that would overshoot by a wide margin?
 11. **Push library** (decision 39). Keep `sad-web-push`, a new fork, or switch to `web-push-native`, which has been around since 2022 and brings a second set of cryptography libraries?
 12. **Secrets at rest.** The install's secrets, including the push signing key, are stored unencrypted in its database. Any process running as your user can read that file, including an agent with a shell. Should they move to the operating system's credential store?
+13. **Short secrets** (decision 43). A secret shorter than 8 characters can appear in run logs, comments and memory if the agent prints it. Keep the warning, or refuse values that short?

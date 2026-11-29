@@ -8,14 +8,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use zerohead_core::rpc::*;
 use zerohead_core::{
-    Actor, Agent, AgentId, AgentTrust, CompanyId, DeviceId, Event, MemoryProposalResolution,
-    RpcError, TaskKind, TaskPriority, TaskStatus,
+    Actor, AdapterKind, Agent, AgentId, AgentTrust, CompanyId, DeviceId, Event,
+    MemoryProposalResolution, RpcError, TaskKind, TaskPriority, TaskStatus,
 };
 use zerohead_engine::memory::{
     author_for_user, to_core_change, to_core_page, to_core_page_info, to_core_proposal,
     to_core_search_hit,
 };
-use zerohead_engine::{EngineError, tree};
+use zerohead_engine::{EngineError, agent_config, tree};
 use zerohead_memory::MemoryError;
 use zerohead_store::{CompanyDb, NewAgent, NewTask, RunFilter, StoreError, TaskFilter, TaskPatch};
 
@@ -352,11 +352,15 @@ fn check_heartbeat(interval_s: Option<i64>) -> Outcome<()> {
     }
 }
 
-fn check_adapter_config(config: &Value) -> Outcome<()> {
-    if !config.is_object() {
-        return Err(RpcError::invalid("adapter_config must be an object").into());
-    }
-    Ok(())
+/// Checks the settings against the adapter and returns what to store. `stored` is the agent's
+/// saved config when its kind is staying the same; the secret values in it are what a marker
+/// from the client keeps.
+fn prepare_adapter_config(
+    kind: AdapterKind,
+    stored: Option<&Value>,
+    sent: &Value,
+) -> Outcome<Value> {
+    agent_config::prepare(kind, stored, sent).map_err(|message| RpcError::invalid(message).into())
 }
 
 /// The org tree must stay a tree: the boss exists and is not the agent itself or someone below
@@ -405,21 +409,26 @@ fn announce_agent(
 }
 
 fn agents_list(state: &AppState, p: AgentsListParams) -> Outcome<AgentsListResult> {
+    let agents = state.store.company(&p.company_id)?.list_agents()?;
     Ok(AgentsListResult {
-        agents: state.store.company(&p.company_id)?.list_agents()?,
+        agents: agents.into_iter().map(agent_config::mask_agent).collect(),
     })
 }
 
 fn agents_get(state: &AppState, p: AgentsGetParams) -> Outcome<AgentResult> {
+    let agent = state.store.company(&p.company_id)?.get_agent(&p.agent_id)?;
     Ok(AgentResult {
-        agent: state.store.company(&p.company_id)?.get_agent(&p.agent_id)?,
+        agent: agent_config::mask_agent(agent),
     })
 }
 
 fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult> {
     let db = state.store.company(&p.company_id)?;
-    let adapter_config = p.adapter_config.unwrap_or_else(|| json!({}));
-    check_adapter_config(&adapter_config)?;
+    let adapter_config = prepare_adapter_config(
+        p.adapter,
+        None,
+        &p.adapter_config.unwrap_or_else(|| json!({})),
+    )?;
     check_heartbeat(p.heartbeat_interval_s)?;
     if let Some(boss) = &p.reports_to {
         check_boss(&db, None, boss)?;
@@ -435,7 +444,9 @@ fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult
         instructions: p.instructions.unwrap_or_default(),
     })?;
     announce_agent(state, &p.company_id, &db, &agent, true)?;
-    Ok(AgentResult { agent })
+    Ok(AgentResult {
+        agent: agent_config::mask_agent(agent),
+    })
 }
 
 fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult> {
@@ -453,12 +464,18 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
         }
         agent.reports_to = reports_to;
     }
+    if let Some(config) = agent_config::for_update(
+        agent.adapter,
+        &agent.adapter_config,
+        p.adapter,
+        p.adapter_config.as_ref(),
+    )
+    .map_err(RpcError::invalid)?
+    {
+        agent.adapter_config = config;
+    }
     if let Some(adapter) = p.adapter {
         agent.adapter = adapter;
-    }
-    if let Some(adapter_config) = p.adapter_config {
-        check_adapter_config(&adapter_config)?;
-        agent.adapter_config = adapter_config;
     }
     if let Some(status) = p.status {
         agent.status = status;
@@ -475,7 +492,9 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
     }
     let agent = db.save_agent(&agent)?;
     announce_agent(state, &p.company_id, &db, &agent, false)?;
-    Ok(AgentResult { agent })
+    Ok(AgentResult {
+        agent: agent_config::mask_agent(agent),
+    })
 }
 
 fn agents_run_now(state: &AppState, p: AgentsRunNowParams) -> Outcome<Empty> {
