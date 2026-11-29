@@ -188,6 +188,55 @@ describe("WebSocket Relay (Durable Objects Hibernation)", () => {
     expect(closeEvent.reason).toBe(RELAY_CLOSE.COMPUTER_OFFLINE.reason);
   });
 
+  it("ignores computer frames for a connection that is gone, and closes 1002 only on a malformed frame", async () => {
+    const { owner, computer, credential, devices } = await setupAccountWithComputerAndDevices(1);
+    const connectComputer = async () =>
+      (await connectTestWebSocket("/v1/relay/computer", { Authorization: `Bearer ${credential}` }))
+        .socket!;
+    const connectDevice = async () =>
+      (
+        await connectTestWebSocket(`/v1/relay/device/${computer.id}?device_id=${devices[0]!.id}`, {
+          Cookie: owner.cookie,
+        })
+      ).socket!;
+
+    const comp = await connectComputer();
+    const device = await connectDevice();
+    const open = decodeRelayFrame((await comp.nextMessage()) as Uint8Array);
+    expect(open.type).toBe(RelayFrameType.OPEN);
+
+    // PROTOCOL.md §6.3: DATA or CLOSE for a conn_id with no live device socket is dropped.
+    const stale = open.connId + 1000;
+    comp.ws.send(encodeRelayFrame(RelayFrameType.DATA, stale, utf8Encode("nobody")));
+    comp.ws.send(encodeRelayFrame(RelayFrameType.CLOSE, stale, encodeClosePayload(4400, "x")));
+    // The computer socket and the live device are untouched: the next frame still arrives.
+    comp.ws.send(encodeRelayFrame(RelayFrameType.DATA, open.connId, utf8Encode("still here")));
+    expect(await device.nextMessage()).toEqual(utf8Encode("still here"));
+    device.ws.send(utf8Encode("and back"));
+    const back = decodeRelayFrame((await comp.nextMessage()) as Uint8Array);
+    expect(back.connId).toBe(open.connId);
+    expect(back.payload).toEqual(utf8Encode("and back"));
+
+    // Each malformed frame closes the computer socket with 1002 and its devices with 4002.
+    const malformed: Uint8Array[] = [
+      new Uint8Array([RelayFrameType.DATA, 0, 0]), // shorter than the header
+      new Uint8Array([RelayFrameType.DATA, 0, 0, 0, 0, 1]), // conn_id 0
+      new Uint8Array([0x09, 0, 0, 0, 1]), // unknown type
+      encodeRelayFrame(RelayFrameType.OPEN, open.connId, utf8Encode("device")), // OPEN from a computer
+    ];
+    let currentComputer = comp;
+    let currentDevice = device;
+    for (const frame of malformed) {
+      currentComputer.ws.send(frame);
+      expect((await currentComputer.waitForClose()).code).toBe(RELAY_CLOSE.PROTOCOL_ERROR.code);
+      expect((await currentDevice.waitForClose()).code).toBe(RELAY_CLOSE.COMPUTER_OFFLINE.code);
+      currentComputer = await connectComputer();
+      currentDevice = await connectDevice();
+      await currentComputer.nextMessage();
+    }
+    currentComputer.close();
+  });
+
   it("replaces an existing computer socket on reconnect and handles clean computer disconnect", async () => {
     const { owner, computer, credential, devices } =
       await setupAccountWithComputerAndDevices(1);

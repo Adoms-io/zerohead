@@ -42,7 +42,7 @@ See [PROTOCOL.md](./PROTOCOL.md) for the full wire specification (HTTP routes, R
 
 ## Running Tests and Checks
 
-All tests run locally inside the Cloudflare Workers runtime (`workerd` via `@cloudflare/vitest-plugin`). Nothing leaves the machine; ephemeral keys are generated at test startup and push delivery uses an injectable `fetch`.
+The service's tests run locally inside the Cloudflare Workers runtime (`workerd` via `@cloudflare/vitest-plugin`), and the device library's tests (`test/device/`) run in Node. Nothing leaves the machine; ephemeral keys are generated at test startup and push delivery uses an injectable `fetch`.
 
 ```bash
 cd connect
@@ -55,23 +55,58 @@ pnpm test
 Committed vectors live in `protocol/vectors/`:
 - `protocol/vectors/key-generation.json`
 - `protocol/vectors/session-roundtrip.json`
+- `protocol/vectors/device-session.json`, produced by the device library with a recorded ephemeral seed, so the library reproduces it byte for byte and the Rust client checks it
 
 To regenerate them (not normally needed unless changing the E2EE spec):
 ```bash
-pnpm run generate:vectors
+pnpm run generate:vectors          # the first two
+pnpm run generate:device-vector    # the third
 ```
 
 ---
 
-## End-to-end interop
+## End-to-end check
 
 ```bash
 pnpm --dir connect interop
 ```
 
-Local only. Not part of CI. The command starts the real Worker on a loopback port with a fresh local database, creates an account through the real sign-up path, links a computer with the real `zerohead-link` client, and opens a session with `connect/device`. It checks that the relay only carries ciphertext, a tampered frame closes `4400`, a replayed handshake and a bad access pass close `4401` without the computer asking the service (an unknown signing key may refresh `/.well-known/jwks.json` once), a removed device is refused, the free plan rejects a second computer and a second device with `plan_limit_exceeded`, a second connection for the same computer replaces the first and that client stops, and a push reaches a local stand-in encrypted so the service never sees the text.
+One command, on this machine only, not part of CI. It needs the Rust toolchain (it builds `crates/link`) and takes about two minutes, one of which is spent waiting for a 60-second pass to expire.
 
-This proves those checks on this machine. It does not prove a deployment. There is no Cloudflare account, no real email, and no real push service. `PUSH_ALLOW_LOOPBACK=1` is set only inside this run so the stand-in can use `http://127.0.0.1` with an explicit port.
+It runs the three real parts against each other over loopback:
+
+- **the service**: this Worker in the local Workers runtime (`wrangler dev`), with a fresh database (migrations applied), fresh relay state and fresh keys, all in a temporary folder;
+- **the computer**: the Rust client `zerohead-link`, as the example program `crates/link/examples/interop_computer.rs`, linked through the real device-code flow;
+- **the device**: the library in [`device/`](./device/README.md).
+
+Both clients reach the service through a recording proxy (`scripts/interop-proxy.ts`). The proxy sees every HTTP body and every WebSocket frame that enters or leaves the service, tells the computer's requests from the run's own, and can alter a frame in transit the way a hostile relay could. A small local listener stands in for the browser push service.
+
+### What it checks
+
+| Check | How |
+|---|---|
+| Sign-up, linking, registering | An account is made through the real sign-up route; the Rust client links itself with a device code the run approves; the device library registers a device and lists the computer as online. |
+| A session works | The device sends a request and gets the computer's answer, receives a message the computer sends on its own, and a message of the largest allowed size (1,048,552 bytes) crosses in both directions. |
+| The relay only handles ciphertext | No frame and no HTTP body that passed through the service contains the text of any request, answer, notice or push. The proxy first shows it is on the wire: each device frame reaches the computer byte for byte, and a value that is sent in the clear is found by the same search. |
+| Tampering | One bit flipped in a device frame, in a computer frame, and in the handshake. The receiving end rejects it and the session closes with `4400`. |
+| Replay | The recorded first handshake message, sent again while its pass is still valid, is refused with `4401`. |
+| Access passes | A pass that was already used, one issued for another computer (by the real service to a second account, and one differing only in the computer id), one with a forged signature, one with an unknown key id, and an expired one are each refused with `4401`, and the computer makes no request to the service while refusing them. The one exception is the unknown key id, where PROTOCOL.md §5.2 rule 5 allows the computer to re-read the public key list once; a second unknown key id causes no request. |
+| Removed device | Its open session closes with `4004`; it gets no pass (`404 device_not_found`) and the relay refuses its socket (`403 device_not_registered`) even with a pass obtained earlier; its push subscription is gone. |
+| Free plan | A second computer (asked directly, and by a second Rust client) and a second device are refused with `plan_limit_exceeded`. |
+| Replacement | A second relay connection for the same computer closes the first with `4001`; the replaced client stops and does not connect again; the device's session closes with `4005`; the new connection serves devices. |
+| Offline and unlinked | A device connecting to a computer that is not connected gets `4002`. Unlinking the computer closes the device's session and the computer's connection with `4003`, and the client stops for good. |
+| Push | The computer encrypts a notification for the device's push subscription and asks the service to deliver it. The stand-in receives it with a VAPID signature that verifies against the service's published key, and it decrypts with the subscription's keys. The service only ever held the ciphertext and the endpoint URL. |
+| Cleanup | Every process the run started has exited and nothing answers on the service's port. This also happens when a check fails. |
+
+### What it does not prove
+
+Nothing is deployed. No Cloudflare account, no real email and no real push service are involved, and the run contacts nothing outside this machine. So it says nothing about the deployed platform: its WebSocket size limits, hibernation in production, real push services, or TLS. The device library runs in Node here, not in a browser. The end-to-end encryption design itself has not had a security review (PROTOCOL.md §7).
+
+### What the run changes
+
+`PUSH_ALLOW_LOOPBACK=1` is set for this run only, so the stand-in push service can be an `http://127.0.0.1` address (PROTOCOL.md §8.1). Never set it on a deployed service.
+
+The run does not read or write `connect/.dev.vars`: its keys are generated for the run and kept in the temporary folder, which is deleted at the end. Wrangler's own files for the run are kept there too.
 
 ## Deploying to Cloudflare (Owner Steps)
 

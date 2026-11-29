@@ -61,6 +61,8 @@ Better Auth is mounted at `/api/auth/*`, with Connect-owned CSRF-hardened handle
 
 Non-browser clients may store the opaque `token` from the JSON response (or `set-auth-token` header) and send `Authorization: Bearer <token>` on subsequent requests.
 
+**Origin check on `/api/auth/*`.** A request to these routes that carries a cookie, an `Origin` or `Referer` header, or any Fetch Metadata header (`Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`) MUST have an `Origin` equal to the origin of `<CONNECT_URL>`. Otherwise the service answers `403` in Better Auth's error shape, `{"message": "...", "code": "MISSING_OR_NULL_ORIGIN"}` or `{"message": "...", "code": "INVALID_ORIGIN"}`. Every browser sends such headers, so a page that signs up or signs in has to be served from `<CONNECT_URL>`; no other origin is trusted. A client that sends none of these headers, such as the computer, is not checked.
+
 ### 3.2 Device-Code Flow for Computers (RFC 8628)
 
 Allowed `client_id` values: `"zerohead-cli"`, `"zerohead-server"`.
@@ -412,6 +414,7 @@ The verifier **MUST** perform every step below in order and reject the pass on t
     - Keep each `jti` until `exp + clock_skew` has passed. After that the pass is rejected as expired anyway.
     - The cache may live in memory only. To stay safe across a restart, the computer MUST also reject any pass whose `iat` is earlier than the start time of its current process minus `clock_skew`. The device then requests a fresh pass and retries.
     - This is REQUIRED, not optional: without it a relay can replay a recorded Message 0 (§7.3) on a second connection, which recreates the same HPKE context there.
+    - The computer MAY release a `jti` it has just reserved in one case only: it abandons that handshake before the session exists. That means it has not opened or sealed any message under that HPKE context other than Message 0, and has not handed the session to its application (for example because the application's queue of new sessions is full, or exporting the reply key failed). The same pass can then be presented again. Nothing was encrypted under the abandoned context, so accepting the same Message 0 later is no different from the relay having delivered it late. In every other case, including a pinned-key mismatch (§7.3 step 4), the `jti` stays in the cache.
     - The stateless reference verifier in `connect/src/crypto/access-pass.ts` implements rules 1–13 only; the replay cache belongs to the computer.
 
 ---
@@ -478,7 +481,7 @@ Every binary WebSocket message uses a **5-byte big-endian header**:
 
 | Limit | Default | Enforcement |
 |---|---|---|
-| Max E2EE payload per message | `1,048,576` bytes (1 MiB) | Device frame > 1 MiB or computer frame > `1,048,581` bytes closes the offending socket with `1009` (`message_too_big`). |
+| Max E2EE payload per message | `1,048,576` bytes (1 MiB) | Device frame > 1 MiB or computer frame > `1,048,581` bytes closes the offending socket with `1009` (`message_too_big`). The platform that hosts the relay must therefore allow WebSocket messages of `1,048,581` bytes: a full-size payload plus the 5-byte header on the computer socket. |
 | Max concurrent device sockets per computer | `16` (`RELAY_MAX_DEVICES_PER_COMPUTER`) | Excess device connections close immediately with `4008` (`too_many_connections`). |
 | Allocatable `conn_id` space | `1..0xffffffff` (`RELAY_MAX_CONN_ID` optional cap) | Live IDs are never reused on wraparound; if no free ID exists, new device socket closes with `4010` (`conn_id_exhausted`). |
 | Device message rate limit | `120` msgs / `10s` (`RELAY_DEVICE_RATE_LIMIT_*`) | Closes device socket with `4009` (`rate_limited`) and sends `CLOSE` to computer. |
@@ -490,8 +493,8 @@ Every binary WebSocket message uses a **5-byte big-endian header**:
 |---|---|---|
 | `1000` | `normal_closure` | Clean shutdown |
 | `1002` | `protocol_error` | Malformed binary relay frame (undecodable header, `conn_id` 0, or a computer-sent `OPEN`). `DATA` or `CLOSE` for an unknown or already-closed `conn_id` is ignored (§6.3) |
-| `1003` | `unsupported_data` | Unexpected text frame (anything other than `"ping"`) |
-| `1009` | `message_too_big` | Payload exceeded 1 MiB limit |
+| `1003` | `unsupported_data` | Unexpected text frame (anything other than `"ping"`). Sent by the relay and the computer; a device reports it but cannot send it (§9) |
+| `1009` | `message_too_big` | Payload exceeded 1 MiB limit. Sent by the relay and the computer; a device reports it but cannot send it (§9) |
 | `4001` | `replaced_by_new_connection` | Sent to old computer socket when a new computer socket connects |
 | `4002` | `computer_offline` | Sent to device when computer is offline or disconnects |
 | `4003` | `computer_unlinked` | Sent to computer and all devices when computer is unlinked via `DELETE /v1/computers/:id` |
@@ -699,6 +702,8 @@ Committed test vectors generated with `@hpke/core` live in:
 - `connect/protocol/vectors/key-generation.json` — deterministic RFC 9180 `DeriveKeyPair` outputs, raw/base64url public keys, and `device_pub_hash` (`mode_auth = 0x02`).
 - `connect/protocol/vectors/session-roundtrip.json` — complete HPKE `mode_auth` session setup (`skR`/`pkR`, `skS`/`pkS`, `enc`), exported `c2d_key` & `c2d_base_nonce`, handshake message 0 (`0x01 || enc || pkS || ct_0`), two Device → Computer messages (`seq = 1, 2`), and two Computer → Device messages (`seq = 0, 1`).
 
+- `connect/protocol/vectors/device-session.json` — a session whose Message 0 and Device → Computer messages were produced by the device library (`connect/device`) with a recorded ephemeral seed (`ephemeral_ikm_hex`, the `ikm` of RFC 9180 `DeriveKeyPair`), plus three Computer → Device messages. The device library reproduces its frames byte for byte; `crates/link` opens them and must seal the same Computer → Device frames.
+
 Both `crates/link` (Rust) and `connect/device` (TypeScript) MUST verify against these exact vectors in CI.
 
 ---
@@ -717,7 +722,7 @@ To prevent SSRF and outbound-proxy abuse, Connect accepts a push subscription `e
   - exact hosts: `fcm.googleapis.com`, `updates.push.services.mozilla.com`
   - host suffixes (subdomains only): `.push.apple.com`, `.notify.windows.com`
   - (for local/automated testing only, extra hosts/suffixes may be configured via `PUSH_ALLOWED_EXTRA_HOSTS`)
-  - Local interop only: when `PUSH_ALLOW_LOOPBACK` is exactly `1` or `true`, Connect also accepts `http://127.0.0.1`, `http://localhost`, and `http://[::1]` (hostname `::1` is the same host) with an explicit port and no userinfo. `https://127.0.0.1` stays rejected. An endpoint that embeds userinfo is rejected before this exception. Any other value, including unset, keeps the public https allowlist. Do not set this in production.
+  - For the local end-to-end run only (`connect/README.md`): when `PUSH_ALLOW_LOOPBACK` is exactly `1` or `true`, Connect also accepts `http://127.0.0.1`, `http://localhost` and `http://[::1]` with an explicit port and no userinfo, so a stand-in push service can listen on loopback. `https://127.0.0.1` stays rejected, and an endpoint with userinfo is rejected before this exception is considered. Any other value, including unset, leaves only the public https allowlist. **Never set this on a deployed service:** it would let an account holder make the service send requests to its own loopback interface.
 
 1. Device fetches Connect's VAPID public key via `GET /v1/push/vapid-public-key` and passes it as `applicationServerKey` to `PushManager.subscribe({ userVisibleOnly: true, applicationServerKey })`.
 2. Device registers only the resulting `subscription.endpoint` URL with Connect:
@@ -766,21 +771,66 @@ To prevent SSRF and outbound-proxy abuse, Connect accepts a push subscription `e
 
 ## 9. Device
 
-The device library in `connect/device/` does the phone's part of this document. It has no UI. It uses WebCrypto, `fetch`, and WebSocket, so the same code runs in a browser and in Node 22+ tests. A browser stores the key with `IndexedDbKeyStore`. Tests use `MemoryKeyStore`. The private key is created non-extractable (`extractable: false`, usage `deriveBits`) and the library refuses to use an extractable private key.
+The device library in `connect/device/` does the phone's part of this document. It has no UI and uses only WebCrypto, `fetch` and the standard `WebSocket`, so the same code runs in a browser and in Node 22 or newer. Its API is described in `connect/device/README.md`. This section states what a device MUST do; a different implementation has to do the same.
 
-The library:
+### 9.1 Key and account
 
-1. Creates or loads the device key pair and registers it with `POST /v1/devices`.
-2. Lists the account's computers with `GET /v1/computers`.
-3. Fetches an access pass with `POST /v1/computers/:computerId/access-pass`.
-4. Opens `GET /v1/relay/device/:computerId?device_id=...`, sends Message 0, then offers a byte channel (`send` / `receive`). `closed` resolves with the close code and reason, including every code in §6.6. Close `4001` means the computer was replaced; the computer stops and does not open another socket.
-5. Answers a text frame `"ping"` with `"pong"`. Any other text frame closes the device socket with `1003`.
-6. Refuses, then wipes session keys and stays closed:
-   - a pinned computer public key that does not match the key on this pass: close `4400` **before** the socket opens and before Message 0 is built;
-   - a handshake that is short, the wrong version, or not two uncompressed P-256 points: `4400`;
-   - an application frame that is short, tampered, replayed, gapped, or reordered: `4400`, and the sequence check happens before decryption;
-   - a frame larger than `1,048,576` bytes, or plaintext larger than `1,048,552` bytes: `1009`.
+1. The device creates its key pair as in §7.1: P-256 ECDH, private key non-extractable, usage `deriveBits`. It keeps the `CryptoKeyPair` itself (in a browser, in IndexedDB) and MUST refuse to use a stored key whose private half is extractable.
+2. It registers the 65-byte public key with `POST /v1/devices` and keeps the returned device `id`.
+3. It lists computers with `GET /v1/computers` and asks for an access pass with `POST /v1/computers/:computerId/access-pass`.
+4. A pass is valid for 60 seconds and the computer accepts it once (§5.2 rule 14). The device MUST fetch a new pass for every connection and MUST NOT present a pass a second time.
 
-The access-pass JSON field `computer_public_key` is not inside the signed JWT. The device pins the key from the first channel it opens for that `computer_id`. A later pass that names a different key is refused locally with `4400`. That pin does not detect a substitution on first use; first use trusts the service that issued the pass (§7.7).
+### 9.2 The computer's public key
 
-The device does not ask the computer to check an access pass. The computer does that offline and closes with `4401` when the pass is bad. The device surfaces that close and does not retry the same channel.
+The access-pass response carries `computer_public_key`, which is **not** inside the signed pass. The device:
+
+1. requires it to decode to 65 bytes that are an uncompressed point on P-256, and otherwise opens nothing;
+2. remembers (pins) the key per `computer_id` the first time a relay socket for that computer opens;
+3. on every later connection compares the key in the response with the pin, byte for byte. If they differ it MUST NOT open a socket or build Message 0, and it reports close code `4400` with reason `computer_key_mismatch`. Unlinking and linking a computer again gives it a new `computer_id`, so a pin is never legitimately replaced.
+
+The pin detects a later substitution, not a wrong key on first use: the first connection trusts the service (§7.7).
+
+### 9.3 Opening a channel
+
+1. The device builds Message 0 (§7.3) with a fresh ephemeral key, then opens `GET /v1/relay/device/:computerId?device_id=<device_id>` and sends Message 0 as the first binary frame.
+2. A browser authenticates that socket with its session cookie. A non-browser client sends `Authorization: Bearer <session_token>`.
+3. **The computer sends no acknowledgement.** If it accepts the handshake, nothing happens until either side sends a message. If it refuses, the relay closes the socket with `4400` (the handshake did not decrypt) or `4401` (the pass, the device key or the device identity was refused). After `4401` the device MUST NOT send the same pass again.
+4. When the service refuses the upgrade itself (`401`, `403 device_not_registered`, `404 computer_not_found`), a browser reports only an abnormal close (`1006`) with no detail. The device can learn the reason from the access-pass route, which fails with the matching error.
+
+### 9.4 Messages
+
+- Device → computer frames are sealed as in §7.4, with `seq` starting at `1`. The device MUST seal and send them one at a time, in order: the HPKE context and the sequence number advance together.
+- Computer → device frames are opened as in §7.5, in arrival order, one at a time. The expected `seq` starts at `0`, is compared before decryption, and advances only after a frame decrypts.
+- The largest plaintext in either direction is `1,048,552` bytes. The device refuses to send a larger one without ending the channel.
+
+### 9.5 What a device refuses
+
+On each of these the device stops, discards the session keys, opens no further frame on that socket, and tells the application the code below:
+
+| What arrived | Code reported |
+|---|---|
+| A binary frame shorter than 24 bytes, with a `seq` other than the expected one (replayed, skipped or reordered), or that does not decrypt (altered ciphertext or tag, another protocol version, the other direction's AAD) | `4400` `decryption_failed` |
+| A binary frame longer than `1,048,576` bytes | `1009` `message_too_big` |
+| A text frame other than `"ping"` or `"pong"` | `1003` `unsupported_data` |
+
+A device answers the text frame `"ping"` with `"pong"` and ignores `"pong"` (§6.4).
+
+**Close code on the wire.** A browser `WebSocket` may only send close code `1000` or a code from `3000` to `4999`. A device therefore cannot send `1003` or `1009`. For those two refusals it closes the socket with code `4400` and the documented reason string (`unsupported_data` or `message_too_big`); the computer learns of the close through the relay `CLOSE` frame as usual. `4400` and `1000` are sent as they are.
+
+### 9.6 When a channel closes
+
+The device reports the code and reason of every close, its own or the peer's, and does not reconnect by itself. Codes from §6.6 that a device sees from the relay or the computer:
+
+| Code | What the device should do |
+|---|---|
+| `1000` | Nothing: one side closed the channel on purpose |
+| `4002` `computer_offline` | The computer is not connected, or its connection dropped. Try again later with a new pass |
+| `4003` `computer_unlinked` | The computer no longer exists on this account. Stop |
+| `4004` `device_removed` | This device was removed from the account. Stop; it has to be registered again |
+| `4005` `computer_reconnected` | The computer opened a new relay connection. Connect again with a new pass |
+| `4008`, `4009`, `4010` | A limit was hit. Wait before trying again |
+| `4400` | The session failed. Connect again with a new pass |
+| `4401` | The computer refused the pass or the device. Do not resend that pass |
+| `1006` | The socket dropped, or the service refused the upgrade (§9.3) |
+
+Codes `4001`, `1002`, `1003` and `1009` are sent to the computer or by the relay in answer to a misbehaving client; a correct device does not normally receive them, and reports them like any other code if it does.

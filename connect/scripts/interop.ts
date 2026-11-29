@@ -24,6 +24,7 @@ import {
   DeviceClient,
   DeviceClosed,
   DeviceRequestError,
+  MAX_PLAINTEXT_BYTES,
   MemoryKeyStore,
   MemoryPinStore,
   type AccessPass,
@@ -61,6 +62,17 @@ function within<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
+
+async function expect(promise: Promise<unknown>, kind: new (...args: never[]) => Error, what: string) {
+  const outcome = await promise.then(
+    () => null,
+    (err: unknown) => err,
+  );
+  assert(outcome instanceof kind, `${what}: expected ${kind.name}, got ${String(outcome)}`);
+}
+
+/** Set once the proxy exists: what to print when a check fails. */
+let diagnostics: () => string[] = () => [];
 
 const passed: string[] = [];
 async function check(name: string, run: () => Promise<void>): Promise<void> {
@@ -260,6 +272,9 @@ async function main(): Promise<void> {
 
   try {
     await scenario(tmp, cleanups);
+  } catch (err) {
+    for (const line of diagnostics()) console.error(line);
+    throw err;
   } finally {
     await cleanup();
   }
@@ -392,6 +407,11 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     await sleep(250);
   }
 
+  diagnostics = () => [
+    "last socket closes seen by the proxy:",
+    ...proxy.closes.slice(-6).map((c) => `  ${c.socket} socket closed by the ${c.by}: ${c.code} ${c.reason}`),
+    ...(serviceLog.trim() ? ["service log:", serviceLog.trim().slice(-2000)] : []),
+  ];
   const computerRequests = (since = 0): HttpRecord[] =>
     proxy.requests.slice(since).filter((request) => request.from === "computer");
   const signs = (route: HttpRecord) => `${route.method} ${route.path.split("?")[0]} ${route.status}`;
@@ -610,6 +630,21 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     assert(!passSeen, "the access pass appeared in a relay frame");
   });
 
+  await check("the largest message crosses the relay in both directions", async () => {
+    const largest = new Uint8Array(MAX_PLAINTEXT_BYTES);
+    for (let offset = 0; offset < largest.length; offset += 65_536) {
+      crypto.getRandomValues(largest.subarray(offset, offset + 65_536));
+    }
+    largest[0] = 0xff; // not JSON, so the computer sends it straight back
+    await channel.send(largest);
+    const echoed = await within(channel.receive(), 30_000, "the largest message to come back");
+    assert(Buffer.from(echoed).equals(Buffer.from(largest)), "the largest message came back changed");
+    const sizes = proxy.frames.filter((f) => f.socket === "device").map((f) => f.data.length);
+    assert(sizes.filter((size) => size === 1_048_576).length === 2, "expected two 1 MiB frames");
+    await expect(channel.send(new Uint8Array(MAX_PLAINTEXT_BYTES + 1)), RangeError, "one byte more");
+    await ask(channel, secret("AFTER-LARGEST"));
+  });
+
   // --- Push ------------------------------------------------------------------
   await check("a push reaches the push service encrypted for the device's subscription", async () => {
     // What a browser's PushManager would hold: a key pair and a secret of its own.
@@ -750,8 +785,11 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     await refused(firstPass, "the reused pass");
   });
 
-  await check("a pass issued for another computer is refused", async () => {
-    // Issued by the real service to a second account, for that account's computer.
+  // A second account, with a computer that is registered but never connects.
+  let otherDevice: DeviceClient | undefined;
+  let otherComputerId = "";
+  let otherDeviceId = "";
+  await check("a device is told when its computer is offline: close 4002", async () => {
     const other = await api(origin, "POST", "/api/auth/sign-up/email", {
       body: { email: `other-${randomUUID()}@interop.test`, password: randomUUID(), name: "Other" },
       headers: { origin },
@@ -763,11 +801,31 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       body: { name: "another computer", public_key: await throwawayPublicKey() },
     });
     assert(otherComputer.status === 201, `could not register another computer: ${otherComputer.status}`);
-    const otherDevice = new DeviceClient({ baseUrl: origin, keyStore, sessionToken: otherToken, fetch: harnessFetch });
-    const otherPass = await otherDevice.fetchAccessPass(
-      String((otherComputer.body["computer"] as Json)["id"]),
-      (await otherDevice.register("same phone, other account")).id,
+    otherComputerId = String((otherComputer.body["computer"] as Json)["id"]);
+    // The same phone, signed in to the other account.
+    otherDevice = new DeviceClient({
+      baseUrl: origin,
+      keyStore,
+      sessionToken: otherToken,
+      fetch: harnessFetch,
+      webSocket: nodeWebSocket(otherToken),
+    });
+    otherDeviceId = (await otherDevice.register("same phone, other account")).id;
+    const listed = await otherDevice.listComputers();
+    assert(listed.length === 1 && listed[0]!.online === false, "the idle computer is not listed offline");
+    // The relay completes the upgrade and then closes, so the code reaches the device.
+    const end = await otherDevice.connect({ computerId: otherComputerId, deviceId: otherDeviceId }).then(
+      (opened) => within(opened.closed, 15_000, "the offline close"),
+      (err: unknown) => err,
     );
+    assert(end instanceof DeviceClosed && end.code === 4002, `expected close 4002, got ${String(end)}`);
+    assert(end.reason === "computer_offline", `unexpected reason ${end.reason}`);
+  });
+
+  await check("a pass issued for another computer is refused", async () => {
+    // Issued by the real service to the second account, for that account's computer.
+    assert(otherDevice, "the second account was not set up");
+    const otherPass = await otherDevice.fetchAccessPass(otherComputerId, otherDeviceId);
     await refused(otherPass, "the other account's pass");
 
     // Signed by the service's own key and identical in every claim except the computer.
@@ -917,6 +975,39 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     const outcome = await computer.next("push");
     assert(outcome["outcome"] === "rejected", `push after removal: ${JSON.stringify(outcome)}`);
     assert(pushes.length === 1, "a push was delivered for a removed device");
+  });
+
+  // --- Unlinking the computer --------------------------------------------------------
+  await check("unlinking the computer closes both ends with 4003 and the client stops for good", async () => {
+    // Removing the device freed its place in the plan.
+    const phone = new DeviceClient({
+      baseUrl: origin,
+      keyStore: new MemoryKeyStore(),
+      sessionToken: token,
+      fetch: harnessFetch,
+      webSocket: nodeWebSocket(token),
+    });
+    const record = await phone.register("replacement phone");
+    const live = await phone.connect({ computerId, deviceId: record.id });
+    await computer.next("session");
+    await ask(live, secret("BEFORE-UNLINK"));
+    const relayConnects = () => computerRequests().filter((r) => r.path === "/v1/relay/computer").length;
+    const connectsBefore = relayConnects();
+
+    const unlinked = await api(origin, "DELETE", `/v1/computers/${computerId}`, { token });
+    assert(unlinked.status === 200 && unlinked.body["unlinked"] === true, `unlink answered ${unlinked.status}`);
+    await expectClose(live, 4003, "the session of an unlinked computer");
+    await computer.next("status", (event) => event["link"] === 2 && event["status"] === "unlinked");
+    await sleep(3_000);
+    assert(relayConnects() === connectsBefore, "the unlinked client tried to reconnect");
+    assert((await phone.listComputers()).length === 0, "the unlinked computer is still listed");
+    const pass = await phone.fetchAccessPass(computerId, record.id).catch((err: unknown) => err);
+    assert(
+      pass instanceof DeviceRequestError && pass.status === 404 && pass.code === "computer_not_found",
+      `a pass was issued for an unlinked computer: ${String(pass)}`,
+    );
+    const usage = (await api(origin, "GET", "/v1/me", { token })).body["usage"];
+    assert(JSON.stringify(usage) === JSON.stringify({ computers: 0, devices: 1 }), "the plan slot was not freed");
   });
 
   // --- Everything the service handled ---------------------------------------------

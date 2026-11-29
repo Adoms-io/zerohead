@@ -241,6 +241,10 @@ async fn serve_session(mut session: Session, shared: Arc<Shared>) {
     }
     while let Some(bytes) = session.incoming.recv().await {
         let Ok(message) = serde_json::from_slice::<Value>(&bytes) else {
+            // Not JSON: send the same bytes back, so a run can try the largest message.
+            if session.outgoing.send(bytes).await.is_err() {
+                return;
+            }
             continue;
         };
         let field = |name: &str| message[name].as_str().unwrap_or_default().to_owned();
