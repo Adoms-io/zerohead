@@ -245,13 +245,33 @@ impl Engine {
             }
         }
 
-        // One run per wakeup, oldest first. An agent's other wakeups wait for its next run.
+        self.plan_wakeups(company_id, db, now, free, planned, &agents)
+    }
+
+    /// One run per wakeup, oldest first. An agent's other wakeups wait for its next run.
+    /// `agents` is the list read at the start of this pass; the wakeups are read now.
+    fn plan_wakeups(
+        &self,
+        company_id: &CompanyId,
+        db: &CompanyDb,
+        now: i64,
+        free: &mut usize,
+        planned: &mut Vec<Planned>,
+        agents: &HashMap<AgentId, Agent>,
+    ) -> Result<()> {
         for wakeup in db.pending_wakeups()? {
             if *free == 0 {
                 break;
             }
             let Some(agent) = agents.get(&wakeup.agent_id).cloned() else {
-                db.drop_wakeup(&wakeup.id)?;
+                // An agent created, and woken, after this pass listed the agents is missing from
+                // the list but not gone: its wakeup waits for the next pass. Only a wakeup whose
+                // agent no longer exists is dropped.
+                match db.get_agent(&wakeup.agent_id) {
+                    Ok(_) => {}
+                    Err(zerohead_store::StoreError::NotFound(_)) => db.drop_wakeup(&wakeup.id)?,
+                    Err(error) => return Err(error.into()),
+                }
                 continue;
             };
             let task = match &wakeup.task_id {
@@ -810,6 +830,45 @@ mod tests {
             !heartbeat_due(&agent, None, 1_000_000, i64::MAX),
             "paused agents have no heartbeat"
         );
+    }
+
+    #[test]
+    fn a_wakeup_for_an_agent_created_after_the_pass_listed_agents_waits_for_the_next_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(zerohead_store::Store::open(dir.path()).unwrap());
+        let engine = Engine::new(store.clone(), crate::EngineConfig::default());
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let new_agent = |name: &str| zerohead_store::NewAgent {
+            name: name.into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: json!({}),
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+        };
+        // The pass listed the agents before "Late" was created and woken.
+        let early = db.create_agent(new_agent("Early")).unwrap();
+        let listed: HashMap<AgentId, Agent> = HashMap::from([(early.id.clone(), early)]);
+        let late = db.create_agent(new_agent("Late")).unwrap();
+        db.add_wakeup(&late.id, None, WakeReason::Manual).unwrap();
+
+        let (mut free, mut planned) = (4, Vec::new());
+        engine
+            .plan_wakeups(&company.id, &db, 0, &mut free, &mut planned, &listed)
+            .unwrap();
+        assert_eq!(db.pending_wakeups().unwrap().len(), 1, "it waits");
+        assert!(planned.is_empty());
+
+        // The next pass lists it and starts a run for it.
+        let listed = HashMap::from([(late.id.clone(), late.clone())]);
+        engine
+            .plan_wakeups(&company.id, &db, 0, &mut free, &mut planned, &listed)
+            .unwrap();
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].agent.id, late.id);
     }
 
     #[test]
