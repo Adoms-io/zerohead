@@ -1,129 +1,112 @@
 //! A per-run MCP config that only the current user can read.
 //!
 //! Claude Code takes `--mcp-config` as inline JSON or as a file path. Inline JSON puts the
-//! bearer token in the process list. The file is created after the executable is resolved, with
-//! an unpredictable name, and removed when this value is dropped.
+//! bearer token in the process list. The directory and the file are created private to the
+//! current user before the secret is written, and removed when this value is dropped.
+//!
+//! On Unix, `tempfile` creates the directory at mode `0700` and the file at mode `0600`.
+//! On Windows, both live in the per-user temporary directory. Nothing is written and then
+//! locked afterwards, and `icacls` is not used.
 
-use std::fs::{self, Permissions};
-use std::io;
-use std::path::{Path, PathBuf};
+use std::io::{self, Write};
+use std::path::Path;
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
+/// `file` is dropped first, which closes and deletes it, and then `dir` is removed.
+/// On Windows a directory cannot be removed while a file inside it is still open.
 pub(crate) struct PrivateFile {
-    path: PathBuf,
-    dir: PathBuf,
+    file: tempfile::NamedTempFile,
+    dir: tempfile::TempDir,
 }
 
 impl PrivateFile {
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        self.file.path()
     }
 
     #[cfg(test)]
     pub(crate) fn dir(&self) -> &Path {
-        &self.dir
+        self.dir.path()
+    }
+
+    fn write_secret(&mut self, contents: &str) -> io::Result<()> {
+        self.file.write_all(contents.as_bytes())?;
+        self.file.flush()?;
+        Ok(())
     }
 }
 
 impl Drop for PrivateFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-        let _ = fs::remove_dir(&self.dir);
+        // `file` is declared first, so it is closed and deleted before `dir`. Touch `dir`
+        // here so that order stays obvious; the directory itself is removed by its own drop.
+        let _ = self.dir.path();
     }
 }
 
 pub(crate) fn write(contents: &str) -> io::Result<PrivateFile> {
-    let root = std::env::temp_dir();
-    let mut last = None;
-    for _ in 0..8 {
-        let dir = root.join(format!("zerohead-mcp-{}", random_name()?));
-        match create_dir_private(&dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                last = Some(error);
-                continue;
-            }
-            Err(error) => return Err(error),
-        }
-        let path = dir.join("mcp.json");
-        if let Err(error) = write_private(&path, contents) {
-            let _ = fs::remove_dir(&dir);
-            return Err(error);
-        }
-        return Ok(PrivateFile { path, dir });
-    }
-    Err(last.unwrap_or_else(|| io::Error::other("could not create a private directory")))
+    let mut file = open_private()?;
+    file.write_secret(contents)?;
+    Ok(file)
 }
 
-fn create_dir_private(dir: &Path) -> io::Result<()> {
-    fs::create_dir(dir)?;
-    if let Err(error) = restrict(dir, 0o700) {
-        let _ = fs::remove_dir(dir);
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn write_private(path: &Path, contents: &str) -> io::Result<()> {
-    fs::write(path, contents)?;
-    if let Err(error) = restrict(path, 0o600) {
-        let _ = fs::remove_file(path);
-        return Err(error);
-    }
-    Ok(())
-}
-
-fn random_name() -> io::Result<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|error| io::Error::other(error.to_string()))?;
-    let mut name = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        name.push_str(&format!("{byte:02x}"));
-    }
-    Ok(name)
-}
-
-#[cfg(unix)]
-fn restrict(path: &Path, mode: u32) -> io::Result<()> {
-    fs::set_permissions(path, Permissions::from_mode(mode))
-}
-
-/// `mode` is the unix mode the caller asked for. Windows expresses "current user only" through
-/// the ACL instead, and a failure here fails the run (the file is not left behind).
-#[cfg(windows)]
-fn restrict(path: &Path, _mode: u32) -> io::Result<()> {
-    let user = std::env::var("USERNAME").map_err(|error| io::Error::other(error.to_string()))?;
-    let mut command = std::process::Command::new("icacls");
-    command
-        .arg(path)
-        .arg("/inheritance:r")
-        .arg("/grant:r")
-        .arg(format!("{user}:(F)"))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+/// Creates an empty file that is already private. The secret is written afterwards.
+fn open_private() -> io::Result<PrivateFile> {
+    let mut dirs = tempfile::Builder::new();
+    dirs.prefix("zerohead-mcp-");
+    #[cfg(unix)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        command.creation_flags(CREATE_NO_WINDOW);
+        use std::os::unix::fs::PermissionsExt;
+        dirs.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    let status = command.status()?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(io::Error::other(format!(
-            "icacls failed for {}",
-            path.display()
-        )))
-    }
+    let dir = dirs.tempdir()?;
+    let mut files = tempfile::Builder::new();
+    files.prefix("mcp").suffix(".json").rand_bytes(0);
+    let file = files.tempfile_in(dir.path())?;
+    Ok(PrivateFile { file, dir })
 }
 
-#[cfg(not(any(unix, windows)))]
-fn restrict(path: &Path, _mode: u32) -> io::Result<()> {
-    let _ = path;
-    Err(io::Error::other(
-        "this platform cannot restrict the MCP config to the current user",
-    ))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_file_is_private_and_empty_before_the_secret_is_written() {
+        let mut file = open_private().unwrap();
+        assert!(file.path().ends_with("mcp.json"));
+        assert!(
+            file.dir()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("zerohead-mcp-")
+        );
+        assert!(std::fs::read(file.path()).unwrap().is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(file.path()).unwrap().permissions().mode() & 0o777;
+            let dir_mode = std::fs::metadata(file.dir()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the empty file is already current-user only");
+            assert_eq!(
+                dir_mode, 0o700,
+                "the directory is created current-user only"
+            );
+        }
+        file.write_secret("super-secret-token").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(file.path()).unwrap(),
+            "super-secret-token"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(file.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let path = file.path().to_path_buf();
+        let dir = file.dir().to_path_buf();
+        drop(file);
+        assert!(!path.exists());
+        assert!(!dir.exists());
+    }
 }

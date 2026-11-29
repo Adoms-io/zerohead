@@ -18,6 +18,8 @@
 //!   and in the final result.
 //! - `leak_fail`: the same, and the run fails with those secrets in the error.
 //! - `flood`: write 10 MiB with no newline on stdout and on stderr.
+//! - `flood_fail`: write many stderr lines and exit 1, with no result line.
+//! - `reap_leaves`: start two `hang_leaf` children and reap them as they exit.
 //! - `partial`: a valid final line with no trailing newline.
 //! - `invalid_utf8`: a stderr line containing a byte that is not UTF-8.
 //!
@@ -69,6 +71,8 @@ fn main() -> ExitCode {
         "leak" => leak(format, &args, false),
         "leak_fail" => leak(format, &args, true),
         "flood" => flood(),
+        "flood_fail" => flood_fail(),
+        "reap_leaves" => reap_leaves(),
         "partial" => partial(format),
         "invalid_utf8" => invalid_utf8(format, &prompt),
         other => {
@@ -292,6 +296,56 @@ fn flood() -> ExitCode {
     let _ = stdout.flush();
     let _ = stderr.flush();
     ExitCode::SUCCESS
+}
+
+/// Enough stderr to overflow the 4 KiB failure tail, then a non-zero exit and no result line.
+fn flood_fail() -> ExitCode {
+    let mut stderr = std::io::stderr();
+    for index in 0..200 {
+        let _ = writeln!(stderr, "head-{index}-{}", "h".repeat(40));
+    }
+    for index in 0..80 {
+        let _ = writeln!(stderr, "tail-{index}-{}", "t".repeat(80));
+    }
+    let _ = stderr.flush();
+    ExitCode::FAILURE
+}
+
+/// Two children that hold ports open. Their parent reaps them, so a kill that lands after
+/// the child has exited is a race the runner must treat as success.
+fn reap_leaves() -> ExitCode {
+    let Ok(exe) = std::env::current_exe() else {
+        return ExitCode::FAILURE;
+    };
+    let mut children = Vec::new();
+    for _ in 0..2 {
+        let Ok(mut child) = Command::new(&exe)
+            .env(SCENARIO, "hang_leaf")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return ExitCode::FAILURE;
+        };
+        let port = child.stdout.take().and_then(|stdout| {
+            let mut line = String::new();
+            BufReader::new(stdout).read_line(&mut line).ok()?;
+            Some(line.trim().to_owned())
+        });
+        let Some(port) = port else {
+            return ExitCode::FAILURE;
+        };
+        println!("leaf port {port}");
+        children.push(child);
+    }
+    let _ = std::io::stdout().flush();
+    loop {
+        for child in &mut children {
+            let _ = child.try_wait();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 }
 
 fn partial(format: Format) -> ExitCode {
