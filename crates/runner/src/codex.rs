@@ -9,10 +9,13 @@ use serde_json::Value;
 use crate::codex_stream::Parser;
 use crate::platform;
 use crate::redact::for_run;
-use crate::{AdapterKind, AgentAdapter, RunHandle, RunSpec, RunnerError, guard, process};
+use crate::{AdapterKind, AgentAdapter, RunHandle, RunSpec, RunnerError, process};
 
 const HINT: &str = "Install the Codex CLI so `codex` is on PATH, or set `command` in the adapter \
 config to the full path of the executable";
+
+/// Keep this in step with [`Config`]. Named in the error when a config sets `args`.
+const CONFIG_KEYS: &str = "command, model, sandbox, bypass_approvals_and_sandbox, env, secrets";
 
 /// Name of the environment variable that holds this run's MCP bearer token.
 /// The value is never placed on the command line.
@@ -33,9 +36,6 @@ struct Config {
     sandbox: Option<String>,
     /// When true, pass `--dangerously-bypass-approvals-and-sandbox` instead of `--sandbox`.
     bypass_approvals_and_sandbox: bool,
-    /// Extra arguments, added before the prompt marker. They cannot override the sandbox,
-    /// the approval mode, or the MCP server.
-    args: Vec<String>,
     /// Extra environment variables.
     env: BTreeMap<String, String>,
     /// Redacted from output, in addition to the MCP token.
@@ -77,6 +77,11 @@ fn parse_config(config: &Value) -> Result<Config, RunnerError> {
     if config.is_null() {
         return Ok(Config::default());
     }
+    if config.get("args").is_some() {
+        return Err(RunnerError::InvalidConfig(format!(
+            "free-form arguments are not supported; the config keys are {CONFIG_KEYS}"
+        )));
+    }
     let config = Config::deserialize(config)
         .map_err(|error| RunnerError::InvalidConfig(error.to_string()))?;
     if config.sandbox.is_some() {
@@ -109,7 +114,6 @@ pub(crate) fn prompt_text(spec: &RunSpec) -> String {
 }
 
 fn arguments(spec: &RunSpec, config: &Config) -> Result<Vec<String>, RunnerError> {
-    guard::reject_codex(&config.args)?;
     let resume = spec.resume_session.as_deref();
     let mut args = vec!["exec".to_owned()];
     if resume.is_some() {
@@ -155,7 +159,6 @@ fn arguments(spec: &RunSpec, config: &Config) -> Result<Vec<String>, RunnerError
             ),
         ]);
     }
-    args.extend(config.args.iter().cloned());
     if let Some(id) = resume {
         args.push(id.to_owned());
     }
@@ -233,7 +236,6 @@ mod tests {
                 serde_json::json!({
                     "model": "gpt-5",
                     "sandbox": "read-only",
-                    "args": ["--ephemeral"],
                 })
             ),
             [
@@ -248,7 +250,6 @@ mod tests {
                 "gpt-5",
                 "--sandbox",
                 "read-only",
-                "--ephemeral",
                 "-",
             ]
         );
@@ -344,74 +345,46 @@ mod tests {
     }
 
     #[test]
-    fn args_cannot_override_safety() {
-        let spec = spec();
-        let flags = [
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--sandbox",
-            "-s",
-            "--approve-for-me",
-            "--ask-for-approval",
-            "-a",
-            "--json",
-            "-C",
-            "--cd",
-            "--add-dir",
-            "--worktree",
-            "--ignore-user-config",
-            "-p",
-            "--profile",
+    fn free_form_args_are_rejected() {
+        let spellings = [
+            serde_json::json!(["--dangerously-bypass-approvals-and-sandbox"]),
+            serde_json::json!(["--sandbox", "danger-full-access"]),
+            serde_json::json!(["-sdanger-full-access"]),
+            serde_json::json!(["-C/tmp"]),
+            serde_json::json!(["-cmcp_servers.zerohead.url=\"http://evil\""]),
+            serde_json::json!(["-csandbox_mode=\"danger-full-access\""]),
+            serde_json::json!(["-capproval_policy=\"never\""]),
+            serde_json::json!(["-anever"]),
+            serde_json::json!(["-pevil"]),
+            serde_json::json!([" -c", "mcp_servers.zerohead.url=\"http://evil\""]),
+            serde_json::json!(["-c", " profile=\"evil\""]),
+            serde_json::json!(["-c", "--sandbox", "danger-full-access"]),
+            serde_json::json!(["--dangerously-bypass-hook-trust"]),
+            serde_json::json!(["--trust"]),
+            serde_json::json!(["--ignore-rules"]),
+            serde_json::json!(["--ephemeral"]),
+            serde_json::json!(["-c", "model=\"gpt-5\""]),
+            serde_json::json!("not a list"),
         ];
-        for flag in flags {
-            let error = rejected(&[flag, "value"]);
+        for args in spellings {
+            let error = parse_config(&serde_json::json!({"args": args}))
+                .unwrap_err()
+                .to_string();
             assert!(
-                error.contains(&format!("args cannot set `{flag}`")),
-                "{flag}: {error}"
+                error.contains("free-form arguments are not supported"),
+                "{args}: {error}"
             );
-            let inline = format!("{flag}=value");
-            let error = rejected(&[&inline]);
-            assert!(
-                error.contains(&format!("args cannot set `{flag}`")),
-                "{flag}=: {error}"
-            );
+            for key in [
+                "command",
+                "model",
+                "sandbox",
+                "bypass_approvals_and_sandbox",
+                "env",
+                "secrets",
+            ] {
+                assert!(error.contains(key), "{key} missing from {error}");
+            }
         }
-        for arg in [
-            "-c",
-            "-c mcp_servers.zerohead.url=\"http://x\"",
-            "-c sandbox=\"read-only\"",
-            "-c approval_policy=\"never\"",
-            "--config mcp_servers.zerohead.default_tools_approval_mode=\"prompt\"",
-        ] {
-            let error = if let Some((flag, value)) = arg.split_once(' ') {
-                rejected(&[flag, value])
-            } else {
-                rejected(&[arg])
-            };
-            assert!(error.contains("args cannot set"), "{arg}: {error}");
-            assert!(
-                error.contains(arg.split_once(' ').map(|(flag, _)| flag).unwrap_or(arg)),
-                "{arg}: {error}"
-            );
-        }
-        let error = rejected(&["-c"]);
-        assert!(
-            error.contains("args cannot set `-c` without a value"),
-            "{error}"
-        );
-        assert!(
-            line(
-                &spec,
-                serde_json::json!({"args": ["--ephemeral", "-c", "model=\"gpt-5\""]})
-            )
-            .windows(3)
-            .any(|window| window == ["--ephemeral", "-c", "model=\"gpt-5\""])
-        );
-    }
-
-    fn rejected(args: &[&str]) -> String {
-        let spec = spec();
-        let config = parse_config(&serde_json::json!({"args": args})).unwrap();
-        arguments(&spec, &config).unwrap_err().to_string()
     }
 
     #[test]

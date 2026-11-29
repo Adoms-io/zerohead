@@ -23,18 +23,27 @@ pub(crate) type Child = Box<dyn ChildWrapper>;
 ///
 /// On Linux this is the `starttime` field of `/proc/<pid>/stat`, in clock ticks since boot.
 /// Elsewhere it is seconds since the unix epoch.
+///
+/// A server stores [`Self::to_persist`] when it sees a run start, and passes
+/// [`Self::from_persist`] back to [`kill_process_tree`] after a crash. `0` and any text that
+/// is not a positive decimal integer, including `unknown`, are not a usable start time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProcessStartedAt(u128);
 
 impl ProcessStartedAt {
-    /// Decimal text for storage. A start time does not fit in a 64-bit integer.
+    /// Decimal text for storage. A start time does not fit in a 64-bit integer, so this is
+    /// text rather than an integer column.
     pub fn to_persist(self) -> String {
         self.0.to_string()
     }
 
-    /// The inverse of [`Self::to_persist`]. Anything else is `None`, so it is never used to kill.
+    /// The inverse of [`Self::to_persist`].
+    ///
+    /// `None` for anything that is not a positive decimal integer. `0` is `None`: a start
+    /// time of 0 means the time was not known, and it must never be used to kill.
     pub fn from_persist(value: &str) -> Option<Self> {
-        value.parse().ok().map(Self)
+        let value: u128 = value.parse().ok()?;
+        (value != 0).then_some(Self(value))
     }
 }
 
@@ -45,7 +54,7 @@ pub fn process_start_time(pid: u32) -> io::Result<ProcessStartedAt> {
     #[cfg(target_os = "linux")]
     {
         let (started, _) = linux_identity(pid)?;
-        Ok(ProcessStartedAt(started))
+        known_start(started)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -56,28 +65,45 @@ pub fn process_start_time(pid: u32) -> io::Result<ProcessStartedAt> {
 /// Kills `pid` and every process it started, but only when that pid is still the process that
 /// started at `started_at`. A recycled id is left alone.
 ///
-/// Returns whether that process was killed. A process that is already gone is `Ok(false)`.
+/// Returns whether that process was killed. A process that is already gone is `Ok(false)`,
+/// and that is not an error: the rest of the tree is still killed. A start time of 0 never
+/// matches, so nothing is killed on a guess. One real failure does not skip the remaining
+/// processes; the first such error is returned after the rest have been signalled.
 ///
 /// The start time is read again immediately before the signal. A process that exits and whose
 /// id is reused in that gap, with the same start time, can still be killed. On Linux the start
 /// time is in clock ticks, so that gap is one tick. On macOS and Windows it is one second.
 pub fn kill_process_tree(pid: u32, started_at: ProcessStartedAt) -> io::Result<bool> {
+    if started_at.0 == 0 {
+        return Ok(false);
+    }
     let nodes = snapshot()?;
     let Some(root) = nodes.iter().find(|node| node.pid == pid) else {
         return Ok(false);
     };
-    if root.started != started_at.0 {
+    if root.started == 0 || root.started != started_at.0 {
         return Ok(false);
     }
+    let mut first_error = None;
     for child in descendants(pid, &nodes) {
-        if same_process(child.pid, child.started)? {
-            send_kill(child.pid)?;
+        if let Err(error) = signal_if_same(child.pid, child.started)
+            && first_error.is_none()
+        {
+            first_error = Some(error);
         }
     }
-    if same_process(pid, started_at.0)? {
-        send_kill(pid)
-    } else {
-        Ok(false)
+    let killed = match signal_if_same(pid, started_at.0) {
+        Ok(killed) => killed,
+        Err(error) => {
+            if first_error.is_none() {
+                first_error = Some(error);
+            }
+            false
+        }
+    };
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(killed),
     }
 }
 
@@ -192,14 +218,30 @@ fn descendants(root: u32, nodes: &[Proc]) -> Vec<Proc> {
 }
 
 fn same_process(pid: u32, started: u128) -> io::Result<bool> {
+    if started == 0 {
+        return Ok(false);
+    }
     match process_start_time(pid) {
         Ok(actual) => Ok(actual.0 == started),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        // Gone, or a start time we cannot trust. Either way it is not this process.
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.kind() == io::ErrorKind::InvalidData =>
+        {
+            Ok(false)
+        }
         Err(error) => Err(error),
     }
 }
 
-fn send_kill(pid: u32) -> io::Result<bool> {
+fn signal_if_same(pid: u32, started: u128) -> io::Result<bool> {
+    if !same_process(pid, started)? {
+        return Ok(false);
+    }
+    send_kill(pid, started)
+}
+
+fn send_kill(pid: u32, started: u128) -> io::Result<bool> {
     let mut system = System::new().map_err(io::Error::other)?;
     let id = Pid::from_u32(pid);
     system.refresh_processes_specifics(
@@ -210,14 +252,106 @@ fn send_kill(pid: u32) -> io::Result<bool> {
     let Some(process) = system.process(id) else {
         return Ok(false);
     };
+    before_signal(pid);
     if process.kill() {
-        Ok(true)
-    } else {
-        Err(io::Error::new(
+        return Ok(true);
+    }
+    // `kill` is false both when the process disappears between the refresh and the signal
+    // and when the signal is refused. A process that is gone, or a different one in its
+    // place, is not an error and must not stop the rest of the tree.
+    match process_start_time(pid) {
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || error.kind() == io::ErrorKind::InvalidData =>
+        {
+            Ok(false)
+        }
+        Ok(actual) if actual.0 != started => Ok(false),
+        Ok(_) => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("could not kill process {pid}"),
-        ))
+        )),
+        Err(error) => Err(error),
     }
+}
+
+/// A start time of 0 is what the OS reports when it does not know. It never identifies a process.
+fn known_start(raw: u128) -> io::Result<ProcessStartedAt> {
+    if raw == 0 {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "process start time is unknown",
+        ))
+    } else {
+        Ok(ProcessStartedAt(raw))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PREKILL: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test hook: the first time `pid` is about to be signalled, exit it first so `kill` races a
+/// process that has already been reaped. Production builds do nothing.
+fn before_signal(pid: u32) {
+    #[cfg(test)]
+    {
+        let reap = PREKILL.with(|cell| {
+            let mut pids = cell.borrow_mut();
+            if pids.contains(&pid) {
+                pids.clear();
+                true
+            } else {
+                false
+            }
+        });
+        if reap {
+            force_exit(pid);
+        }
+    }
+    #[cfg(not(test))]
+    {
+        let _ = pid;
+    }
+}
+
+#[cfg(test)]
+fn force_exit(pid: u32) {
+    use std::time::{Duration, Instant};
+    let mut command = if cfg!(windows) {
+        let mut command = std::process::Command::new("taskkill");
+        command.args(["/F", "/PID", &pid.to_string()]);
+        command
+    } else {
+        let mut command = std::process::Command::new("kill");
+        command.args(["-9", &pid.to_string()]);
+        command
+    };
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _ = command.status();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match process_start_time(pid) {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.kind() == io::ErrorKind::InvalidData =>
+            {
+                return;
+            }
+            _ => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    panic!("process {pid} was still visible after it was killed");
 }
 
 #[cfg(target_os = "linux")]
@@ -285,7 +419,7 @@ fn sysinfo_start(pid: u32) -> io::Result<ProcessStartedAt> {
             format!("process {pid} is not running"),
         )
     })?;
-    Ok(ProcessStartedAt(node.started))
+    known_start(node.started)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -340,9 +474,25 @@ mod tests {
             Some(started)
         );
         assert_eq!(ProcessStartedAt::from_persist("not-a-time"), None);
+        assert_eq!(ProcessStartedAt::from_persist("unknown"), None);
         assert_eq!(ProcessStartedAt::from_persist(""), None);
+        assert_eq!(ProcessStartedAt::from_persist("0"), None);
         assert_eq!(ProcessStartedAt::from_persist("1.0"), None);
         assert_eq!(ProcessStartedAt::from_persist(" 1"), None);
+    }
+
+    #[test]
+    fn a_zero_start_time_kills_nothing() {
+        let mut child = sleeper();
+        let pid = child.id();
+        assert!(!kill_process_tree(pid, ProcessStartedAt(0)).unwrap());
+        assert!(
+            process_start_time(pid).is_ok(),
+            "the process is still alive"
+        );
+        let started = process_start_time(pid).unwrap();
+        assert!(kill_process_tree(pid, started).unwrap());
+        let _ = child.wait();
     }
 
     #[test]
@@ -533,5 +683,96 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    struct ClearPrekill;
+    impl Drop for ClearPrekill {
+        fn drop(&mut self) {
+            PREKILL.with(|cell| cell.borrow_mut().clear());
+        }
+    }
+
+    fn read_leaf_ports(stdout: std::process::ChildStdout, count: usize) -> Vec<u16> {
+        let mut reader = BufReader::new(stdout);
+        let mut ports = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while ports.len() < count && Instant::now() < deadline {
+            let mut line = String::new();
+            let read = reader.read_line(&mut line).unwrap();
+            if read == 0 {
+                break;
+            }
+            if let Some(index) = line.find("leaf port ") {
+                let digits: String = line[index + "leaf port ".len()..]
+                    .chars()
+                    .take_while(|ch| ch.is_ascii_digit())
+                    .collect();
+                ports.push(digits.parse().unwrap());
+            }
+        }
+        assert_eq!(ports.len(), count, "leaf ports: {ports:?}");
+        ports
+    }
+
+    fn spawn_reap() -> (Running, Vec<u16>) {
+        let mut child = Command::new(zerohead_fake_agent::binary_path())
+            .env("ZEROHEAD_FAKE_SCENARIO", "reap_leaves")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let started = process_start_time(pid).unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let ports = read_leaf_ports(stdout, 2);
+        (
+            Running {
+                child: Some(child),
+                started,
+            },
+            ports,
+        )
+    }
+
+    fn wait_for_children(parent: u32, count: usize) -> Vec<u32> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let children = child_pids(parent);
+            if children.len() >= count {
+                return children;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected {count} children, saw {children:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn an_exited_descendant_does_not_spare_the_rest_of_the_tree() {
+        let _clear = ClearPrekill;
+        let (mut parent, ports) = spawn_reap();
+        let parent_pid = parent.child.as_ref().unwrap().id();
+        let started = parent.started;
+        assert!(ports.iter().all(|port| port_open(*port)));
+        let children = wait_for_children(parent_pid, 2);
+        PREKILL.with(|cell| {
+            cell.borrow_mut().clear();
+            cell.borrow_mut().push(children[0]);
+        });
+        let result = kill_process_tree(parent_pid, started);
+        assert!(
+            result.as_ref().is_ok_and(|killed| *killed),
+            "a child that has already exited must not abort the tree: {result:?}"
+        );
+        // The parent stays visible in /proc until this wait reaps it. The ports are the
+        // proof that the other child was killed too, not only the one that had exited.
+        for port in ports {
+            wait_until(|| !port_open(port));
+        }
+        let _ = parent.child.take().unwrap().wait();
+        assert!(process_start_time(parent_pid).is_err());
     }
 }

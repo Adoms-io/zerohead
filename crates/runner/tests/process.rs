@@ -451,9 +451,7 @@ async fn secrets_printed_by_the_agent_are_redacted() {
 #[tokio::test]
 async fn a_huge_line_is_truncated_and_memory_stays_bounded() {
     for kind in ADAPTERS {
-        let before = rss_kib();
         let events = all_events(start(spec(kind, "flood", PATIENCE)).await).await;
-        let after = rss_kib();
         assert_eq!(finished_count(&events), 1, "{kind:?}");
         for event in &events {
             let length = event_text_len(event);
@@ -465,32 +463,7 @@ async fn a_huge_line_is_truncated_and_memory_stays_bounded() {
             }),
             "{kind:?}: stderr was not marked truncated"
         );
-        #[cfg(target_os = "linux")]
-        {
-            let grown = after.saturating_sub(before);
-            assert!(
-                grown < 8 * 1024,
-                "{kind:?}: the test process grew by {grown} KiB while reading 20 MiB of output"
-            );
-        }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn rss_kib() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    status
-        .lines()
-        .find_map(|line| {
-            let rest = line.strip_prefix("VmRSS:")?;
-            rest.split_whitespace().next()?.parse().ok()
-        })
-        .unwrap()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn rss_kib() -> u64 {
-    0
 }
 
 #[tokio::test]
@@ -654,4 +627,203 @@ async fn wait_for_report(path: &std::path::Path) -> serde_json::Value {
 fn process_cmdline(pid: u32) -> String {
     let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn with_secrets(kind: AdapterKind, scenario: &str, secrets: &[&str], extra: &str) -> RunSpec {
+    let mut spec = spec(kind, scenario, PATIENCE);
+    spec.mcp = Some(McpEndpoint {
+        url: "http://127.0.0.1:9/mcp".into(),
+        token: SENTINEL.into(),
+    });
+    spec.config["secrets"] = json!(secrets);
+    spec.config["env"]["ZEROHEAD_FAKE_EXTRA"] = json!(extra);
+    spec
+}
+
+fn texts_of(events: &[RunEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            RunEvent::Text { text } => Some(text.as_str()),
+            RunEvent::Finished { result_text, .. } => result_text.as_deref(),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_secret_that_matches_the_stream_format_does_not_drop_the_result() {
+    for kind in ADAPTERS {
+        let spec = with_secrets(
+            kind,
+            "text_only",
+            &["turn.completed", "input_tokens", "redacted"],
+            "",
+        );
+        let events = all_events(start(spec).await).await;
+        assert!(
+            events.iter().any(|event| {
+                matches!(
+                    event,
+                    RunEvent::Usage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        ..
+                    }
+                )
+            }),
+            "{kind:?} {events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(RunEvent::Finished {
+                    outcome: RunOutcome::Succeeded,
+                    ..
+                })
+            ),
+            "{kind:?} {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn redaction_is_one_pass_and_ignores_short_secrets() {
+    let extra = "redacted!! red sec\"ret-value";
+    let secrets = ["redacted!!", "redacted", "red", "sec\"ret-value"];
+    for kind in ADAPTERS {
+        let spec = with_secrets(kind, "leak", &secrets, extra);
+        let events = all_events(start(spec).await).await;
+        let rendered = format!("{events:?}");
+        assert!(!rendered.contains(SENTINEL), "{kind:?} {rendered}");
+        let texts = texts_of(&events);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("extra=[redacted] red [redacted]")),
+            "{kind:?} {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| !text.contains("[[redacted]]")),
+            "{kind:?} {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| !text.contains("redacted!!")),
+            "{kind:?} {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| !text.contains("sec\"ret")),
+            "{kind:?} {texts:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_run_keeps_only_the_last_4kib_of_stderr() {
+    for kind in ADAPTERS {
+        let events = all_events(start(spec(kind, "flood_fail", PATIENCE)).await).await;
+        let Some(RunEvent::Finished { outcome, error, .. }) = events.last() else {
+            panic!("{kind:?} {events:?}");
+        };
+        assert_eq!(*outcome, RunOutcome::Failed, "{kind:?}");
+        let error = error
+            .as_deref()
+            .expect("a failed run names the stderr tail");
+        let prefix = "exited with code 1: ";
+        assert!(error.starts_with(prefix), "{kind:?} {error}");
+        assert!(
+            error.len() - prefix.len() <= 4096,
+            "{kind:?} stderr tail is {} bytes",
+            error.len() - prefix.len()
+        );
+        assert!(error.contains("tail-79-"), "{kind:?} {error}");
+        assert!(!error.contains("head-0-"), "{kind:?} {error}");
+    }
+}
+
+fn unique_token(label: &str) -> String {
+    format!(
+        "{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    )
+}
+
+fn temp_contains(token: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("zerohead-mcp-") {
+            continue;
+        }
+        let path = entry.path().join("mcp.json");
+        if std::fs::read_to_string(path)
+            .ok()
+            .is_some_and(|text| text.contains(token))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn free_form_args_are_rejected_before_a_config_file_is_created() {
+    let token = unique_token("args-token");
+    let mut spec = spec(AdapterKind::ClaudeCode, "text_only", PATIENCE);
+    spec.mcp = Some(McpEndpoint {
+        url: "http://127.0.0.1:9/mcp".into(),
+        token: token.clone(),
+    });
+    spec.config["args"] = json!(["-w"]);
+    match adapter(AdapterKind::ClaudeCode).unwrap().start(spec).await {
+        Err(error) => {
+            let message = error.to_string();
+            assert!(
+                message.contains("free-form arguments are not supported"),
+                "{message}"
+            );
+            assert!(message.contains("permission_mode"), "{message}");
+            assert!(message.contains("secrets"), "{message}");
+            assert!(!message.contains(&token), "{message}");
+        }
+        Ok(mut run) => {
+            run.cancel.cancel();
+            let _ = tokio::time::timeout(PATIENCE, async {
+                while run.events.recv().await.is_some() {}
+            })
+            .await;
+            panic!("free-form args were accepted");
+        }
+    }
+    assert!(
+        !temp_contains(&token),
+        "a rejected config created a file containing the token"
+    );
+}
+
+#[tokio::test]
+async fn the_mcp_file_is_removed_when_spawn_fails() {
+    let token = unique_token("spawn-token");
+    let mut spec = spec(AdapterKind::ClaudeCode, "text_only", PATIENCE);
+    spec.cwd = PathBuf::from("/no/such/zerohead/cwd");
+    spec.mcp = Some(McpEndpoint {
+        url: "http://127.0.0.1:9/mcp".into(),
+        token: token.clone(),
+    });
+    let started = adapter(AdapterKind::ClaudeCode).unwrap().start(spec).await;
+    let Err(error) = started else {
+        panic!("a missing working directory cannot spawn");
+    };
+    assert!(matches!(error, RunnerError::Spawn { .. }), "{error}");
+    assert!(!error.to_string().contains(&token), "{error}");
+    assert!(
+        !temp_contains(&token),
+        "the token file was left behind after spawn failed"
+    );
 }

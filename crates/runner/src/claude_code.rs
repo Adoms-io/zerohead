@@ -11,12 +11,15 @@ use crate::claude_stream::Parser;
 use crate::platform;
 use crate::redact::for_run;
 use crate::{
-    AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, guard, mcp_file,
-    process,
+    AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, mcp_file, process,
 };
 
 const HINT: &str = "Install Claude Code so `claude` is on PATH, or set `command` in the adapter \
 config to the full path of the executable";
+
+/// Keep this in step with [`Config`]. Named in the error when a config sets `args`.
+const CONFIG_KEYS: &str = "command, model, permission_mode, allowed_tools, max_turns, \
+inherit_user_mcp, inherit_user_settings, env, secrets";
 
 /// `--permission-mode` choices from the captured help text.
 const PERMISSION_MODES: &[&str] = &[
@@ -47,8 +50,6 @@ struct Config {
     /// When false (the default), `--setting-sources project,local` is set so the owner's user
     /// settings, plugins and hooks are not loaded.
     inherit_user_settings: bool,
-    /// Extra arguments, added last. They cannot override the adapter's own safety flags.
-    args: Vec<String>,
     /// Extra environment variables.
     env: BTreeMap<String, String>,
     /// Redacted from output, in addition to the MCP token.
@@ -64,7 +65,8 @@ impl AgentAdapter for ClaudeCode {
     async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError> {
         let config = parse_config(&spec.config)?;
         let program = config.command.as_deref().unwrap_or("claude");
-        // Resolve the executable before creating the file, so a missing command leaves nothing behind.
+        // Reject the config and resolve the executable before creating the file, so a bad
+        // config or a missing command leaves nothing behind.
         let mut command = platform::command(program, HINT)?;
         let mcp_file = match &spec.mcp {
             Some(mcp) => Some(mcp_file::write(&mcp_config(mcp)).map_err(|error| {
@@ -97,6 +99,11 @@ fn parse_config(config: &Value) -> Result<Config, RunnerError> {
     if config.is_null() {
         return Ok(Config::default());
     }
+    if config.get("args").is_some() {
+        return Err(RunnerError::InvalidConfig(format!(
+            "free-form arguments are not supported; the config keys are {CONFIG_KEYS}"
+        )));
+    }
     let config = Config::deserialize(config)
         .map_err(|error| RunnerError::InvalidConfig(error.to_string()))?;
     permission_mode(&config)?;
@@ -123,7 +130,6 @@ fn arguments(
     config: &Config,
     mcp_path: Option<&Path>,
 ) -> Result<Vec<String>, RunnerError> {
-    guard::reject_claude(&config.args)?;
     let mut args = vec![
         "-p".to_owned(),
         "--output-format".to_owned(),
@@ -160,7 +166,6 @@ fn arguments(
     if !config.inherit_user_mcp {
         args.push("--strict-mcp-config".to_owned());
     }
-    args.extend(config.args.iter().cloned());
     Ok(args)
 }
 
@@ -185,7 +190,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::{AdapterKind, McpEndpoint, RunSpec, RunnerError};
+    use crate::{AdapterKind, McpEndpoint, RunSpec};
 
     fn spec() -> RunSpec {
         RunSpec {
@@ -269,10 +274,7 @@ mod tests {
         full.system_append = Some("Be brief.".into());
         full.resume_session = Some("s-1".into());
         full.prompt = "p".repeat(40_000);
-        let args = line(
-            &full,
-            json!({"model": "opus", "args": ["--max-budget-usd", "1"]}),
-        );
+        let args = line(&full, json!({"model": "opus"}));
         assert_eq!(
             &args[6..],
             [
@@ -285,8 +287,6 @@ mod tests {
                 "--setting-sources",
                 "project,local",
                 "--strict-mcp-config",
-                "--max-budget-usd",
-                "1",
             ]
         );
         assert!(args.iter().all(|arg| arg.len() < 1000), "{args:?}");
@@ -341,38 +341,41 @@ mod tests {
     }
 
     #[test]
-    fn args_cannot_override_safety() {
-        let spec = spec();
-        let cases = [
-            "--mcp-config",
-            "--strict-mcp-config",
-            "--permission-mode",
-            "--dangerously-skip-permissions",
-            "--output-format",
-            "--setting-sources",
-            "--settings",
-            "--permission-prompts",
-            "--add-dir",
-            "--worktree",
+    fn free_form_args_are_rejected() {
+        let spellings = [
+            json!(["--mcp-config", "value"]),
+            json!(["--dangerously-skip-permissions"]),
+            json!(["--permission-mode=bypassPermissions"]),
+            json!(["-w"]),
+            json!(["-w", "my-wt"]),
+            json!(["-pw"]),
+            json!(["--allow-dangerously-skip-permissions"]),
+            json!(["--permission-prompt-tool", "bash"]),
+            json!(["--max-budget-usd", "1"]),
+            json!("not a list"),
         ];
-        for flag in cases {
-            let config = parse_config(&json!({"args": [flag, "value"]})).unwrap();
-            let error = arguments(&spec, &config, None).unwrap_err().to_string();
+        for args in spellings {
+            let error = parse_config(&json!({"args": args}))
+                .unwrap_err()
+                .to_string();
             assert!(
-                error.contains(&format!("args cannot set `{flag}`")),
-                "{flag}: {error}"
+                error.contains("free-form arguments are not supported"),
+                "{args}: {error}"
             );
-            let config = parse_config(&json!({"args": [format!("{flag}=value")]})).unwrap();
-            let error = arguments(&spec, &config, None).unwrap_err().to_string();
-            assert!(
-                error.contains(&format!("args cannot set `{flag}`")),
-                "{flag}=: {error}"
-            );
+            for key in [
+                "command",
+                "model",
+                "permission_mode",
+                "allowed_tools",
+                "max_turns",
+                "inherit_user_mcp",
+                "inherit_user_settings",
+                "env",
+                "secrets",
+            ] {
+                assert!(error.contains(key), "{key} missing from {error}");
+            }
         }
-        assert!(
-            line(&spec, json!({"args": ["--max-budget-usd", "1"]}))
-                .ends_with(&["--max-budget-usd".to_owned(), "1".to_owned()])
-        );
     }
 
     #[test]
@@ -382,10 +385,13 @@ mod tests {
             .to_string();
         assert!(error.contains("typo"), "{error}");
         assert!(error.contains("invalid adapter config"), "{error}");
-        assert!(matches!(
-            parse_config(&json!({"args": "not a list"})),
-            Err(RunnerError::InvalidConfig(_))
-        ));
+        let error = parse_config(&json!({"args": "not a list"}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("free-form arguments are not supported"),
+            "{error}"
+        );
         let error = parse_config(&json!({"permission_mode": "yolo"}))
             .unwrap_err()
             .to_string();
