@@ -754,7 +754,7 @@ mod tests {
                 .unwrap()
         };
         assert!(find(&ext.arguments_digest).is_none());
-        assert!(!db.claim_external_approval(&pending.id).unwrap());
+        assert!(!db.claim_external_approval(&pending.id, &agent).unwrap());
 
         decide(&db, &pending.id, ApprovalDecision::Approved);
         assert!(
@@ -774,8 +774,14 @@ mod tests {
             .unwrap()
             .is_none()
         );
-        assert!(db.claim_external_approval(&found).unwrap());
-        assert!(!db.claim_external_approval(&found).unwrap());
+        // Another agent cannot spend it, and trying leaves it usable.
+        assert!(
+            !db.claim_external_approval(&found, &AgentId::from("someone else"))
+                .unwrap()
+        );
+        assert!(find(&ext.arguments_digest).is_some());
+        assert!(db.claim_external_approval(&found, &agent).unwrap());
+        assert!(!db.claim_external_approval(&found, &agent).unwrap());
         assert!(find(&ext.arguments_digest).is_none(), "spent");
         let spent = db.get_approval(&found).unwrap();
         assert!(spent.external.unwrap().used_at.is_some());
@@ -796,7 +802,7 @@ mod tests {
             db.get_approval(&rejected.id).unwrap().status,
             ApprovalStatus::Rejected
         );
-        assert!(!db.claim_external_approval(&rejected.id).unwrap());
+        assert!(!db.claim_external_approval(&rejected.id, &agent).unwrap());
 
         let expired = ask(&db, &agent, &run, &external(&connector, &agent, "e")).0;
         decide(&db, &expired.id, ApprovalDecision::Approved);
@@ -809,7 +815,7 @@ mod tests {
                 ],
             )
             .unwrap();
-        assert!(!db.claim_external_approval(&expired.id).unwrap());
+        assert!(!db.claim_external_approval(&expired.id, &agent).unwrap());
         assert!(
             db.usable_external_approval(&agent, connector.id.as_str(), "echo", "digest-e")
                 .unwrap()
@@ -827,13 +833,13 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!db.claim_external_approval(&retired.id).unwrap());
+        assert!(!db.claim_external_approval(&retired.id, &agent).unwrap());
 
         // A pending one is retired too, and a fresh request is a new approval.
         let pending = ask(&db, &agent, &run, &external(&connector, &agent, "p")).0;
         db.delete_connector(&connector.id).unwrap();
         decide(&db, &pending.id, ApprovalDecision::Approved);
-        assert!(!db.claim_external_approval(&pending.id).unwrap());
+        assert!(!db.claim_external_approval(&pending.id, &agent).unwrap());
     }
 
     #[test]
@@ -856,7 +862,8 @@ mod tests {
                     .map(|_| {
                         let db = db.clone();
                         let id = approval.id.clone();
-                        scope.spawn(move || db.claim_external_approval(&id).unwrap())
+                        let agent = agent.clone();
+                        scope.spawn(move || db.claim_external_approval(&id, &agent).unwrap())
                     })
                     .collect();
                 handles

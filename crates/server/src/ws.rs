@@ -91,6 +91,26 @@ impl Session {
 /// How many `connectors.test` requests one socket may have running at once.
 const MAX_CONCURRENT_TESTS: usize = 4;
 
+/// One of a socket's places for `connectors.test`. It is given back when it is dropped, so a
+/// task that panics cannot keep it.
+struct TestSlot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl TestSlot {
+    fn take(running: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        if running.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_TESTS {
+            running.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(running.clone()))
+    }
+}
+
+impl Drop for TestSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 async fn serve(mut socket: WebSocket, state: AppState, mut unauthenticated: UnauthenticatedSocket) {
     // `connectors.test` waits on an outside server for as long as 30 seconds, so it runs on a
     // task of its own and answers when it finishes; the socket serves everything else meanwhile.
@@ -120,8 +140,7 @@ async fn serve(mut socket: WebSocket, state: AppState, mut unauthenticated: Unau
                     && let Ok(request) = serde_json::from_str::<Request>(text.as_str())
                     && request.method == "connectors.test"
                 {
-                    if tests_running.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_TESTS {
-                        tests_running.fetch_sub(1, Ordering::AcqRel);
+                    let Some(slot) = TestSlot::take(&tests_running) else {
                         let busy = zerohead_core::Response::failure(
                             request.id,
                             RpcError::conflict("this device already has connection tests running; wait for one to finish"),
@@ -130,13 +149,13 @@ async fn serve(mut socket: WebSocket, state: AppState, mut unauthenticated: Unau
                             break;
                         }
                         continue;
-                    }
-                    let (state, answers, running) =
-                        (state.clone(), answers.clone(), tests_running.clone());
+                    };
+                    let (state, answers) = (state.clone(), answers.clone());
                     let cancel = tests_cancel.child_token();
                     tokio::spawn(async move {
+                        // The slot is given back when this task ends, however it ends.
+                        let _slot = slot;
                         let response = run_test(&state, &device, request, &cancel).await;
-                        running.fetch_sub(1, Ordering::AcqRel);
                         let _ = answers.send(response);
                     });
                     continue;

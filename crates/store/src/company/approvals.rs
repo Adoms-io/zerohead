@@ -220,16 +220,21 @@ impl CompanyDb {
     }
 
     /// Spends an approval, in one statement that succeeds for one caller only: it must be
-    /// approved, not yet used, not expired, and an outside call's. `true` when this caller
+    /// approved, not yet used, not expired, an outside call's, and the given agent's: the one step that spends an approval also proves whose it is. `true` when this caller
     /// spent it. Never "read, then write": two calls arriving together would both read
     /// "unused".
-    pub fn claim_external_approval(&self, id: &ApprovalId) -> Result<bool> {
+    pub fn claim_external_approval(&self, id: &ApprovalId, agent_id: &AgentId) -> Result<bool> {
         let now = now_ms();
         let changed = self.conn().execute(
             "UPDATE approvals SET used_at = ?2, updated_at = ?2
              WHERE id = ?1 AND status = 'approved' AND used_at IS NULL
-               AND external IS NOT NULL AND decided_at > ?3",
-            params![id.as_str(), now, now - EXTERNAL_APPROVAL_TTL_MS],
+               AND external IS NOT NULL AND decided_at > ?3 AND agent_id = ?4",
+            params![
+                id.as_str(),
+                now,
+                now - EXTERNAL_APPROVAL_TTL_MS,
+                agent_id.as_str()
+            ],
         )?;
         Ok(changed == 1)
     }

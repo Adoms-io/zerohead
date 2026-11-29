@@ -159,13 +159,18 @@ impl Engine {
         Ok(self.inner.store.company(company_id)?.external_request(id)?)
     }
 
-    /// Spends an approval in one atomic step. `true` for exactly one caller.
-    pub fn claim_external_approval(&self, company_id: &CompanyId, id: &ApprovalId) -> Result<bool> {
+    /// Spends an approval in one atomic step, for the agent it belongs to. `true` for exactly one caller.
+    pub fn claim_external_approval(
+        &self,
+        company_id: &CompanyId,
+        id: &ApprovalId,
+        agent_id: &AgentId,
+    ) -> Result<bool> {
         Ok(self
             .inner
             .store
             .company(company_id)?
-            .claim_external_approval(id)?)
+            .claim_external_approval(id, agent_id)?)
     }
 
     /// The sentence the tool returns to the agent after a request is recorded.

@@ -1329,6 +1329,17 @@ async fn ask(rig: &mut Rig, agent: &Agent, arguments: Value) -> Value {
         said.as_ref().is_ok_and(|text| text.contains(WAITING)),
         "{said:?}"
     );
+    // It agrees with the next run's prompt: the approval's ID, for `approval_run`, and no
+    // instruction to rebuild the call.
+    let text = said.unwrap();
+    assert!(
+        text.contains("approval_run") && text.contains("Approval ID: "),
+        "{text}"
+    );
+    assert!(
+        !text.contains("same call") && !text.contains("same arguments"),
+        "{text}"
+    );
     let pending = rig.pending().await;
     assert!(pending.len() >= before);
     pending[0].clone()
@@ -2437,4 +2448,178 @@ async fn a_run_that_reaches_its_timeout_during_a_connector_call_ends_the_call_an
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     server.stop().await;
+}
+
+// Last findings
+
+#[tokio::test]
+async fn the_claim_itself_proves_whose_approval_it_is() {
+    use std::collections::BTreeMap;
+    use zerohead_connectors as zc;
+    use zerohead_core::{AgentId, ApprovalId, CompanyId};
+
+    let mut rig = Rig::new().await;
+    let connector = rig.connector("stand", None).await;
+    let ada = rig.agent("Ada").await;
+    let bob = rig.agent("Bob").await;
+    rig.grant(&connector, &ada, json!({"type": "connector"}))
+        .await;
+    rig.grant(&connector, &bob, json!({"type": "connector"}))
+        .await;
+    let pending = ask(&mut rig, &ada, json!({"text": "mine"})).await;
+    rig.decide(&pending, "approved").await;
+
+    // Skip the server's ownership check: hand the gateway Ada's stored call, and let Bob try
+    // to spend the approval.
+    let engine = rig.server.server.engine().clone();
+    let company = CompanyId::from(rig.company_id.as_str());
+    let id = ApprovalId::from(pending["id"].as_str().unwrap());
+    let stored = engine.external_request(&company, &id).unwrap().unwrap();
+    let outside = zc::Connector::new(
+        zc::ConnectorConfig {
+            id: stored.connector_id.clone(),
+            slug: "stand".into(),
+            name: "Stand-in".into(),
+            url: rig.standin.url.clone(),
+            auth: zc::AuthScheme::None,
+            headers: BTreeMap::new(),
+            enabled: true,
+            approval: zc::ApprovalRule::Always,
+        },
+        None,
+    )
+    .unwrap();
+    let grants = vec![zc::Grant {
+        agent_id: stored.agent_id.clone(),
+        connector_id: stored.connector_id.clone(),
+        scope: zc::GrantScope::Connector,
+    }];
+    let access = zc::Access::new(vec![outside], grants).unwrap();
+    let request = zc::ApprovalRequest {
+        agent_id: stored.agent_id.clone(),
+        connector_id: stored.connector_id.clone(),
+        connector_name: stored.connector_name.clone(),
+        tool: stored.tool.clone(),
+        exposed_name: stored.exposed_name.clone(),
+        arguments: stored.arguments.clone(),
+        arguments_digest: stored.arguments_digest.clone(),
+        arguments_summary: stored.arguments_summary.clone(),
+    };
+    let bobs = AgentId::from(bob.id.as_str().unwrap());
+    let gateway = zc::Gateway::new(quick()).unwrap();
+    let report = gateway
+        .call_approved(
+            &access,
+            &request,
+            || async move {
+                engine
+                    .claim_external_approval(&company, &id, &bobs)
+                    .unwrap()
+            },
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        matches!(
+            report.outcome,
+            zc::CallOutcome::Denied(zc::Denial::ApprovalUsed)
+        ),
+        "{:?}",
+        report.outcome
+    );
+    assert_eq!(rig.standin.calls(), 0, "nothing was sent");
+    // Nothing was spent: it is still Ada's, and works for her.
+    assert!(run_approval(&rig, &ada, &pending).await.is_ok());
+    assert_eq!(rig.standin.calls(), 1);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn an_approved_call_whose_tool_the_server_stopped_listing_spends_the_approval_and_fails_clearly()
+ {
+    let mut rig = Rig::new().await;
+    let connector = rig.connector("stand", None).await;
+    let ada = rig.agent("Ada").await;
+    rig.grant(&connector, &ada, json!({"type": "connector"}))
+        .await;
+    let pending = ask(&mut rig, &ada, json!({"text": "will vanish"})).await;
+    rig.decide(&pending, "approved").await;
+    // After the approval the outside server stops offering the tool.
+    rig.standin.set_tools(vec![standin::tool(
+        "headers",
+        "Returns the request's headers.",
+    )]);
+
+    let said = run_approval(&rig, &ada, &pending).await;
+    assert!(
+        said.as_ref()
+            .is_err_and(|text| text.contains("no longer offers that tool")),
+        "{said:?}"
+    );
+    assert_eq!(rig.standin.calls(), 0, "no tools/call was made");
+    // The claim comes before the connection, so the approval is spent, as designed.
+    let spent = rig
+        .client
+        .ok(
+            "approvals.get",
+            json!({"company_id": rig.company_id, "approval_id": pending["id"]}),
+        )
+        .await["approval"]
+        .clone();
+    assert!(spent["external"]["used_at"].as_i64().is_some(), "{spent}");
+    // And it is on the record, as a refused call of this approval.
+    let record = rig.calls(json!({"connector_id": connector["id"]})).await;
+    let vanished = record.iter().find(|call| call["approved"] == true).unwrap();
+    assert_eq!(vanished["status"], "denied", "{vanished}");
+    assert_eq!(vanished["approval_id"], pending["id"]);
+    let again = run_approval(&rig, &ada, &pending).await;
+    assert!(again.is_err_and(|text| text.contains("can no longer be used")));
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn one_socket_may_have_four_connection_tests_running_and_a_finished_one_frees_its_place() {
+    let limits = Limits {
+        connect_timeout: Duration::from_secs(3),
+        list_timeout: Duration::from_secs(3),
+        ..quick()
+    };
+    let mut rig = Rig::with(limits, Era::Modern).await;
+    rig.standin
+        .trick(|tricks| tricks.hang_on = Some("tools/list"));
+    let connector = rig.connector("slow", None).await;
+    let company_id = rig.company_id.clone();
+    let test = |id: &str| {
+        json!({"id": id, "method": "connectors.test", "params": {"company_id": company_id, "connector_id": connector["id"]}})
+            .to_string()
+    };
+    for id in ["t1", "t2", "t3", "t4", "t5"] {
+        rig.client.send_text(&test(id)).await;
+    }
+    let mut frames = Vec::new();
+    let next = async |rig: &mut Rig| loop {
+        let frame = rig.client.frame().await.expect("the socket stays open");
+        if frame.get("event").is_none() {
+            return frame;
+        }
+    };
+    // The fifth is refused at once, while the four are still waiting on the server.
+    let first = next(&mut rig).await;
+    assert_eq!(first["id"], "t5", "{first}");
+    assert_eq!(first["error"]["code"], "conflict");
+    for _ in 0..4 {
+        frames.push(next(&mut rig).await);
+    }
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame["ok"] == true && frame["result"]["ok"] == false),
+        "{frames:?}"
+    );
+    // They finished, so their places are free: a new test is taken (and ends at its limit).
+    rig.client.send_text(&test("t6")).await;
+    let sixth = next(&mut rig).await;
+    assert_eq!(sixth["id"], "t6");
+    assert_eq!(sixth["ok"], true, "{sixth}");
+    rig.stop().await;
 }

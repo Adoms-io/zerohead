@@ -44,8 +44,8 @@ const DEFAULT_CALLS_PAGE: u32 = 50;
 
 /// What an agent is told when a call has to wait for the owner.
 const WAITING: &str = "This call needs the owner's approval, so it has not been made. Stop and \
-    wait for the owner. When they approve it you are run again; then make exactly the same call \
-    once more, with the same arguments.";
+    wait for the owner. When they approve it you are run again and given the approval's ID; \
+    then run the call with approval_run and that ID, once.";
 
 /// The gateway to outside servers, and the key that seals credentials.
 pub(crate) struct ConnectorRuntime {
@@ -945,6 +945,7 @@ async fn run_call(
             let claim_state = state.clone();
             let company_id = context.company_id.clone();
             let claim_id = approval_id.clone();
+            let claim_agent = context.agent_id.clone();
             let report = gateway
                 .call_approved(
                     &access,
@@ -953,9 +954,11 @@ async fn run_call(
                         // One atomic statement. A store that cannot be written is "not
                         // claimed", and then nothing is sent.
                         tokio::task::spawn_blocking(move || {
-                            claim_state
-                                .engine
-                                .claim_external_approval(&company_id, &claim_id)
+                            claim_state.engine.claim_external_approval(
+                                &company_id,
+                                &claim_id,
+                                &claim_agent,
+                            )
                         })
                         .await
                         .map(|claimed| claimed.unwrap_or(false))
@@ -998,6 +1001,15 @@ async fn run_call(
                 Err(message) => (message, true, None),
             }
         }
+        // An approved call that finds the tool gone has already spent its approval (the claim
+        // comes before the connection), so the generic "not a tool you can use" would mislead.
+        zc::CallOutcome::Denied(zc::Denial::UnknownTool) if spent_approval.is_some() => (
+            "The outside server no longer offers that tool, so the call was not made. The \
+             approval cannot be used again. If the call is still needed, ask again."
+                .to_owned(),
+            true,
+            spent_approval,
+        ),
         other => {
             let (text, is_error) = other.for_agent();
             (text, is_error, spent_approval)
