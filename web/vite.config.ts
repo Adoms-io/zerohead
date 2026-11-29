@@ -2,6 +2,7 @@ import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { VitePWA } from "vite-plugin-pwa";
+import { fileURLToPath } from "node:url";
 
 const apiTarget =
   (globalThis as { process?: { env?: Record<string, string | undefined> } })
@@ -14,6 +15,11 @@ export default defineConfig(({ mode }) => {
 
   return {
   define: { __ZEROHEAD_HOSTED__: JSON.stringify(hosted) },
+  resolve: {
+    // The device library lives in connect/device/ and imports @hpke/core. Resolve it from this app's
+    // own dependencies, so a checkout where only web/ is installed still builds.
+    alias: { "@hpke/core": fileURLToPath(import.meta.resolve("@hpke/core")) },
+  },
   build: hosted ? { outDir: "dist-hosted", emptyOutDir: true } : {},
   plugins: [
     // The hosted page is protected by the service's response headers, which carry a fresh nonce
