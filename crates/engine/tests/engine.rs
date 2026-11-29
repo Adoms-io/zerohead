@@ -1127,14 +1127,31 @@ async fn a_heartbeat_wakes_an_agent_once_its_interval_has_passed() {
 async fn enabling_a_heartbeat_starts_its_interval_at_the_change() {
     let h = harness(Mode::Succeed);
     let created = h.agent("Ada");
+    // Creation and the first heartbeat stamp are the same moment. Backdate both, or a save that
+    // left `heartbeat_set_at` at `created_at` would still look like it waited out the interval.
+    let backdated = created.created_at - 2 * 3_600_000;
+    let path = h.store.company_dir(&h.company.id).join("company.sqlite");
+    let conn = Connection::open(path).unwrap();
+    conn.execute(
+        "UPDATE agents SET created_at = ?2, heartbeat_set_at = ?2 WHERE id = ?1",
+        rusqlite::params![created.id.as_str(), backdated],
+    )
+    .unwrap();
+    drop(conn);
+
     let mut agent = h.db.get_agent(&created.id).unwrap();
+    assert_eq!(agent.created_at, backdated);
     agent.heartbeat_interval_s = Some(60);
     h.db.save_agent(&agent).unwrap();
     let changed_at = h.db.heartbeat_set_at(&agent.id).unwrap();
+    assert!(
+        changed_at > backdated + 60_000,
+        "enabling the interval starts a new clock, later than creation"
+    );
 
     h.engine.tick_at(changed_at + 59_999).await.unwrap();
     assert!(
-        h.pending().is_empty(),
+        h.runs().is_empty() && h.pending().is_empty(),
         "enabling the interval does not fire it immediately"
     );
 
