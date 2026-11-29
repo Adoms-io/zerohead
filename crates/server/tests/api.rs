@@ -541,6 +541,7 @@ async fn every_method_in_the_design_is_implemented() {
                 | "usage.windows"
                 | "push.public_key"
                 | "push.unsubscribe"
+                | "connect.status"
         );
         match client.call(method, json!({})).await {
             Ok(_) => assert!(
@@ -564,7 +565,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 54);
+    assert_eq!(METHODS.len(), 57);
     server.stop().await;
 }
 

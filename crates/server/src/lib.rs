@@ -1,6 +1,7 @@
 //! The zerohead server: the client protocol over a WebSocket at `/ws`, pairing and health over
 //! plain HTTP, the agent tool endpoint at `/mcp`, and the web app at everything else.
 
+mod connect;
 mod governance;
 mod http;
 mod mcp;
@@ -8,6 +9,8 @@ mod push;
 mod rpc;
 mod ws;
 
+pub use connect::STATUS_SETTING as CONNECT_STATUS_SETTING;
+pub use connect::stored as connect_link;
 pub use push::{PushMessage, PushTransport};
 
 use std::collections::HashMap;
@@ -84,6 +87,8 @@ pub(crate) struct AppState {
     pub usage_notices: Arc<StdMutex<HashMap<String, String>>>,
     /// When each agent's last run-failure push went out, and how many failures it swallowed.
     pub run_failures: Arc<StdMutex<push::FailureLimiter>>,
+    /// zerohead Connect: the link, its sessions and its devices.
+    pub connect: Arc<connect::Connect>,
 }
 
 pub(crate) struct PairingFailures {
@@ -126,6 +131,7 @@ pub struct Server {
     address: SocketAddr,
     state: AppState,
     serving: JoinHandle<()>,
+    connect: JoinHandle<()>,
 }
 
 impl Server {
@@ -154,6 +160,7 @@ impl Server {
             .clone()
             .unwrap_or_else(|| Arc::new(push::UreqPush) as Arc<dyn PushTransport>);
 
+        let connect_store = store.clone();
         let state = AppState {
             store,
             engine,
@@ -173,9 +180,11 @@ impl Server {
             port: address.port(),
             unauthenticated_sockets: Arc::new(AtomicUsize::new(0)),
             pairing_failures: Arc::new(Mutex::new(PairingFailures::new())),
+            connect: Arc::new(connect::Connect::new(config.home.clone(), connect_store)),
         };
         let push_state = state.clone();
         tokio::spawn(async move { push::listen(push_state, events).await });
+        let connect = tokio::spawn(connect::supervise(state.clone()));
         let app = router(state.clone(), &config.web_dir);
         let stop = state.shutdown.clone();
         let serving = tokio::spawn(async move {
@@ -188,6 +197,7 @@ impl Server {
             address,
             state,
             serving,
+            connect,
         })
     }
 
@@ -213,6 +223,8 @@ impl Server {
     pub async fn shutdown(self) {
         self.state.shutdown.cancel();
         let _ = self.serving.await;
+        // Closes the relay connection and every Connect session.
+        let _ = self.connect.await;
         self.state.engine.shutdown().await;
     }
 }

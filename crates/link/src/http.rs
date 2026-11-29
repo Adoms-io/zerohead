@@ -1,6 +1,6 @@
 use crate::{
-    AccountSession, ComputerKeys, ComputerLink, ConnectConfig, DeviceLogin, LinkError, LoginPoll,
-    PollState, PushKeys, PushOutcome, b64,
+    AccountInfo, AccountSession, ComputerKeys, ComputerLink, ConnectConfig, DeviceLogin, LinkError,
+    LoginPoll, PollState, PushKeys, PushOutcome, RegisteredDevice, b64,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -246,6 +246,104 @@ pub async fn unlink_computer(
     } else {
         Err(map_error(status.as_u16(), &bytes))
     }
+}
+
+/// Unlinks this computer with its own credential (`DELETE /v1/computers/me`), so the owner can
+/// cut the computer off without an account session. `Ok` also when the service no longer knows
+/// the computer (`401`): either way it is not linked any more.
+pub async fn unlink_this_computer(
+    cfg: &ConnectConfig,
+    link: &ComputerLink,
+) -> Result<(), LinkError> {
+    let url = cfg.endpoint("v1/computers/me")?;
+    let res = cfg
+        .client
+        .delete(url)
+        .bearer_auth(&link.credential)
+        .send()
+        .await
+        .map_err(|_| LinkError::Request)?;
+    let status = res.status();
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    if status.as_u16() == 401 {
+        return Ok(());
+    }
+    let bytes = read_bounded_body(res, MAX_HTTP_RESPONSE_BYTES).await?;
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(map_error(status.as_u16(), &bytes))
+    }
+}
+
+#[derive(Deserialize)]
+struct MeResponse {
+    user: AccountInfo,
+}
+
+/// The account behind a session (`GET /v1/me`), shown to the owner after linking.
+pub async fn account_info(
+    cfg: &ConnectConfig,
+    session: &AccountSession,
+) -> Result<AccountInfo, LinkError> {
+    let url = cfg.endpoint("v1/me")?;
+    let res = cfg
+        .client
+        .get(url)
+        .bearer_auth(&session.token)
+        .send()
+        .await
+        .map_err(|_| LinkError::Request)?;
+    let status = res.status();
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    let bytes = read_bounded_body(res, MAX_HTTP_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        return Err(map_error(status.as_u16(), &bytes));
+    }
+    let me: MeResponse = serde_json::from_slice(&bytes).map_err(|_| LinkError::InvalidResponse)?;
+    if me.user.id.is_empty() {
+        return Err(LinkError::InvalidResponse);
+    }
+    Ok(me.user)
+}
+
+#[derive(Deserialize)]
+struct DevicesResponse {
+    devices: Vec<RegisteredDevice>,
+}
+
+/// The devices registered to the linked account, with the names they were registered under
+/// (`GET /v1/computers/me/devices`, computer credential). `401` is [`LinkError::Unlinked`].
+pub async fn list_account_devices(
+    cfg: &ConnectConfig,
+    link: &ComputerLink,
+) -> Result<Vec<RegisteredDevice>, LinkError> {
+    let url = cfg.endpoint("v1/computers/me/devices")?;
+    let res = cfg
+        .client
+        .get(url)
+        .bearer_auth(&link.credential)
+        .send()
+        .await
+        .map_err(|_| LinkError::Request)?;
+    let status = res.status();
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    if status.as_u16() == 401 {
+        return Err(LinkError::Unlinked);
+    }
+    let bytes = read_bounded_body(res, MAX_HTTP_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        return Err(map_error(status.as_u16(), &bytes));
+    }
+    let list: DevicesResponse =
+        serde_json::from_slice(&bytes).map_err(|_| LinkError::InvalidResponse)?;
+    Ok(list.devices)
 }
 
 #[derive(Serialize)]

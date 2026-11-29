@@ -8,14 +8,14 @@ use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::time::Instant;
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
 use tokio_tungstenite::{
@@ -35,6 +35,15 @@ const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long one socket write may take. Long enough for a full-size frame on a
 /// slow link; short enough that a peer which stopped reading is noticed.
 pub(crate) const DEFAULT_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a device socket may stay open before its handshake (Message 0) arrives. The same
+/// time a `/ws` connection has to sign in.
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The relay closes a computer socket that sends more than 600 messages in 10 seconds
+/// (PROTOCOL.md §6.5). The link sends at most this many in any 10 seconds and holds the rest, so
+/// a busy session waits (and its application sees the backpressure) instead of every device
+/// being dropped.
+pub(crate) const OUTBOUND_WINDOW: Duration = Duration::from_secs(10);
+pub(crate) const OUTBOUND_LIMIT: usize = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LinkStatus {
@@ -67,6 +76,52 @@ pub struct Session {
     pub device_id: String,
     pub incoming: mpsc::Receiver<Vec<u8>>,
     pub outgoing: mpsc::Sender<Vec<u8>>,
+    closer: oneshot::Sender<CloseFrame>,
+}
+
+impl Session {
+    /// Ends the session with this close code, which the relay passes to the device. Messages
+    /// still queued in `outgoing` are dropped. Dropping the session instead closes it with
+    /// `1000` after the queued messages are sent.
+    pub fn close(self, code: u16, reason: &str) {
+        let mut reason = reason.to_owned();
+        while reason.len() > 123 {
+            reason.pop();
+        }
+        let _ = self.closer.send(CloseFrame { code, reason });
+    }
+
+    /// A handle that ends the session like [`Session::close`], for a task that does not own it.
+    pub fn split(self) -> (SessionParts, SessionCloser) {
+        (
+            SessionParts {
+                device_id: self.device_id,
+                incoming: self.incoming,
+                outgoing: self.outgoing,
+            },
+            SessionCloser(self.closer),
+        )
+    }
+}
+
+/// A session without its closer (see [`Session::split`]).
+pub struct SessionParts {
+    pub device_id: String,
+    pub incoming: mpsc::Receiver<Vec<u8>>,
+    pub outgoing: mpsc::Sender<Vec<u8>>,
+}
+
+/// Ends a session with a close code. Dropping it does nothing.
+pub struct SessionCloser(oneshot::Sender<CloseFrame>);
+
+impl SessionCloser {
+    pub fn close(self, code: u16, reason: &str) {
+        let mut reason = reason.to_owned();
+        while reason.len() > 123 {
+            reason.pop();
+        }
+        let _ = self.0.send(CloseFrame { code, reason });
+    }
 }
 
 pub struct Link {
@@ -155,6 +210,7 @@ enum Outbound {
     Close {
         conn_id: u32,
         session_id: u64,
+        close: CloseFrame,
     },
 }
 
@@ -402,8 +458,12 @@ async fn connect_once(
     set_status(status, LinkStatus::Online);
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(64);
     let mut live: HashMap<u32, LiveSession> = HashMap::new();
-    let mut expect_open: HashMap<u32, String> = HashMap::new();
+    // Device sockets whose handshake has not arrived yet, with when they opened.
+    let mut expect_open: HashMap<u32, (String, Instant)> = HashMap::new();
     let mut next_session_id = 1u64;
+    let mut sent_at: VecDeque<Instant> = VecDeque::new();
+    let mut sweep = tokio::time::interval(Duration::from_secs(1));
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         if *stop.borrow() {
@@ -433,7 +493,34 @@ async fn connect_once(
                     return ConnectEnd::Stopped;
                 }
             }
-            outbound = out_rx.recv() => {
+            () = tokio::time::sleep_until(
+                sent_at.front().map_or_else(Instant::now, |first| *first + OUTBOUND_WINDOW)
+            ), if sent_at.len() >= OUTBOUND_LIMIT => {
+                let now = Instant::now();
+                while sent_at.front().is_some_and(|first| now.duration_since(*first) >= OUTBOUND_WINDOW) {
+                    sent_at.pop_front();
+                }
+            }
+            _ = sweep.tick() => {
+                let now = Instant::now();
+                let late: Vec<u32> = expect_open
+                    .iter()
+                    .filter(|(_, (_, opened))| now.duration_since(*opened) >= HANDSHAKE_TIMEOUT)
+                    .map(|(conn_id, _)| *conn_id)
+                    .collect();
+                for conn_id in late {
+                    expect_open.remove(&conn_id);
+                    if send_close(&mut sink, stop, write_timeout, conn_id, 4401, "unauthorized").await.is_err() {
+                        return ConnectEnd::Retryable { was_online: true };
+                    }
+                }
+                let now = Instant::now();
+                while sent_at.front().is_some_and(|first| now.duration_since(*first) >= OUTBOUND_WINDOW) {
+                    sent_at.pop_front();
+                }
+            }
+            outbound = out_rx.recv(), if sent_at.len() < OUTBOUND_LIMIT => {
+                sent_at.push_back(Instant::now());
                 if let Some(command) = outbound {
                     match command {
                         Outbound::Data { conn_id, session_id, payload } => {
@@ -470,10 +557,10 @@ async fn connect_once(
                                 }
                             }
                         }
-                        Outbound::Close { conn_id, session_id } => {
+                        Outbound::Close { conn_id, session_id, close } => {
                             if live.get(&conn_id).is_some_and(|s| s.session_id == session_id) {
                                 live.remove(&conn_id);
-                                if send_close(&mut sink, stop, write_timeout, conn_id, 1000, "normal_closure").await.is_err() {
+                                if send_close(&mut sink, stop, write_timeout, conn_id, close.code, &close.reason).await.is_err() {
                                     return ConnectEnd::Retryable { was_online: true };
                                 }
                             }
@@ -539,13 +626,23 @@ async fn connect_once(
                                     let _ = close_ws(&mut sink, stop, write_timeout, 1002, "protocol_error").await;
                                     return ConnectEnd::Retryable { was_online: true };
                                 };
+                                // A device the owner refused on this computer is turned away
+                                // before its handshake is read, whatever the service says. A
+                                // session can only ever be accepted for the device the relay
+                                // names here (PROTOCOL.md §7.3 step 3), so this covers all of them.
+                                if pins.is_refused(&device_id) {
+                                    if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                        return ConnectEnd::Retryable { was_online: true };
+                                    }
+                                    continue;
+                                }
                                 if live.len() + expect_open.len() >= MAX_CONCURRENT_CONNECTIONS {
                                     if send_close(&mut sink, stop, write_timeout, frame.conn_id, 4008, "too_many_connections").await.is_err() {
                                         return ConnectEnd::Retryable { was_online: true };
                                     }
                                     continue;
                                 }
-                                expect_open.insert(frame.conn_id, device_id);
+                                expect_open.insert(frame.conn_id, (device_id, Instant::now()));
                             }
                             FrameType::Close => {
                                 live.remove(&frame.conn_id);
@@ -553,7 +650,7 @@ async fn connect_once(
                             }
                             FrameType::Data => {
                                 if !live.contains_key(&frame.conn_id) {
-                                    let Some(device_id) = expect_open.remove(&frame.conn_id) else {
+                                    let Some((device_id, _)) = expect_open.remove(&frame.conn_id) else {
                                         // Ignore stale or unsolicited DATA frames for unknown/already-closed conn_id
                                         // rather than tearing down the entire computer socket and all live devices.
                                         continue;
@@ -657,11 +754,13 @@ async fn connect_once(
                                             };
 
                                             let (incoming_tx, incoming_rx) = mpsc::channel(32);
-                                            let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Vec<u8>>(32);
+                                            let (outgoing_tx, outgoing_rx) = mpsc::channel::<Vec<u8>>(32);
+                                            let (closer, close_rx) = oneshot::channel::<CloseFrame>();
                                             let session = crate::Session {
                                                 device_id: device_id.clone(),
                                                 incoming: incoming_rx,
                                                 outgoing: outgoing_tx,
+                                                closer,
                                             };
                                             match sessions_tx.try_send(session) {
                                                 Ok(()) => {
@@ -672,24 +771,13 @@ async fn connect_once(
                                                     next_session_id = next_session_id.wrapping_add(1);
                                                     let bridge = out_tx.clone();
                                                     let conn_id = frame.conn_id;
-                                                    let bridge_task = tokio::spawn(async move {
-                                                        while let Some(payload) = outgoing_rx.recv().await {
-                                                            if bridge
-                                                                .send(Outbound::Data {
-                                                                    conn_id,
-                                                                    session_id,
-                                                                    payload,
-                                                                })
-                                                                .await
-                                                                .is_err()
-                                                            {
-                                                                return;
-                                                            }
-                                                        }
-                                                        let _ = bridge
-                                                            .send(Outbound::Close { conn_id, session_id })
-                                                            .await;
-                                                    });
+                                                    let bridge_task = tokio::spawn(bridge_session(
+                                                        bridge,
+                                                        conn_id,
+                                                        session_id,
+                                                        outgoing_rx,
+                                                        close_rx,
+                                                    ));
                                                     live.insert(
                                                         frame.conn_id,
                                                         LiveSession {
@@ -753,6 +841,63 @@ async fn connect_once(
                     }
                     _ => {}
                 }
+            }
+        }
+    }
+}
+
+/// Carries one session's messages to the socket task, then its close: the code given to
+/// [`Session::close`], or `1000` once the session is dropped and its queue is empty.
+async fn bridge_session(
+    bridge: mpsc::Sender<Outbound>,
+    conn_id: u32,
+    session_id: u64,
+    mut outgoing: mpsc::Receiver<Vec<u8>>,
+    close_rx: oneshot::Receiver<CloseFrame>,
+) {
+    let mut close_rx = Some(close_rx);
+    loop {
+        let next = match close_rx.as_mut() {
+            Some(requested) => tokio::select! {
+                biased;
+                requested = requested => {
+                    close_rx = None;
+                    match requested {
+                        Ok(close) => Err(close),
+                        // Dropped without a code: carry on until the queue is empty.
+                        Err(_) => continue,
+                    }
+                }
+                payload = outgoing.recv() => payload.ok_or(CloseFrame { code: 1000, reason: "normal_closure".into() }),
+            },
+            None => outgoing.recv().await.ok_or(CloseFrame {
+                code: 1000,
+                reason: "normal_closure".into(),
+            }),
+        };
+        match next {
+            Ok(payload) => {
+                if bridge
+                    .send(Outbound::Data {
+                        conn_id,
+                        session_id,
+                        payload,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(close) => {
+                let _ = bridge
+                    .send(Outbound::Close {
+                        conn_id,
+                        session_id,
+                        close,
+                    })
+                    .await;
+                return;
             }
         }
     }

@@ -354,6 +354,29 @@ export function createApp(options: AppOptions = {}) {
     return c.json({ computer });
   });
 
+  // The computer unlinks itself with its own credential, so its owner can cut it off from the
+  // computer alone, without an account session (PROTOCOL.md §4.3). Registered before
+  // `/v1/computers/:computerId`, which takes only an account session.
+  app.delete("/v1/computers/me", async (c) => {
+    const computer = await requireComputerAuth(c);
+    await deleteComputer(c.env.DB, computer.user_id, computer.id);
+    await c.env.COMPUTER_RELAY.getByName(computer.id).unlink();
+    return c.json({ unlinked: true, computer_id: computer.id });
+  });
+
+  // The names the account's devices were registered under, so the computer can show them.
+  app.get("/v1/computers/me/devices", async (c) => {
+    const computer = await requireComputerAuth(c);
+    const devices = await listDevices(c.env.DB, computer.user_id);
+    return c.json({
+      devices: devices.map((device) => ({
+        id: device.id,
+        name: device.name,
+        public_key_hash: device.public_key_hash,
+      })),
+    });
+  });
+
   app.get("/v1/computers/:computerId/status", async (c) => {
     const user = await requireUserSession(c);
     const computerId = c.req.param("computerId");

@@ -5,7 +5,12 @@ edition = "2024"
 license = "MIT"
 description = "Computer-side client for zerohead Connect"
 
+[features]
+# A stand-in Connect service and a test device, for the tests of crates that embed the link.
+test-support = ["dep:axum"]
+
 [dependencies]
+axum = { version = "0.8", features = ["ws"], optional = true }
 aes-gcm = "0.10"
 base64 = "0.22"
 futures-util = "0.3"
@@ -18,7 +23,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 url = { version = "2", features = ["serde"] }
 web-push-native = "0.5"
@@ -27,3 +32,4 @@ zeroize = { version = "1", features = ["derive"] }
 [dev-dependencies]
 axum = { version = "0.8", features = ["ws"] }
 hex = "0.4"
+zerohead-link = { path = ".", features = ["test-support"] }

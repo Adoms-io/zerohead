@@ -1,0 +1,910 @@
+//! Test support (feature `test-support`): a stand-in Connect service on loopback that plays
+//! the account service, the relay and the devices at once, and a device that speaks the real
+//! handshake. Used by the tests of the crates that embed the link. Never part of a release
+//! build.
+//!
+//! The stand-in issues real ES256 access passes from its own key and publishes that key in its
+//! JWKS, so the link verifies them with the same code as against the real service. It does not
+//! check anything a real service checks beyond the bearer credentials: it is a test double for
+//! the computer's side.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use axum::extract::ws::{CloseFrame as WsCloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use futures_util::{SinkExt, StreamExt};
+use hpke::aead::AesGcm256;
+use hpke::kdf::HkdfSha256;
+use hpke::kem::{DhP256HkdfSha256, Kem};
+use hpke::{Deserializable, OpModeS, Serializable, setup_sender};
+use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use rand::RngCore;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use url::Url;
+
+use crate::framing::{CloseFrame, Frame, FrameType};
+
+type HpkeSender = hpke::aead::AeadCtxS<AesGcm256, HkdfSha256, DhP256HkdfSha256>;
+
+/// A device key pair, as a phone holds it.
+pub struct TestDevice {
+    secret: <DhP256HkdfSha256 as Kem>::PrivateKey,
+    public: <DhP256HkdfSha256 as Kem>::PublicKey,
+}
+
+impl Default for TestDevice {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TestDevice {
+    pub fn new() -> Self {
+        let mut ikm = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut ikm);
+        let (secret, public) = DhP256HkdfSha256::derive_keypair(&ikm);
+        Self { secret, public }
+    }
+
+    /// The 65-byte public key.
+    pub fn public_key(&self) -> Vec<u8> {
+        self.public.to_bytes().to_vec()
+    }
+
+    /// `device_pub_hash`: base64url SHA-256 of the public key.
+    pub fn public_key_hash(&self) -> String {
+        crate::crypto::hash_b64(&self.public_key())
+    }
+
+    /// Message 0 (PROTOCOL.md §7.3) carrying `plaintext`, and the channel it opens.
+    pub fn handshake(
+        &self,
+        computer_public_key: &[u8],
+        computer_id: &str,
+        plaintext: &[u8],
+    ) -> (TestChannel, Vec<u8>) {
+        let pk_r = <DhP256HkdfSha256 as Kem>::PublicKey::from_bytes(computer_public_key)
+            .expect("the computer key is a P-256 point");
+        let info = format!("zerohead-connect-e2ee-v1:{computer_id}");
+        let (enc, mut sender) = setup_sender::<AesGcm256, HkdfSha256, DhP256HkdfSha256, _>(
+            &OpModeS::Auth((self.secret.clone(), self.public.clone())),
+            &pk_r,
+            info.as_bytes(),
+            &mut rand::rngs::OsRng,
+        )
+        .expect("HPKE sender setup");
+        let mut frame = vec![1];
+        frame.extend_from_slice(&enc.to_bytes());
+        frame.extend_from_slice(&self.public.to_bytes());
+        let ciphertext = sender.seal(plaintext, &frame).expect("seal message 0");
+        frame.extend_from_slice(&ciphertext);
+        let mut c2d_key = [0u8; 32];
+        let mut c2d_nonce = [0u8; 12];
+        sender
+            .export(b"zerohead-connect-e2ee-v1-c2d-key", &mut c2d_key)
+            .expect("export");
+        sender
+            .export(b"zerohead-connect-e2ee-v1-c2d-nonce", &mut c2d_nonce)
+            .expect("export");
+        (
+            TestChannel {
+                sender,
+                c2d_key,
+                c2d_nonce,
+                next_d2c_seq: 1,
+                expected_c2d_seq: 0,
+            },
+            frame,
+        )
+    }
+}
+
+/// The device's half of an open channel.
+pub struct TestChannel {
+    sender: HpkeSender,
+    c2d_key: [u8; 32],
+    c2d_nonce: [u8; 12],
+    next_d2c_seq: u64,
+    expected_c2d_seq: u64,
+}
+
+impl TestChannel {
+    pub fn seal(&mut self, plaintext: &[u8]) -> Vec<u8> {
+        let seq = self.next_d2c_seq.to_be_bytes();
+        self.next_d2c_seq += 1;
+        let mut aad = vec![1, 0];
+        aad.extend_from_slice(&seq);
+        let ciphertext = self.sender.seal(plaintext, &aad).expect("seal");
+        let mut frame = seq.to_vec();
+        frame.extend_from_slice(&ciphertext);
+        frame
+    }
+
+    /// Opens the next computer frame; `None` when it does not decrypt or is out of order.
+    pub fn open(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+        if frame.len() < 24 {
+            return None;
+        }
+        let seq_bytes: [u8; 8] = frame[..8].try_into().ok()?;
+        if u64::from_be_bytes(seq_bytes) != self.expected_c2d_seq {
+            return None;
+        }
+        let mut nonce = self.c2d_nonce;
+        for (i, byte) in seq_bytes.iter().enumerate() {
+            nonce[i + 4] ^= byte;
+        }
+        let mut aad = vec![1, 1];
+        aad.extend_from_slice(&seq_bytes);
+        let plaintext = Aes256Gcm::new_from_slice(&self.c2d_key)
+            .ok()?
+            .decrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: &frame[8..],
+                    aad: &aad,
+                },
+            )
+            .ok()?;
+        self.expected_c2d_seq += 1;
+        Some(plaintext)
+    }
+}
+
+/// What the stand-in recorded about one push request.
+#[derive(Clone, Debug)]
+pub struct RecordedPush {
+    pub device_id: String,
+    pub ciphertext: Vec<u8>,
+}
+
+/// One device registered to the stand-in's account.
+#[derive(Clone)]
+pub struct FakeDevice {
+    pub id: String,
+    pub name: String,
+    pub key: Arc<TestDevice>,
+}
+
+/// What reaches a device from the computer.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FakeEvent {
+    Data(Vec<u8>),
+    Closed { code: u16, reason: String },
+}
+
+/// One device socket through the stand-in relay.
+pub struct FakeChannel {
+    pub conn_id: u32,
+    socket: mpsc::UnboundedSender<Message>,
+    events: mpsc::UnboundedReceiver<FakeEvent>,
+    pub crypto: Option<TestChannel>,
+}
+
+impl FakeChannel {
+    /// Seals and sends one message.
+    pub fn send(&mut self, plaintext: &[u8]) {
+        let frame = self
+            .crypto
+            .as_mut()
+            .expect("this channel has no handshake")
+            .seal(plaintext);
+        self.send_raw(frame);
+    }
+
+    /// Sends bytes as they are, in a `DATA` frame.
+    pub fn send_raw(&self, payload: Vec<u8>) {
+        let frame = Frame {
+            kind: FrameType::Data,
+            conn_id: self.conn_id,
+            payload,
+        };
+        let _ = self
+            .socket
+            .send(Message::Binary(frame.encode().expect("frame").into()));
+    }
+
+    /// The device closes its socket, which the relay reports to the computer.
+    pub fn close(&self) {
+        let frame = Frame {
+            kind: FrameType::Close,
+            conn_id: self.conn_id,
+            payload: Vec::new(),
+        };
+        let _ = self
+            .socket
+            .send(Message::Binary(frame.encode().expect("frame").into()));
+    }
+
+    /// The next message, decrypted, or how the channel ended. Waits at most `patience`.
+    pub async fn recv(&mut self, patience: Duration) -> Result<Vec<u8>, (u16, String)> {
+        match tokio::time::timeout(patience, self.events.recv()).await {
+            Ok(Some(FakeEvent::Data(frame))) => {
+                let crypto = self.crypto.as_mut().expect("this channel has no handshake");
+                crypto
+                    .open(&frame)
+                    .ok_or((4400, "the device could not open a computer frame".into()))
+            }
+            Ok(Some(FakeEvent::Closed { code, reason })) => Err((code, reason)),
+            Ok(None) => Err((4002, "computer_offline".into())),
+            Err(_) => Err((0, "timed out".into())),
+        }
+    }
+
+    /// Waits for the channel to close and returns its code, skipping messages.
+    pub async fn closed(&mut self, patience: Duration) -> Option<u16> {
+        let deadline = tokio::time::Instant::now() + patience;
+        loop {
+            match tokio::time::timeout_at(deadline, self.events.recv()).await {
+                Ok(Some(FakeEvent::Data(_))) => continue,
+                Ok(Some(FakeEvent::Closed { code, .. })) => return Some(code),
+                Ok(None) => return Some(4002),
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+struct Computer {
+    id: String,
+    credential: String,
+    public_key: Vec<u8>,
+}
+
+struct Socket {
+    generation: u64,
+    out: mpsc::UnboundedSender<Message>,
+}
+
+struct Inner {
+    url: Mutex<String>,
+    user_id: String,
+    email: String,
+    signing: SigningKey,
+    kid: String,
+    down: AtomicBool,
+    approve: AtomicBool,
+    requests: AtomicUsize,
+    relay_connects: AtomicUsize,
+    unlink_requests: AtomicUsize,
+    computer: Mutex<Option<Computer>>,
+    devices: Mutex<Vec<FakeDevice>>,
+    socket: Mutex<Option<Socket>>,
+    generation: AtomicU32,
+    next_conn: AtomicU32,
+    channels: Mutex<HashMap<u32, mpsc::UnboundedSender<FakeEvent>>>,
+    pushes: Mutex<Vec<RecordedPush>>,
+}
+
+/// A stand-in Connect service on `127.0.0.1`. Dropping it stops it.
+pub struct FakeService {
+    pub url: Url,
+    inner: Arc<Inner>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FakeService {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl FakeService {
+    /// Starts on a free loopback port. Logins are approved on the first poll unless
+    /// [`FakeService::set_approve`] says otherwise.
+    pub async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        Self::start_on(listener).await
+    }
+
+    /// Starts on a listener the test already holds (to bring a service back on the same port).
+    pub async fn start_on(listener: tokio::net::TcpListener) -> Self {
+        let address: SocketAddr = listener.local_addr().expect("address");
+        let url = format!("http://{address}");
+        let mut secret = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut secret);
+        let inner = Arc::new(Inner {
+            url: Mutex::new(url.clone()),
+            user_id: "user-1".into(),
+            email: "owner@example.test".into(),
+            signing: SigningKey::from_bytes((&secret).into()).expect("signing key"),
+            kid: "test-key".into(),
+            down: AtomicBool::new(false),
+            approve: AtomicBool::new(true),
+            requests: AtomicUsize::new(0),
+            relay_connects: AtomicUsize::new(0),
+            unlink_requests: AtomicUsize::new(0),
+            computer: Mutex::new(None),
+            devices: Mutex::new(Vec::new()),
+            socket: Mutex::new(None),
+            generation: AtomicU32::new(0),
+            next_conn: AtomicU32::new(1),
+            channels: Mutex::new(HashMap::new()),
+            pushes: Mutex::new(Vec::new()),
+        });
+        Self::serve(listener, url, inner)
+    }
+
+    fn serve(listener: tokio::net::TcpListener, url: String, inner: Arc<Inner>) -> Self {
+        let app = Router::new()
+            .route("/api/auth/device/code", post(device_code))
+            .route("/api/auth/device/token", post(device_token))
+            .route("/v1/me", get(me))
+            .route("/v1/computers", post(register))
+            .route("/v1/computers/me", get(computer_me).delete(unlink_me))
+            .route("/v1/computers/me/devices", get(account_devices))
+            .route("/.well-known/jwks.json", get(jwks))
+            .route("/v1/push/send", post(push_send))
+            .route("/v1/relay/computer", get(relay))
+            .layer(middleware::from_fn_with_state(inner.clone(), count))
+            .with_state(inner.clone());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            url: Url::parse(&url).expect("url"),
+            inner,
+            task,
+        }
+    }
+
+    /// Stops answering, keeps its state, and hands back the port so it can come back.
+    pub async fn stop(self) -> (tokio::net::TcpListener, ServiceState) {
+        let address = SocketAddr::new(
+            self.url.host_str().expect("host").parse().expect("ip"),
+            self.url.port().expect("port"),
+        );
+        self.drop_relay();
+        self.task.abort();
+        while !self.task.is_finished() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let state = ServiceState(self.inner.clone());
+        drop(self);
+        // The old server's listener is gone with its task; bind the same port again.
+        let mut attempts = 0;
+        let listener = loop {
+            match tokio::net::TcpListener::bind(address).await {
+                Ok(listener) => break listener,
+                Err(_) if attempts < 100 => {
+                    attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("could not bind {address} again: {error}"),
+            }
+        };
+        (listener, state)
+    }
+
+    /// Brings a stopped service back with the state it had.
+    pub fn resume(listener: tokio::net::TcpListener, state: ServiceState) -> Self {
+        let url = state.0.url.lock().unwrap().clone();
+        Self::serve(listener, url, state.0)
+    }
+
+    /// While down, every HTTP request answers 503 and the relay refuses sockets.
+    pub fn set_down(&self, down: bool) {
+        self.inner.down.store(down, Ordering::SeqCst);
+        if down {
+            self.drop_relay();
+        }
+    }
+
+    /// Whether device-code logins are approved (`true`) or stay pending.
+    pub fn set_approve(&self, approve: bool) {
+        self.inner.approve.store(approve, Ordering::SeqCst);
+    }
+
+    /// HTTP requests and socket upgrades received so far.
+    pub fn requests(&self) -> usize {
+        self.inner.requests.load(Ordering::SeqCst)
+    }
+
+    pub fn relay_connects(&self) -> usize {
+        self.inner.relay_connects.load(Ordering::SeqCst)
+    }
+
+    pub fn unlink_requests(&self) -> usize {
+        self.inner.unlink_requests.load(Ordering::SeqCst)
+    }
+
+    pub fn user_id(&self) -> &str {
+        &self.inner.user_id
+    }
+
+    pub fn email(&self) -> &str {
+        &self.inner.email
+    }
+
+    /// The linked computer's ID, if one is registered.
+    pub fn computer_id(&self) -> Option<String> {
+        self.inner
+            .computer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.id.clone())
+    }
+
+    pub fn computer_online(&self) -> bool {
+        self.inner.socket.lock().unwrap().is_some()
+    }
+
+    pub fn pushes(&self) -> Vec<RecordedPush> {
+        self.inner.pushes.lock().unwrap().clone()
+    }
+
+    /// Registers a device to the account.
+    pub fn add_device(&self, name: &str) -> FakeDevice {
+        let device = FakeDevice {
+            id: uuid_like(),
+            name: name.into(),
+            key: Arc::new(TestDevice::new()),
+        };
+        self.inner.devices.lock().unwrap().push(device.clone());
+        device
+    }
+
+    /// Removes a device from the account (its open sockets are left alone).
+    pub fn remove_device(&self, device_id: &str) {
+        self.inner
+            .devices
+            .lock()
+            .unwrap()
+            .retain(|device| device.id != device_id);
+    }
+
+    /// A valid access pass for `device`, from the service's own key.
+    pub fn access_pass(&self, device: &FakeDevice) -> String {
+        let computer_id = self.computer_id().expect("no computer is linked");
+        self.sign_pass(json!({
+            "iss": self.inner.url.lock().unwrap().trim_end_matches('/'),
+            "aud": computer_id,
+            "sub": self.inner.user_id,
+            "device_id": device.id,
+            "device_pub_hash": device.key.public_key_hash(),
+            "scope": "computer:connect",
+            "jti": uuid_like(),
+            "iat": now_secs(),
+            "exp": now_secs() + 60,
+        }))
+    }
+
+    /// Signs any claims with the service's key (for passes that must be refused).
+    pub fn sign_pass(&self, claims: Value) -> String {
+        let header =
+            json!({"alg": "ES256", "typ": "zerohead-access-pass+jwt", "kid": self.inner.kid});
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string()),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let signature: Signature = self.inner.signing.sign(input.as_bytes());
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
+    }
+
+    /// Opens a device socket for `device_id` (the relay's `OPEN`), without a handshake.
+    pub fn open_socket(&self, device_id: &str) -> FakeChannel {
+        let out = self
+            .inner
+            .socket
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|socket| socket.out.clone())
+            .expect("the computer is not connected to the relay");
+        let conn_id = self.inner.next_conn.fetch_add(1, Ordering::SeqCst);
+        let (events_tx, events) = mpsc::unbounded_channel();
+        self.inner
+            .channels
+            .lock()
+            .unwrap()
+            .insert(conn_id, events_tx);
+        let open = Frame {
+            kind: FrameType::Open,
+            conn_id,
+            payload: device_id.as_bytes().to_vec(),
+        };
+        let _ = out.send(Message::Binary(open.encode().expect("frame").into()));
+        FakeChannel {
+            conn_id,
+            socket: out,
+            events,
+            crypto: None,
+        }
+    }
+
+    /// Opens a socket for `device` and sends a valid handshake with a fresh pass.
+    pub fn connect(&self, device: &FakeDevice) -> FakeChannel {
+        let pass = self.access_pass(device);
+        self.connect_with_pass(device, &pass)
+    }
+
+    /// Opens a socket for `device` and sends a handshake carrying `pass`.
+    pub fn connect_with_pass(&self, device: &FakeDevice, pass: &str) -> FakeChannel {
+        let plaintext = json!({"access_pass": pass}).to_string();
+        let mut channel = self.open_socket(&device.id);
+        let (crypto, frame) = device.key.handshake(
+            &self.computer_public_key(),
+            &self.computer_id().expect("no computer is linked"),
+            plaintext.as_bytes(),
+        );
+        channel.send_raw(frame);
+        channel.crypto = Some(crypto);
+        channel
+    }
+
+    pub fn computer_public_key(&self) -> Vec<u8> {
+        self.inner
+            .computer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|c| c.public_key.clone())
+            .expect("no computer is linked")
+    }
+
+    /// Closes the computer's relay socket abruptly, as a relay that went away does.
+    pub fn drop_relay(&self) {
+        if let Some(socket) = self.inner.socket.lock().unwrap().take() {
+            let _ = socket.out.send(Message::Close(Some(WsCloseFrame {
+                code: 1011,
+                reason: "going away".into(),
+            })));
+        }
+        self.end_channels(4002, "computer_offline");
+    }
+
+    /// Closes the computer's socket with `4001`, as a second connection for it would.
+    pub fn replace(&self) {
+        if let Some(socket) = self.inner.socket.lock().unwrap().take() {
+            let _ = socket.out.send(Message::Close(Some(WsCloseFrame {
+                code: 4001,
+                reason: "replaced_by_new_connection".into(),
+            })));
+        }
+        self.end_channels(4005, "computer_reconnected");
+    }
+
+    /// Unlinks the computer from the service side (`DELETE /v1/computers/:id`).
+    pub fn unlink(&self) {
+        self.inner.unlink();
+    }
+
+    fn end_channels(&self, code: u16, reason: &str) {
+        self.inner.end_channels(code, reason);
+    }
+}
+
+/// The stand-in's state while it is stopped.
+pub struct ServiceState(Arc<Inner>);
+
+impl Inner {
+    fn end_channels(&self, code: u16, reason: &str) {
+        for (_, channel) in self.channels.lock().unwrap().drain() {
+            let _ = channel.send(FakeEvent::Closed {
+                code,
+                reason: reason.into(),
+            });
+        }
+    }
+
+    fn unlink(&self) {
+        *self.computer.lock().unwrap() = None;
+        if let Some(socket) = self.socket.lock().unwrap().take() {
+            let _ = socket.out.send(Message::Close(Some(WsCloseFrame {
+                code: 4003,
+                reason: "computer_unlinked".into(),
+            })));
+        }
+        self.end_channels(4003, "computer_unlinked");
+    }
+
+    fn credential_ok(&self, headers: &HeaderMap) -> bool {
+        let Some(token) = bearer(headers) else {
+            return false;
+        };
+        self.computer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|c| c.credential == token)
+    }
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn uuid_like() -> String {
+    let mut bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..]
+    )
+}
+
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("authorization")?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(str::to_owned)
+}
+
+fn error(status: StatusCode, code: &str) -> Response {
+    (
+        status,
+        Json(json!({"error": {"code": code, "message": code}})),
+    )
+        .into_response()
+}
+
+async fn count(State(inner): State<Arc<Inner>>, request: Request, next: Next) -> Response {
+    inner.requests.fetch_add(1, Ordering::SeqCst);
+    if inner.down.load(Ordering::SeqCst) {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "internal_error");
+    }
+    next.run(request).await
+}
+
+async fn device_code(State(inner): State<Arc<Inner>>) -> Json<Value> {
+    let url = inner.url.lock().unwrap().clone();
+    Json(json!({
+        "device_code": "device-code-secret",
+        "user_code": "ABCD1234",
+        "verification_uri": format!("{url}/device"),
+        "verification_uri_complete": format!("{url}/device?user_code=ABCD1234"),
+        "expires_in": 900,
+        "interval": 1,
+    }))
+}
+
+async fn device_token(State(inner): State<Arc<Inner>>) -> Response {
+    if inner.approve.load(Ordering::SeqCst) {
+        Json(json!({
+            "access_token": "account-session-secret",
+            "token_type": "Bearer",
+            "expires_in": 604800,
+            "scope": "computer:link",
+        }))
+        .into_response()
+    } else {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "authorization_pending"})),
+        )
+            .into_response()
+    }
+}
+
+fn session_ok(headers: &HeaderMap) -> bool {
+    bearer(headers).as_deref() == Some("account-session-secret")
+}
+
+async fn me(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
+    if !session_ok(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    Json(json!({
+        "user": {"id": inner.user_id, "email": inner.email, "name": "Owner"},
+        "plan": {"id": "free", "max_computers": 1, "max_devices": 1},
+        "usage": {"computers": 0, "devices": 0},
+    }))
+    .into_response()
+}
+
+async fn register(
+    State(inner): State<Arc<Inner>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !session_ok(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let mut computer = inner.computer.lock().unwrap();
+    if computer.is_some() {
+        return error(StatusCode::FORBIDDEN, "plan_limit_exceeded");
+    }
+    let Some(public_key) = body["public_key"]
+        .as_str()
+        .and_then(|key| URL_SAFE_NO_PAD.decode(key).ok())
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_public_key");
+    };
+    let id = uuid_like();
+    let credential = format!("zhc_{}", uuid_like());
+    *computer = Some(Computer {
+        id: id.clone(),
+        credential: credential.clone(),
+        public_key,
+    });
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "computer": {"id": id, "user_id": inner.user_id, "name": body["name"]},
+            "credential": credential,
+        })),
+    )
+        .into_response()
+}
+
+async fn computer_me(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
+    if !inner.credential_ok(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let id = inner
+        .computer
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.id.clone());
+    Json(json!({"computer": {"id": id, "user_id": inner.user_id}})).into_response()
+}
+
+async fn unlink_me(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
+    inner.unlink_requests.fetch_add(1, Ordering::SeqCst);
+    if !inner.credential_ok(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let id = inner
+        .computer
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|c| c.id.clone());
+    inner.unlink();
+    Json(json!({"unlinked": true, "computer_id": id})).into_response()
+}
+
+async fn account_devices(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
+    if !inner.credential_ok(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let devices: Vec<Value> = inner
+        .devices
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|d| json!({"id": d.id, "name": d.name}))
+        .collect();
+    Json(json!({"devices": devices})).into_response()
+}
+
+async fn jwks(State(inner): State<Arc<Inner>>) -> Json<Value> {
+    let point = inner.signing.verifying_key().to_encoded_point(false);
+    Json(json!({"keys": [{
+        "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": inner.kid,
+        "x": URL_SAFE_NO_PAD.encode(point.x().expect("x")),
+        "y": URL_SAFE_NO_PAD.encode(point.y().expect("y")),
+    }]}))
+}
+
+async fn push_send(
+    State(inner): State<Arc<Inner>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !inner.credential_ok(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let device_id = body["device_id"].as_str().unwrap_or_default().to_owned();
+    if !inner
+        .devices
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|d| d.id == device_id)
+    {
+        return error(StatusCode::NOT_FOUND, "push_subscription_not_found");
+    }
+    let ciphertext = body["ciphertext"]
+        .as_str()
+        .and_then(|c| URL_SAFE_NO_PAD.decode(c).ok())
+        .unwrap_or_default();
+    inner.pushes.lock().unwrap().push(RecordedPush {
+        device_id,
+        ciphertext,
+    });
+    Json(json!({"delivered": true, "status": 201})).into_response()
+}
+
+async fn relay(
+    State(inner): State<Arc<Inner>>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    if !inner.credential_ok(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    inner.relay_connects.fetch_add(1, Ordering::SeqCst);
+    upgrade
+        .max_message_size(2 * 1024 * 1024)
+        .on_upgrade(move |socket| relay_socket(inner, socket))
+}
+
+async fn relay_socket(inner: Arc<Inner>, socket: WebSocket) {
+    let (mut sink, mut stream) = socket.split();
+    let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
+    let generation = u64::from(inner.generation.fetch_add(1, Ordering::SeqCst)) + 1;
+    let previous = inner.socket.lock().unwrap().replace(Socket {
+        generation,
+        out: out.clone(),
+    });
+    if let Some(previous) = previous {
+        let _ = previous.out.send(Message::Close(Some(WsCloseFrame {
+            code: 4001,
+            reason: "replaced_by_new_connection".into(),
+        })));
+        inner.end_channels(4005, "computer_reconnected");
+    }
+    let writer = tokio::spawn(async move {
+        while let Some(message) = out_rx.recv().await {
+            let closing = matches!(message, Message::Close(_));
+            if sink.send(message).await.is_err() || closing {
+                break;
+            }
+        }
+    });
+    while let Some(Ok(message)) = stream.next().await {
+        let Message::Binary(bytes) = message else {
+            if let Message::Close(_) = message {
+                break;
+            }
+            continue;
+        };
+        let Ok(frame) = Frame::decode(&bytes) else {
+            break;
+        };
+        let channel = inner.channels.lock().unwrap().get(&frame.conn_id).cloned();
+        let Some(channel) = channel else { continue };
+        match frame.kind {
+            FrameType::Data => {
+                let _ = channel.send(FakeEvent::Data(frame.payload));
+            }
+            FrameType::Close => {
+                let close = CloseFrame::decode(&frame.payload).unwrap_or(CloseFrame {
+                    code: 1000,
+                    reason: String::new(),
+                });
+                inner.channels.lock().unwrap().remove(&frame.conn_id);
+                let _ = channel.send(FakeEvent::Closed {
+                    code: close.code,
+                    reason: close.reason,
+                });
+            }
+            FrameType::Open => break,
+        }
+    }
+    writer.abort();
+    let mut current = inner.socket.lock().unwrap();
+    if current.as_ref().is_some_and(|s| s.generation == generation) {
+        *current = None;
+        drop(current);
+        inner.end_channels(4002, "computer_offline");
+    }
+}

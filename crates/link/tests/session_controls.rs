@@ -1,0 +1,203 @@
+//! What the server embedding the link relies on: an explicit close code, a local refusal at
+//! `OPEN`, the handshake deadline, outbound pacing under the relay's limit, and the
+//! computer-credential routes.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use zerohead_link::testing::FakeService;
+use zerohead_link::{
+    ComputerKeys, ComputerLink, ConnectConfig, DevicePins, Link, LinkStatus, LoginPoll, Session,
+    account_info, generate_computer_keys, list_account_devices, poll_device_login,
+    register_computer, start_device_login, unlink_this_computer,
+};
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+#[derive(Default)]
+struct Pins {
+    keys: Mutex<HashMap<String, Vec<u8>>>,
+    refused: Mutex<HashSet<String>>,
+}
+
+impl DevicePins for Pins {
+    fn get(&self, device_id: &str) -> Option<Vec<u8>> {
+        self.keys.lock().unwrap().get(device_id).cloned()
+    }
+    fn pin(&self, device_id: &str, public_key: &[u8]) {
+        self.keys
+            .lock()
+            .unwrap()
+            .insert(device_id.into(), public_key.into());
+    }
+    fn is_refused(&self, device_id: &str) -> bool {
+        self.refused.lock().unwrap().contains(device_id)
+    }
+}
+
+async fn linked(service: &FakeService) -> (ConnectConfig, ComputerLink, ComputerKeys) {
+    let cfg = ConnectConfig::new(service.url.clone()).unwrap();
+    let login = start_device_login(&cfg).await.unwrap();
+    let LoginPoll::Approved(session) = poll_device_login(&cfg, &login).await.unwrap() else {
+        panic!("the stand-in approves at once");
+    };
+    let account = account_info(&cfg, &session).await.unwrap();
+    assert_eq!(account.email, service.email());
+    let keys = generate_computer_keys();
+    let link = register_computer(&cfg, &session, "test computer", &keys)
+        .await
+        .unwrap();
+    (cfg, link, keys)
+}
+
+async fn online(link: &Link) {
+    tokio::time::timeout(PATIENCE, async {
+        while link.status() != LinkStatus::Online {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the link came online");
+}
+
+async fn start() -> (
+    FakeService,
+    ConnectConfig,
+    ComputerLink,
+    Link,
+    mpsc::Receiver<Session>,
+    Arc<Pins>,
+) {
+    let service = FakeService::start().await;
+    let (cfg, computer, keys) = linked(&service).await;
+    let pins = Arc::new(Pins::default());
+    let (link, sessions) = Link::start(cfg.clone(), computer.clone(), keys, pins.clone());
+    online(&link).await;
+    (service, cfg, computer, link, sessions, pins)
+}
+
+#[tokio::test]
+async fn a_session_closed_with_a_code_reaches_the_device_with_that_code() {
+    let (service, _, _, link, mut sessions, _) = start().await;
+    let device = service.add_device("phone");
+    let mut channel = service.connect(&device);
+    let session = tokio::time::timeout(PATIENCE, sessions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.device_id, device.id);
+    session.outgoing.send(b"hello".to_vec()).await.unwrap();
+    assert_eq!(channel.recv(PATIENCE).await.unwrap(), b"hello");
+
+    session.close(4401, "unauthorized");
+    assert_eq!(
+        channel.recv(PATIENCE).await,
+        Err((4401, "unauthorized".into()))
+    );
+
+    // A dropped session still closes with 1000.
+    let mut second = service.connect(&device);
+    let session = sessions.recv().await.unwrap();
+    drop(session);
+    assert_eq!(second.closed(PATIENCE).await, Some(1000));
+    link.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refused_device_is_turned_away_at_open_and_no_session_is_delivered() {
+    let (service, _, _, link, mut sessions, pins) = start().await;
+    let device = service.add_device("phone");
+    pins.refused.lock().unwrap().insert(device.id.clone());
+    let mut channel = service.connect(&device);
+    assert_eq!(channel.closed(PATIENCE).await, Some(4401));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), sessions.recv())
+            .await
+            .is_err(),
+        "no session for a refused device"
+    );
+    assert!(
+        pins.get(&device.id).is_none(),
+        "a refused device is not pinned"
+    );
+
+    pins.refused.lock().unwrap().clear();
+    let _channel = service.connect(&device);
+    assert!(
+        tokio::time::timeout(PATIENCE, sessions.recv())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    link.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_socket_that_never_sends_its_handshake_is_closed_after_ten_seconds() {
+    let (service, _, _, link, _sessions, _) = start().await;
+    let device = service.add_device("phone");
+    let started = std::time::Instant::now();
+    let mut channel = service.open_socket(&device.id);
+    assert_eq!(channel.closed(PATIENCE).await, Some(4401));
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(9) && waited < Duration::from_secs(13),
+        "{waited:?}"
+    );
+    link.shutdown().await;
+}
+
+#[tokio::test]
+async fn outbound_frames_are_paced_below_the_relay_limit() {
+    let (service, _, _, link, mut sessions, _) = start().await;
+    let device = service.add_device("phone");
+    let mut channel = service.connect(&device);
+    let session = sessions.recv().await.unwrap();
+    let sender = session.outgoing.clone();
+    let writer = tokio::spawn(async move {
+        for n in 0..600u32 {
+            if sender.send(n.to_be_bytes().to_vec()).await.is_err() {
+                return;
+            }
+        }
+    });
+    let mut received = 0;
+    let first_window = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < first_window {
+        match tokio::time::timeout_at(first_window, channel.recv(PATIENCE)).await {
+            Ok(Ok(_)) => received += 1,
+            Ok(Err(end)) => panic!("closed: {end:?}"),
+            Err(_) => break,
+        }
+    }
+    assert_eq!(received, 500, "at most 500 frames in the first ten seconds");
+    while received < 600 {
+        channel.recv(PATIENCE).await.unwrap();
+        received += 1;
+    }
+    writer.await.unwrap();
+    drop(session);
+    link.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_computer_lists_device_names_and_unlinks_itself_with_its_credential() {
+    let service = FakeService::start().await;
+    let (cfg, computer, _) = linked(&service).await;
+    let phone = service.add_device("Alice's phone");
+    let devices = list_account_devices(&cfg, &computer).await.unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].id, phone.id);
+    assert_eq!(devices[0].name, "Alice's phone");
+
+    unlink_this_computer(&cfg, &computer).await.unwrap();
+    assert!(service.computer_id().is_none());
+    // Unlinking again is not an error: the computer is not linked either way.
+    unlink_this_computer(&cfg, &computer).await.unwrap();
+    assert_eq!(
+        list_account_devices(&cfg, &computer).await,
+        Err(zerohead_link::LinkError::Unlinked)
+    );
+}

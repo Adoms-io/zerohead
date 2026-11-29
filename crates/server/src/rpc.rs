@@ -186,6 +186,9 @@ pub(crate) fn dispatch(
         "push.subscribe" => call(raw, |p| crate::push::subscribe(state, device, p)),
         "push.unsubscribe" => call(raw, |p| crate::push::unsubscribe(state, device, p)),
         "push.test" => call(raw, |_: Empty| crate::push::test(state, device)),
+        "connect.status" => call(raw, |_: Empty| crate::connect::status(state)),
+        "connect.refuse" => call(raw, |p| crate::connect::refuse(state, p)),
+        "connect.allow" => call(raw, |p| crate::connect::allow(state, p)),
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -219,6 +222,10 @@ fn devices_list(state: &AppState) -> Outcome<DevicesListResult> {
 }
 
 fn devices_revoke(state: &AppState, p: DevicesRevokeParams) -> Outcome<Empty> {
+    // A Connect device is refused too, so it can't come straight back through the relay.
+    if crate::connect::revoke(state, &p.device_id)? {
+        return Ok(Empty {});
+    }
     if !state.store.delete_device(&p.device_id)? {
         return Err(RpcError::not_found(format!("device {} not found", p.device_id)).into());
     }

@@ -15,6 +15,7 @@ use crate::{Result, StoreError, secret};
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/instance/0001_init.sql"),
     include_str!("../migrations/instance/0002_push_and_usage.sql"),
+    include_str!("../migrations/instance/0003_connect.sql"),
 ];
 
 /// All of zerohead's data under one data directory.
@@ -153,6 +154,7 @@ impl Store {
             name: name.to_owned(),
             created_at: now,
             last_seen_at: None,
+            connect_device_id: None,
         };
         let mut conn = self.conn();
         let tx = conn.transaction()?;
@@ -187,6 +189,7 @@ impl Store {
             name: name.to_owned(),
             created_at: now_ms(),
             last_seen_at: None,
+            connect_device_id: None,
         };
         self.conn().execute(
             "INSERT INTO devices (id, name, token_hash, created_at, updated_at)
@@ -271,12 +274,13 @@ fn company_from_row(row: &Row<'_>) -> rusqlite::Result<Company> {
     })
 }
 
-fn device_from_row(row: &Row<'_>) -> rusqlite::Result<Device> {
+pub(crate) fn device_from_row(row: &Row<'_>) -> rusqlite::Result<Device> {
     Ok(Device {
         id: get_id(row, "id")?,
         name: row.get("name")?,
         created_at: row.get("created_at")?,
         last_seen_at: row.get("last_seen_at")?,
+        connect_device_id: row.get("connect_device_id")?,
     })
 }
 

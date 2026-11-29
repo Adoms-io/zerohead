@@ -39,7 +39,7 @@ It is the single contract for:
 | Auth Type | How it is sent | Who uses it |
 |---|---|---|
 | **Account Session** | Better Auth session cookie (`Cookie`) **or** `Authorization: Bearer <session_token>` | Browser/phone PWA; computer during initial linking right after device-code flow |
-| **Computer Credential** | `Authorization: Bearer <credential>` (prefix `zhc_`, returned once by `POST /v1/computers`) | Computer for relay socket, `GET /v1/computers/me`, and `POST /v1/push/send` |
+| **Computer Credential** | `Authorization: Bearer <credential>` (prefix `zhc_`, returned once by `POST /v1/computers`) | Computer for relay socket, `GET` and `DELETE /v1/computers/me`, `GET /v1/computers/me/devices`, and `POST /v1/push/send` |
 | **Public (none)** | No credentials required | `GET /health`, `GET /.well-known/jwks.json`, `GET /v1/push/vapid-public-key`, `GET /device`, sign-up/sign-in/device-code initiation |
 
 **Important:** Better Auth's session-JWT endpoint (`/api/auth/token`) is disabled and Better Auth's JWT plugin is not mounted. Account session tokens are opaque Better Auth tokens and can never be verified as access passes.
@@ -274,6 +274,19 @@ Allowed `client_id` values: `"zerohead-cli"`, `"zerohead-server"`.
 #### `GET /v1/computers/me`
 - **Auth:** Computer Credential
 - **Response `200`:** `{"computer": { ... }}` (without `online`).
+
+#### `DELETE /v1/computers/me`
+- **Auth:** Computer Credential
+- **Behavior:** The computer unlinks itself: the same as `DELETE /v1/computers/:computerId` for its own ID (the computer is deleted from D1, its credential stops working, its plan slot is freed, and its Durable Object closes the computer socket and every device socket with `4003` `computer_unlinked`).
+- **Response `200`:** `{"unlinked": true, "computer_id": "uuid"}`
+- **Errors:** `401 unauthenticated` (also when the computer was already unlinked).
+- **Why it exists:** the owner must be able to unlink a computer from that computer alone. After linking, the computer keeps only its credential and discards the account session (§3.2 step 6), so it cannot call the account-session route. A holder of the credential can already take over the computer's relay socket (§6.1), so letting it delete the computer adds no power beyond ending that computer's link.
+
+#### `GET /v1/computers/me/devices`
+- **Auth:** Computer Credential
+- **Response `200`:** `{"devices": [{"id": "uuid", "name": "Alice's iPhone", "public_key_hash": "<43-char base64url>"}]}`: every device registered to the computer's account, oldest first.
+- **Errors:** `401 unauthenticated`.
+- **Why it exists:** the access pass names a device by ID only, and the computer shows the owner each device under the name it was registered with. The computer calls it after it has accepted a session, never to decide whether to accept one.
 
 #### `GET /v1/computers/:computerId/status`
 - **Auth:** Account Session (must own `computerId`)
@@ -510,7 +523,7 @@ Every binary WebSocket message uses a **5-byte big-endian header**:
 | `4009` | `rate_limited` | WebSocket message rate limit exceeded |
 | `4010` | `conn_id_exhausted` | No unused `conn_id` available to allocate for a new device connection |
 | `4400` | `decryption_failed` | E2EE handshake/decryption or sequence-number verification failed |
-| `4401` | `unauthorized` | Computer rejected the access pass, device key binding, or device identity |
+| `4401` | `unauthorized` | Computer rejected the access pass, device key binding, or device identity; the owner refused the device on the computer; or the handshake did not arrive within 10 seconds (§7.3) |
 
 ---
 
@@ -610,6 +623,11 @@ The very first binary message sent by the device on a new relay connection **MUS
   }
   ```
 - Sealing `pt_0` uses HPKE context sequence number `0` and advances the HPKE context to `seq = 1`.
+
+#### Before Message 0 (computer-local rules)
+
+- **Local refusal.** The owner can refuse a device on the computer itself. When the relay's `OPEN` names a refused `device_id`, the computer sends `CLOSE(conn_id, 4401, "unauthorized")` at once and reads nothing that arrives for that `conn_id`. Only the device named in `OPEN` can be accepted on a connection (step 3), so this turns away every session of that device whatever the service says.
+- **Handshake deadline.** A connection whose Message 0 has not arrived 10 seconds after its `OPEN` is closed with `CLOSE(conn_id, 4401, "unauthorized")`, so sockets that never authenticate cannot hold the computer's connection slots.
 
 #### Mandatory Order of Checks on the Computer (Message 0)
 

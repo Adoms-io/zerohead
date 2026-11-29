@@ -39,6 +39,10 @@ impl DevicePins for MemoryPins {
             pins.insert(device_id.to_owned(), public_key.to_vec());
         }
     }
+
+    fn is_refused(&self, _: &str) -> bool {
+        false
+    }
 }
 
 /// What every session shares: who to tell when the computer speaks on its own,

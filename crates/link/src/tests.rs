@@ -230,6 +230,9 @@ impl DevicePins for MemoryPins {
     fn pin(&self, id: &str, key: &[u8]) {
         self.0.lock().unwrap().insert(id.into(), key.into());
     }
+    fn is_refused(&self, _: &str) -> bool {
+        false
+    }
 }
 
 async fn fake_me(headers: HeaderMap) -> impl IntoResponse {

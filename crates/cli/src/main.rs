@@ -1,4 +1,6 @@
-//! The `zerohead` binary: `serve`, `pair` and `status`.
+//! The `zerohead` binary: `serve`, `pair`, `status`, `connect` and `disconnect`.
+
+mod connect;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -63,6 +65,36 @@ enum Command {
     Pair,
     /// Show whether the server is running and what the data directory holds.
     Status,
+    /// Link this computer to a zerohead Connect service, so registered devices can reach it.
+    #[command(args_conflicts_with_subcommands = true)]
+    Connect {
+        /// The Connect service address: https, or http to a loopback address for development.
+        #[arg(long)]
+        url: Option<String>,
+        /// Link again even though the install is linked; the old link is removed.
+        #[arg(long)]
+        relink: bool,
+        /// What to call this computer at the service. Defaults to the computer's name.
+        #[arg(long)]
+        name: Option<String>,
+        #[command(subcommand)]
+        action: Option<ConnectAction>,
+    },
+    /// Unlink this computer from Connect, whether or not the service can be reached.
+    Disconnect,
+}
+
+#[derive(Subcommand)]
+enum ConnectAction {
+    /// Whether the install is linked, and the relay and devices of a running server.
+    Status,
+    /// Turn a Connect device away on this computer, whatever the service says.
+    Refuse {
+        /// The device's Connect ID, as `zerohead connect status` lists it.
+        connect_device_id: String,
+    },
+    /// Let a refused Connect device in again.
+    Allow { connect_device_id: String },
 }
 
 fn main() -> Result<()> {
@@ -102,6 +134,24 @@ fn main() -> Result<()> {
         }
         Command::Pair => pair(&Store::open(&home)?, cli.port),
         Command::Status => status(&home, local_address(cli.bind, cli.port)),
+        Command::Connect {
+            url,
+            relink,
+            name,
+            action,
+        } => match action {
+            None => connect::link(&home, url.as_deref(), relink, name.as_deref()),
+            Some(ConnectAction::Status) => {
+                connect::status(&home, local_address(cli.bind, cli.port))
+            }
+            Some(ConnectAction::Refuse { connect_device_id }) => {
+                connect::refuse(&home, &connect_device_id)
+            }
+            Some(ConnectAction::Allow { connect_device_id }) => {
+                connect::allow(&home, &connect_device_id)
+            }
+        },
+        Command::Disconnect => connect::disconnect(&home),
     }
 }
 
@@ -137,15 +187,25 @@ fn pair(store: &Store, port: u16) -> Result<()> {
     Ok(())
 }
 
-fn status(home: &std::path::Path, address: SocketAddr) -> Result<()> {
-    let url = format!("http://{address}");
+/// The server's `/api/health` answer, `None` when nothing answers at `address`.
+fn health(address: SocketAddr) -> Option<String> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(2)))
         .build();
-    let health = config.new_agent().get(format!("{url}/api/health")).call();
-    match health.and_then(|mut response| response.body_mut().read_to_string()) {
-        Ok(body) => println!("Server: running at {url} ({})", body.trim()),
-        Err(_) => println!("Server: not running at {url}"),
+    let health = config
+        .new_agent()
+        .get(format!("http://{address}/api/health"))
+        .call();
+    health
+        .and_then(|mut response| response.body_mut().read_to_string())
+        .ok()
+}
+
+fn status(home: &std::path::Path, address: SocketAddr) -> Result<()> {
+    let url = format!("http://{address}");
+    match health(address) {
+        Some(body) => println!("Server: running at {url} ({})", body.trim()),
+        None => println!("Server: not running at {url}"),
     }
     println!("Data directory: {}", home.display());
     // Looking must not create anything.

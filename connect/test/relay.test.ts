@@ -325,6 +325,75 @@ describe("WebSocket Relay (Durable Objects Hibernation)", () => {
     expect(devClose.reason).toBe(RELAY_CLOSE.COMPUTER_UNLINKED.reason);
   });
 
+  it("lets a computer unlink itself with its own credential, closing every socket with 4003", async () => {
+    const { owner, computer, credential, devices } =
+      await setupAccountWithComputerAndDevices(1);
+    const dev = devices[0]!;
+    const comp = (
+      await connectTestWebSocket("/v1/relay/computer", {
+        Authorization: `Bearer ${credential}`,
+      })
+    ).socket!;
+    const devWs = (
+      await connectTestWebSocket(
+        `/v1/relay/device/${computer.id}?device_id=${dev.id}`,
+        { Cookie: owner.cookie },
+      )
+    ).socket!;
+    await comp.nextMessage(); // OPEN
+
+    // An account session is not the computer's credential, and no credential is nothing.
+    const asOwner = await apiFetch("/v1/computers/me", {
+      method: "DELETE",
+      headers: { Cookie: owner.cookie },
+    });
+    expect(asOwner.status).toBe(401);
+    expect((await apiFetch("/v1/computers/me", { method: "DELETE" })).status).toBe(401);
+
+    const unlinked = await apiFetch("/v1/computers/me", {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${credential}` },
+    });
+    expect(unlinked.status).toBe(200);
+    expect(await unlinked.json()).toEqual({ unlinked: true, computer_id: computer.id });
+
+    const [compClose, devClose] = await Promise.all([comp.waitForClose(), devWs.waitForClose()]);
+    expect(compClose.code).toBe(RELAY_CLOSE.COMPUTER_UNLINKED.code);
+    expect(devClose.code).toBe(RELAY_CLOSE.COMPUTER_UNLINKED.code);
+
+    // The credential is dead, the slot is free, and a second unlink is refused.
+    const again = await apiFetch("/v1/computers/me", {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${credential}` },
+    });
+    expect(again.status).toBe(401);
+    const me = (await (
+      await apiFetch("/v1/me", { headers: { Cookie: owner.cookie } })
+    ).json()) as { usage: { computers: number } };
+    expect(me.usage.computers).toBe(0);
+  });
+
+  it("tells a computer the names of its account's devices, and nothing to anyone else", async () => {
+    const { owner, credential, devices } = await setupAccountWithComputerAndDevices(1);
+    const listed = await apiFetch("/v1/computers/me/devices", {
+      headers: { Authorization: `Bearer ${credential}` },
+    });
+    expect(listed.status).toBe(200);
+    const body = (await listed.json()) as {
+      devices: Array<{ id: string; name: string; public_key_hash: string }>;
+    };
+    expect(body.devices.map((device) => device.id)).toEqual(devices.map((device) => device.id));
+    expect(body.devices[0]!.name.length).toBeGreaterThan(0);
+    expect(Object.keys(body.devices[0]!).sort()).toEqual(["id", "name", "public_key_hash"]);
+
+    const asOwner = await apiFetch("/v1/computers/me/devices", { headers: { Cookie: owner.cookie } });
+    expect(asOwner.status).toBe(401);
+    const forged = await apiFetch("/v1/computers/me/devices", {
+      headers: { Authorization: "Bearer zhc_not-a-credential" },
+    });
+    expect(forged.status).toBe(401);
+  });
+
   it("closes device sockets with 4004 when a device is removed", async () => {
     const { owner, computer, credential, devices } =
       await setupAccountWithComputerAndDevices(1);

@@ -15,15 +15,18 @@ mod crypto;
 mod framing;
 mod http;
 mod relay;
+#[cfg(feature = "test-support")]
+pub mod testing;
 
 pub use crypto::{
     AccessPassBindings, AccessPassVerifier, Jwk as AccessPassJwk, MAX_CLOCK_SKEW_SECS,
 };
 pub use framing::{CloseFrame, Frame, FrameType};
 pub use http::{
-    poll_device_login, register_computer, send_push, start_device_login, unlink_computer,
+    account_info, list_account_devices, poll_device_login, register_computer, send_push,
+    start_device_login, unlink_computer, unlink_this_computer,
 };
-pub use relay::{Link, LinkStatus, Session, Urgency};
+pub use relay::{Link, LinkStatus, Session, SessionCloser, SessionParts, Urgency};
 
 const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -286,9 +289,29 @@ pub enum PushOutcome {
     Rejected,
 }
 
+/// The computer's own record of devices: the public key pinned for each one (PROTOCOL.md §7.3
+/// step 4), and the devices the owner refused on this computer.
 pub trait DevicePins: Send + Sync + 'static {
     fn get(&self, device_id: &str) -> Option<Vec<u8>>;
     fn pin(&self, device_id: &str, public_key: &[u8]);
+    /// `true` turns the device's sockets away with `4401` as they open, before a handshake is
+    /// read, whatever the service says. Called on the link's own task, so it must not block.
+    fn is_refused(&self, device_id: &str) -> bool;
+}
+
+/// The account a computer is linked to, from `GET /v1/me`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountInfo {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+}
+
+/// A device registered to the linked account, from `GET /v1/computers/me/devices`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredDevice {
+    pub id: String,
+    pub name: String,
 }
 
 pub fn generate_computer_keys() -> ComputerKeys {
