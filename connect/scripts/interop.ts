@@ -527,6 +527,12 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     ]) {
       assert(seen.has(expected), `the computer's "${expected}" was not recorded; saw ${[...seen].join(", ")}`);
     }
+    // The computer is not a browser: its requests reach the service with no Origin, no Fetch
+    // Metadata and no cookie, and the service's Origin check (§3.1) leaves them alone.
+    const browserOnly = computerRequests().flatMap((request) =>
+      request.requestHeaders.filter((name) => name === "origin" || name === "cookie" || name.startsWith("sec-fetch-")),
+    );
+    assert(browserOnly.length === 0, `the computer sent browser headers: ${browserOnly.join(", ")}`);
     const mine = proxy.requests.filter((request) => request.from === "harness").map(signs);
     assert(mine.includes("POST /api/auth/sign-up/email 200"), "the run's own requests were not recorded");
   });

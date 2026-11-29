@@ -18,6 +18,8 @@ export interface HttpRecord {
   method: string;
   path: string;
   status: number;
+  /** Names of the headers the service received with the request. */
+  requestHeaders: string[];
   requestBody: Buffer;
   responseBody: Buffer;
 }
@@ -101,38 +103,50 @@ export class RecordingProxy {
     await new Promise((resolve) => this.server.close(resolve));
   }
 
+  /**
+   * Forwards one request with the headers the client sent, less the
+   * hop-by-hop ones and `accept-encoding` (bodies are recorded uncompressed).
+   * Nothing is added, so the service sees what the client really sends.
+   */
   private async forward(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const requestBody = Buffer.concat(chunks);
     const method = req.method ?? "GET";
-    try {
-      const upstream = await fetch(`http://127.0.0.1:${this.upstreamPort}${req.url}`, {
-        method,
-        headers: forwardHeaders(req.headers),
-        redirect: "manual",
-        ...(method === "GET" || method === "HEAD" ? {} : { body: requestBody }),
+    const upstream = http.request({
+      host: "127.0.0.1",
+      port: this.upstreamPort,
+      method,
+      path: req.url,
+      headers: { ...forwardHeaders(req.headers), "content-length": requestBody.length },
+      agent: false, // one connection per request: no reuse of a connection the service has closed
+    });
+    upstream.on("error", (err) => {
+      this.errors.push(`${method} ${req.url}: ${String(err)}`);
+      if (!res.headersSent) res.writeHead(502);
+      res.end(String(err));
+    });
+    upstream.on("response", (answer) => {
+      const parts: Buffer[] = [];
+      answer.on("data", (chunk: Buffer) => parts.push(chunk));
+      answer.on("end", () => {
+        const responseBody = Buffer.concat(parts);
+        this.requests.push({
+          from: req.headers[HARNESS_HEADER] ? "harness" : "computer",
+          method,
+          path: req.url ?? "",
+          status: answer.statusCode ?? 0,
+          requestHeaders: Object.keys(forwardHeaders(req.headers)),
+          requestBody,
+          responseBody,
+        });
+        for (const [name, value] of Object.entries(answer.headers)) {
+          if (value !== undefined && !HOP_HEADERS.has(name)) res.setHeader(name, value);
+        }
+        res.writeHead(answer.statusCode ?? 502).end(responseBody);
       });
-      const responseBody = Buffer.from(await upstream.arrayBuffer());
-      this.requests.push({
-        from: req.headers[HARNESS_HEADER] ? "harness" : "computer",
-        method,
-        path: req.url ?? "",
-        status: upstream.status,
-        requestBody,
-        responseBody,
-      });
-      upstream.headers.forEach((value, name) => {
-        if (!HOP_HEADERS.has(name) && name !== "set-cookie") res.setHeader(name, value);
-      });
-      const cookies = upstream.headers.getSetCookie();
-      if (cookies.length > 0) res.setHeader("set-cookie", cookies);
-      res.writeHead(upstream.status).end(responseBody);
-    } catch (err) {
-      const cause = err instanceof Error && err.cause ? ` (${String(err.cause)})` : "";
-      this.errors.push(`${method} ${req.url}: ${String(err)}${cause}`);
-      res.writeHead(502).end(String(err));
-    }
+    });
+    upstream.end(requestBody);
   }
 
   private upgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
@@ -144,6 +158,7 @@ export class RecordingProxy {
         method: "GET",
         path,
         status,
+        requestHeaders: Object.keys(forwardHeaders(req.headers)),
         requestBody: Buffer.alloc(0),
         responseBody,
       });

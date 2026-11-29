@@ -808,7 +808,7 @@ The pin detects a later substitution, not a wrong key on first use: the first co
 - Device → computer frames are sealed as in §7.4, with `seq` starting at `1`. The device MUST seal and send them one at a time, in order: the HPKE context and the sequence number advance together.
 - Computer → device frames are opened as in §7.5, in arrival order, one at a time. The expected `seq` starts at `0`, is compared before decryption, and advances only after a frame decrypts.
 - The largest plaintext in either direction is `1,048,552` bytes. The device refuses to send a larger one without ending the channel.
-- Sequence numbers never wrap (§7.6). After the frame numbered `2^64 - 1` in either direction, the device seals no further frame and accepts none: it ends the channel with `4400`.
+- Sequence numbers never wrap (§7.6). The device accepts computer frames up to the one numbered `2^64 - 1` and none after it. It seals device frames up to the one numbered `2^53 - 1`: the device library's HPKE implementation counts in a JavaScript number, and that is far inside the protocol's limit. Past either point the device ends the channel with `4400`; a new channel starts both counters again.
 - If the socket refuses a frame the device has already sealed, the device ends the channel (`1006`, reason `send_failed`). That frame's sequence number is spent, so no later frame may follow it on that channel.
 
 ### 9.5 What a device refuses

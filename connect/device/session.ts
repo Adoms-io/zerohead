@@ -18,6 +18,13 @@ export const MAX_FRAME_BYTES = 1_048_576;
 /** Largest application message: a frame minus the sequence number and the tag (§7.4). */
 export const MAX_PLAINTEXT_BYTES = MAX_FRAME_BYTES - 8 - 16;
 
+/**
+ * The last frame the device seals. The HPKE library counts its sequence
+ * number in a JavaScript number, so the device stops here, long before the
+ * protocol's own limit of 2^64 - 1 (§7.6).
+ */
+export const MAX_SEND_SEQ = BigInt(Number.MAX_SAFE_INTEGER);
+
 const VERSION = 0x01;
 const DEVICE_TO_COMPUTER = 0x00;
 const COMPUTER_TO_DEVICE = 0x01;
@@ -69,7 +76,7 @@ export class Session {
       const seq = this.sendSeq;
       try {
         // §7.6: the sequence number never wraps. Past the last one, the session is over.
-        if (seq > MAX_U64) throw new SessionError(CloseCodes.decryptionFailed);
+        if (seq > MAX_SEND_SEQ) throw new SessionError(CloseCodes.decryptionFailed);
         const ciphertext = await this.sender.seal(plaintext, messageAad(DEVICE_TO_COMPUTER, seq));
         this.sendSeq = seq + 1n;
         return concat(u64be(seq), new Uint8Array(ciphertext));

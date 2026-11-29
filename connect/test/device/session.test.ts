@@ -4,6 +4,7 @@ import type { DeviceKeyPair } from "../../device/index.js";
 import {
   MAX_FRAME_BYTES,
   MAX_PLAINTEXT_BYTES,
+  MAX_SEND_SEQ,
   Session,
   startSession,
 } from "../../device/session.js";
@@ -192,13 +193,26 @@ describe("session", () => {
     await expect(session.seal(utf8Encode("after"))).rejects.toMatchObject({ code: 4400 });
   });
 
-  it("seals the frame numbered 2^64 - 1 and then refuses to seal another", async () => {
+  it("seals the frame numbered 2^53 - 1, its last, and then refuses to seal another", async () => {
     const { session, computer } = await pair();
-    force(session, "sendSeq", MAX_SEQ);
+    expect(MAX_SEND_SEQ).toBe(2n ** 53n - 1n);
+    force(session, "sendSeq", MAX_SEND_SEQ);
     const last = await session.seal(utf8Encode("the last one"));
-    expect(toHex(last.slice(0, 8))).toBe("ffffffffffffffff");
+    expect(toHex(last.slice(0, 8))).toBe("001fffffffffffff");
     await expect(session.seal(utf8Encode("one too many"))).rejects.toMatchObject({ code: 4400 });
     // The session is over in both directions.
+    await expect(session.open(await computer.seal(0, "reply"))).rejects.toMatchObject({ code: 4400 });
+  });
+
+  it("ends the session when the HPKE library itself reaches its message limit", async () => {
+    const { session, computer } = await pair();
+    // The library's own counter, driven to the point where it refuses to go on.
+    const hpke = (session as unknown as { sender: { _ctx: { seq: number } } }).sender;
+    hpke._ctx.seq = Number.MAX_SAFE_INTEGER + 1;
+    await expect(session.seal(utf8Encode("refused by the library"))).rejects.toMatchObject({
+      code: 4400,
+    });
+    await expect(session.seal(utf8Encode("after"))).rejects.toMatchObject({ code: 4400 });
     await expect(session.open(await computer.seal(0, "reply"))).rejects.toMatchObject({ code: 4400 });
   });
 

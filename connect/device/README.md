@@ -106,7 +106,7 @@ Ended by the library, which then discards the session keys and opens nothing mor
 | A frame over 1,048,576 bytes | `1009` |
 | A text frame other than `ping` or `pong` | `1003` |
 | A computer key that differs from the pin, or is not a P-256 point | `4400`, before any socket is opened |
-| A sequence number past `2^64 - 1`, in either direction | `4400` |
+| A computer frame after the one numbered `2^64 - 1`, or a `send` after the device's own frame numbered `2^53 - 1` | `4400` |
 
 A browser cannot send close codes `1003` and `1009`, so for those two the socket is closed with `4400` and the reason `unsupported_data` or `message_too_big`. The application still gets `1003` or `1009`.
 
