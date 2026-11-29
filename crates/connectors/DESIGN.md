@@ -397,11 +397,17 @@ would both read "unused", and both would run.
 1. `call` returns `NeedsApproval`. The server stores the request as a pending approval and
    tells the agent that the call waits for the owner. The run ends in its own time.
 2. The owner approves. The engine wakes the agent with the existing `approval` reason.
-3. In its next run the agent makes the same call. The server computes
-   `arguments_digest(&arguments)` of the repeated call (an omitted `arguments` is `null`,
-   and the digest treats `null` and `{}` as the same, as the request did), finds an
-   approved, unused approval for the same agent, exposed name and digest, and calls
-   `call_approved` with the stored request and a `claim` that does the atomic update above.
+3. In its next run (a fresh session: the agent does not remember the call) the prompt names
+   the approval's ID with the stored argument summary, and the agent runs the call with the
+   server's tool `approval_run {approval_id}`. The server checks the approval is the caller's,
+   of an outside call, approved, unused and unexpired, that the connector exists and is on and
+   that the agent still holds a grant for the tool, and calls `call_approved` with the stored
+   request (so with the arguments stored when the agent asked) and a `claim` that does the
+   atomic update above. An agent that makes the identical call directly instead is still
+   matched: the server computes `arguments_digest(&arguments)` of the repeated call (an omitted
+   `arguments` is `null`, and the digest treats `null` and `{}` as the same, as the request
+   did), finds an approved, unused approval for the same agent, exposed name and digest, and
+   does the same.
 
 Approval is asked before the server is contacted, so an agent with a whole-connector grant
 can raise a request for a tool that does not exist. The wiring should keep one pending
@@ -547,6 +553,8 @@ failing on a declined one. Not read in full and not used; worth a look when OAut
 
 - **An approval is good for 24 hours** from the owner's decision, then authorises nothing. An agent that is not run again within a day has to ask again.
 - **The kind `external_action` is the server's.** `approval_request` refuses it, so an agent cannot raise an approval that the owner would read as "this exact call will run". The card shows the connector, the tool and the redacted argument summary, never the agent's own title or details text.
+- **An approved call is run by the approval's ID, not by repeating it.** Every run starts a fresh session, so a real agent cannot reproduce the arguments, and a digest only matches identical ones. The prompt gives the ID and the stored argument summary (quoted as data) and the tool `approval_run` uses the stored arguments; the agent cannot change them. The direct repeat still works.
+- **The listing has a 5 second budget** and `connectors.test` runs on its own task (4 per socket), so a slow outside server cannot hold up an agent's tool list or the owner's socket.
 - **A repeat of a waiting call is the same approval**, so asking again neither fills the agent's five places nor makes the owner decide twice. The unique index is on pending, unused approvals by agent, connector, tool and digest.
 - **The approval rule is checked again at the repeat.** An approved approval is spent only by a call whose tool still needs approval; a rule the owner relaxed since makes it an ordinary call and keeps the approval.
 - **Extra headers count as part of the server** (they can switch a server's read-only mode off), so changing them retires approvals as an address change does.
@@ -554,7 +562,7 @@ failing on a declined one. Not read in full and not used; worth a look when OAut
 - **A new connector needs approval for every call** unless it is made from a preset (which brings its own rule), as section 8 already says. The owner's per-tool switch moves between the four rules without changing any other tool: `always` and `all_except` for "everything unless", `never` and `only` for "nothing unless".
 - **Listing connects to every connector the agent holds a grant on**, once per `tools/list`; there is no cache (section 6). Both the listing and a call build the company's whole `Access`, so every connector's credential is redacted from every record, even for an agent with no grant. A connector whose credential cannot be opened is left out and logged, and so is unusable.
 - **A call that waits answers with a normal tool result**, not an error (like `approval_request`), starting "This call needs the owner's approval, so it has not been made." A call that cannot be recorded answers an error saying the call may have been made and not to repeat it.
-- **The credential's plain text passes through an ordinary `String`** between the request and the crate's `Secret`; the crate wipes its own copies but the request body and that string are not wiped. Same-user processes can read the process's memory anyway (section 3).
+- **The credential's plain text** is held in a type that is wiped when dropped (`core::Credential`, then the crate's `Secret`); the WebSocket frame and the parsed JSON it arrived in are not wiped, and the copy handed to the sealing code is the crate's to wipe. Same-user processes can read the process's memory anyway (section 3).
 - **`connectors.test` answers with `ok: false`** rather than an error when the server cannot be reached, so the screen can show the reason; its failure detail is redacted against that one connector's credential only (section 7), and is for the owner.
 - **Gateway limits** are the defaults in `Limits`; `Server::start_with_limits` lets tests shorten them.
 

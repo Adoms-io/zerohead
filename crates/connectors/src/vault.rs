@@ -76,7 +76,12 @@ impl SecretKey {
     /// inherits the folder's permissions) and is never overwritten.
     pub fn load_or_create(path: &Path) -> Result<Self, VaultError> {
         match read_key_text(path) {
-            Ok(text) => return Self::decode(&text),
+            Ok(text) => {
+                // A key file that came back from a restore or a copy may be open to others:
+                // it is made private again, and the owner is told.
+                make_private(path)?;
+                return Self::decode(&text);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -89,6 +94,7 @@ impl SecretKey {
             Ok(_) => Ok(key),
             // Someone else created it first: theirs is the key.
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                make_private(path)?;
                 Self::decode(&read_key_text(path)?)
             }
             Err(error) => Err(error.error.into()),
@@ -98,6 +104,28 @@ impl SecretKey {
     fn cipher(&self) -> XChaCha20Poly1305 {
         XChaCha20Poly1305::new((&*self.0).into())
     }
+}
+
+/// On Unix, an existing key file that anyone but its owner can read or write is made
+/// owner-only (0600), with a warning. On Windows the file relies on the access list of the
+/// data folder it sits in.
+#[cfg(unix)]
+fn make_private(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(path)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        tracing::warn!(
+            mode = format_args!("{:o}", mode & 0o777),
+            "the connector key file was open to other users; it is now private to its owner"
+        );
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn make_private(_path: &Path) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// The key file's text, wiped from memory when dropped.
@@ -170,6 +198,29 @@ mod tests {
     use super::*;
 
     const TOKEN: &str = "tok_ABCDEFGHIJKLMNOP";
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_key_file_open_to_others_is_made_private_and_still_works() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connector.key");
+        let key = SecretKey::load_or_create(&path).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600, "created private");
+        for open_mode in [0o644, 0o666, 0o640, 0o604] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(open_mode)).unwrap();
+            let again = SecretKey::load_or_create(&path).unwrap();
+            assert_eq!(mode(&path), 0o600, "{open_mode:o} was tightened");
+            // Same key: what was sealed before still opens.
+            let sealed = seal(&key, &["c"], &Secret::new(TOKEN)).unwrap();
+            assert_eq!(open(&again, &["c"], &sealed).unwrap(), Secret::new(TOKEN));
+        }
+        // Read-only for its owner is left as it is.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        SecretKey::load_or_create(&path).unwrap();
+        assert_eq!(mode(&path), 0o400);
+    }
 
     #[test]
     fn a_sealed_credential_opens_with_the_same_key_and_place() {

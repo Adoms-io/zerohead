@@ -150,6 +150,15 @@ impl Engine {
             .usable_external_approval(agent_id, connector_id, tool, digest)?)
     }
 
+    /// The outside call an approval was raised for, whatever its state.
+    pub fn external_request(
+        &self,
+        company_id: &CompanyId,
+        id: &ApprovalId,
+    ) -> Result<Option<ExternalRequest>> {
+        Ok(self.inner.store.company(company_id)?.external_request(id)?)
+    }
+
     /// Spends an approval in one atomic step. `true` for exactly one caller.
     pub fn claim_external_approval(&self, company_id: &CompanyId, id: &ApprovalId) -> Result<bool> {
         Ok(self

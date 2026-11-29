@@ -66,7 +66,7 @@ layer.
 Built so far: the Rust server (`crates/`, including company memory, connectors and the
 `claude_code`, `codex`, `opencode`, `pi`, `http`, and `process` adapters) and the
 web app (`web/`, including the company memory, approvals, spending, notification and connector
-screens). Cursor (sidecar), Connect, and the connectors are planned.
+screens). Cursor (sidecar) and Connect are planned.
 
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,
   running as a per-user background service. No WSL requirement.
@@ -84,7 +84,7 @@ screens). Cursor (sidecar), Connect, and the connectors are planned.
   no test contacts a push service.
 - **First agents:** Claude Code, Codex, OpenCode, Pi (CLIs), HTTP and process
   adapters (built); Cursor (TypeScript SDK in a sidecar, planned).
-- **Connectors:** a generic MCP gateway (Streamable HTTP, static credentials sealed in the company database under `<data dir>/connector.key`) with GitHub, Slack and Google Workspace as presets. Slack and Google wait on OAuth sign-in, which does not exist yet. Agents see a connector's tools as `x_<slug>_<tool>`, only where the owner granted them; a tool can need the owner's approval per call (`external_action` approvals, one call each).
+- **Connectors:** a generic MCP gateway (Streamable HTTP, static credentials sealed in the company database under `<data dir>/connector.key`) with GitHub, Slack and Google Workspace as presets. Slack and Google wait on OAuth sign-in, which does not exist yet. Agents see a connector's tools as `x_<slug>_<tool>`, only where the owner granted them; a tool can need the owner's approval per call (`external_action` approvals, one call each; the agent runs an approved call by its ID with the tool `approval_run`, since every run starts a fresh session).
 - **API types:** Rust types are the source of truth; the web app's TypeScript
   types are generated from them with ts-rs.
 - **Still open:** paid tiers and domain names. See `plan/03`.

@@ -650,7 +650,7 @@ describe("an outside call in the approvals inbox", () => {
   it("says when an approved call is ready, used, expired or rejected", async () => {
     const now = Date.now();
     const cases: Array<[Partial<Approval>, string]> = [
-      [{ status: "approved", decided_by: "user", decided_at: now, external: { ...externalApproval().external!, expires_at: now + 3_600_000 } }, "Approved. The agent's next identical call will run, once."],
+      [{ status: "approved", decided_by: "user", decided_at: now, external: { ...externalApproval().external!, expires_at: now + 3_600_000 } }, "Approved. The agent is told to run exactly this call, once."],
       [{ status: "approved", decided_by: "user", decided_at: now, external: { ...externalApproval().external!, used_at: now, expires_at: now + 3_600_000 } }, "No longer usable"],
       [{ status: "approved", decided_by: "user", decided_at: now - 1e9, external: { ...externalApproval().external!, expires_at: now - 1000 } }, "Expired."],
       [{ status: "rejected", decided_by: "user", decided_at: now }, "Rejected. Nothing was called."],

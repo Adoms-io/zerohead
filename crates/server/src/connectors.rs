@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use zerohead_connectors as zc;
 use zerohead_core::rpc::Empty;
 use zerohead_core::{
@@ -34,6 +35,10 @@ use crate::AppState;
 use crate::rpc::{Failure, Outcome};
 
 const KEY_FILE: &str = "connector.key";
+/// How long `tools/list` waits for the granted connectors in all. A connector that has not
+/// answered by then is left out of that listing (the others are kept), so one slow server
+/// cannot make an agent CLI give up on zerohead's own tools.
+pub(crate) const LISTING_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 const MAX_CALLS_PAGE: u32 = 500;
 const DEFAULT_CALLS_PAGE: u32 = 50;
 
@@ -698,6 +703,7 @@ pub(crate) fn calls(state: &AppState, p: ConnectorsCallsParams) -> Outcome<Conne
 pub(crate) async fn test(
     state: &AppState,
     p: ConnectorsTestParams,
+    cancel: &CancellationToken,
 ) -> Outcome<ConnectorTestResult> {
     let built = {
         let state = state.clone();
@@ -717,10 +723,10 @@ pub(crate) async fn test(
         })??
     };
     let config = built.config().clone();
-    // Closed when the server stops; the gateway's own time limits end it otherwise.
-    let cancel = state.shutdown.child_token();
+    // Cancelled when the socket closes or the server stops; the gateway's own time limits end
+    // it otherwise.
     Ok(
-        match state.connectors.gateway.inspect(&built, &cancel).await {
+        match state.connectors.gateway.inspect(&built, cancel).await {
             Ok(catalog) => ConnectorTestResult {
                 ok: true,
                 error: None,
@@ -799,11 +805,24 @@ pub(crate) async fn agent_tools(state: &AppState, context: &RunContext) -> Vec<V
             return Vec::new();
         }
     };
-    let listing = state
-        .connectors
-        .gateway
-        .tools_for(&access, context.agent_id.as_str(), &cancel)
-        .await;
+    // Every connector is asked at the same time, each under the gateway's own limits. When the
+    // budget is spent the rest are cancelled: those that answered are kept, the others come
+    // back as problems and are left out.
+    let listing = {
+        let asking =
+            state
+                .connectors
+                .gateway
+                .tools_for(&access, context.agent_id.as_str(), &cancel);
+        tokio::pin!(asking);
+        tokio::select! {
+            listing = &mut asking => listing,
+            () = tokio::time::sleep(LISTING_BUDGET) => {
+                cancel.cancel();
+                asking.await
+            }
+        }
+    };
     for problem in &listing.problems {
         tracing::warn!(
             connector = %problem.connector_id,
@@ -828,10 +847,23 @@ pub(crate) async fn agent_tools(state: &AppState, context: &RunContext) -> Vec<V
 }
 
 /// What `prepare` found out before the call.
-struct Prepared {
-    access: zc::Access,
-    /// An approved, unused approval for exactly this call.
-    approved: Option<(ApprovalId, ExternalRequest)>,
+enum Prepared {
+    Ready {
+        access: zc::Access,
+        /// An approved, unused approval to spend on this call.
+        approved: Option<(ApprovalId, ExternalRequest)>,
+    },
+    /// The call is refused before anything is sent, and why, for the agent.
+    Refused(String),
+}
+
+/// What the agent asked for.
+enum Source {
+    /// A direct call to a connector tool, by its `x_<slug>_<tool>` name.
+    Direct { name: String, arguments: Value },
+    /// `approval_run`: run the call an approval covers, with the arguments stored when it was
+    /// asked for.
+    Approval(ApprovalId),
 }
 
 /// One call to a connector tool, as the run's agent made it. The answer is text for the agent
@@ -843,7 +875,26 @@ pub(crate) async fn agent_call(
     name: String,
     arguments: Value,
 ) -> Result<String, String> {
-    let task = tokio::spawn(async move { run_call(&state, &context, name, arguments).await });
+    run_detached(state, context, Source::Direct { name, arguments }).await
+}
+
+/// `approval_run {approval_id}`: runs the outside call an approval covers, with the arguments
+/// stored when the agent asked, through the same path as a direct call, so every rule still
+/// applies at the time of the call.
+pub(crate) async fn agent_run_approval(
+    state: AppState,
+    context: RunContext,
+    approval_id: ApprovalId,
+) -> Result<String, String> {
+    run_detached(state, context, Source::Approval(approval_id)).await
+}
+
+async fn run_detached(
+    state: AppState,
+    context: RunContext,
+    source: Source,
+) -> Result<String, String> {
+    let task = tokio::spawn(async move { run_call(&state, &context, source).await });
     match task.await {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -856,8 +907,7 @@ pub(crate) async fn agent_call(
 async fn run_call(
     state: &AppState,
     context: &RunContext,
-    name: String,
-    arguments: Value,
+    source: Source,
 ) -> Result<String, String> {
     let Some(cancel) = state.engine.run_cancel_token(&context.run_id) else {
         return Err("this run has already ended".into());
@@ -865,16 +915,19 @@ async fn run_call(
     let _done = cancel.clone().drop_guard();
 
     let prepared = {
-        let (state, context, name, arguments) = (
-            state.clone(),
-            context.clone(),
-            name.clone(),
-            arguments.clone(),
-        );
-        tokio::task::spawn_blocking(move || prepare(&state, &context, &name, &arguments)).await
+        let (state, context) = (state.clone(), context.clone());
+        let source = match &source {
+            Source::Direct { name, arguments } => Source::Direct {
+                name: name.clone(),
+                arguments: arguments.clone(),
+            },
+            Source::Approval(id) => Source::Approval(id.clone()),
+        };
+        tokio::task::spawn_blocking(move || prepare(&state, &context, &source)).await
     };
-    let Prepared { access, approved } = match prepared {
-        Ok(Ok(prepared)) => prepared,
+    let (access, approved) = match prepared {
+        Ok(Ok(Prepared::Ready { access, approved })) => (access, approved),
+        Ok(Ok(Prepared::Refused(why))) => return Err(why),
         Ok(Err(error)) => {
             tracing::error!(%error, "a connector call could not be prepared");
             return Err("connectors are unavailable right now".into());
@@ -914,6 +967,10 @@ async fn run_call(
             (report, Some(approval_id))
         }
         None => {
+            // `prepare` refuses an approval that has nothing to run, so this is a direct call.
+            let Source::Direct { name, arguments } = source else {
+                return Err("internal error".into());
+            };
             let request = zc::CallRequest {
                 agent_id: context.agent_id.to_string(),
                 tool: name,
@@ -978,18 +1035,59 @@ async fn run_call(
     if is_error { Err(text) } else { Ok(text) }
 }
 
-/// Builds the company's access and looks for an approval of exactly this call.
-fn prepare(
-    state: &AppState,
-    context: &RunContext,
-    name: &str,
-    arguments: &Value,
-) -> Result<Prepared, String> {
+/// Why `approval_run` refuses, in the agent's words. An approval that is not the caller's is
+/// the same answer as one that does not exist.
+const NOT_YOURS: &str = "There is no approval of yours with that id.";
+const NOT_EXTERNAL: &str = "That approval is not for a call to an outside tool, so approval_run \
+    cannot run it.";
+const STILL_WAITING: &str =
+    "That approval is still waiting for the owner's decision. Nothing was called. Stop and wait.";
+const REJECTED: &str = "The owner rejected that approval. Nothing was called, and it authorises \
+    nothing.";
+const SPENT: &str = "That approval can no longer be used: it was already used, or it was \
+    retired because the connector's address, credential or authentication changed or the \
+    connector was removed. Nothing was called. If the call is still needed, make it again to \
+    ask the owner anew.";
+const EXPIRED: &str = "That approval expired, so it authorises nothing. Nothing was called. If \
+    the call is still needed, make it again to ask the owner anew.";
+const CONNECTOR_GONE: &str = "The connector of that approval no longer exists. Nothing was called.";
+const CONNECTOR_OFF: &str = "The connector of that approval is switched off. Nothing was called.";
+const GRANT_GONE: &str = "You no longer hold a grant for that tool, so the approved call cannot \
+    be made. Nothing was called.";
+
+/// Builds the company's access and, for a direct call, looks for an approval of exactly this
+/// call; for `approval_run`, checks the approval and finds what it covers.
+fn prepare(state: &AppState, context: &RunContext, source: &Source) -> Result<Prepared, String> {
     let db = state
         .store
         .company(&context.company_id)
         .map_err(|error| error.to_string())?;
     let access = state.connectors.access(&context.company_id, &db)?;
+    let (name, arguments) = match source {
+        Source::Direct { name, arguments } => (name, arguments),
+        Source::Approval(id) => {
+            return match check_approval(state, context, &db, &access, id)? {
+                Ok(external) => Ok(Prepared::Ready {
+                    access,
+                    approved: Some((id.clone(), external)),
+                }),
+                Err(why) => {
+                    // A refusal is on the record too, as for every tool.
+                    let details = json!({"run_id": context.run_id, "ok": false, "error": why});
+                    if let Err(error) = db.add_activity(
+                        &Actor::Agent(context.agent_id.clone()),
+                        "tool.approval_run",
+                        "approval",
+                        id.as_str(),
+                        details,
+                    ) {
+                        tracing::error!(%error, "could not record a refused approval_run");
+                    }
+                    Ok(Prepared::Refused(why.to_owned()))
+                }
+            };
+        }
+    };
     // `x_<slug>_<tool>`: a short name has no underscore, so the first one ends it.
     let target = name
         .strip_prefix(zc::TOOL_PREFIX)
@@ -1016,7 +1114,72 @@ fn prepare(
             .map_err(|error| error.to_string())?,
         _ => None,
     };
-    Ok(Prepared { access, approved })
+    Ok(Prepared::Ready { access, approved })
+}
+
+/// Everything `approval_run` checks before the call is handed to the gateway (which checks the
+/// connector, the grant and the arguments again, and then claims the approval atomically). The
+/// outer error is the server's own failure, the inner one a refusal.
+fn check_approval(
+    state: &AppState,
+    context: &RunContext,
+    db: &CompanyDb,
+    access: &zc::Access,
+    id: &ApprovalId,
+) -> Result<Result<ExternalRequest, &'static str>, String> {
+    let approval = match db.get_approval(id) {
+        Ok(approval) => approval,
+        Err(zerohead_store::StoreError::NotFound(_)) => return Ok(Err(NOT_YOURS)),
+        Err(error) => return Err(error.to_string()),
+    };
+    if approval.agent_id != context.agent_id {
+        return Ok(Err(NOT_YOURS));
+    }
+    let Some(external) = &approval.external else {
+        return Ok(Err(NOT_EXTERNAL));
+    };
+    match approval.status {
+        zerohead_core::ApprovalStatus::Pending if external.used_at.is_some() => {
+            return Ok(Err(SPENT));
+        }
+        zerohead_core::ApprovalStatus::Pending => return Ok(Err(STILL_WAITING)),
+        zerohead_core::ApprovalStatus::Rejected => return Ok(Err(REJECTED)),
+        zerohead_core::ApprovalStatus::Approved => {}
+    }
+    if external.used_at.is_some() {
+        return Ok(Err(SPENT));
+    }
+    if external
+        .expires_at
+        .is_some_and(|at| at <= zerohead_core::now_ms())
+    {
+        return Ok(Err(EXPIRED));
+    }
+    let Some(request) = state
+        .engine
+        .external_request(&context.company_id, id)
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(Err(NOT_EXTERNAL));
+    };
+    let Some(connector) = access
+        .connectors()
+        .iter()
+        .find(|connector| connector.config().id == request.connector_id)
+    else {
+        return Ok(Err(CONNECTOR_GONE));
+    };
+    if !connector.config().enabled {
+        return Ok(Err(CONNECTOR_OFF));
+    }
+    if !access.allows(
+        context.agent_id.as_str(),
+        &request.connector_id,
+        &request.tool,
+    ) {
+        return Ok(Err(GRANT_GONE));
+    }
+    Ok(Ok(request))
 }
 
 fn gateway_request(external: &ExternalRequest) -> zc::ApprovalRequest {

@@ -31,6 +31,10 @@ const SECRET: &str = "tok_Zq81Vw7LmNx40Pk2";
 const OTHER_SECRET: &str = "tok_Hd55Gs9TrYb73Jc6";
 
 fn config(dir: &tempfile::TempDir) -> Config {
+    config_with(dir, EngineConfig::default().run_timeout)
+}
+
+fn config_with(dir: &tempfile::TempDir, run_timeout: Duration) -> Config {
     Config {
         home: dir.path().join("data"),
         bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -40,6 +44,7 @@ fn config(dir: &tempfile::TempDir) -> Config {
         engine: EngineConfig {
             tick: Duration::from_millis(20),
             max_runs: 4,
+            run_timeout,
             ..EngineConfig::default()
         },
         push: Some(Arc::new(NoPush)),
@@ -57,8 +62,12 @@ async fn held_server(limits: Limits) -> (TestServer, UnboundedReceiver<RunSpec>)
 
 /// A server that runs the fake agent for real.
 async fn live_server(limits: Limits) -> TestServer {
+    live_server_with(limits, EngineConfig::default().run_timeout).await
+}
+
+async fn live_server_with(limits: Limits, run_timeout: Duration) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
-    let server = Server::start_with_limits(config(&dir), limits)
+    let server = Server::start_with_limits(config_with(&dir, run_timeout), limits)
         .await
         .unwrap();
     TestServer { server, dir }
@@ -156,6 +165,7 @@ impl Rig {
         let spec = next_run(&mut self.specs).await;
         Agent {
             id,
+            run_id: spec.run_id.clone(),
             token: spec.mcp.unwrap().token,
         }
     }
@@ -220,6 +230,7 @@ impl Rig {
 
 struct Agent {
     id: Value,
+    run_id: String,
     token: String,
 }
 
@@ -286,6 +297,72 @@ async fn wait_for(what: &str, mut check: impl AsyncFnMut() -> bool) {
         assert!(Instant::now() < deadline, "never happened: {what}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// The first 8 bytes of `secret`, or of any later position, that `text` holds.
+fn leaked_piece(text: &[u8], secret: &str) -> Option<String> {
+    secret
+        .as_bytes()
+        .windows(8)
+        .find(|piece| text.windows(8).any(|window| window == *piece))
+        .map(|piece| String::from_utf8_lossy(piece).into_owned())
+}
+
+static LOG: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+
+/// Writes what the server logs into [`LOG`].
+#[derive(Clone, Copy)]
+struct LogWriter;
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        LOG.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
+    type Writer = LogWriter;
+
+    fn make_writer(&'a self) -> LogWriter {
+        LogWriter
+    }
+}
+
+/// Logs everything, at trace level, from every thread of this test program, for the rest of
+/// it, except what the WebSocket and HTTP client libraries of the test's own client print: at
+/// trace level they print whole frames and requests verbatim, including the ones the test
+/// sends. The shipped binary logs at info level, where none of that is printed.
+fn capture_logs() {
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::filter::filter_fn;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let layer = tracing_subscriber::fmt::layer()
+            .with_writer(LogWriter)
+            .with_ansi(false)
+            .with_filter(filter_fn(|meta| {
+                !["tungstenite", "tokio_tungstenite", "ureq"]
+                    .iter()
+                    .any(|prefix| meta.target().starts_with(prefix))
+            }));
+        let _ = tracing_subscriber::registry().with(layer).try_init();
+    });
+}
+
+fn captured_logs() -> String {
+    let log = LOG
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    String::from_utf8_lossy(&log).into_owned()
 }
 
 const WAITING: &str = "needs the owner's approval, so it has not been made";
@@ -591,7 +668,8 @@ async fn a_custom_connector_is_added_changed_tested_and_removed() {
 }
 
 #[tokio::test]
-async fn a_credential_is_in_no_answer_event_activity_record_or_file() {
+async fn a_credential_is_in_no_answer_event_activity_record_log_or_file_not_even_in_part() {
+    capture_logs();
     let mut rig = Rig::new().await;
     rig.standin.trick(|tricks| {
         tricks.require_authorization = Some(format!("Bearer {SECRET}"));
@@ -605,6 +683,12 @@ async fn a_credential_is_in_no_answer_event_activity_record_or_file() {
     let agent = rig.agent("Ada").await;
     rig.grant(&connector, &agent, json!({"type": "connector"}))
         .await;
+    // A granted connector that cannot be reached makes the server log, so the log has something
+    // in it to be searched.
+    let dead = rig
+        .connector_at("dead", &standin::closed_port().await, None)
+        .await;
+    rig.grant(&dead, &agent, json!({"type": "connector"})).await;
 
     // Everything the app can ask for.
     for (method, params) in [
@@ -667,9 +751,20 @@ async fn a_credential_is_in_no_answer_event_activity_record_or_file() {
     while !rig.client.no_event_within(Duration::from_millis(200)).await {
         seen.push(rig.client.event().await.to_string());
     }
+    // The server's own log, captured at trace level.
+    let log = captured_logs();
+    assert!(
+        log.contains("could not be listed"),
+        "the capture works and the server logged: {log}"
+    );
+    seen.push(log);
     for text in &seen {
         for secret in [SECRET, OTHER_SECRET] {
             assert!(!text.contains(secret), "a credential leaked into: {text}");
+            // Nor a piece of it: no 8 characters of it in a row.
+            if let Some(piece) = leaked_piece(text.as_bytes(), secret) {
+                panic!("a piece of a credential, `{piece}`, leaked into: {text}");
+            }
         }
     }
     let record = rig.calls(json!({})).await;
@@ -696,10 +791,8 @@ async fn a_credential_is_in_no_answer_event_activity_record_or_file() {
         let bytes = std::fs::read(&file).unwrap();
         for secret in [SECRET, OTHER_SECRET] {
             assert!(
-                !bytes
-                    .windows(secret.len())
-                    .any(|window| window == secret.as_bytes()),
-                "{} holds a credential",
+                leaked_piece(&bytes, secret).is_none(),
+                "{} holds a credential, or a piece of one",
                 file.display()
             );
         }
@@ -876,7 +969,7 @@ async fn nothing_is_listed_or_callable_by_default_and_no_server_is_contacted() {
     let ada = rig.agent("Ada").await;
 
     let own = ada.list(&rig).await;
-    assert_eq!(own.len(), 10, "{own:?}");
+    assert_eq!(own.len(), 11, "{own:?}");
     assert!(own.iter().all(|name| !name.starts_with("x_")));
     // A guess at a name is refused the way an unknown tool is, and nothing leaves this computer.
     let refused: Result<String, String> = Err("That is not a tool you can use.".into());
@@ -1141,7 +1234,7 @@ async fn a_failing_connector_is_a_tool_error_with_a_record_and_the_run_goes_on()
             .iter()
             .filter(|name| !name.starts_with("x_"))
             .count(),
-        10
+        11
     );
     rig.stop().await;
 }
@@ -1658,6 +1751,16 @@ struct Live {
     task: Value,
 }
 
+/// The fake agent that uses a connector. Its first call has these arguments, and an agent that
+/// ran an approved call by its id never says them again.
+fn fake_use_connector() -> Value {
+    let mut config = fake_agent("use_connector");
+    config["env"]["ZEROHEAD_FAKE_CONNECTOR_ARGS"] = json!(STORED_ARGS.to_string());
+    config
+}
+
+const STORED_ARGS: &str = r#"{"text": "stored-args-marker", "n": 3}"#;
+
 async fn live() -> Live {
     let server = live_server(quick()).await;
     let mut client = server.client().await;
@@ -1679,7 +1782,7 @@ async fn live() -> Live {
     let agent = client
         .ok(
             "agents.create",
-            json!({"company_id": company_id, "name": "Ada", "title": "Engineer", "adapter": "claude_code", "adapter_config": fake_agent("use_connector")}),
+            json!({"company_id": company_id, "name": "Ada", "title": "Engineer", "adapter": "claude_code", "adapter_config": fake_use_connector()}),
         )
         .await["agent"]
         .clone();
@@ -1781,7 +1884,28 @@ async fn the_fake_agent_asks_waits_is_woken_once_by_the_approval_and_the_call_is
             .any(|body| body.starts_with("Connector result: [result from outside connector stand")),
         "{comments:?}"
     );
-    // The run's prompt carried the standing line, and the decision with what to do.
+    // The second run ran the approved call by its id (it was told the id in its prompt), and
+    // the server used the arguments stored when the first run asked.
+    let run_log = live
+        .client
+        .ok(
+            "runs.log",
+            json!({"company_id": live.company_id, "run_id": second["id"]}),
+        )
+        .await
+        .to_string();
+    assert!(run_log.contains("approval_run"), "{run_log}");
+    let seen: Vec<_> = live
+        .standin
+        .seen()
+        .into_iter()
+        .filter(|seen| seen.method == "tools/call")
+        .collect();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].body["params"]["arguments"],
+        serde_json::from_str::<Value>(STORED_ARGS).unwrap()
+    );
     let calls = rig_calls(&mut live).await;
     assert_eq!(
         calls.iter().filter(|call| call["status"] == "ok").count(),
@@ -1869,4 +1993,448 @@ async fn the_fake_agent_without_a_grant_is_shown_nothing_and_says_so() {
     );
     assert_eq!(live.standin.calls(), 0);
     live.server.stop().await;
+}
+
+// The second round: running an approved call by its id
+
+fn wakeups(rig: &Rig) -> Vec<(String, String)> {
+    let db = rig.company_db();
+    let mut statement = db
+        .prepare("SELECT reason, status FROM wakeups ORDER BY created_at")
+        .unwrap();
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+async fn run_approval(rig: &Rig, agent: &Agent, approval: &Value) -> Result<String, String> {
+    agent
+        .call(rig, "approval_run", json!({"approval_id": approval["id"]}))
+        .await
+}
+
+#[tokio::test]
+async fn the_next_run_is_told_the_approval_id_and_approval_run_makes_the_stored_call_once() {
+    let mut rig = Rig::new().await;
+    let connector = rig.connector("stand", None).await;
+    let ada = rig.agent("Ada").await;
+    rig.grant(&connector, &ada, json!({"type": "connector"}))
+        .await;
+    let args = json!({"text": "stored args", "n": 7});
+    let pending = ask(&mut rig, &ada, args.clone()).await;
+    rig.decide(&pending, "approved").await;
+    // The first run ends; the decision's one wakeup starts the second.
+    rig.client
+        .ok(
+            "runs.cancel",
+            json!({"company_id": rig.company_id, "run_id": ada.run_id}),
+        )
+        .await;
+    let spec = next_run(&mut rig.specs).await;
+    let id = pending["id"].as_str().unwrap();
+    let summary = pending["external"]["arguments_summary"].as_str().unwrap();
+    assert!(
+        spec.prompt.contains(&format!("\nApproval ID: {id}\n")),
+        "{}",
+        spec.prompt
+    );
+    assert!(spec.prompt.contains("approval_run"));
+    // The arguments are quoted as data, and the old wording is gone.
+    assert!(
+        spec.prompt.contains(&format!("\n> {summary}\n")),
+        "{}",
+        spec.prompt
+    );
+    assert!(spec.prompt.contains("x_stand_echo"));
+    assert!(spec.prompt.contains("Stand-in") || spec.prompt.contains("stand server"));
+    assert!(!spec.prompt.contains("with the same arguments"));
+    assert!(!spec.prompt.contains("Make exactly that call again"));
+    let token = spec.mcp.unwrap().token;
+    let baseline = wakeups(&rig);
+
+    // The agent sends only the id; the server uses what it stored.
+    let said = call_as(&rig, &token, "approval_run", json!({"approval_id": id}))
+        .await
+        .unwrap();
+    assert!(
+        said.starts_with("[result from outside connector stand"),
+        "{said}"
+    );
+    let seen: Vec<_> = rig
+        .standin
+        .seen()
+        .into_iter()
+        .filter(|seen| seen.method == "tools/call")
+        .collect();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].body["params"]["arguments"], args);
+    // Recorded like any connector call, as approved, against this approval.
+    let record = rig.calls(json!({"connector_id": connector["id"]})).await;
+    let ran = record.iter().find(|call| call["status"] == "ok").unwrap();
+    assert_eq!(
+        (ran["approved"].clone(), ran["approval_id"].clone()),
+        (json!(true), pending["id"].clone())
+    );
+    // Good for one call.
+    let again = call_as(&rig, &token, "approval_run", json!({"approval_id": id})).await;
+    assert!(
+        again
+            .as_ref()
+            .is_err_and(|text| text.contains("can no longer be used")),
+        "{again:?}"
+    );
+    assert_eq!(rig.standin.calls(), 1);
+    // Calling it by id wakes nobody.
+    assert_eq!(wakeups(&rig), baseline);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn approval_run_refuses_what_is_not_the_callers_or_not_usable_and_says_why() {
+    let mut rig = Rig::new().await;
+    let connector = rig.connector("stand", Some(SECRET)).await;
+    let ada = rig.agent("Ada").await;
+    let bob = rig.agent("Bob").await;
+    rig.grant(&connector, &ada, json!({"type": "connector"}))
+        .await;
+    rig.grant(&connector, &bob, json!({"type": "connector"}))
+        .await;
+
+    // Not an approval of the caller's, or no such approval: one answer for both.
+    let theirs = ask(&mut rig, &ada, json!({"text": "ada's"})).await;
+    rig.decide(&theirs, "approved").await;
+    let refused = run_approval(&rig, &bob, &theirs).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|text| text.contains("no approval of yours")),
+        "{refused:?}"
+    );
+    let missing = bob
+        .call(&rig, "approval_run", json!({"approval_id": "no-such"}))
+        .await;
+    assert_eq!(refused, missing);
+    let no_id = bob.call(&rig, "approval_run", json!({})).await;
+    assert!(no_id.is_err_and(|text| text.contains("approval_id is required")));
+    assert_eq!(
+        rig.standin.calls(),
+        0,
+        "bob's attempt used nothing of ada's"
+    );
+
+    // An approval that is not for an outside call.
+    let (_, plain) = rpc(
+        &rig,
+        &ada.token,
+        "tools/call",
+        json!({"name": "approval_request", "arguments": {"title": "Plan", "details": "d", "kind": "plan"}}),
+    )
+    .await;
+    assert_eq!(plain["result"]["isError"], false, "{plain}");
+    let plain_id = rig
+        .pending()
+        .await
+        .iter()
+        .find(|a| a["kind"] == "plan")
+        .unwrap()
+        .clone();
+    let said = run_approval(&rig, &ada, &plain_id).await;
+    assert!(said.is_err_and(|text| text.contains("not for a call to an outside tool")));
+
+    // Waiting, rejected, retired, expired, used.
+    let waiting = ask(&mut rig, &ada, json!({"text": "waiting"})).await;
+    let said = run_approval(&rig, &ada, &waiting).await;
+    assert!(said.is_err_and(|text| text.contains("still waiting")));
+    rig.decide(&waiting, "rejected").await;
+    let said = run_approval(&rig, &ada, &waiting).await;
+    assert!(said.is_err_and(|text| text.contains("rejected")));
+
+    let expired = ask(&mut rig, &ada, json!({"text": "expired"})).await;
+    rig.decide(&expired, "approved").await;
+    rig.company_db()
+        .execute(
+            "UPDATE approvals SET decided_at = decided_at - ?1 WHERE id = ?2",
+            rusqlite::params![
+                zerohead_core::EXTERNAL_APPROVAL_TTL_MS + 1,
+                expired["id"].as_str().unwrap()
+            ],
+        )
+        .unwrap();
+    let said = run_approval(&rig, &ada, &expired).await;
+    assert!(said.is_err_and(|text| text.contains("expired")));
+
+    let retired = ask(&mut rig, &ada, json!({"text": "retired"})).await;
+    rig.decide(&retired, "approved").await;
+    rig.client
+        .ok(
+            "connectors.set_credential",
+            json!({"company_id": rig.company_id, "connector_id": connector["id"], "credential": OTHER_SECRET}),
+        )
+        .await;
+    let said = run_approval(&rig, &ada, &retired).await;
+    assert!(said.is_err_and(|text| text.contains("can no longer be used")));
+    assert_eq!(rig.standin.calls(), 0);
+
+    // A removed grant, and a connector that is off: refused, and the approval is not spent.
+    let kept = ask(&mut rig, &ada, json!({"text": "kept"})).await;
+    rig.decide(&kept, "approved").await;
+    rig.client
+        .ok(
+            "connectors.revoke",
+            json!({"company_id": rig.company_id, "connector_id": connector["id"], "agent_id": ada.id}),
+        )
+        .await;
+    let said = run_approval(&rig, &ada, &kept).await;
+    assert!(said.is_err_and(|text| text.contains("no longer hold a grant")));
+    rig.grant(
+        &connector,
+        &ada,
+        json!({"type": "tools", "tools": ["headers"]}),
+    )
+    .await;
+    let said = run_approval(&rig, &ada, &kept).await;
+    assert!(
+        said.is_err_and(|text| text.contains("no longer hold a grant")),
+        "a grant on another tool is not this tool"
+    );
+    rig.client
+        .ok(
+            "connectors.update",
+            json!({"company_id": rig.company_id, "connector_id": connector["id"], "enabled": false}),
+        )
+        .await;
+    rig.grant(&connector, &ada, json!({"type": "connector"}))
+        .await;
+    let said = run_approval(&rig, &ada, &kept).await;
+    assert!(said.is_err_and(|text| text.contains("switched off")));
+    assert_eq!(rig.standin.calls(), 0);
+    rig.client
+        .ok(
+            "connectors.update",
+            json!({"company_id": rig.company_id, "connector_id": connector["id"], "enabled": true}),
+        )
+        .await;
+    assert!(
+        run_approval(&rig, &ada, &kept).await.is_ok(),
+        "it was never spent"
+    );
+    assert_eq!(rig.standin.calls(), 1);
+    let said = run_approval(&rig, &ada, &kept).await;
+    assert!(said.is_err_and(|text| text.contains("can no longer be used")));
+    assert_eq!(rig.standin.calls(), 1);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn two_runs_racing_on_one_approval_id_make_exactly_one_call() {
+    let mut rig = Rig::new().await;
+    let connector = rig.connector("stand", None).await;
+    let ada = rig.agent("Ada").await;
+    rig.grant(&connector, &ada, json!({"type": "connector"}))
+        .await;
+    for round in 0..10 {
+        let pending = ask(&mut rig, &ada, json!({"text": format!("race {round}")})).await;
+        rig.decide(&pending, "approved").await;
+        let before = rig.standin.calls();
+        let (a, b, c) = tokio::join!(
+            run_approval(&rig, &ada, &pending),
+            run_approval(&rig, &ada, &pending),
+            run_approval(&rig, &ada, &pending),
+        );
+        let results = [a, b, c];
+        let made = results
+            .iter()
+            .filter(|r| matches!(r, Ok(text) if text.contains("race")))
+            .count();
+        assert_eq!(made, 1, "round {round}: {results:?}");
+        assert_eq!(rig.standin.calls(), before + 1, "round {round}");
+        for loser in results.iter().filter(|r| r.is_err()) {
+            let text = loser.as_ref().unwrap_err();
+            assert!(
+                text.contains("already used") || text.contains("can no longer be used"),
+                "{text}"
+            );
+        }
+    }
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn an_approval_that_cannot_be_used_is_not_offered_to_the_next_run() {
+    let mut rig = Rig::new().await;
+    let connector = rig.connector("stand", Some(SECRET)).await;
+    let ada = rig.agent("Ada").await;
+    rig.grant(&connector, &ada, json!({"type": "connector"}))
+        .await;
+    let pending = ask(&mut rig, &ada, json!({"text": "will be retired"})).await;
+    rig.decide(&pending, "approved").await;
+    // The credential changes before the agent runs again: the approval is retired.
+    rig.client
+        .ok(
+            "connectors.set_credential",
+            json!({"company_id": rig.company_id, "connector_id": connector["id"], "credential": OTHER_SECRET}),
+        )
+        .await;
+    rig.client
+        .ok(
+            "runs.cancel",
+            json!({"company_id": rig.company_id, "run_id": ada.run_id}),
+        )
+        .await;
+    let spec = next_run(&mut rig.specs).await;
+    assert!(!spec.prompt.contains("Approval ID:"), "{}", spec.prompt);
+    assert!(!spec.prompt.contains("Run it now"), "{}", spec.prompt);
+    assert!(
+        spec.prompt.contains("can no longer be used"),
+        "{}",
+        spec.prompt
+    );
+    assert!(spec.prompt.contains("you may ask again"), "{}", spec.prompt);
+    rig.stop().await;
+}
+
+// Slow servers
+
+#[tokio::test]
+async fn a_connection_test_does_not_hold_up_the_owners_other_requests() {
+    let limits = Limits {
+        connect_timeout: Duration::from_secs(4),
+        list_timeout: Duration::from_secs(4),
+        ..quick()
+    };
+    let mut rig = Rig::with(limits, Era::Modern).await;
+    rig.standin
+        .trick(|tricks| tricks.hang_on = Some("tools/list"));
+    let connector = rig.connector("slow", None).await;
+    let companies = json!({"id": "t2", "method": "companies.list", "params": {}});
+    let test = json!({"id": "t1", "method": "connectors.test", "params": {"company_id": rig.company_id, "connector_id": connector["id"]}});
+    rig.client.send_text(&test.to_string()).await;
+    rig.client.send_text(&companies.to_string()).await;
+    let mut order = Vec::new();
+    while order.len() < 2 {
+        let frame = rig.client.frame().await.expect("the socket stays open");
+        if frame.get("event").is_some() {
+            continue;
+        }
+        order.push(frame);
+    }
+    // The quick request is answered first, while the test is still waiting on the server.
+    assert_eq!(order[0]["id"], "t2", "{order:?}");
+    assert_eq!(order[0]["ok"], true);
+    assert_eq!(order[1]["id"], "t1");
+    assert_eq!(order[1]["result"]["ok"], false, "{}", order[1]);
+    assert_eq!(order[1]["result"]["error"]["kind"], "timed_out");
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn one_slow_connector_does_not_delay_the_agents_tool_list_past_its_budget() {
+    let limits = Limits {
+        connect_timeout: Duration::from_secs(25),
+        list_timeout: Duration::from_secs(25),
+        ..quick()
+    };
+    let mut rig = Rig::with(limits, Era::Modern).await;
+    let slow = Standin::start(Era::Modern).await;
+    slow.trick(|tricks| tricks.hang_on = Some("tools/list"));
+    let fast = rig.connector("fast", None).await;
+    let slow_connector = rig.connector_at("slow", &slow.url.clone(), None).await;
+    let ada = rig.agent("Ada").await;
+    rig.grant(&fast, &ada, json!({"type": "connector"})).await;
+    rig.grant(&slow_connector, &ada, json!({"type": "connector"}))
+        .await;
+
+    let started = Instant::now();
+    let names = ada.list(&rig).await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(15), "listing took {took:?}");
+    // zerohead's own tools are always there, and the connector that answered is kept.
+    assert_eq!(
+        names.iter().filter(|name| !name.starts_with("x_")).count(),
+        11
+    );
+    assert!(names.iter().any(|name| name == "x_fast_echo"), "{names:?}");
+    assert!(
+        names.iter().all(|name| !name.starts_with("x_slow_")),
+        "{names:?}"
+    );
+    // The slow one is not called for, and the endpoint still answers.
+    assert!(ada.call(&rig, "task_list_mine", json!({})).await.is_ok());
+    rig.stop().await;
+}
+
+// A run that reaches its own timeout
+
+#[tokio::test]
+async fn a_run_that_reaches_its_timeout_during_a_connector_call_ends_the_call_and_the_run() {
+    let limits = Limits {
+        call_timeout: Duration::from_secs(300),
+        ..quick()
+    };
+    let server = live_server_with(limits, Duration::from_secs(8)).await;
+    let mut client = server.client().await;
+    let company_id = client.ok("companies.create", json!({"name": "Acme"})).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .ok("events.subscribe", json!({"company_id": company_id}))
+        .await;
+    let standin = Standin::start(Era::Modern).await;
+    standin.trick(|tricks| tricks.hang_on = Some("tools/call"));
+    let connector = client
+        .ok(
+            "connectors.create",
+            json!({"company_id": company_id, "slug": "stand", "name": "Stand-in", "url": standin.url, "approval": {"type": "never"}}),
+        )
+        .await["connector"]
+        .clone();
+    let agent = client
+        .ok(
+            "agents.create",
+            json!({"company_id": company_id, "name": "Ada", "title": "Engineer", "adapter": "claude_code", "adapter_config": fake_use_connector()}),
+        )
+        .await["agent"]
+        .clone();
+    client
+        .ok(
+            "connectors.grant",
+            json!({"company_id": company_id, "connector_id": connector["id"], "agent_id": agent["id"], "scope": {"type": "connector"}}),
+        )
+        .await;
+    client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company_id, "title": "Echo something", "assignee_agent_id": agent["id"]}),
+        )
+        .await;
+    // The run ends at its timeout, with the call still in flight.
+    let run = finished(&mut client, &agent["id"]).await;
+    assert_eq!(run["status"], "timed_out", "{run}");
+    assert_eq!(standin.calls(), 1, "the call reached the server");
+    // The call ended with the run (its own limit is five minutes) and is on the record.
+    let started = Instant::now();
+    loop {
+        let calls = client
+            .ok(
+                "connectors.calls",
+                json!({"company_id": company_id, "connector_id": connector["id"]}),
+            )
+            .await["calls"]
+            .as_array()
+            .unwrap()
+            .clone();
+        if let Some(call) = calls.first() {
+            assert_eq!(call["status"], "cancelled", "{call}");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the call was never recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    server.stop().await;
 }

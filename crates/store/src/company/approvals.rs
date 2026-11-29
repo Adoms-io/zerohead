@@ -200,6 +200,25 @@ impl CompanyDb {
             .transpose()
     }
 
+    /// The outside call this approval was raised for, as stored, whatever the approval's state.
+    /// `None` when it is not an approval of an outside call.
+    pub fn external_request(&self, id: &ApprovalId) -> Result<Option<ExternalRequest>> {
+        let text: Option<Option<String>> = self
+            .conn()
+            .query_row(
+                "SELECT external FROM approvals WHERE id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(Some(text)) = text else {
+            return Ok(None);
+        };
+        serde_json::from_str(&text).map(Some).map_err(|error| {
+            StoreError::Conflict(format!("approval {id} holds an unreadable call: {error}"))
+        })
+    }
+
     /// Spends an approval, in one statement that succeeds for one caller only: it must be
     /// approved, not yet used, not expired, and an outside call's. `true` when this caller
     /// spent it. Never "read, then write": two calls arriving together would both read

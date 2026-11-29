@@ -21,7 +21,8 @@
 //!   fixed arguments (`{"text": "hello from the fake agent"}`, or the JSON in
 //!   `ZEROHEAD_FAKE_CONNECTOR_ARGS`), comment what came back on the task named in the prompt, and
 //!   end. When the answer says the call is waiting for the owner's approval, end without a
-//!   comment; run again after the owner decides, it makes the same call. With no connector tool
+//!   comment; run again after the owner decides, and the prompt carries `Approval ID: <id>`, it
+//!   runs the approved call with the tool `approval_run`. With no connector tool
 //!   listed it says so on the task and ends.
 //! - `fail`: exit with code 1.
 //! - `hang`: start a child process and run until killed. The child holds a TCP port open, so a
@@ -537,6 +538,27 @@ fn try_use_connector(format: Format, args: &[String], prompt: &str) -> Result<St
                 .collect()
         })
         .unwrap_or_default();
+    // An approved call is run by its approval's ID, as the prompt says: the arguments are the
+    // server's, stored when the first run asked.
+    if let Some(approval_id) = prompt
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Approval ID: "))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        speak(format, "I will run the approved call.");
+        let outcome = mcp.tool_text(format, "approval_run", json!({"approval_id": approval_id}));
+        let body = match outcome {
+            Ok(text) => format!("Connector result: {text}"),
+            Err(text) => format!("Connector error: {text}"),
+        };
+        mcp.tool(
+            format,
+            "task_comment",
+            json!({"task_id": task_id, "body": body}),
+        )?;
+        return Ok("Approved call finished.".into());
+    }
     let wanted = std::env::var("ZEROHEAD_FAKE_CONNECTOR_TOOL").ok();
     let chosen = match &wanted {
         // A named tool is called whether or not it is listed: that is how a test makes an

@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
+use zeroize::Zeroizing;
 
 use crate::ids::*;
 
@@ -18,15 +19,15 @@ pub const EXTERNAL_APPROVAL_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 /// themselves.
 pub const EXTERNAL_ACTION_KIND: &str = "external_action";
 
-/// A credential on its way in. It is never in an answer, and it prints as `[redacted]`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(transparent)]
+/// A credential on its way in. It is never in an answer, it prints as `[redacted]`, and its
+/// text is wiped from memory when it is dropped.
+#[derive(Clone, TS)]
 #[ts(export, type = "string")]
-pub struct Credential(String);
+pub struct Credential(Zeroizing<String>);
 
 impl Credential {
     pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
+        Self(Zeroizing::new(value.into()))
     }
 
     /// The text, for sealing it. Nothing else should read it.
@@ -34,9 +35,30 @@ impl Credential {
         &self.0
     }
 
-    /// The text, moved out, for handing to the code that seals it.
+    /// The text, moved out, for handing to the code that seals it. The copy that is returned is
+    /// the caller's to wipe; this one is wiped when `self` is dropped.
     pub fn into_string(self) -> String {
-        self.0
+        self.0.as_str().to_owned()
+    }
+}
+
+impl PartialEq for Credential {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+impl Eq for Credential {}
+
+impl Serialize for Credential {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Credential {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::new)
     }
 }
 

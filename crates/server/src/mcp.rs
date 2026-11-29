@@ -101,6 +101,18 @@ pub(crate) async fn handle(
                 let outcome = crate::connectors::agent_call(state, context, name, arguments).await;
                 return success(id, tool_result(outcome)).into_response();
             }
+            if name == "approval_run" {
+                // Like a connector call it reaches an outside server, so it is not run on a
+                // blocking thread, and it too always answers with a tool result.
+                let Some(approval_id) = params["arguments"]["approval_id"].as_str() else {
+                    let outcome = Err("bad arguments: approval_id is required".to_owned());
+                    return success(id, tool_result(outcome)).into_response();
+                };
+                let approval_id = zerohead_core::ApprovalId::from(approval_id);
+                let outcome =
+                    crate::connectors::agent_run_approval(state, context, approval_id).await;
+                return success(id, tool_result(outcome)).into_response();
+            }
             if !TOOLS.iter().any(|tool| tool.name == name) {
                 let message = format!("unknown tool `{name}`");
                 return failure(id, INVALID_PARAMS, &message).into_response();
@@ -149,7 +161,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 10] = [
+const TOOLS: [Tool; 11] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -215,6 +227,14 @@ const TOOLS: [Tool; 10] = [
                       task as task_id, or leave it out.",
         properties: r#"{"title": {"type": "string"}, "details": {"type": "string"}, "kind": {"type": "string"}, "task_id": {"type": "string"}}"#,
         required: &["title", "details"],
+    },
+    Tool {
+        name: "approval_run",
+        description: "Run a connector call that the owner approved, once. Pass the approval's id \
+                      from your instructions. It uses the arguments stored when you asked; \
+                      you cannot change them.",
+        properties: r#"{"approval_id": {"type": "string"}}"#,
+        required: &["approval_id"],
     },
 ];
 
@@ -767,6 +787,7 @@ mod tests {
                 "memory_read",
                 "memory_write",
                 "approval_request",
+                "approval_run",
             ]
         );
         for tool in &tools {

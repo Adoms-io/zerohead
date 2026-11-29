@@ -129,7 +129,7 @@ export function externalState(approval: Approval, now: number): ExternalState | 
 
 export const EXTERNAL_STATE_TEXT: Record<ExternalState, string> = {
   waiting: "Waiting for your decision. Nothing has been called.",
-  ready: "Approved. The agent's next identical call will run, once.",
+  ready: "Approved. The agent is told to run exactly this call, once.",
   used: "No longer usable: it was used, or the connector changed or was removed.",
   expired: "Expired. It was not used in time, so it authorises nothing.",
   rejected: "Rejected. Nothing was called.",

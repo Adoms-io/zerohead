@@ -1196,9 +1196,7 @@ async fn deciding_wakes_the_agent_once_and_the_decision_reaches_its_prompt() {
         woken.prompt
     );
     assert!(
-        woken
-            .prompt
-            .contains("\n> Deploy to production (deploy)\n"),
+        woken.prompt.contains("\n> Deploy to production (deploy)\n"),
         "{}",
         woken.prompt
     );

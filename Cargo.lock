@@ -3247,6 +3247,7 @@ dependencies = [
  "thiserror",
  "ts-rs",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -3335,6 +3336,7 @@ dependencies = [
  "tokio-util",
  "tower-http 0.7.1",
  "tracing",
+ "tracing-subscriber",
  "ureq",
  "zerohead-connectors",
  "zerohead-core",

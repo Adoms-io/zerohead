@@ -30,6 +30,7 @@ p256 = { version = "0.14", features = ["ecdh"], default-features = false }
 ureq = { workspace = true, features = ["rustls"] }
 
 [dev-dependencies]
+tracing-subscriber.workspace = true
 zerohead-fake-agent.workspace = true
 zerohead-runner.workspace = true
 async-trait.workspace = true

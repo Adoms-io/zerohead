@@ -88,7 +88,17 @@ impl Session {
     }
 }
 
+/// How many `connectors.test` requests one socket may have running at once.
+const MAX_CONCURRENT_TESTS: usize = 4;
+
 async fn serve(mut socket: WebSocket, state: AppState, mut unauthenticated: UnauthenticatedSocket) {
+    // `connectors.test` waits on an outside server for as long as 30 seconds, so it runs on a
+    // task of its own and answers when it finishes; the socket serves everything else meanwhile.
+    // The tests end with the socket.
+    let tests_cancel = state.shutdown.child_token();
+    let _end_tests = tests_cancel.clone().drop_guard();
+    let (answers, mut answered) = tokio::sync::mpsc::unbounded_channel::<zerohead_core::Response>();
+    let tests_running = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut events = state.engine.subscribe();
     let mut revoked = state.revoked.subscribe();
     let mut session = Session::default();
@@ -106,6 +116,31 @@ async fn serve(mut socket: WebSocket, state: AppState, mut unauthenticated: Unau
                 {
                     break;
                 }
+                if let Some(device) = session.device.clone()
+                    && let Ok(request) = serde_json::from_str::<Request>(text.as_str())
+                    && request.method == "connectors.test"
+                {
+                    if tests_running.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_TESTS {
+                        tests_running.fetch_sub(1, Ordering::AcqRel);
+                        let busy = zerohead_core::Response::failure(
+                            request.id,
+                            RpcError::conflict("this device already has connection tests running; wait for one to finish"),
+                        );
+                        if send(&mut socket, &busy).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    let (state, answers, running) =
+                        (state.clone(), answers.clone(), tests_running.clone());
+                    let cancel = tests_cancel.child_token();
+                    tokio::spawn(async move {
+                        let response = run_test(&state, &device, request, &cancel).await;
+                        running.fetch_sub(1, Ordering::AcqRel);
+                        let _ = answers.send(response);
+                    });
+                    continue;
+                }
                 let response = respond(&state, &mut session, text.as_str()).await;
                 if session.device.is_some() {
                     unauthenticated.release();
@@ -115,6 +150,11 @@ async fn serve(mut socket: WebSocket, state: AppState, mut unauthenticated: Unau
                 {
                     break;
                 }
+                if send(&mut socket, &response).await.is_err() {
+                    break;
+                }
+            }
+            Some(response) = answered.recv() => {
                 if send(&mut socket, &response).await.is_err() {
                     break;
                 }
@@ -170,6 +210,38 @@ async fn device_exists(state: &AppState, device: &DeviceId) -> bool {
 async fn send(socket: &mut WebSocket, message: &impl Serialize) -> Result<(), ()> {
     let text = serde_json::to_string(message).map_err(drop)?;
     socket.send(Message::text(text)).await.map_err(drop)
+}
+
+/// One `connectors.test` request, answered when the outside server has or the limits are up.
+async fn run_test(
+    state: &AppState,
+    device: &DeviceId,
+    request: Request,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> zerohead_core::Response {
+    let id = request.id.clone();
+    let outcome = async {
+        let test_params: zerohead_core::ConnectorsTestParams = params(
+            request
+                .params
+                .unwrap_or_else(|| Value::Object(Default::default())),
+        )?;
+        let (checked, device) = (state.clone(), device.clone());
+        blocking(move || {
+            // A device revoked a moment ago may still have its socket open.
+            if !checked.store.device_exists(&device)? {
+                return Err(RpcError::unauthenticated("this device was revoked").into());
+            }
+            Ok(())
+        })
+        .await?;
+        rpc::result(crate::connectors::test(state, test_params, cancel).await?)
+    }
+    .await;
+    match outcome {
+        Ok(result) => zerohead_core::Response::success(id, result),
+        Err(Failure(error)) => zerohead_core::Response::failure(id, error),
+    }
 }
 
 /// Answers one request frame.
@@ -233,20 +305,6 @@ async fn handle(
             let EventsUnsubscribeParams { company_id } = params(raw)?;
             session.subscriptions.remove(&company_id);
             rpc::result(Empty {})
-        }
-        "connectors.test" => {
-            let test_params: zerohead_core::ConnectorsTestParams = params(raw)?;
-            let checked = state.clone();
-            blocking(move || {
-                if !checked.store.device_exists(&device)? {
-                    return Err(RpcError::unauthenticated("this device was revoked").into());
-                }
-                Ok(())
-            })
-            .await?;
-            // The one method that talks to an outside server, so it is not run on a blocking
-            // thread: it waits, and the gateway's own limits end the wait.
-            rpc::result(crate::connectors::test(&state, test_params).await?)
         }
         _ => {
             blocking(move || {
