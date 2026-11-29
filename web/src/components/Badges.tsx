@@ -9,10 +9,13 @@ import {
   Eye,
   PauseCircle,
   PlayCircle,
+  ShieldAlert,
+  ShieldCheck,
   XCircle,
 } from "lucide-react";
 import type {
   AgentStatus,
+  AgentTrust,
   ConnectionState,
   RunStatus,
   TaskPriority,
@@ -91,6 +94,26 @@ export function AgentStatusBadge({ status }: { status: AgentStatus }) {
         <PauseCircle className="h-3 w-3" aria-hidden="true" />
       )}
       {active ? "Active" : "Paused"}
+    </span>
+  );
+}
+
+export function AgentTrustBadge({ trust }: { trust: AgentTrust }) {
+  const trusted = trust === "trusted";
+  return (
+    <span
+      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium ${
+        trusted
+          ? "border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
+          : "border-[var(--warning)]/35 bg-[var(--warning-soft)] text-[var(--warning)]"
+      }`}
+    >
+      {trusted ? (
+        <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+      ) : (
+        <ShieldAlert className="h-3 w-3" aria-hidden="true" />
+      )}
+      {trusted ? "Trusted" : "Low trust"}
     </span>
   );
 }

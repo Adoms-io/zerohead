@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Activity,
+  BookOpen,
   Bot,
   CheckSquare,
   Download,
@@ -13,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { Link, NavLink, Outlet } from "react-router";
+import { useMemoryProposals } from "../api/hooks";
 import { useApi } from "../api/provider";
 import type { Company } from "../api/types";
 import {
@@ -26,6 +28,7 @@ import { Button } from "./ui";
 
 const NAV_ITEMS = [
   { to: "/tasks", label: "Tasks", icon: CheckSquare },
+  { to: "/memory", label: "Memory", icon: BookOpen },
   { to: "/agents", label: "Agents", icon: Bot },
   { to: "/runs", label: "Runs", icon: Play },
   { to: "/projects", label: "Projects", icon: FolderGit2 },
@@ -35,6 +38,8 @@ const NAV_ITEMS = [
 export function AppShell({ companies }: { companies: Company[] }) {
   const { activeCompanyId, connection, reconnectNow } = useApi();
   const [pwaUpdate, setPwaUpdate] = useState(() => getPwaUpdateState());
+  const proposalsQuery = useMemoryProposals(activeCompanyId);
+  const pendingProposals = proposalsQuery.data?.length ?? 0;
 
   useEffect(() => subscribePwaUpdate(setPwaUpdate), []);
 
@@ -87,7 +92,16 @@ export function AppShell({ companies }: { companies: Company[] }) {
               }
             >
               <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{label}</span>
+              <span className="flex-1">{label}</span>
+              {to === "/memory" && pendingProposals > 0 ? (
+                <span
+                  data-testid="memory-proposals-badge-desktop"
+                  aria-label={`${pendingProposals} pending proposal${pendingProposals === 1 ? "" : "s"}`}
+                  className="inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1.5 py-0.5 text-[11px] leading-none font-semibold text-white tabular-nums"
+                >
+                  {pendingProposals > 99 ? "99+" : pendingProposals}
+                </span>
+              ) : null}
             </NavLink>
           ))}
           <NavLink
@@ -209,22 +223,33 @@ export function AppShell({ companies }: { companies: Company[] }) {
       {/* Mobile bottom navigation */}
       <nav
         aria-label="Primary navigation"
-        className="sticky bottom-0 z-30 grid grid-cols-5 border-t border-[var(--border)] bg-[var(--surface)]/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden"
+        className="sticky bottom-0 z-30 grid grid-cols-6 border-t border-[var(--border)] bg-[var(--surface)]/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden"
       >
         {NAV_ITEMS.map(({ to, label, icon: Icon }) => (
           <NavLink
             key={to}
             to={to}
             className={({ isActive }) =>
-              `flex min-h-14 flex-col items-center justify-center gap-1 py-2 text-[11px] font-medium transition-colors ${
+              `flex min-h-14 flex-col items-center justify-center gap-1 px-0.5 py-2 text-[11px] font-medium transition-colors ${
                 isActive
                   ? "text-[var(--accent-text)]"
                   : "text-[var(--text-muted)]"
               }`
             }
           >
-            <Icon className="h-5 w-5" aria-hidden="true" />
-            <span>{label}</span>
+            <span className="relative inline-flex items-center justify-center">
+              <Icon className="h-5 w-5" aria-hidden="true" />
+              {to === "/memory" && pendingProposals > 0 ? (
+                <span
+                  data-testid="memory-proposals-badge-mobile"
+                  aria-label={`${pendingProposals} pending proposal${pendingProposals === 1 ? "" : "s"}`}
+                  className="absolute -top-1.5 -right-2.5 inline-flex min-w-4 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1 py-0.5 text-[10px] leading-none font-semibold text-white tabular-nums"
+                >
+                  {pendingProposals > 99 ? "99+" : pendingProposals}
+                </span>
+              ) : null}
+            </span>
+            <span className="max-w-full truncate">{label}</span>
           </NavLink>
         ))}
       </nav>

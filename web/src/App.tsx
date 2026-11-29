@@ -35,6 +35,35 @@ const ActivityPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
 );
+const MemoryLayout = lazy(() =>
+  import("./components/memory/MemoryLayout").then((m) => ({
+    default: m.MemoryLayout,
+  })),
+);
+const MemoryPagesPage = lazy(() =>
+  import("./pages/MemoryPagesPage").then((m) => ({ default: m.MemoryPagesPage })),
+);
+const MemoryNewPage = lazy(() =>
+  import("./pages/MemoryNewPage").then((m) => ({ default: m.MemoryNewPage })),
+);
+const MemoryPageViewPage = lazy(() =>
+  import("./pages/MemoryPageViewPage").then((m) => ({
+    default: m.MemoryPageViewPage,
+  })),
+);
+const MemorySearchPage = lazy(() =>
+  import("./pages/MemorySearchPage").then((m) => ({ default: m.MemorySearchPage })),
+);
+const MemoryChangesPage = lazy(() =>
+  import("./pages/MemoryChangesPage").then((m) => ({
+    default: m.MemoryChangesPage,
+  })),
+);
+const MemoryProposalsPage = lazy(() =>
+  import("./pages/MemoryProposalsPage").then((m) => ({
+    default: m.MemoryProposalsPage,
+  })),
+);
 
 function RouteFallback() {
   return <LoadingState label="Loading screen…" />;
@@ -213,6 +242,63 @@ function AuthenticatedWorkspace() {
             </Suspense>
           }
         />
+        <Route
+          path="memory"
+          element={
+            <Suspense fallback={<RouteFallback />}>
+              <MemoryLayout />
+            </Suspense>
+          }
+        >
+          <Route
+            index
+            element={
+              <Suspense fallback={<RouteFallback />}>
+                <MemoryPagesPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="new"
+            element={
+              <Suspense fallback={<RouteFallback />}>
+                <MemoryNewPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="page/*"
+            element={
+              <Suspense fallback={<RouteFallback />}>
+                <MemoryPageViewPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="search"
+            element={
+              <Suspense fallback={<RouteFallback />}>
+                <MemorySearchPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="changes"
+            element={
+              <Suspense fallback={<RouteFallback />}>
+                <MemoryChangesPage />
+              </Suspense>
+            }
+          />
+          <Route
+            path="proposals"
+            element={
+              <Suspense fallback={<RouteFallback />}>
+                <MemoryProposalsPage />
+              </Suspense>
+            }
+          />
+        </Route>
         <Route path="*" element={<Navigate to="/tasks" replace />} />
       </Route>
     </Routes>

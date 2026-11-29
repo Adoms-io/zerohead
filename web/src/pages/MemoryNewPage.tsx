@@ -1,0 +1,248 @@
+import { useEffect, useState } from "react";
+import type { FormEvent } from "react";
+import { useNavigate } from "react-router";
+import { ArrowLeft, Eye, Pencil, Save } from "lucide-react";
+import { useWriteMemoryPage } from "../api/hooks";
+import { useApi } from "../api/provider";
+import { useMemoryUnsavedGuard } from "../components/memory/MemoryLayout";
+import { SafeMarkdown } from "../components/memory/SafeMarkdown";
+import {
+  Button,
+  Card,
+  Field,
+  InlineAlert,
+  Input,
+  PageHeader,
+  Select,
+  Textarea,
+} from "../components/ui";
+import { formatErrorMessage } from "../lib/errors";
+import {
+  WRITABLE_MEMORY_FOLDERS,
+  memoryPageHref,
+  normalizeNewMemoryPath,
+} from "../lib/memory";
+
+export function MemoryNewPage() {
+  const navigate = useNavigate();
+  const { activeCompanyId } = useApi();
+  const { setUnsavedGuard, confirmLeave } = useMemoryUnsavedGuard();
+  const writePage = useWriteMemoryPage();
+
+  const [folder, setFolder] = useState<string>("decisions");
+  const [fileName, setFileName] = useState("");
+  const [content, setContent] = useState("");
+  const [note, setNote] = useState("");
+  const [editorMode, setEditorMode] = useState<"write" | "preview">("write");
+  const [error, setError] = useState<string | null>(null);
+
+  const isDirty =
+    fileName.trim().length > 0 ||
+    content.trim().length > 0 ||
+    note.trim().length > 0;
+
+  useEffect(() => {
+    setUnsavedGuard(isDirty);
+    if (!isDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
+      setUnsavedGuard(false);
+    };
+  }, [isDirty, setUnsavedGuard]);
+
+  const normalized = fileName.trim()
+    ? normalizeNewMemoryPath(folder, fileName)
+    : null;
+
+  function handleBack() {
+    confirmLeave(() => {
+      void navigate("/memory");
+    });
+  }
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!activeCompanyId) return;
+    const check = normalizeNewMemoryPath(folder, fileName);
+    if (check.error || !check.path) {
+      setError(check.error ?? "Invalid file name.");
+      return;
+    }
+    setError(null);
+    try {
+      await writePage.mutateAsync({
+        company_id: activeCompanyId,
+        path: check.path,
+        content,
+        ...(note.trim() ? { message: note.trim() } : {}),
+      });
+      setUnsavedGuard(false);
+      void navigate(memoryPageHref(check.path));
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not create page."));
+    }
+  }
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <button
+          type="button"
+          onClick={handleBack}
+          className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-1 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+        >
+          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+          Pages
+        </button>
+      </div>
+
+      <PageHeader
+        title="New memory page"
+        subtitle="Write a Markdown page that agents can read and build on."
+      />
+
+      <Card className="p-4">
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <Field label="Folder" htmlFor="memory-new-folder">
+              <Select
+                id="memory-new-folder"
+                value={folder}
+                onChange={(e) => setFolder(e.target.value)}
+                disabled={writePage.isPending}
+              >
+                {WRITABLE_MEMORY_FOLDERS.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.label} — {item.title}
+                  </option>
+                ))}
+              </Select>
+            </Field>
+
+            <Field
+              label="File name"
+              htmlFor="memory-new-filename"
+              hint={
+                normalized?.path
+                  ? `Will be saved as ${normalized.path}`
+                  : "Ends with .md (added automatically if omitted)."
+              }
+            >
+              <Input
+                id="memory-new-filename"
+                placeholder="stack-choices.md"
+                className="font-mono"
+                value={fileName}
+                onChange={(e) => setFileName(e.target.value)}
+                disabled={writePage.isPending}
+                autoFocus
+              />
+            </Field>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-medium text-[var(--text)]">Content</span>
+              <div
+                role="group"
+                aria-label="Editor view"
+                className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5"
+              >
+                <button
+                  type="button"
+                  aria-pressed={editorMode === "write"}
+                  onClick={() => setEditorMode("write")}
+                  className={`inline-flex min-h-9 items-center gap-1.5 rounded-md px-3 text-xs font-medium cursor-pointer ${
+                    editorMode === "write"
+                      ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text)]"
+                  }`}
+                >
+                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                  Write
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={editorMode === "preview"}
+                  onClick={() => setEditorMode("preview")}
+                  className={`inline-flex min-h-9 items-center gap-1.5 rounded-md px-3 text-xs font-medium cursor-pointer ${
+                    editorMode === "preview"
+                      ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text)]"
+                  }`}
+                >
+                  <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                  Preview
+                </button>
+              </div>
+            </div>
+
+            {editorMode === "write" ? (
+              <Field label="Markdown content" htmlFor="memory-new-content">
+                <Textarea
+                  id="memory-new-content"
+                  rows={12}
+                  className="font-mono text-base leading-relaxed"
+                  placeholder={"# Title\n\nWrite Markdown notes here…"}
+                  value={content}
+                  onChange={(e) => setContent(e.target.value)}
+                  disabled={writePage.isPending}
+                />
+              </Field>
+            ) : (
+              <div
+                aria-label="Markdown preview"
+                className="min-h-[220px] rounded-lg border border-[var(--border)] bg-[var(--bg)] p-4"
+              >
+                {content.trim() ? (
+                  <SafeMarkdown content={content} />
+                ) : (
+                  <p className="text-sm text-[var(--text-muted)]">Nothing to preview yet.</p>
+                )}
+              </div>
+            )}
+          </div>
+
+          <Field
+            label="Change note (optional)"
+            htmlFor="memory-new-note"
+            hint="Recorded in the memory change feed."
+          >
+            <Input
+              id="memory-new-note"
+              placeholder="Initial notes"
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              disabled={writePage.isPending}
+            />
+          </Field>
+
+          {error ? <InlineAlert>{error}</InlineAlert> : null}
+
+          <div className="flex flex-wrap justify-end gap-2 pt-1">
+            <Button
+              variant="ghost"
+              disabled={writePage.isPending}
+              onClick={handleBack}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={writePage.isPending}
+            >
+              <Save className="h-4 w-4" aria-hidden="true" />
+              {writePage.isPending ? "Creating…" : "Create page"}
+            </Button>
+          </div>
+        </form>
+      </Card>
+    </div>
+  );
+}

@@ -4,6 +4,7 @@ import type {
   AdapterKind,
   Agent,
   AgentStatus,
+  AgentTrust,
   AgentsCreateParams,
   AgentsUpdateParams,
   CompanyId,
@@ -56,6 +57,7 @@ export function AgentForm({
     agent?.heartbeat_interval_s != null ? String(agent.heartbeat_interval_s) : "",
   );
   const [status, setStatus] = useState<AgentStatus>(agent?.status ?? "active");
+  const [trust, setTrust] = useState<AgentTrust>(agent?.trust ?? "trusted");
   const [error, setError] = useState<string | null>(null);
 
   const bossOptions = useMemo(() => {
@@ -109,6 +111,7 @@ export function AgentForm({
           adapter,
           adapter_config: nextConfig,
           status,
+          trust,
           heartbeat_interval_s: parsedHeartbeat,
           instructions,
         });
@@ -120,6 +123,7 @@ export function AgentForm({
           ...(reportsTo ? { reports_to: reportsTo } : {}),
           adapter,
           adapter_config: nextConfig,
+          trust,
           ...(parsedHeartbeat != null
             ? { heartbeat_interval_s: parsedHeartbeat }
             : {}),
@@ -221,6 +225,26 @@ export function AgentForm({
       </div>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <Field
+          label="Memory trust"
+          htmlFor="agent-trust"
+          hint={
+            trust === "trusted"
+              ? "Trusted: writes to memory directly."
+              : "Low: its changes wait for your approval."
+          }
+        >
+          <Select
+            id="agent-trust"
+            value={trust}
+            onChange={(e) => setTrust(e.target.value as AgentTrust)}
+            disabled={submitting}
+          >
+            <option value="trusted">Trusted — writes to memory directly</option>
+            <option value="low">Low — its changes wait for your approval</option>
+          </Select>
+        </Field>
+
         <Field
           label="Heartbeat interval (seconds)"
           htmlFor="agent-heartbeat"

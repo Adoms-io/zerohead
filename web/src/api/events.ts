@@ -1,10 +1,14 @@
-import type { QueryClient } from "@tanstack/react-query";
+import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import type {
   Agent,
   AgentId,
   Company,
   CompanyId,
   EventFrame,
+  MemoryChange,
+  MemoryChangesResult,
+  MemoryPageInfo,
+  MemoryProposal,
   Project,
   Run,
   RunId,
@@ -52,6 +56,22 @@ export const queryKeys = {
   activityAll: (companyId: CompanyId) => ["activity", companyId] as const,
   activity: (companyId: CompanyId, limit?: number) =>
     ["activity", companyId, limit ?? 50] as const,
+  memoryPagesAll: (companyId: CompanyId) => ["memory-pages", companyId] as const,
+  memoryPages: (companyId: CompanyId, folder?: string) =>
+    ["memory-pages", companyId, folder ?? "all"] as const,
+  memoryPageAll: (companyId: CompanyId) => ["memory-page", companyId] as const,
+  memoryPage: (companyId: CompanyId, path: string) =>
+    ["memory-page", companyId, path] as const,
+  memorySearchAll: (companyId: CompanyId) => ["memory-search", companyId] as const,
+  memorySearch: (companyId: CompanyId, query: string) =>
+    ["memory-search", companyId, query] as const,
+  memoryChangesAll: (companyId: CompanyId) => ["memory-changes", companyId] as const,
+  memoryChanges: (companyId: CompanyId, limit?: number) =>
+    ["memory-changes", companyId, limit ?? 50] as const,
+  memoryChangeDiff: (companyId: CompanyId, changeId: string) =>
+    ["memory-change-diff", companyId, changeId] as const,
+  memoryProposals: (companyId: CompanyId) =>
+    ["memory-proposals", companyId] as const,
 };
 
 /**
@@ -220,6 +240,88 @@ export function applyEventToQueryCache(
       if (entry.event.type === "tool_result") {
         void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       }
+      return;
+    }
+
+    case "memory.changed": {
+      const change: MemoryChange = frame.data.change;
+      const cachedFeeds = queryClient.getQueriesData<
+        InfiniteData<MemoryChangesResult, string | undefined>
+      >({
+        queryKey: queryKeys.memoryChangesAll(companyId),
+      });
+      let hadLoadedFeed = false;
+      for (const [key, prev] of cachedFeeds) {
+        if (!prev || prev.pages.length === 0) continue;
+        hadLoadedFeed = true;
+        const alreadyPresent = prev.pages.some((page) =>
+          page.changes.some((existing) => existing.id === change.id),
+        );
+        if (!alreadyPresent) {
+          const firstPage = prev.pages[0]!;
+          const nextPages = [
+            { ...firstPage, changes: [change, ...firstPage.changes] },
+            ...prev.pages.slice(1),
+          ];
+          queryClient.setQueryData(key, { ...prev, pages: nextPages });
+        }
+      }
+      if (!hadLoadedFeed) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.memoryChangesAll(companyId),
+        });
+      }
+
+      const deletedPaths = new Set(
+        change.paths.filter((p) => p.action === "deleted").map((p) => p.path),
+      );
+      if (deletedPaths.size > 0) {
+        const cachedLists = queryClient.getQueriesData<MemoryPageInfo[]>({
+          queryKey: queryKeys.memoryPagesAll(companyId),
+        });
+        for (const [key, prev] of cachedLists) {
+          if (!prev) continue;
+          queryClient.setQueryData<MemoryPageInfo[]>(
+            key,
+            prev.filter((page) => !deletedPaths.has(page.path)),
+          );
+        }
+      }
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPagesAll(companyId),
+      });
+
+      for (const touched of change.paths) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.memoryPage(companyId, touched.path),
+        });
+      }
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memorySearchAll(companyId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryProposals(companyId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.activityAll(companyId),
+      });
+      return;
+    }
+
+    case "memory.proposal_created": {
+      const proposal: MemoryProposal = frame.data.proposal;
+      const key = queryKeys.memoryProposals(companyId);
+      const existing = queryClient.getQueryData<MemoryProposal[]>(key);
+      if (existing) {
+        queryClient.setQueryData<MemoryProposal[]>(key, (prev) =>
+          upsertIfLoaded(prev, proposal, false),
+        );
+      } else {
+        void queryClient.invalidateQueries({ queryKey: key });
+      }
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.activityAll(companyId),
+      });
       return;
     }
   }

@@ -12,6 +12,7 @@ const ADA: Agent = {
   adapter: "claude_code",
   adapter_config: {},
   status: "active",
+  trust: "trusted",
   heartbeat_interval_s: null,
   instructions: "",
   created_at: 1,

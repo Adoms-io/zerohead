@@ -20,7 +20,7 @@ import {
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { AgentForm } from "../components/AgentForm";
-import { AgentStatusBadge } from "../components/Badges";
+import { AgentStatusBadge, AgentTrustBadge } from "../components/Badges";
 import { Sheet } from "../components/Sheet";
 import { TaskCreateForm } from "../components/TaskCreateForm";
 import { AgentRunsCard } from "../components/agent/AgentRunsCard";
@@ -219,6 +219,7 @@ export function AgentDetailPage() {
             {agent.title}
           </span>
           <AgentStatusBadge status={agent.status} />
+          <AgentTrustBadge trust={agent.trust} />
         </div>
 
         <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
@@ -227,6 +228,14 @@ export function AgentDetailPage() {
             <dd className="mt-0.5 font-medium text-[var(--text)]">
               {ADAPTER_LABELS[agent.adapter]}
               {model ? ` (${model})` : ""}
+            </dd>
+          </div>
+          <div>
+            <dt className="text-xs text-[var(--text-muted)]">Memory trust</dt>
+            <dd className="mt-0.5 font-medium text-[var(--text)]">
+              {agent.trust === "trusted"
+                ? "Trusted (writes directly)"
+                : "Low (waits for approval)"}
             </dd>
           </div>
           <div>

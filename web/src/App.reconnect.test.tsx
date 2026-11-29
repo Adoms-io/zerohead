@@ -332,6 +332,7 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
       adapter: "claude_code",
       adapter_config: {},
       status: "active",
+      trust: "trusted",
       heartbeat_interval_s: null,
       instructions: "",
       created_at: 1,

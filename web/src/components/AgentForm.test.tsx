@@ -12,6 +12,7 @@ const BOSS: Agent = {
   adapter: "claude_code",
   adapter_config: { model: "opus", env: { KEEP: "1" } },
   status: "active",
+  trust: "trusted",
   heartbeat_interval_s: 300,
   instructions: "Lead the team.",
   created_at: 1,
@@ -26,6 +27,7 @@ const WORKER: Agent = {
   adapter: "claude_code",
   adapter_config: {},
   status: "active",
+  trust: "trusted",
   heartbeat_interval_s: null,
   instructions: "",
   created_at: 2,
@@ -40,6 +42,7 @@ const JUNIOR: Agent = {
   adapter: "codex",
   adapter_config: {},
   status: "active",
+  trust: "trusted",
   heartbeat_interval_s: null,
   instructions: "",
   created_at: 3,
@@ -65,6 +68,7 @@ describe("AgentForm", () => {
     await user.selectOptions(screen.getByLabelText("Adapter"), "codex");
     await user.type(screen.getByLabelText("Model"), "gpt-5");
     await user.type(screen.getByLabelText("Command override"), "/usr/local/bin/codex");
+    await user.selectOptions(screen.getByLabelText("Memory trust"), "low");
     await user.type(screen.getByLabelText("Heartbeat interval (seconds)"), "600");
     await user.type(screen.getByLabelText("Instructions"), "Write tests first.");
 
@@ -80,6 +84,7 @@ describe("AgentForm", () => {
         model: "gpt-5",
         command: "/usr/local/bin/codex",
       },
+      trust: "low",
       heartbeat_interval_s: 600,
       instructions: "Write tests first.",
     });
@@ -119,6 +124,7 @@ describe("AgentForm", () => {
       adapter: "claude_code",
       adapter_config: { model: "opus", env: { KEEP: "1" } },
       status: "paused",
+      trust: "trusted",
       heartbeat_interval_s: null,
       instructions: "Lead the team.",
     });

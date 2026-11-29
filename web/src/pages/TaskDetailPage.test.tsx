@@ -17,6 +17,7 @@ const ADA: Agent = {
   adapter: "claude_code",
   adapter_config: {},
   status: "active",
+  trust: "trusted",
   heartbeat_interval_s: null,
   instructions: "",
   created_at: 1,
@@ -293,5 +294,51 @@ describe("TaskDetailPage", () => {
       expect(screen.getByText("Could not load task")).toBeInTheDocument();
       expect(screen.getByText("task does-not-exist not found")).toBeInTheDocument();
     });
+  });
+
+  it("shows a Handoff link when handoffs/task-<number>.md exists", async () => {
+    const { sockets } = renderTaskDetail("task-1", (frame, ws) => {
+      switch (frame.method) {
+        case "auth.login":
+          ws.replyOk(frame.id, { device: SAMPLE_DEVICE });
+          break;
+        case "events.subscribe":
+          ws.replyOk(frame.id, {});
+          break;
+        case "tasks.get":
+          ws.replyOk(frame.id, { task: TASK_1 });
+          break;
+        case "tasks.list":
+          ws.replyOk(frame.id, { tasks: [TASK_1] });
+          break;
+        case "agents.list":
+          ws.replyOk(frame.id, { agents: [ADA] });
+          break;
+        case "projects.list":
+          ws.replyOk(frame.id, { projects: [PROJECT] });
+          break;
+        case "tasks.comments":
+          ws.replyOk(frame.id, { comments: [] });
+          break;
+        case "runs.list":
+          ws.replyOk(frame.id, { runs: [] });
+          break;
+        case "memory.list":
+          ws.replyOk(frame.id, {
+            pages: [{ path: "handoffs/task-1.md", title: "Handoff: Task #1" }],
+          });
+          break;
+      }
+    });
+
+    await act(async () => {
+      sockets[0]!.triggerOpen();
+    });
+
+    const handoffLink = await screen.findByRole("link", { name: "Handoff" });
+    expect(handoffLink).toHaveAttribute(
+      "href",
+      "/memory/page/handoffs/task-1.md",
+    );
   });
 });

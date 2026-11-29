@@ -97,6 +97,7 @@ describe("WCAG AA colour contrast (I8 regression)", () => {
       ["danger on danger-soft", danger, dangerSoft, 4.5],
       ["danger on bg", danger, bg, 4.5],
       ["warning on warning-soft", warning, warningSoft, 4.5],
+      ["secondary on warning-soft", secondary, warningSoft, 4.5],
       ["warning on bg", warning, bg, 4.5],
       ["warning on surface", warning, surface, 4.5],
       ["success on success-soft", success, successSoft, 4.5],

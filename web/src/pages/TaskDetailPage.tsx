@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { Link, useParams } from "react-router";
-import { ArrowLeft, ArrowUpRight, Save } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, BookOpen, Save } from "lucide-react";
 import {
   useAddTaskComment,
   useAgents,
   useCreateTask,
+  useMemoryPages,
   useProjects,
   useRunAgentNow,
   useRuns,
@@ -40,6 +41,7 @@ import {
 } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
 import { getSubtreeIds } from "../lib/format";
+import { memoryPageHref } from "../lib/memory";
 
 export function TaskDetailPage() {
   const { taskId } = useParams<{ taskId: string }>();
@@ -54,6 +56,7 @@ export function TaskDetailPage() {
     activeCompanyId,
     taskId ? { task_id: taskId } : undefined,
   );
+  const handoffsQuery = useMemoryPages(activeCompanyId, "handoffs");
 
   const updateTask = useUpdateTask();
   const createTask = useCreateTask();
@@ -146,6 +149,8 @@ export function TaskDetailPage() {
   const assignee = task.assignee_agent_id
     ? agentsById.get(task.assignee_agent_id) ?? null
     : null;
+  const handoffPath = `handoffs/task-${task.number}.md`;
+  const hasHandoff = (handoffsQuery.data ?? []).some((p) => p.path === handoffPath);
 
   async function patch(changes: TaskPatchFields): Promise<boolean> {
     if (!activeCompanyId || !task) return false;
@@ -228,6 +233,25 @@ export function TaskDetailPage() {
             className="inline-flex items-center gap-1 font-medium text-[var(--accent-text)] underline underline-offset-2"
           >
             View live log
+            <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+          </Link>
+        </div>
+      ) : null}
+
+      {hasHandoff ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-sm">
+          <div className="flex items-center gap-2 text-[var(--text-secondary)]">
+            <BookOpen
+              className="h-4 w-4 shrink-0 text-[var(--accent)]"
+              aria-hidden="true"
+            />
+            <span>Run handoff available in company memory</span>
+          </div>
+          <Link
+            to={memoryPageHref(handoffPath)}
+            className="inline-flex min-h-9 items-center gap-1 font-medium text-[var(--accent-text)] underline underline-offset-2"
+          >
+            Handoff
             <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
           </Link>
         </div>

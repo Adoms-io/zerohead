@@ -1,4 +1,5 @@
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import type { InfiniteData } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 import {
   applyEventToQueryCache,
@@ -6,7 +7,19 @@ import {
   mergeRunLogEntries,
   queryKeys,
 } from "./events";
-import type { Agent, Company, Project, Run, RunLogEntry, Task, TaskComment } from "./types";
+import type {
+  Agent,
+  Company,
+  MemoryChange,
+  MemoryChangesResult,
+  MemoryPageInfo,
+  MemoryProposal,
+  Project,
+  Run,
+  RunLogEntry,
+  Task,
+  TaskComment,
+} from "./types";
 
 const SAMPLE_RUN: Run = {
   id: "run-1",
@@ -196,6 +209,7 @@ describe("applyEventToQueryCache", () => {
       adapter: "claude_code",
       adapter_config: {},
       status: "active",
+      trust: "trusted",
       heartbeat_interval_s: null,
       instructions: "",
       created_at: 1,
@@ -290,5 +304,120 @@ describe("applyEventToQueryCache", () => {
     expect(merged).toHaveLength(MAX_RETAINED_RUN_LOG_ENTRIES);
     expect(merged[0]?.seq).toBe(126);
     expect(merged[merged.length - 1]?.seq).toBe(total);
+  });
+
+  it("handles memory.changed and memory.proposal_created for unloaded vs loaded lists", () => {
+    const qc = new QueryClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+
+    const change1: MemoryChange = {
+      id: "abc1111111111111111111111111111111111111",
+      author_name: "Ada",
+      author_id: "agent:agent-1",
+      message: "Record architecture decision",
+      changed_at: 2000,
+      paths: [{ path: "decisions/arch.md", action: "added" }],
+      changed: true,
+    };
+    const deleteChange: MemoryChange = {
+      id: "def2222222222222222222222222222222222222",
+      author_name: "user",
+      author_id: "user",
+      message: "Delete old note",
+      changed_at: 3000,
+      paths: [{ path: "knowledge/old.md", action: "deleted" }],
+      changed: true,
+    };
+    const proposal1: MemoryProposal = {
+      id: "proposal-1000-1",
+      path: "knowledge/draft.md",
+      content: "# Draft\n",
+      author: { name: "Junior", id: "agent:agent-2" },
+      message: "Propose draft",
+      created_at: 2500,
+    };
+
+    // Unloaded lists stay undefined and invalidate so the next visit fetches them
+    applyEventToQueryCache(qc, {
+      company_id: "c1",
+      seq: 1,
+      event: "memory.changed",
+      data: { change: change1 },
+    });
+    applyEventToQueryCache(qc, {
+      company_id: "c1",
+      seq: 2,
+      event: "memory.proposal_created",
+      data: { proposal: proposal1 },
+    });
+
+    expect(qc.getQueryData(queryKeys.memoryChanges("c1", 50))).toBeUndefined();
+    expect(qc.getQueryData(queryKeys.memoryPages("c1"))).toBeUndefined();
+    expect(qc.getQueryData(queryKeys.memoryProposals("c1"))).toBeUndefined();
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: queryKeys.memoryChangesAll("c1"),
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: queryKeys.memoryProposals("c1"),
+    });
+
+    // Loaded lists get updated in place without duplicates
+    qc.setQueryData<InfiniteData<MemoryChangesResult, string | undefined>>(
+      queryKeys.memoryChanges("c1", 50),
+      {
+        pages: [{ changes: [change1], next_before: null }],
+        pageParams: [undefined],
+      },
+    );
+    qc.setQueryData<MemoryPageInfo[]>(queryKeys.memoryPages("c1"), [
+      { path: "decisions/arch.md", title: "Arch" },
+      { path: "knowledge/old.md", title: "Old" },
+    ]);
+    qc.setQueryData<MemoryProposal[]>(queryKeys.memoryProposals("c1"), []);
+
+    // Duplicate change1 is ignored; deleteChange is prepended and removes page
+    applyEventToQueryCache(qc, {
+      company_id: "c1",
+      seq: 3,
+      event: "memory.changed",
+      data: { change: change1 },
+    });
+    applyEventToQueryCache(qc, {
+      company_id: "c1",
+      seq: 4,
+      event: "memory.changed",
+      data: { change: deleteChange },
+    });
+    applyEventToQueryCache(qc, {
+      company_id: "c1",
+      seq: 5,
+      event: "memory.proposal_created",
+      data: { proposal: proposal1 },
+    });
+    applyEventToQueryCache(qc, {
+      company_id: "c1",
+      seq: 6,
+      event: "memory.proposal_created",
+      data: { proposal: proposal1 },
+    });
+
+    const loadedFeed = qc.getQueryData<
+      InfiniteData<MemoryChangesResult, string | undefined>
+    >(queryKeys.memoryChanges("c1", 50));
+    expect(loadedFeed?.pages[0]?.changes.map((c) => c.id)).toEqual([
+      deleteChange.id,
+      change1.id,
+    ]);
+
+    const loadedPages = qc.getQueryData<MemoryPageInfo[]>(
+      queryKeys.memoryPages("c1"),
+    );
+    expect(loadedPages?.map((p) => p.path)).toEqual(["decisions/arch.md"]);
+
+    const loadedProposals = qc.getQueryData<MemoryProposal[]>(
+      queryKeys.memoryProposals("c1"),
+    );
+    expect(loadedProposals).toHaveLength(1);
+    expect(loadedProposals?.[0]?.id).toBe(proposal1.id);
   });
 });

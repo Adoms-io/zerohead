@@ -1,4 +1,5 @@
 import {
+  useInfiniteQuery,
   useMutation,
   useQuery,
   useQueryClient,
@@ -16,6 +17,17 @@ import type {
   CompaniesUpdateParams,
   CompanyId,
   DeviceId,
+  MemoryApproveParams,
+  MemoryChangeDiffResult,
+  MemoryChangesResult,
+  MemoryDeleteParams,
+  MemoryPage,
+  MemoryPageInfo,
+  MemoryProposal,
+  MemoryRejectParams,
+  MemorySearchHit,
+  MemoryUndoParams,
+  MemoryWriteParams,
   Project,
   ProjectId,
   ProjectsCreateParams,
@@ -450,5 +462,238 @@ export function useActivity(companyId: CompanyId | null, limit = 50) {
         : undefined;
     },
     enabled: connected && Boolean(companyId),
+  });
+}
+
+// Memory
+
+export function useMemoryPages(companyId: CompanyId | null, folder?: string) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<MemoryPageInfo[]>({
+    queryKey: companyId
+      ? queryKeys.memoryPages(companyId, folder)
+      : ["memory-pages", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("memory.list", {
+          company_id: companyId!,
+          ...(folder ? { folder } : {}),
+        })
+      ).pages,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useMemoryPage(companyId: CompanyId | null, path: string | null) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<MemoryPage>({
+    queryKey:
+      companyId && path
+        ? queryKeys.memoryPage(companyId, path)
+        : ["memory-page", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("memory.read", {
+          company_id: companyId!,
+          path: path!,
+        })
+      ).page,
+    enabled: connected && Boolean(companyId) && Boolean(path),
+  });
+}
+
+export function useMemorySearch(
+  companyId: CompanyId | null,
+  query: string,
+  limit = 50,
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  const trimmed = query.trim();
+  return useQuery<MemorySearchHit[]>({
+    queryKey:
+      companyId && trimmed
+        ? queryKeys.memorySearch(companyId, trimmed)
+        : ["memory-search", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("memory.search", {
+          company_id: companyId!,
+          query: trimmed,
+          limit,
+        })
+      ).hits,
+    enabled: connected && Boolean(companyId) && trimmed.length > 0,
+  });
+}
+
+export function useMemoryChanges(companyId: CompanyId | null, limit = 50) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useInfiniteQuery<MemoryChangesResult>({
+    queryKey: companyId
+      ? queryKeys.memoryChanges(companyId, limit)
+      : ["memory-changes", "none"],
+    initialPageParam: undefined as string | undefined,
+    queryFn: async ({ pageParam }) =>
+      client.rpc("memory.changes", {
+        company_id: companyId!,
+        limit,
+        ...(typeof pageParam === "string" ? { before: pageParam } : {}),
+      }),
+    getNextPageParam: (lastPage) => lastPage.next_before ?? undefined,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useMemoryChangeDiff(
+  companyId: CompanyId | null,
+  changeId: string | null,
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<MemoryChangeDiffResult>({
+    queryKey:
+      companyId && changeId
+        ? queryKeys.memoryChangeDiff(companyId, changeId)
+        : ["memory-change-diff", "none"],
+    queryFn: async () =>
+      client.rpc("memory.change_diff", {
+        company_id: companyId!,
+        change_id: changeId!,
+      }),
+    enabled: connected && Boolean(companyId) && Boolean(changeId),
+  });
+}
+
+export function useMemoryProposals(companyId: CompanyId | null) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<MemoryProposal[]>({
+    queryKey: companyId
+      ? queryKeys.memoryProposals(companyId)
+      : ["memory-proposals", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("memory.proposals", {
+          company_id: companyId!,
+        })
+      ).proposals,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useWriteMemoryPage() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: MemoryWriteParams) =>
+      (await client.rpc("memory.write", params)).change,
+    onSuccess: (_change, params) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPagesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPage(params.company_id, params.path),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryChangesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memorySearchAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useDeleteMemoryPage() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: MemoryDeleteParams) =>
+      (await client.rpc("memory.delete", params)).change,
+    onSuccess: (_change, params) => {
+      queryClient.removeQueries({
+        queryKey: queryKeys.memoryPage(params.company_id, params.path),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPagesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryChangesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memorySearchAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useUndoMemoryChange() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: MemoryUndoParams) =>
+      (await client.rpc("memory.undo", params)).change,
+    onSuccess: (_change, params) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPagesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPageAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryChangesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memorySearchAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useApproveMemoryProposal() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: MemoryApproveParams) =>
+      (await client.rpc("memory.approve", params)).change,
+    onSuccess: (_change, params) => {
+      const proposalsKey = queryKeys.memoryProposals(params.company_id);
+      queryClient.setQueryData<MemoryProposal[]>(proposalsKey, (prev) =>
+        prev ? prev.filter((p) => p.id !== params.proposal_id) : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: proposalsKey });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPagesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPageAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryChangesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memorySearchAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useRejectMemoryProposal() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: MemoryRejectParams) =>
+      client.rpc("memory.reject", params),
+    onSuccess: (_res, params) => {
+      const proposalsKey = queryKeys.memoryProposals(params.company_id);
+      queryClient.setQueryData<MemoryProposal[]>(proposalsKey, (prev) =>
+        prev ? prev.filter((p) => p.id !== params.proposal_id) : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: proposalsKey });
+    },
   });
 }

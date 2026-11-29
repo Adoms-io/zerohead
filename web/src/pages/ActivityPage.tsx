@@ -23,6 +23,7 @@ import {
   formatRelativeTime,
   formatTimestamp,
 } from "../lib/format";
+import { memoryPageHref } from "../lib/memory";
 
 function formatDetails(details: Activity["details"]): string | null {
   if (!details || typeof details !== "object" || Array.isArray(details)) {
@@ -110,6 +111,26 @@ export function ActivityPage() {
           className="font-medium text-[var(--accent-text)] hover:underline"
         >
           {project ? project.name : `Project ${entry.entity_id.slice(0, 8)}`}
+        </Link>
+      );
+    }
+    if (entry.entity_type === "memory") {
+      if (entry.entity_id.includes("/") && entry.action !== "memory.deleted") {
+        return (
+          <Link
+            to={memoryPageHref(entry.entity_id)}
+            className="font-mono text-xs font-medium text-[var(--accent-text)] hover:underline"
+          >
+            {entry.entity_id}
+          </Link>
+        );
+      }
+      return (
+        <Link
+          to="/memory/changes"
+          className="font-mono text-xs font-medium text-[var(--accent-text)] hover:underline"
+        >
+          {entry.entity_id}
         </Link>
       );
     }
