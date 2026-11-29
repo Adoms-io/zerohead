@@ -55,7 +55,13 @@ async fn no_proxy_child() {
             report["http_proxy"], "http://proxy.invalid:3128",
             "{kind:?}"
         );
-        let expected = "corp.example,10.0.0.0/8,localhost,intranet.example,127.0.0.1,::1";
+        // On Windows a variable's name ignores case, so `NO_PROXY` and `no_proxy` are one
+        // variable and the server sees only the value set last. Elsewhere the two are merged.
+        let expected = if cfg!(windows) {
+            "corp.example,localhost,intranet.example,127.0.0.1,::1"
+        } else {
+            "corp.example,10.0.0.0/8,localhost,intranet.example,127.0.0.1,::1"
+        };
         assert_eq!(report["no_proxy"], expected, "{kind:?}");
         assert_eq!(report["no_proxy_lower"], expected, "{kind:?}");
     }
