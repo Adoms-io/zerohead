@@ -69,6 +69,45 @@ describe("Accounts, Device-Code Flow, Computers, Devices & Plan Limits", () => {
     expect(tokenEndpoint.status).toBe(404);
   });
 
+  it("lets a browser sign up or sign in only from the service's own origin (PROTOCOL.md §3.1)", async () => {
+    const password = "SuperSecretPassword123!";
+    const attempt = (route: "sign-up" | "sign-in", email: string, headers: Record<string, string>) =>
+      apiFetch(`/api/auth/${route}/email`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body: JSON.stringify({ email, password, name: "Browser" }),
+      });
+    const refusal = async (response: Response) => {
+      expect(response.status).toBe(403);
+      return ((await response.json()) as { code: string }).code;
+    };
+    // What every browser adds to a request made by a page.
+    const browser = { "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin" };
+    const email = `browser-${crypto.randomUUID()}@example.com`;
+
+    expect(await refusal(await attempt("sign-up", email, browser))).toBe("MISSING_OR_NULL_ORIGIN");
+    expect(
+      await refusal(await attempt("sign-up", email, { ...browser, Origin: "https://evil.example" })),
+    ).toBe("INVALID_ORIGIN");
+    // An Origin alone is enough to be checked, and a Referer stands in for a missing Origin.
+    expect(await refusal(await attempt("sign-up", email, { Origin: "https://evil.example" }))).toBe(
+      "INVALID_ORIGIN",
+    );
+    expect(
+      await refusal(await attempt("sign-up", email, { Referer: "https://evil.example/page" })),
+    ).toBe("INVALID_ORIGIN");
+    // None of the refused attempts created the account.
+    expect((await attempt("sign-up", email, { ...browser, Origin: "https://connect.test" })).status).toBe(200);
+
+    expect(await refusal(await attempt("sign-in", email, browser))).toBe("MISSING_OR_NULL_ORIGIN");
+    expect(
+      await refusal(await attempt("sign-in", email, { ...browser, Origin: "https://evil.example" })),
+    ).toBe("INVALID_ORIGIN");
+    expect((await attempt("sign-in", email, { ...browser, Origin: "https://connect.test" })).status).toBe(200);
+    // A client that sends none of these headers, such as the computer, is not checked.
+    expect((await attempt("sign-in", email, {})).status).toBe(200);
+  });
+
   it("resists GET state-changes and cross-origin CSRF, and completes the full RFC 8628 device-code flow", async () => {
     const owner = await signUpUser(`device-flow-${crypto.randomUUID()}@example.com`);
 
