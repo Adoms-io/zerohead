@@ -1,3 +1,6 @@
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import { chromium, expect, test, type Browser, type Page } from "@playwright/test";
 import {
   FAKE_AGENT_BIN,
@@ -88,6 +91,26 @@ async function setCompanyBudgetLimit(page: Page, dollars: string) {
   await sheet.getByLabel("Monthly limit (dollars)").fill(dollars);
   await sheet.getByRole("button", { name: "Save budget" }).click();
   await expect(sheet).toBeHidden();
+}
+
+function runCompanySql(homeDir: string, sql: string): void {
+  const companiesDir = path.join(homeDir, "companies");
+  const companyDirs = fs.readdirSync(companiesDir);
+  if (companyDirs.length !== 1 || !companyDirs[0]) {
+    throw new Error(`Expected exactly 1 company dir under ${companiesDir}, got ${companyDirs.length}`);
+  }
+  const dbPath = path.join(companiesDir, companyDirs[0], "company.sqlite");
+  execFileSync(
+    process.execPath,
+    [
+      "--no-warnings",
+      "-e",
+      `const { DatabaseSync } = require("node:sqlite"); const db = new DatabaseSync(process.argv[1]); db.exec("PRAGMA busy_timeout = 10000;"); db.exec(process.argv[2]); db.close();`,
+      dbPath,
+      sql,
+    ],
+    { stdio: "inherit" },
+  );
 }
 
 async function runCount(page: Page, vp: Viewport): Promise<number> {
@@ -194,8 +217,8 @@ for (const vp of VIEWPORTS) {
       await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
       const heldList = page.getByRole("list", { name: "Why this agent is not running" });
       await expect(heldList).toBeVisible({ timeout: 20_000 });
-      await expect(heldList).toContainText("Held by a monthly budget");
-      await expect(heldList).toContainText(/ends when the month rolls over \(\d{4}-\d\d-01 00:00 UTC\) or when you raise or remove the budget/);
+      await expect(heldList).toContainText("Held by the company monthly budget");
+      await expect(heldList).toContainText(/ends when the month rolls over \(\d{4}-\d\d-01 00:00 UTC\) or when you raise or remove the company monthly budget/);
       await assertScreenLayout(page, `${vp.name}-agent-held`, vp);
       await saveScreenshot(page, `${vp.name}-agent-held-light.png`);
 
@@ -206,18 +229,21 @@ for (const vp of VIEWPORTS) {
       // Its own page says it too.
       await page.getByRole("link", { name: /Ada/ }).first().click();
       await expect(page.getByRole("heading", { name: "Ada", exact: true })).toBeVisible();
-      await expect(page.getByRole("list", { name: "Why this agent is not running" })).toContainText("Held by a monthly budget");
+      await expect(page.getByRole("list", { name: "Why this agent is not running" })).toContainText("Held by the company monthly budget");
       await assertScreenLayout(page, `${vp.name}-agent-detail-held`, vp);
       await saveScreenshot(page, `${vp.name}-agent-detail-held-light.png`);
 
-      // The block is an incident on the spending screen, and no second run exists.
+      // The block is an incident on the spending screen (from budgets.incidents), with amounts,
+      // and no second run exists.
       await openSpending(page, vp);
       const incidents = page.getByRole("region", { name: "Budget incidents" });
       await expect(incidents).toContainText("Run blocked by the budget", { timeout: 15_000 });
       await expect(incidents).toContainText("Company budget");
+      await expect(incidents).toContainText("$0.30 of $0.60 limit ($0.50 held back per run)");
       expect(await runCount(page, vp)).toBe(1);
 
       // 6. A tighter budget: the warning point, then the limit itself, said in words.
+      // Lowering to $0.30 with hard stop on records and announces the stop incident immediately.
       await openSpending(page, vp);
       await setCompanyBudgetLimit(page, "0.35");
       await expect(page.getByText("Warning point reached · 85%")).toBeVisible();
@@ -226,6 +252,8 @@ for (const vp of VIEWPORTS) {
       await saveScreenshot(page, `${vp.name}-spending-warning-light.png`);
       await setCompanyBudgetLimit(page, "0.30");
       await expect(page.getByText("Over the limit · 100%")).toBeVisible();
+      await expect(incidents).toContainText("Limit reached: runs stopped", { timeout: 15_000 });
+      await expect(incidents).toContainText("$0.30 of $0.30 limit");
       await assertScreenLayout(page, `${vp.name}-spending-over`, vp);
       await saveScreenshot(page, `${vp.name}-spending-over-light.png`);
       await saveDarkScreenshot(page, `${vp.name}-spending-over-dark.png`);
@@ -442,15 +470,21 @@ for (const vp of VIEWPORTS) {
       await assertScreenLayout(page, `${vp.name}-usage`, vp);
       await saveScreenshot(page, `${vp.name}-usage-light.png`);
 
-      // A full window: agents of that type are held until the reset time.
+      // A full window: agents of that type are held until the reset time, and "Clear this limit"
+      // is available behind a confirmation for when the reported reset time was wrong.
       exhaust = true;
       await page.reload();
       const full = page.getByRole("region", { name: "Claude Code" });
       await expect(full).toContainText("100% used", { timeout: 15_000 });
       await expect(full).toContainText(/Agents of this type are held until it resets at/);
       await expect(full).toContainText("held");
+      await expect(full.getByRole("button", { name: "Clear this limit" })).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-usage-exhausted`, vp);
       await saveScreenshot(page, `${vp.name}-usage-exhausted-light.png`);
+      await full.getByRole("button", { name: "Clear this limit" }).click();
+      await expect(full.getByRole("button", { name: "Confirm clear" })).toBeVisible();
+      await assertScreenLayout(page, `${vp.name}-usage-clear-confirm`, vp);
+      await full.getByRole("button", { name: "Cancel" }).click();
       exhaust = false;
 
       // Notifications on this device: a plain state, and no push service is ever contacted.
@@ -488,6 +522,127 @@ for (const vp of VIEWPORTS) {
     } finally {
       await context.close();
       await browser.close();
+      if (server) {
+        await server.stop();
+        server.cleanup();
+      }
+    }
+  });
+
+  test(`a run without reported usage shows an estimate on the run and against the budget, and a spend-recording fault stops runs until acknowledged, at ${vp.name} (${vp.width}x${vp.height})`, async ({
+    browser,
+  }) => {
+    ensureScreenshotDirs();
+    let server: RunningServer | null = null;
+    const context = await browser.newContext({
+      viewport: { width: vp.width, height: vp.height },
+      colorScheme: "light",
+      serviceWorkers: "allow",
+    });
+    const page = await context.newPage();
+    const watch = watchPage(page);
+    const todayUtc = new Date().toISOString().slice(0, 10);
+
+    try {
+      // `no_turn` exits cleanly without reporting usage, so the server charges the reservation
+      // as an estimate (`costs.estimate = 1`, `runs.estimated_cost_e7 = 5_000_000`).
+      server = await startZeroheadServer({ fakeScenario: "no_turn" });
+      watch.setAllowedHost(new URL(server.baseUrl).host);
+
+      await pairAndCreateCompany(page, server, "Estimate Co");
+      await createProjectAndAgent(page, vp, server);
+
+      // Set a $2.00 company budget (with the default $0.50 held back per run).
+      await openSpending(page, vp);
+      await page.getByRole("button", { name: "Set a budget" }).first().click();
+      const dialog = page.getByRole("dialog");
+      await dialog.getByLabel("Monthly limit (dollars)").fill("2");
+      await dialog.getByRole("button", { name: "Set budget" }).click();
+      await expect(dialog).toBeHidden();
+
+      // 1. Run without reported usage: estimate shows on the run detail page.
+      await createTaskForAda(page, vp, "Unreported usage task");
+      await navFor(page, vp).getByRole("link", { name: "Runs" }).click();
+      await expect(page.getByText("Succeeded").first()).toBeVisible({ timeout: 30_000 });
+      await page.locator('main a[href^="/runs/"]').first().click();
+      await expect(page.getByRole("heading", { name: "Live log", exact: true })).toBeVisible();
+      const costItem = page.locator("dl div").filter({ hasText: /^Cost/ });
+      await expect(costItem).toContainText("$0.50 (estimate)");
+      await expect(costItem).toContainText("Run ended without reporting usage.");
+      await assertScreenLayout(page, `${vp.name}-run-estimate`, vp);
+      await saveScreenshot(page, `${vp.name}-run-estimate-light.png`);
+
+      // 2. Spending screen: estimate shown separately from priced spend, explained, and counted
+      // against the budget bar ($0.50 of $2.00 = 25%).
+      await openSpending(page, vp);
+      await expect(page.getByTestId("estimates-notice")).toContainText(
+        /runs that ended without reporting usage/i,
+      );
+      await expect(page.getByTestId("company-spent")).toContainText("$0.00");
+      await expect(page.getByTestId("company-estimated")).toContainText("+ $0.50 estimated");
+      const bar = page.getByRole("progressbar", { name: /Company budget: \$0\.50 of \$2\.00/ });
+      await expect(bar).toBeVisible();
+      await expect(bar).toHaveAttribute("aria-valuenow", "25");
+      await assertScreenLayout(page, `${vp.name}-spending-estimate`, vp);
+      await saveScreenshot(page, `${vp.name}-spending-estimate-light.png`);
+      await saveDarkScreenshot(page, `${vp.name}-spending-estimate-dark.png`);
+
+      // 3. Costs screen: estimated spend appears in its own total and column.
+      await page.getByRole("navigation", { name: "Spending sections" }).getByRole("link", { name: "Costs" }).click();
+      await expect(page.getByRole("heading", { name: "Costs", exact: true })).toBeVisible();
+      await expect(page.getByTestId("costs-estimated-total")).toContainText("$0.50");
+      await expect(page.getByRole("table", { name: "By agent" }).getByRole("row", { name: /Ada/ })).toContainText("$0.50");
+      await expect(page.getByRole("table", { name: "By day (UTC)" })).toContainText(todayUtc);
+      await assertScreenLayout(page, `${vp.name}-costs-estimate`, vp);
+      await saveScreenshot(page, `${vp.name}-costs-estimate-light.png`);
+
+      // 4. Spend-recording fault: block writes to `costs` so the next run raises a real fault.
+      runCompanySql(
+        server.homeDir,
+        `CREATE TRIGGER e2e_block_costs BEFORE INSERT ON costs BEGIN SELECT RAISE(ABORT, 'disk full'); END;`,
+      );
+      await createTaskForAda(page, vp, "Faulting spend task");
+      await openSpending(page, vp);
+      const faultBanner = page.getByTestId("spend-fault-banner");
+      await expect(faultBanner).toBeVisible({ timeout: 30_000 });
+      await expect(faultBanner).toContainText("Spend could not be recorded");
+      await expect(faultBanner).toContainText("Missing spend is not reconstructed.");
+      await expect(faultBanner.getByRole("link", { name: "Open run" })).toBeVisible();
+      await assertScreenLayout(page, `${vp.name}-spending-fault`, vp);
+      await saveScreenshot(page, `${vp.name}-spending-fault-light.png`);
+      await saveDarkScreenshot(page, `${vp.name}-spending-fault-dark.png`);
+
+      // Held agent names the spend-recording fault (never mislabelled as a monthly budget),
+      // and "Run now" refuses with the fault reason.
+      await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
+      const heldList = page.getByRole("list", { name: "Why this agent is not running" });
+      await expect(heldList).toBeVisible({ timeout: 15_000 });
+      await expect(heldList).toContainText("Held: spend could not be recorded for this company.");
+      await expect(heldList).not.toContainText("monthly budget");
+      await page.getByRole("button", { name: "Run Ada now" }).click();
+      await expect(page.getByRole("alert")).toContainText(/Spend could not be recorded/i);
+      await assertScreenLayout(page, `${vp.name}-agent-fault`, vp);
+      await saveScreenshot(page, `${vp.name}-agent-fault-light.png`);
+
+      // 5. Acknowledge behind confirmation: drop the trigger, acknowledge, and the fault clears.
+      runCompanySql(server.homeDir, `DROP TRIGGER e2e_block_costs;`);
+      await openSpending(page, vp);
+      await expect(faultBanner).toBeVisible();
+      await faultBanner.getByRole("button", { name: "Acknowledge" }).click();
+      await expect(faultBanner.getByRole("button", { name: "Confirm acknowledge" })).toBeVisible();
+      await assertScreenLayout(page, `${vp.name}-spending-fault-confirm`, vp);
+      await faultBanner.getByRole("button", { name: "Confirm acknowledge" }).click();
+      await expect(faultBanner).toBeHidden({ timeout: 15_000 });
+
+      await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
+      await expect(page.getByRole("heading", { name: "Agents", exact: true })).toBeVisible();
+      await expect(page.getByRole("list", { name: "Why this agent is not running" })).toBeHidden({
+        timeout: 15_000,
+      });
+
+      watch.assertClean();
+    } finally {
+      await context.close();
       if (server) {
         await server.stop();
         server.cleanup();

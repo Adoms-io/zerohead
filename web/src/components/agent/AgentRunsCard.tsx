@@ -45,6 +45,8 @@ export function AgentRunsCard({
           {runs.map((run) => {
             const task = run.task_id ? tasksById.get(run.task_id) : null;
             const cost = formatCostE7(run.cost_e7);
+            const estimatedCost =
+              cost === null ? formatCostE7(run.estimated_cost_e7) : null;
             const tokens = formatTokens(run.input_tokens, run.output_tokens);
             return (
               <li key={run.id}>
@@ -68,7 +70,11 @@ export function AgentRunsCard({
                   <div className="mt-1 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[var(--text-muted)] tabular-nums">
                     <span>{formatDuration(run.started_at, run.finished_at, now)}</span>
                     {tokens ? <span>{tokens}</span> : null}
-                    {cost ? <span>{cost}</span> : null}
+                    {cost ? (
+                      <span>{cost}</span>
+                    ) : estimatedCost ? (
+                      <span>{estimatedCost} (estimate)</span>
+                    ) : null}
                   </div>
                 </Link>
               </li>

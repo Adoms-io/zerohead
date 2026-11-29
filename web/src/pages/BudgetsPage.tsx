@@ -428,7 +428,7 @@ export function BudgetsPage() {
                     </p>
                   )}
                   {spendingHolds.length > 0 ? (
-                    <HoldNotice holds={spendingHolds} compact />
+                    <HoldNotice holds={spendingHolds} compact omitLinkTo="/budgets" />
                   ) : null}
                 </li>
               );

@@ -23,9 +23,11 @@ function HoldIcon({ tone }: { tone: HoldTone }) {
 export function HoldNotice({
   holds,
   compact = false,
+  omitLinkTo,
 }: {
   holds: HoldNoticeItem[];
   compact?: boolean;
+  omitLinkTo?: string;
 }) {
   if (holds.length === 0) return null;
   return (
@@ -44,7 +46,7 @@ export function HoldNotice({
             <span className="break-words">{hold.title}</span>
           </p>
           <p className="mt-1 break-words text-[var(--text-secondary)]">{hold.ends}</p>
-          {hold.to && hold.toLabel ? (
+          {hold.to && hold.toLabel && hold.to !== omitLinkTo ? (
             <Link
               to={hold.to}
               className="mt-1 inline-flex min-h-11 items-center font-medium text-[var(--accent-text)] underline underline-offset-2 sm:min-h-0"

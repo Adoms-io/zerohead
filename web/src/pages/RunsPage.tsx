@@ -174,6 +174,8 @@ export function RunsPage() {
             const task = run.task_id ? tasksById.get(run.task_id) : null;
             const tokens = formatTokens(run.input_tokens, run.output_tokens);
             const cost = formatCostE7(run.cost_e7);
+            const estimatedCost =
+              cost === null ? formatCostE7(run.estimated_cost_e7) : null;
 
             return (
               <Link
@@ -216,6 +218,10 @@ export function RunsPage() {
                   {cost ? (
                     <span className="font-medium text-[var(--text-secondary)]">
                       {cost}
+                    </span>
+                  ) : estimatedCost ? (
+                    <span className="font-medium text-[var(--text-secondary)]">
+                      {estimatedCost} (estimate)
                     </span>
                   ) : null}
                   <span>{formatRelativeTime(run.started_at ?? run.created_at)}</span>

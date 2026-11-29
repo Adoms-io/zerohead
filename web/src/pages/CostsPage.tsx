@@ -55,11 +55,13 @@ function CostTable({
   firstColumn,
   rows,
   label,
+  nowrapFirst = false,
 }: {
   caption: string;
   firstColumn: string;
   rows: Array<{ key: string; row: CostSummaryRow }>;
   label: (row: CostSummaryRow) => string;
+  nowrapFirst?: boolean;
 }) {
   return (
     <section aria-label={caption} className="space-y-2">
@@ -69,16 +71,16 @@ function CostTable({
           <caption className="sr-only">{caption}</caption>
           <thead className="bg-[var(--surface-subtle)] text-xs text-[var(--text-secondary)]">
             <tr>
-              <th scope="col" className="w-[27%] px-2.5 py-2 font-semibold sm:px-3">
+              <th scope="col" className="w-[35%] px-2.5 py-2 font-semibold sm:w-[34%] sm:px-3">
                 {firstColumn}
               </th>
-              <th scope="col" className="w-[23%] px-1.5 py-2 text-right font-semibold sm:px-2">
+              <th scope="col" className="w-[20%] px-1.5 py-2 text-right font-semibold sm:px-2">
                 Priced
               </th>
-              <th scope="col" className="w-[22%] px-1.5 py-2 text-right font-semibold sm:px-2">
+              <th scope="col" className="w-[20%] px-1.5 py-2 text-right font-semibold sm:px-2">
                 Estimated
               </th>
-              <th scope="col" className="w-[28%] px-2.5 py-2 text-right font-semibold sm:px-3">
+              <th scope="col" className="w-[25%] px-2.5 py-2 text-right font-semibold sm:w-[26%] sm:px-3">
                 No price reported
               </th>
             </tr>
@@ -88,7 +90,9 @@ function CostTable({
               <tr key={key}>
                 <th
                   scope="row"
-                  className="px-2.5 py-2.5 align-top font-medium break-words text-[var(--text)] sm:px-3"
+                  className={`px-2.5 py-2.5 align-top font-medium text-[var(--text)] sm:px-3 ${
+                    nowrapFirst ? "whitespace-nowrap tabular-nums" : "break-words"
+                  }`}
                 >
                   {label(row)}
                 </th>
@@ -188,7 +192,7 @@ export function CostsPage() {
                   className="mt-0.5 text-2xl font-semibold tracking-tight text-[var(--text)] tabular-nums"
                 >
                   {noPricedUsage ? (
-                    <span className="text-base font-medium text-[var(--text-muted)]">
+                    <span className="inline-block text-base leading-8 font-medium text-[var(--text-muted)]">
                       no priced usage
                     </span>
                   ) : (
@@ -239,6 +243,7 @@ export function CostsPage() {
           <CostTable
             caption="By day (UTC)"
             firstColumn="Day"
+            nowrapFirst
             rows={[...(byDay.data ?? [])]
               .sort((a, b) => (b.day ?? "").localeCompare(a.day ?? ""))
               .map((row) => ({ key: row.day ?? "none", row }))}
