@@ -647,6 +647,9 @@ pub struct MemoryWriteParams {
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Expected current revision of the page, or `"absent"` when creating a new page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -656,6 +659,16 @@ pub struct MemoryDeleteParams {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Expected current revision of the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemoryWriteResult {
+    pub change: MemoryChange,
+    pub revision: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -690,6 +703,9 @@ pub struct MemoryChangesParams {
     /// Return changes strictly older than this change ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
+    /// Return only changes that touched this page path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -825,7 +841,7 @@ pub struct Methods {
     #[ts(rename = "memory.read")]
     pub memory_read: MethodDef<MemoryReadParams, MemoryPageResult>,
     #[ts(rename = "memory.write")]
-    pub memory_write: MethodDef<MemoryWriteParams, MemoryChangeResult>,
+    pub memory_write: MethodDef<MemoryWriteParams, MemoryWriteResult>,
     #[ts(rename = "memory.delete")]
     pub memory_delete: MethodDef<MemoryDeleteParams, MemoryChangeResult>,
     #[ts(rename = "memory.search")]

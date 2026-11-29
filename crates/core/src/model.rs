@@ -315,6 +315,11 @@ pub struct MemoryPage {
     pub path: String,
     pub title: String,
     pub content: String,
+    pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_by: Option<MemoryAuthor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -322,6 +327,10 @@ pub struct MemoryPage {
 pub struct MemoryPageInfo {
     pub path: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_by: Option<MemoryAuthor>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -352,12 +361,19 @@ pub struct MemoryChange {
     pub changed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct MemorySnippetPart {
+    pub text: String,
+    pub matched: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct MemorySearchHit {
     pub path: String,
     pub title: String,
-    pub snippet: String,
+    pub snippet: Vec<MemorySnippetPart>,
     pub score: f64,
 }
 
@@ -370,6 +386,14 @@ pub struct MemoryProposal {
     pub author: MemoryAuthor,
     pub message: String,
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum MemoryProposalResolution {
+    Approved,
+    Rejected,
 }
 
 #[cfg(test)]

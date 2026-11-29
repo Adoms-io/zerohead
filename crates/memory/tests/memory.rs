@@ -827,3 +827,416 @@ fn open_with_missing_git_returns_git_unavailable() {
     };
     assert!(matches!(err, MemoryError::GitUnavailable), "{err:?}");
 }
+
+fn owner() -> Author {
+    Author {
+        name: "user".into(),
+        id: "user".into(),
+    }
+}
+
+#[test]
+fn base_revision_guards_writes_and_deletes() {
+    let (_d, r) = setup();
+
+    // Missing page with a non-absent base_revision is conflict.
+    assert!(matches!(
+        r.write_checked(
+            "decisions/rev.md",
+            "# Rev\nfirst",
+            &owner(),
+            "bad base",
+            Some("0000000000000000"),
+        ),
+        Err(MemoryError::RevisionConflict)
+    ));
+    assert!(matches!(
+        r.read("decisions/rev.md"),
+        Err(MemoryError::NotFound(_))
+    ));
+
+    // "absent" creates a new page and returns its revision.
+    let created = r
+        .write_checked(
+            "decisions/rev.md",
+            "# Rev\nfirst",
+            &owner(),
+            "create",
+            Some(zerohead_memory::REVISION_ABSENT),
+        )
+        .unwrap();
+    assert!(created.change.changed);
+    let page1 = r.read("decisions/rev.md").unwrap();
+    assert_eq!(created.revision, page1.revision);
+    assert!(!page1.revision.is_empty());
+
+    // "absent" on an existing page is conflict and changes nothing.
+    assert!(matches!(
+        r.write_checked(
+            "decisions/rev.md",
+            "# Rev\noverwrite attempt",
+            &owner(),
+            "dup create",
+            Some(zerohead_memory::REVISION_ABSENT),
+        ),
+        Err(MemoryError::RevisionConflict)
+    ));
+    assert_eq!(r.read("decisions/rev.md").unwrap().content, "# Rev\nfirst");
+
+    // Correct base_revision updates the page and produces a new revision.
+    let updated = r
+        .write_checked(
+            "decisions/rev.md",
+            "# Rev\nsecond",
+            &ada(),
+            "update",
+            Some(&page1.revision),
+        )
+        .unwrap();
+    assert!(updated.change.changed);
+    assert_ne!(updated.revision, page1.revision);
+    let page2 = r.read("decisions/rev.md").unwrap();
+    assert_eq!(page2.revision, updated.revision);
+    assert_eq!(page2.content, "# Rev\nsecond");
+
+    // Stale base_revision fails with conflict and changes nothing.
+    assert!(matches!(
+        r.write_checked(
+            "decisions/rev.md",
+            "# Rev\nstale write",
+            &owner(),
+            "stale",
+            Some(&page1.revision),
+        ),
+        Err(MemoryError::RevisionConflict)
+    ));
+    assert_eq!(r.read("decisions/rev.md").unwrap().content, "# Rev\nsecond");
+
+    // Delete with stale base_revision is conflict and leaves page intact.
+    assert!(matches!(
+        r.delete_checked(
+            "decisions/rev.md",
+            &owner(),
+            "stale delete",
+            Some(&page1.revision),
+        ),
+        Err(MemoryError::RevisionConflict)
+    ));
+    assert!(r.read("decisions/rev.md").is_ok());
+
+    // Calls without base_revision still work unconditionally.
+    let forced = r
+        .write(
+            "decisions/rev.md",
+            "# Rev\nthird",
+            &owner(),
+            "unconditional",
+        )
+        .unwrap();
+    assert!(forced.changed);
+    let page3 = r.read("decisions/rev.md").unwrap();
+    assert_eq!(page3.content, "# Rev\nthird");
+
+    // Delete with current revision succeeds.
+    let del = r
+        .delete_checked(
+            "decisions/rev.md",
+            &owner(),
+            "delete",
+            Some(&page3.revision),
+        )
+        .unwrap();
+    assert!(del.changed);
+    assert!(matches!(
+        r.read("decisions/rev.md"),
+        Err(MemoryError::NotFound(_))
+    ));
+
+    // Delete on missing page with a non-absent base_revision is conflict.
+    assert!(matches!(
+        r.delete_checked(
+            "decisions/rev.md",
+            &owner(),
+            "delete again",
+            Some(&page3.revision),
+        ),
+        Err(MemoryError::RevisionConflict)
+    ));
+}
+
+#[test]
+fn racing_writers_with_same_base_have_exactly_one_winner() {
+    use std::sync::{Arc, Barrier};
+
+    let (_d, r) = setup();
+    let repo = Arc::new(r);
+    let mut rev = repo
+        .write_checked(
+            "knowledge/race.md",
+            "# Race\nround 0",
+            &owner(),
+            "init",
+            Some(zerohead_memory::REVISION_ABSENT),
+        )
+        .unwrap()
+        .revision;
+
+    for round in 1..=20 {
+        let barrier = Arc::new(Barrier::new(2));
+        let r1 = Arc::clone(&repo);
+        let r2 = Arc::clone(&repo);
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+        let base1 = rev.clone();
+        let base2 = rev.clone();
+
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            r1.write_checked(
+                "knowledge/race.md",
+                &format!("# Race\nwriter-1 round {round}"),
+                &owner(),
+                &format!("w1-{round}"),
+                Some(&base1),
+            )
+        });
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            r2.write_checked(
+                "knowledge/race.md",
+                &format!("# Race\nwriter-2 round {round}"),
+                &ada(),
+                &format!("w2-{round}"),
+                Some(&base2),
+            )
+        });
+
+        let res1 = t1.join().unwrap();
+        let res2 = t2.join().unwrap();
+        match (res1, res2) {
+            (Ok(win), Err(MemoryError::RevisionConflict))
+            | (Err(MemoryError::RevisionConflict), Ok(win)) => {
+                rev = win.revision;
+                assert_eq!(repo.read("knowledge/race.md").unwrap().revision, rev);
+            }
+            (a, b) => panic!(
+                "round {round}: expected exactly one winner and one conflict, got ({a:?}, {b:?})"
+            ),
+        }
+    }
+}
+
+#[test]
+fn last_changed_metadata_tracks_owner_agent_undo_approval_and_reindex() {
+    let (_d, r) = setup();
+
+    // 1. Owner write
+    let c1 = r
+        .write("decisions/meta.md", "# Meta\nv1\n", &owner(), "owner write")
+        .unwrap();
+    let p1 = r.read("decisions/meta.md").unwrap();
+    assert_eq!(p1.changed_at, Some(c1.changed_at));
+    assert_eq!(p1.changed_by, Some(owner()));
+    let list1 = r.list(None).unwrap();
+    assert_eq!(list1.len(), 1);
+    assert_eq!(list1[0].changed_at, Some(c1.changed_at));
+    assert_eq!(list1[0].changed_by, Some(owner()));
+
+    // 2. Agent write
+    let c2 = r
+        .write("decisions/meta.md", "# Meta\nv2\n", &ada(), "agent write")
+        .unwrap();
+    let p2 = r.read("decisions/meta.md").unwrap();
+    assert_eq!(p2.changed_at, Some(c2.changed_at));
+    assert_eq!(p2.changed_by, Some(ada()));
+    let list2 = r.list(Some("decisions")).unwrap();
+    assert_eq!(list2[0].changed_at, Some(c2.changed_at));
+    assert_eq!(list2[0].changed_by, Some(ada()));
+
+    // 3. Undo by owner
+    let c3 = r.undo(&c2.id, &owner()).unwrap();
+    let p3 = r.read("decisions/meta.md").unwrap();
+    assert_eq!(p3.content, "# Meta\nv1\n");
+    assert_eq!(p3.changed_at, Some(c3.changed_at));
+    assert_eq!(p3.changed_by, Some(owner()));
+
+    // 4. Proposal approval (commit is authored by proposer)
+    let prop = r
+        .propose(
+            "skills/approved.md",
+            "# Approved\nbody\n",
+            &ada(),
+            "propose skill",
+        )
+        .unwrap();
+    let c4 = r.approve(&prop.id, &owner()).unwrap();
+    let p4 = r.read("skills/approved.md").unwrap();
+    assert_eq!(p4.changed_at, Some(c4.changed_at));
+    assert_eq!(p4.changed_by, Some(ada()));
+
+    // 5. Full index rebuild preserves exact last-changed data for every page
+    r.reindex().unwrap();
+    let p3_re = r.read("decisions/meta.md").unwrap();
+    assert_eq!(p3_re.changed_at, Some(c3.changed_at));
+    assert_eq!(p3_re.changed_by, Some(owner()));
+    let p4_re = r.read("skills/approved.md").unwrap();
+    assert_eq!(p4_re.changed_at, Some(c4.changed_at));
+    assert_eq!(p4_re.changed_by, Some(ada()));
+    let list_re = r.list(None).unwrap();
+    assert_eq!(list_re.len(), 2);
+    assert_eq!(list_re[0].path, "decisions/meta.md");
+    assert_eq!(list_re[0].changed_by, Some(owner()));
+    assert_eq!(list_re[1].path, "skills/approved.md");
+    assert_eq!(list_re[1].changed_by, Some(ada()));
+}
+
+#[test]
+fn changes_filtered_by_path_pages_and_handles_missing_path() {
+    let (_d, r) = setup();
+    let a1 = r.write("decisions/a.md", "# A\n1", &owner(), "a1").unwrap();
+    let _b1 = r.write("knowledge/b.md", "# B\n1", &ada(), "b1").unwrap();
+    let a2 = r.write("decisions/a.md", "# A\n2", &ada(), "a2").unwrap();
+    let _b2 = r.write("knowledge/b.md", "# B\n2", &owner(), "b2").unwrap();
+    let a3 = r.write("decisions/a.md", "# A\n3", &owner(), "a3").unwrap();
+
+    // Page 1 of filtered feed (limit 2) -> a3, a2
+    let page1 = r.changes_for_path(2, None, Some("decisions/a.md")).unwrap();
+    assert_eq!(
+        page1.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        vec![a3.id.as_str(), a2.id.as_str()]
+    );
+
+    // Page 2 using before = a2.id -> a1
+    let page2 = r
+        .changes_for_path(2, Some(&a2.id), Some("decisions/a.md"))
+        .unwrap();
+    assert_eq!(
+        page2.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        vec![a1.id.as_str()]
+    );
+
+    // Page 3 using before = a1.id -> empty
+    let page3 = r
+        .changes_for_path(2, Some(&a1.id), Some("decisions/a.md"))
+        .unwrap();
+    assert!(page3.is_empty());
+
+    // Valid path with no changes -> empty
+    let none = r
+        .changes_for_path(10, None, Some("knowledge/untouched.md"))
+        .unwrap();
+    assert!(none.is_empty());
+
+    // Invalid path -> InvalidPath
+    assert!(matches!(
+        r.changes_for_path(10, None, Some("../escape.md")),
+        Err(MemoryError::InvalidPath(_))
+    ));
+}
+
+#[test]
+fn search_snippets_return_structured_parts_without_bracket_corruption() {
+    let (_d, r) = setup();
+
+    // 1. Markdown link containing search word: [word](https://example.com)
+    r.write(
+        "knowledge/link.md",
+        "Read [word](https://example.com) for details.",
+        &owner(),
+        "link",
+    )
+    .unwrap();
+    let link_hits = r.search("word", 5).unwrap();
+    assert_eq!(link_hits.len(), 1);
+    let link_text: String = link_hits[0]
+        .snippet
+        .iter()
+        .map(|p| p.text.as_str())
+        .collect();
+    assert_eq!(link_text, "Read [word](https://example.com) for details.");
+    let link_marked: Vec<&str> = link_hits[0]
+        .snippet
+        .iter()
+        .filter(|p| p.matched)
+        .map(|p| p.text.as_str())
+        .collect();
+    assert_eq!(link_marked, vec!["word"]);
+
+    // 2. Double brackets: [[wikilink]]
+    r.write(
+        "knowledge/wiki.md",
+        "See [[wikilink]] next.",
+        &owner(),
+        "wiki",
+    )
+    .unwrap();
+    let wiki_hits = r.search("wikilink", 5).unwrap();
+    assert_eq!(wiki_hits.len(), 1);
+    let wiki_text: String = wiki_hits[0]
+        .snippet
+        .iter()
+        .map(|p| p.text.as_str())
+        .collect();
+    assert_eq!(wiki_text, "See [[wikilink]] next.");
+    let wiki_marked: Vec<&str> = wiki_hits[0]
+        .snippet
+        .iter()
+        .filter(|p| p.matched)
+        .map(|p| p.text.as_str())
+        .collect();
+    assert_eq!(wiki_marked, vec!["wikilink"]);
+
+    // 3. Multi-word match
+    r.write(
+        "knowledge/multi.md",
+        "Schedule nightly encrypted snapshots daily.",
+        &owner(),
+        "multi",
+    )
+    .unwrap();
+    let multi_hits = r.search("nightly encrypted", 5).unwrap();
+    assert_eq!(multi_hits.len(), 1);
+    let multi_text: String = multi_hits[0]
+        .snippet
+        .iter()
+        .map(|p| p.text.as_str())
+        .collect();
+    assert_eq!(multi_text, "Schedule nightly encrypted snapshots daily.");
+    let multi_marked: String = multi_hits[0]
+        .snippet
+        .iter()
+        .filter(|p| p.matched)
+        .map(|p| p.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        multi_marked.contains("nightly") && multi_marked.contains("encrypted"),
+        "expected both words marked: {:?}",
+        multi_hits[0].snippet
+    );
+
+    // 4. Match at very start and very end of text
+    r.write(
+        "knowledge/edges.md",
+        "alpha middle omega",
+        &owner(),
+        "edges",
+    )
+    .unwrap();
+    let edge_hits = r.search("alpha omega", 5).unwrap();
+    assert_eq!(edge_hits.len(), 1);
+    let parts = &edge_hits[0].snippet;
+    assert_eq!(
+        parts.iter().map(|p| p.text.as_str()).collect::<String>(),
+        "alpha middle omega"
+    );
+    assert_eq!(
+        parts.first().map(|p| (p.text.as_str(), p.matched)),
+        Some(("alpha", true))
+    );
+    assert_eq!(
+        parts.last().map(|p| (p.text.as_str(), p.matched)),
+        Some(("omega", true))
+    );
+    assert!(parts.iter().all(|p| !p.text.is_empty()));
+}

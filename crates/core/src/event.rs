@@ -40,6 +40,11 @@ pub enum Event {
     MemoryChanged { change: MemoryChange },
     #[serde(rename = "memory.proposal_created")]
     MemoryProposalCreated { proposal: MemoryProposal },
+    #[serde(rename = "memory.proposal_resolved")]
+    MemoryProposalResolved {
+        proposal_id: String,
+        resolution: MemoryProposalResolution,
+    },
 }
 
 impl Event {

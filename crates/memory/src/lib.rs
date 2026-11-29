@@ -1,6 +1,9 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
     fs,
     io::Write,
     path::{Component, Path, PathBuf},
@@ -16,8 +19,22 @@ use thiserror::Error;
 const MAX_PAGE_BYTES: usize = 256 * 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PAGE_TEMP_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SNIPPET_MARKER_ID: AtomicU64 = AtomicU64::new(1);
 /// Matches the names `atomic_write_page` gives its temporary files.
 const PAGE_TEMP_EXCLUDE: &str = ".*.zerohead-*.tmp\n";
+const INDEX_VERSION: &str = "2";
+/// Base revision value meaning "this page must not exist yet".
+pub const REVISION_ABSENT: &str = "absent";
+
+/// Computes the short revision token for a page's byte content (16 lowercase hex chars of SHA-256).
+pub fn revision_for(content: &[u8]) -> String {
+    let digest = Sha256::digest(content);
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
 
 #[derive(Debug, Error)]
 pub enum MemoryError {
@@ -37,6 +54,8 @@ pub enum MemoryError {
     ProposalNotFound(String),
     #[error("undo conflicts with later changes")]
     Conflict,
+    #[error("page changed since the given base revision")]
+    RevisionConflict,
     #[error("invalid input: {0}")]
     InvalidInput(String),
     #[error("this commit cannot be undone")]
@@ -59,11 +78,16 @@ pub struct Page {
     pub path: String,
     pub title: String,
     pub content: String,
+    pub revision: String,
+    pub changed_at: Option<i64>,
+    pub changed_by: Option<Author>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PageInfo {
     pub path: String,
     pub title: String,
+    pub changed_at: Option<i64>,
+    pub changed_by: Option<Author>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -87,11 +111,21 @@ pub struct Change {
     pub paths: Vec<ChangedPath>,
     pub changed: bool,
 }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WriteResult {
+    pub change: Change,
+    pub revision: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SnippetPart {
+    pub text: String,
+    pub matched: bool,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SearchHit {
     pub path: String,
     pub title: String,
-    pub snippet: String,
+    pub snippet: Vec<SnippetPart>,
     pub score: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -204,10 +238,15 @@ impl MemoryRepo {
                 MemoryError::Io(e)
             }
         })?;
+        let revision = revision_for(content.as_bytes());
+        let (changed_at, changed_by) = self.page_meta_for(&path)?;
         Ok(Page {
             title: title_for(&path, &content),
             path,
             content,
+            revision,
+            changed_at,
+            changed_by,
         })
     }
 
@@ -231,6 +270,13 @@ impl MemoryRepo {
         for root in folders {
             collect_pages(&self.repo, &root, &mut pages)?;
         }
+        let meta = self.all_page_meta()?;
+        for page in &mut pages {
+            if let Some((changed_at, author)) = meta.get(&page.path) {
+                page.changed_at = Some(*changed_at);
+                page.changed_by = Some(author.clone());
+            }
+        }
         pages.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(pages)
     }
@@ -242,6 +288,18 @@ impl MemoryRepo {
         author: &Author,
         message: &str,
     ) -> Result<Change, MemoryError> {
+        self.write_checked(path, content, author, message, None)
+            .map(|res| res.change)
+    }
+
+    pub fn write_checked(
+        &self,
+        path: &str,
+        content: &str,
+        author: &Author,
+        message: &str,
+        base_revision: Option<&str>,
+    ) -> Result<WriteResult, MemoryError> {
         let path = validate_path(path)?;
         check_size(content)?;
         validate_author(author)?;
@@ -250,6 +308,29 @@ impl MemoryRepo {
         let full = self.repo.join(&path);
         ensure_page_parent_no_symlink(&self.repo, &path, &full)?;
         self.sync_external_locked()?;
+        if let Some(expected) = base_revision {
+            match fs::symlink_metadata(&full) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if expected != REVISION_ABSENT {
+                        return Err(MemoryError::RevisionConflict);
+                    }
+                }
+                Err(error) => return Err(error.into()),
+                Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
+                    return Err(MemoryError::InvalidPath(path));
+                }
+                Ok(_) => {
+                    if expected == REVISION_ABSENT {
+                        return Err(MemoryError::RevisionConflict);
+                    }
+                    let current = fs::read(&full)?;
+                    if revision_for(&current) != expected {
+                        return Err(MemoryError::RevisionConflict);
+                    }
+                }
+            }
+        }
+        let revision = revision_for(content.as_bytes());
         if git_output(
             &self.repo,
             &self.git_program,
@@ -260,10 +341,14 @@ impl MemoryRepo {
         .map(|o| o.stdout.as_slice() == content.as_bytes())
         .unwrap_or(false)
         {
-            return self.no_change(author, message, &path);
+            return Ok(WriteResult {
+                change: self.no_change(author, message, &path)?,
+                revision,
+            });
         }
         atomic_write_page(&self.repo, &path, content.as_bytes())?;
-        self.commit_paths(author, message, &[path])
+        let change = self.commit_paths(author, message, &[path])?;
+        Ok(WriteResult { change, revision })
     }
 
     pub fn delete(
@@ -272,21 +357,59 @@ impl MemoryRepo {
         author: &Author,
         message: &str,
     ) -> Result<Change, MemoryError> {
+        self.delete_checked(path, author, message, None)
+    }
+
+    pub fn delete_checked(
+        &self,
+        path: &str,
+        author: &Author,
+        message: &str,
+        base_revision: Option<&str>,
+    ) -> Result<Change, MemoryError> {
         let path = validate_path(path)?;
         validate_author(author)?;
         validate_message(message)?;
         let _guard = self.lock()?;
         let full = self.repo.join(&path);
         ensure_no_symlink(&self.repo, &path, &full)?;
-        if fs::symlink_metadata(&full).is_err() {
-            return Err(MemoryError::NotFound(path));
-        }
         self.sync_external_locked()?;
+        match fs::symlink_metadata(&full) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if base_revision.is_some_and(|expected| expected != REVISION_ABSENT) {
+                    return Err(MemoryError::RevisionConflict);
+                }
+                return Err(MemoryError::NotFound(path));
+            }
+            Err(error) => return Err(error.into()),
+            Ok(meta) if meta.is_dir() => return Err(MemoryError::InvalidPath(path)),
+            Ok(_) => {
+                if let Some(expected) = base_revision {
+                    if expected == REVISION_ABSENT {
+                        return Err(MemoryError::RevisionConflict);
+                    }
+                    let current = fs::read(&full)?;
+                    if revision_for(&current) != expected {
+                        return Err(MemoryError::RevisionConflict);
+                    }
+                }
+            }
+        }
         fs::remove_file(full)?;
         self.commit_paths(author, message, &[path])
     }
 
     pub fn changes(&self, limit: usize, before: Option<&str>) -> Result<Vec<Change>, MemoryError> {
+        self.changes_for_path(limit, before, None)
+    }
+
+    pub fn changes_for_path(
+        &self,
+        limit: usize,
+        before: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<Vec<Change>, MemoryError> {
+        let validated_path = path.map(validate_path).transpose()?;
         let _guard = self.lock()?;
         if let Some(id) = before {
             ensure_commit(&self.repo, &self.git_program, id)?;
@@ -301,17 +424,24 @@ impl MemoryRepo {
         }
         let mut args = vec![
             "log",
-            "--format=%H%x00%an%x00%ae%x00%at%x00%s",
+            "--format=%H%x00%an%x00%ae%x00%at%x00%s%x00%B",
             "--name-status",
             "-z",
         ];
+        if validated_path.is_some() {
+            args.push("--full-diff");
+        }
         let before_owned;
         if let Some(id) = before {
             before_owned = format!("{id}^");
             args.push(&before_owned);
         }
+        if let Some(ref p) = validated_path {
+            args.push("--");
+            args.push(p);
+        }
         let out = git_output(&self.repo, &self.git_program, &args, None)?;
-        parse_log(&self.repo, &self.git_program, &out.stdout, limit)
+        Ok(parse_log(&out.stdout, limit))
     }
 
     pub fn change_diff(&self, change_id: &str) -> Result<String, MemoryError> {
@@ -402,16 +532,42 @@ impl MemoryRepo {
             return Ok(Vec::new());
         }
         let conn = Connection::open(&self.index)?;
-        let mut stmt = conn.prepare("SELECT path,title,snippet(pages, 2, '[', ']', '…', 12), bm25(pages) FROM pages WHERE pages MATCH ?1 ORDER BY bm25(pages), path LIMIT ?2")?;
-        let rows = stmt.query_map(params![tokens, limit as i64], |r| {
-            Ok(SearchHit {
-                path: r.get(0)?,
-                title: r.get(1)?,
-                snippet: r.get(2)?,
-                score: r.get(3)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        loop {
+            let nonce = NEXT_SNIPPET_MARKER_ID.fetch_add(1, Ordering::Relaxed);
+            let open = format!("\u{001e}ZH_M_S_{nonce}\u{001f}");
+            let close = format!("\u{001e}ZH_M_E_{nonce}\u{001f}");
+            let mut stmt = conn.prepare(
+                "SELECT path, title, snippet(pages, 2, ?3, ?4, '…', 12), bm25(pages), \
+                 instr(body, ?3) + instr(body, ?4) \
+                 FROM pages WHERE pages MATCH ?1 ORDER BY bm25(pages), path LIMIT ?2",
+            )?;
+            let mut collision = false;
+            let mut hits = Vec::new();
+            let rows = stmt.query_map(params![tokens, limit as i64, open, close], |r| {
+                let path: String = r.get(0)?;
+                let title: String = r.get(1)?;
+                let raw_snippet: String = r.get(2)?;
+                let score: f64 = r.get(3)?;
+                let marker_hit: i64 = r.get(4)?;
+                Ok((path, title, raw_snippet, score, marker_hit))
+            })?;
+            for row in rows {
+                let (path, title, raw_snippet, score, marker_hit) = row?;
+                if marker_hit > 0 {
+                    collision = true;
+                    break;
+                }
+                hits.push(SearchHit {
+                    path,
+                    title,
+                    snippet: parse_snippet_parts(&raw_snippet, &open, &close),
+                    score,
+                });
+            }
+            if !collision {
+                return Ok(hits);
+            }
+        }
     }
 
     pub fn summary_for(&self, text: &str, max_chars: usize) -> Result<String, MemoryError> {
@@ -426,7 +582,10 @@ impl MemoryRepo {
         let mut output = String::new();
         for page in hits
             .into_iter()
-            .map(|h| (h.path, h.title, h.snippet))
+            .map(|h| {
+                let plain: String = h.snippet.into_iter().map(|p| p.text).collect();
+                (h.path, h.title, plain)
+            })
             .chain(recent)
         {
             if !seen.insert(page.0.clone()) {
@@ -626,19 +785,62 @@ impl MemoryRepo {
     }
     fn init_index(&self) -> Result<(), MemoryError> {
         let c = Connection::open(&self.index)?;
-        c.execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5(path,title,body, tokenize='unicode61'); CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL);")?;
-        Ok(())
+        init_index_conn(&c)
+    }
+    fn page_meta_for(&self, path: &str) -> Result<(Option<i64>, Option<Author>), MemoryError> {
+        let conn = Connection::open(&self.index)?;
+        let row: Option<(i64, String, String)> = conn
+            .query_row(
+                "SELECT changed_at, author_name, author_id FROM page_meta WHERE path = ?1",
+                [path],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((changed_at, name, id)) => (Some(changed_at), Some(Author { name, id })),
+            None => (None, None),
+        })
+    }
+    fn all_page_meta(&self) -> Result<HashMap<String, (i64, Author)>, MemoryError> {
+        let conn = Connection::open(&self.index)?;
+        let mut stmt =
+            conn.prepare("SELECT path, changed_at, author_name, author_id FROM page_meta")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                Author {
+                    name: r.get(2)?,
+                    id: r.get(3)?,
+                },
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (path, changed_at, author) = row?;
+            out.insert(path, (changed_at, author));
+        }
+        Ok(out)
     }
     fn reindex_if_stale(&self) -> Result<(), MemoryError> {
         let conn = Connection::open(&self.index)?;
-        let saved: Option<String> = conn
+        let saved_head: Option<String> = conn
             .query_row("SELECT value FROM metadata WHERE key='head'", [], |r| {
                 r.get(0)
             })
             .optional()?;
+        let saved_version: Option<String> = conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key='index_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
         drop(conn);
         let head = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])?;
-        if saved.as_deref() != Some(head.trim()) {
+        if saved_head.as_deref() != Some(head.trim())
+            || saved_version.as_deref() != Some(INDEX_VERSION)
+        {
             self.reindex_locked()?;
         }
         Ok(())
@@ -646,23 +848,140 @@ impl MemoryRepo {
     fn reindex_locked(&self) -> Result<(), MemoryError> {
         ensure_repo_root(&self.repo)?;
         let mut conn = Connection::open(&self.index)?;
-        let transaction = conn.transaction()?;
-        transaction.execute("DELETE FROM pages", [])?;
+        init_index_conn(&conn)?;
         let mut pages = Vec::new();
         for folder in ["decisions", "skills", "knowledge", "handoffs"] {
             collect_pages(&self.repo, &self.repo.join(folder), &mut pages)?;
         }
+        let live_paths: HashSet<String> = pages.iter().map(|p| p.path.clone()).collect();
+        let last_changes = self.scan_last_changes_locked(&live_paths)?;
+        let head = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])?;
+
+        let transaction = conn.transaction()?;
+        transaction.execute("DELETE FROM pages", [])?;
+        transaction.execute("DELETE FROM page_meta", [])?;
         for p in pages {
             let content = fs::read_to_string(self.repo.join(&p.path))?;
             transaction.execute(
                 "INSERT INTO pages(path,title,body) VALUES(?1,?2,?3)",
                 params![p.path, p.title, content],
             )?;
+            if let Some((changed_at, author_name, author_id)) = last_changes.get(&p.path) {
+                transaction.execute(
+                    "INSERT INTO page_meta(path,changed_at,author_name,author_id) VALUES(?1,?2,?3,?4)",
+                    params![p.path, changed_at, author_name, author_id],
+                )?;
+            }
         }
-        let head = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])?;
         transaction.execute(
             "INSERT OR REPLACE INTO metadata(key,value) VALUES('head',?1)",
             [head.trim()],
+        )?;
+        transaction.execute(
+            "INSERT OR REPLACE INTO metadata(key,value) VALUES('index_version',?1)",
+            [INDEX_VERSION],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+    fn scan_last_changes_locked(
+        &self,
+        live_paths: &HashSet<String>,
+    ) -> Result<HashMap<String, (i64, String, String)>, MemoryError> {
+        let mut found = HashMap::new();
+        if live_paths.is_empty() {
+            return Ok(found);
+        }
+        let out = git_output(
+            &self.repo,
+            &self.git_program,
+            &[
+                "log",
+                "--format=%H%x00%an%x00%ae%x00%at%x00%s%x00%B",
+                "--name-status",
+                "-z",
+            ],
+            None,
+        )?;
+        for change in parse_log(&out.stdout, usize::MAX) {
+            for touched in change.paths {
+                if live_paths.contains(&touched.path) && !found.contains_key(&touched.path) {
+                    found.insert(
+                        touched.path,
+                        (
+                            change.changed_at,
+                            change.author_name.clone(),
+                            change.author_id.clone(),
+                        ),
+                    );
+                }
+            }
+            if found.len() >= live_paths.len() {
+                break;
+            }
+        }
+        Ok(found)
+    }
+    fn apply_change_to_index_locked(
+        &self,
+        change: &Change,
+        previous_head: Option<&str>,
+    ) -> Result<(), MemoryError> {
+        let mut conn = Connection::open(&self.index)?;
+        init_index_conn(&conn)?;
+        let saved_head: Option<String> = conn
+            .query_row("SELECT value FROM metadata WHERE key='head'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let saved_version: Option<String> = conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key='index_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if saved_version.as_deref() != Some(INDEX_VERSION)
+            || previous_head.is_none()
+            || saved_head.as_deref() != previous_head
+        {
+            drop(conn);
+            return self.reindex_locked();
+        }
+        let transaction = conn.transaction()?;
+        for touched in &change.paths {
+            transaction.execute("DELETE FROM pages WHERE path = ?1", [&touched.path])?;
+            if touched.action == PathAction::Deleted || validate_path(&touched.path).is_err() {
+                transaction.execute("DELETE FROM page_meta WHERE path = ?1", [&touched.path])?;
+                continue;
+            }
+            let full = self.repo.join(&touched.path);
+            if fs::symlink_metadata(&full)
+                .map(|m| m.is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let content = fs::read_to_string(&full)?;
+                let title = title_for(&touched.path, &content);
+                transaction.execute(
+                    "INSERT INTO pages(path,title,body) VALUES(?1,?2,?3)",
+                    params![touched.path, title, content],
+                )?;
+                transaction.execute(
+                    "INSERT OR REPLACE INTO page_meta(path,changed_at,author_name,author_id) VALUES(?1,?2,?3,?4)",
+                    params![
+                        touched.path,
+                        change.changed_at,
+                        change.author_name,
+                        change.author_id
+                    ],
+                )?;
+            } else {
+                transaction.execute("DELETE FROM page_meta WHERE path = ?1", [&touched.path])?;
+            }
+        }
+        transaction.execute(
+            "INSERT OR REPLACE INTO metadata(key,value) VALUES('head',?1)",
+            [change.id.as_str()],
         )?;
         transaction.commit()?;
         Ok(())
@@ -697,6 +1016,9 @@ impl MemoryRepo {
         if status.stdout.is_empty() {
             return self.no_change(author, message, "");
         };
+        let previous_head = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_owned());
         let subject = message.lines().next().unwrap_or("Memory update");
         let body = message.lines().skip(1).collect::<Vec<_>>().join("\n");
         let full = if body.trim().is_empty() {
@@ -720,9 +1042,10 @@ impl MemoryRepo {
             Some((&env, author)),
         )
         .map_err(|e| wrap_git_error("commit", e))?;
-        self.reindex_locked()?;
         let id = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])?;
-        self.get_change(id.trim())
+        let change = self.get_change(id.trim())?;
+        self.apply_change_to_index_locked(&change, previous_head.as_deref())?;
+        Ok(change)
     }
     fn commit_selected(
         &self,
@@ -739,6 +1062,9 @@ impl MemoryRepo {
         if status.stdout.is_empty() {
             return self.no_change(author, message, "");
         }
+        let previous_head = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])
+            .ok()
+            .map(|s| s.trim().to_owned());
         let subject = message.lines().next().unwrap_or("Memory update");
         let body = message.lines().skip(1).collect::<Vec<_>>().join("\n");
         let full = if body.trim().is_empty() {
@@ -758,9 +1084,10 @@ impl MemoryRepo {
         args.extend(refs);
         git_run(&self.repo, &self.git_program, &args, Some((&env, author)))
             .map_err(|e| wrap_git_error("commit", e))?;
-        self.reindex_locked()?;
         let id = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])?;
-        self.get_change(id.trim())
+        let change = self.get_change(id.trim())?;
+        self.apply_change_to_index_locked(&change, previous_head.as_deref())?;
+        Ok(change)
     }
     fn no_change(&self, a: &Author, m: &str, path: &str) -> Result<Change, MemoryError> {
         let head = git_text(&self.repo, &self.git_program, &["rev-parse", "HEAD"])?;
@@ -788,14 +1115,14 @@ impl MemoryRepo {
             &[
                 "log",
                 "-1",
-                "--format=%H%x00%an%x00%ae%x00%at%x00%s",
+                "--format=%H%x00%an%x00%ae%x00%at%x00%s%x00%B",
                 "--name-status",
                 "-z",
                 id,
             ],
             None,
         )?;
-        parse_log(&self.repo, &self.git_program, &out.stdout, 1)?
+        parse_log(&out.stdout, 1)
             .into_iter()
             .next()
             .ok_or_else(|| MemoryError::ChangeNotFound(id.into()))
@@ -1157,6 +1484,55 @@ fn title_for(path: &str, content: &str) -> String {
                 .to_string()
         })
 }
+fn init_index_conn(conn: &Connection) -> Result<(), MemoryError> {
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5(path,title,body, tokenize='unicode61'); \
+         CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL); \
+         CREATE TABLE IF NOT EXISTS page_meta(path TEXT PRIMARY KEY, changed_at INTEGER NOT NULL, author_name TEXT NOT NULL, author_id TEXT NOT NULL);",
+    )?;
+    Ok(())
+}
+
+fn parse_snippet_parts(raw: &str, open: &str, close: &str) -> Vec<SnippetPart> {
+    let mut parts = Vec::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        if let Some(start) = rest.find(open) {
+            if start > 0 {
+                parts.push(SnippetPart {
+                    text: rest[..start].to_owned(),
+                    matched: false,
+                });
+            }
+            let after_open = &rest[start + open.len()..];
+            if let Some(end) = after_open.find(close) {
+                if end > 0 {
+                    parts.push(SnippetPart {
+                        text: after_open[..end].to_owned(),
+                        matched: true,
+                    });
+                }
+                rest = &after_open[end + close.len()..];
+            } else {
+                if !after_open.is_empty() {
+                    parts.push(SnippetPart {
+                        text: after_open.to_owned(),
+                        matched: false,
+                    });
+                }
+                break;
+            }
+        } else {
+            parts.push(SnippetPart {
+                text: rest.to_owned(),
+                matched: false,
+            });
+            break;
+        }
+    }
+    parts
+}
+
 fn collect_pages(repo: &Path, dir: &Path, out: &mut Vec<PageInfo>) -> Result<(), MemoryError> {
     let meta = match fs::symlink_metadata(dir) {
         Ok(meta) if !meta.file_type().is_symlink() => meta,
@@ -1189,6 +1565,8 @@ fn collect_pages(repo: &Path, dir: &Path, out: &mut Vec<PageInfo>) -> Result<(),
             out.push(PageInfo {
                 title: title_for(&rel, &body),
                 path: rel,
+                changed_at: None,
+                changed_by: None,
             });
         }
     }
@@ -1243,19 +1621,18 @@ fn ensure_commit(repo: &Path, git_program: &Path, id: &str) -> Result<(), Memory
     })?;
     Ok(())
 }
-fn parse_log(
-    repo: &Path,
-    git_program: &Path,
-    data: &[u8],
-    limit: usize,
-) -> Result<Vec<Change>, MemoryError> {
+fn is_commit_hash(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_log(data: &[u8], limit: usize) -> Vec<Change> {
     let text = String::from_utf8_lossy(data);
     let mut changes = Vec::new();
-    let fields: Vec<&str> = text.split('\0').filter(|s| !s.is_empty()).collect();
+    let fields: Vec<&str> = text.split('\0').collect();
     let mut i = 0;
-    while i + 4 < fields.len() && changes.len() < limit {
-        let id = fields[i];
-        if !id.chars().all(|c| c.is_ascii_hexdigit()) {
+    while i + 5 < fields.len() && changes.len() < limit {
+        let id = fields[i].trim();
+        if !is_commit_hash(id) {
             i += 1;
             continue;
         }
@@ -1263,10 +1640,14 @@ fn parse_log(
         let email = fields[i + 2];
         let ts = fields[i + 3].parse::<i64>().unwrap_or(0) * 1000;
         let message = fields[i + 4].trim().to_string();
-        i += 5;
+        let body = fields[i + 5];
+        i += 6;
         let mut paths = Vec::new();
-        while i < fields.len() && fields[i].len() != 40 && fields[i].len() != 64 {
+        while i < fields.len() {
             let status = fields[i].trim();
+            if status.is_empty() || is_commit_hash(status) {
+                break;
+            }
             if !matches!(
                 status.chars().next(),
                 Some('A' | 'M' | 'D' | 'R' | 'C' | 'T' | 'U')
@@ -1311,7 +1692,7 @@ fn parse_log(
             changes.push(Change {
                 id: id.into(),
                 author_name: name,
-                author_id: author_id_from_commit(repo, git_program, id).unwrap_or(aid),
+                author_id: author_id_from_body(body).unwrap_or(aid),
                 message,
                 changed_at: ts,
                 paths,
@@ -1319,7 +1700,7 @@ fn parse_log(
             });
         }
     }
-    Ok(changes)
+    changes
 }
 fn git_id_from_email(email: &str) -> String {
     let s = email.strip_suffix("@zerohead.local").unwrap_or(email);
@@ -1333,9 +1714,8 @@ fn git_id_from_email(email: &str) -> String {
     }
 }
 
-fn author_id_from_commit(repo: &Path, git_program: &Path, id: &str) -> Option<String> {
-    let text = git_text(repo, git_program, &["show", "-s", "--format=%B", id]).ok()?;
-    text.lines().rev().find_map(|line| {
+fn author_id_from_body(body: &str) -> Option<String> {
+    body.lines().rev().find_map(|line| {
         line.strip_prefix("Zerohead-Author-Id: ")
             .map(str::to_string)
     })

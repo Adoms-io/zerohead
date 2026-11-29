@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex};
 
 use zerohead_core::{
     Actor, Agent, AgentTrust, CompanyId, Event, MemoryAuthor, MemoryChange, MemoryChangedPath,
-    MemoryPage, MemoryPageInfo, MemoryPathAction, MemoryProposal, MemorySearchHit, Run, Task,
-    enum_str, now_ms,
+    MemoryPage, MemoryPageInfo, MemoryPathAction, MemoryProposal, MemorySearchHit,
+    MemorySnippetPart, Run, Task, enum_str, now_ms,
 };
 use zerohead_memory::{
     Author, Change, ChangedPath, MemoryError, MemoryRepo, Page, PageInfo, PathAction, Proposal,
-    SearchHit,
+    SearchHit, SnippetPart,
 };
 use zerohead_store::CompanyDb;
 
@@ -273,6 +273,9 @@ pub fn to_core_page(page: Page) -> MemoryPage {
         path: page.path,
         title: page.title,
         content: page.content,
+        revision: page.revision,
+        changed_at: page.changed_at,
+        changed_by: page.changed_by.map(to_core_author),
     }
 }
 
@@ -280,6 +283,8 @@ pub fn to_core_page_info(info: PageInfo) -> MemoryPageInfo {
     MemoryPageInfo {
         path: info.path,
         title: info.title,
+        changed_at: info.changed_at,
+        changed_by: info.changed_by.map(to_core_author),
     }
 }
 
@@ -310,11 +315,18 @@ pub fn to_core_change(change: Change) -> MemoryChange {
     }
 }
 
+pub fn to_core_snippet_part(part: SnippetPart) -> MemorySnippetPart {
+    MemorySnippetPart {
+        text: part.text,
+        matched: part.matched,
+    }
+}
+
 pub fn to_core_search_hit(hit: SearchHit) -> MemorySearchHit {
     MemorySearchHit {
         path: hit.path,
         title: hit.title,
-        snippet: hit.snippet,
+        snippet: hit.snippet.into_iter().map(to_core_snippet_part).collect(),
         score: hit.score,
     }
 }
