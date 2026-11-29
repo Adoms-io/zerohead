@@ -54,6 +54,7 @@ layer.
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
 | `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux |
+| `scripts/` | Developer scripts. `cross-lint.sh` lints the workspace for macOS and Windows from Linux |
 
 ## Stack
 
@@ -88,6 +89,7 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Build | `cargo build --workspace` |
 | Test | `cargo test --workspace` (one crate: `cargo test -p zerohead-server`) |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` |
+| Lint for macOS and Windows, from Linux | `scripts/cross-lint.sh` (once: `rustup target add aarch64-apple-darwin x86_64-pc-windows-msvc`). Run it before pushing; it catches code that is only used on one system |
 | Format | `cargo fmt --all` (CI runs `cargo fmt --all --check`) |
 | Regenerate TypeScript types | `cargo test -p zerohead-core`, then commit `web/src/api/generated/` |
 | Run the server | `cargo run -p zerohead -- serve` (settings: `plan/05` §2) |
