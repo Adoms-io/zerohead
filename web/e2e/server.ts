@@ -54,6 +54,8 @@ export interface RunningServer {
 
 export interface StartServerOptions {
   fakeScenario?: string;
+  /** Extra environment for the server (and so for the fake agents it starts). */
+  env?: Record<string, string>;
 }
 
 export async function startZeroheadServer(
@@ -88,6 +90,7 @@ export async function startZeroheadServer(
       cwd: REPO_ROOT,
       env: {
         ...process.env,
+        ...options.env,
         ZEROHEAD_FAKE_SCENARIO: options.fakeScenario ?? "complete_task",
       },
       stdio: ["ignore", "pipe", "pipe"],

@@ -1,0 +1,134 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render } from "@testing-library/react";
+import { createMemoryRouter, RouterProvider, type RouteObject } from "react-router";
+import { ApiProvider } from "../api/provider";
+import type { Agent, Company } from "../api/types";
+import { ZeroheadClient } from "../api/ws";
+import { AppShell } from "../components/AppShell";
+import { FakeWebSocket, SAMPLE_DEVICE } from "./fakeSocket";
+
+export const COMPANY: Company = {
+  id: "comp-1",
+  name: "Acme",
+  created_at: 1,
+  updated_at: 1,
+};
+
+export const ADA: Agent = {
+  id: "agent-1",
+  name: "Ada",
+  title: "Staff Engineer",
+  reports_to: null,
+  adapter: "claude_code",
+  adapter_config: {},
+  status: "active",
+  trust: "trusted",
+  heartbeat_interval_s: null,
+  instructions: "",
+  created_at: 1,
+  updated_at: 1,
+};
+
+export class RpcFailure {
+  constructor(
+    readonly code: string,
+    readonly message: string,
+  ) {}
+}
+
+export type RpcHandlers = Record<string, (params: Record<string, unknown>) => unknown>;
+
+/** Empty answers for everything the shell and pages ask for, unless a test overrides them. */
+const DEFAULT_RESULTS: Record<string, unknown> = {
+  "agents.list": { agents: [] },
+  "tasks.list": { tasks: [] },
+  "projects.list": { projects: [] },
+  "memory.list": { pages: [] },
+  "memory.proposals": { proposals: [] },
+  "approvals.list": { approvals: [] },
+  "budgets.list": { budgets: [] },
+  "costs.summary": { rows: [] },
+  "usage.windows": { windows: [] },
+  "activity.list": { activity: [] },
+  "devices.list": { devices: [SAMPLE_DEVICE] },
+};
+
+/**
+ * Mounts routes inside the real AppShell (so the badge, the unsaved-text guard and the router
+ * blocker are the real ones) over a fake socket that answers from `handlers`.
+ */
+export async function renderInShell(options: {
+  entry: string;
+  routes: RouteObject[];
+  handlers: RpcHandlers;
+}) {
+  window.localStorage.setItem("zerohead.device_token", "tok-1");
+  window.localStorage.setItem("zerohead.active_company_id", COMPANY.id);
+
+  const sockets: FakeWebSocket[] = [];
+  const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const client = new ZeroheadClient({
+    createSocket: () => {
+      const ws = new FakeWebSocket();
+      ws.onSend = (frame, socket) => {
+        const params = (frame.params ?? {}) as Record<string, unknown>;
+        calls.push({ method: frame.method, params });
+        if (frame.method === "auth.login") {
+          socket.replyOk(frame.id, { device: SAMPLE_DEVICE });
+          return;
+        }
+        if (frame.method === "events.subscribe" || frame.method === "events.unsubscribe") {
+          socket.replyOk(frame.id, {});
+          return;
+        }
+        const handler = options.handlers[frame.method];
+        try {
+          if (handler) {
+            socket.replyOk(frame.id, handler(params));
+          } else if (frame.method in DEFAULT_RESULTS) {
+            socket.replyOk(frame.id, DEFAULT_RESULTS[frame.method]);
+          } else {
+            socket.replyError(frame.id, "internal", `unexpected ${frame.method}`);
+          }
+        } catch (error) {
+          if (error instanceof RpcFailure) {
+            socket.replyError(frame.id, error.code, error.message);
+          } else {
+            throw error;
+          }
+        }
+      };
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+  });
+  const router = createMemoryRouter(
+    [{ element: <AppShell companies={[COMPANY]} />, children: options.routes }],
+    { initialEntries: [options.entry] },
+  );
+
+  render(
+    <QueryClientProvider client={queryClient}>
+      <ApiProvider client={client}>
+        <RouterProvider router={router} />
+      </ApiProvider>
+    </QueryClientProvider>,
+  );
+
+  await act(async () => {
+    sockets[0]!.triggerOpen();
+  });
+
+  let seq = 0;
+  async function emit(event: string, data: unknown) {
+    seq += 1;
+    await act(async () => {
+      sockets[0]!.triggerMessage({ event, company_id: COMPANY.id, seq, data });
+    });
+  }
+
+  return { sockets, client, queryClient, router, calls, emit };
+}

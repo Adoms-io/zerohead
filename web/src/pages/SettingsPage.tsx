@@ -12,6 +12,7 @@ import { useDevices, useHealth, useRevokeDevice } from "../api/hooks";
 import { useApi } from "../api/provider";
 import type { Device } from "../api/types";
 import { ConnectionPill } from "../components/Badges";
+import { NotificationsCard } from "../components/NotificationsCard";
 import {
   Button,
   Card,
@@ -156,6 +157,8 @@ export function SettingsPage() {
           </p>
         )}
       </Card>
+
+      <NotificationsCard />
 
       {/* Paired devices list */}
       <Card className="space-y-3 p-4">

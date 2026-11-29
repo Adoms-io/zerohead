@@ -65,6 +65,29 @@ const MemoryProposalsPage = lazy(() =>
   })),
 );
 
+const ApprovalsPage = lazy(() =>
+  import("./pages/ApprovalsPage").then((m) => ({ default: m.ApprovalsPage })),
+);
+const ApprovalDetailPage = lazy(() =>
+  import("./pages/ApprovalDetailPage").then((m) => ({
+    default: m.ApprovalDetailPage,
+  })),
+);
+const SpendLayout = lazy(() =>
+  import("./components/spending/SpendLayout").then((m) => ({
+    default: m.SpendLayout,
+  })),
+);
+const BudgetsPage = lazy(() =>
+  import("./pages/BudgetsPage").then((m) => ({ default: m.BudgetsPage })),
+);
+const CostsPage = lazy(() =>
+  import("./pages/CostsPage").then((m) => ({ default: m.CostsPage })),
+);
+const UsagePage = lazy(() =>
+  import("./pages/UsagePage").then((m) => ({ default: m.UsagePage })),
+);
+
 function RouteFallback() {
   return <LoadingState label="Loading screen…" />;
 }
@@ -312,6 +335,55 @@ export const appRoutes: RouteObject[] = [
             element: (
               <Suspense fallback={<RouteFallback />}>
                 <MemoryProposalsPage />
+              </Suspense>
+            ),
+          },
+        ],
+      },
+      {
+        path: "approvals",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <ApprovalsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "approvals/:approvalId",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <ApprovalDetailPage />
+          </Suspense>
+        ),
+      },
+      {
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <SpendLayout />
+          </Suspense>
+        ),
+        children: [
+          {
+            path: "budgets",
+            element: (
+              <Suspense fallback={<RouteFallback />}>
+                <BudgetsPage />
+              </Suspense>
+            ),
+          },
+          {
+            path: "budgets/costs",
+            element: (
+              <Suspense fallback={<RouteFallback />}>
+                <CostsPage />
+              </Suspense>
+            ),
+          },
+          {
+            path: "usage",
+            element: (
+              <Suspense fallback={<RouteFallback />}>
+                <UsagePage />
               </Suspense>
             ),
           },

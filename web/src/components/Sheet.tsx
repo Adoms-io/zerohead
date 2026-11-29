@@ -44,7 +44,7 @@ export function Sheet({
               <button
                 type="button"
                 aria-label="Close"
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer"
+                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] cursor-pointer"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>

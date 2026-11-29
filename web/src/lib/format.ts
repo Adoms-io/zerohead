@@ -8,6 +8,7 @@ import type {
   TaskPriority,
   TaskStatus,
 } from "../api/types";
+import { formatMoneyE7 } from "./money";
 
 export const TASK_STATUS_ORDER: TaskStatus[] = [
   "in_progress",
@@ -125,10 +126,7 @@ export function formatDuration(
 
 export function formatCostE7(costE7: number | null | undefined): string | null {
   if (costE7 === null || costE7 === undefined) return null;
-  const dollars = costE7 / 10_000_000;
-  if (dollars === 0) return "$0.00";
-  if (dollars < 0.01) return `$${dollars.toFixed(4)}`;
-  return `$${dollars.toFixed(2)}`;
+  return formatMoneyE7(costE7);
 }
 
 export function formatTokens(

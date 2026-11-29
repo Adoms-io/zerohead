@@ -4,17 +4,19 @@ import {
   BookOpen,
   Bot,
   CheckSquare,
+  ClipboardCheck,
   Download,
   FolderGit2,
   Loader2,
   Play,
   RefreshCw,
   Settings,
+  Wallet,
   WifiOff,
   X,
 } from "lucide-react";
-import { Link, NavLink, Outlet } from "react-router";
-import { useMemoryProposals } from "../api/hooks";
+import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
+import { useApprovals, useMemoryProposals } from "../api/hooks";
 import { useApi } from "../api/provider";
 import type { Company } from "../api/types";
 import {
@@ -41,8 +43,36 @@ export function AppShell({ companies }: { companies: Company[] }) {
   const [pwaUpdate, setPwaUpdate] = useState(() => getPwaUpdateState());
   const proposalsQuery = useMemoryProposals(activeCompanyId);
   const pendingProposals = proposalsQuery.data?.length ?? 0;
+  const approvalsQuery = useApprovals(activeCompanyId, "pending");
+  const waitingApprovals = approvalsQuery.data?.length ?? 0;
+  const approvalsLabel =
+    waitingApprovals > 0
+      ? `Approvals, ${waitingApprovals} waiting`
+      : "Approvals";
+  const location = useLocation();
+  const navigate = useNavigate();
+  const spendingActive =
+    location.pathname.startsWith("/budgets") || location.pathname.startsWith("/usage");
 
   useEffect(() => subscribePwaUpdate(setPwaUpdate), []);
+
+  // A tapped notification asks the open app to go to its screen (see public/push-sw.js).
+  useEffect(() => {
+    const container = typeof navigator === "undefined" ? undefined : navigator.serviceWorker;
+    if (!container?.addEventListener) return;
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: unknown; url?: unknown } | null;
+      if (
+        data?.type === "zerohead:navigate" &&
+        typeof data.url === "string" &&
+        /^\/(?!\/)/.test(data.url)
+      ) {
+        void navigate(data.url);
+      }
+    };
+    container.addEventListener("message", onMessage);
+    return () => container.removeEventListener?.("message", onMessage);
+  }, [navigate]);
 
   const showConnectionBanner =
     connection.state === "reconnecting" ||
@@ -107,6 +137,39 @@ export function AppShell({ companies }: { companies: Company[] }) {
             </NavLink>
           ))}
           <NavLink
+            to="/approvals"
+            className={({ isActive }) =>
+              `flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+                isActive
+                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+              }`
+            }
+          >
+            <ClipboardCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className="flex-1">Approvals</span>
+            {waitingApprovals > 0 ? (
+              <span
+                data-testid="approvals-badge-desktop"
+                aria-label={`${waitingApprovals} approval${waitingApprovals === 1 ? "" : "s"} waiting`}
+                className="inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1.5 py-0.5 text-[11px] leading-none font-semibold text-white tabular-nums"
+              >
+                {waitingApprovals > 99 ? "99+" : waitingApprovals}
+              </span>
+            ) : null}
+          </NavLink>
+          <NavLink
+            to="/budgets"
+            className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+              spendingActive
+                ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
+            }`}
+          >
+            <Wallet className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>Spending</span>
+          </NavLink>
+          <NavLink
             to="/settings"
             className={({ isActive }) =>
               `flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
@@ -142,6 +205,29 @@ export function AppShell({ companies }: { companies: Company[] }) {
           <CompanySwitcher companies={companies} />
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
+          <Link
+            to="/approvals"
+            aria-label={approvalsLabel}
+            className="relative flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] text-[var(--text-secondary)]"
+          >
+            <ClipboardCheck className="h-5 w-5" aria-hidden="true" />
+            {waitingApprovals > 0 ? (
+              <span
+                data-testid="approvals-badge-mobile"
+                aria-hidden="true"
+                className="absolute -top-1.5 -right-1.5 inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1 py-0.5 text-[11px] leading-none font-semibold text-white tabular-nums"
+              >
+                {waitingApprovals > 99 ? "99+" : waitingApprovals}
+              </span>
+            ) : null}
+          </Link>
+          <Link
+            to="/budgets"
+            aria-label="Spending"
+            className="flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] text-[var(--text-secondary)]"
+          >
+            <Wallet className="h-5 w-5" aria-hidden="true" />
+          </Link>
           <Link
             to="/settings"
             aria-label={`Connection: ${connection.state}. Open settings`}

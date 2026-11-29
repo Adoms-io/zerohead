@@ -1,0 +1,89 @@
+/*
+ * zerohead push handlers. The generated service worker imports this file (workbox importScripts).
+ *
+ * The server sends the Declarative Web Push shape:
+ *   {"web_push": 8030, "notification": {"title", "body", "navigate"}}
+ * `navigate` is a path inside the app. Browsers that understand the shape show the notification
+ * and open `navigate` themselves; they attach it to the push event as `event.notification`, and
+ * this file then does nothing so it is never shown twice. Every other browser gets a notification
+ * from here, and a tap focuses (or opens) the app and goes to the same path.
+ */
+(function () {
+  "use strict";
+
+  var DECLARATIVE_MAGIC = 8030;
+  var FALLBACK_TITLE = "zerohead";
+  var FALLBACK_BODY = "Something needs your attention.";
+  var MAX_TEXT = 200;
+
+  function clip(value, fallback) {
+    if (typeof value !== "string") return fallback;
+    var text = value.replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+    if (!text) return fallback;
+    return text.length > MAX_TEXT ? text.slice(0, MAX_TEXT - 1) + "…" : text;
+  }
+
+  // Only a path inside this app is ever opened: no other origin, no scheme, no protocol-relative URL.
+  function safePath(value) {
+    if (typeof value !== "string") return "/";
+    if (value.charAt(0) !== "/" || value.charAt(1) === "/" || value.indexOf("\\") !== -1) {
+      return "/";
+    }
+    if (/[\u0000-\u001f\u007f]/.test(value)) return "/";
+    return value;
+  }
+
+  function readMessage(event) {
+    try {
+      return event.data ? event.data.json() : null;
+    } catch (_error) {
+      return null;
+    }
+  }
+
+  self.addEventListener("push", function (event) {
+    if (event.notification) return; // the browser already shows the declarative notification
+
+    var message = readMessage(event);
+    var shape =
+      message && message.web_push === DECLARATIVE_MAGIC && message.notification
+        ? message.notification
+        : {};
+    var navigate = safePath(shape.navigate);
+
+    event.waitUntil(
+      self.registration.showNotification(clip(shape.title, FALLBACK_TITLE), {
+        body: clip(shape.body, FALLBACK_BODY),
+        icon: "/icons/icon-192.png",
+        tag: navigate,
+        data: { navigate: navigate },
+      }),
+    );
+  });
+
+  self.addEventListener("notificationclick", function (event) {
+    event.notification.close();
+    var data = event.notification.data;
+    var url = safePath(data && data.navigate);
+
+    event.waitUntil(
+      (async function () {
+        var windows = await self.clients.matchAll({
+          type: "window",
+          includeUncontrolled: true,
+        });
+        for (var i = 0; i < windows.length; i += 1) {
+          var client = windows[i];
+          try {
+            await client.focus();
+            client.postMessage({ type: "zerohead:navigate", url: url });
+            return;
+          } catch (_error) {
+            // try the next window
+          }
+        }
+        await self.clients.openWindow(url);
+      })(),
+    );
+  });
+})();
