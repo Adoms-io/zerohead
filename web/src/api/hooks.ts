@@ -15,8 +15,10 @@ import type {
   AgentsUpdateParams,
   Approval,
   ApprovalsDecideParams,
-  Budget,
+  BudgetsAcknowledgeFaultParams,
   BudgetsDeleteParams,
+  BudgetsIncidentsResult,
+  BudgetsListResult,
   BudgetsSetParams,
   CompaniesCreateParams,
   CompaniesUpdateParams,
@@ -50,6 +52,7 @@ import type {
   TasksCommentParams,
   TasksCreateParams,
   TasksUpdateParams,
+  UsageClearParams,
   UsageWindow,
 } from "./types";
 
@@ -832,10 +835,10 @@ export function useDecideApproval() {
 export function useBudgets(companyId: CompanyId | null) {
   const { client } = useApi();
   const connected = useIsConnected();
-  return useQuery<Budget[]>({
+  return useQuery<BudgetsListResult>({
     queryKey: companyId ? queryKeys.budgets(companyId) : ["budgets", "none"],
     queryFn: async () =>
-      (await client.rpc("budgets.list", { company_id: companyId! })).budgets,
+      client.rpc("budgets.list", { company_id: companyId! }),
     enabled: connected && Boolean(companyId),
   });
 }
@@ -845,6 +848,9 @@ function invalidateAfterBudgetChange(
   companyId: CompanyId,
 ) {
   void queryClient.invalidateQueries({ queryKey: queryKeys.budgets(companyId) });
+  void queryClient.invalidateQueries({
+    queryKey: queryKeys.budgetIncidents(companyId),
+  });
   // A changed budget releases or holds agents.
   void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
   void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
@@ -869,6 +875,48 @@ export function useDeleteBudget() {
       client.rpc("budgets.delete", params),
     onSuccess: (_res, params) =>
       invalidateAfterBudgetChange(queryClient, params.company_id),
+  });
+}
+
+export function useAcknowledgeSpendFault() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: BudgetsAcknowledgeFaultParams) =>
+      client.rpc("budgets.acknowledge_fault", params),
+    onSuccess: (_res, params) => {
+      queryClient.setQueryData<BudgetsListResult>(
+        queryKeys.budgets(params.company_id),
+        (prev) => (prev ? { budgets: prev.budgets } : prev),
+      );
+      invalidateAfterBudgetChange(queryClient, params.company_id);
+    },
+    onError: (_err, params) => {
+      // Conflict means another device already cleared it: refresh to match the server.
+      invalidateAfterBudgetChange(queryClient, params.company_id);
+    },
+  });
+}
+
+export function useBudgetIncidents(
+  companyId: CompanyId | null,
+  pageSize = 25,
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useInfiniteQuery<BudgetsIncidentsResult>({
+    queryKey: companyId
+      ? queryKeys.budgetIncidents(companyId)
+      : ["budget-incidents", "none"],
+    initialPageParam: undefined as string | undefined,
+    queryFn: async ({ pageParam }) =>
+      client.rpc("budgets.incidents", {
+        company_id: companyId!,
+        limit: pageSize,
+        ...(typeof pageParam === "string" ? { before: pageParam } : {}),
+      }),
+    getNextPageParam: (lastPage) => lastPage.next_before ?? undefined,
+    enabled: connected && Boolean(companyId),
   });
 }
 
@@ -903,5 +951,24 @@ export function useUsageWindows() {
     queryKey: queryKeys.usageWindows(),
     queryFn: async () => (await client.rpc("usage.windows")).windows,
     enabled: connected,
+  });
+}
+
+export function useClearUsageWindow() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: UsageClearParams) =>
+      (await client.rpc("usage.clear", params)).windows,
+    onSuccess: (windows) => {
+      queryClient.setQueryData<UsageWindow[]>(queryKeys.usageWindows(), windows);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.usageWindows() });
+      // Usage is install-wide, so agents in any company may be released.
+      void queryClient.invalidateQueries({ queryKey: ["agents"] });
+      void queryClient.invalidateQueries({ queryKey: ["agent"] });
+    },
+    onError: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.usageWindows() });
+    },
   });
 }

@@ -1,15 +1,17 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
-import { PauseOctagon, Pencil, Plus, Wallet } from "lucide-react";
+import { AlertOctagon, Pencil, Plus, Wallet } from "lucide-react";
 import {
-  useActivity,
+  useAcknowledgeSpendFault,
   useAgents,
+  useBudgetIncidents,
   useBudgets,
   useCostsSummary,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { Agent, Budget } from "../api/types";
+import { isApiError, type Agent, type SpendFault } from "../api/types";
 import { BudgetBar } from "../components/governance/BudgetBar";
+import { HoldNotice } from "../components/governance/HoldNotice";
 import { BudgetForm } from "../components/spending/BudgetForm";
 import { Sheet } from "../components/Sheet";
 import {
@@ -26,13 +28,15 @@ import { formatErrorMessage } from "../lib/errors";
 import { formatTimestamp } from "../lib/format";
 import {
   INCIDENT_LABELS,
+  agentHolds,
   formatTokenCount,
-  incidentsFromActivity,
+  incidentAmountsSummary,
+  incidentBudgetLabel,
   periodRange,
   totalCosts,
   utcMonthStart,
 } from "../lib/governance";
-import { formatMoneyE7 } from "../lib/money";
+import { formatMoneyE7, sumE7 } from "../lib/money";
 
 type Editing =
   | { scope: "company" }
@@ -47,6 +51,122 @@ function monthLabel(ms: number): string {
   });
 }
 
+function SpendFaultBanner({
+  companyId,
+  fault,
+}: {
+  companyId: string;
+  fault: SpendFault;
+}) {
+  const acknowledge = useAcknowledgeSpendFault();
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setConfirming(false);
+    setError(null);
+  }, [companyId, fault.raised_at, fault.detail]);
+
+  async function confirmAcknowledge() {
+    setError(null);
+    try {
+      await acknowledge.mutateAsync({ company_id: companyId });
+      setConfirming(false);
+    } catch (err) {
+      if (isApiError(err) && err.code === "conflict") {
+        setError("This fault was already acknowledged.");
+        setConfirming(false);
+      } else {
+        setError(formatErrorMessage(err, "Could not acknowledge the fault."));
+      }
+    }
+  }
+
+  return (
+    <div
+      role="alert"
+      data-testid="spend-fault-banner"
+      className="space-y-3 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-4 text-sm text-[var(--text)]"
+    >
+      <div className="flex items-start gap-2">
+        <AlertOctagon
+          className="mt-0.5 h-5 w-5 shrink-0 text-[var(--danger)]"
+          aria-hidden="true"
+        />
+        <div className="min-w-0 space-y-1">
+          <h2 className="font-semibold text-[var(--text)]">
+            Spend could not be recorded
+          </h2>
+          <p className="text-xs text-[var(--text-secondary)]">
+            No new run will start in this company until you acknowledge this fault.
+            Missing spend is not reconstructed.
+          </p>
+          <p className="font-mono text-xs break-words text-[var(--text)]">
+            {fault.detail}
+          </p>
+          <p className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-muted)] tabular-nums">
+            <span>Raised {formatTimestamp(fault.raised_at)}</span>
+            {fault.run_id ? (
+              <Link
+                to={`/runs/${fault.run_id}`}
+                className="inline-flex min-h-11 items-center font-medium text-[var(--accent-text)] underline underline-offset-2 sm:min-h-0"
+              >
+                Open run
+              </Link>
+            ) : null}
+          </p>
+        </div>
+      </div>
+
+      {error ? <InlineAlert>{error}</InlineAlert> : null}
+
+      {!confirming ? (
+        <div>
+          <Button
+            size="sm"
+            variant="danger"
+            onClick={() => {
+              setError(null);
+              setConfirming(true);
+            }}
+          >
+            Acknowledge
+          </Button>
+        </div>
+      ) : (
+        <div
+          role="group"
+          aria-label="Confirm acknowledging the spend fault"
+          className="space-y-2.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] p-3"
+        >
+          <p className="text-xs text-[var(--text)]">
+            Acknowledge this fault and allow runs to start again? Missing spend from the failed
+            record is not reconstructed and will stay missing from the month&apos;s total.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={acknowledge.isPending}
+              onClick={() => setConfirming(false)}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              disabled={acknowledge.isPending}
+              onClick={() => void confirmAcknowledge()}
+            >
+              {acknowledge.isPending ? "Acknowledging…" : "Confirm acknowledge"}
+            </Button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function BudgetsPage() {
   const { activeCompanyId, connection, reconnectNow } = useApi();
   const now = Date.now();
@@ -54,11 +174,12 @@ export function BudgetsPage() {
   const budgetsQuery = useBudgets(activeCompanyId);
   const costsQuery = useCostsSummary(activeCompanyId, range, "agent");
   const agentsQuery = useAgents(activeCompanyId);
-  const activityQuery = useActivity(activeCompanyId, 500);
+  const incidentsQuery = useBudgetIncidents(activeCompanyId, 25);
 
   const [editing, setEditing] = useState<Editing>(null);
 
-  const budgets = budgetsQuery.data ?? [];
+  const budgets = budgetsQuery.data?.budgets ?? [];
+  const fault = budgetsQuery.data?.fault ?? null;
   const agents = agentsQuery.data ?? [];
   const rows = costsQuery.data ?? [];
   const companyBudget = budgets.find((b) => b.scope === "company");
@@ -67,9 +188,11 @@ export function BudgetsPage() {
   );
   const spentByAgent = new Map(rows.map((r) => [r.agent_id ?? "", r]));
   const totals = totalCosts(rows);
-  const budgetsById = new Map<string, Budget>(budgets.map((b) => [b.id, b]));
   const agentsById = new Map(agents.map((a) => [a.id, a]));
-  const incidents = incidentsFromActivity(activityQuery.data ?? []).slice(0, 25);
+  const incidents = useMemo(
+    () => incidentsQuery.data?.pages.flatMap((p) => p.incidents) ?? [],
+    [incidentsQuery.data],
+  );
 
   const isOfflineUnloaded =
     budgetsQuery.data === undefined &&
@@ -82,20 +205,6 @@ export function BudgetsPage() {
       : editing
         ? agentBudgets.get(editing.agent.id)
         : undefined;
-
-  function incidentSubject(budgetId: string, agentId: string | null): string {
-    const budget = budgetsById.get(budgetId);
-    if (budget?.scope === "company") return "Company budget";
-    if (budget?.scope === "agent") {
-      const name = budget.agent_id ? agentsById.get(budget.agent_id)?.name : null;
-      return name ? `${name}'s budget` : "An agent budget";
-    }
-    if (agentId) {
-      const name = agentsById.get(agentId)?.name;
-      return name ? `A removed budget (${name})` : "A removed budget";
-    }
-    return "A removed budget";
-  }
 
   if (budgetsQuery.isLoading || costsQuery.isLoading) {
     return <LoadingState label="Loading budgets…" />;
@@ -118,12 +227,19 @@ export function BudgetsPage() {
     );
   }
 
+  const companyOnlyUnpriced =
+    totals.pricedE7 === 0 && !totals.hasEstimated && totals.hasUnpriced;
+
   return (
     <div className="space-y-5">
       <PageHeader
         title="Spending"
         subtitle={`${monthLabel(range.from)} (months run on UTC). New month starts ${new Date(utcMonthStart(now, 1)).toISOString().slice(0, 10)}.`}
       />
+
+      {activeCompanyId && fault ? (
+        <SpendFaultBanner companyId={activeCompanyId} fault={fault} />
+      ) : null}
 
       {totals.hasUnpriced ? (
         <InlineAlert tone="warning" className="text-sm">
@@ -133,20 +249,52 @@ export function BudgetsPage() {
         </InlineAlert>
       ) : null}
 
+      {totals.hasEstimated ? (
+        <InlineAlert
+          tone="warning"
+          className="text-sm"
+          data-testid="estimates-notice"
+        >
+          Estimates ({formatMoneyE7(totals.estimatedE7)}) come from runs that ended without
+          reporting usage. They are shown separately from priced spend and counted against budgets
+          below.
+        </InlineAlert>
+      ) : null}
+
       <Card className="space-y-3 p-4">
         <div className="flex flex-wrap items-start justify-between gap-2">
-          <div>
+          <div className="min-w-0">
             <h2 className="text-sm font-semibold text-[var(--text)]">Company, this month</h2>
             <p
               data-testid="company-spent"
               className="mt-1 text-2xl font-semibold tracking-tight text-[var(--text)] tabular-nums"
             >
-              {formatMoneyE7(totals.pricedE7)}
-              <span className="ml-2 text-sm font-normal text-[var(--text-muted)]">
-                priced spend
-                {companyBudget ? ` of ${formatMoneyE7(companyBudget.limit_e7)}` : ""}
-              </span>
+              {companyOnlyUnpriced ? (
+                <span className="text-base font-medium text-[var(--text-muted)]">
+                  no priced usage
+                  {companyBudget ? ` (budget ${formatMoneyE7(companyBudget.limit_e7)})` : ""}
+                </span>
+              ) : (
+                <>
+                  {totals.pricedE7 === 0 && totals.hasUnpriced
+                    ? "no priced usage"
+                    : formatMoneyE7(totals.pricedE7)}
+                  <span className="ml-2 text-sm font-normal text-[var(--text-muted)]">
+                    {totals.pricedE7 === 0 && totals.hasUnpriced ? "" : "priced spend"}
+                    {companyBudget ? ` of ${formatMoneyE7(companyBudget.limit_e7)}` : ""}
+                  </span>
+                </>
+              )}
             </p>
+            {totals.hasEstimated ? (
+              <p
+                data-testid="company-estimated"
+                className="mt-0.5 text-xs text-[var(--text-secondary)] tabular-nums"
+              >
+                + {formatMoneyE7(totals.estimatedE7)} estimated (
+                {formatMoneyE7(totals.countedE7)} counted against budget)
+              </p>
+            ) : null}
           </div>
           <Button
             size="sm"
@@ -162,7 +310,11 @@ export function BudgetsPage() {
           </Button>
         </div>
         {companyBudget ? (
-          <BudgetBar budget={companyBudget} spentE7={totals.pricedE7} label="Company budget" />
+          <BudgetBar
+            budget={companyBudget}
+            spentE7={totals.countedE7}
+            label="Company budget"
+          />
         ) : (
           <p className="text-xs text-[var(--text-muted)]">
             No company budget: nothing stops runs on total spend. Set one to get a warning and a stop.
@@ -193,9 +345,19 @@ export function BudgetsPage() {
             {agents.map((agent) => {
               const row = spentByAgent.get(agent.id);
               const budget = agentBudgets.get(agent.id);
-              const spent = row?.cost_e7 ?? 0;
+              const priced = row?.cost_e7 ?? 0;
+              const estimated = row?.estimated_cost_e7 ?? 0;
+              const counted = sumE7([priced, estimated]);
               const unpricedTokens =
                 (row?.unpriced_input_tokens ?? 0) + (row?.unpriced_output_tokens ?? 0);
+              const spendingHolds = agentHolds(agent, now, 0).filter(
+                (h) =>
+                  h.rule === "spend_fault" ||
+                  h.rule === "budget" ||
+                  h.rule === "budget_reserved" ||
+                  h.rule === "unknown",
+              );
+              const onlyUnpriced = priced === 0 && estimated === 0 && unpricedTokens > 0;
               return (
                 <li
                   key={agent.id}
@@ -210,21 +372,28 @@ export function BudgetsPage() {
                         {agent.name}
                       </Link>
                       <p className="mt-0.5 text-sm text-[var(--text)] tabular-nums">
-                        {spent === 0 && unpricedTokens > 0 ? (
+                        {onlyUnpriced ? (
                           <span className="text-xs text-[var(--text-muted)]">
                             no priced usage
                             {budget ? ` (budget ${formatMoneyE7(budget.limit_e7)})` : ""}
                           </span>
                         ) : (
                           <>
-                            {formatMoneyE7(spent)}{" "}
+                            {priced === 0 && unpricedTokens > 0
+                              ? "no priced usage"
+                              : formatMoneyE7(priced)}{" "}
                             <span className="text-xs text-[var(--text-muted)]">
-                              priced
+                              {priced === 0 && unpricedTokens > 0 ? "" : "priced"}
                               {budget ? ` of ${formatMoneyE7(budget.limit_e7)}` : ""}
                             </span>
                           </>
                         )}
                       </p>
+                      {estimated > 0 ? (
+                        <p className="text-xs text-[var(--text-secondary)] tabular-nums">
+                          + {formatMoneyE7(estimated)} estimated
+                        </p>
+                      ) : null}
                       {unpricedTokens > 0 ? (
                         <p className="text-xs text-[var(--text-muted)] tabular-nums">
                           no price reported: {formatTokenCount(row?.unpriced_input_tokens ?? 0)}{" "}
@@ -249,7 +418,7 @@ export function BudgetsPage() {
                   {budget ? (
                     <BudgetBar
                       budget={budget}
-                      spentE7={spent}
+                      spentE7={counted}
                       label={`${agent.name}'s budget`}
                     />
                   ) : (
@@ -258,17 +427,8 @@ export function BudgetsPage() {
                       {companyBudget ? " The company budget still applies." : ""}
                     </p>
                   )}
-                  {agent.budget_blocked ? (
-                    <p className="flex items-start gap-1.5 rounded-lg border border-[var(--warning)]/35 bg-[var(--warning-soft)] px-3 py-2 text-xs text-[var(--text)]">
-                      <PauseOctagon
-                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--warning)]"
-                        aria-hidden="true"
-                      />
-                      <span>
-                        Held by a budget. Runs resume when the month rolls over, or when you raise
-                        or remove the budget, or lower the amount held back per run.
-                      </span>
-                    </p>
+                  {spendingHolds.length > 0 ? (
+                    <HoldNotice holds={spendingHolds} compact />
                   ) : null}
                 </li>
               );
@@ -281,26 +441,55 @@ export function BudgetsPage() {
         <h2 id="incidents-heading" className="text-sm font-semibold text-[var(--text)]">
           Budget incidents
         </h2>
-        {incidents.length === 0 ? (
+        {incidentsQuery.isLoading ? (
+          <LoadingState label="Loading incidents…" />
+        ) : incidentsQuery.isError ? (
+          <ErrorState
+            message={formatErrorMessage(
+              incidentsQuery.error,
+              "Could not load budget incidents.",
+            )}
+            onRetry={() => void incidentsQuery.refetch()}
+          />
+        ) : incidents.length === 0 ? (
           <p className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface)] px-4 py-6 text-center text-sm text-[var(--text-muted)]">
             No warnings or stops yet. One is recorded when spend reaches a warning point or a
             limit.
           </p>
         ) : (
-          <ul className="divide-y divide-[var(--border)] overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-            {incidents.map((incident) => (
-              <li key={incident.id} className="px-3.5 py-3 text-sm">
-                <p className="font-medium text-[var(--text)]">{INCIDENT_LABELS[incident.kind]}</p>
-                <p className="mt-0.5 text-xs text-[var(--text-muted)] tabular-nums">
-                  {incidentSubject(incident.budgetId, incident.agentId)} · {incident.month} ·{" "}
-                  {formatTimestamp(incident.at)}
-                  {incident.kind === "blocked" && incident.agentId
-                    ? ` · ${agentsById.get(incident.agentId)?.name ?? "an agent"} held`
-                    : ""}
-                </p>
-              </li>
-            ))}
-          </ul>
+          <>
+            <ul className="divide-y divide-[var(--border)] overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+              {incidents.map((incident) => (
+                <li key={incident.id} className="px-3.5 py-3 text-sm">
+                  <p className="font-medium text-[var(--text)]">
+                    {INCIDENT_LABELS[incident.kind]}
+                  </p>
+                  <p className="mt-0.5 text-xs text-[var(--text-secondary)] tabular-nums">
+                    {incidentAmountsSummary(incident)}
+                  </p>
+                  <p className="mt-0.5 text-xs text-[var(--text-muted)] tabular-nums">
+                    {incidentBudgetLabel(incident, agentsById)} · {incident.month} ·{" "}
+                    {formatTimestamp(incident.created_at)}
+                    {incident.kind === "blocked" && incident.agent_id
+                      ? ` · ${agentsById.get(incident.agent_id)?.name ?? "an agent"} held`
+                      : ""}
+                  </p>
+                </li>
+              ))}
+            </ul>
+            {incidentsQuery.hasNextPage ? (
+              <div className="flex justify-center">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={incidentsQuery.isFetchingNextPage}
+                  onClick={() => void incidentsQuery.fetchNextPage()}
+                >
+                  {incidentsQuery.isFetchingNextPage ? "Loading…" : "Load older"}
+                </Button>
+              </div>
+            ) : null}
+          </>
         )}
       </section>
 

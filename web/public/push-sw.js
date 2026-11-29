@@ -55,7 +55,6 @@
       self.registration.showNotification(clip(shape.title, FALLBACK_TITLE), {
         body: clip(shape.body, FALLBACK_BODY),
         icon: "/icons/icon-192.png",
-        tag: navigate,
         data: { navigate: navigate },
       }),
     );

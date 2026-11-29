@@ -1,12 +1,14 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { AlertOctagon, CheckCircle2, Gauge } from "lucide-react";
-import { useAgents, useUsageWindows } from "../api/hooks";
+import { useAgents, useClearUsageWindow, useUsageWindows } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { UsageWindow } from "../api/types";
+import { isApiError, type UsageWindow } from "../api/types";
 import {
+  Button,
   EmptyState,
   ErrorState,
+  InlineAlert,
   LoadingState,
   OfflineState,
   PageHeader,
@@ -17,6 +19,7 @@ import {
   formatUtc,
   groupWindowsByAdapter,
   isWindowExhausted,
+  isWindowHoldCapped,
   windowHoldEnd,
   windowLabel,
 } from "../lib/governance";
@@ -26,11 +29,32 @@ function pct(value: number): string {
 }
 
 function WindowRow({ window: w, now }: { window: UsageWindow; now: number }) {
+  const clearWindow = useClearUsageWindow();
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
   const exhausted = isWindowExhausted(w, now);
   const fill = Math.max(0, Math.min(100, w.used_pct));
   const holdEnd = windowHoldEnd(w);
+  const capped = isWindowHoldCapped(w);
+
+  async function confirmClear() {
+    setError(null);
+    try {
+      await clearWindow.mutateAsync({ adapter: w.adapter, label: w.label });
+      setConfirming(false);
+    } catch (err) {
+      if (isApiError(err) && err.code === "not_found") {
+        setError("This limit was already cleared.");
+        setConfirming(false);
+      } else {
+        setError(formatErrorMessage(err, "Could not clear this limit."));
+      }
+    }
+  }
+
   return (
-    <li className="space-y-1.5 py-3 first:pt-0 last:pb-0">
+    <li className="space-y-2 py-3 first:pt-0 last:pb-0">
       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
         <span className="text-sm font-medium text-[var(--text)] break-words">
           {windowLabel(w.label)}
@@ -71,15 +95,66 @@ function WindowRow({ window: w, now }: { window: UsageWindow; now: number }) {
         </time>
       </p>
       {exhausted && holdEnd ? (
-        <p
+        <div
           role="status"
-          className="rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--text)]"
+          className="space-y-2 rounded-lg border border-[var(--danger)]/35 bg-[var(--danger-soft)] px-3 py-2.5 text-xs text-[var(--text)]"
         >
-          This window is full. Agents of this type are held until it resets at{" "}
-          <strong>{formatUtc(holdEnd)}</strong>
-          {w.resets_at ? "" : " (no reset time was reported, so they are held for one hour from when it was seen)"}
-          .
-        </p>
+          <p>
+            This window is full. Agents of this type are held until it resets at{" "}
+            <strong>{formatUtc(holdEnd)}</strong>
+            {!w.resets_at
+              ? " (no reset time was reported, so they are held for one hour from when it was seen)"
+              : capped
+                ? " (capped at 8 days from when it was seen)"
+                : ""}
+            .
+          </p>
+          {error ? <InlineAlert>{error}</InlineAlert> : null}
+          {!confirming ? (
+            <div>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  setError(null);
+                  setConfirming(true);
+                }}
+              >
+                Clear this limit
+              </Button>
+            </div>
+          ) : (
+            <div
+              role="group"
+              aria-label={`Confirm clearing ${windowLabel(w.label)}`}
+              className="space-y-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] p-2.5"
+            >
+              <p className="text-xs text-[var(--text)]">
+                Clear the {windowLabel(w.label).toLowerCase()} limit for{" "}
+                {ADAPTER_LABELS[w.adapter]}? Use this when the reported reset time was wrong. If a
+                later run still sees this window full, the hold returns.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={clearWindow.isPending}
+                  onClick={() => setConfirming(false)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  disabled={clearWindow.isPending}
+                  onClick={() => void confirmClear()}
+                >
+                  {clearWindow.isPending ? "Clearing…" : "Confirm clear"}
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
       ) : w.used_pct >= 100 ? (
         <p className="text-xs text-[var(--text-muted)]">
           It was full when last seen, but its reset time has passed, so nothing is held for it now.

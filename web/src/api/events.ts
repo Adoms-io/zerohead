@@ -3,6 +3,7 @@ import type {
   Agent,
   AgentId,
   Approval,
+  BudgetsListResult,
   Company,
   CompanyId,
   EventFrame,
@@ -80,6 +81,8 @@ export const queryKeys = {
   approval: (companyId: CompanyId, approvalId: string) =>
     ["approval", companyId, approvalId] as const,
   budgets: (companyId: CompanyId) => ["budgets", companyId] as const,
+  budgetIncidents: (companyId: CompanyId) =>
+    ["budget-incidents", companyId] as const,
   costsAll: (companyId: CompanyId) => ["costs", companyId] as const,
   costs: (
     companyId: CompanyId,
@@ -387,8 +390,31 @@ export function applyEventToQueryCache(
     case "budget.incident": {
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.budgets(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.budgetIncidents(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.costsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
+      return;
+    }
+
+    case "budget.fault_raised": {
+      queryClient.setQueryData<BudgetsListResult>(
+        queryKeys.budgets(companyId),
+        (prev) => (prev ? { ...prev, fault: frame.data.fault } : prev),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.budgets(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "budget.fault_cleared": {
+      queryClient.setQueryData<BudgetsListResult>(
+        queryKeys.budgets(companyId),
+        (prev) => (prev ? { budgets: prev.budgets } : prev),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.budgets(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       return;
     }
 

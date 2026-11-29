@@ -141,6 +141,25 @@ describe("service worker push handler (public/push-sw.js)", () => {
     expect(sw.shown[0]!.title).toBe("t itle");
     expect(String(sw.shown[0]!.options.body).length).toBeLessThanOrEqual(200);
   });
+
+  it("does not silently replace a different unread notification that shares a route like /budgets", async () => {
+    const sw = loadServiceWorkerScript();
+    const first = pushEvent({
+      web_push: 8030,
+      notification: { title: "Budget incident", body: "Warning line passed.", navigate: "/budgets" },
+    });
+    const second = pushEvent({
+      web_push: 8030,
+      notification: { title: "Spend could not be recorded", body: "Runs are held.", navigate: "/budgets" },
+    });
+    sw.listeners.get("push")!(first.event);
+    sw.listeners.get("push")!(second.event);
+    await first.settled();
+    await second.settled();
+    expect(sw.shown).toHaveLength(2);
+    expect(sw.shown[0]!.options.tag).toBeUndefined();
+    expect(sw.shown[1]!.options.tag).toBeUndefined();
+  });
 });
 
 describe("service worker tap handler (public/push-sw.js)", () => {

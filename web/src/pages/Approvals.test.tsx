@@ -425,4 +425,81 @@ describe("Approvals screens", () => {
     expect(screen.queryByRole("heading", { name: "Discard unsaved changes?" })).toBeNull();
     await act(async () => undefined);
   });
+
+  it("probe: moving directly from one approval to another starts clean (no armed confirm or stale banner)", async () => {
+    const store = {
+      approvals: [
+        approval({ id: "ap-1", title: "First request" }),
+        approval({ id: "ap-2", title: "Second request" }),
+      ],
+    };
+    const user = userEvent.setup();
+    const { router } = await renderInShell({
+      entry: "/approvals/ap-1",
+      routes: ROUTES,
+      handlers: {
+        ...baseHandlers(store),
+        "approvals.decide": (params) => {
+          const idx = store.approvals.findIndex((a) => a.id === params.approval_id);
+          const decided = {
+            ...store.approvals[idx]!,
+            status: params.decision as Approval["status"],
+            decided_by: "user",
+            decided_at: Date.now(),
+          };
+          store.approvals[idx] = decided;
+          return { approval: decided };
+        },
+      },
+    });
+
+    // Arm Approve on ap-1 (no reason typed so unsaved guard does not block navigation).
+    expect(await screen.findByRole("heading", { name: "First request" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+    expect(screen.getByRole("button", { name: "Confirm approval" })).toBeInTheDocument();
+
+    // Navigate directly to ap-2 (as tapping a push notification does).
+    await act(async () => {
+      await router.navigate("/approvals/ap-2");
+    });
+    expect(await screen.findByRole("heading", { name: "Second request" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Confirm approval" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
+
+    // Now approve ap-2 (showing the green confirmation banner) and jump back to ap-1.
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+    await user.click(screen.getByRole("button", { name: "Confirm approval" }));
+    expect(await screen.findByText(/Approved\. Ada will run again once/)).toBeInTheDocument();
+
+    await act(async () => {
+      await router.navigate("/approvals/ap-1");
+    });
+    expect(await screen.findByRole("heading", { name: "First request" })).toBeInTheDocument();
+    expect(screen.queryByText(/Approved\. Ada will run again once/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
+  });
+
+  it("links to a collision-suffixed decision page (approval-<id>-2.md) on both list and detail screens", async () => {
+    const store = {
+      approvals: [
+        approval({ id: "ap-col", title: "Collided decision", status: "rejected", decided_by: "user", decided_at: 5 }),
+      ],
+    };
+    const memoryHandler = () => ({
+      pages: [
+        { path: "decisions/approval-ap-col.md", title: "Earlier page", changed_at: 1, changed_by: { id: "user", name: "You" } },
+        { path: "decisions/approval-ap-col-2.md", title: "Server decision", changed_at: 2, changed_by: { id: "user", name: "You" } },
+      ],
+    });
+
+    await renderInShell({
+      entry: "/approvals",
+      routes: ROUTES,
+      handlers: { ...baseHandlers(store), "memory.list": memoryHandler },
+    });
+    expect(await screen.findByRole("link", { name: /Decision page in company memory/ })).toHaveAttribute(
+      "href",
+      "/memory/page/decisions/approval-ap-col-2.md",
+    );
+  });
 });

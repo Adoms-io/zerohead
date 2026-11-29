@@ -1,7 +1,7 @@
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import { applyEventToQueryCache, queryKeys } from "./events";
-import type { Approval, EventFrame } from "./types";
+import type { Approval, BudgetsListResult, EventFrame } from "./types";
 
 function approval(partial: Partial<Approval> = {}): Approval {
   return {
@@ -106,10 +106,11 @@ describe("approval events", () => {
 });
 
 describe("budget and usage events", () => {
-  it("a budget incident refreshes budgets, costs, agents and the activity feed", () => {
+  it("a budget incident refreshes budgets, incidents, costs, agents and the activity feed", () => {
     const qc = client();
     const keys = [
       queryKeys.budgets("c1"),
+      queryKeys.budgetIncidents("c1"),
       queryKeys.costs("c1", 0, 1, "agent"),
       queryKeys.agents("c1"),
       queryKeys.activity("c1", 500),
@@ -121,9 +122,14 @@ describe("budget and usage events", () => {
         incident: {
           id: "i1",
           budget_id: "b1",
+          budget_scope: "company",
+          budget_agent_id: null,
           agent_id: null,
           kind: "warning",
           month: "2026-11",
+          spend_e7: 8_000_000,
+          limit_e7: 10_000_000,
+          reservation_e7: 5_000_000,
           created_at: 1,
         },
       }),
@@ -133,9 +139,35 @@ describe("budget and usage events", () => {
     }
   });
 
-  it("usage limited and cleared refresh the install-wide usage windows", () => {
+  it("budget.fault_raised and budget.fault_cleared update the loaded budgets cache and invalidate agents", () => {
+    const qc = client();
+    qc.setQueryData<BudgetsListResult>(queryKeys.budgets("c1"), { budgets: [] });
+    qc.setQueryData(queryKeys.agents("c1"), []);
+    qc.setQueryData(queryKeys.activity("c1", 50), []);
+
+    const fault = { raised_at: 5000, run_id: "r1", detail: "disk full" };
+    applyEventToQueryCache(qc, frame("budget.fault_raised", { fault }));
+    expect(qc.getQueryData<BudgetsListResult>(queryKeys.budgets("c1"))?.fault).toEqual(fault);
+    expect(qc.getQueryState(queryKeys.budgets("c1"))?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(queryKeys.agents("c1"))?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(queryKeys.activity("c1", 50))?.isInvalidated).toBe(true);
+
+    // Clearing removes the fault immediately and invalidates again.
+    qc.setQueryData(queryKeys.agents("c1"), []);
+    applyEventToQueryCache(qc, frame("budget.fault_cleared", {}, 2));
+    expect(qc.getQueryData<BudgetsListResult>(queryKeys.budgets("c1"))?.fault).toBeUndefined();
+    expect(qc.getQueryState(queryKeys.agents("c1"))?.isInvalidated).toBe(true);
+
+    // Never synthesizes an unloaded budgets cache from a fault event.
+    const qc2 = client();
+    applyEventToQueryCache(qc2, frame("budget.fault_raised", { fault }));
+    expect(qc2.getQueryData(queryKeys.budgets("c1"))).toBeUndefined();
+  });
+
+  it("usage limited and cleared refresh the install-wide usage windows and agents", () => {
     const qc = client();
     qc.setQueryData(queryKeys.usageWindows(), []);
+    qc.setQueryData(queryKeys.agents("c1"), []);
     applyEventToQueryCache(
       qc,
       frame("usage.limited", {
@@ -146,9 +178,12 @@ describe("budget and usage events", () => {
       }),
     );
     expect(qc.getQueryState(queryKeys.usageWindows())?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(queryKeys.agents("c1"))?.isInvalidated).toBe(true);
     qc.setQueryData(queryKeys.usageWindows(), []);
+    qc.setQueryData(queryKeys.agents("c1"), []);
     applyEventToQueryCache(qc, frame("usage.cleared", { adapter: "claude_code" }, 2));
     expect(qc.getQueryState(queryKeys.usageWindows())?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(queryKeys.agents("c1"))?.isInvalidated).toBe(true);
   });
 
   it("a finished run refreshes the period's costs", () => {

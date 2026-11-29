@@ -31,7 +31,7 @@ const STATE_TEXT: Record<PushState["kind"], string> = {
  * through `browser` so tests can replace them; by default it is the real browser.
  */
 export function NotificationsCard({ browser: injected }: { browser?: PushBrowser }) {
-  const { client } = useApi();
+  const { client, connection } = useApi();
   const browser = useMemo(() => injected ?? browserPushEnv(), [injected]);
   const server = useMemo<PushServer>(
     () => ({
@@ -64,15 +64,34 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
       const next = await readPushState(browser);
       if (cancelled) return;
       setState(next);
-      if (next.kind === "on") {
-        // After re-pairing, the browser may hold a subscription the server has forgotten.
-        void reregisterPush(browser, server).catch(() => undefined);
-      }
     })();
     return () => {
       cancelled = true;
     };
-  }, [browser, server]);
+  }, [browser]);
+
+  // Wait for the WebSocket connection before re-registering an existing browser subscription
+  // (for example after re-pairing), and retry briefly on transient failure.
+  useEffect(() => {
+    if (state.kind !== "on" || connection.state !== "connected") return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let attempts = 0;
+
+    const attempt = () => {
+      attempts += 1;
+      void reregisterPush(browser, server).catch(() => {
+        if (cancelled || attempts >= 3) return;
+        timer = setTimeout(attempt, attempts * 1500);
+      });
+    };
+
+    attempt();
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [state.kind, connection.state, browser, server]);
 
   async function run(action: () => Promise<void>, failure: string) {
     setBusy(true);
@@ -107,7 +126,7 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
       </p>
       <p className="text-xs text-[var(--text-muted)]">
         You get one when an agent asks for an approval, a run fails, a budget warning or stop
-        happens, or a subscription window fills.
+        happens, spend cannot be recorded, or a subscription window fills.
       </p>
 
       {error ? <InlineAlert>{error}</InlineAlert> : null}

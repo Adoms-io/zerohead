@@ -1,7 +1,14 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
-import type { Agent, Budget, CostSummaryRow, UsageWindow } from "../api/types";
+import type {
+  Agent,
+  Budget,
+  BudgetIncident,
+  CostSummaryRow,
+  UsageWindow,
+} from "../api/types";
+import { SPEND_FAULT_HOLD_REASON } from "../lib/governance";
 import { SpendLayout } from "../components/spending/SpendLayout";
 import { ADA, renderInShell, RpcFailure, type RpcHandlers } from "../test/harness";
 import { AgentDetailPage } from "./AgentDetailPage";
@@ -46,8 +53,26 @@ function row(partial: Partial<CostSummaryRow>): CostSummaryRow {
   return {
     agent_id: "agent-1",
     cost_e7: 0,
+    estimated_cost_e7: 0,
     unpriced_input_tokens: 0,
     unpriced_output_tokens: 0,
+    ...partial,
+  };
+}
+
+function incident(partial: Partial<BudgetIncident> = {}): BudgetIncident {
+  return {
+    id: "inc-1",
+    budget_id: "b-company",
+    budget_scope: "company",
+    budget_agent_id: null,
+    agent_id: null,
+    kind: "warning",
+    month: "2026-11",
+    spend_e7: 8_000_000,
+    limit_e7: 10_000_000,
+    reservation_e7: 5_000_000,
+    created_at: 1000,
     ...partial,
   };
 }
@@ -173,67 +198,215 @@ describe("Budgets screen", () => {
     expect(adaCard).not.toHaveTextContent("$0.00");
   });
 
-  it("lists budget incidents: what, when and which budget", async () => {
-    await renderInShell({
+  it("lists budget incidents from budgets.incidents with amounts, budget scope, and Load older", async () => {
+    const user = userEvent.setup();
+    const { calls } = await renderInShell({
       entry: "/budgets",
       routes: ROUTES,
       handlers: handlers({
         "budgets.list": () => ({
           budgets: [budget(), budget({ id: "b-bob", scope: "agent", agent_id: "agent-2" })],
         }),
-        "activity.list": () => ({
-          activity: [
+        "budgets.incidents": (params) =>
+          params.before === "i2"
+            ? {
+                incidents: [
+                  incident({
+                    id: "i3",
+                    budget_id: "b-company",
+                    budget_scope: "company",
+                    agent_id: "agent-1",
+                    kind: "blocked",
+                    month: "2026-10",
+                    spend_e7: 6_000_000,
+                    limit_e7: 10_000_000,
+                    reservation_e7: 5_000_000,
+                    created_at: 500,
+                  }),
+                ],
+              }
+            : {
+                incidents: [
+                  incident({
+                    id: "i1",
+                    budget_id: "b-bob",
+                    budget_scope: "agent",
+                    budget_agent_id: "agent-2",
+                    agent_id: "agent-2",
+                    kind: "stop",
+                    month: "2026-11",
+                    spend_e7: 20_000_000,
+                    limit_e7: 20_000_000,
+                    created_at: 2000,
+                  }),
+                  incident({
+                    id: "i2",
+                    budget_id: "b-company",
+                    budget_scope: "company",
+                    kind: "warning",
+                    month: "2026-11",
+                    spend_e7: 80_000_000,
+                    limit_e7: 100_000_000,
+                    created_at: 1000,
+                  }),
+                ],
+                next_before: "i2",
+              },
+      }),
+    });
+    const section = await screen.findByRole("region", { name: "Budget incidents" });
+    const items = within(section).getAllByRole("listitem");
+    expect(items).toHaveLength(2);
+    expect(items[0]).toHaveTextContent("Limit reached: runs stopped");
+    expect(items[0]).toHaveTextContent("Bob's budget");
+    expect(items[0]).toHaveTextContent("$2.00 of $2.00 limit");
+    expect(items[0]).toHaveTextContent("2026-11");
+    expect(items[1]).toHaveTextContent("Warning point reached");
+    expect(items[1]).toHaveTextContent("Company budget");
+    expect(items[1]).toHaveTextContent("$8.00 of $10.00 limit");
+    // Does not read activity.list for incidents.
+    expect(calls.some((c) => c.method === "activity.list")).toBe(false);
+
+    await user.click(within(section).getByRole("button", { name: "Load older" }));
+    await waitFor(() => expect(within(section).getAllByRole("listitem")).toHaveLength(3));
+    const third = within(section).getAllByRole("listitem")[2]!;
+    expect(third).toHaveTextContent("Run blocked by the budget");
+    expect(third).toHaveTextContent("$0.60 of $1.00 limit ($0.50 held back per run)");
+    expect(third).toHaveTextContent("Ada held");
+    expect(within(section).queryByRole("button", { name: "Load older" })).toBeNull();
+  });
+
+  it("an agent held by its budget says which budget holds it on the spending screen too", async () => {
+    await renderInShell({
+      entry: "/budgets",
+      routes: ROUTES,
+      handlers: handlers({
+        "agents.list": () => ({
+          agents: [
             {
-              id: "a1",
-              actor: "system",
-              action: "budget.incident",
-              entity_type: "budget",
-              entity_id: "b-bob",
-              details: { incident_id: "i1", kind: "stop", month: "2026-11", agent_id: "agent-2" },
-              created_at: 2000,
-            },
-            {
-              id: "a2",
-              actor: "system",
-              action: "budget.incident",
-              entity_type: "budget",
-              entity_id: "b-company",
-              details: { incident_id: "i2", kind: "warning", month: "2026-11", agent_id: null },
-              created_at: 1000,
-            },
-            {
-              id: "a3",
-              actor: "system",
-              action: "budget.incident",
-              entity_type: "budget",
-              entity_id: "b-gone",
-              details: { incident_id: "i3", kind: "blocked", month: "2026-10", agent_id: "agent-1" },
-              created_at: 500,
+              ...ADA,
+              budget_blocked: true,
+              hold_reason: "monthly budget reached",
+              holds: [{ type: "budget_reached", budget_id: "b-company", scope: "company" }],
             },
           ],
         }),
       }),
     });
-    const section = await screen.findByRole("region", { name: "Budget incidents" });
-    const items = within(section).getAllByRole("listitem");
-    expect(items[0]).toHaveTextContent("Limit reached: runs stopped");
-    expect(items[0]).toHaveTextContent("Bob's budget");
-    expect(items[0]).toHaveTextContent("2026-11");
-    expect(items[1]).toHaveTextContent("Warning point reached");
-    expect(items[1]).toHaveTextContent("Company budget");
-    expect(items[2]).toHaveTextContent("Run blocked by the budget");
-    expect(items[2]).toHaveTextContent("A removed budget (Ada)");
+    expect(
+      await screen.findByText(/Held by the company monthly budget\. No new run starts for this agent\./),
+    ).toBeInTheDocument();
   });
 
-  it("an agent held by its budget says so on the spending screen too", async () => {
+  it("shows estimates separately from priced spend, explains where they come from, and counts them against the budget bar", async () => {
     await renderInShell({
       entry: "/budgets",
       routes: ROUTES,
       handlers: handlers({
-        "agents.list": () => ({ agents: [{ ...ADA, budget_blocked: true, hold_reason: "monthly budget reached" }] }),
+        "budgets.list": () => ({ budgets: [budget({ limit_e7: 10_000_000 })] }), // $1.00 limit
+        "costs.summary": () => ({
+          rows: [row({ agent_id: "agent-1", cost_e7: 3_000_000, estimated_cost_e7: 5_000_000 })],
+        }),
       }),
     });
-    expect(await screen.findByText(/Held by a budget\. Runs resume when the month rolls over/)).toBeInTheDocument();
+    expect(await screen.findByTestId("company-spent")).toHaveTextContent("$0.30");
+    expect(screen.getByTestId("company-estimated")).toHaveTextContent("+ $0.50 estimated");
+    expect(screen.getByTestId("estimates-notice")).toHaveTextContent(
+      /runs that ended without reporting usage/i,
+    );
+    // Bar counts $0.30 + $0.50 = $0.80 of $1.00 (80% -> warning).
+    const bar = screen.getByRole("progressbar", { name: /Company budget: \$0\.80 of \$1\.00/ });
+    expect(bar).toHaveAttribute("aria-valuenow", "80");
+    expect(screen.getByText(/Warning point reached · 80%/)).toBeInTheDocument();
+  });
+
+  it("says 'no priced usage' instead of $0.00 on the company card when all usage is unpriced", async () => {
+    await renderInShell({
+      entry: "/budgets",
+      routes: ROUTES,
+      handlers: handlers({
+        "costs.summary": () => ({
+          rows: [row({ agent_id: "agent-1", cost_e7: 0, unpriced_input_tokens: 400, unpriced_output_tokens: 50 })],
+        }),
+      }),
+    });
+    const spent = await screen.findByTestId("company-spent");
+    expect(spent).toHaveTextContent("no priced usage");
+    expect(spent).not.toHaveTextContent("$0.00");
+  });
+
+  it("renders a full striped over-limit bar for a $0.00 budget with $0.00 spent", async () => {
+    await renderInShell({
+      entry: "/budgets",
+      routes: ROUTES,
+      handlers: handlers({
+        "budgets.list": () => ({ budgets: [budget({ limit_e7: 0 })] }),
+        "costs.summary": () => ({ rows: [] }),
+      }),
+    });
+    const bar = await screen.findByRole("progressbar", { name: /Company budget: \$0\.00 of \$0\.00/ });
+    expect(bar).toHaveAttribute("aria-valuenow", "100");
+    expect(screen.getByText(/Over the limit · 0%/)).toBeInTheDocument();
+  });
+
+  it("shows the spend-recording fault banner with run link, confirmation, live clear, and conflict handling", async () => {
+    const user = userEvent.setup();
+    let fault: { raised_at: number; run_id?: string; detail: string } | undefined = {
+      raised_at: Date.UTC(2026, 10, 29, 12, 0),
+      run_id: "run-bad-1",
+      detail: "could not record the cost of run run-bad-1: disk full",
+    };
+    const { calls, emit } = await renderInShell({
+      entry: "/budgets",
+      routes: ROUTES,
+      handlers: handlers({
+        "budgets.list": () => ({ budgets: [], ...(fault ? { fault } : {}) }),
+        "budgets.acknowledge_fault": () => {
+          fault = undefined;
+          return {};
+        },
+        "agents.list": () => ({
+          agents: [
+            {
+              ...ADA,
+              budget_blocked: Boolean(fault),
+              hold_reason: fault ? SPEND_FAULT_HOLD_REASON : null,
+              holds: fault ? [{ type: "spend_fault" }] : [],
+            },
+          ],
+        }),
+      }),
+    });
+
+    const banner = await screen.findByTestId("spend-fault-banner");
+    expect(banner).toHaveTextContent("Spend could not be recorded");
+    expect(banner).toHaveTextContent("Missing spend is not reconstructed.");
+    expect(banner).toHaveTextContent("disk full");
+    expect(within(banner).getByRole("link", { name: "Open run" })).toHaveAttribute("href", "/runs/run-bad-1");
+
+    // Held agent on the spending screen also names the spend fault, not a monthly budget.
+    const adaCard = screen.getByRole("link", { name: "Ada" }).closest("li")!;
+    expect(adaCard).toHaveTextContent(/spend could not be recorded/i);
+    expect(adaCard).not.toHaveTextContent(/Held by a monthly budget/i);
+
+    // Acknowledge requires confirmation first.
+    await user.click(within(banner).getByRole("button", { name: "Acknowledge" }));
+    expect(calls.some((c) => c.method === "budgets.acknowledge_fault")).toBe(false);
+    expect(within(banner).getByText(/Missing spend from the failed record is not reconstructed/)).toBeInTheDocument();
+    await user.click(within(banner).getByRole("button", { name: "Confirm acknowledge" }));
+
+    await waitFor(() => expect(screen.queryByTestId("spend-fault-banner")).toBeNull());
+    expect(calls.find((c) => c.method === "budgets.acknowledge_fault")?.params).toEqual({
+      company_id: "comp-1",
+    });
+
+    // A live budget.fault_raised event brings the banner back immediately; budget.fault_cleared removes it.
+    fault = { raised_at: Date.UTC(2026, 10, 29, 13, 0), detail: "second write failed" };
+    await emit("budget.fault_raised", { fault });
+    expect(await screen.findByTestId("spend-fault-banner")).toHaveTextContent("second write failed");
+    fault = undefined;
+    await emit("budget.fault_cleared", {});
+    await waitFor(() => expect(screen.queryByTestId("spend-fault-banner")).toBeNull());
   });
 
   it("sets a budget: parses dollars exactly, sends integers, and closes", async () => {
@@ -409,7 +582,7 @@ describe("Costs screen", () => {
     window.localStorage.clear();
   });
 
-  it("splits priced cost and unpriced tokens into separate columns, by agent and by day, and never shows unpriced as $0.00", async () => {
+  it("splits priced cost, estimates, and unpriced tokens into separate columns, by agent and by day, and never shows unpriced as $0.00", async () => {
     const { calls } = await renderInShell({
       entry: "/budgets/costs",
       routes: ROUTES,
@@ -418,32 +591,36 @@ describe("Costs screen", () => {
           params.group_by === "day"
             ? {
                 rows: [
-                  { day: "2026-11-27", cost_e7: 5_000_000, unpriced_input_tokens: 0, unpriced_output_tokens: 0 },
-                  { day: "2026-11-28", cost_e7: 0, unpriced_input_tokens: 700, unpriced_output_tokens: 80 },
+                  { day: "2026-11-27", cost_e7: 5_000_000, estimated_cost_e7: 0, unpriced_input_tokens: 0, unpriced_output_tokens: 0 },
+                  { day: "2026-11-28", cost_e7: 0, estimated_cost_e7: 4_000_000, unpriced_input_tokens: 700, unpriced_output_tokens: 80 },
                 ],
               }
             : {
                 rows: [
                   row({ agent_id: "agent-1", cost_e7: 5_000_000 }),
-                  row({ agent_id: "agent-2", cost_e7: 0, unpriced_input_tokens: 700, unpriced_output_tokens: 80 }),
+                  row({ agent_id: "agent-2", cost_e7: 0, estimated_cost_e7: 4_000_000, unpriced_input_tokens: 700, unpriced_output_tokens: 80 }),
                 ],
               },
       }),
     });
     expect(await screen.findByTestId("costs-total")).toHaveTextContent("$0.50");
+    expect(screen.getByTestId("costs-estimated-total")).toHaveTextContent("$0.40");
+    expect(screen.getByText(/Estimates come from runs that ended without reporting usage/)).toBeInTheDocument();
     expect(screen.getByText(/Some usage has no price reported \(700 input \/ 80 output tokens\)/)).toBeInTheDocument();
 
     const byAgent = screen.getByRole("table", { name: "By agent" });
     const headers = within(byAgent).getAllByRole("columnheader").map((h) => h.textContent);
-    expect(headers).toEqual(["Agent", "Priced cost", "No price reported"]);
+    expect(headers).toEqual(["Agent", "Priced", "Estimated", "No price reported"]);
     const bobRow = within(byAgent).getByRole("row", { name: /Bob/ });
     const cells = within(bobRow).getAllByRole("cell");
     expect(cells[0]).toHaveTextContent("—"); // priced cost: none, not $0.00
     expect(cells[0]).not.toHaveTextContent("$");
-    expect(cells[1]).toHaveTextContent("700 in / 80 out");
+    expect(cells[1]).toHaveTextContent("$0.40"); // estimate still shown when cost_e7 === 0
+    expect(cells[2]).toHaveTextContent("700 in / 80 out");
     const adaRow = within(byAgent).getByRole("row", { name: /Ada/ });
     expect(within(adaRow).getAllByRole("cell")[0]).toHaveTextContent("$0.50");
     expect(within(adaRow).getAllByRole("cell")[1]).toHaveTextContent("—");
+    expect(within(adaRow).getAllByRole("cell")[2]).toHaveTextContent("—");
 
     const byDay = screen.getByRole("table", { name: "By day (UTC)" });
     const dayRows = within(byDay).getAllByRole("row").slice(1);
@@ -452,6 +629,21 @@ describe("Costs screen", () => {
 
     expect(screen.getByText(/Days and months are UTC/)).toBeInTheDocument();
     expect(calls.filter((c) => c.method === "costs.summary").map((c) => c.params.group_by).sort()).toEqual(["agent", "day"]);
+  });
+
+  it("says 'no priced usage' instead of $0.00 under Priced total when all usage in the period is unpriced", async () => {
+    await renderInShell({
+      entry: "/budgets/costs",
+      routes: ROUTES,
+      handlers: handlers({
+        "costs.summary": () => ({
+          rows: [row({ agent_id: "agent-1", cost_e7: 0, unpriced_input_tokens: 300, unpriced_output_tokens: 40 })],
+        }),
+      }),
+    });
+    const total = await screen.findByTestId("costs-total");
+    expect(total).toHaveTextContent("no priced usage");
+    expect(total).not.toHaveTextContent("$0.00");
   });
 
   it("asks the server for each period on UTC boundaries", async () => {
@@ -538,6 +730,47 @@ describe("Subscription usage screen", () => {
     expect(await screen.findByText("No usage windows reported yet")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "See recent runs" })).toHaveAttribute("href", "/runs");
   });
+
+  it("lets the owner clear an exhausted usage window behind a confirmation and shows the 8-day cap", async () => {
+    const user = userEvent.setup();
+    let windows: UsageWindow[] = [
+      {
+        adapter: "claude_code",
+        label: "seven_day",
+        used_pct: 100,
+        resets_at: NOW + 365 * 86_400_000, // 1 year away -> capped at 8 days
+        observed_at: NOW - 60_000,
+      },
+    ];
+    const { calls } = await renderInShell({
+      entry: "/usage",
+      routes: ROUTES,
+      handlers: handlers({
+        "usage.windows": () => ({ windows }),
+        "usage.clear": (params) => {
+          windows = windows.filter(
+            (w) => !(w.adapter === params.adapter && w.label === params.label),
+          );
+          return { windows };
+        },
+      }),
+    });
+
+    const claude = await screen.findByRole("region", { name: "Claude Code" });
+    expect(within(claude).getByText(/capped at 8 days from when it was seen/i)).toBeInTheDocument();
+    await user.click(within(claude).getByRole("button", { name: "Clear this limit" }));
+    expect(calls.some((c) => c.method === "usage.clear")).toBe(false);
+    expect(within(claude).getByText(/reported reset time was wrong/i)).toBeInTheDocument();
+    await user.click(within(claude).getByRole("button", { name: "Confirm clear" }));
+
+    await waitFor(() =>
+      expect(screen.getByText("No usage windows reported yet")).toBeInTheDocument(),
+    );
+    expect(calls.find((c) => c.method === "usage.clear")?.params).toEqual({
+      adapter: "claude_code",
+      label: "seven_day",
+    });
+  });
 });
 
 describe("Why an agent is held", () => {
@@ -614,6 +847,46 @@ describe("Why an agent is held", () => {
     await screen.findByText("Ada");
     expect(screen.queryByRole("list", { name: "Why this agent is not running" })).toBeNull();
   });
+
+  it("probes: shows spend fault, waiting on running run, unknown hold reason, and budget_fault on Run now", async () => {
+    const user = userEvent.setup();
+    await renderInShell({
+      entry: "/agents",
+      routes: ROUTES,
+      handlers: {
+        "agents.list": () => ({
+          agents: [
+            { ...ADA, budget_blocked: true, hold_reason: SPEND_FAULT_HOLD_REASON },
+            {
+              ...BOB,
+              hold_reason: "waiting for a running run to finish",
+              holds: [{ type: "budget_reserved", budget_id: "b-company", scope: "company" }],
+            },
+            { ...ADA, id: "agent-3", name: "Cal", hold_reason: "manual compliance freeze" },
+          ],
+        }),
+        "agents.run_now": () => {
+          throw new RpcFailure("budget_fault", "spend could not be recorded");
+        },
+      },
+    });
+    const lists = await screen.findAllByRole("list", { name: "Why this agent is not running" });
+    expect(lists).toHaveLength(3);
+    expect(lists[0]).toHaveTextContent(/spend could not be recorded/i);
+    expect(lists[0]).toHaveTextContent(/acknowledge the fault/i);
+    expect(lists[0]).not.toHaveTextContent(/Held by a monthly budget/i);
+
+    expect(lists[1]).toHaveTextContent(/Waiting for a running run to finish under the company budget/i);
+    expect(lists[1]).toHaveTextContent(/No action needed/i);
+
+    expect(lists[2]).toHaveTextContent("manual compliance freeze");
+    expect(lists[2]).not.toHaveTextContent(/monthly budget/i);
+
+    await user.click(screen.getByRole("button", { name: "Run Ada now" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(/Spend could not be recorded for this company/i);
+    expect(alert).toHaveTextContent(/acknowledge it/i);
+  });
 });
 
 describe("A run's cost", () => {
@@ -646,6 +919,30 @@ describe("A run's cost", () => {
     });
     expect(await screen.findByText("$0.30")).toBeInTheDocument();
     expect(screen.queryByText("No price reported")).toBeNull();
+    await act(async () => undefined);
+  });
+
+  it("a run charged an estimate shows the estimate clearly and notes no usage was reported", async () => {
+    await renderInShell({
+      entry: "/runs/run-1",
+      routes: ROUTES,
+      handlers: {
+        "runs.get": () => ({
+          run: {
+            ...RUN,
+            status: "timed_out",
+            input_tokens: null,
+            output_tokens: null,
+            cost_e7: null,
+            estimated_cost_e7: 5_000_000,
+          },
+        }),
+        "runs.log": () => ({ entries: [] }),
+        "agents.get": () => ({ agent: ADA }),
+      },
+    });
+    expect(await screen.findByText("$0.50 (estimate)")).toBeInTheDocument();
+    expect(screen.getByText("Run ended without reporting usage.")).toBeInTheDocument();
     await act(async () => undefined);
   });
 });

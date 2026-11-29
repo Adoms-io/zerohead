@@ -88,6 +88,7 @@ export function RunDetailPage() {
   const isStreaming = run.status === "running" || run.status === "queued";
   const tokens = formatTokens(run.input_tokens, run.output_tokens);
   const cost = formatCostE7(run.cost_e7);
+  const estimatedCost = formatCostE7(run.estimated_cost_e7 ?? null);
   const agent = agentQuery.data;
   const task = taskQuery.data;
 
@@ -182,7 +183,19 @@ export function RunDetailPage() {
           <div>
             <dt className="text-[var(--text-muted)]">Cost</dt>
             <dd className="mt-0.5 font-medium text-[var(--text)] tabular-nums">
-              {cost ?? (tokens ? "No price reported" : "—")}
+              {cost ??
+                (estimatedCost ? (
+                  <>
+                    <span>{estimatedCost} (estimate)</span>
+                    <span className="mt-0.5 block font-normal text-[var(--text-muted)]">
+                      Run ended without reporting usage.
+                    </span>
+                  </>
+                ) : tokens ? (
+                  "No price reported"
+                ) : (
+                  "—"
+                ))}
             </dd>
           </div>
         </dl>

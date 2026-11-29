@@ -1,8 +1,38 @@
 import { isApiError } from "../api/types";
 
-/** Where the server writes a decision into company memory. */
+/** Default path where the server writes a decision into company memory. */
 export function approvalDecisionPath(approvalId: string): string {
   return `decisions/approval-${approvalId}.md`;
+}
+
+/**
+ * Finds the decision page for `approvalId` in company memory, including collision-suffixed
+ * paths (`decisions/approval-<id>-2.md`, `-3.md`, …) when an earlier page already existed.
+ */
+export function findApprovalDecisionPath(
+  approvalId: string,
+  paths: Iterable<string>,
+): string | null {
+  const prefix = `decisions/approval-${approvalId}`;
+  const exact = `${prefix}.md`;
+  let foundExact = false;
+  let bestSuffix = 0;
+  let bestSuffixedPath: string | null = null;
+  for (const path of paths) {
+    if (path === exact) {
+      foundExact = true;
+      continue;
+    }
+    if (!path.startsWith(`${prefix}-`) || !path.endsWith(".md")) continue;
+    const raw = path.slice(prefix.length + 1, -3);
+    if (!/^\d+$/.test(raw)) continue;
+    const n = Number(raw);
+    if (n > bestSuffix) {
+      bestSuffix = n;
+      bestSuffixedPath = path;
+    }
+  }
+  return bestSuffixedPath ?? (foundExact ? exact : null);
 }
 
 /** What the owner sees when a decision is refused, in plain words. */

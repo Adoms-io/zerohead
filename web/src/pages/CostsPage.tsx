@@ -25,11 +25,18 @@ import { formatMoneyE7 } from "../lib/money";
 
 function PricedCell({ row }: { row: CostSummaryRow }) {
   const hasUnpriced = row.unpriced_input_tokens + row.unpriced_output_tokens > 0;
-  // Only unpriced usage in this row: there is no priced spend to show, so show a dash, not $0.00.
-  if (row.cost_e7 === 0 && hasUnpriced) {
+  // When a row has only unpriced usage or only an estimate, there is no priced spend: show a dash, not $0.00.
+  if (row.cost_e7 === 0 && (hasUnpriced || row.estimated_cost_e7 > 0)) {
     return <span className="text-[var(--text-muted)]">—</span>;
   }
   return <>{formatMoneyE7(row.cost_e7)}</>;
+}
+
+function EstimatedCell({ row }: { row: CostSummaryRow }) {
+  if (row.estimated_cost_e7 === 0) {
+    return <span className="text-[var(--text-muted)]">—</span>;
+  }
+  return <>{formatMoneyE7(row.estimated_cost_e7)}</>;
 }
 
 function UnpricedCell({ row }: { row: CostSummaryRow }) {
@@ -62,13 +69,16 @@ function CostTable({
           <caption className="sr-only">{caption}</caption>
           <thead className="bg-[var(--surface-subtle)] text-xs text-[var(--text-secondary)]">
             <tr>
-              <th scope="col" className="w-[34%] px-3 py-2 font-semibold">
+              <th scope="col" className="w-[27%] px-2.5 py-2 font-semibold sm:px-3">
                 {firstColumn}
               </th>
-              <th scope="col" className="w-[26%] px-2 py-2 text-right font-semibold">
-                Priced cost
+              <th scope="col" className="w-[23%] px-1.5 py-2 text-right font-semibold sm:px-2">
+                Priced
               </th>
-              <th scope="col" className="px-3 py-2 text-right font-semibold">
+              <th scope="col" className="w-[22%] px-1.5 py-2 text-right font-semibold sm:px-2">
+                Estimated
+              </th>
+              <th scope="col" className="w-[28%] px-2.5 py-2 text-right font-semibold sm:px-3">
                 No price reported
               </th>
             </tr>
@@ -78,14 +88,17 @@ function CostTable({
               <tr key={key}>
                 <th
                   scope="row"
-                  className="px-3 py-2.5 align-top font-medium break-words text-[var(--text)]"
+                  className="px-2.5 py-2.5 align-top font-medium break-words text-[var(--text)] sm:px-3"
                 >
                   {label(row)}
                 </th>
-                <td className="px-2 py-2.5 text-right align-top tabular-nums text-[var(--text)]">
+                <td className="px-1.5 py-2.5 text-right align-top tabular-nums break-words text-[var(--text)] sm:px-2">
                   <PricedCell row={row} />
                 </td>
-                <td className="px-3 py-2.5 text-right align-top text-xs tabular-nums break-words text-[var(--text-secondary)]">
+                <td className="px-1.5 py-2.5 text-right align-top tabular-nums break-words text-[var(--text-secondary)] sm:px-2">
+                  <EstimatedCell row={row} />
+                </td>
+                <td className="px-2.5 py-2.5 text-right align-top text-xs tabular-nums break-words text-[var(--text-secondary)] sm:px-3">
                   <UnpricedCell row={row} />
                 </td>
               </tr>
@@ -111,6 +124,8 @@ export function CostsPage() {
   const isOfflineUnloaded =
     byAgent.data === undefined && !byAgent.isError && connection.state !== "connected";
   const totals = totalCosts(byAgent.data ?? []);
+  const noPricedUsage =
+    totals.pricedE7 === 0 && (totals.hasUnpriced || totals.hasEstimated);
 
   return (
     <div className="space-y-4">
@@ -119,7 +134,11 @@ export function CostsPage() {
         subtitle="What agents spent, by agent and by day. Days and months are UTC."
       />
 
-      <div role="group" aria-label="Period" className="flex gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1">
+      <div
+        role="group"
+        aria-label="Period"
+        className="flex gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1"
+      >
         {PERIOD_ORDER.map((key) => (
           <button
             key={key}
@@ -161,13 +180,40 @@ export function CostsPage() {
       ) : (
         <>
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
-            <p className="text-xs text-[var(--text-muted)]">Priced total</p>
-            <p
-              data-testid="costs-total"
-              className="mt-0.5 text-2xl font-semibold tracking-tight text-[var(--text)] tabular-nums"
-            >
-              {formatMoneyE7(totals.pricedE7)}
-            </p>
+            <div className="flex flex-wrap gap-6">
+              <div>
+                <p className="text-xs text-[var(--text-muted)]">Priced total</p>
+                <p
+                  data-testid="costs-total"
+                  className="mt-0.5 text-2xl font-semibold tracking-tight text-[var(--text)] tabular-nums"
+                >
+                  {noPricedUsage ? (
+                    <span className="text-base font-medium text-[var(--text-muted)]">
+                      no priced usage
+                    </span>
+                  ) : (
+                    formatMoneyE7(totals.pricedE7)
+                  )}
+                </p>
+              </div>
+              {totals.hasEstimated ? (
+                <div>
+                  <p className="text-xs text-[var(--text-muted)]">Estimated total</p>
+                  <p
+                    data-testid="costs-estimated-total"
+                    className="mt-0.5 text-2xl font-semibold tracking-tight text-[var(--text)] tabular-nums"
+                  >
+                    {formatMoneyE7(totals.estimatedE7)}
+                  </p>
+                </div>
+              ) : null}
+            </div>
+            {totals.hasEstimated ? (
+              <InlineAlert tone="warning" className="mt-3">
+                Estimates come from runs that ended without reporting usage. They are counted
+                against budgets and kept separate from priced spend.
+              </InlineAlert>
+            ) : null}
             {totals.hasUnpriced ? (
               <InlineAlert tone="warning" className="mt-3">
                 Some usage has no price reported ({formatTokenCount(totals.unpricedInput)} input /{" "}

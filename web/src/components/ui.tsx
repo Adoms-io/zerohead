@@ -1,5 +1,6 @@
 import type {
   ButtonHTMLAttributes,
+  HTMLAttributes,
   InputHTMLAttributes,
   ReactNode,
   SelectHTMLAttributes,
@@ -125,7 +126,8 @@ export function InlineAlert({
   tone = "error",
   className = "",
   children,
-}: {
+  ...rest
+}: HTMLAttributes<HTMLDivElement> & {
   tone?: "error" | "success" | "warning";
   className?: string;
   children: ReactNode;
@@ -140,6 +142,7 @@ export function InlineAlert({
     <div
       role={tone === "error" ? "alert" : "status"}
       className={`rounded-lg border px-3 py-2 text-xs break-words ${styles} ${className}`}
+      {...rest}
     >
       {children}
     </div>

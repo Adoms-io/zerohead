@@ -47,6 +47,7 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "memory.proposals": { proposals: [] },
   "approvals.list": { approvals: [] },
   "budgets.list": { budgets: [] },
+  "budgets.incidents": { incidents: [] },
   "costs.summary": { rows: [] },
   "usage.windows": { windows: [] },
   "activity.list": { activity: [] },

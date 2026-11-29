@@ -40,7 +40,7 @@ export function BudgetBar({
   label: string;
 }) {
   const status = budgetStatus(budget, spentE7);
-  const fill = Math.min(100, status.percent);
+  const fill = status.level === "over" ? 100 : Math.min(100, status.percent);
   return (
     <div className="space-y-1.5">
       <div

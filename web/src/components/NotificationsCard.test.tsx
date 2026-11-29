@@ -217,12 +217,43 @@ describe("Notifications on this device", () => {
     expect(hasSubscription()).toBe(false);
   });
 
+  it("waits for the WebSocket connection before re-registering and retries after a transient failure", async () => {
+    let attempts = 0;
+    const { browser } = standInBrowser({ permission: "granted", existing: true });
+    const view = mount(browser, (method, _params, ws, id) => {
+      if (method === "push.subscribe") {
+        attempts += 1;
+        if (attempts === 1) {
+          ws.replyError(id, "internal", "temporary");
+          return true;
+        }
+      }
+    });
+    // State becomes "on" locally while still disconnected: no RPC sent yet.
+    await waitFor(() =>
+      expect(screen.getByTestId("notifications-state")).toHaveAttribute("data-state", "on"),
+    );
+    expect(view.calls.some((c) => c.method === "push.subscribe")).toBe(false);
+
+    // Once connected, it tries, fails once, and retries automatically.
+    await view.open();
+    await waitFor(() => expect(attempts).toBe(1));
+    await waitFor(() => expect(attempts).toBe(2), { timeout: 3000 });
+  });
+
+  it("mentions spend-recording faults in the notification explanation", async () => {
+    const { browser } = standInBrowser();
+    const view = mount(browser);
+    await view.open();
+    expect(await screen.findByText(/spend cannot be recorded/i)).toBeInTheDocument();
+  });
+
   it("the Settings screen includes the card and, in a browser without push (jsdom), says so instead of failing", async () => {
     // Settings uses the real browser object, which in jsdom has no push APIs.
     const view = mount(standInBrowser().browser, undefined, "settings");
     await view.open();
     expect(await screen.findByText("Notifications on this device")).toBeInTheDocument();
     const state = await screen.findByTestId("notifications-state");
-    expect(["unsupported", "insecure", "off"]).toContain(state.getAttribute("data-state"));
+    expect(["unsupported", "insecure"]).toContain(state.getAttribute("data-state"));
   });
 });

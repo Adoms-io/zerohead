@@ -1,21 +1,24 @@
 import { describe, expect, it } from "vitest";
 import type {
-  Activity,
   Agent,
   Approval,
   Budget,
+  BudgetIncident,
   CostSummaryRow,
   UsageWindow,
 } from "../api/types";
 import { ApiError } from "../api/types";
 import {
+  SPEND_FAULT_HOLD_REASON,
   agentHolds,
   budgetRefusalMessage,
   budgetStatus,
   groupWindowsByAdapter,
-  incidentsFromActivity,
+  incidentAmountsSummary,
+  incidentBudgetLabel,
   isHeld,
   isWindowExhausted,
+  isWindowHoldCapped,
   pendingByAgent,
   periodRange,
   runNowErrorMessage,
@@ -85,21 +88,26 @@ describe("periodRange (UTC)", () => {
 
 describe("totalCosts", () => {
   const rows: CostSummaryRow[] = [
-    { agent_id: "a", cost_e7: 1_000_000, unpriced_input_tokens: 0, unpriced_output_tokens: 0 },
-    { agent_id: "b", cost_e7: 2_000_000, unpriced_input_tokens: 120, unpriced_output_tokens: 30 },
-    { agent_id: "c", cost_e7: 0, unpriced_input_tokens: 500, unpriced_output_tokens: 0 },
+    { agent_id: "a", cost_e7: 1_000_000, estimated_cost_e7: 4_000_000, unpriced_input_tokens: 0, unpriced_output_tokens: 0 },
+    { agent_id: "b", cost_e7: 2_000_000, estimated_cost_e7: 0, unpriced_input_tokens: 120, unpriced_output_tokens: 30 },
+    { agent_id: "c", cost_e7: 0, estimated_cost_e7: 500_000, unpriced_input_tokens: 500, unpriced_output_tokens: 0 },
   ];
 
-  it("adds priced cost exactly and keeps unpriced tokens separate", () => {
+  it("adds priced cost and estimates separately, sums them for budgets, and keeps unpriced tokens separate", () => {
     const t = totalCosts(rows);
     expect(t.pricedE7).toBe(3_000_000);
+    expect(t.estimatedE7).toBe(4_500_000);
+    expect(t.countedE7).toBe(7_500_000);
+    expect(t.hasEstimated).toBe(true);
     expect(t.unpricedInput).toBe(620);
     expect(t.unpricedOutput).toBe(30);
     expect(t.hasUnpriced).toBe(true);
   });
 
-  it("reports no unpriced usage when there is none", () => {
-    expect(totalCosts(rows.slice(0, 1)).hasUnpriced).toBe(false);
+  it("reports no unpriced usage or estimates when there are none", () => {
+    const t = totalCosts([{ agent_id: "a", cost_e7: 1_000_000, estimated_cost_e7: 0, unpriced_input_tokens: 0, unpriced_output_tokens: 0 }]);
+    expect(t.hasUnpriced).toBe(false);
+    expect(t.hasEstimated).toBe(false);
   });
 });
 
@@ -154,50 +162,32 @@ describe("budgetStatus and the amount held back per run", () => {
   });
 });
 
-describe("incidentsFromActivity", () => {
-  const rows: Activity[] = [
-    {
-      id: "act-1",
-      actor: "system",
-      action: "budget.incident",
-      entity_type: "budget",
-      entity_id: "b-1",
-      details: { incident_id: "inc-1", kind: "warning", month: "2026-11", agent_id: null },
-      created_at: 100,
-    },
-    {
-      id: "act-2",
-      actor: "system",
-      action: "budget.incident",
-      entity_type: "budget",
-      entity_id: "b-1",
-      details: { incident_id: "inc-2", kind: "blocked", month: "2026-11", agent_id: "agent-1" },
-      created_at: 300,
-    },
-    {
-      id: "act-3",
-      actor: "user",
-      action: "task.created",
-      entity_type: "task",
-      entity_id: "t",
-      details: {},
-      created_at: 400,
-    },
-    {
-      id: "act-4",
-      actor: "system",
-      action: "budget.incident",
-      entity_type: "budget",
-      entity_id: "b-1",
-      details: { kind: "nonsense", month: "2026-11" },
-      created_at: 500,
-    },
-  ];
+describe("budget incidents helpers", () => {
+  const agents = new Map([["agent-1", { name: "Ada" }]]);
+  const base: BudgetIncident = {
+    id: "inc-1",
+    budget_id: "b-1",
+    budget_scope: "company",
+    budget_agent_id: null,
+    agent_id: "agent-1",
+    kind: "blocked",
+    month: "2026-11",
+    spend_e7: 6_000_000,
+    limit_e7: 10_000_000,
+    reservation_e7: 5_000_000,
+    created_at: 300,
+  };
 
-  it("keeps only well-formed budget incidents, newest first", () => {
-    const out = incidentsFromActivity(rows);
-    expect(out.map((i) => i.id)).toEqual(["inc-2", "inc-1"]);
-    expect(out[0]).toMatchObject({ kind: "blocked", agentId: "agent-1", budgetId: "b-1" });
+  it("names company vs agent budget and formats exact incident amounts", () => {
+    expect(incidentBudgetLabel(base, agents)).toBe("Company budget");
+    expect(
+      incidentBudgetLabel(
+        { ...base, budget_scope: "agent", budget_agent_id: "agent-1" },
+        agents,
+      ),
+    ).toBe("Ada's budget");
+    expect(incidentAmountsSummary(base)).toBe("$0.60 of $1.00 limit ($0.50 held back per run)");
+    expect(incidentAmountsSummary({ ...base, kind: "stop" })).toBe("$0.60 of $1.00 limit");
   });
 });
 
@@ -226,6 +216,14 @@ describe("usage windows", () => {
     expect(windowHoldEnd(w)).toBe(NOW - 600_000 + 3_600_000);
     expect(isWindowExhausted(w, NOW)).toBe(true);
     expect(isWindowExhausted(w, NOW + 3_600_000)).toBe(false);
+  });
+
+  it("caps a far-future reset time at 8 days from when the window was observed", () => {
+    const yearOut = NOW + 365 * 86_400_000;
+    const w = { ...full, resets_at: yearOut, observed_at: NOW };
+    expect(windowHoldEnd(w)).toBe(NOW + 8 * 86_400_000);
+    expect(isWindowHoldCapped(w)).toBe(true);
+    expect(isWindowHoldCapped(full)).toBe(false);
   });
 
   it("groups by adapter and orders labels", () => {
@@ -286,6 +284,99 @@ describe("why an agent is held", () => {
     expect(isHeld(AGENT, NOW)).toBe(false);
   });
 
+  it("names company vs agent budget, reservation wait, spend fault, and usage window from typed holds", () => {
+    const until = Date.UTC(2026, 10, 29, 18, 0);
+    const companyReached = agentHolds(
+      {
+        ...AGENT,
+        budget_blocked: true,
+        hold_reason: "monthly budget reached",
+        holds: [{ type: "budget_reached", budget_id: "b-co", scope: "company" }],
+      },
+      NOW,
+      0,
+    );
+    expect(companyReached).toHaveLength(1);
+    expect(companyReached[0]!.title).toContain("the company monthly budget");
+
+    const agentReached = agentHolds(
+      {
+        ...AGENT,
+        budget_blocked: true,
+        hold_reason: "monthly budget reached",
+        holds: [{ type: "budget_reached", budget_id: "b-ag", scope: "agent" }],
+      },
+      NOW,
+      0,
+    );
+    expect(agentReached).toHaveLength(1);
+    expect(agentReached[0]!.title).toContain("this agent's monthly budget");
+
+    const reserved = agentHolds(
+      {
+        ...AGENT,
+        budget_blocked: false,
+        hold_reason: "waiting for a running run to finish",
+        holds: [{ type: "budget_reserved", budget_id: "b-co", scope: "company" }],
+      },
+      NOW,
+      0,
+    );
+    expect(reserved).toHaveLength(1);
+    expect(reserved[0]!.rule).toBe("budget_reserved");
+    expect(reserved[0]!.ends).toMatch(/No action needed/i);
+    expect(isHeld({ ...AGENT, holds: [{ type: "budget_reserved", budget_id: "b-co", scope: "company" }] }, NOW)).toBe(true);
+
+    const usage = agentHolds(
+      {
+        ...AGENT,
+        usage_limited_until: until,
+        hold_reason: "subscription usage is full",
+        holds: [{ type: "usage_exhausted", adapter: "claude_code", label: "seven_day", resets_at: until }],
+      },
+      NOW,
+      0,
+    );
+    expect(usage).toHaveLength(1);
+    expect(usage[0]!.title).toContain("Claude Code seven-day window");
+    expect(usage[0]!.ends).toContain("2026-11-29 18:00 UTC");
+  });
+
+  it("probe: spend fault via hold_reason is never mislabelled as a monthly budget", () => {
+    const faultAgent: Agent = {
+      ...AGENT,
+      budget_blocked: true,
+      hold_reason: SPEND_FAULT_HOLD_REASON,
+    };
+    const holds = agentHolds(faultAgent, NOW, 0);
+    expect(holds).toHaveLength(1);
+    expect(holds[0]!.rule).toBe("spend_fault");
+    expect(holds[0]!.title).toMatch(/spend could not be recorded/i);
+    expect(holds[0]!.ends).toMatch(/acknowledge the fault/i);
+    expect(holds[0]!.ends).not.toMatch(/month rolls over/i);
+    expect(isHeld(faultAgent, NOW)).toBe(true);
+  });
+
+  it("probe: an unknown hold_reason is never hidden and never mislabelled as a monthly budget", () => {
+    const unknownOnly: Agent = { ...AGENT, hold_reason: "custom server maintenance hold" };
+    expect(isHeld(unknownOnly, NOW)).toBe(true);
+    const holds = agentHolds(unknownOnly, NOW, 0);
+    expect(holds).toHaveLength(1);
+    expect(holds[0]!.rule).toBe("unknown");
+    expect(holds[0]!.title).toContain("custom server maintenance hold");
+    expect(holds[0]!.ends).not.toMatch(/monthly budget/i);
+
+    const unknownWithFlag: Agent = {
+      ...AGENT,
+      budget_blocked: true,
+      hold_reason: "custom compliance pause",
+    };
+    const flaggedHolds = agentHolds(unknownWithFlag, NOW, 0);
+    expect(flaggedHolds).toHaveLength(1);
+    expect(flaggedHolds[0]!.rule).toBe("unknown");
+    expect(flaggedHolds[0]!.title).toContain("custom compliance pause");
+  });
+
   it("lists every rule that applies", () => {
     const holds = agentHolds(
       {
@@ -335,9 +426,14 @@ describe("run now refused by a budget", () => {
     expect(message).toMatch(/raise or remove the budget, or lower the amount held back per run/i);
   });
 
-  it("only budget_exceeded gets that text", () => {
+  it("handles budget_exceeded and budget_fault distinctly", () => {
     const budgetError = new ApiError({ code: "budget_exceeded", message: "monthly budget reached" });
     expect(runNowErrorMessage(budgetError, "fallback")).toMatch(/raise or remove the budget/i);
+    const faultError = new ApiError({ code: "budget_fault", message: "spend fault" });
+    const faultMsg = runNowErrorMessage(faultError, "fallback");
+    expect(faultMsg).toMatch(/Spend could not be recorded/i);
+    expect(faultMsg).toMatch(/acknowledge/i);
+    expect(faultMsg).not.toMatch(/raise or remove the budget/i);
     const other = new ApiError({ code: "invalid", message: "agent is paused" });
     expect(runNowErrorMessage(other, "fallback")).toBe("agent is paused");
   });

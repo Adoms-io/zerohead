@@ -30,7 +30,7 @@ import {
   OfflineState,
   Textarea,
 } from "../components/ui";
-import { approvalDecisionPath, describeDecideError } from "../lib/approvals";
+import { describeDecideError, findApprovalDecisionPath } from "../lib/approvals";
 import { formatErrorMessage } from "../lib/errors";
 import { formatActor, formatTimestamp } from "../lib/format";
 import { memoryPageHref } from "../lib/memory";
@@ -39,6 +39,18 @@ const MAX_REASON = 2000;
 
 export function ApprovalDetailPage() {
   const { approvalId } = useParams<{ approvalId: string }>();
+  const { activeCompanyId } = useApi();
+  // Keying by company + approval resets any armed confirmation, reason draft, error or banner
+  // immediately when navigating directly from one approval to another or switching companies.
+  return (
+    <ApprovalDetailView
+      key={`${activeCompanyId ?? ""}:${approvalId ?? ""}`}
+      approvalId={approvalId}
+    />
+  );
+}
+
+function ApprovalDetailView({ approvalId }: { approvalId: string | undefined }) {
   const { activeCompanyId, connection, reconnectNow } = useApi();
   const { setUnsavedGuard } = useUnsavedGuard();
 
@@ -102,8 +114,10 @@ export function ApprovalDetailPage() {
   const companyId = activeCompanyId;
   const agentName = agentQuery.data?.name ?? `Agent ${approval.agent_id.slice(0, 8)}`;
   const task = taskQuery.data;
-  const decisionPath = approvalDecisionPath(approval.id);
-  const hasDecisionPage = (memoryQuery.data ?? []).some((p) => p.path === decisionPath);
+  const decisionPath = findApprovalDecisionPath(
+    approval.id,
+    (memoryQuery.data ?? []).map((p) => p.path),
+  );
 
   async function submit() {
     if (!choice) return;
@@ -299,7 +313,7 @@ export function ApprovalDetailPage() {
               </dd>
             </div>
           </dl>
-          {hasDecisionPage ? (
+          {decisionPath ? (
             <Link
               to={memoryPageHref(decisionPath)}
               className="inline-flex min-h-11 items-center gap-1.5 text-sm font-medium text-[var(--accent-text)] underline underline-offset-2 sm:min-h-0"

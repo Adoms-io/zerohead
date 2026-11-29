@@ -13,7 +13,7 @@ import {
 } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
 import { formatActor, formatRelativeTime, formatTimestamp } from "../lib/format";
-import { approvalDecisionPath } from "../lib/approvals";
+import { findApprovalDecisionPath } from "../lib/approvals";
 import { memoryPageHref } from "../lib/memory";
 
 function agentName(agents: Map<AgentId, Agent>, id: AgentId): string {
@@ -165,7 +165,7 @@ export function ApprovalsPage() {
           <ul className="divide-y divide-[var(--border)] overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
             {decided.map((approval) => {
               const approved = approval.status === "approved";
-              const decisionPath = approvalDecisionPath(approval.id);
+              const decisionPath = findApprovalDecisionPath(approval.id, memoryPaths);
               return (
                 <li key={approval.id} className="space-y-1 px-3.5 py-3">
                   <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -206,7 +206,7 @@ export function ApprovalsPage() {
                     {agentName(agentsById, approval.agent_id)} · {approval.kind}
                     {approval.reason ? ` · Reason: ${approval.reason}` : ""}
                   </p>
-                  {memoryPaths.has(decisionPath) ? (
+                  {decisionPath ? (
                     <Link
                       to={memoryPageHref(decisionPath)}
                       className="inline-flex min-h-11 items-center gap-1 text-xs font-medium text-[var(--accent-text)] underline underline-offset-2 sm:min-h-0"
