@@ -46,7 +46,7 @@ export function isAvailableKind(kind: AdapterKind): boolean {
 const ENV_LIST: SecretListSpec = {
   key: "env",
   label: "Environment",
-  hint: "Variables the program starts with, such as an API key. Values are never shown again once saved.",
+  hint: "Variables the program starts with, such as an API key. A saved value is never shown again in this app.",
   nameLabel: "Variable name",
   namePlaceholder: "OPENAI_API_KEY",
   addLabel: "Add variable",
@@ -55,7 +55,7 @@ const ENV_LIST: SecretListSpec = {
 const HEADER_LIST: SecretListSpec = {
   key: "headers",
   label: "Headers",
-  hint: "Sent with every request to the address, such as an Authorization header. Values are never shown again once saved.",
+  hint: "Sent with every request to the address, such as an Authorization header. A saved value is never shown again in this app.",
   nameLabel: "Header name",
   namePlaceholder: "Authorization",
   addLabel: "Add header",
@@ -221,7 +221,7 @@ export const KIND_SPECS: Record<
       {
         key: "url",
         label: "Address",
-        hint: "Required. The http or https address that receives each run.",
+        hint: "Required. The http or https address that receives each run. It is shown on every paired device and is not a secret: put keys in the headers below, not in the address or its query.",
         input: "text",
         placeholder: "https://agent.example.com/run",
         required: true,
@@ -300,22 +300,43 @@ export function rowsFromConfig(config: Record<string, unknown>, key: string): Se
   }));
 }
 
+/** The runner keeps a secret out of the agent's output only from this many characters. */
+export const MIN_REDACTED_LENGTH = 8;
+
+/** A typed value too short for zerohead to remove from what the agent prints. */
+export function isShortSecret(value: string): boolean {
+  return value !== "" && value.length < MIN_REDACTED_LENGTH;
+}
+
 /**
  * What to send for the rows, or the first problem with them. A kept value goes back as the
- * marker, a typed value as text, and a removed row is simply not sent.
+ * marker, a typed value as text, and a removed row is simply not sent. Names are kept in a
+ * `Map`, so a row called `constructor` or `__proto__` is an ordinary row.
  */
 export function rowsToConfig(
   rows: SecretRow[],
   spec: SecretListSpec,
 ): { ok: true; value: Record<string, JsonValue> } | { ok: false; error: string } {
-  const value: Record<string, JsonValue> = {};
+  const value = new Map<string, JsonValue>();
+  // Header names are not case-sensitive, so two that differ only by case are one header.
+  const lowered = new Map<string, string>();
   for (const row of rows) {
     const name = row.name.trim();
     if (!row.saved && name === "" && row.value === "") continue; // an empty new row
     if (name === "") return { ok: false, error: `${spec.label}: every value needs a name.` };
-    if (name in value) return { ok: false, error: `${spec.label}: “${name}” is listed twice.` };
+    if (value.has(name)) return { ok: false, error: `${spec.label}: “${name}” is listed twice.` };
+    if (spec.key === "headers") {
+      const first = lowered.get(name.toLowerCase());
+      if (first !== undefined) {
+        return {
+          ok: false,
+          error: `${spec.label}: “${first}” and “${name}” are the same header; names are not case-sensitive.`,
+        };
+      }
+      lowered.set(name.toLowerCase(), name);
+    }
     if (row.saved && !row.replacing) {
-      value[name] = SECRET_MARKER;
+      value.set(name, SECRET_MARKER);
     } else if (row.value === "") {
       return {
         ok: false,
@@ -324,8 +345,8 @@ export function rowsToConfig(
           : `${spec.label}: ${name} needs a value.`,
       };
     } else {
-      value[name] = row.value;
+      value.set(name, row.value);
     }
   }
-  return { ok: true, value };
+  return { ok: true, value: Object.fromEntries(value) };
 }

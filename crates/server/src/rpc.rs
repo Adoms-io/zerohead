@@ -436,13 +436,15 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
         }
         agent.reports_to = reports_to;
     }
-    let kind_changed = p.adapter.is_some_and(|kind| kind != agent.adapter);
-    // Settings do not carry over to another adapter, so a new kind starts from what is sent.
-    if p.adapter_config.is_some() || kind_changed {
-        let kind = p.adapter.unwrap_or(agent.adapter);
-        let stored = (!kind_changed).then_some(&agent.adapter_config);
-        let sent = p.adapter_config.unwrap_or_else(|| json!({}));
-        agent.adapter_config = prepare_adapter_config(kind, stored, &sent)?;
+    if let Some(config) = agent_config::for_update(
+        agent.adapter,
+        &agent.adapter_config,
+        p.adapter,
+        p.adapter_config.as_ref(),
+    )
+    .map_err(RpcError::invalid)?
+    {
+        agent.adapter_config = config;
     }
     if let Some(adapter) = p.adapter {
         agent.adapter = adapter;

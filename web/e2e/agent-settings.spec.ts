@@ -180,9 +180,15 @@ for (const vp of VIEWPORTS) {
       await dialog.getByLabel("Name", { exact: true }).fill("Web");
       await dialog.getByLabel("Title").fill("Remote agent");
       await dialog.getByLabel("Adapter", { exact: true }).selectOption("http");
-      // The address is required.
+      // The address is required, and it is not a place for a credential.
       await dialog.getByRole("button", { name: "Create agent" }).click();
       await expect(dialog.getByRole("alert")).toContainText("Address is required.");
+      await expect(dialog.getByText(/shown on every paired device and is not a secret/)).toBeVisible();
+      await dialog.getByLabel("Address").fill("http://user:pw-e2e-url-1234@127.0.0.1:1/run");
+      await dialog.getByRole("button", { name: "Create agent" }).click();
+      await expect(dialog.getByRole("alert")).toContainText("adapter_config.url");
+      await expect(dialog.getByRole("alert")).toContainText("Authorization");
+      await expect(dialog.getByRole("alert")).not.toContainText("pw-e2e-url-1234");
       await dialog.getByLabel("Address").fill(httpAgent.url);
       await dialog.getByRole("button", { name: "Add header" }).click();
       await dialog.getByLabel("Header name 1", { exact: true }).fill("Authorization");
@@ -216,9 +222,18 @@ for (const vp of VIEWPORTS) {
       // The fake agent's task completes through zerohead's own tools; the HTTP agent only
       // answered, so its run succeeded without finishing the task.
 
+      // Everything the server has sent so far (the creation answers and events, the runs) holds
+      // no secret. Nothing is thrown away: what arrives after the reload is added to it.
+      expect(received.length).toBeGreaterThan(0);
+      const beforeReload = received.join("\n");
+      for (const secret of [ENV_SECRET, HEADER_SECRET, "pw-e2e-url-1234"]) {
+        expect(beforeReload, "secret in a message before the reload").not.toContain(secret);
+      }
+      expect(beforeReload).toContain("agent.created");
+      expect(beforeReload).toContain("ZEROHEAD_FAKE_EXTRA");
+
       // 5. Reload so nothing typed is still in the page, then open each agent: its settings
       //    say "set" and no secret is anywhere.
-      received.length = 0;
       await page.reload();
       await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
       await page.getByRole("link", { name: /Proc/ }).click();
@@ -239,6 +254,15 @@ for (const vp of VIEWPORTS) {
       for (const secret of [ENV_SECRET, HEADER_SECRET]) {
         expect(await pageText(page), "secret in the open form").not.toContain(secret);
       }
+
+      // A short value is flagged, a long one is not.
+      await editDialog.getByRole("button", { name: "Add variable" }).click();
+      await editDialog.getByLabel("Value 2", { exact: true }).fill("short");
+      await expect(editDialog.getByTestId("short-value-hint")).toBeVisible();
+      await assertScreenLayout(page, `${vp.name}-agent-form-short-value`, vp);
+      await sheetShot(page, vp, `${vp.name}-agent-form-short-value-light.png`);
+      await editDialog.getByRole("button", { name: "Remove Variable name 2" }).click();
+      await expect(editDialog.getByTestId("short-value-hint")).toBeHidden();
 
       // Changing the kind asks first; keeping the current one changes nothing.
       await editDialog.getByLabel("Adapter", { exact: true }).selectOption("codex");
@@ -288,17 +312,19 @@ for (const vp of VIEWPORTS) {
       await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
       await page.getByRole("link", { name: /Oldie/ }).click();
       await expect(page.getByText("Cursor is not available yet, so this agent cannot run.")).toBeVisible();
+      await expect(page.getByTestId("unavailable-settings")).toContainText("cursor-agent");
       await assertScreenLayout(page, `${vp.name}-agent-detail-unavailable`, vp);
       await saveScreenshot(page, `${vp.name}-agent-detail-unavailable-light.png`);
       await page.getByRole("button", { name: "Edit" }).click();
       await expect(page.getByLabel("Adapter", { exact: true })).toHaveValue("cursor");
       await expect(page.getByRole("dialog").getByText(/is not available yet, so this agent cannot run and its settings cannot be edited here/)).toBeVisible();
+      await expect(page.getByRole("dialog").getByTestId("unavailable-settings")).toContainText("cursor-agent");
       await assertScreenLayout(page, `${vp.name}-agent-form-unavailable`, vp);
       await sheetShot(page, vp, `${vp.name}-agent-form-unavailable-light.png`);
       await page.getByRole("button", { name: "Cancel" }).click();
 
-      // 7. No secret reached the browser at any point after the page was reloaded: not in
-      //    any message the server sent, and not anywhere in the page.
+      // 7. No secret reached the browser at any point: not in any message the server sent
+      //    (before or after the reload), and not anywhere in the page.
       const everything = received.join("\n");
       for (const secret of [ENV_SECRET, HEADER_SECRET, ENV_REPLACEMENT]) {
         expect(everything, "secret in a message from the server").not.toContain(secret);

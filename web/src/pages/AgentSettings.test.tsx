@@ -50,13 +50,14 @@ describe("agent settings screens", () => {
   });
 
   it("the agent screen says an agent of a kind with no adapter cannot run", async () => {
-    const old: Agent = { ...ADA, id: "agent-old", name: "Oldie", adapter: "cursor", adapter_config: {} };
+    const old: Agent = { ...ADA, id: "agent-old", name: "Oldie", adapter: "cursor", adapter_config: { command: "cursor-agent" } };
     await renderInShell({
       entry: "/agents/agent-old",
       routes: ROUTES,
       handlers: handlers([old]),
     });
     expect(await screen.findByText(/Cursor is not available yet, so this agent cannot run\./)).toBeInTheDocument();
+    expect(screen.getByTestId("unavailable-settings")).toHaveTextContent("cursor-agent");
   });
 
   it("leaving a new agent form with typed text asks first, and keeping it keeps everything", async () => {

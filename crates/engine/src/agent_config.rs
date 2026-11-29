@@ -142,7 +142,12 @@ pub fn mask(kind: AdapterKind, config: &Value) -> Value {
         if let Some(value) = config.get(setting.key)
             && matches!(value, Value::String(_) | Value::Bool(_) | Value::Number(_))
         {
-            out.insert(setting.key.to_owned(), value.clone());
+            let value = match (setting.ty, value) {
+                // Nothing before the `@` of an address is shown, even if one was stored.
+                (Ty::Url, Value::String(url)) => Value::String(without_user_info(url)),
+                _ => value.clone(),
+            };
+            out.insert(setting.key.to_owned(), value);
         }
     }
     let list = list_key(kind);
@@ -157,6 +162,18 @@ pub fn mask(kind: AdapterKind, config: &Value) -> Value {
         );
     }
     Value::Object(out)
+}
+
+/// `url` without a user name and password (`https://user:pass@host/` becomes `https://host/`).
+fn without_user_info(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => url.to_owned(),
+    }
 }
 
 /// The agent as any client may see it.
@@ -250,6 +267,28 @@ pub fn prepare(kind: AdapterKind, stored: Option<&Value>, sent: &Value) -> Resul
     Ok(Value::Object(out))
 }
 
+/// What `agents.update` stores for the settings, or `None` when nothing about them was sent.
+///
+/// `new_kind` is the `adapter` the client sent. Settings do not carry over to another adapter,
+/// so after a change of kind the settings start from what was sent (nothing, when none were) and
+/// a marker has no saved value to keep. Leaving both out changes nothing, so a rename from a form
+/// that is out of date neither fails nor loses a value another device added.
+pub fn for_update(
+    current_kind: AdapterKind,
+    stored: &Value,
+    new_kind: Option<AdapterKind>,
+    sent: Option<&Value>,
+) -> Result<Option<Value>, String> {
+    let kind = new_kind.unwrap_or(current_kind);
+    let kind_changed = kind != current_kind;
+    if sent.is_none() && !kind_changed {
+        return Ok(None);
+    }
+    let stored = (!kind_changed).then_some(stored);
+    let empty = json!({});
+    prepare(kind, stored, sent.unwrap_or(&empty)).map(Some)
+}
+
 fn check_setting(adapter: &str, setting: &Setting, value: &Value) -> Result<Value, String> {
     let key = setting.key;
     match (setting.ty, value) {
@@ -296,6 +335,15 @@ fn check_url(text: &str) -> Result<(), String> {
                 && !rest.starts_with('/')
                 && !text.chars().any(|c| c.is_whitespace() || c.is_control()) =>
         {
+            // The address is shown to every paired device, so it cannot hold a credential.
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            if rest[..end].contains('@') {
+                return Err(
+                    "adapter_config.url: must not contain a user name or password; \
+                     put the credential in a header, for example Authorization"
+                        .to_owned(),
+                );
+            }
             Ok(())
         }
         _ => Err("adapter_config.url: must be an http:// or https:// address".to_owned()),
@@ -317,9 +365,22 @@ fn check_list(
         ));
     }
     let mut out = Map::new();
+    // Header names are not case-sensitive: `Authorization` and `authorization` are one header.
+    let mut headers_seen: Vec<&String> = Vec::new();
     for (name, value) in rows {
         let at = format!("adapter_config.{list}.{name}");
         check_name(kind, name).map_err(|why| format!("adapter_config.{list}: {why}"))?;
+        if kind == AdapterKind::Http {
+            if let Some(first) = headers_seen
+                .iter()
+                .find(|seen| seen.eq_ignore_ascii_case(name))
+            {
+                return Err(format!(
+                    "adapter_config.{list}: `{first}` and `{name}` are the same header; names are not case-sensitive"
+                ));
+            }
+            headers_seen.push(name);
+        }
         let value = match value {
             Value::String(text) if text.is_empty() => {
                 return Err(format!(
@@ -514,15 +575,72 @@ mod tests {
 
     #[test]
     fn changing_kind_carries_nothing_over() {
-        let stored = json!({"command": "x", "env": {"A": "alpha-value"}});
-        // The caller passes `None` for a new kind, so a marker has nothing to keep.
-        let message = err(
-            AdapterKind::Codex,
-            None,
-            json!({"env": {"A": {"set": true}}}),
+        let stored =
+            json!({"command": "x", "env": {"A": "alpha-value"}, "secrets": ["old-secret-value"]});
+        // The same kind keeps the saved value for a marker, and nothing sent changes nothing.
+        let same = for_update(
+            AdapterKind::Process,
+            &stored,
+            Some(AdapterKind::Process),
+            Some(&json!({"command": "x", "env": {"A": {"set": true}}})),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(same["env"]["A"], "alpha-value");
+        assert_eq!(same["secrets"], json!(["old-secret-value"]));
+        assert_eq!(
+            for_update(
+                AdapterKind::Process,
+                &stored,
+                Some(AdapterKind::Process),
+                None
+            ),
+            Ok(None)
         );
+        assert_eq!(
+            for_update(AdapterKind::Process, &stored, None, None),
+            Ok(None)
+        );
+
+        // A new kind has no saved value to keep, so the marker is refused ...
+        let message = for_update(
+            AdapterKind::Process,
+            &stored,
+            Some(AdapterKind::Codex),
+            Some(&json!({"env": {"A": {"set": true}}})),
+        )
+        .unwrap_err();
         assert!(message.contains("env.A"), "{message}");
-        let _ = stored;
+        // ... a new value is fine, and neither the old value nor the old `secrets` follow it.
+        let moved = for_update(
+            AdapterKind::Process,
+            &stored,
+            Some(AdapterKind::Codex),
+            Some(&json!({"env": {"A": "new-value"}})),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(moved, json!({"env": {"A": "new-value"}}));
+        // With no settings sent, a kind that needs some refuses and one that does not starts empty.
+        assert!(
+            for_update(
+                AdapterKind::Codex,
+                &json!({}),
+                Some(AdapterKind::Http),
+                None
+            )
+            .unwrap_err()
+            .contains("url")
+        );
+        assert_eq!(
+            for_update(
+                AdapterKind::Process,
+                &stored,
+                Some(AdapterKind::Codex),
+                None
+            ),
+            Ok(Some(json!({})))
+        );
     }
 
     #[test]
@@ -531,6 +649,21 @@ mod tests {
             (AdapterKind::Http, json!({}), "url"),
             (AdapterKind::Http, json!({"url": "ftp://x"}), "url"),
             (AdapterKind::Http, json!({"url": "https://"}), "url"),
+            (
+                AdapterKind::Http,
+                json!({"url": "https://user:pass-1234@host.test/run"}),
+                "url",
+            ),
+            (
+                AdapterKind::Http,
+                json!({"url": "http://token@host.test"}),
+                "url",
+            ),
+            (
+                AdapterKind::Http,
+                json!({"url": "https://a.test", "headers": {"Authorization": "a", "authorization": "b"}}),
+                "headers",
+            ),
             (
                 AdapterKind::Http,
                 json!({"url": "https://x", "env": {}}),
@@ -625,6 +758,176 @@ mod tests {
             err(AdapterKind::Codex, None, json!("x")),
             "adapter_config must be an object"
         );
+    }
+
+    #[test]
+    fn credentials_in_an_address_are_refused_and_never_shown() {
+        for url in [
+            "https://user:pass-1234@host.test/run",
+            "http://token-abcd@host.test",
+            "https://host.test@evil.test/run",
+        ] {
+            let message = err(AdapterKind::Http, None, json!({"url": url}));
+            assert!(message.contains("adapter_config.url"), "{message}");
+            assert!(message.contains("Authorization"), "{message}");
+            assert!(
+                !message.contains("pass-1234") && !message.contains("token-abcd"),
+                "{message}"
+            );
+        }
+        // An `@` after the host is not user-info.
+        let url = "https://host.test/run?to=a@b.test";
+        assert_eq!(ok(AdapterKind::Http, None, json!({"url": url}))["url"], url);
+        // A stored row that somehow holds one is shown without it.
+        for (stored, shown) in [
+            (
+                "https://user:pass-1234@host.test/run?k=a@b",
+                "https://host.test/run?k=a@b",
+            ),
+            ("http://token-abcd@127.0.0.1:9/", "http://127.0.0.1:9/"),
+            ("https://a@b@host.test", "https://host.test"),
+            ("https://host.test/run", "https://host.test/run"),
+        ] {
+            let view = mask(AdapterKind::Http, &json!({"url": stored}));
+            assert_eq!(view["url"], shown);
+        }
+    }
+
+    #[test]
+    fn header_names_that_differ_only_by_case_are_one_header() {
+        let message = err(
+            AdapterKind::Http,
+            None,
+            json!({"url": "https://a.test", "headers": {"authorization": "aaa", "Authorization": "bbb"}}),
+        );
+        assert!(
+            message.contains("`Authorization`") && message.contains("`authorization`"),
+            "{message}"
+        );
+        // Environment variables are case-sensitive.
+        ok(
+            AdapterKind::Process,
+            None,
+            json!({"command": "x", "env": {"Path": "a", "PATH": "b"}}),
+        );
+        // Names that are also words of an object are ordinary names.
+        let rows =
+            json!({"command": "x", "env": {"constructor": "a", "toString": "b", "__proto__": "c"}});
+        assert_eq!(ok(AdapterKind::Process, None, rows.clone()), rows);
+    }
+
+    /// The settings and values listed here are copies of what the runner's adapters accept
+    /// (the runner's own lists are private). Start each adapter with every one of them and it
+    /// must take it; a setting it does not know must be refused. If the runner changes, this
+    /// fails and the copy here, and the form's, are updated.
+    #[tokio::test]
+    async fn every_listed_setting_and_value_is_accepted_by_the_runner_and_an_unknown_one_is_not() {
+        use zerohead_runner::{RunSpec, RunnerError, adapter};
+
+        let fake = zerohead_fake_agent::binary_path()
+            .to_string_lossy()
+            .into_owned();
+        let dir = tempfile::tempdir().unwrap();
+        let start = |kind: AdapterKind, config: Value| {
+            let spec = RunSpec {
+                run_id: "r".into(),
+                agent_id: "a".into(),
+                task_id: None,
+                adapter: kind,
+                config,
+                cwd: dir.path().to_path_buf(),
+                prompt: "hello".into(),
+                system_append: None,
+                mcp: None,
+                env: Vec::new(),
+                resume_session: None,
+                timeout: std::time::Duration::from_secs(10),
+            };
+            async move { adapter(kind).unwrap().start(spec).await }
+        };
+        // Starts the adapter, which must accept the config, then stops what it started.
+        let accepted = |kind: AdapterKind, config: Value| {
+            let started = start(kind, config.clone());
+            async move {
+                match started.await {
+                    Ok(mut handle) => {
+                        handle.cancel.cancel();
+                        while handle.events.recv().await.is_some() {}
+                    }
+                    Err(error) => panic!("{kind:?} refused {config}: {error}"),
+                }
+            }
+        };
+        let base = |kind: AdapterKind| match kind {
+            AdapterKind::Http => json!({"url": "http://127.0.0.1:9/run"}),
+            _ => json!({"command": fake}),
+        };
+        let kinds = [
+            AdapterKind::ClaudeCode,
+            AdapterKind::Codex,
+            AdapterKind::Opencode,
+            AdapterKind::Pi,
+            AdapterKind::Http,
+            AdapterKind::Process,
+        ];
+        for kind in kinds {
+            accepted(kind, base(kind)).await;
+            for setting in settings(kind) {
+                let samples: Vec<Value> = match setting.ty {
+                    Ty::Text => vec![json!(if setting.key == "command" {
+                        fake.as_str()
+                    } else {
+                        "x"
+                    })],
+                    Ty::Url => vec![json!("http://127.0.0.1:9/run")],
+                    Ty::Bool => vec![json!(true), json!(false)],
+                    Ty::Count => vec![json!(3)],
+                    Ty::OneOf(choices) => choices.iter().map(|choice| json!(choice)).collect(),
+                };
+                for sample in samples {
+                    let mut config = base(kind);
+                    config[setting.key] = sample;
+                    // `provider` is only valid together with `model`.
+                    if setting.key == "provider" {
+                        config["model"] = json!("m");
+                    }
+                    // What this module accepts, the runner accepts.
+                    prepare(kind, None, &config).unwrap();
+                    accepted(kind, config).await;
+                }
+            }
+            let mut config = base(kind);
+            config[list_key(kind)] = json!({"NAME": "value"});
+            prepare(kind, None, &config).unwrap();
+            accepted(kind, config).await;
+
+            let mut config = base(kind);
+            config["zz_unknown_setting"] = json!("x");
+            let refused = start(kind, config).await.err();
+            assert!(
+                matches!(refused, Some(RunnerError::InvalidConfig(_))),
+                "{kind:?} did not refuse an unknown setting"
+            );
+        }
+        // Not just any value: the runner refuses one outside the lists.
+        for (kind, key) in [
+            (AdapterKind::ClaudeCode, "permission_mode"),
+            (AdapterKind::Codex, "sandbox"),
+            (AdapterKind::Pi, "thinking"),
+        ] {
+            let mut config = base(kind);
+            config[key] = json!("zz-not-a-choice");
+            if key == "thinking" {
+                config["model"] = json!("m");
+            }
+            assert!(
+                matches!(
+                    start(kind, config).await.err(),
+                    Some(RunnerError::InvalidConfig(_))
+                ),
+                "{kind:?} {key}"
+            );
+        }
     }
 
     #[test]

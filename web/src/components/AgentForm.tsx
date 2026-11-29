@@ -24,6 +24,7 @@ import {
   type SecretRow,
   type SettingField,
 } from "../lib/agentSettings";
+import { UnavailableSettings } from "./agent/AgentSettingsView";
 import { SecretListEditor } from "./agent/SecretListEditor";
 import { ConfirmDialog } from "./memory/ConfirmDialog";
 import { useUnsavedGuard } from "./UnsavedGuard";
@@ -127,6 +128,17 @@ export interface AgentFormProps {
   onCreate?: (params: AgentsCreateParams) => Promise<void> | void;
   onUpdate?: (params: AgentsUpdateParams) => Promise<void> | void;
   onCancel?: () => void;
+  /** Loads the agent again from the server, for when its settings changed on another device. */
+  onReload?: () => Promise<Agent | undefined | void> | Agent | undefined | void;
+}
+
+/** What the settings of the form amount to, to tell whether they were changed. */
+function settingsSignature(kind: AdapterKind, values: Values, rows: SecretRow[]): string {
+  return JSON.stringify([
+    kind,
+    values,
+    rows.map((row) => [row.name, row.saved, row.replacing, row.value]),
+  ]);
 }
 
 export function AgentForm({
@@ -137,6 +149,7 @@ export function AgentForm({
   onCreate,
   onUpdate,
   onCancel,
+  onReload,
 }: AgentFormProps) {
   const existingConfig = getAdapterConfigRecord(agent?.adapter_config);
   const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
@@ -156,6 +169,13 @@ export function AgentForm({
       : [],
   );
   const [pendingKind, setPendingKind] = useState<AdapterKind | null>(null);
+  // What the settings were when they were last loaded from the server.
+  const [baseKind, setBaseKind] = useState<AdapterKind | undefined>(agent?.adapter);
+  const [baseConfig, setBaseConfig] = useState(existingConfig);
+  const [settingsBaseline, setSettingsBaseline] = useState(() =>
+    settingsSignature(adapter, values, rows),
+  );
+  const [stale, setStale] = useState(false);
   const [instructions, setInstructions] = useState(agent?.instructions ?? "");
   const [heartbeatSeconds, setHeartbeatSeconds] = useState<string>(
     agent?.heartbeat_interval_s != null ? String(agent.heartbeat_interval_s) : "",
@@ -167,7 +187,7 @@ export function AgentForm({
   const spec = specFor(adapter);
   /** An agent of a kind that has no adapter yet: shown as it is, settings left alone. */
   const unavailable = !spec;
-  const originalKind = agent?.adapter;
+  const originalKind = baseKind;
 
   const bossOptions = useMemo(() => {
     if (!agent) return agents;
@@ -176,13 +196,13 @@ export function AgentForm({
   }, [agents, agent]);
 
   // Unsaved changes: everything except the row ids, compared with how the form started.
-  const signature = JSON.stringify([
-    name, title, reportsTo, adapter, instructions, heartbeatSeconds, status, trust,
-    values,
-    rows.map((row) => [row.name, row.saved, row.replacing, row.value]),
+  const settingsChanged = settingsSignature(adapter, values, rows) !== settingsBaseline;
+  const fieldsSignature = JSON.stringify([
+    name, title, reportsTo, instructions, heartbeatSeconds, status, trust,
   ]);
-  const [initialSignature] = useState(signature);
-  const dirty = signature !== initialSignature;
+  const [fieldsBaseline] = useState(fieldsSignature);
+  const dirty = fieldsSignature !== fieldsBaseline || settingsChanged;
+  const signature = fieldsSignature + settingsSignature(adapter, values, rows);
   // A message about what was typed goes away when the form changes.
   useEffect(() => setError(null), [signature]);
   useEffect(() => {
@@ -203,10 +223,8 @@ export function AgentForm({
     if (kind === originalKind) {
       // Back to what was saved: restore it without asking.
       setAdapter(kind);
-      setValues(valuesFromConfig(kind, existingConfig));
-      setRows(
-        specFor(kind) ? rowsFromConfig(existingConfig, specFor(kind)!.list.key) : [],
-      );
+      setValues(valuesFromConfig(kind, baseConfig));
+      setRows(specFor(kind) ? rowsFromConfig(baseConfig, specFor(kind)!.list.key) : []);
       return;
     }
     setPendingKind(kind);
@@ -219,6 +237,25 @@ export function AgentForm({
     setValues(valuesFromConfig(pendingKind, {}));
     setRows([]);
     setPendingKind(null);
+  }
+
+  /** The settings of another device replace the ones in the form; the other fields stay. */
+  async function reloadSettings() {
+    const fresh = (await onReload?.()) ?? agent;
+    if (!fresh) return;
+    const config = getAdapterConfigRecord(fresh.adapter_config);
+    const nextValues = valuesFromConfig(fresh.adapter, config);
+    const nextRows = specFor(fresh.adapter)
+      ? rowsFromConfig(config, specFor(fresh.adapter)!.list.key)
+      : [];
+    setBaseKind(fresh.adapter);
+    setBaseConfig(config);
+    setAdapter(fresh.adapter);
+    setValues(nextValues);
+    setRows(nextRows);
+    setSettingsBaseline(settingsSignature(fresh.adapter, nextValues, nextRows));
+    setStale(false);
+    setError(null);
   }
 
   function buildConfig(): Record<string, JsonValue> | string {
@@ -274,10 +311,17 @@ export function AgentForm({
       parsedHeartbeat = parsed;
     }
 
-    const nextConfig = buildConfig();
-    if (typeof nextConfig === "string") {
-      setError(nextConfig);
-      return;
+    // A save that does not touch the settings does not send them, so a rename from a form that
+    // is out of date cannot undo what another device changed.
+    const sendSettings = !agent || (!unavailable && settingsChanged);
+    let nextConfig: Record<string, JsonValue> = {};
+    if (sendSettings) {
+      const built = buildConfig();
+      if (typeof built === "string") {
+        setError(built);
+        return;
+      }
+      nextConfig = built;
     }
 
     setError(null);
@@ -289,8 +333,7 @@ export function AgentForm({
           name: trimmedName,
           title: trimmedTitle,
           reports_to: reportsTo || null,
-          // The settings of a kind that has no adapter are left as they are.
-          ...(unavailable ? {} : { adapter, adapter_config: nextConfig }),
+          ...(sendSettings ? { adapter, adapter_config: nextConfig } : {}),
           status,
           trust,
           heartbeat_interval_s: parsedHeartbeat,
@@ -313,7 +356,9 @@ export function AgentForm({
       }
     } catch (err) {
       // Everything typed stays in the form.
-      setError(formatErrorMessage(err, "Could not save agent."));
+      const message = formatErrorMessage(err, "Could not save agent.");
+      if (message.includes("no saved value to keep")) setStale(true);
+      else setError(message);
     }
   }
 
@@ -417,10 +462,13 @@ export function AgentForm({
             ) : null}
           </>
         ) : (
-          <InlineAlert tone="warning">
-            {ADAPTER_LABELS[adapter]} is not available yet, so this agent cannot run and its
-            settings cannot be edited here. Choose another adapter to give it settings.
-          </InlineAlert>
+          <>
+            <InlineAlert tone="warning">
+              {ADAPTER_LABELS[adapter]} is not available yet, so this agent cannot run and its
+              settings cannot be edited here. Choose another adapter to give it settings.
+            </InlineAlert>
+            {adapter === baseKind ? <UnavailableSettings config={baseConfig} /> : null}
+          </>
         )}
       </section>
 
@@ -492,6 +540,22 @@ export function AgentForm({
         />
       </Field>
 
+      {stale ? (
+        <InlineAlert tone="warning">
+          <span className="block">
+            This agent's settings changed on another device, so a value you kept is no longer
+            saved. Load the saved settings again to continue. Everything else you typed stays.
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            className="mt-2"
+            onClick={() => void reloadSettings()}
+          >
+            Load saved settings
+          </Button>
+        </InlineAlert>
+      ) : null}
       {error ? <InlineAlert>{error}</InlineAlert> : null}
 
       <div className="flex justify-end gap-2 pt-2">

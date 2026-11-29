@@ -2,6 +2,26 @@ import type { Agent } from "../../api/types";
 import { getAdapterConfigRecord, ADAPTER_LABELS } from "../../lib/format";
 import { specFor } from "../../lib/agentSettings";
 
+/** The saved command and model of an agent whose kind has no adapter: shown, never edited. */
+export function UnavailableSettings({ config }: { config: Record<string, unknown> }) {
+  const shown = (["command", "model"] as const).flatMap((key) =>
+    typeof config[key] === "string" && config[key] !== ""
+      ? [{ key, label: key === "command" ? "Command" : "Model", text: config[key] as string }]
+      : [],
+  );
+  if (shown.length === 0) return null;
+  return (
+    <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2" data-testid="unavailable-settings">
+      {shown.map((item) => (
+        <div key={item.key} className="min-w-0">
+          <dt className="text-xs text-[var(--text-muted)]">{item.label} (saved, read-only)</dt>
+          <dd className="mt-0.5 break-all font-mono text-xs text-[var(--text)]">{item.text}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
 /**
  * An agent's settings as the agent screen shows them. A secret value is never known to the app:
  * the names are listed and each says that a value is set.
@@ -12,9 +32,12 @@ export function AgentSettingsView({ agent }: { agent: Agent }) {
 
   if (!spec) {
     return (
-      <p className="text-sm text-[var(--text-muted)]">
-        {ADAPTER_LABELS[agent.adapter]} is not available yet, so this agent cannot run.
-      </p>
+      <div className="space-y-3">
+        <p className="text-sm text-[var(--text-muted)]">
+          {ADAPTER_LABELS[agent.adapter]} is not available yet, so this agent cannot run.
+        </p>
+        <UnavailableSettings config={config} />
+      </div>
     );
   }
 

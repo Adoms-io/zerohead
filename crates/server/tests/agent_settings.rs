@@ -532,3 +532,196 @@ async fn saved_headers_reach_the_address_and_a_kept_header_still_works() {
     web.abort();
     server.stop().await;
 }
+
+#[tokio::test]
+async fn credentials_in_an_address_are_refused_and_never_returned() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+    let password = "url-pass-secret-77";
+
+    // Refused on create and on update, with the setting named, no value, and where to put it.
+    for url in [
+        format!("http://probeuser:{password}@127.0.0.1:1/run"),
+        format!("https://{password}@host.test/run"),
+    ] {
+        let params = create_params(&company_id, "Web", "http", json!({"url": url}));
+        let error = client.call("agents.create", params).await.unwrap_err();
+        assert_eq!(zerohead_core::enum_str(&error.code), "invalid");
+        assert!(
+            error.message.contains("adapter_config.url"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("Authorization"), "{}", error.message);
+        assert!(!error.message.contains(password), "{}", error.message);
+    }
+    let ok = client
+        .ok(
+            "agents.create",
+            create_params(
+                &company_id,
+                "Web",
+                "http",
+                json!({"url": "https://host.test/run"}),
+            ),
+        )
+        .await["agent"]
+        .clone();
+    client.event_named("agent.created").await;
+    let id = ok["id"].as_str().unwrap();
+    let update = json!({"company_id": company_id, "agent_id": id,
+        "adapter_config": {"url": format!("https://u:{password}@host.test/run")}});
+    let error = client.call("agents.update", update).await.unwrap_err();
+    assert!(!error.message.contains(password), "{}", error.message);
+    assert_eq!(
+        stored_config(&server, &company_id, id)["url"],
+        "https://host.test/run",
+        "a refused save changes nothing"
+    );
+
+    // A row that holds one anyway (stored before this rule) is shown without it, in every
+    // answer and event.
+    {
+        let db = server
+            .server
+            .store()
+            .company(&company_id.as_str().into())
+            .unwrap();
+        let mut agent = db.get_agent(&id.into()).unwrap();
+        agent.adapter_config = json!({"url": format!("https://old:{password}@host.test/run")});
+        db.save_agent(&agent).unwrap();
+    }
+    let renamed = client
+        .ok(
+            "agents.update",
+            json!({"company_id": company_id, "agent_id": id, "title": "Lead"}),
+        )
+        .await;
+    let event = client.event_named("agent.updated").await;
+    let got = client
+        .ok(
+            "agents.get",
+            json!({"company_id": company_id, "agent_id": id}),
+        )
+        .await;
+    let listed = client
+        .ok("agents.list", json!({"company_id": company_id}))
+        .await;
+    let seen = format!("{renamed}{event}{got}{listed}");
+    assert!(!seen.contains(password) && !seen.contains("old:"), "{seen}");
+    assert_eq!(
+        got["agent"]["adapter_config"]["url"],
+        "https://host.test/run"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn header_names_that_differ_only_by_case_are_refused_naming_both() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+    let params = create_params(
+        &company_id,
+        "Web",
+        "http",
+        json!({"url": "https://host.test/run", "headers": {"Authorization": "aaa", "authorization": "bbb"}}),
+    );
+    let error = client.call("agents.create", params).await.unwrap_err();
+    assert_eq!(zerohead_core::enum_str(&error.code), "invalid");
+    assert!(
+        error.message.contains("`Authorization`") && error.message.contains("`authorization`"),
+        "{}",
+        error.message
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_rename_from_a_stale_form_neither_fails_nor_removes_a_value_added_elsewhere() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+    let agent = client
+        .ok(
+            "agents.create",
+            create_params(
+                &company_id,
+                "Proc",
+                "process",
+                json!({"command": "run.sh", "env": {"A": "alpha-value"}}),
+            ),
+        )
+        .await["agent"]
+        .clone();
+    let id = agent["id"].as_str().unwrap();
+    // Another device adds B and drops nothing.
+    client
+        .ok(
+            "agents.update",
+            json!({"company_id": company_id, "agent_id": id, "adapter": "process",
+                "adapter_config": {"command": "run.sh", "env": {"A": {"set": true}, "B": "beta-value"}}}),
+        )
+        .await;
+    // A form opened before that only renames: it sends neither `adapter` nor `adapter_config`.
+    let renamed = client
+        .ok(
+            "agents.update",
+            json!({"company_id": company_id, "agent_id": id, "name": "Renamed"}),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(renamed["name"], "Renamed");
+    assert_eq!(
+        stored_config(&server, &company_id, id)["env"],
+        json!({"A": "alpha-value", "B": "beta-value"})
+    );
+    // Another device removes A; a stale form that still sends A's marker is told so, by name.
+    client
+        .ok(
+            "agents.update",
+            json!({"company_id": company_id, "agent_id": id, "adapter": "process",
+                "adapter_config": {"command": "run.sh", "env": {"B": {"set": true}}}}),
+        )
+        .await;
+    let stale = json!({"company_id": company_id, "agent_id": id, "adapter": "process",
+        "adapter_config": {"command": "run.sh", "env": {"A": {"set": true}, "B": {"set": true}}}});
+    let error = client.call("agents.update", stale).await.unwrap_err();
+    assert!(error.message.contains("env.A") && error.message.contains("no saved value to keep"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn names_that_are_words_of_an_object_are_ordinary_rows() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+    let agent = client
+        .ok(
+            "agents.create",
+            create_params(
+                &company_id,
+                "Proc",
+                "process",
+                json!({"command": "run.sh", "env": {"constructor": "value-one-1", "toString": "value-two-2", "__proto__": "value-three-3"}}),
+            ),
+        )
+        .await["agent"]
+        .clone();
+    let marker = json!({"set": true});
+    assert_eq!(
+        agent["adapter_config"]["env"],
+        json!({"constructor": marker, "toString": marker, "__proto__": marker})
+    );
+    let id = agent["id"].as_str().unwrap();
+    client
+        .ok(
+            "agents.update",
+            json!({"company_id": company_id, "agent_id": id, "adapter": "process",
+                "adapter_config": {"command": "run.sh",
+                    "env": {"constructor": marker, "toString": "changed-2222", "__proto__": marker}}}),
+        )
+        .await;
+    assert_eq!(
+        stored_config(&server, &company_id, id)["env"],
+        json!({"constructor": "value-one-1", "toString": "changed-2222", "__proto__": "value-three-3"})
+    );
+    server.stop().await;
+}

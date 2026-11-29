@@ -348,6 +348,7 @@ export function AgentDetailPage() {
             setEditOpen(false);
           }}
           onCancel={() => setEditOpen(false)}
+          onReload={async () => (await agentQuery.refetch()).data}
         />
       </Sheet>
 

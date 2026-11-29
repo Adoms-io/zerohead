@@ -1,5 +1,6 @@
 import { Plus, Trash2 } from "lucide-react";
 import {
+  isShortSecret,
   newRowId,
   type SecretListSpec,
   type SecretRow,
@@ -96,7 +97,9 @@ export function SecretListEditor({
                     {row.replacing ? (
                       <Input
                         type="password"
-                        autoComplete="off"
+                        autoComplete="new-password"
+                        data-1p-ignore
+                        data-lpignore="true"
                         spellCheck={false}
                         placeholder="New value"
                         aria-label={`New value for ${label}`}
@@ -122,7 +125,9 @@ export function SecretListEditor({
                         />
                         <Input
                           type="password"
-                          autoComplete="off"
+                          autoComplete="new-password"
+                          data-1p-ignore
+                          data-lpignore="true"
                           spellCheck={false}
                           aria-label={`Value ${index + 1}`}
                           placeholder="Value"
@@ -142,6 +147,16 @@ export function SecretListEditor({
                     </div>
                   </div>
                 )}
+                {isShortSecret(row.value) ? (
+                  <p
+                    className="mt-2 text-xs text-[var(--text-muted)]"
+                    data-testid="short-value-hint"
+                  >
+                    This value is shorter than 8 characters. It stays private in this app, but
+                    zerohead cannot remove it from what the agent prints (the run log, comments
+                    and memory).
+                  </p>
+                ) : null}
               </li>
             );
           })}

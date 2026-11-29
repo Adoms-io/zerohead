@@ -246,7 +246,8 @@ describe("AgentForm", () => {
     expect(onUpdate).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Keep the saved value of TOKEN" }));
     await user.click(screen.getByRole("button", { name: "Save changes" }));
-    expect(onUpdate.mock.calls[0]![0].adapter_config.env).toEqual({ TOKEN: { set: true } });
+    // Nothing about the settings changed in the end, so they are not sent at all.
+    expect("adapter_config" in onUpdate.mock.calls[0]![0]).toBe(false);
   });
 
   it("a failed save keeps everything that was typed", async () => {
@@ -343,7 +344,7 @@ describe("AgentForm", () => {
     );
   });
 
-  it("prevents selecting self or descendants as manager", async () => {
+  it("prevents selecting self or descendants as manager, and a save that leaves the settings alone does not send them", async () => {
     const user = userEvent.setup();
     const onUpdate = vi.fn().mockResolvedValue(undefined);
     render(
@@ -368,12 +369,168 @@ describe("AgentForm", () => {
       name: "Grace",
       title: "VP Engineering",
       reports_to: null,
-      adapter: "claude_code",
-      adapter_config: { model: "opus", env: { KEEP: { set: true } } },
       status: "paused",
       trust: "trusted",
       heartbeat_interval_s: null,
       instructions: "Lead the team.",
     });
+  });
+
+  const PROC: Agent = {
+    ...WORKER,
+    adapter: "process",
+    adapter_config: { command: "/bin/agent", env: { TOKEN: { set: true } } },
+  };
+
+  it("a rename sends no settings, so a stale form cannot undo another device's change", async () => {
+    const user = userEvent.setup();
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    render(<AgentForm companyId="comp-1" agents={[]} agent={PROC} onUpdate={onUpdate} />);
+    await user.clear(screen.getByLabelText("Name"));
+    await user.type(screen.getByLabelText("Name"), "Renamed");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    const sent = onUpdate.mock.calls[0]![0];
+    expect(sent.name).toBe("Renamed");
+    expect("adapter" in sent).toBe(false);
+    expect("adapter_config" in sent).toBe(false);
+
+    // Touching a setting sends all of them, with the adapter.
+    await user.type(screen.getByLabelText("Command"), "2");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(onUpdate.mock.calls[1]![0]).toEqual(
+      expect.objectContaining({
+        adapter: "process",
+        adapter_config: { command: "/bin/agent2", env: { TOKEN: { set: true } } },
+      }),
+    );
+  });
+
+  it("when a kept value is gone on the server it says so and loads the saved settings again, keeping the rest", async () => {
+    const user = userEvent.setup();
+    const onUpdate = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("adapter_config.env.TOKEN: there is no saved value to keep"))
+      .mockResolvedValue(undefined);
+    const fresh: Agent = {
+      ...PROC,
+      adapter_config: { command: "/bin/other", env: { OTHER: { set: true } } },
+    };
+    const onReload = vi.fn().mockResolvedValue(fresh);
+    render(
+      <AgentForm companyId="comp-1" agents={[]} agent={PROC} onUpdate={onUpdate} onReload={onReload} />,
+    );
+    await user.clear(screen.getByLabelText("Title"));
+    await user.type(screen.getByLabelText("Title"), "Typed title");
+    await user.type(screen.getByLabelText("Command"), "2");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    expect(await screen.findByText(/settings changed on another device/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Load saved settings" }));
+    expect(onReload).toHaveBeenCalledOnce();
+    expect(screen.queryByText(/settings changed on another device/)).toBeNull();
+    // The settings are the saved ones now; what was typed elsewhere stays.
+    expect(screen.getByLabelText("Command")).toHaveValue("/bin/other");
+    expect(screen.getByText("OTHER")).toBeInTheDocument();
+    expect(screen.queryByText("TOKEN")).toBeNull();
+    expect(screen.getByLabelText("Title")).toHaveValue("Typed title");
+    // Saving now with only the title does not touch them.
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    const sent = onUpdate.mock.calls[1]![0];
+    expect(sent.title).toBe("Typed title");
+    expect("adapter_config" in sent).toBe(false);
+  });
+
+  it("warns under a value shorter than 8 characters and promises nothing about run output", async () => {
+    const user = userEvent.setup();
+    render(<AgentForm companyId="comp-1" agents={[]} agent={PROC} onUpdate={vi.fn()} />);
+    const group = screen.getByRole("group", { name: "Environment" });
+    expect(group).toHaveTextContent("A saved value is never shown again in this app.");
+    expect(group).not.toHaveTextContent(/output|log/i);
+    expect(screen.queryByTestId("short-value-hint")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Add variable" }));
+    await user.type(screen.getByLabelText("Variable name 2"), "SHORT");
+    await user.type(screen.getByLabelText("Value 2"), "1234567");
+    const hint = screen.getByTestId("short-value-hint");
+    expect(hint).toHaveTextContent(/shorter than 8 characters/);
+    expect(hint).toHaveTextContent(/stays private in this app/);
+    expect(hint).toHaveTextContent(/cannot remove it from what the agent prints/);
+    await user.type(screen.getByLabelText("Value 2"), "8");
+    expect(screen.queryByTestId("short-value-hint")).toBeNull();
+
+    // A replacement counts the same way.
+    await user.click(screen.getByRole("button", { name: "Replace TOKEN" }));
+    await user.type(screen.getByLabelText("New value for TOKEN"), "abc");
+    expect(screen.getByTestId("short-value-hint")).toBeInTheDocument();
+  });
+
+  it("keeps password managers away from the value fields", async () => {
+    const user = userEvent.setup();
+    render(<AgentForm companyId="comp-1" agents={[]} agent={PROC} onUpdate={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Add variable" }));
+    await user.click(screen.getByRole("button", { name: "Replace TOKEN" }));
+    for (const field of [screen.getByLabelText("Value 2"), screen.getByLabelText("New value for TOKEN")]) {
+      expect(field).toHaveAttribute("type", "password");
+      expect(field).toHaveAttribute("autocomplete", "new-password");
+      expect(field).toHaveAttribute("data-1p-ignore");
+      expect(field).toHaveAttribute("data-lpignore", "true");
+    }
+  });
+
+  it("the address hint says it is not a secret", async () => {
+    const user = userEvent.setup();
+    render(<AgentForm companyId="comp-1" agents={[]} onCreate={vi.fn()} />);
+    await pickKind("http");
+    const hint = screen.getByText(/shown on every paired device and is not a secret/);
+    expect(hint).toHaveTextContent(/headers below, not in the address or its query/);
+    void user;
+  });
+
+  it("shows the saved command and model of an agent whose kind has no adapter, read-only", () => {
+    const old: Agent = {
+      ...WORKER,
+      adapter: "cursor",
+      adapter_config: { command: "cursor-agent", model: "some-model" },
+    };
+    render(<AgentForm companyId="comp-1" agents={[]} agent={old} onUpdate={vi.fn()} />);
+    const saved = screen.getByTestId("unavailable-settings");
+    expect(saved).toHaveTextContent("cursor-agent");
+    expect(saved).toHaveTextContent("some-model");
+    expect(within(saved).queryAllByRole("textbox")).toHaveLength(0);
+  });
+
+  it("rows named like parts of an object are ordinary rows, and two headers that differ only by case are refused", async () => {
+    const user = userEvent.setup();
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    render(<AgentForm companyId="comp-1" agents={[]} onCreate={onCreate} />);
+    await user.type(screen.getByLabelText("Name"), "Proc");
+    await user.type(screen.getByLabelText("Title"), "Runner");
+    await pickKind("process");
+    await user.type(screen.getByLabelText("Command"), "/bin/agent");
+    for (const [index, name] of ["constructor", "toString", "__proto__"].entries()) {
+      await user.click(screen.getByRole("button", { name: "Add variable" }));
+      await user.type(screen.getByLabelText(`Variable name ${index + 1}`), name);
+      await user.type(screen.getByLabelText(`Value ${index + 1}`), `value-${index}`);
+    }
+    await user.click(screen.getByRole("button", { name: "Create agent" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    const env = onCreate.mock.calls[0]![0].adapter_config.env;
+    expect(Object.keys(env)).toEqual(["constructor", "toString", "__proto__"]);
+    expect(Object.hasOwn(env, "__proto__")).toBe(true);
+    expect(env.__proto__).toBe("value-2");
+
+    await pickKind("http");
+    await user.type(screen.getByLabelText("Address"), "https://agent.test/run");
+    await user.click(screen.getByRole("button", { name: "Add header" }));
+    await user.type(screen.getByLabelText("Header name 1", { exact: true }), "Authorization");
+    await user.type(screen.getByLabelText("Value 1", { exact: true }), "aaa");
+    await user.click(screen.getByRole("button", { name: "Add header" }));
+    await user.type(screen.getByLabelText("Header name 2", { exact: true }), "authorization");
+    await user.type(screen.getByLabelText("Value 2", { exact: true }), "bbb");
+    await user.click(screen.getByRole("button", { name: "Create agent" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "“Authorization” and “authorization” are the same header",
+    );
+    expect(onCreate).toHaveBeenCalledTimes(1);
   });
 });
