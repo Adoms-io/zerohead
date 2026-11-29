@@ -144,14 +144,14 @@ async fn supervise<P: StreamParser + Default>(
     // Always, so nothing the agent started outlives the run.
     tree.kill();
     if !matches!(ended, Ended::Exited(_)) {
-        // `platform::wait` can block in a worker until the whole process group is reaped.
-        // Dropping it at the deadline releases this task. The worker unblocks once the kill
-        // lands; if the process cannot be reaped, that worker stays blocked and the run does not.
+        // `platform::wait` is reactor-based. Dropping it at the deadline releases this task;
+        // it does not block a worker thread.
         let _ = reap_or_give_up(&mut tree.child, REAP_DEADLINE).await;
     }
-    let _ = tokio::time::timeout(DRAIN, writer).await;
-    let parser = drain(stdout).await.unwrap_or_default();
-    let stderr_tail = drain(stderr).await.flatten();
+    // Abort a prompt write or a reader that is still blocked, so it does not outlive the run.
+    let _ = finish_task(writer, DRAIN).await;
+    let parser = finish_task(stdout, DRAIN).await.unwrap_or_default();
+    let stderr_tail = finish_task(stderr, DRAIN).await.flatten();
 
     let mut exit_code = None;
     let (outcome, error) = match ended {
@@ -176,8 +176,8 @@ async fn supervise<P: StreamParser + Default>(
     let mut finished = RunEvent::Finished {
         outcome,
         exit_code,
-        result_text: parser.result_text().map(|text| redact(&text, &secrets)),
-        error: error.map(|text| redact(&text, &secrets)),
+        result_text: parser.result_text(),
+        error,
     };
     redact_event(&mut finished, &secrets);
     // Gone before any listener can observe `Finished`, so a test that waits for the event
@@ -223,12 +223,12 @@ fn failure_text(
     }
 }
 
-/// Waits for a reader to reach the end of its pipe, but not for long.
-async fn drain<T>(mut reader: JoinHandle<T>) -> Option<T> {
-    match tokio::time::timeout(DRAIN, &mut reader).await {
+/// Waits for a task until `deadline`, then aborts it. Dropping the handle alone would detach it.
+async fn finish_task<T>(mut task: JoinHandle<T>, deadline: Duration) -> Option<T> {
+    match tokio::time::timeout(deadline, &mut task).await {
         Ok(result) => result.ok(),
         Err(_) => {
-            reader.abort();
+            task.abort();
             None
         }
     }
@@ -245,7 +245,9 @@ async fn read_stdout<P: StreamParser>(
     };
     let mut lines = Lines::new(stdout);
     while let Some(raw) = lines.next().await {
-        let line = finish_line(raw, &secrets);
+        // Parse the capped line before any secret is replaced. Replacing first would
+        // corrupt JSON keys that happen to match a secret.
+        let line = cap_line(raw);
         for mut event in parser.on_line(&line) {
             redact_event(&mut event, &secrets);
             let _ = events.send(event).await;
@@ -263,14 +265,15 @@ async fn read_stderr(
     let mut lines = Lines::new(stderr?);
     let mut tail = String::new();
     while let Some(raw) = lines.next().await {
-        let line = finish_line(raw, &secrets);
+        let line = cap_line(raw);
         if ignored_stderr(&line) {
             continue;
         }
         if !line.trim().is_empty() {
             push_tail(&mut tail, &line);
         }
-        let _ = events.send(RunEvent::Stderr { line: line.clone() }).await;
+        let line = redact_stored(&line, &secrets);
+        let _ = events.send(RunEvent::Stderr { line }).await;
     }
     if tail.is_empty() { None } else { Some(tail) }
 }
@@ -280,16 +283,32 @@ fn ignored_stderr(line: &str) -> bool {
     line.trim() == "Reading additional input from stdin..."
 }
 
-fn finish_line(raw: RawLine, secrets: &[String]) -> String {
+/// Caps a line. Does not replace secrets: the parser has to see the original text.
+fn cap_line(raw: RawLine) -> String {
     let mut text = raw.text;
-    if raw.truncated {
-        truncate_to(&mut text, STORE_LIMIT);
-        redact::strip_partial_secret(&mut text, secrets);
-    }
-    let mut text = redact(&text, secrets);
     if raw.truncated || text.len() > LINE_CAP {
         truncate_to(&mut text, STORE_LIMIT);
+        text.push_str(MARKER);
+    }
+    text
+}
+
+/// One redaction pass, then a cap if the replacement grew past the line limit.
+/// A truncated line also loses a trailing fragment of a secret before the marker.
+fn redact_stored(text: &str, secrets: &[String]) -> String {
+    let (body, marked) = match text.strip_suffix(MARKER) {
+        Some(body) => (body, true),
+        None => (text, false),
+    };
+    let mut text = redact(body, secrets);
+    if marked {
         redact::strip_partial_secret(&mut text, secrets);
+    }
+    if marked || text.len() > LINE_CAP {
+        if text.len() > STORE_LIMIT {
+            truncate_to(&mut text, STORE_LIMIT);
+            redact::strip_partial_secret(&mut text, secrets);
+        }
         text.push_str(MARKER);
     }
     text
@@ -326,26 +345,26 @@ fn push_tail(tail: &mut String, line: &str) {
 
 fn redact_event(event: &mut RunEvent, secrets: &[String]) {
     match event {
-        RunEvent::Session { id } => *id = redact(id, secrets),
-        RunEvent::Text { text } => *text = redact(text, secrets),
+        RunEvent::Session { id } => *id = redact_stored(id, secrets),
+        RunEvent::Text { text } => *text = redact_stored(text, secrets),
         RunEvent::ToolCall { name, summary } => {
-            *name = redact(name, secrets);
-            *summary = redact(summary, secrets);
+            *name = redact_stored(name, secrets);
+            *summary = redact_stored(summary, secrets);
         }
         RunEvent::ToolResult { name, summary, .. } => {
-            *name = redact(name, secrets);
-            *summary = redact(summary, secrets);
+            *name = redact_stored(name, secrets);
+            *summary = redact_stored(summary, secrets);
         }
-        RunEvent::UsageWindow { label, .. } => *label = redact(label, secrets),
-        RunEvent::Stderr { line } => *line = redact(line, secrets),
+        RunEvent::UsageWindow { label, .. } => *label = redact_stored(label, secrets),
+        RunEvent::Stderr { line } => *line = redact_stored(line, secrets),
         RunEvent::Finished {
             result_text, error, ..
         } => {
             if let Some(text) = result_text {
-                *text = redact(text, secrets);
+                *text = redact_stored(text, secrets);
             }
             if let Some(text) = error {
-                *text = redact(text, secrets);
+                *text = redact_stored(text, secrets);
             }
         }
         RunEvent::Started { .. } | RunEvent::Usage { .. } => {}
@@ -358,7 +377,9 @@ struct RawLine {
 }
 
 /// Lines of a pipe. Bytes that are not UTF-8 are replaced rather than ending the stream.
-/// At most [`STORE_LIMIT`] bytes of a line are kept; the rest is discarded until the newline.
+/// At most [`LINE_CAP`] bytes of a line are kept; the rest is discarded until the newline.
+/// A line is marked truncated only when it is longer than that. The stored form is then cut
+/// on a character boundary, before decoding, so the marker fits and a split character is dropped.
 struct Lines<R> {
     reader: BufReader<R>,
 }
@@ -392,7 +413,7 @@ impl<R: AsyncRead + Unpin> Lines<R> {
                     return None;
                 }
                 if let Some(pos) = buf.iter().position(|byte| *byte == b'\n') {
-                    let room = STORE_LIMIT.saturating_sub(kept.len());
+                    let room = LINE_CAP.saturating_sub(kept.len());
                     let take = if truncated { 0 } else { pos.min(room) };
                     let truncated_now = !truncated && pos > room;
                     Step {
@@ -403,7 +424,7 @@ impl<R: AsyncRead + Unpin> Lines<R> {
                     }
                 } else {
                     let len = buf.len();
-                    let room = STORE_LIMIT.saturating_sub(kept.len());
+                    let room = LINE_CAP.saturating_sub(kept.len());
                     let take = if truncated { 0 } else { len.min(room) };
                     let truncated_now = !truncated && len > room;
                     Step {
@@ -422,11 +443,51 @@ impl<R: AsyncRead + Unpin> Lines<R> {
                 break;
             }
         }
+        if truncated {
+            truncate_utf8(&mut kept, STORE_LIMIT);
+        }
         let mut text = String::from_utf8_lossy(&kept).into_owned();
         if text.ends_with('\r') {
             text.pop();
         }
+        if !truncated && text.len() > LINE_CAP {
+            truncated = true;
+            truncate_to(&mut text, STORE_LIMIT);
+        }
         Some(RawLine { text, truncated })
+    }
+}
+
+/// Shortens `bytes` to at most `max` bytes without ending in the middle of a character.
+/// A character that would extend past `max` is dropped, including its leading byte.
+fn truncate_utf8(bytes: &mut Vec<u8>, max: usize) {
+    if bytes.len() <= max {
+        return;
+    }
+    let mut end = max;
+    while end > 0 && is_utf8_continuation(bytes[end]) {
+        end -= 1;
+    }
+    if end < bytes.len() {
+        let width = utf8_char_width(bytes[end]);
+        if end + width <= max {
+            end += width;
+        }
+    }
+    bytes.truncate(end);
+}
+
+fn is_utf8_continuation(byte: u8) -> bool {
+    byte & 0b1100_0000 == 0b1000_0000
+}
+
+fn utf8_char_width(lead: u8) -> usize {
+    match lead {
+        0x00..=0x7F => 1,
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        _ => 1,
     }
 }
 
@@ -449,7 +510,7 @@ mod tests {
         let mut lines = Lines::new(std::io::Cursor::new(bytes.to_vec()));
         let mut out = Vec::new();
         while let Some(raw) = lines.next().await {
-            out.push(finish_line(raw, &[]));
+            out.push(cap_line(raw));
         }
         out
     }
@@ -479,16 +540,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_line_within_the_cap_is_not_marked_truncated() {
+        for len in [65530, LINE_CAP] {
+            let payload = "a".repeat(len);
+            let mut bytes = payload.as_bytes().to_vec();
+            bytes.push(b'\n');
+            let lines = collect(&bytes).await;
+            assert_eq!(lines, vec![payload.clone()], "len {len}");
+            assert!(!lines[0].contains(MARKER), "len {len}");
+        }
+        let payload = "a".repeat(STORE_LIMIT);
+        let mut bytes = payload.as_bytes().to_vec();
+        bytes.extend(b"\r\n");
+        let lines = collect(&bytes).await;
+        assert_eq!(lines, vec![payload]);
+    }
+
+    #[tokio::test]
+    async fn a_split_utf8_character_is_dropped_instead_of_replaced() {
+        let mut bytes = vec![b'a'; 65_519];
+        bytes.extend([0xF0, 0x9F, 0x98, 0x80]);
+        bytes.extend(std::iter::repeat_n(b'b', 100));
+        bytes.push(b'\n');
+        let lines = collect(&bytes).await;
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with(MARKER), "{}", lines[0]);
+        assert!(!lines[0].contains('\u{FFFD}'), "{}", lines[0]);
+        assert!(lines[0].len() <= LINE_CAP);
+        assert!(lines[0].starts_with(&"a".repeat(65_519)));
+    }
+
+    #[tokio::test]
     async fn a_secret_cut_by_the_cap_is_not_kept() {
         let secret = "sekret-token-should-not-leak";
-        let mut bytes = vec![b'b'; STORE_LIMIT - 6];
+        let mut bytes = vec![b'b'; STORE_LIMIT - 10];
         bytes.extend(secret.as_bytes());
         bytes.push(b'\n');
+        assert!(bytes.len() > LINE_CAP);
         let mut lines = Lines::new(std::io::Cursor::new(bytes));
         let raw = lines.next().await.unwrap();
         assert!(raw.truncated);
-        let line = finish_line(raw, &[secret.to_owned()]);
-        assert!(!line.contains("sekret"));
+        let line = redact_stored(&cap_line(raw), &[secret.to_owned()]);
+        assert!(!line.contains("sekret"), "{line}");
         assert!(line.ends_with(MARKER));
         assert!(line.len() <= LINE_CAP);
     }
@@ -533,15 +626,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finish_line_redacts_before_the_marker() {
+    async fn a_line_is_capped_before_it_is_redacted() {
         let (client, mut server) = tokio::io::duplex(64);
         let mut lines = Lines::new(client);
         let write = tokio::spawn(async move {
             let _ = server.write_all(b"token-value and more\n").await;
         });
         let raw = lines.next().await.unwrap();
-        let line = finish_line(raw, &["token-value".into()]);
-        assert_eq!(line, "[redacted] and more");
+        let line = cap_line(raw);
+        assert_eq!(line, "token-value and more");
+        assert_eq!(
+            redact_stored(&line, &["token-value".into()]),
+            "[redacted] and more"
+        );
         let _ = write.await;
+    }
+
+    #[tokio::test]
+    async fn a_stuck_task_is_aborted_instead_of_detached() {
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&dropped);
+        struct Guard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let task = tokio::spawn(async move {
+            let _guard = Guard(flag);
+            std::future::pending::<()>().await;
+        });
+        let result = finish_task(task, Duration::from_millis(50)).await;
+        assert!(result.is_none());
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "the task was detached instead of aborted"
+        );
     }
 }

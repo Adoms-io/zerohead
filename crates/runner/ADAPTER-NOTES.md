@@ -492,21 +492,20 @@ claude -p \
   [--allowedTools <allowed_tools>] \
   [--mcp-config <private file>] \
   [--setting-sources project,local] \
-  [--strict-mcp-config] \
-  [user args...]
+  [--strict-mcp-config]
 ```
 
 `<mode>` defaults to `bypassPermissions`. Accepted values, from the captured help: `acceptEdits`, `auto`, `bypassPermissions`, `manual`, `dontAsk`, `plan`. Unknown config keys are rejected.
 
-`config` keys: `command` (default `claude`), `model`, `permission_mode`, `allowed_tools`, `max_turns`, `inherit_user_mcp` (default false), `inherit_user_settings` (default false), `args`, `env`, `secrets`.
+`config` keys: `command` (default `claude`), `model`, `permission_mode`, `allowed_tools`, `max_turns`, `inherit_user_mcp` (default false), `inherit_user_settings` (default false), `env`, `secrets`. There is no `args` key. A config that sets `args` is rejected with `invalid adapter config: free-form arguments are not supported; the config keys are command, model, permission_mode, allowed_tools, max_turns, inherit_user_mcp, inherit_user_settings, env, secrets`.
 
 `--setting-sources project,local` is passed unless `inherit_user_settings` is true, so the owner's user settings, plugins, and hooks are not loaded. Project and local settings still load. **To be verified by a real run.** The earlier successful smoke loaded personal plugins because this flag was not passed.
 
-`--strict-mcp-config` is passed unless `inherit_user_mcp` is true, including when there is no MCP endpoint. When there is one, the JSON `{"mcpServers":{"zerohead":{"type":"http","url":"<url>","headers":{"Authorization":"Bearer <token>"}}}}` is written to a private file and `--mcp-config` receives that path, not the JSON. The file is created only after the executable resolves. On Unix the directory is mode `0700` and the file is mode `0600`, under the temp dir, named `zerohead-mcp-<32 hex chars>/mcp.json`. On Windows the directory is restricted to the current user with `icacls`; if that fails the file is deleted and the run fails. The file and its directory are removed when the run ends, including failure, cancel, and timeout, and also when spawn fails after the file was created. The token is not an argument. **The private file is proven by the fake agent, including `/proc/<pid>/cmdline` during a hang. A real Claude run of this path is still to be verified.**
+`--strict-mcp-config` is passed unless `inherit_user_mcp` is true, including when there is no MCP endpoint. When there is one, the JSON `{"mcpServers":{"zerohead":{"type":"http","url":"<url>","headers":{"Authorization":"Bearer <token>"}}}}` is written to a file created private to the current user and `--mcp-config` receives that path, not the JSON. The config is rejected before the file is created, and the executable is resolved before that too, so a bad config or a missing command leaves nothing behind. The directory and the file come from the `tempfile` crate. On Unix the directory is created at mode `0700` and the file at mode `0600`, and the secret is written only after that. The name is `zerohead-mcp-<random>/mcp.json` under the temp dir. On Windows both are created in the per-user temp directory. There is no `icacls` call. The file and its directory are removed when the run ends, including failure, cancel, timeout, and when spawn fails after the file was created. The token is not an argument. **The private file is proven by the fake agent, including `/proc/<pid>/cmdline` during a hang. A real Claude run of this path is still to be verified.**
 
 `--max-turns` is accepted by the CLI (the captured runs passed it) even though it is absent from the captured `--help`. `allowed_tools` is one string, passed as one `--allowedTools` argument.
 
-Working directory is the process cwd. There is no cwd flag. `args` cannot set `--mcp-config`, `--strict-mcp-config`, `--permission-mode`, `--dangerously-skip-permissions`, `--output-format`, `--setting-sources`, `--settings`, `--permission-prompts`, `--add-dir`, or `--worktree`. The error is `invalid adapter config: args cannot set \`<flag>\`; the adapter sets it`. `--resume`, `--bare`, `--safe-mode`, `--max-budget-usd`, and `--verbose` stay allowed.
+Working directory is the process cwd. There is no cwd flag. Free-form arguments are not a config key, so there is no way to pass `--mcp-config`, `--permission-mode`, `--max-budget-usd`, or any other flag the adapter did not build itself.
 
 A `result` line always emits `Usage`. Missing token counts are zero. A `result` line's `total_cost_usd` is converted to e7 from the raw JSON decimal text (half away from zero), not via `f64`. Absent or null is `cost_e7: None`. `rate_limit_event` `utilization` is a 0–1 fraction; `used_pct` is that fraction in percent, rounded to one decimal (`((utilization * 1000).round() / 10)`). `resetsAt` is unix seconds and is stored as milliseconds. When `unifiedWindows` is present, the top-level `rateLimitType` window is not also emitted. Windows are `five_hour` then `seven_day`.
 
@@ -527,7 +526,6 @@ codex exec \
   [-c mcp_servers.zerohead.url="<toml basic string>"] \
   [-c mcp_servers.zerohead.bearer_token_env_var="ZEROHEAD_MCP_TOKEN"] \
   [-c mcp_servers.zerohead.default_tools_approval_mode="approve"] \
-  [user args...] \
   -
 ```
 
@@ -542,7 +540,6 @@ codex exec resume \
   [-c mcp_servers.zerohead.url=...] \
   [-c mcp_servers.zerohead.bearer_token_env_var="ZEROHEAD_MCP_TOKEN"] \
   [-c mcp_servers.zerohead.default_tools_approval_mode="approve"] \
-  [user args...] \
   <session id> \
   -
 ```
@@ -569,9 +566,7 @@ Codex has no system-prompt flag. `system_append` is prepended to the prompt:
 
 The bearer token is the environment variable `ZEROHEAD_MCP_TOKEN`, set on the child after the user's env so it wins. It is never an argument. The URL is a TOML basic string (`\` and `"` escaped). The three `-c` overrides are passed only when the run has an MCP endpoint, including on resume. The earlier real run connected with the URL and bearer overrides. The approval override was on the command line of the usage-limited smoke above; that run accepted the command and kept `workspace-write`, and it did not reach a tool call.
 
-`config` keys: `command` (default `codex`), `model`, `sandbox` (default `workspace-write`), `bypass_approvals_and_sandbox` (default false), `args`, `env`, `secrets`.
-
-`args` cannot set `--dangerously-bypass-approvals-and-sandbox`, `-s` / `--sandbox`, `--approve-for-me`, `-a` / `--ask-for-approval`, `--json`, `-C` / `--cd`, `--add-dir`, `--worktree`, `--ignore-user-config`, or `-p` / `--profile`. `-c` / `--config` is rejected when the key starts with `mcp_servers`, `sandbox`, or `approval_policy`, and when it has no value. Other `-c` keys, such as a model override, stay allowed. `--ephemeral` stays allowed. `--jsonl` does not match `--json`.
+`config` keys: `command` (default `codex`), `model`, `sandbox` (default `workspace-write`), `bypass_approvals_and_sandbox` (default false), `env`, `secrets`. There is no `args` key. A config that sets `args` is rejected with `invalid adapter config: free-form arguments are not supported; the config keys are command, model, sandbox, bypass_approvals_and_sandbox, env, secrets`. That includes spellings that used to slip past a flag block-list (`-sdanger-full-access`, `-C/tmp`, a glued `-c`, `--ephemeral`).
 
 `turn.completed` always becomes `Usage`. Missing token counts are zero, and `cost_e7` is `None` (Codex reports no price). Success requires exit 0, a `turn.completed`, and no error event. Exit 0 without `turn.completed` is a failure: `the agent exited before it finished`. `type: error` and types ending in `.failed` supply the failure message and emit no event of their own. `result_text` is the last `agent_message`.
 
@@ -581,10 +576,10 @@ Both adapters resolve the executable with the `which` crate (`PATH`, and `PATHEX
 
 The prompt is stdin for both, so a prompt longer than the Windows command-line limit (~32,000 characters) is not an argument. A 40,000-character prompt is covered by the command-line tests.
 
-Before a stdout or stderr line is parsed or stored, every copy of the run's MCP token and of `config.secrets` is replaced with `[redacted]`. Longer secrets are replaced first. The same replacement is applied again to each event's text fields before it is sent. Empty secrets are skipped. A secret cut in half by the line cap is not stored: a trailing prefix of a secret is stripped before the marker. There is one implementation, `runner::redact`, used from the process supervisor.
+Each stdout line is parsed before any secret is removed. The MCP token and `config.secrets` are then replaced with `[redacted]` in the text fields of the events, in errors, and in stored strings. Replacement is one left-to-right pass over the original text: a longer secret wins when two overlap, and `[redacted]` is not scanned again. Secrets shorter than 8 characters are ignored. A secret cut in half by the line cap is not stored: a trailing prefix is stripped when the truncated text is stored, after parsing. Stderr is plain text, so it is capped and then redacted once as stored text. There is one implementation, `runner::redact`, used from the process supervisor. It is not applied twice.
 
-One line is kept only up to 64 KiB, including the marker `…[truncated]`. Bytes after that are discarded, not buffered. Invalid UTF-8 is replaced, then the line is capped. The stderr text on a failed `Finished` is the last 4 KiB of those lines. A final line with no newline is still parsed.
+One line is read up to 64 KiB. Only a line longer than that is truncated. The stored form is cut on a character boundary so the marker `…[truncated]` fits, and an incomplete UTF-8 sequence at the cut is dropped before the bytes are decoded. Bytes past the cap are discarded, not buffered. The stderr text on a failed `Finished` is the last 4 KiB of those lines. A final line with no newline is still parsed.
 
-After a cancel or timeout the supervisor waits at most 10 seconds for the process to exit, then emits `Finished` and drops the wait. It does not wait again.
+After a cancel or timeout the supervisor waits at most 10 seconds for the process to exit, then emits `Finished` and drops the wait. It does not wait again. The prompt writer is aborted if it is still blocked when the run ends, the same way the output readers are. `tokio::process::Child::wait` is reactor-based and drops cleanly; it does not block a worker thread.
 
-`runner::platform::process_start_time(pid)` reads the start time of a running process. `kill_process_tree(pid, started_at)` kills that process and the processes it started only when a process with that id and start time still exists, and returns whether it killed it. A gone process is `Ok(false)`. On Linux the start time is clock ticks from `/proc/<pid>/stat` field 22. Elsewhere it is seconds since the unix epoch, from sysinfo. The id is checked again immediately before the signal. A reuse in that gap that lands on the same tick (Linux) or the same second (macOS and Windows) can still be killed. The start time is not a field of `RunEvent`.
+`runner::platform::process_start_time(pid)` reads the start time of a running process. `ProcessStartedAt::to_persist` is the decimal text a server stores, and `from_persist` is how that text is passed back to `kill_process_tree`. `0` and `unknown` are not usable start times. `kill_process_tree(pid, started_at)` kills that process and the processes it started only when a process with that id and start time still exists, and returns whether it killed it. A process that has already exited is `Ok(false)` for that process and does not stop the rest of the tree from being killed. A start time of 0 never matches, so nothing is killed on a guess. One real failure is returned after the remaining processes have been signalled. On Linux the start time is clock ticks from `/proc/<pid>/stat` field 22. Elsewhere it is seconds since the unix epoch, from sysinfo; a reported start time of 0 is treated as unknown. The id is checked again immediately before the signal. A reuse in that gap that lands on the same tick (Linux) or the same second (macOS and Windows) can still be killed. The start time is not a field of `RunEvent`.

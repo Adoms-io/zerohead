@@ -6,7 +6,6 @@ mod claude_code;
 pub mod claude_stream;
 mod codex;
 mod codex_stream;
-mod guard;
 mod mcp_file;
 pub mod platform;
 mod process;
@@ -29,7 +28,7 @@ pub use zerohead_core::{AdapterKind, RunEvent, RunOutcome};
 pub struct RunSpec {
     pub run_id: String,
     pub adapter: AdapterKind,
-    /// Adapter-specific: command override, model, extra args.
+    /// Adapter-specific: command override, model, env, and the other keys that adapter accepts.
     pub config: serde_json::Value,
     pub cwd: PathBuf,
     pub prompt: String,

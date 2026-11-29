@@ -1782,11 +1782,11 @@ name = "zerohead-runner"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "getrandom 0.4.3",
  "process-wrap",
  "serde",
  "serde_json",
  "sysinfo",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-util",
