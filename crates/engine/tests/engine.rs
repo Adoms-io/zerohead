@@ -722,12 +722,11 @@ async fn a_zero_hourly_limit_starts_no_runs_and_records_the_limit_once() {
         h.db.get_agent(&agent.id).unwrap().status,
         AgentStatus::Active
     );
-    let until = h
-        .db
-        .get_agent(&agent.id)
-        .unwrap()
-        .limited_until
-        .expect("the limit is recorded");
+    let until =
+        h.db.get_agent(&agent.id)
+            .unwrap()
+            .limited_until
+            .expect("the limit is recorded");
     assert!(until > now + 1, "the stamp stays in the future");
     let limited = || {
         h.db.list_activity(50)

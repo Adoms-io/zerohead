@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::Request;
-use axum::http::{StatusCode, header::HOST};
+use axum::http::header::HOST;
+use axum::http::uri::Authority;
 use axum::middleware::{self, Next};
-use axum::response::IntoResponse;
 use axum::routing::{any, get, post};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
@@ -24,6 +24,7 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use zerohead_core::DeviceId;
+use zerohead_core::RpcError;
 use zerohead_engine::{Engine, EngineConfig, EngineError};
 use zerohead_store::{Store, StoreError};
 
@@ -218,27 +219,17 @@ async fn check_host_origin(
     request: Request,
     next: Next,
 ) -> axum::response::Response {
-    let host = request
+    let host_count = request.headers().get_all(HOST).iter().count();
+    if host_count > 1 {
+        return http::error(RpcError::invalid(
+            "a request must have exactly one Host header",
+        ));
+    }
+    let host_ok = request
         .headers()
         .get(HOST)
-        .and_then(|value| value.to_str().ok());
-    let allowed = |authority: &str, require_server_port: bool| {
-        let Ok(authority) = authority.parse::<axum::http::uri::Authority>() else {
-            return false;
-        };
-        if require_server_port && authority.port_u16() != Some(state.port) {
-            return false;
-        }
-        let host = authority
-            .host()
-            .trim_matches(['[', ']'])
-            .to_ascii_lowercase();
-        host == "localhost"
-            || host == "127.0.0.1"
-            || host == "::1"
-            || state.allowed_hosts.contains(&host)
-    };
-    let host_ok = host.is_some_and(|host| allowed(host, true));
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|host| authority_allowed(host, state.port, &state.allowed_hosts, true));
     let origin_ok = request
         .headers()
         .get(axum::http::header::ORIGIN)
@@ -249,12 +240,48 @@ async fn check_host_origin(
             let Some((scheme, authority)) = origin.split_once("://") else {
                 return false;
             };
-            matches!(scheme, "http" | "https") && allowed(authority.trim_end_matches('/'), false)
+            matches!(scheme, "http" | "https")
+                && authority_allowed(
+                    authority.trim_end_matches('/'),
+                    state.port,
+                    &state.allowed_hosts,
+                    false,
+                )
         });
     if !host_ok || !origin_ok {
-        return (StatusCode::FORBIDDEN, "host or origin is not allowed").into_response();
+        return http::error(RpcError::forbidden("host or origin is not allowed"));
     }
     next.run(request).await
+}
+
+/// Whether `value` is an allowed `Host` or `Origin` authority.
+///
+/// A `Host` with no port is accepted only when the server listens on 80 or 443. Browsers omit
+/// the port on those two defaults and send it for every other port.
+fn authority_allowed(
+    value: &str,
+    server_port: u16,
+    allowed_hosts: &std::collections::HashSet<String>,
+    require_server_port: bool,
+) -> bool {
+    let Ok(authority) = value.parse::<Authority>() else {
+        return false;
+    };
+    if require_server_port && !host_port_matches(&authority, server_port) {
+        return false;
+    }
+    let host = authority
+        .host()
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    host == "localhost" || host == "127.0.0.1" || host == "::1" || allowed_hosts.contains(&host)
+}
+
+fn host_port_matches(authority: &Authority, server_port: u16) -> bool {
+    match authority.port_u16() {
+        Some(port) => port == server_port,
+        None => server_port == 80 || server_port == 443,
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +301,40 @@ mod tests {
 
         failures.succeeded();
         assert!(!failures.failed(start + Duration::from_secs(71)));
+    }
+
+    #[test]
+    fn an_omitted_host_port_is_allowed_only_on_80_and_443() {
+        let allowed = std::collections::HashSet::from(["desk.example".to_owned()]);
+        let cases = [
+            ("localhost", 80, true),
+            ("localhost", 443, true),
+            ("localhost", 4747, false),
+            ("localhost:4747", 4747, true),
+            ("localhost:80", 4747, false),
+            ("localhost:80", 80, true),
+            ("[::1]", 443, true),
+            ("[::1]", 4747, false),
+            ("[::1]:4747", 4747, true),
+            ("127.0.0.1", 80, true),
+            ("127.0.0.1:4747", 4747, true),
+            ("desk.example:4747", 4747, true),
+            ("evil.example:4747", 4747, false),
+            ("localhost.", 80, false),
+            ("127.1:80", 80, false),
+        ];
+        for (host, port, expect) in cases {
+            assert_eq!(
+                authority_allowed(host, port, &allowed, true),
+                expect,
+                "{host} on {port}"
+            );
+        }
+        assert!(
+            !authority_allowed("https://localhost", 4747, &allowed, true),
+            "a scheme is not a host"
+        );
+        assert!(authority_allowed("desk.example", 9, &allowed, false));
     }
 
     #[test]
