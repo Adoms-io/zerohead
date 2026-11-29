@@ -118,7 +118,10 @@ export function BudgetForm({
           autoComplete="off"
           placeholder="25.00"
           value={limit}
-          onChange={(e) => setLimit(e.target.value)}
+          onChange={(e) => {
+            setLimit(e.target.value);
+            setErrors((prev) => ({ ...prev, limit: undefined }));
+          }}
           aria-invalid={Boolean(errors.limit)}
           disabled={busy}
         />
@@ -135,7 +138,10 @@ export function BudgetForm({
           inputMode="numeric"
           autoComplete="off"
           value={warn}
-          onChange={(e) => setWarn(e.target.value)}
+          onChange={(e) => {
+            setWarn(e.target.value);
+            setErrors((prev) => ({ ...prev, warn: undefined }));
+          }}
           aria-invalid={Boolean(errors.warn)}
           disabled={busy}
         />
@@ -170,13 +176,17 @@ export function BudgetForm({
           inputMode="decimal"
           autoComplete="off"
           value={reservation}
-          onChange={(e) => setReservation(e.target.value)}
+          onChange={(e) => {
+            setReservation(e.target.value);
+            setErrors((prev) => ({ ...prev, reservation: undefined }));
+          }}
           aria-invalid={Boolean(errors.reservation)}
           disabled={busy}
         />
       </Field>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+      {/* Stays in view while the form scrolls inside the sheet on a short screen. */}
+      <div className="sticky -bottom-4 z-10 -mx-4 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] bg-[var(--surface)] px-4 py-3 sm:-bottom-5 sm:-mx-5 sm:px-5">
         {budget ? (
           confirmRemove ? (
             <div className="flex flex-wrap items-center gap-2">

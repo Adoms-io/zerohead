@@ -124,6 +124,36 @@ describe("budgetStatus", () => {
   });
 });
 
+describe("budgetStatus and the amount held back per run", () => {
+  // $10 limit, $0.50 held back per run.
+  it("blocks new runs when what is left is less than the amount held back, even far below the limit", () => {
+    const s = budgetStatus(budget(), 95_000_001); // $9.5000001 spent, $0.4999999 left
+    expect(s.level).toBe("warning");
+    expect(s.blocksNewRuns).toBe(true);
+    expect(s.remainingE7).toBe(4_999_999);
+  });
+
+  it("does not block while spend plus the amount held back still fits, exactly at the edge included", () => {
+    expect(budgetStatus(budget(), 95_000_000).blocksNewRuns).toBe(false);
+    expect(budgetStatus(budget(), 0).blocksNewRuns).toBe(false);
+  });
+
+  it("a budget that never stops runs never blocks them", () => {
+    expect(budgetStatus(budget({ hard_stop: false }), 99_000_000).blocksNewRuns).toBe(false);
+  });
+
+  it("over the limit is its own state, with nothing left", () => {
+    const s = budgetStatus(budget(), 100_000_000);
+    expect(s.level).toBe("over");
+    expect(s.blocksNewRuns).toBe(false);
+    expect(s.remainingE7).toBe(0);
+  });
+
+  it("a zero amount held back blocks only once the limit itself is reached", () => {
+    expect(budgetStatus(budget({ reservation_e7: 0 }), 99_999_999).blocksNewRuns).toBe(false);
+  });
+});
+
 describe("incidentsFromActivity", () => {
   const rows: Activity[] = [
     {
@@ -220,7 +250,7 @@ describe("why an agent is held", () => {
     expect(hold!.rule).toBe("budget");
     expect(hold!.title).toMatch(/monthly budget/i);
     expect(hold!.ends).toContain("2026-12-01 00:00 UTC");
-    expect(hold!.ends).toMatch(/raise or remove the budget/i);
+    expect(hold!.ends).toMatch(/raise or remove the budget, or lower the amount held back per run/i);
     expect(hold!.to).toBe("/budgets");
   });
 
@@ -302,7 +332,7 @@ describe("run now refused by a budget", () => {
     const message = budgetRefusalMessage("monthly budget reached", NOW);
     expect(message).toContain("monthly budget reached");
     expect(message).toContain("2026-12-01 00:00 UTC");
-    expect(message).toMatch(/raise or remove the budget/i);
+    expect(message).toMatch(/raise or remove the budget, or lower the amount held back per run/i);
   });
 
   it("only budget_exceeded gets that text", () => {

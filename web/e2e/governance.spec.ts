@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { chromium, expect, test, type Browser, type Page } from "@playwright/test";
 import {
   FAKE_AGENT_BIN,
   startZeroheadServer,
@@ -7,7 +7,9 @@ import {
 import {
   VIEWPORTS,
   assertScreenLayout,
+  blockPushSubscribe,
   ensureScreenshotDirs,
+  pushSubscribeCalls,
   saveDarkScreenshot,
   saveScreenshot,
   watchPage,
@@ -78,6 +80,14 @@ async function createTaskForAda(page: Page, vp: Viewport, title: string) {
   await dialog.getByLabel("Project", { exact: true }).selectOption({ label: "Core Platform" });
   await dialog.getByRole("button", { name: "Create task" }).click();
   await expect(dialog).toBeHidden();
+}
+
+async function setCompanyBudgetLimit(page: Page, dollars: string) {
+  await page.getByRole("button", { name: "Change budget" }).first().click();
+  const sheet = page.getByRole("dialog");
+  await sheet.getByLabel("Monthly limit (dollars)").fill(dollars);
+  await sheet.getByRole("button", { name: "Save budget" }).click();
+  await expect(sheet).toBeHidden();
 }
 
 async function runCount(page: Page, vp: Viewport): Promise<number> {
@@ -151,6 +161,10 @@ for (const vp of VIEWPORTS) {
       await expect(bar).toHaveAttribute("aria-valuenow", "50");
       await expect(bar.getByTestId("budget-warn-mark")).toBeVisible();
       await expect(page.getByText("Within budget · 50%")).toBeVisible();
+      // Fine on the bar, yet the agent is held: what is left is less than the amount held back.
+      await expect(page.getByTestId("budget-blocks-runs")).toContainText(
+        "$0.30 is left, which is less than the $0.50 held back per run, so no new run starts.",
+      );
       await assertScreenLayout(page, `${vp.name}-spending`, vp);
       await saveScreenshot(page, `${vp.name}-spending-light.png`);
       await saveDarkScreenshot(page, `${vp.name}-spending-dark.png`);
@@ -203,11 +217,23 @@ for (const vp of VIEWPORTS) {
       await expect(incidents).toContainText("Company budget");
       expect(await runCount(page, vp)).toBe(1);
 
-      // 6. Raise the budget: the agent is released and the held task runs.
+      // 6. A tighter budget: the warning point, then the limit itself, said in words.
       await openSpending(page, vp);
+      await setCompanyBudgetLimit(page, "0.35");
+      await expect(page.getByText("Warning point reached · 85%")).toBeVisible();
+      await expect(page.getByRole("progressbar", { name: /Company budget/ }).getByTestId("budget-warn-mark")).toBeVisible();
+      await assertScreenLayout(page, `${vp.name}-spending-warning`, vp);
+      await saveScreenshot(page, `${vp.name}-spending-warning-light.png`);
+      await setCompanyBudgetLimit(page, "0.30");
+      await expect(page.getByText("Over the limit · 100%")).toBeVisible();
+      await assertScreenLayout(page, `${vp.name}-spending-over`, vp);
+      await saveScreenshot(page, `${vp.name}-spending-over-light.png`);
+      await saveDarkScreenshot(page, `${vp.name}-spending-over-dark.png`);
+
+      // 7. Raise the budget: the agent is released and the held task runs.
       await page.getByRole("button", { name: "Change budget" }).first().click();
       const edit = page.getByRole("dialog");
-      await expect(edit.getByLabel("Monthly limit (dollars)")).toHaveValue("0.6");
+      await expect(edit.getByLabel("Monthly limit (dollars)")).toHaveValue("0.3");
       await edit.getByLabel("Monthly limit (dollars)").fill("5");
       await edit.getByRole("button", { name: "Save budget" }).click();
       await expect(edit).toBeHidden();
@@ -337,16 +363,18 @@ for (const vp of VIEWPORTS) {
     }
   });
 
-  test(`subscription usage and the notifications setting, with no request to any push service, at ${vp.name} (${vp.width}x${vp.height})`, async ({
-    browser,
-  }) => {
+  test(`subscription usage and the notifications setting, with no request to any push service, at ${vp.name} (${vp.width}x${vp.height})`, async () => {
     ensureScreenshotDirs();
     let server: RunningServer | null = null;
+    // The default headless shell never grants notification permission. The full browser in
+    // headless mode does, which lets this test reach the real "off" and "turn on" states.
+    const browser: Browser = await chromium.launch({ channel: "chromium" });
     const context = await browser.newContext({
       viewport: { width: vp.width, height: vp.height },
       colorScheme: "light",
       serviceWorkers: "allow",
     });
+    await blockPushSubscribe(context);
     const page = await context.newPage();
     const watch = watchPage(page);
     let exhaust = false;
@@ -431,20 +459,35 @@ for (const vp of VIEWPORTS) {
       const state = page.getByTestId("notifications-state");
       await expect(state).toBeVisible();
       await expect(state).not.toHaveAttribute("data-state", "checking", { timeout: 15_000 });
-      // 127.0.0.1 is a secure context, so it is never the "plain http" state here.
-      const kind = await state.getAttribute("data-state");
-      expect(["off", "on", "blocked", "unsupported"]).toContain(kind);
-      await expect(state).not.toBeEmpty();
-      // A button that cannot work is not offered.
-      if (kind === "blocked" || kind === "unsupported") {
-        await expect(page.getByRole("button", { name: "Turn on notifications" })).toHaveCount(0);
-      }
+      // 127.0.0.1 is a secure context, so it is never the "plain http" state here, and a browser
+      // that has not been asked yet is simply "off" with a button.
+      await expect(state).toHaveAttribute("data-state", "off");
+      await expect(state).toContainText("Off on this device.");
+      await expect(page.getByRole("button", { name: "Turn on notifications" })).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-settings-notifications`, vp);
       await saveScreenshot(page, `${vp.name}-settings-notifications-light.png`);
+      // Looking at the setting never subscribes anywhere.
+      const looked = await pushSubscribeCalls(page);
+      expect(looked.stubbed).toBe(true);
+      expect(looked.calls).toBe(0);
+
+      // Even with permission granted and "Turn on" pressed, the only subscribe is the refusing
+      // stand-in installed above, so no push service is contacted and the app says it failed.
+      await context.grantPermissions(["notifications"], { origin: new URL(server.baseUrl).origin });
+      await page.reload();
+      const stateAfter = page.getByTestId("notifications-state");
+      await expect(stateAfter).toHaveAttribute("data-state", "off", { timeout: 15_000 });
+      await page.getByRole("button", { name: "Turn on notifications" }).click();
+      await expect(page.getByRole("alert")).toContainText(/Could not turn notifications on|Push is blocked in tests/);
+      await expect(stateAfter).toHaveAttribute("data-state", "off");
+      const pressed = await pushSubscribeCalls(page);
+      expect(pressed.calls).toBe(1);
+      await assertScreenLayout(page, `${vp.name}-settings-notifications-failed`, vp);
 
       watch.assertClean();
     } finally {
       await context.close();
+      await browser.close();
       if (server) {
         await server.stop();
         server.cleanup();

@@ -112,6 +112,12 @@ describe("WCAG AA colour contrast (I8 regression)", () => {
       ["warning fill on bar track (UI)", warning, subtle, 3.0],
       ["danger fill on bar track (UI)", danger, subtle, 3.0],
       ["text warning mark on bar track (UI)", text, subtle, 3.0],
+      // The warning mark is a dark core with a surface-coloured edge: the edge must stand out
+      // from every fill colour the bar can have, and the core from the edge.
+      ["mark edge (surface) on accent fill (UI)", surface, accentSolid, 3.0],
+      ["mark edge (surface) on warning fill (UI)", surface, warning, 3.0],
+      ["mark edge (surface) on danger fill (UI)", surface, danger, 3.0],
+      ["mark core (text) on its edge (surface) (UI)", text, surface, 3.0],
       ["accent icon/ring on surface (UI)", accent, surface, 3.0],
       ["border-strong on surface (UI)", borderStrong, surface, 3.0],
     ];

@@ -210,11 +210,20 @@ export function BudgetsPage() {
                         {agent.name}
                       </Link>
                       <p className="mt-0.5 text-sm text-[var(--text)] tabular-nums">
-                        {formatMoneyE7(spent)}{" "}
-                        <span className="text-xs text-[var(--text-muted)]">
-                          priced
-                          {budget ? ` of ${formatMoneyE7(budget.limit_e7)}` : ""}
-                        </span>
+                        {spent === 0 && unpricedTokens > 0 ? (
+                          <span className="text-xs text-[var(--text-muted)]">
+                            no priced usage
+                            {budget ? ` (budget ${formatMoneyE7(budget.limit_e7)})` : ""}
+                          </span>
+                        ) : (
+                          <>
+                            {formatMoneyE7(spent)}{" "}
+                            <span className="text-xs text-[var(--text-muted)]">
+                              priced
+                              {budget ? ` of ${formatMoneyE7(budget.limit_e7)}` : ""}
+                            </span>
+                          </>
+                        )}
                       </p>
                       {unpricedTokens > 0 ? (
                         <p className="text-xs text-[var(--text-muted)] tabular-nums">
@@ -256,8 +265,8 @@ export function BudgetsPage() {
                         aria-hidden="true"
                       />
                       <span>
-                        Held by a budget. Runs resume when the month rolls over or you raise or
-                        remove the budget.
+                        Held by a budget. Runs resume when the month rolls over, or when you raise
+                        or remove the budget, or lower the amount held back per run.
                       </span>
                     </p>
                   ) : null}

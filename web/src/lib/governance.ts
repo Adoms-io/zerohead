@@ -92,6 +92,13 @@ export interface BudgetStatus {
   /** Where the bar's warning mark sits, 0 to 100. */
   warnMark: number;
   level: BudgetLevel;
+  /**
+   * Under the limit, but spend plus the amount held back per run would pass it, so (with hard
+   * stop on) no new run starts. This is why a budget can look fine and still hold agents.
+   */
+  blocksNewRuns: boolean;
+  /** What is left under the limit, never below zero. */
+  remainingE7: number;
 }
 
 /** All integer arithmetic: `spent` and `limit` are whole units of $0.0000001. */
@@ -101,10 +108,13 @@ export function budgetStatus(budget: Budget, spentE7: number): BudgetStatus {
   const percent = limit === 0n ? (spent > 0n ? 100 : 0) : Number((spent * 100n) / limit);
   const over = spent >= limit;
   const warned = spent * 100n >= limit * BigInt(budget.warn_percent);
+  const reservation = BigInt(Math.max(0, Math.trunc(budget.reservation_e7)));
   return {
     percent,
     warnMark: Math.min(100, Math.max(0, budget.warn_percent)),
     level: over ? "over" : warned ? "warning" : "ok",
+    blocksNewRuns: budget.hard_stop && !over && spent + reservation > limit,
+    remainingE7: over ? 0 : Number(limit - spent),
   };
 }
 
@@ -233,7 +243,7 @@ export function agentHolds(
     holds.push({
       rule: "budget",
       title: "Held by a monthly budget. No new run starts for this agent.",
-      ends: `This ends when the month rolls over (${formatUtc(utcMonthStart(nowMs, 1))}) or when you raise or remove the budget.`,
+      ends: `This ends when the month rolls over (${formatUtc(utcMonthStart(nowMs, 1))}) or when you raise or remove the budget, or lower the amount held back per run.`,
       to: "/budgets",
       toLabel: "Open budgets",
     });
@@ -280,7 +290,7 @@ export function isHeld(agent: Agent, nowMs: number): boolean {
 /** What `agents.run_now` says when a budget refuses it, plus what ends the hold. */
 export function budgetRefusalMessage(serverMessage: string, nowMs: number): string {
   const reason = serverMessage.trim() || "A monthly budget holds this agent.";
-  return `${reason} It stays held until the month rolls over (${formatUtc(utcMonthStart(nowMs, 1))}) or you raise or remove the budget (Spending > Budgets).`;
+  return `${reason} It stays held until the month rolls over (${formatUtc(utcMonthStart(nowMs, 1))}) or you raise or remove the budget, or lower the amount held back per run (Spending > Budgets).`;
 }
 
 /** The message for a failed "Run now": a budget refusal says what ends the hold. */

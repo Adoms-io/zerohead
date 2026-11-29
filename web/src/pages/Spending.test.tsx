@@ -98,6 +98,39 @@ describe("Budgets screen", () => {
     expect(screen.getByText("warns at 80% · stops runs at the limit")).toBeInTheDocument();
   });
 
+  it("says why a budget that looks fine still holds runs: what is left is less than the amount held back", async () => {
+    await renderInShell({
+      entry: "/budgets",
+      routes: ROUTES,
+      handlers: handlers({
+        "budgets.list": () => ({
+          budgets: [budget({ limit_e7: 6_000_000, reservation_e7: 5_000_000 })], // $0.60 limit, $0.50 held back
+        }),
+        "costs.summary": () => ({ rows: [row({ cost_e7: 3_000_000 })] }), // $0.30 spent
+        "agents.list": () => ({ agents: [{ ...ADA, budget_blocked: true, hold_reason: "monthly budget reached" }] }),
+      }),
+    });
+    expect(await screen.findByText(/Within budget · 50%/)).toBeInTheDocument();
+    const why = screen.getByTestId("budget-blocks-runs");
+    expect(why).toHaveTextContent(
+      "$0.30 is left, which is less than the $0.50 held back per run, so no new run starts. Raise the limit or lower the amount held back.",
+    );
+    expect(screen.getByText(/or lower the amount held back per run\./)).toBeInTheDocument();
+  });
+
+  it("does not say it when the budget has room for another run", async () => {
+    await renderInShell({
+      entry: "/budgets",
+      routes: ROUTES,
+      handlers: handlers({
+        "budgets.list": () => ({ budgets: [budget()] }),
+        "costs.summary": () => ({ rows: [row({ cost_e7: 3_000_000 })] }),
+      }),
+    });
+    await screen.findByText(/Within budget/);
+    expect(screen.queryByTestId("budget-blocks-runs")).toBeNull();
+  });
+
   it("says 'over the limit' in words when the budget is spent", async () => {
     await renderInShell({
       entry: "/budgets",
@@ -135,8 +168,9 @@ describe("Budgets screen", () => {
 
     const adaCard = screen.getByRole("link", { name: "Ada" }).closest("li")!;
     expect(adaCard).toHaveTextContent("no price reported: 1,200 in / 340 out tokens");
-    // Ada has no priced usage, and the card still says "$0.00 priced" for the priced part only.
-    expect(adaCard).toHaveTextContent("$0.00 priced");
+    // Ada has no priced usage: the card says so instead of "$0.00".
+    expect(adaCard).toHaveTextContent("no priced usage");
+    expect(adaCard).not.toHaveTextContent("$0.00");
   });
 
   it("lists budget incidents: what, when and which budget", async () => {

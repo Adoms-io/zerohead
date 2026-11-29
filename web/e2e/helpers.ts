@@ -28,7 +28,13 @@ export async function saveScreenshot(page: Page, filename: string): Promise<void
   // Grow the window to the whole page first, so the sticky header and bottom bar sit at the
   // top and bottom of the picture instead of floating over the middle of it.
   const original = page.viewportSize();
-  await page.evaluate(() => window.scrollTo(0, 0));
+  await page.evaluate(() => {
+    window.scrollTo(0, 0);
+    // An open sheet scrolls inside itself; show it from its top.
+    for (const el of Array.from(document.querySelectorAll('[role="dialog"] *'))) {
+      if ((el as HTMLElement).scrollTop > 0) (el as HTMLElement).scrollTop = 0;
+    }
+  });
   if (original) {
     const height = await page.evaluate(() => document.documentElement.scrollHeight);
     await page.setViewportSize({ width: original.width, height: Math.max(original.height, Math.min(height, 6000)) });
@@ -228,4 +234,31 @@ export async function assertScreenLayout(
     audit.smallTargets,
     `${screenName}: tap targets under 44px: ${JSON.stringify(audit.smallTargets)}`,
   ).toEqual([]);
+}
+
+/**
+ * Replaces the browser's real push subscription with one that only counts calls and refuses,
+ * so no test can reach a push service. Must be added before any page loads. A request listener
+ * cannot see push-service traffic (it is made by the browser itself), so this is the check.
+ */
+export async function blockPushSubscribe(context: import("@playwright/test").BrowserContext) {
+  await context.addInitScript(() => {
+    const w = window as unknown as { __pushSubscribeCalls: number; __pushStubbed: boolean };
+    w.__pushSubscribeCalls = 0;
+    w.__pushStubbed = false;
+    if (typeof PushManager !== "undefined") {
+      PushManager.prototype.subscribe = function () {
+        w.__pushSubscribeCalls += 1;
+        return Promise.reject(new DOMException("Push is blocked in tests", "NotAllowedError"));
+      };
+      w.__pushStubbed = true;
+    }
+  });
+}
+
+export async function pushSubscribeCalls(page: Page): Promise<{ stubbed: boolean; calls: number }> {
+  return page.evaluate(() => {
+    const w = window as unknown as { __pushSubscribeCalls: number; __pushStubbed: boolean };
+    return { stubbed: w.__pushStubbed, calls: w.__pushSubscribeCalls };
+  });
 }

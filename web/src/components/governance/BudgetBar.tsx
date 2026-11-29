@@ -1,4 +1,4 @@
-import { AlertOctagon, AlertTriangle, CheckCircle2 } from "lucide-react";
+import { AlertOctagon, AlertTriangle, CheckCircle2, PauseOctagon } from "lucide-react";
 import type { Budget } from "../../api/types";
 import {
   BUDGET_LEVEL_LABELS,
@@ -62,7 +62,9 @@ export function BudgetBar({
         />
         <div
           data-testid="budget-warn-mark"
-          className="absolute top-0 bottom-0 w-0.5 bg-[var(--text)]"
+          // Two tones (a dark core with a surface-coloured edge) so it shows on the empty track
+          // and on every fill colour.
+          className="absolute top-0 bottom-0 w-[3px] -translate-x-px bg-[var(--text)] shadow-[0_0_0_1.5px_var(--surface)]"
           style={{ left: `${status.warnMark}%` }}
           title={`Warning point: ${budget.warn_percent}%`}
         />
@@ -77,6 +79,22 @@ export function BudgetBar({
           {budget.hard_stop ? " · stops runs at the limit" : " · never stops runs"}
         </span>
       </div>
+      {status.blocksNewRuns ? (
+        <p
+          data-testid="budget-blocks-runs"
+          className="flex items-start gap-1.5 text-xs text-[var(--text)]"
+        >
+          <PauseOctagon
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--warning)]"
+            aria-hidden="true"
+          />
+          <span>
+            {formatMoneyE7(status.remainingE7)} is left, which is less than the{" "}
+            {formatMoneyE7(budget.reservation_e7)} held back per run, so no new run starts. Raise
+            the limit or lower the amount held back.
+          </span>
+        </p>
+      ) : null}
     </div>
   );
 }
