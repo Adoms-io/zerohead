@@ -1108,7 +1108,7 @@ async fn deciding_wakes_the_agent_once_and_the_decision_reaches_its_prompt() {
         json!({
             "title": "Deploy to production",
             "details": "The change is tested.",
-            "kind": "external_action",
+            "kind": "deploy",
             "task_id": task,
         }),
     )
@@ -1117,7 +1117,7 @@ async fn deciding_wakes_the_agent_once_and_the_decision_reaches_its_prompt() {
     let requested = rig.client.event_named("approval.requested").await;
     let approval = requested["data"]["approval"].clone();
     assert_eq!(approval["status"], "pending");
-    assert_eq!(approval["kind"], "external_action");
+    assert_eq!(approval["kind"], "deploy");
     assert_eq!(approval["task_id"], task);
     assert_eq!(approval["blocked_task"], true);
     let view = rig
@@ -1198,7 +1198,7 @@ async fn deciding_wakes_the_agent_once_and_the_decision_reaches_its_prompt() {
     assert!(
         woken
             .prompt
-            .contains("\n> Deploy to production (external_action)\n"),
+            .contains("\n> Deploy to production (deploy)\n"),
         "{}",
         woken.prompt
     );
