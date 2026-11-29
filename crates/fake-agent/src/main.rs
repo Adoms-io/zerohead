@@ -836,6 +836,9 @@ fn write_report(args: &[String], format: Format) {
         "agent_id": std::env::var("ZEROHEAD_AGENT_ID").ok(),
         "task_id": std::env::var("ZEROHEAD_TASK_ID").ok(),
         "mcp_url": std::env::var("ZEROHEAD_MCP_URL").ok(),
+        "http_proxy": std::env::var("HTTP_PROXY").ok(),
+        "no_proxy": std::env::var("NO_PROXY").ok(),
+        "no_proxy_lower": std::env::var("no_proxy").ok(),
     });
     let _ = std::fs::write(path, body.to_string());
 }

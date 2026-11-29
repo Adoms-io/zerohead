@@ -119,10 +119,7 @@ pub(crate) fn command(program: &str, hint: &str) -> Result<Command, RunnerError>
         command: program.to_owned(),
         hint: hint.to_owned(),
     })?;
-    #[cfg(windows)]
     let mut command = Command::new(path);
-    #[cfg(not(windows))]
-    let command = Command::new(path);
     #[cfg(windows)]
     {
         // CREATE_NO_WINDOW: when the server has no console, a child console app would otherwise
@@ -130,7 +127,31 @@ pub(crate) fn command(program: &str, hint: &str) -> Result<Command, RunnerError>
         const CREATE_NO_WINDOW: u32 = 0x08000000;
         command.creation_flags(CREATE_NO_WINDOW);
     }
+    // Applied before the owner's `env`, so the owner can still replace it on purpose.
+    let listed = |name| std::env::var(name).unwrap_or_default();
+    let no_proxy = no_proxy_with_loopback(&[&listed("NO_PROXY"), &listed("no_proxy")]);
+    command
+        .env("NO_PROXY", &no_proxy)
+        .env("no_proxy", &no_proxy);
     Ok(command)
+}
+
+/// What the server's own `NO_PROXY` and `no_proxy` list, plus the loopback names, once each.
+/// A command-line agent calls zerohead's `/mcp` on loopback with the run's token. If it honours
+/// `HTTP_PROXY` and loopback is not exempt, that request, token included, goes to the proxy.
+fn no_proxy_with_loopback(existing: &[&str]) -> String {
+    let mut entries: Vec<&str> = Vec::new();
+    for entry in existing
+        .iter()
+        .flat_map(|list| list.split(','))
+        .map(str::trim)
+        .chain(["127.0.0.1", "localhost", "::1"])
+    {
+        if !entry.is_empty() && !entries.iter().any(|seen| seen.eq_ignore_ascii_case(entry)) {
+            entries.push(entry);
+        }
+    }
+    entries.join(",")
 }
 
 /// Starts the command so that it and everything it starts can be killed together.
@@ -467,6 +488,19 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn loopback_is_added_once_and_what_was_listed_is_kept() {
+        assert_eq!(no_proxy_with_loopback(&["", ""]), "127.0.0.1,localhost,::1");
+        assert_eq!(
+            no_proxy_with_loopback(&["corp.example, 10.0.0.0/8", "LOCALHOST,other.example"]),
+            "corp.example,10.0.0.0/8,LOCALHOST,other.example,127.0.0.1,::1"
+        );
+        assert_eq!(
+            no_proxy_with_loopback(&["127.0.0.1,localhost,::1", "::1"]),
+            "127.0.0.1,localhost,::1"
+        );
+    }
 
     #[test]
     fn a_start_time_round_trips_as_decimal_text() {
