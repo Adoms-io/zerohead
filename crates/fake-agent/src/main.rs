@@ -375,6 +375,7 @@ fn spend(format: Format) -> ExitCode {
             agent_message("Reporting spend.");
             turn_completed();
         }
+        Format::Opencode | Format::Pi | Format::Plain => {}
     }
     ExitCode::SUCCESS
 }
@@ -389,6 +390,7 @@ fn ask_approval(format: Format, args: &[String], prompt: &str) -> ExitCode {
             thread_started();
             turn_started();
         }
+        Format::Opencode | Format::Pi | Format::Plain => {}
     }
     match try_ask_approval(format, args, prompt) {
         Ok(()) => {
@@ -398,6 +400,7 @@ fn ask_approval(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     agent_message("Approval requested.");
                     turn_completed();
                 }
+                Format::Opencode | Format::Pi | Format::Plain => {}
             }
             ExitCode::SUCCESS
         }
@@ -405,6 +408,7 @@ fn ask_approval(format: Format, args: &[String], prompt: &str) -> ExitCode {
             match format {
                 Format::Claude => result(true, &error),
                 Format::Codex => emit(json!({"type": "error", "message": error})),
+                Format::Opencode | Format::Pi | Format::Plain => {}
             }
             ExitCode::FAILURE
         }
@@ -456,6 +460,9 @@ fn mcp_from(format: Format, args: &[String]) -> Result<Mcp, String> {
             Mcp::from_config(value_of(args, "--mcp-config").ok_or("no --mcp-config argument")?)
         }
         Format::Codex => Mcp::from_codex_args(args),
+        Format::Opencode | Format::Pi | Format::Plain => {
+            Err("this scenario supports only the Claude and Codex formats".into())
+        }
     }
 }
 
