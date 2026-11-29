@@ -477,6 +477,8 @@ describe("Memory screens", () => {
       );
     });
     expect(writesSent[0]?.base_revision).toBe("absent");
+    // Nothing the owner typed is lost.
+    expect(screen.getByLabelText("File name")).toHaveValue("existing");
     expect(screen.getByLabelText("Markdown content")).toHaveValue("# New Doc\n\nBody.");
 
     // Choosing a fresh name succeeds and leaves cleanly without leave prompt
@@ -489,7 +491,7 @@ describe("Memory screens", () => {
     expect(writesSent[1]?.base_revision).toBe("absent");
   });
 
-  it("sends base_revision, handles stale conflict with Save anyway on newest revision, and raises notice on in-flight change event", async () => {
+  it("sends base_revision, handles stale conflict with Save anyway on newest revision, and raises the notice again on a change event during an in-flight save", async () => {
     const user = userEvent.setup();
     let currentPage: MemoryPage = {
       path: "decisions/stack.md",
@@ -619,15 +621,22 @@ describe("Memory screens", () => {
       expect(saveAnywayBtn).toBeEnabled();
     });
 
-    // 3. A change event arriving DURING an in-flight save is NOT swallowed and raises the notice.
+    // 3. Dismiss the notice, then hold a save in flight. Nothing is shown while it is held.
+    await user.click(
+      within(conflictBanner).getByRole("button", { name: "Keep editing" }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId("memory-edit-conflict")).not.toBeInTheDocument();
+    });
     holdNextWrite = true;
-    await user.click(saveAnywayBtn);
+    await user.click(screen.getByRole("button", { name: "Save page" }));
     await waitFor(() => {
       expect(writes).toHaveLength(3);
     });
-    expect(writes[2]?.params.base_revision).toBe("rev-2");
+    expect(screen.queryByTestId("memory-edit-conflict")).not.toBeInTheDocument();
 
-    // While write #3 is still in flight, Ada writes rev-3 and emits memory.changed!
+    // While write #3 is still unanswered, Ada writes rev-3 and the change event arrives.
+    // The notice must come back now, before the save is answered.
     currentPage = {
       ...currentPage,
       content: "# Stack\n\nAda raced during save.",
@@ -651,11 +660,10 @@ describe("Memory screens", () => {
         },
       });
     });
+    expect(await screen.findByTestId("memory-edit-conflict")).toBeInTheDocument();
+    expect(writes).toHaveLength(3);
 
-    // Notice is raised immediately while the save is still pending!
-    expect(screen.getByTestId("memory-edit-conflict")).toBeInTheDocument();
-
-    // Now the in-flight write #3 rejects with conflict because rev-2 is stale
+    // Now the held write is answered with a conflict (rev-1 is stale).
     await act(async () => {
       writes[2]!.ws.replyError(
         writes[2]!.frame.id,
@@ -664,7 +672,7 @@ describe("Memory screens", () => {
       );
     });
 
-    // Editor stays open with draft untouched; Save anyway now targets rev-3 and succeeds!
+    // Editor stays open with the draft untouched; Save anyway now targets rev-3 and succeeds.
     const bannerAfterRace = await screen.findByTestId("memory-edit-conflict");
     expect(textarea).toHaveValue("# Stack\n\nMy unsaved draft.");
     const retrySaveAnyway = within(bannerAfterRace).getByRole("button", {
@@ -679,6 +687,109 @@ describe("Memory screens", () => {
       expect(screen.getByText("Page saved.")).toBeInTheDocument();
     });
     expect(writes[3]?.params.base_revision).toBe("rev-3");
+  });
+
+  it("keeps the editor open and raises the notice when a save succeeds while someone else's change arrived", async () => {
+    const user = userEvent.setup();
+    let currentPage: MemoryPage = {
+      path: "decisions/stack.md",
+      title: "Stack",
+      content: "# Stack\n\nOriginal content.",
+      revision: "rev-1",
+      changed_at: Date.now() - 60_000,
+      changed_by: { name: "user", id: "user" },
+    };
+    const writes: Array<{ frame: SentFrame; ws: FakeWebSocket }> = [];
+
+    const { sockets } = renderMemoryApp(
+      "/memory/page/decisions/stack.md",
+      (frame, ws) => {
+        switch (frame.method) {
+          case "auth.login":
+            ws.replyOk(frame.id, { device: SAMPLE_DEVICE });
+            break;
+          case "events.subscribe":
+            ws.replyOk(frame.id, {});
+            break;
+          case "memory.read":
+            ws.replyOk(frame.id, { page: currentPage });
+            break;
+          case "memory.proposals":
+            ws.replyOk(frame.id, { proposals: [] });
+            break;
+          case "agents.list":
+            ws.replyOk(frame.id, { agents: [ADA] });
+            break;
+          case "memory.write":
+            writes.push({ frame, ws }); // held until the test answers it
+            break;
+        }
+      },
+    );
+    await act(async () => {
+      sockets[0]!.triggerOpen();
+    });
+    expect(await screen.findByText("Original content.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Edit" }));
+    const textarea = screen.getByLabelText("Markdown content");
+    await user.clear(textarea);
+    await user.type(textarea, "# Stack\n\nMy draft.");
+    await user.click(screen.getByRole("button", { name: "Save page" }));
+    await waitFor(() => {
+      expect(writes).toHaveLength(1);
+    });
+    expect(screen.queryByTestId("memory-edit-conflict")).not.toBeInTheDocument();
+
+    // Ada's change to the same page arrives while our save is in flight.
+    currentPage = {
+      ...currentPage,
+      content: "# Stack\n\nMy draft. Ada added a line.",
+      revision: "rev-ours-and-ada",
+    };
+    await act(async () => {
+      sockets[0]!.triggerMessage({
+        event: "memory.changed",
+        company_id: "comp-1",
+        seq: 11,
+        data: {
+          change: {
+            id: "dddd444444444444444444444444444444444444",
+            author_name: "Ada",
+            author_id: "agent:agent-1",
+            message: "Ada edit",
+            changed_at: Date.now(),
+            paths: [{ path: "decisions/stack.md", action: "modified" }],
+            changed: true,
+          },
+        },
+      });
+    });
+    expect(await screen.findByTestId("memory-edit-conflict")).toBeInTheDocument();
+
+    // Our save then succeeds. The editor must not close as if nothing else happened.
+    await act(async () => {
+      writes[0]!.ws.replyOk(writes[0]!.frame.id, {
+        change: {
+          id: "eeee555555555555555555555555555555555555",
+          author_name: "user",
+          author_id: "user",
+          message: "Update",
+          changed_at: Date.now(),
+          paths: [{ path: "decisions/stack.md", action: "modified" }],
+          changed: true,
+        },
+        revision: "rev-ours",
+      });
+    });
+    await waitFor(() => {
+      expect(
+        within(screen.getByTestId("memory-edit-conflict")).getByRole("button", {
+          name: "Save anyway",
+        }),
+      ).toBeEnabled();
+    });
+    expect(screen.queryByText("Page saved.")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Markdown content")).toHaveValue("# Stack\n\nMy draft.");
   });
 
   it("disables Load the new version until fetched, handles fetch failure without losing draft, and requires confirmation", async () => {
@@ -1037,6 +1148,70 @@ describe("Memory screens", () => {
     await waitFor(() => {
       expect(screen.getByText("No pending proposals")).toBeInTheDocument();
     });
+  });
+
+  it("explains a stale proposal in plain words, keeps it listed, and lets the owner reject it", async () => {
+    const user = userEvent.setup();
+    let proposals: MemoryProposal[] = [
+      {
+        id: "proposal-1000-1",
+        path: "knowledge/p1.md",
+        content: "# Proposal One\n\nDetails one.",
+        author: { name: "Junior", id: "agent:agent-2" },
+        message: "Add proposal one",
+        created_at: 3000,
+      },
+    ];
+    const rejectedIds: string[] = [];
+    const { sockets } = renderMemoryApp("/memory/proposals", (frame, ws) => {
+      switch (frame.method) {
+        case "auth.login":
+          ws.replyOk(frame.id, { device: SAMPLE_DEVICE });
+          break;
+        case "events.subscribe":
+          ws.replyOk(frame.id, {});
+          break;
+        case "agents.list":
+          ws.replyOk(frame.id, { agents: [ADA, JUNIOR] });
+          break;
+        case "memory.list":
+          ws.replyOk(frame.id, { pages: [] });
+          break;
+        case "memory.proposals":
+          ws.replyOk(frame.id, { proposals });
+          break;
+        case "memory.approve":
+          ws.replyError(
+            frame.id,
+            "conflict",
+            "page changed since the given base revision",
+          );
+          break;
+        case "memory.reject":
+          rejectedIds.push(String(frame.params?.proposal_id ?? ""));
+          proposals = [];
+          ws.replyOk(frame.id, {});
+          break;
+      }
+    });
+    await act(async () => {
+      sockets[0]!.triggerOpen();
+    });
+
+    expect(await screen.findByText("Add proposal one")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "This page changed after the proposal was made. Reject it and let the agent propose again.",
+    );
+    // The proposal stays in the list, with both buttons usable.
+    expect(screen.getByText("Add proposal one")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "Reject" }));
+    await waitFor(() => {
+      expect(screen.queryByText("Add proposal one")).not.toBeInTheDocument();
+    });
+    expect(rejectedIds).toEqual(["proposal-1000-1"]);
   });
 
   it("debounces search queries without calling memory.search on intermediate keystrokes and highlights structured snippets", async () => {

@@ -9,7 +9,7 @@ import {
   useRejectMemoryProposal,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { Agent, AgentId, MemoryProposal } from "../api/types";
+import { isApiError, type Agent, type AgentId, type MemoryProposal } from "../api/types";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
 import {
   Button,
@@ -24,6 +24,9 @@ import {
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import { formatProposalAuthor } from "../lib/memory";
+
+const STALE_PROPOSAL_MESSAGE =
+  "This page changed after the proposal was made. Reject it and let the agent propose again.";
 
 function ProposalCard({
   proposal,
@@ -199,7 +202,10 @@ export function MemoryProposalsPage() {
     } catch (err) {
       setErrorById((prev) => ({
         ...prev,
-        [proposal.id]: formatErrorMessage(err, "Could not approve proposal."),
+        [proposal.id]:
+          isApiError(err) && err.code === "conflict"
+            ? STALE_PROPOSAL_MESSAGE
+            : formatErrorMessage(err, "Could not approve proposal."),
       }));
     } finally {
       setBusyById((prev) => {
