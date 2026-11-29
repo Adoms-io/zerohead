@@ -10,7 +10,7 @@ Each layer is a branch with its own pull request, stacked on the one above it in
 |---|---|---|---|---|
 | Plans | `docs/first-build-plan` | #2 | Open | Docs only |
 | Foundation | `build/01-foundation` | #3 | Open. CI green on Linux, Windows and macOS | Two independent reviews, a fix round, and a re-review that approved it |
-| Core loop | `build/02-core-loop` | #4 | Open | Adapters and web app each reviewed twice, with two fix rounds each. One real Claude Code run. The web app driven in a real headless browser at phone and desktop sizes |
+| Core loop | `build/02-core-loop` | #4 | Open. CI green on Linux, Windows and macOS | Adapters and web app each reviewed twice, with two fix rounds each. One real Claude Code run. The web app driven in a real headless browser at phone and desktop sizes |
 | Company memory | `build/03-memory` | — | Storage reviewed and fixed over three rounds. Server wiring built, in review. Screens being built | Tests only so far, on Linux |
 | Budgets and approvals | `build/04-budgets-approvals` | — | Being built | — |
 | More agents | `build/05-agents` | — | Parts built, not integrated: the Cursor sidecar, and captured OpenCode and Pi output | The sidecar is not reviewed |
@@ -53,6 +53,9 @@ Made by the orchestrating agent while the owner was away (night of 2026-11-28). 
 | 22 | The Cursor sidecar uses `@cursor/sdk` from npm and copies none of its code into this repository. It stays out of the server's build until the owner has read the SDK's terms. | `@cursor/sdk` is published under Cursor's own terms, not an open-source licence. See question 3 | Low |
 | 23 | Connect's access passes are signed tokens valid for 60 seconds, checked offline by the computer, and each can be used once (the computer remembers the ones it has seen). | The relay must not be able to replay a pass, and the computer must not need the service to be reachable for every request. | Medium |
 | 24 | Agents have a trust level. A trusted agent (the default) writes to company memory directly; a low-trust agent's changes wait for the owner. No agent can delete pages, undo changes, or write the handoff pages zerohead writes itself. | Matches `plan/04`: agents write, the owner can undo, and low-trust writes become proposals. | Low |
+| 25 | Everything from company memory enters an agent's prompt quoted, labelled as information, and after zerohead's own instructions. | Pages and handoffs are written by agents. A page must not be able to pose as zerohead's instructions to the next agent. | Low |
+| 26 | A low-trust agent gets no automatic handoff page. Its result stays on the run record. | Its text must not reach another agent's prompt without the owner's approval, and one proposal per run would flood the owner. | Low |
+| 27 | `scripts/cross-lint.sh` lints the workspace for macOS and Windows from Linux. It needs two extra Rust targets, installed with `rustup target add`. | CI failed on code that is only used on one system, and each failed run is a full three-system round. | None |
 
 ## Not verified live
 
@@ -60,7 +63,7 @@ Things built against mocks, captured output or documentation only, because they 
 
 - **Claude Code agent.** One real run passed (the agent received the task, called zerohead's tools, closed the task, and ran exactly once). Two details of how the agent is started changed after that run and have not been re-run for real: decision 16 and decision 18. The installed CLI does accept the flag decision 16 uses. To check, run the Claude smoke test in `AGENTS.md`; it takes about 15 seconds and spends a few cents of the subscription.
 - **Codex agent.** The real run reached zerohead's tools, but Codex refused to call them without an approval nobody was there to give. A setting that pre-approves zerohead's own tools was added. It has never been tried: the Codex CLI's usage limit was reached first. Treat the Codex adapter as unproven until its smoke test passes.
-- **Windows and macOS.** The foundation is green in CI on both. Nothing has been run by hand on either, and no installer exists yet.
+- **Windows and macOS.** The foundation and the core loop are green in CI on both, including the tests that start, time out and kill agent processes. Nothing has been run by hand on either, and no installer exists yet.
 - **The web app** has been driven in headless Chromium at 360×740 and 1280×800 against the real server and the fake agent. It has not been opened on a real phone, installed as an app, or tried in Safari or Firefox.
 - **zerohead Connect.** The service has run only under the local Cloudflare Workers test runtime. It has never been deployed, sign-in has never been used with a real account, and no push message has gone through a real push service. The computer's client was tested against a stand-in for the service, written from the protocol document: the client and the service have never been run against each other. The encryption has not had a security review.
 - **Cursor sidecar.** Written against the SDK's published types. Never run against a Cursor account.
