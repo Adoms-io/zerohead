@@ -311,7 +311,29 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       }
     });
 
-    async function shot(name: string, target: Page = page) {
+    /**
+     * The layout of a screen only the hosted app has: nothing wider than the screen, fields at
+     * 16 px (no zoom on a phone), and, on a phone, every button, tab and field at least 44 px tall.
+     */
+    async function audit(name: string, target: Page = page) {
+      const found = await target.evaluate((isPhone: boolean) => {
+        const issues: string[] = [];
+        if (document.documentElement.scrollWidth > window.innerWidth) issues.push("the page scrolls sideways");
+        for (const el of Array.from(document.querySelectorAll("button, input, select, [role=tab]")) as HTMLElement[]) {
+          const box = el.getBoundingClientRect();
+          if (box.width === 0 || box.height === 0) continue;
+          const label = (el.getAttribute("aria-label") ?? el.textContent ?? el.getAttribute("name") ?? "").trim().slice(0, 30);
+          if (box.right > window.innerWidth + 1) issues.push(`${label} runs off the screen`);
+          if (isPhone && box.height < 43.5) issues.push(`${label} is ${Math.round(box.height)} px tall`);
+          if (el.tagName === "INPUT" && parseFloat(getComputedStyle(el).fontSize) < 16) issues.push(`${label} text is under 16 px`);
+        }
+        return issues;
+      }, viewport.name === "phone");
+      assert(found.length === 0, `${name} (${viewport.name}): ${found.join("; ")}`);
+    }
+
+    async function shot(name: string, target: Page = page, checkLayout = false) {
+      if (checkLayout) await audit(name, target);
       const file = `${tag(name)}.png`;
       await target.waitForTimeout(250);
       const buffer = await target.screenshot({ fullPage: false });
@@ -365,7 +387,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       assert(headers["cache-control"] === "no-store", `the page is cached: ${headers["cache-control"]}`);
       await visible(/Reach your computer from anywhere/).waitFor();
       await page.getByRole("button", { name: "Sign in" }).waitFor();
-      await shot("01-sign-in");
+      await shot("01-sign-in", page, true);
       // A deep link of the app is the app's page too, and never one of the service's own routes.
       const deep = await page.request.get("/approvals/abc", { headers: { "sec-fetch-mode": "navigate", accept: "text/html" } });
       assert(deep.status() === 200 && (await deep.text()).includes('<div id="root">'), "a deep link is not the app");
@@ -383,13 +405,13 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
 
     await check(`${viewport.name}: an account is created in the app`, async () => {
       await page.getByRole("tab", { name: "Create account" }).click();
-      await shot("02-create-account");
+      await shot("02-create-account", page, true);
       await page.getByLabel("Your name").fill(account.name);
       await page.getByLabel("Email").fill(account.email);
       await page.getByLabel("Password").fill(account.password);
       await page.getByRole("button", { name: "Create account" }).last().click();
       await page.getByRole("heading", { name: "This device" }).waitFor();
-      await shot("03-this-device");
+      await shot("03-this-device", page, true);
       assert((await page.getByLabel("Device name").inputValue()).length > 3, "no default device name");
     });
 
@@ -398,7 +420,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       await page.getByRole("button", { name: /Register this device/ }).click();
       await page.getByRole("heading", { name: "Your computers" }).waitFor();
       await visible(/No computer is linked/).waitFor();
-      await shot("04-no-computer");
+      await shot("04-no-computer", page, true);
       const command = await page.getByLabel("Link command", { exact: true }).textContent();
       assert(command === `zerohead connect --url ${origin}`, `the link command is ${command}`);
       const keyState = await page.evaluate(async () => {
@@ -595,7 +617,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       assert((await page.getByTestId("connection-problem").getAttribute("data-kind")) === "refused", "not shown as refused");
       await visible(/refused by the computer/).waitFor();
       assert((await page.getByLabel("Allow command", { exact: true }).textContent()) === `zerohead connect allow ${deviceId}`, "wrong allow command");
-      await shot("11-refused");
+      await shot("11-refused", page, true);
       await sleep(10_000);
       const during = relayConnections() - before;
       assert(during <= 1, `${during} connection attempts after a refusal`);
@@ -618,13 +640,13 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       await other.getByLabel("Device name").fill("A second browser");
       await other.getByRole("button", { name: /Register this device/ }).click();
       await other.getByTestId("device-limit").waitFor();
-      await shot("12-device-limit", other);
+      await shot("12-device-limit", other, true);
       await other.getByRole("button", { name: /Remove/ }).first().click();
       await other.getByRole("button", { name: "Remove it" }).click();
       // The device the first browser uses was removed: it says so, and does not try again.
       await page.getByTestId("connection-problem").waitFor({ timeout: 30_000 });
       assert((await page.getByTestId("connection-problem").getAttribute("data-kind")) === "device_removed", "not shown as removed");
-      await shot("13-device-removed");
+      await shot("13-device-removed", page, true);
       await other.getByRole("button", { name: /Register this device again/ }).click();
       await other.getByRole("heading", { name: "Your computers" }).waitFor();
       await second.close();
