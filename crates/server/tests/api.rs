@@ -1895,3 +1895,318 @@ async fn ws_memory_methods_report_missing_git_clearly() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn ws_memory_revisions_metadata_path_filter_snippets_and_proposal_resolved_event() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+
+    // Connect a second client subscribed to the same company to verify cross-device events.
+    let mut second = server.client().await;
+    second
+        .ok("events.subscribe", json!({"company_id": company_id}))
+        .await;
+
+    // 1. Revisions on write and delete over /ws.
+    assert_eq!(
+        client
+            .fails(
+                "memory.write",
+                json!({
+                    "company_id": company_id,
+                    "path": "decisions/rev.md",
+                    "content": "# Rev\nfirst\n",
+                    "base_revision": "0000000000000000",
+                }),
+            )
+            .await,
+        "conflict"
+    );
+
+    let created = client
+        .ok(
+            "memory.write",
+            json!({
+                "company_id": company_id,
+                "path": "decisions/rev.md",
+                "content": "# Rev\nfirst\n",
+                "message": "Create rev",
+                "base_revision": "absent",
+            }),
+        )
+        .await;
+    let rev1 = created["revision"].as_str().unwrap().to_owned();
+    assert!(!rev1.is_empty());
+    let change1_id = created["change"]["id"].as_str().unwrap().to_owned();
+    client.event_named("memory.changed").await;
+    second.event_named("memory.changed").await;
+
+    // "absent" on existing page is conflict and leaves page intact.
+    assert_eq!(
+        client
+            .fails(
+                "memory.write",
+                json!({
+                    "company_id": company_id,
+                    "path": "decisions/rev.md",
+                    "content": "# Rev\nduplicate\n",
+                    "base_revision": "absent",
+                }),
+            )
+            .await,
+        "conflict"
+    );
+
+    let read1 = client
+        .ok(
+            "memory.read",
+            json!({"company_id": company_id, "path": "decisions/rev.md"}),
+        )
+        .await["page"]
+        .clone();
+    assert_eq!(read1["revision"], rev1);
+    assert_eq!(read1["changed_by"]["id"], "user");
+    assert!(read1["changed_at"].is_i64());
+
+    let listed1 = client
+        .ok("memory.list", json!({"company_id": company_id}))
+        .await["pages"]
+        .clone();
+    assert_eq!(listed1[0]["path"], "decisions/rev.md");
+    assert_eq!(listed1[0]["changed_by"]["id"], "user");
+    assert_eq!(listed1[0]["changed_at"], read1["changed_at"]);
+
+    // Update with current revision succeeds and returns a new revision.
+    let updated = client
+        .ok(
+            "memory.write",
+            json!({
+                "company_id": company_id,
+                "path": "decisions/rev.md",
+                "content": "# Rev\nsecond\n",
+                "message": "Second rev",
+                "base_revision": rev1,
+            }),
+        )
+        .await;
+    let rev2 = updated["revision"].as_str().unwrap().to_owned();
+    assert_ne!(rev2, rev1);
+    let change2_id = updated["change"]["id"].as_str().unwrap().to_owned();
+    client.event_named("memory.changed").await;
+    second.event_named("memory.changed").await;
+
+    // Stale base_revision on write and delete both return conflict and change nothing.
+    assert_eq!(
+        client
+            .fails(
+                "memory.write",
+                json!({
+                    "company_id": company_id,
+                    "path": "decisions/rev.md",
+                    "content": "# Rev\nstale\n",
+                    "base_revision": rev1,
+                }),
+            )
+            .await,
+        "conflict"
+    );
+    assert_eq!(
+        client
+            .fails(
+                "memory.delete",
+                json!({
+                    "company_id": company_id,
+                    "path": "decisions/rev.md",
+                    "base_revision": rev1,
+                }),
+            )
+            .await,
+        "conflict"
+    );
+    let still_v2 = client
+        .ok(
+            "memory.read",
+            json!({"company_id": company_id, "path": "decisions/rev.md"}),
+        )
+        .await["page"]
+        .clone();
+    assert_eq!(still_v2["revision"], rev2);
+
+    // 2. Write another page with brackets and multi-word text to test structured snippets and path filter.
+    let other_write = client
+        .ok(
+            "memory.write",
+            json!({
+                "company_id": company_id,
+                "path": "knowledge/links.md",
+                "content": "alpha [word](https://example.com) [[word]] nightly snapshots omega",
+                "message": "Add links page",
+            }),
+        )
+        .await;
+    let _other_id = other_write["change"]["id"].as_str().unwrap().to_owned();
+    client.event_named("memory.changed").await;
+    second.event_named("memory.changed").await;
+
+    let third_rev_write = client
+        .ok(
+            "memory.write",
+            json!({
+                "company_id": company_id,
+                "path": "decisions/rev.md",
+                "content": "# Rev\nthird\n",
+                "message": "Third rev",
+                "base_revision": rev2,
+            }),
+        )
+        .await;
+    let rev3 = third_rev_write["revision"].as_str().unwrap().to_owned();
+    let change3_id = third_rev_write["change"]["id"].as_str().unwrap().to_owned();
+    client.event_named("memory.changed").await;
+    second.event_named("memory.changed").await;
+
+    // 3. Page filter on memory.changes with paging across two pages and empty path.
+    let fpage1 = client
+        .ok(
+            "memory.changes",
+            json!({
+                "company_id": company_id,
+                "path": "decisions/rev.md",
+                "limit": 2,
+            }),
+        )
+        .await;
+    assert_eq!(
+        names(&fpage1["changes"], "id"),
+        [change3_id.as_str(), change2_id.as_str()]
+    );
+    let next_before = fpage1["next_before"].as_str().unwrap().to_owned();
+    let fpage2 = client
+        .ok(
+            "memory.changes",
+            json!({
+                "company_id": company_id,
+                "path": "decisions/rev.md",
+                "limit": 2,
+                "before": next_before,
+            }),
+        )
+        .await;
+    assert_eq!(names(&fpage2["changes"], "id"), [change1_id.as_str()]);
+    assert!(fpage2.get("next_before").is_none());
+
+    let no_changes = client
+        .ok(
+            "memory.changes",
+            json!({
+                "company_id": company_id,
+                "path": "knowledge/never-touched.md",
+            }),
+        )
+        .await;
+    assert_eq!(no_changes["changes"], json!([]));
+    assert!(no_changes.get("next_before").is_none());
+
+    // 4. Structured search snippets preserve brackets and mark matches accurately.
+    let word_hits = client
+        .ok(
+            "memory.search",
+            json!({"company_id": company_id, "query": "word"}),
+        )
+        .await["hits"]
+        .clone();
+    assert_eq!(word_hits.as_array().unwrap().len(), 1);
+    let parts = word_hits[0]["snippet"].as_array().unwrap();
+    let joined: String = parts.iter().map(|p| p["text"].as_str().unwrap()).collect();
+    assert_eq!(
+        joined,
+        "alpha [word](https://example.com) [[word]] nightly snapshots omega"
+    );
+    let matched: Vec<&str> = parts
+        .iter()
+        .filter(|p| p["matched"] == true)
+        .map(|p| p["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(matched, vec!["word", "word"]);
+
+    // 5. Proposal resolved event reaches second client on both approve and reject.
+    let repo = server
+        .server
+        .engine()
+        .memory(&zerohead_core::CompanyId::from(company_id.as_str()))
+        .unwrap();
+    let agent_author = zerohead_memory::Author {
+        name: "Intern".into(),
+        id: "agent:intern-1".into(),
+    };
+    let p_approve = repo
+        .propose(
+            "skills/approved.md",
+            "# Approved\nbody\n",
+            &agent_author,
+            "Propose approved",
+        )
+        .unwrap();
+    let p_reject = repo
+        .propose(
+            "skills/rejected.md",
+            "# Rejected\nbody\n",
+            &agent_author,
+            "Propose rejected",
+        )
+        .unwrap();
+
+    client
+        .ok(
+            "memory.approve",
+            json!({"company_id": company_id, "proposal_id": p_approve.id}),
+        )
+        .await;
+    let ev_approve = second.event_named("memory.proposal_resolved").await;
+    assert_eq!(ev_approve["data"]["proposal_id"], p_approve.id);
+    assert_eq!(ev_approve["data"]["resolution"], "approved");
+
+    // Approved page carries proposer's last-changed metadata.
+    let approved_page = client
+        .ok(
+            "memory.read",
+            json!({"company_id": company_id, "path": "skills/approved.md"}),
+        )
+        .await["page"]
+        .clone();
+    assert_eq!(approved_page["changed_by"]["id"], "agent:intern-1");
+    assert_eq!(approved_page["changed_by"]["name"], "Intern");
+
+    client
+        .ok(
+            "memory.reject",
+            json!({"company_id": company_id, "proposal_id": p_reject.id, "reason": "nope"}),
+        )
+        .await;
+    let ev_reject = second.event_named("memory.proposal_resolved").await;
+    assert_eq!(ev_reject["data"]["proposal_id"], p_reject.id);
+    assert_eq!(ev_reject["data"]["resolution"], "rejected");
+
+    // Delete with current revision succeeds.
+    client
+        .ok(
+            "memory.delete",
+            json!({
+                "company_id": company_id,
+                "path": "decisions/rev.md",
+                "base_revision": rev3,
+            }),
+        )
+        .await;
+    assert_eq!(
+        client
+            .fails(
+                "memory.read",
+                json!({"company_id": company_id, "path": "decisions/rev.md"}),
+            )
+            .await,
+        "not_found"
+    );
+
+    server.stop().await;
+}

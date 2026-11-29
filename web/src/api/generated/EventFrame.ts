@@ -4,6 +4,7 @@ import type { Company } from "./Company";
 import type { CompanyId } from "./CompanyId";
 import type { MemoryChange } from "./MemoryChange";
 import type { MemoryProposal } from "./MemoryProposal";
+import type { MemoryProposalResolution } from "./MemoryProposalResolution";
 import type { Project } from "./Project";
 import type { Run } from "./Run";
 import type { RunId } from "./RunId";
@@ -19,4 +20,4 @@ export type EventFrame = { company_id: CompanyId,
 /**
  * Goes up by one per event on a connection.
  */
-seq: number, } & ({ "event": "company.created", "data": { company: Company, } } | { "event": "company.updated", "data": { company: Company, } } | { "event": "project.created", "data": { project: Project, } } | { "event": "project.updated", "data": { project: Project, } } | { "event": "agent.created", "data": { agent: Agent, } } | { "event": "agent.updated", "data": { agent: Agent, } } | { "event": "task.created", "data": { task: Task, } } | { "event": "task.updated", "data": { task: Task, } } | { "event": "comment.created", "data": { comment: TaskComment, } } | { "event": "run.started", "data": { run: Run, } } | { "event": "run.event", "data": { run_id: RunId, entry: RunLogEntry, } } | { "event": "run.finished", "data": { run: Run, } } | { "event": "memory.changed", "data": { change: MemoryChange, } } | { "event": "memory.proposal_created", "data": { proposal: MemoryProposal, } });
+seq: number, } & ({ "event": "company.created", "data": { company: Company, } } | { "event": "company.updated", "data": { company: Company, } } | { "event": "project.created", "data": { project: Project, } } | { "event": "project.updated", "data": { project: Project, } } | { "event": "agent.created", "data": { agent: Agent, } } | { "event": "agent.updated", "data": { agent: Agent, } } | { "event": "task.created", "data": { task: Task, } } | { "event": "task.updated", "data": { task: Task, } } | { "event": "comment.created", "data": { comment: TaskComment, } } | { "event": "run.started", "data": { run: Run, } } | { "event": "run.event", "data": { run_id: RunId, entry: RunLogEntry, } } | { "event": "run.finished", "data": { run: Run, } } | { "event": "memory.changed", "data": { change: MemoryChange, } } | { "event": "memory.proposal_created", "data": { proposal: MemoryProposal, } } | { "event": "memory.proposal_resolved", "data": { proposal_id: string, resolution: MemoryProposalResolution, } });

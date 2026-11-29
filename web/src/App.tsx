@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect } from "react";
-import { Navigate, Route, Routes } from "react-router";
+import { Navigate, type RouteObject } from "react-router";
 import { useCompanies } from "./api/hooks";
 import { useApi } from "./api/provider";
 import { AppShell } from "./components/AppShell";
@@ -69,7 +69,7 @@ function RouteFallback() {
   return <LoadingState label="Loading screen…" />;
 }
 
-function AuthenticatedWorkspace() {
+function AuthenticatedShell() {
   const {
     connection,
     activeCompanyId,
@@ -166,161 +166,158 @@ function AuthenticatedWorkspace() {
     return <FirstCompanyPage />;
   }
 
-  return (
-    <Routes>
-      <Route element={<AppShell companies={companies ?? []} />}>
-        <Route index element={<Navigate to="/tasks" replace />} />
-        <Route
-          path="tasks"
-          element={
-            <Suspense fallback={<RouteFallback />}>
-              <TasksPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="tasks/:taskId"
-          element={
-            <Suspense fallback={<RouteFallback />}>
-              <TaskDetailPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="agents"
-          element={
-            <Suspense fallback={<RouteFallback />}>
-              <AgentsPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="agents/:agentId"
-          element={
-            <Suspense fallback={<RouteFallback />}>
-              <AgentDetailPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="runs"
-          element={
-            <Suspense fallback={<RouteFallback />}>
-              <RunsPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="runs/:runId"
-          element={
-            <Suspense fallback={<RouteFallback />}>
-              <RunDetailPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="projects"
-          element={
-            <Suspense fallback={<RouteFallback />}>
-              <ProjectsPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="activity"
-          element={
-            <Suspense fallback={<RouteFallback />}>
-              <ActivityPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="settings"
-          element={
-            <Suspense fallback={<RouteFallback />}>
-              <SettingsPage />
-            </Suspense>
-          }
-        />
-        <Route
-          path="memory"
-          element={
-            <Suspense fallback={<RouteFallback />}>
-              <MemoryLayout />
-            </Suspense>
-          }
-        >
-          <Route
-            index
-            element={
+  return <AppShell companies={companies ?? []} />;
+}
+
+function AuthGate() {
+  const { token, connection } = useApi();
+  if (!token || connection.state === "revoked") {
+    return <PairPage />;
+  }
+  return <AuthenticatedShell />;
+}
+
+export const appRoutes: RouteObject[] = [
+  {
+    path: "/pair",
+    element: <PairPage />,
+  },
+  {
+    path: "/",
+    element: <AuthGate />,
+    children: [
+      { index: true, element: <Navigate to="/tasks" replace /> },
+      {
+        path: "tasks",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <TasksPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "tasks/:taskId",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <TaskDetailPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "agents",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <AgentsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "agents/:agentId",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <AgentDetailPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "runs",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <RunsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "runs/:runId",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <RunDetailPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "projects",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <ProjectsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "activity",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <ActivityPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "settings",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <SettingsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "memory",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <MemoryLayout />
+          </Suspense>
+        ),
+        children: [
+          {
+            index: true,
+            element: (
               <Suspense fallback={<RouteFallback />}>
                 <MemoryPagesPage />
               </Suspense>
-            }
-          />
-          <Route
-            path="new"
-            element={
+            ),
+          },
+          {
+            path: "new",
+            element: (
               <Suspense fallback={<RouteFallback />}>
                 <MemoryNewPage />
               </Suspense>
-            }
-          />
-          <Route
-            path="page/*"
-            element={
+            ),
+          },
+          {
+            path: "page/*",
+            element: (
               <Suspense fallback={<RouteFallback />}>
                 <MemoryPageViewPage />
               </Suspense>
-            }
-          />
-          <Route
-            path="search"
-            element={
+            ),
+          },
+          {
+            path: "search",
+            element: (
               <Suspense fallback={<RouteFallback />}>
                 <MemorySearchPage />
               </Suspense>
-            }
-          />
-          <Route
-            path="changes"
-            element={
+            ),
+          },
+          {
+            path: "changes",
+            element: (
               <Suspense fallback={<RouteFallback />}>
                 <MemoryChangesPage />
               </Suspense>
-            }
-          />
-          <Route
-            path="proposals"
-            element={
+            ),
+          },
+          {
+            path: "proposals",
+            element: (
               <Suspense fallback={<RouteFallback />}>
                 <MemoryProposalsPage />
               </Suspense>
-            }
-          />
-        </Route>
-        <Route path="*" element={<Navigate to="/tasks" replace />} />
-      </Route>
-    </Routes>
-  );
-}
-
-export function App() {
-  const { token, connection } = useApi();
-
-  return (
-    <Routes>
-      <Route path="/pair" element={<PairPage />} />
-      <Route
-        path="/*"
-        element={
-          !token || connection.state === "revoked" ? (
-            <PairPage />
-          ) : (
-            <AuthenticatedWorkspace />
-          )
-        }
-      />
-    </Routes>
-  );
-}
+            ),
+          },
+        ],
+      },
+      { path: "*", element: <Navigate to="/tasks" replace /> },
+    ],
+  },
+];

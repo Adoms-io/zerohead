@@ -8,8 +8,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use zerohead_core::rpc::*;
 use zerohead_core::{
-    Actor, Agent, AgentId, AgentTrust, CompanyId, Event, RpcError, TaskKind, TaskPriority,
-    TaskStatus,
+    Actor, Agent, AgentId, AgentTrust, CompanyId, Event, MemoryProposalResolution, RpcError,
+    TaskKind, TaskPriority, TaskStatus,
 };
 use zerohead_engine::memory::{
     author_for_user, to_core_change, to_core_page, to_core_page_info, to_core_proposal,
@@ -63,7 +63,9 @@ pub(crate) fn map_memory_error_with(
         MemoryError::NotFound(_)
         | MemoryError::ChangeNotFound(_)
         | MemoryError::ProposalNotFound(_) => RpcError::not_found(error.to_string()),
-        MemoryError::Conflict => RpcError::conflict(error.to_string()),
+        MemoryError::Conflict | MemoryError::RevisionConflict => {
+            RpcError::conflict(error.to_string())
+        }
         other => {
             log(&other);
             RpcError::internal("company memory is unavailable right now")
@@ -590,14 +592,20 @@ fn memory_read(state: &AppState, p: MemoryReadParams) -> Outcome<MemoryPageResul
     Ok(MemoryPageResult { page })
 }
 
-fn memory_write(state: &AppState, p: MemoryWriteParams) -> Outcome<MemoryChangeResult> {
+fn memory_write(state: &AppState, p: MemoryWriteParams) -> Outcome<MemoryWriteResult> {
     let db = state.store.company(&p.company_id)?;
     let repo = open_memory(state, &p.company_id)?;
     let message = memory_message(p.message.as_deref(), format!("Update {}", p.path));
-    let change = to_core_change(
-        repo.write(&p.path, &p.content, &author_for_user(), &message)
-            .map_err(memory_err(&repo))?,
-    );
+    let written = repo
+        .write_checked(
+            &p.path,
+            &p.content,
+            &author_for_user(),
+            &message,
+            p.base_revision.as_deref(),
+        )
+        .map_err(memory_err(&repo))?;
+    let change = to_core_change(written.change);
     if change.changed {
         db.add_activity(
             &Actor::User,
@@ -613,7 +621,10 @@ fn memory_write(state: &AppState, p: MemoryWriteParams) -> Outcome<MemoryChangeR
             },
         );
     }
-    Ok(MemoryChangeResult { change })
+    Ok(MemoryWriteResult {
+        change,
+        revision: written.revision,
+    })
 }
 
 fn memory_delete(state: &AppState, p: MemoryDeleteParams) -> Outcome<MemoryChangeResult> {
@@ -621,8 +632,13 @@ fn memory_delete(state: &AppState, p: MemoryDeleteParams) -> Outcome<MemoryChang
     let repo = open_memory(state, &p.company_id)?;
     let message = memory_message(p.message.as_deref(), format!("Delete {}", p.path));
     let change = to_core_change(
-        repo.delete(&p.path, &author_for_user(), &message)
-            .map_err(memory_err(&repo))?,
+        repo.delete_checked(
+            &p.path,
+            &author_for_user(),
+            &message,
+            p.base_revision.as_deref(),
+        )
+        .map_err(memory_err(&repo))?,
     );
     if change.changed {
         db.add_activity(
@@ -657,7 +673,7 @@ fn memory_changes(state: &AppState, p: MemoryChangesParams) -> Outcome<MemoryCha
     let repo = open_memory(state, &p.company_id)?;
     let page_size = limit(p.limit) as usize;
     let mut changes: Vec<_> = repo
-        .changes(page_size + 1, p.before.as_deref())
+        .changes_for_path(page_size + 1, p.before.as_deref(), p.path.as_deref())
         .map_err(memory_err(&repo))?
         .into_iter()
         .map(to_core_change)
@@ -744,6 +760,13 @@ fn memory_approve(state: &AppState, p: MemoryApproveParams) -> Outcome<MemoryCha
             },
         );
     }
+    state.engine.publish(
+        &p.company_id,
+        Event::MemoryProposalResolved {
+            proposal_id: p.proposal_id,
+            resolution: MemoryProposalResolution::Approved,
+        },
+    );
     Ok(MemoryChangeResult { change })
 }
 
@@ -760,6 +783,13 @@ fn memory_reject(state: &AppState, p: MemoryRejectParams) -> Outcome<Empty> {
         &p.proposal_id,
         json!({"reason": reason}),
     )?;
+    state.engine.publish(
+        &p.company_id,
+        Event::MemoryProposalResolved {
+            proposal_id: p.proposal_id,
+            resolution: MemoryProposalResolution::Rejected,
+        },
+    );
     Ok(Empty {})
 }
 
@@ -828,6 +858,10 @@ mod tests {
         );
         assert_eq!(
             Failure::from(MemoryError::Conflict).0.code,
+            zerohead_core::ErrorCode::Conflict
+        );
+        assert_eq!(
+            Failure::from(MemoryError::RevisionConflict).0.code,
             zerohead_core::ErrorCode::Conflict
         );
 

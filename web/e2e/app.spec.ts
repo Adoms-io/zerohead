@@ -505,6 +505,7 @@ for (const vp of VIEWPORTS) {
       serviceWorkers: "allow",
     });
     const page = await context.newPage();
+    let otherContext: Awaited<ReturnType<typeof browser.newContext>> | null = null;
 
     const consoleErrors: string[] = [];
     const failedRequests: string[] = [];
@@ -564,6 +565,19 @@ for (const vp of VIEWPORTS) {
       await page.getByRole("button", { name: "Create company" }).click();
       await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
 
+      // Create a second company so company-switching guard can be exercised later,
+      // then switch back to Memory Labs.
+      const companySwitcherButton = () =>
+        page.locator('button[aria-label="Switch company"]:visible').first();
+      await companySwitcherButton().click();
+      await page.getByRole("menuitem", { name: "New company" }).click();
+      await page.getByLabel("Company name").fill("Side Venture");
+      await page.getByRole("button", { name: "Create company" }).click();
+      await expect(companySwitcherButton()).toContainText("Side Venture");
+      await companySwitcherButton().click();
+      await page.getByRole("menuitem", { name: "Memory Labs" }).click();
+      await expect(companySwitcherButton()).toContainText("Memory Labs");
+
       await navLocator().getByRole("link", { name: "Projects" }).click();
       await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeVisible();
       await page.getByRole("button", { name: "New project" }).click();
@@ -618,30 +632,133 @@ for (const vp of VIEWPORTS) {
       expect(await page.getByRole("link", { name: "Unsafe action" }).count()).toBe(0);
       await expect(page.getByText("Unsafe action")).toBeVisible();
 
-      // Edit the page and capture editor screenshot
+      // Edit the page, exercise leave guard (nav, browser Back, company switch),
+      // then exercise edit conflict with a second device, load new version, and save.
       await page.getByRole("button", { name: "Edit" }).click();
       const editorArea = page.getByLabel("Markdown content");
       await expect(editorArea).toBeVisible();
-      await editorArea.fill(
-        [
-          "# Database Choice",
-          "",
-          "We use SQLite per company for clean isolation.",
-          "",
-          "Backup schedule: nightly encrypted snapshots.",
-          "",
-          "![Architecture diagram](https://external-tracker.invalid/pixel.png)",
-        ].join("\n"),
-      );
-      await page.getByLabel("Change note (optional)").fill("Add backup schedule");
+      const unsavedDraft = [
+        "# Database Choice",
+        "",
+        "We use SQLite per company for clean isolation.",
+        "",
+        "Owner draft text that must not be lost.",
+        "",
+        "![Architecture diagram](https://external-tracker.invalid/pixel.png)",
+      ].join("\n");
+      await editorArea.fill(unsavedDraft);
+      await page.getByLabel("Change note (optional)").fill("Owner draft note");
       await page.evaluate(() => window.scrollTo(0, 0));
       await assertScreenLayout(page, `${vp.name}-memory-editor`, vp);
       await saveScreenshot(page, `${vp.name}-memory-editor-light.png`);
 
-      await page.getByRole("button", { name: "Save page" }).click();
+      // Leave guard 1: tapping another section in bottom bar (phone) / sidebar (desktop) asks first
+      await navLocator().getByRole("link", { name: "Tasks" }).click();
+      const leaveDialog = page.getByRole("dialog");
       await expect(
-        page.getByText("Backup schedule: nightly encrypted snapshots."),
+        leaveDialog.getByRole("heading", { name: "Discard unsaved changes?" }),
       ).toBeVisible();
+      await assertScreenLayout(page, `${vp.name}-memory-leave-prompt`, vp);
+      await saveScreenshot(page, `${vp.name}-memory-leave-prompt-light.png`);
+      await leaveDialog.getByRole("button", { name: "Keep editing" }).click();
+      await expect(leaveDialog).toBeHidden();
+      await expect(editorArea).toHaveValue(unsavedDraft);
+
+      // Leave guard 2: browser Back asks first and "Keep editing" keeps the text
+      await page.goBack();
+      const backDialog = page.getByRole("dialog");
+      await expect(
+        backDialog.getByRole("heading", { name: "Discard unsaved changes?" }),
+      ).toBeVisible();
+      await backDialog.getByRole("button", { name: "Keep editing" }).click();
+      await expect(backDialog).toBeHidden();
+      await expect(editorArea).toHaveValue(unsavedDraft);
+
+      // Leave guard 3: switching company asks first and "Keep editing" keeps company + text
+      await companySwitcherButton().click();
+      await page.getByRole("menuitem", { name: "Side Venture" }).click();
+      const switchDialog = page.getByRole("dialog");
+      await expect(
+        switchDialog.getByRole("heading", { name: "Discard unsaved changes?" }),
+      ).toBeVisible();
+      await switchDialog.getByRole("button", { name: "Keep editing" }).click();
+      await expect(switchDialog).toBeHidden();
+      await expect(companySwitcherButton()).toContainText("Memory Labs");
+      await expect(editorArea).toHaveValue(unsavedDraft);
+
+      // Conflict flow: a second browser context acting as another device updates this page
+      const authStorage = await page.evaluate(() => ({
+        token: window.localStorage.getItem("zerohead.device_token"),
+        companyId: window.localStorage.getItem("zerohead.active_company_id"),
+      }));
+      otherContext = await browser.newContext({
+        viewport: { width: 1280, height: 800 },
+        colorScheme: "light",
+        serviceWorkers: "block",
+      });
+      const otherPage = await otherContext.newPage();
+      await otherPage.addInitScript((saved) => {
+        if (saved.token) window.localStorage.setItem("zerohead.device_token", saved.token);
+        if (saved.companyId) {
+          window.localStorage.setItem("zerohead.active_company_id", saved.companyId);
+        }
+      }, authStorage);
+      await otherPage.goto(`${server.baseUrl}/memory/page/decisions/database.md`);
+      await expect(
+        otherPage.getByRole("heading", { name: "Database Choice", exact: true }).first(),
+      ).toBeVisible();
+      await otherPage.getByRole("button", { name: "Edit" }).click();
+      const remoteUpdatedContent = [
+        "# Database Choice",
+        "",
+        "We use SQLite per company for clean isolation.",
+        "",
+        "Backup schedule: nightly encrypted [snapshots](https://example.com/backups).",
+        "",
+        "![Architecture diagram](https://external-tracker.invalid/pixel.png)",
+      ].join("\n");
+      await otherPage.getByLabel("Markdown content").fill(remoteUpdatedContent);
+      await otherPage.getByLabel("Change note (optional)").fill("Remote backup schedule");
+      await otherPage.getByRole("button", { name: "Save page" }).click();
+      await expect(otherPage.getByText("Page saved.")).toBeVisible();
+      await otherContext.close();
+      otherContext = null;
+
+      // Owner sees conflict notice without losing draft; dismissing with "Keep editing"
+      // and pressing "Save page" hits server base_revision conflict and re-shows the notice.
+      const conflictNotice = page.getByTestId("memory-edit-conflict");
+      await expect(conflictNotice).toBeVisible();
+      await expect(editorArea).toHaveValue(unsavedDraft);
+      await page.evaluate(() => window.scrollTo(0, 0));
+      await assertScreenLayout(page, `${vp.name}-memory-conflict`, vp);
+      await saveScreenshot(page, `${vp.name}-memory-conflict-light.png`);
+
+      await conflictNotice.getByRole("button", { name: "Keep editing" }).click();
+      await expect(conflictNotice).toBeHidden();
+      await page.getByRole("button", { name: "Save page" }).click();
+      await expect(conflictNotice).toBeVisible();
+      await expect(editorArea).toHaveValue(unsavedDraft);
+
+      // Load the new version (with confirmation), then edit and save cleanly
+      const loadNewBtn = conflictNotice.getByRole("button", {
+        name: "Load the new version",
+      });
+      await expect(loadNewBtn).toBeEnabled();
+      await loadNewBtn.click();
+      const confirmLoadDialog = page.getByRole("dialog");
+      await expect(
+        confirmLoadDialog.getByRole("heading", { name: "Load the new version?" }),
+      ).toBeVisible();
+      await confirmLoadDialog
+        .getByRole("button", { name: "Load the new version" })
+        .click();
+      await expect(editorArea).toHaveValue(remoteUpdatedContent);
+
+      await editorArea.fill(`${remoteUpdatedContent}\n\nVerified on second pass.\n`);
+      await page.getByLabel("Change note (optional)").fill("Add backup schedule");
+      await page.getByRole("button", { name: "Save page" }).click();
+      await expect(page.getByText("Page saved.")).toBeVisible();
+      await expect(page.getByText("Verified on second pass.")).toBeVisible();
       await page.evaluate(() => window.scrollTo(0, 0));
 
       // Light + dark screenshots of an opened memory page
@@ -660,7 +777,7 @@ for (const vp of VIEWPORTS) {
         "rgb(248, 250, 252)",
       );
 
-      // Find it by search
+      // Find it by search: word appears inside a Markdown link [snapshots](https://example.com/backups)
       await page
         .locator('nav[aria-label="Memory sections"]')
         .getByRole("link", { name: "Search" })
@@ -669,6 +786,9 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByText("Database Choice")).toBeVisible();
       await expect(page.getByText("decisions/database.md")).toBeVisible();
       await expect(page.locator("main mark", { hasText: "snapshots" })).toBeVisible();
+      await expect(page.locator("main")).toContainText(
+        "[snapshots](https://example.com/backups)",
+      );
       await assertScreenLayout(page, `${vp.name}-memory-search`, vp);
       await saveScreenshot(page, `${vp.name}-memory-search-light.png`);
 
@@ -857,6 +977,9 @@ for (const vp of VIEWPORTS) {
         `unexpected requests to external hosts: ${externalRequests.join("; ")}`,
       ).toEqual([]);
     } finally {
+      if (otherContext) {
+        await otherContext.close();
+      }
       await context.close();
       if (server) {
         await server.stop();

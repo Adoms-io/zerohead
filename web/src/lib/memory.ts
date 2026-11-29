@@ -2,7 +2,6 @@ import type {
   Agent,
   AgentId,
   MemoryAuthor,
-  MemoryChange,
   MemoryPageInfo,
 } from "../api/types";
 
@@ -118,24 +117,6 @@ export function formatProposalAuthor(
   agentsById: Map<AgentId, Agent>,
 ): string {
   return formatMemoryAuthor(author.id, author.name, agentsById);
-}
-
-/**
- * Builds a lookup map of the newest known change for each page path from a
- * newest-first list of memory changes.
- */
-export function buildLastChangeByPath(
-  changes: MemoryChange[],
-): Map<string, MemoryChange> {
-  const map = new Map<string, MemoryChange>();
-  for (const change of changes) {
-    for (const touched of change.paths) {
-      if (!map.has(touched.path)) {
-        map.set(touched.path, change);
-      }
-    }
-  }
-  return map;
 }
 
 /**

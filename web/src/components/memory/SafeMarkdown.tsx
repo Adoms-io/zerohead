@@ -1,7 +1,66 @@
+import { createContext, useContext } from "react";
 import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { safeExternalUrl } from "../../lib/memory";
+
+const InsideLinkContext = createContext(false);
+
+function SafeLink({
+  href,
+  children,
+}: {
+  href?: string;
+  children?: React.ReactNode;
+}) {
+  const safe = safeExternalUrl(href);
+  if (!safe) {
+    return (
+      <span className="break-words text-[var(--text-secondary)]">
+        {children}
+      </span>
+    );
+  }
+  return (
+    <a
+      href={safe}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="font-medium text-[var(--accent-text)] underline underline-offset-2 break-words hover:opacity-85"
+    >
+      <InsideLinkContext.Provider value={true}>
+        {children}
+      </InsideLinkContext.Provider>
+    </a>
+  );
+}
+
+// Security rule: never render <img> from untrusted agent-authored Markdown so
+// the browser cannot be forced to fetch external URLs. When an image is nested
+// inside a link, render its label as a <span> so we never produce <a> inside <a>.
+function SafeImage({ src, alt }: { src?: string; alt?: string }) {
+  const insideLink = useContext(InsideLinkContext);
+  const safe = safeExternalUrl(src);
+  const label = alt?.trim() || safe || "Image";
+  if (insideLink) {
+    return <span className="break-words">{label}</span>;
+  }
+  if (!safe) {
+    return (
+      <span className="break-words text-[var(--text-secondary)]">{label}</span>
+    );
+  }
+  return (
+    <a
+      href={safe}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="font-medium text-[var(--accent-text)] underline underline-offset-2 break-words hover:opacity-85"
+    >
+      {label}
+    </a>
+  );
+}
 
 const SAFE_COMPONENTS: Components = {
   h1: ({ children }) => (
@@ -82,41 +141,8 @@ const SAFE_COMPONENTS: Components = {
       {children}
     </td>
   ),
-  a: ({ href, children }) => {
-    const safe = safeExternalUrl(href);
-    if (!safe) {
-      return <span className="break-words text-[var(--text-secondary)]">{children}</span>;
-    }
-    return (
-      <a
-        href={safe}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="font-medium text-[var(--accent-text)] underline underline-offset-2 break-words hover:opacity-85"
-      >
-        {children}
-      </a>
-    );
-  },
-  // Security rule: never render <img> from untrusted agent-authored Markdown so
-  // the browser cannot be forced to fetch external URLs.
-  img: ({ src, alt }) => {
-    const safe = safeExternalUrl(src);
-    const label = alt?.trim() || safe || "Image";
-    if (!safe) {
-      return <span className="break-words text-[var(--text-secondary)]">{label}</span>;
-    }
-    return (
-      <a
-        href={safe}
-        target="_blank"
-        rel="noopener noreferrer"
-        className="font-medium text-[var(--accent-text)] underline underline-offset-2 break-words hover:opacity-85"
-      >
-        {label}
-      </a>
-    );
-  },
+  a: ({ href, children }) => <SafeLink href={href}>{children}</SafeLink>,
+  img: ({ src, alt }) => <SafeImage src={src} alt={alt} />,
   input: ({ type, checked }) => {
     if (type === "checkbox") {
       return (

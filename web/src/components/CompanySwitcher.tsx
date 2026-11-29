@@ -8,17 +8,22 @@ import { useApi } from "../api/provider";
 import type { Company, CompanyId } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
 import { Sheet } from "./Sheet";
+import { useUnsavedGuard } from "./UnsavedGuard";
 import { Button, Field, Input } from "./ui";
 
 function listRouteForDetailPath(pathname: string): string | null {
   if (pathname.startsWith("/tasks/")) return "/tasks";
   if (pathname.startsWith("/agents/")) return "/agents";
   if (pathname.startsWith("/runs/")) return "/runs";
+  if (pathname.startsWith("/memory/page/") || pathname === "/memory/new") {
+    return "/memory";
+  }
   return null;
 }
 
 export function CompanySwitcher({ companies }: { companies: Company[] }) {
   const { activeCompanyId, setActiveCompanyId } = useApi();
+  const { confirmLeave } = useUnsavedGuard();
   const createCompany = useCreateCompany();
   const updateCompany = useUpdateCompany();
   const location = useLocation();
@@ -38,11 +43,14 @@ export function CompanySwitcher({ companies }: { companies: Company[] }) {
 
   function selectCompany(companyId: CompanyId) {
     if (companyId === activeCompanyId) return;
-    setActiveCompanyId(companyId);
-    const listRoute = listRouteForDetailPath(location.pathname);
-    if (listRoute) {
-      navigate(listRoute);
-    }
+    setMenuOpen(false);
+    confirmLeave(() => {
+      setActiveCompanyId(companyId);
+      const listRoute = listRouteForDetailPath(location.pathname);
+      if (listRoute) {
+        void navigate(listRoute);
+      }
+    });
   }
 
   async function handleCreate(e: FormEvent) {
@@ -159,9 +167,11 @@ export function CompanySwitcher({ companies }: { companies: Company[] }) {
             <DropdownMenu.Item
               onSelect={() => {
                 setMenuOpen(false);
-                setNewName("");
-                setCreateError(null);
-                setCreateOpen(true);
+                confirmLeave(() => {
+                  setNewName("");
+                  setCreateError(null);
+                  setCreateOpen(true);
+                });
               }}
               className="flex min-h-10 items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium text-[var(--accent-text)] outline-none hover:bg-[var(--accent-soft)] focus:bg-[var(--accent-soft)] cursor-pointer"
             >

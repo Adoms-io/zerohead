@@ -66,8 +66,8 @@ export const queryKeys = {
   memorySearch: (companyId: CompanyId, query: string) =>
     ["memory-search", companyId, query] as const,
   memoryChangesAll: (companyId: CompanyId) => ["memory-changes", companyId] as const,
-  memoryChanges: (companyId: CompanyId, limit?: number) =>
-    ["memory-changes", companyId, limit ?? 50] as const,
+  memoryChanges: (companyId: CompanyId, limit?: number, path?: string | null) =>
+    ["memory-changes", companyId, limit ?? 50, path ?? null] as const,
   memoryChangeDiff: (companyId: CompanyId, changeId: string) =>
     ["memory-change-diff", companyId, changeId] as const,
   memoryProposals: (companyId: CompanyId) =>
@@ -254,6 +254,10 @@ export function applyEventToQueryCache(
       for (const [key, prev] of cachedFeeds) {
         if (!prev || prev.pages.length === 0) continue;
         hadLoadedFeed = true;
+        const filterPath = key[3] as string | null | undefined;
+        if (filterPath && !change.paths.some((p) => p.path === filterPath)) {
+          continue;
+        }
         const alreadyPresent = prev.pages.some((page) =>
           page.changes.some((existing) => existing.id === change.id),
         );
@@ -315,6 +319,23 @@ export function applyEventToQueryCache(
       if (existing) {
         queryClient.setQueryData<MemoryProposal[]>(key, (prev) =>
           upsertIfLoaded(prev, proposal, false),
+        );
+      } else {
+        void queryClient.invalidateQueries({ queryKey: key });
+      }
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.activityAll(companyId),
+      });
+      return;
+    }
+
+    case "memory.proposal_resolved": {
+      const { proposal_id } = frame.data;
+      const key = queryKeys.memoryProposals(companyId);
+      const existing = queryClient.getQueryData<MemoryProposal[]>(key);
+      if (existing) {
+        queryClient.setQueryData<MemoryProposal[]>(key, (prev) =>
+          prev ? prev.filter((p) => p.id !== proposal_id) : prev,
         );
       } else {
         void queryClient.invalidateQueries({ queryKey: key });

@@ -39,6 +39,39 @@ describe("DiffView", () => {
     expect(removed?.textContent).toBe("-Use Postgres");
   });
 
+  it("treats +++ and --- lines inside a hunk as add/remove rather than file metadata", () => {
+    const rawDiff = [
+      "diff --git a/knowledge/notes.md b/knowledge/notes.md",
+      "--- a/knowledge/notes.md",
+      "+++ b/knowledge/notes.md",
+      "@@ -1,2 +1,2 @@",
+      "--- old divider",
+      "+++ added heading",
+      "diff --git a/knowledge/other.md b/knowledge/other.md",
+      "--- a/knowledge/other.md",
+      "+++ b/knowledge/other.md",
+      "@@ -1 +1 @@",
+      "-before",
+      "+after",
+    ].join("\n");
+
+    const parsed = parseUnifiedDiff(rawDiff);
+    expect(parsed.map((line) => [line.kind, line.text])).toEqual([
+      ["meta", "diff --git a/knowledge/notes.md b/knowledge/notes.md"],
+      ["meta", "--- a/knowledge/notes.md"],
+      ["meta", "+++ b/knowledge/notes.md"],
+      ["hunk", "@@ -1,2 +1,2 @@"],
+      ["remove", "--- old divider"],
+      ["add", "+++ added heading"],
+      ["meta", "diff --git a/knowledge/other.md b/knowledge/other.md"],
+      ["meta", "--- a/knowledge/other.md"],
+      ["meta", "+++ b/knowledge/other.md"],
+      ["hunk", "@@ -1 +1 @@"],
+      ["remove", "-before"],
+      ["add", "+after"],
+    ]);
+  });
+
   it("renders a clear fallback when diff is empty", () => {
     render(<DiffView diff="" />);
     expect(

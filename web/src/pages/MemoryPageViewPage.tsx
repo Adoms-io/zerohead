@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router";
 import {
   ArrowLeft,
@@ -7,19 +8,21 @@ import {
   History,
   Info,
   Pencil,
+  RefreshCw,
   Save,
   Trash2,
 } from "lucide-react";
+import { queryKeys } from "../api/events";
 import {
   useAgents,
   useDeleteMemoryPage,
-  useMemoryChanges,
   useMemoryPage,
   useWriteMemoryPage,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
+import { isApiError, type MemoryChange, type MemoryPage } from "../api/types";
+import { useUnsavedGuard } from "../components/UnsavedGuard";
 import { ConfirmDialog } from "../components/memory/ConfirmDialog";
-import { useMemoryUnsavedGuard } from "../components/memory/MemoryLayout";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
 import {
   Button,
@@ -35,21 +38,27 @@ import {
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import {
-  buildLastChangeByPath,
   decodeMemoryPageSplat,
   formatMemoryAuthor,
   isHandoffPath,
 } from "../lib/memory";
 
+interface EditConflict {
+  kind: "updated" | "deleted";
+  status: "loading" | "ready" | "error";
+  latestPage: MemoryPage | null;
+  fetchError: string | null;
+}
+
 export function MemoryPageViewPage() {
   const params = useParams();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const pagePath = decodeMemoryPageSplat(params["*"]);
   const { activeCompanyId, client, connection, reconnectNow } = useApi();
-  const { setUnsavedGuard, confirmLeave } = useMemoryUnsavedGuard();
+  const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
 
   const pageQuery = useMemoryPage(activeCompanyId, pagePath);
-  const changesQuery = useMemoryChanges(activeCompanyId);
   const agentsQuery = useAgents(activeCompanyId);
   const writePage = useWriteMemoryPage();
   const deletePage = useDeleteMemoryPage();
@@ -58,139 +67,290 @@ export function MemoryPageViewPage() {
   const [editorMode, setEditorMode] = useState<"write" | "preview">("write");
   const [draft, setDraft] = useState("");
   const [baseContent, setBaseContent] = useState("");
+  const [baseRevision, setBaseRevision] = useState("");
   const [note, setNote] = useState("");
   const [saveError, setSaveError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [externalConflict, setExternalConflict] = useState<
-    "updated" | "deleted" | null
-  >(null);
+  const [conflict, setConflict] = useState<EditConflict | null>(null);
+  const [confirmLoadOpen, setConfirmLoadOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
-  const savingSelfRef = useRef(false);
+  const saveInFlightRef = useRef(false);
+  const inFlightChangesRef = useRef<MemoryChange[]>([]);
+  const fetchSeqRef = useRef(0);
+  const fetchInFlightRef = useRef(false);
+  const editingRef = useRef(false);
+  const dismissedRevisionRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    editingRef.current = editing;
+  }, [editing]);
 
   const page = pageQuery.data;
   const agentsById = useMemo(
     () => new Map((agentsQuery.data ?? []).map((a) => [a.id, a])),
     [agentsQuery.data],
   );
-  const allChanges = useMemo(
-    () => (changesQuery.data?.pages ?? []).flatMap((p) => p.changes),
-    [changesQuery.data],
-  );
-  const lastChange = useMemo(() => {
-    if (!pagePath) return null;
-    return buildLastChangeByPath(allChanges).get(pagePath) ?? null;
-  }, [allChanges, pagePath]);
 
   const isDirty = editing && (draft !== baseContent || note.trim().length > 0);
 
   // Reset edit state when switching to a different page path
   useEffect(() => {
+    fetchSeqRef.current += 1;
+    fetchInFlightRef.current = false;
+    dismissedRevisionRef.current = null;
     setEditing(false);
     setEditorMode("write");
     setDraft("");
     setBaseContent("");
+    setBaseRevision("");
     setNote("");
     setSaveError(null);
     setNotice(null);
-    setExternalConflict(null);
+    setConflict(null);
+    setConfirmLoadOpen(false);
     setDeleteOpen(false);
     setDeleteError(null);
   }, [pagePath]);
 
-  // Register unsaved-changes guard for MemoryTabs + browser tab close
+  // Register unsaved-changes guard at the router level
   useEffect(() => {
     setUnsavedGuard(isDirty);
-    if (!isDirty) return;
-    const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-      e.returnValue = "";
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
     return () => {
-      window.removeEventListener("beforeunload", onBeforeUnload);
       setUnsavedGuard(false);
     };
   }, [isDirty, setUnsavedGuard]);
 
-  // Detect external updates to this page while editing (never overwrite user's draft)
-  useEffect(() => {
-    if (!editing || !page || savingSelfRef.current) return;
-    if (page.content !== baseContent) {
-      setExternalConflict("updated");
-    }
-  }, [editing, page, baseContent]);
+  const fetchLatestVersion = useCallback(
+    async (kindHint: "updated" | "deleted") => {
+      if (!activeCompanyId || !pagePath) return;
+      dismissedRevisionRef.current = null;
+      const seq = ++fetchSeqRef.current;
+      const alreadyFetching = fetchInFlightRef.current;
+      fetchInFlightRef.current = true;
+      setConflict({
+        kind: kindHint,
+        status: "loading",
+        latestPage: null,
+        fetchError: null,
+      });
 
-  // Also listen to live memory.changed events so deletions or rapid external writes
-  // show the conflict notice immediately while editing.
+      const pageKey = queryKeys.memoryPage(activeCompanyId, pagePath);
+      try {
+        const latest = alreadyFetching
+          ? (
+              await client.rpc("memory.read", {
+                company_id: activeCompanyId,
+                path: pagePath,
+              })
+            ).page
+          : await queryClient.fetchQuery<MemoryPage>({
+              queryKey: pageKey,
+              queryFn: async () =>
+                (
+                  await client.rpc("memory.read", {
+                    company_id: activeCompanyId,
+                    path: pagePath,
+                  })
+                ).page,
+              staleTime: 0,
+            });
+        if (seq !== fetchSeqRef.current || !editingRef.current) return;
+        queryClient.setQueryData<MemoryPage>(pageKey, latest);
+        setConflict({
+          kind: "updated",
+          status: "ready",
+          latestPage: latest,
+          fetchError: null,
+        });
+      } catch (err) {
+        if (seq !== fetchSeqRef.current || !editingRef.current) return;
+        if (isApiError(err) && err.code === "not_found") {
+          setConflict({
+            kind: "deleted",
+            status: "ready",
+            latestPage: null,
+            fetchError: null,
+          });
+        } else {
+          setConflict({
+            kind: kindHint,
+            status: "error",
+            latestPage: null,
+            fetchError: formatErrorMessage(
+              err,
+              "Could not load the latest version of this page.",
+            ),
+          });
+        }
+      } finally {
+        if (seq === fetchSeqRef.current) {
+          fetchInFlightRef.current = false;
+        }
+      }
+    },
+    [activeCompanyId, pagePath, client, queryClient],
+  );
+
+  // Detect external updates that arrive via cache refetch (e.g. after reconnect)
+  // without ever treating the stale base revision as a new version.
+  useEffect(() => {
+    if (!editing || !page || !baseRevision || saveInFlightRef.current) return;
+    if (
+      page.revision !== baseRevision &&
+      page.revision !== dismissedRevisionRef.current
+    ) {
+      setConflict((prev) => {
+        if (
+          prev &&
+          prev.status === "ready" &&
+          prev.latestPage?.revision === page.revision
+        ) {
+          return prev;
+        }
+        return {
+          kind: "updated",
+          status: "ready",
+          latestPage: page,
+          fetchError: null,
+        };
+      });
+    }
+  }, [editing, page, baseRevision]);
+
+  // Listen to live memory.changed events at all times while editing (including
+  // while a save is in flight — nothing swallows them).
   useEffect(() => {
     if (!editing || !activeCompanyId || !pagePath) return;
     return client.onEvent((frame) => {
       if (
         frame.event !== "memory.changed" ||
-        frame.company_id !== activeCompanyId ||
-        savingSelfRef.current
+        frame.company_id !== activeCompanyId
       ) {
         return;
       }
       const touched = frame.data.change.paths.find((p) => p.path === pagePath);
       if (!touched) return;
-      setExternalConflict(touched.action === "deleted" ? "deleted" : "updated");
+      if (saveInFlightRef.current) {
+        inFlightChangesRef.current.push(frame.data.change);
+      }
+      const kind = touched.action === "deleted" ? "deleted" : "updated";
+      void fetchLatestVersion(kind);
     });
-  }, [editing, activeCompanyId, pagePath, client]);
+  }, [editing, activeCompanyId, pagePath, client, fetchLatestVersion]);
 
   function startEditing() {
     if (!page) return;
+    fetchSeqRef.current += 1;
+    fetchInFlightRef.current = false;
+    dismissedRevisionRef.current = null;
     setBaseContent(page.content);
+    setBaseRevision(page.revision);
     setDraft(page.content);
     setNote("");
     setSaveError(null);
     setNotice(null);
-    setExternalConflict(null);
+    setConflict(null);
+    setConfirmLoadOpen(false);
     setEditorMode("write");
     setEditing(true);
   }
 
   function handleCancelEdit() {
     confirmLeave(() => {
+      fetchSeqRef.current += 1;
+      fetchInFlightRef.current = false;
       setEditing(false);
       setSaveError(null);
-      setExternalConflict(null);
+      setConflict(null);
+      setConfirmLoadOpen(false);
     });
   }
 
-  function handleBackToPages() {
-    confirmLeave(() => {
-      void navigate("/memory");
-    });
-  }
-
-  async function handleSave(e: FormEvent) {
-    e.preventDefault();
+  async function saveWithRevision(expectedBaseRevision: string) {
     if (!activeCompanyId || !pagePath) return;
     setSaveError(null);
     setNotice(null);
-    savingSelfRef.current = true;
+    saveInFlightRef.current = true;
+    inFlightChangesRef.current = [];
     try {
-      const change = await writePage.mutateAsync({
+      const result = await writePage.mutateAsync({
         company_id: activeCompanyId,
         path: pagePath,
         content: draft,
+        base_revision: expectedBaseRevision,
         ...(note.trim() ? { message: note.trim() } : {}),
       });
+      const externalChanges = inFlightChangesRef.current.filter(
+        (c) => c.id !== result.change.id,
+      );
+      if (externalChanges.length > 0) {
+        // Another writer also changed this page while our save was in flight.
+        // Keep the editor open and show the latest state instead of swallowing it.
+        const latestExternal = externalChanges[externalChanges.length - 1]!;
+        const touched = latestExternal.paths.find((p) => p.path === pagePath);
+        setBaseRevision(result.revision);
+        void fetchLatestVersion(
+          touched?.action === "deleted" ? "deleted" : "updated",
+        );
+        return;
+      }
+
+      fetchSeqRef.current += 1;
+      fetchInFlightRef.current = false;
       setBaseContent(draft);
+      setBaseRevision(result.revision);
+      setUnsavedGuard(false);
       setEditing(false);
-      setExternalConflict(null);
+      setConflict(null);
+      setConfirmLoadOpen(false);
       setNote("");
       setNotice(
-        change.changed ? "Page saved." : "No changes to save — content is unchanged.",
+        result.change.changed
+          ? "Page saved."
+          : "No changes to save — content is unchanged.",
       );
     } catch (err) {
-      setSaveError(formatErrorMessage(err, "Could not save page."));
+      if (isApiError(err) && err.code === "conflict") {
+        void fetchLatestVersion("updated");
+      } else {
+        setSaveError(formatErrorMessage(err, "Could not save page."));
+      }
     } finally {
-      savingSelfRef.current = false;
+      saveInFlightRef.current = false;
+      inFlightChangesRef.current = [];
     }
+  }
+
+  function handleSave(e: FormEvent) {
+    e.preventDefault();
+    if (conflict) return;
+    void saveWithRevision(baseRevision);
+  }
+
+  function handleSaveAnyway() {
+    if (!conflict || conflict.status !== "ready") return;
+    const targetRevision =
+      conflict.kind === "deleted"
+        ? "absent"
+        : (conflict.latestPage?.revision ?? null);
+    if (!targetRevision) return;
+    void saveWithRevision(targetRevision);
+  }
+
+  function handleConfirmLoadNewVersion() {
+    if (!conflict || conflict.status !== "ready" || !conflict.latestPage) {
+      setConfirmLoadOpen(false);
+      return;
+    }
+    const nextPage = conflict.latestPage;
+    setDraft(nextPage.content);
+    setBaseContent(nextPage.content);
+    setBaseRevision(nextPage.revision);
+    setConflict(null);
+    setSaveError(null);
+    setConfirmLoadOpen(false);
   }
 
   async function handleConfirmDelete() {
@@ -200,12 +360,20 @@ export function MemoryPageViewPage() {
       await deletePage.mutateAsync({
         company_id: activeCompanyId,
         path: pagePath,
+        ...(page?.revision ? { base_revision: page.revision } : {}),
       });
       setUnsavedGuard(false);
       setDeleteOpen(false);
       void navigate("/memory");
     } catch (err) {
-      setDeleteError(formatErrorMessage(err, "Could not delete page."));
+      if (isApiError(err) && err.code === "conflict") {
+        setDeleteError(
+          "This page changed since you opened it. Reload the page before deleting.",
+        );
+        void pageQuery.refetch();
+      } else {
+        setDeleteError(formatErrorMessage(err, "Could not delete page."));
+      }
     }
   }
 
@@ -260,21 +428,30 @@ export function MemoryPageViewPage() {
   }
 
   const isHandoff = isHandoffPath(pagePath);
-  const lastAuthor = lastChange
-    ? formatMemoryAuthor(lastChange.author_id, lastChange.author_name, agentsById)
+  const changedAt = page?.changed_at ?? null;
+  const lastAuthor = page?.changed_by
+    ? formatMemoryAuthor(page.changed_by.id, page.changed_by.name, agentsById)
     : null;
+  const canLoadNewVersion =
+    conflict?.kind === "updated" &&
+    conflict.status === "ready" &&
+    conflict.latestPage !== null;
+  const canSaveAnyway =
+    conflict !== null &&
+    conflict.status === "ready" &&
+    (conflict.kind === "deleted" || conflict.latestPage !== null) &&
+    !writePage.isPending;
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <button
-          type="button"
-          onClick={handleBackToPages}
-          className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-1 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)] cursor-pointer"
+        <Link
+          to="/memory"
+          className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-1 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
           Pages
-        </button>
+        </Link>
 
         {!editing ? (
           <div className="flex flex-wrap items-center gap-2">
@@ -309,7 +486,7 @@ export function MemoryPageViewPage() {
         </h1>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-muted)]">
           <span className="font-mono break-all">{pagePath}</span>
-          {lastChange && lastAuthor ? (
+          {changedAt !== null && lastAuthor ? (
             <span>
               Last changed by{" "}
               <strong className="font-medium text-[var(--text-secondary)]">
@@ -317,10 +494,10 @@ export function MemoryPageViewPage() {
               </strong>{" "}
               ·{" "}
               <time
-                dateTime={new Date(lastChange.changed_at).toISOString()}
-                title={formatTimestamp(lastChange.changed_at)}
+                dateTime={new Date(changedAt).toISOString()}
+                title={formatTimestamp(changedAt)}
               >
-                {formatRelativeTime(lastChange.changed_at)}
+                {formatRelativeTime(changedAt)}
               </time>
             </span>
           ) : null}
@@ -345,45 +522,75 @@ export function MemoryPageViewPage() {
       {editing ? (
         <Card className="p-4">
           <form onSubmit={handleSave} className="space-y-4">
-            {externalConflict ? (
+            {conflict ? (
               <div
                 role="alert"
+                data-testid="memory-edit-conflict"
                 className="space-y-2.5 rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-3 text-xs text-[var(--text)]"
               >
                 <p className="font-medium text-[var(--warning)]">
-                  {externalConflict === "deleted"
+                  {conflict.kind === "deleted"
                     ? "This page was deleted while you were editing."
-                    : "This page changed underneath you while you were editing."}
+                    : "This page changed while you were editing."}
                 </p>
                 <p className="text-[var(--text-secondary)]">
-                  {externalConflict === "deleted"
-                    ? "Your draft is still here. Saving will recreate the page, or you can discard your edits."
-                    : "Your draft has not been overwritten. Choose whether to keep editing your draft or load the latest version."}
+                  {conflict.kind === "deleted"
+                    ? "Your text has not been changed. You can keep editing or save anyway to recreate the page."
+                    : conflict.status === "loading"
+                      ? "Your text has not been changed. Fetching the new version…"
+                      : conflict.status === "error"
+                        ? "Your text has not been changed, but the new version could not be loaded."
+                        : "Your text has not been changed. Load the new version, keep editing your draft, or save anyway on top of the latest version."}
                 </p>
+                {conflict.status === "error" && conflict.fetchError ? (
+                  <p className="font-medium text-[var(--danger)]">
+                    {conflict.fetchError}
+                  </p>
+                ) : null}
                 <div className="flex flex-wrap gap-2">
+                  {conflict.kind === "updated" ? (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      disabled={!canLoadNewVersion || writePage.isPending}
+                      onClick={() => setConfirmLoadOpen(true)}
+                    >
+                      {conflict.status === "loading"
+                        ? "Loading new version…"
+                        : "Load the new version"}
+                    </Button>
+                  ) : null}
+                  {conflict.status === "error" ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={writePage.isPending}
+                      onClick={() => void fetchLatestVersion(conflict.kind)}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      Retry fetch
+                    </Button>
+                  ) : null}
                   <Button
                     size="sm"
                     variant="secondary"
+                    disabled={writePage.isPending}
                     onClick={() => {
-                      if (page) setBaseContent(page.content);
-                      setExternalConflict(null);
+                      dismissedRevisionRef.current =
+                        conflict.latestPage?.revision ?? null;
+                      setConflict(null);
                     }}
                   >
                     Keep editing
                   </Button>
-                  {externalConflict === "updated" && page ? (
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      onClick={() => {
-                        setDraft(page.content);
-                        setBaseContent(page.content);
-                        setExternalConflict(null);
-                      }}
-                    >
-                      Load new version
-                    </Button>
-                  ) : null}
+                  <Button
+                    size="sm"
+                    variant="danger"
+                    disabled={!canSaveAnyway}
+                    onClick={handleSaveAnyway}
+                  >
+                    {writePage.isPending ? "Saving…" : "Save anyway"}
+                  </Button>
                 </div>
               </div>
             ) : null}
@@ -475,7 +682,7 @@ export function MemoryPageViewPage() {
               <Button
                 type="submit"
                 variant="primary"
-                disabled={writePage.isPending}
+                disabled={writePage.isPending || conflict !== null}
               >
                 <Save className="h-4 w-4" aria-hidden="true" />
                 {writePage.isPending ? "Saving…" : "Save page"}
@@ -492,6 +699,17 @@ export function MemoryPageViewPage() {
           )}
         </Card>
       )}
+
+      <ConfirmDialog
+        open={confirmLoadOpen}
+        onOpenChange={setConfirmLoadOpen}
+        title="Load the new version?"
+        description="This will replace your unsaved edits in the editor with the newest version of the page."
+        confirmLabel="Load the new version"
+        cancelLabel="Keep editing"
+        confirmVariant="primary"
+        onConfirm={handleConfirmLoadNewVersion}
+      />
 
       <ConfirmDialog
         open={deleteOpen}

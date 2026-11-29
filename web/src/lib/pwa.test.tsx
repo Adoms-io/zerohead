@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, Route, Routes } from "react-router";
+import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiProvider } from "../api/provider";
 import type { Company } from "../api/types";
@@ -100,16 +100,20 @@ describe("PWA update lifecycle and theme-color consistency (M11)", () => {
       defaultOptions: { queries: { retry: false } },
     });
 
+    const router = createMemoryRouter(
+      [
+        {
+          element: <AppShell companies={SAMPLE_COMPANIES} />,
+          children: [{ path: "/tasks", element: <div>Tasks view</div> }],
+        },
+      ],
+      { initialEntries: ["/tasks"] },
+    );
+
     render(
       <QueryClientProvider client={queryClient}>
         <ApiProvider client={client}>
-          <MemoryRouter initialEntries={["/tasks"]}>
-            <Routes>
-              <Route element={<AppShell companies={SAMPLE_COMPANIES} />}>
-                <Route path="/tasks" element={<div>Tasks view</div>} />
-              </Route>
-            </Routes>
-          </MemoryRouter>
+          <RouterProvider router={router} />
         </ApiProvider>
       </QueryClientProvider>,
     );

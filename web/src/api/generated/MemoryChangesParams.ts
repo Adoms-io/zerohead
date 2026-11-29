@@ -9,4 +9,8 @@ limit?: number,
 /**
  * Return changes strictly older than this change ID.
  */
-before?: string, };
+before?: string, 
+/**
+ * Return only changes that touched this page path.
+ */
+path?: string, };

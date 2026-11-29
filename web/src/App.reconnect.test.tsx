@@ -1,12 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router";
+import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiProvider } from "./api/provider";
 import type { Activity, Agent, Company, Project, Run, Task } from "./api/types";
 import { ZeroheadClient } from "./api/ws";
-import { App } from "./App";
+import { appRoutes } from "./App";
 import { FakeWebSocket, SAMPLE_DEVICE, type SentFrame } from "./test/fakeSocket";
 
 const COMP_A: Company = { id: "comp-a", name: "Alpha", created_at: 1, updated_at: 1 };
@@ -70,12 +70,14 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
       },
     });
 
+    const router = createMemoryRouter(appRoutes, {
+      initialEntries: [initialEntry],
+    });
+
     render(
       <QueryClientProvider client={queryClient}>
         <ApiProvider client={client}>
-          <MemoryRouter initialEntries={[initialEntry]}>
-            <App />
-          </MemoryRouter>
+          <RouterProvider router={router} />
         </ApiProvider>
       </QueryClientProvider>,
     );

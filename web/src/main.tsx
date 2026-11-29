@@ -1,9 +1,9 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter } from "react-router";
+import { createBrowserRouter, RouterProvider } from "react-router";
 import { ApiProvider } from "./api/provider";
-import { App } from "./App";
+import { appRoutes } from "./App";
 import { registerServiceWorker } from "./lib/pwa";
 import "./styles/app.css";
 
@@ -20,6 +20,8 @@ const queryClient = new QueryClient({
   },
 });
 
+const router = createBrowserRouter(appRoutes);
+
 const rootElement = document.getElementById("root");
 if (!rootElement) {
   throw new Error("Missing #root mount element");
@@ -29,9 +31,7 @@ createRoot(rootElement).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
       <ApiProvider>
-        <BrowserRouter>
-          <App />
-        </BrowserRouter>
+        <RouterProvider router={router} />
       </ApiProvider>
     </QueryClientProvider>
   </StrictMode>,
