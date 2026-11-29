@@ -43,7 +43,20 @@ macro_rules! id {
 }
 
 id!(
-    CompanyId, DeviceId, ProjectId, AgentId, TaskId, CommentId, WakeupId, RunId, ActivityId,
+    CompanyId,
+    DeviceId,
+    ProjectId,
+    AgentId,
+    TaskId,
+    CommentId,
+    WakeupId,
+    RunId,
+    ActivityId,
+    CostId,
+    BudgetId,
+    IncidentId,
+    ApprovalId,
+    PushSubscriptionId,
 );
 
 #[cfg(test)]

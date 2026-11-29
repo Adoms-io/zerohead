@@ -199,6 +199,7 @@ async fn the_endpoint_works_only_with_the_token_of_an_active_run() {
             "memory_list",
             "memory_read",
             "memory_write",
+            "approval_request",
         ]
     );
     assert_eq!(

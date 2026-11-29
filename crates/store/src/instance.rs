@@ -12,7 +12,10 @@ use crate::company::CompanyDb;
 use crate::db::{self, get_id};
 use crate::{Result, StoreError, secret};
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/instance/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/instance/0001_init.sql"),
+    include_str!("../migrations/instance/0002_push_and_usage.sql"),
+];
 
 /// All of zerohead's data under one data directory.
 pub struct Store {
@@ -44,7 +47,7 @@ impl Store {
         self.root.join("companies").join(id.as_str())
     }
 
-    fn conn(&self) -> MutexGuard<'_, Connection> {
+    pub(super) fn conn(&self) -> MutexGuard<'_, Connection> {
         self.instance.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

@@ -45,6 +45,7 @@ impl TestServer {
                 tick: Duration::from_millis(20),
                 ..EngineConfig::default()
             },
+            push: None,
         };
         configure(&mut config);
         let server = Server::start(config).await.unwrap();

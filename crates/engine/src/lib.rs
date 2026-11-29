@@ -3,12 +3,17 @@
 //! Everything here is synchronous and meant for blocking threads, except [`Engine::tick`],
 //! [`Engine::start`] and [`Engine::shutdown`].
 
+mod approvals;
+
+pub use approvals::ApprovalAsk;
+mod budgets;
 pub mod memory;
 mod prompt;
 mod run_log;
 mod scheduler;
 mod tasks;
 pub mod tree;
+mod usage;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -70,6 +75,8 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Internal(String),
+    #[error("{0}")]
+    BudgetExceeded(String),
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
@@ -116,6 +123,10 @@ struct Inner {
     tick_lock: tokio::sync::Mutex<()>,
     ticker: Mutex<Option<JoinHandle<()>>>,
     stop: CancellationToken,
+    /// A budget write failed closed. Stays set until the process restarts.
+    budget_fault: Mutex<bool>,
+    /// A usage-window write failed closed. Cleared when a later read succeeds.
+    usage_fault: Mutex<bool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -136,6 +147,8 @@ impl Engine {
                 tick_lock: tokio::sync::Mutex::default(),
                 ticker: Mutex::default(),
                 stop: CancellationToken::new(),
+                budget_fault: Mutex::new(false),
+                usage_fault: Mutex::new(false),
             }),
         }
     }

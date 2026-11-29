@@ -5,6 +5,7 @@
 use serde_json::json;
 use zerohead_core::{
     Actor, AgentId, AgentStatus, CompanyId, Event, RunId, Task, TaskComment, TaskId, WakeReason,
+    now_ms,
 };
 use zerohead_store::{CompanyDb, NewTask, TaskPatch};
 
@@ -181,6 +182,22 @@ impl Engine {
                 "the task is not assigned to {}",
                 agent.name
             )));
+        }
+        let now = now_ms();
+        match self.budget_blocks_agent(&db, agent_id, now) {
+            Ok(true) => {
+                if let Err(error) = self.fail_closed_budget(company_id, &db, agent_id) {
+                    tracing::error!(%error, "could not mark the agent budget-blocked");
+                }
+                return Err(EngineError::BudgetExceeded("monthly budget reached".into()));
+            }
+            Ok(false) => {
+                if let Err(error) = self.apply_holds(company_id, &db, &agent, now) {
+                    tracing::error!(%error, "could not refresh holds; the run will not start");
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
         }
         db.add_wakeup(agent_id, task_id, WakeReason::Manual)?;
         db.add_activity(

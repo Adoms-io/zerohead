@@ -4,6 +4,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
+use crate::governance::*;
 use crate::ids::*;
 use crate::model::*;
 use crate::run_event::RunLogEntry;
@@ -108,10 +109,14 @@ impl RpcError {
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Internal, message)
     }
+
+    pub fn budget_exceeded(message: impl Into<String>) -> Self {
+        Self::new(ErrorCode::BudgetExceeded, message)
+    }
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 39] = [
+pub const METHODS: [&str; 51] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -151,6 +156,18 @@ pub const METHODS: [&str; 39] = [
     "memory.proposals",
     "memory.approve",
     "memory.reject",
+    "costs.summary",
+    "budgets.list",
+    "budgets.set",
+    "budgets.delete",
+    "usage.windows",
+    "approvals.list",
+    "approvals.get",
+    "approvals.decide",
+    "push.public_key",
+    "push.subscribe",
+    "push.unsubscribe",
+    "push.test",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -842,6 +859,30 @@ pub struct Methods {
     pub memory_approve: MethodDef<MemoryApproveParams, MemoryChangeResult>,
     #[ts(rename = "memory.reject")]
     pub memory_reject: MethodDef<MemoryRejectParams, Empty>,
+    #[ts(rename = "costs.summary")]
+    pub costs_summary: MethodDef<CostsSummaryParams, CostsSummaryResult>,
+    #[ts(rename = "budgets.list")]
+    pub budgets_list: MethodDef<BudgetsListParams, BudgetsListResult>,
+    #[ts(rename = "budgets.set")]
+    pub budgets_set: MethodDef<BudgetsSetParams, BudgetResult>,
+    #[ts(rename = "budgets.delete")]
+    pub budgets_delete: MethodDef<BudgetsDeleteParams, Empty>,
+    #[ts(rename = "usage.windows")]
+    pub usage_windows: MethodDef<Empty, UsageWindowsResult>,
+    #[ts(rename = "approvals.list")]
+    pub approvals_list: MethodDef<ApprovalsListParams, ApprovalsListResult>,
+    #[ts(rename = "approvals.get")]
+    pub approvals_get: MethodDef<ApprovalsGetParams, ApprovalResult>,
+    #[ts(rename = "approvals.decide")]
+    pub approvals_decide: MethodDef<ApprovalsDecideParams, ApprovalResult>,
+    #[ts(rename = "push.public_key")]
+    pub push_public_key: MethodDef<Empty, PushPublicKeyResult>,
+    #[ts(rename = "push.subscribe")]
+    pub push_subscribe: MethodDef<PushSubscribeParams, Empty>,
+    #[ts(rename = "push.unsubscribe")]
+    pub push_unsubscribe: MethodDef<PushUnsubscribeParams, Empty>,
+    #[ts(rename = "push.test")]
+    pub push_test: MethodDef<Empty, Empty>,
 }
 
 #[cfg(test)]
