@@ -1,0 +1,561 @@
+import { Hono } from "hono";
+import type { Context } from "hono";
+import { createAuth } from "./auth.js";
+import { buildJwks, signAccessPass } from "./crypto/access-pass.js";
+import { getVapidPublicKeyBase64Url } from "./crypto/vapid.js";
+import {
+  authenticateComputer,
+  deleteComputer,
+  deleteDevice,
+  deletePushSubscription,
+  findDeviceCodeByUserCodeReadOnly,
+  getAccountPlan,
+  getAccountUsage,
+  getComputerForUser,
+  getDeviceForUser,
+  listComputers,
+  listDevices,
+  registerComputer,
+  registerDevice,
+  renameComputer,
+  touchComputerLastSeen,
+  upsertPushSubscription,
+} from "./db/repository.js";
+import type { ComputerRecord } from "./db/repository.js";
+import type { Env } from "./env.js";
+import { getIssuer } from "./env.js";
+import { ConnectError, errorResponse } from "./errors.js";
+import { renderDeviceApprovalPage } from "./pages/device.js";
+import { sendPushNotification } from "./push/relay.js";
+import type { PushFetch } from "./push/relay.js";
+
+export interface AppOptions {
+  pushFetch?: PushFetch;
+}
+
+interface AuthenticatedUser {
+  id: string;
+  email: string;
+  name: string;
+}
+
+function extractBearerToken(request: Request): string | null {
+  const header = request.headers.get("authorization");
+  if (!header) return null;
+  if (header.slice(0, 7).toLowerCase() !== "bearer ") return null;
+  const token = header.slice(7).trim();
+  return token.length > 0 ? token : null;
+}
+
+async function requireUserSession(
+  c: Context<{ Bindings: Env }>,
+): Promise<AuthenticatedUser> {
+  const auth = createAuth(c.env);
+  const session = await auth.api.getSession({
+    headers: c.req.raw.headers,
+  });
+  if (!session?.user) {
+    throw new ConnectError(401, "unauthenticated", "Valid account session required");
+  }
+  return {
+    id: session.user.id,
+    email: session.user.email,
+    name: session.user.name,
+  };
+}
+
+async function requireComputerAuth(
+  c: Context<{ Bindings: Env }>,
+): Promise<ComputerRecord> {
+  const token = extractBearerToken(c.req.raw);
+  if (!token) {
+    throw new ConnectError(401, "unauthenticated", "Computer bearer credential required");
+  }
+  const computer = await authenticateComputer(c.env.DB, token);
+  if (!computer) {
+    throw new ConnectError(401, "unauthenticated", "Invalid computer credential");
+  }
+  return computer;
+}
+
+async function parseJsonBody(c: Context): Promise<Record<string, unknown>> {
+  let body: unknown;
+  try {
+    body = await c.req.json();
+  } catch {
+    throw new ConnectError(400, "invalid_json", "Request body must be valid JSON");
+  }
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    throw new ConnectError(400, "invalid_json", "Request body must be a JSON object");
+  }
+  return body as Record<string, unknown>;
+}
+
+function requireSameOrigin(c: Context<{ Bindings: Env }>): string {
+  const expectedOrigin = new URL(getIssuer(c.env)).origin;
+  const origin = c.req.header("origin");
+  if (!origin || origin !== expectedOrigin) {
+    throw new ConnectError(
+      403,
+      "invalid_origin",
+      "Request Origin must match the Connect service origin",
+    );
+  }
+  const secFetchSite = c.req.header("sec-fetch-site");
+  if (secFetchSite && secFetchSite !== "same-origin") {
+    throw new ConnectError(
+      403,
+      "invalid_origin",
+      "Cross-site requests are not allowed for device authorization",
+    );
+  }
+  return expectedOrigin;
+}
+
+function forwardSessionHeaders(req: Request): Headers {
+  const headers = new Headers();
+  const cookie = req.headers.get("cookie");
+  if (cookie) headers.set("cookie", cookie);
+  const authorization = req.headers.get("authorization");
+  if (authorization) headers.set("authorization", authorization);
+  return headers;
+}
+
+function parseStoredTimestampMs(raw: string | number): number {
+  if (typeof raw === "number") return raw;
+  if (/^\d+$/.test(raw)) return Number(raw);
+  return Date.parse(raw);
+}
+
+async function handleDeviceDecision(
+  c: Context<{ Bindings: Env }>,
+  action: "approve" | "deny",
+): Promise<Response> {
+  const expectedOrigin = requireSameOrigin(c);
+  await requireUserSession(c);
+  const body = await parseJsonBody(c);
+  const userCode = body["userCode"];
+  if (typeof userCode !== "string" || userCode.trim().length === 0) {
+    throw new ConnectError(400, "invalid_request", "userCode is required");
+  }
+  const trimmedCode = userCode.trim();
+
+  const auth = createAuth(c.env);
+  const issuer = getIssuer(c.env);
+
+  // Claim the pending device code only inside this CSRF-protected, authenticated POST handler.
+  const claimRes = await auth.handler(
+    new Request(
+      `${issuer}/api/auth/device?user_code=${encodeURIComponent(trimmedCode)}`,
+      {
+        method: "GET",
+        headers: forwardSessionHeaders(c.req.raw),
+      },
+    ),
+  );
+  if (!claimRes.ok) {
+    return claimRes;
+  }
+
+  const actionHeaders = forwardSessionHeaders(c.req.raw);
+  actionHeaders.set("content-type", "application/json");
+  actionHeaders.set("origin", expectedOrigin);
+
+  return auth.handler(
+    new Request(`${issuer}/api/auth/device/${action}`, {
+      method: "POST",
+      headers: actionHeaders,
+      body: JSON.stringify({ userCode: trimmedCode }),
+    }),
+  );
+}
+
+export function createApp(options: AppOptions = {}) {
+  const app = new Hono<{ Bindings: Env }>();
+
+  app.onError((err, _c) => {
+    if (err instanceof ConnectError) {
+      return errorResponse(err);
+    }
+    return errorResponse(new ConnectError(500, "internal_error", "Internal server error"));
+  });
+
+  // --- Health & discovery ---
+
+  app.get("/health", (c) => {
+    return c.json({ ok: true, service: "zerohead-connect" });
+  });
+
+  app.get("/.well-known/jwks.json", (c) => {
+    const jwks = buildJwks(
+      c.env.ACCESS_PASS_PRIVATE_KEY_JWK,
+      c.env.ACCESS_PASS_EXTRA_PUBLIC_JWKS,
+    );
+    return c.json(jwks, 200, {
+      "Cache-Control": "public, max-age=300",
+    });
+  });
+
+  app.get("/v1/push/vapid-public-key", (c) => {
+    const publicKey = getVapidPublicKeyBase64Url(c.env.VAPID_PRIVATE_KEY_JWK);
+    return c.json({ vapid_public_key: publicKey }, 200, {
+      "Cache-Control": "public, max-age=300",
+    });
+  });
+
+  // --- Minimal browser approval page for RFC 8628 device-code flow ---
+
+  app.get("/device", (c) => {
+    const userCode = c.req.query("user_code") ?? "";
+    return c.html(renderDeviceApprovalPage(userCode), 200, {
+      "Cache-Control": "no-store",
+    });
+  });
+
+  // --- Device-code CSRF protection & read-only/POST handlers ---
+  // Block Better Auth's GET /api/auth/device route which claims a pending code
+  // on GET (without CSRF origin protection). Claiming happens exclusively inside
+  // the same-origin, session-checked POST /approve and /deny handlers below.
+
+  const rejectDirectDeviceEndpoint = () =>
+    errorResponse(
+      new ConnectError(
+        405,
+        "method_not_allowed",
+        "Direct access to /api/auth/device is disabled; use same-origin POST /api/auth/device/verify, /approve, or /deny",
+      ),
+    );
+
+  app.all("/api/auth/device", rejectDirectDeviceEndpoint);
+  app.all("/api/auth/device/", rejectDirectDeviceEndpoint);
+
+  app.post("/api/auth/device/verify", async (c) => {
+    requireSameOrigin(c);
+    const user = await requireUserSession(c);
+    const body = await parseJsonBody(c);
+    const userCode = body["userCode"];
+    if (typeof userCode !== "string" || userCode.trim().length === 0) {
+      throw new ConnectError(400, "invalid_request", "userCode is required");
+    }
+
+    const row = await findDeviceCodeByUserCodeReadOnly(c.env.DB, userCode.trim());
+    if (!row) {
+      return c.json(
+        { error: "invalid_request", error_description: "Invalid user code" },
+        400,
+        { "Cache-Control": "no-store" },
+      );
+    }
+    if (parseStoredTimestampMs(row.expiresAt) < Date.now()) {
+      return c.json(
+        { error: "expired_token", error_description: "Device code has expired" },
+        400,
+        { "Cache-Control": "no-store" },
+      );
+    }
+    if (row.userId !== null && row.userId !== user.id) {
+      return c.json(
+        {
+          error: "access_denied",
+          error_description: "You are not authorized to inspect this device code",
+        },
+        403,
+        { "Cache-Control": "no-store" },
+      );
+    }
+
+    return c.json(
+      {
+        user_code: row.userCode,
+        status: row.status,
+        client_id: row.clientId,
+        scope: row.scope,
+      },
+      200,
+      { "Cache-Control": "no-store" },
+    );
+  });
+
+  app.post("/api/auth/device/approve", (c) => handleDeviceDecision(c, "approve"));
+  app.post("/api/auth/device/deny", (c) => handleDeviceDecision(c, "deny"));
+
+  // --- Better Auth routes ---
+
+  app.all("/api/auth/*", (c) => {
+    const normalizedPath = new URL(c.req.url).pathname.replace(/\/+$/, "");
+    if (normalizedPath === "/api/auth/device") {
+      return rejectDirectDeviceEndpoint();
+    }
+    const auth = createAuth(c.env);
+    return auth.handler(c.req.raw);
+  });
+
+  // --- Account & plan info ---
+
+  app.get("/v1/me", async (c) => {
+    const user = await requireUserSession(c);
+    const [plan, usage] = await Promise.all([
+      getAccountPlan(c.env.DB, user.id),
+      getAccountUsage(c.env.DB, user.id),
+    ]);
+    return c.json({ user, plan, usage });
+  });
+
+  // --- Computers (linking, listing, renaming, unlinking) ---
+
+  app.post("/v1/computers", async (c) => {
+    const user = await requireUserSession(c);
+    const body = await parseJsonBody(c);
+    const { computer, credential } = await registerComputer(c.env.DB, {
+      userId: user.id,
+      name: body["name"],
+      publicKey: body["public_key"],
+    });
+    return c.json({ computer, credential }, 201);
+  });
+
+  app.get("/v1/computers", async (c) => {
+    const user = await requireUserSession(c);
+    const computers = await listComputers(c.env.DB, user.id);
+    const enriched = await Promise.all(
+      computers.map(async (comp) => {
+        const stub = c.env.COMPUTER_RELAY.getByName(comp.id);
+        const online = await stub.isComputerOnline();
+        return { ...comp, online };
+      }),
+    );
+    return c.json({ computers: enriched });
+  });
+
+  app.get("/v1/computers/me", async (c) => {
+    const computer = await requireComputerAuth(c);
+    return c.json({ computer });
+  });
+
+  app.get("/v1/computers/:computerId/status", async (c) => {
+    const user = await requireUserSession(c);
+    const computerId = c.req.param("computerId");
+    const computer = await getComputerForUser(c.env.DB, user.id, computerId);
+    if (!computer) {
+      throw new ConnectError(404, "computer_not_found", "Computer not found");
+    }
+    const stub = c.env.COMPUTER_RELAY.getByName(computer.id);
+    const status = await stub.getStatus();
+    return c.json({
+      computer_id: computer.id,
+      online: status.online,
+      device_connections: status.device_connections,
+    });
+  });
+
+  app.patch("/v1/computers/:computerId", async (c) => {
+    const user = await requireUserSession(c);
+    const computerId = c.req.param("computerId");
+    const body = await parseJsonBody(c);
+    const computer = await renameComputer(c.env.DB, user.id, computerId, body["name"]);
+    return c.json({ computer });
+  });
+
+  app.delete("/v1/computers/:computerId", async (c) => {
+    const user = await requireUserSession(c);
+    const computerId = c.req.param("computerId");
+    const deleted = await deleteComputer(c.env.DB, user.id, computerId);
+    if (!deleted) {
+      throw new ConnectError(404, "computer_not_found", "Computer not found");
+    }
+    const stub = c.env.COMPUTER_RELAY.getByName(computerId);
+    await stub.unlink();
+    return c.json({ unlinked: true, computer_id: computerId });
+  });
+
+  // --- Access passes ---
+
+  app.post("/v1/computers/:computerId/access-pass", async (c) => {
+    const user = await requireUserSession(c);
+    const computerId = c.req.param("computerId");
+    const body = await parseJsonBody(c);
+    const deviceId = body["device_id"];
+
+    if (typeof deviceId !== "string" || deviceId.trim().length === 0) {
+      throw new ConnectError(400, "invalid_request", "device_id is required");
+    }
+
+    const [computer, device] = await Promise.all([
+      getComputerForUser(c.env.DB, user.id, computerId),
+      getDeviceForUser(c.env.DB, user.id, deviceId),
+    ]);
+
+    if (!computer) {
+      throw new ConnectError(404, "computer_not_found", "Computer not found");
+    }
+    if (!device) {
+      throw new ConnectError(404, "device_not_found", "Device not found");
+    }
+
+    const signed = await signAccessPass({
+      privateKeyJwkJson: c.env.ACCESS_PASS_PRIVATE_KEY_JWK,
+      issuer: getIssuer(c.env),
+      computerId: computer.id,
+      userId: user.id,
+      deviceId: device.id,
+      devicePubHash: device.public_key_hash,
+    });
+
+    return c.json(
+      {
+        token: signed.token,
+        expires_at: signed.expiresAt,
+        computer_id: computer.id,
+        computer_public_key: computer.public_key,
+        device_id: device.id,
+      },
+      200,
+      { "Cache-Control": "no-store" },
+    );
+  });
+
+  // --- Devices ---
+
+  app.post("/v1/devices", async (c) => {
+    const user = await requireUserSession(c);
+    const body = await parseJsonBody(c);
+    const device = await registerDevice(c.env.DB, {
+      userId: user.id,
+      name: body["name"],
+      publicKey: body["public_key"],
+    });
+    return c.json({ device }, 201);
+  });
+
+  app.get("/v1/devices", async (c) => {
+    const user = await requireUserSession(c);
+    const devices = await listDevices(c.env.DB, user.id);
+    return c.json({ devices });
+  });
+
+  app.delete("/v1/devices/:deviceId", async (c) => {
+    const user = await requireUserSession(c);
+    const deviceId = c.req.param("deviceId");
+    const deleted = await deleteDevice(c.env.DB, user.id, deviceId);
+    if (!deleted) {
+      throw new ConnectError(404, "device_not_found", "Device not found");
+    }
+
+    // Disconnect any live relay sockets belonging to the removed device.
+    const computers = await listComputers(c.env.DB, user.id);
+    await Promise.all(
+      computers.map((comp) =>
+        c.env.COMPUTER_RELAY.getByName(comp.id).disconnectDevice(deviceId),
+      ),
+    );
+
+    return c.json({ removed: true, device_id: deviceId });
+  });
+
+  // --- Push subscriptions & relay ---
+
+  app.put("/v1/devices/:deviceId/push-subscription", async (c) => {
+    const user = await requireUserSession(c);
+    const deviceId = c.req.param("deviceId");
+    const body = await parseJsonBody(c);
+    const subscription = await upsertPushSubscription(c.env.DB, {
+      userId: user.id,
+      deviceId,
+      endpoint: body["endpoint"],
+      extraAllowedHosts: c.env.PUSH_ALLOWED_EXTRA_HOSTS,
+      allowLoopback: c.env.PUSH_ALLOW_LOOPBACK === "1" || c.env.PUSH_ALLOW_LOOPBACK === "true",
+    });
+    return c.json({
+      device_id: subscription.device_id,
+      endpoint: subscription.endpoint,
+      updated_at: subscription.updated_at,
+    });
+  });
+
+  app.delete("/v1/devices/:deviceId/push-subscription", async (c) => {
+    const user = await requireUserSession(c);
+    const deviceId = c.req.param("deviceId");
+    const deleted = await deletePushSubscription(c.env.DB, user.id, deviceId);
+    if (!deleted) {
+      throw new ConnectError(
+        404,
+        "push_subscription_not_found",
+        "Push subscription not found",
+      );
+    }
+    return c.json({ removed: true, device_id: deviceId });
+  });
+
+  app.post("/v1/push/send", async (c) => {
+    const computer = await requireComputerAuth(c);
+    const body = await parseJsonBody(c);
+    const result = await sendPushNotification({
+      env: c.env,
+      userId: computer.user_id,
+      deviceId: body["device_id"],
+      ciphertext: body["ciphertext"],
+      ttl: body["ttl"],
+      urgency: body["urgency"],
+      pushFetch: options.pushFetch,
+    });
+    return c.json(result);
+  });
+
+  // --- WebSocket Relay ---
+
+  app.get("/v1/relay/computer", async (c) => {
+    if (c.req.header("upgrade")?.toLowerCase() !== "websocket") {
+      throw new ConnectError(426, "upgrade_required", "WebSocket upgrade required");
+    }
+    const computer = await requireComputerAuth(c);
+    await touchComputerLastSeen(c.env.DB, computer.id);
+
+    const stub = c.env.COMPUTER_RELAY.getByName(computer.id);
+    const headers = new Headers(c.req.raw.headers);
+    headers.set("x-relay-role", "computer");
+    headers.set("x-relay-computer-id", computer.id);
+    headers.delete("x-relay-device-id");
+
+    return stub.fetch(new Request(c.req.url, { headers }));
+  });
+
+  app.get("/v1/relay/device/:computerId", async (c) => {
+    if (c.req.header("upgrade")?.toLowerCase() !== "websocket") {
+      throw new ConnectError(426, "upgrade_required", "WebSocket upgrade required");
+    }
+    const user = await requireUserSession(c);
+    const computerId = c.req.param("computerId");
+    const deviceId =
+      c.req.query("device_id") ?? c.req.header("x-zerohead-device-id") ?? "";
+
+    if (!deviceId) {
+      throw new ConnectError(
+        400,
+        "invalid_request",
+        "device_id query parameter or X-Zerohead-Device-Id header is required",
+      );
+    }
+
+    const [computer, device] = await Promise.all([
+      getComputerForUser(c.env.DB, user.id, computerId),
+      getDeviceForUser(c.env.DB, user.id, deviceId),
+    ]);
+
+    if (!computer) {
+      throw new ConnectError(404, "computer_not_found", "Computer not found");
+    }
+    if (!device) {
+      throw new ConnectError(403, "device_not_registered", "Device is not registered to this account");
+    }
+
+    const stub = c.env.COMPUTER_RELAY.getByName(computer.id);
+    const headers = new Headers(c.req.raw.headers);
+    headers.set("x-relay-role", "device");
+    headers.set("x-relay-computer-id", computer.id);
+    headers.set("x-relay-device-id", device.id);
+
+    return stub.fetch(new Request(c.req.url, { headers }));
+  });
+
+  return app;
+}
