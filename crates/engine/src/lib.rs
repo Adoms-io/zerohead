@@ -3,6 +3,7 @@
 //! Everything here is synchronous and meant for blocking threads, except [`Engine::tick`],
 //! [`Engine::start`] and [`Engine::shutdown`].
 
+pub mod agent_config;
 mod approvals;
 mod budgets;
 pub mod memory;
@@ -181,7 +182,8 @@ impl Engine {
         // An error only means nobody is subscribed.
         let _ = self.inner.events.send(Published {
             company_id: company_id.clone(),
-            event,
+            // Whatever is published reaches clients, so an agent's secrets are hidden here.
+            event: agent_config::mask_event(event),
         });
     }
 

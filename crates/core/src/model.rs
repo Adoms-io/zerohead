@@ -213,7 +213,8 @@ pub struct Agent {
     pub title: String,
     pub reports_to: Option<AgentId>,
     pub adapter: AdapterKind,
-    /// Adapter-specific settings, such as a `command` override.
+    /// Adapter-specific settings, such as a `command` override. Every value under `env` and
+    /// `headers` is secret: a client is only shown `{"set": true}` in its place (design section 5).
     pub adapter_config: serde_json::Value,
     pub status: AgentStatus,
     pub trust: AgentTrust,

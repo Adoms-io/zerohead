@@ -287,7 +287,7 @@ for (const vp of VIEWPORTS) {
       await page.getByLabel("Name").fill("Ada");
       await page.getByLabel("Title").fill("Staff Engineer");
       await page.getByLabel("Adapter").selectOption("claude_code");
-      await page.getByLabel("Command override").fill(FAKE_AGENT_BIN);
+      await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
       await page.getByLabel("Instructions").fill("Ship clean, well-tested changes.");
       await page.getByRole("button", { name: "Create agent" }).click();
       await expect(page.getByRole("link", { name: /Ada/ })).toBeVisible();
@@ -807,7 +807,7 @@ for (const vp of VIEWPORTS) {
       await page.getByLabel("Name").fill("Ada");
       await page.getByLabel("Title").fill("Staff Engineer");
       await page.getByLabel("Adapter").selectOption("claude_code");
-      await page.getByLabel("Command override").fill(FAKE_AGENT_BIN);
+      await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
       await page.getByLabel("Memory trust").selectOption("trusted");
       await page.getByRole("button", { name: "Create agent" }).click();
       await expect(page.getByRole("link", { name: /Ada/ })).toBeVisible();
@@ -902,7 +902,7 @@ for (const vp of VIEWPORTS) {
       await page.getByLabel("Name").fill("Junior");
       await page.getByLabel("Title").fill("Apprentice");
       await page.getByLabel("Adapter").selectOption("claude_code");
-      await page.getByLabel("Command override").fill(FAKE_AGENT_BIN);
+      await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
       await page.getByLabel("Memory trust").selectOption("low");
       await page.getByRole("button", { name: "Create agent" }).click();
       await expect(page.getByRole("link", { name: /Junior/ })).toBeVisible();

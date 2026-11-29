@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import type {
   AdapterKind,
@@ -12,12 +12,113 @@ import type {
 } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
 import {
-  ADAPTER_KINDS,
   ADAPTER_LABELS,
   getAdapterConfigRecord,
   getAgentSubtreeIds,
 } from "../lib/format";
+import {
+  AVAILABLE_KINDS,
+  rowsFromConfig,
+  rowsToConfig,
+  specFor,
+  type SecretRow,
+  type SettingField,
+} from "../lib/agentSettings";
+import { UnavailableSettings } from "./agent/AgentSettingsView";
+import { SecretListEditor } from "./agent/SecretListEditor";
+import { ConfirmDialog } from "./memory/ConfirmDialog";
+import { useUnsavedGuard } from "./UnsavedGuard";
 import { Button, Field, InlineAlert, Input, Select, Textarea } from "./ui";
+
+/** What the owner has typed for each setting of the chosen kind, by key. */
+type Values = Record<string, string | boolean>;
+
+function valuesFromConfig(kind: AdapterKind, config: Record<string, unknown>): Values {
+  const values: Values = {};
+  for (const field of specFor(kind)?.fields ?? []) {
+    const stored = config[field.key];
+    if (field.input === "checkbox") {
+      values[field.key] = typeof stored === "boolean" ? stored : field.defaultValue;
+    } else if (typeof stored === "string" || typeof stored === "number") {
+      values[field.key] = String(stored);
+    }
+  }
+  return values;
+}
+
+function fieldValue(values: Values, field: SettingField): string | boolean {
+  const value = values[field.key];
+  if (field.input === "checkbox") return typeof value === "boolean" ? value : field.defaultValue;
+  return typeof value === "string" ? value : "";
+}
+
+function SettingInput({
+  field,
+  value,
+  onChange,
+  disabled,
+}: {
+  field: SettingField;
+  value: string | boolean;
+  onChange: (value: string | boolean) => void;
+  disabled: boolean;
+}) {
+  const id = `agent-setting-${field.key}`;
+  if (field.input === "checkbox") {
+    return (
+      <div className="space-y-1">
+        <label
+          htmlFor={id}
+          className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm font-medium text-[var(--text)]"
+        >
+          <input
+            id={id}
+            type="checkbox"
+            className="h-4 w-4 shrink-0"
+            checked={value === true}
+            onChange={(e) => onChange(e.target.checked)}
+            disabled={disabled}
+          />
+          <span>{field.label}</span>
+        </label>
+        <p className="-mt-2 pl-[26px] text-xs text-[var(--text-muted)]">{field.hint}</p>
+      </div>
+    );
+  }
+  return (
+    <Field label={field.label} htmlFor={id} hint={field.hint}>
+      {field.input === "select" ? (
+        <Select
+          id={id}
+          value={String(value)}
+          onChange={(e) => onChange(e.target.value)}
+          disabled={disabled}
+        >
+          <option value="">{field.defaultLabel}</option>
+          {field.options.map((option) => (
+            <option key={option} value={option}>
+              {option}
+            </option>
+          ))}
+        </Select>
+      ) : (
+        <Input
+          id={id}
+          type={field.input === "number" ? "number" : "text"}
+          min={field.input === "number" ? 1 : undefined}
+          step={field.input === "number" ? 1 : undefined}
+          placeholder={field.placeholder}
+          className={"mono" in field && field.mono ? "font-mono" : ""}
+          autoComplete="off"
+          spellCheck={false}
+          value={String(value)}
+          onChange={(e) => onChange(e.target.value)}
+          disabled={disabled}
+        />
+      )}
+    </Field>
+  );
+}
 
 export interface AgentFormProps {
   companyId: CompanyId;
@@ -27,6 +128,17 @@ export interface AgentFormProps {
   onCreate?: (params: AgentsCreateParams) => Promise<void> | void;
   onUpdate?: (params: AgentsUpdateParams) => Promise<void> | void;
   onCancel?: () => void;
+  /** Loads the agent again from the server, for when its settings changed on another device. */
+  onReload?: () => Promise<Agent | undefined | void> | Agent | undefined | void;
+}
+
+/** What the settings of the form amount to, to tell whether they were changed. */
+function settingsSignature(kind: AdapterKind, values: Values, rows: SecretRow[]): string {
+  return JSON.stringify([
+    kind,
+    values,
+    rows.map((row) => [row.name, row.saved, row.replacing, row.value]),
+  ]);
 }
 
 export function AgentForm({
@@ -37,8 +149,10 @@ export function AgentForm({
   onCreate,
   onUpdate,
   onCancel,
+  onReload,
 }: AgentFormProps) {
   const existingConfig = getAdapterConfigRecord(agent?.adapter_config);
+  const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
 
   const [name, setName] = useState(agent?.name ?? "");
   const [title, setTitle] = useState(agent?.title ?? "");
@@ -46,12 +160,22 @@ export function AgentForm({
   const [adapter, setAdapter] = useState<AdapterKind>(
     agent?.adapter ?? "claude_code",
   );
-  const [model, setModel] = useState<string>(
-    typeof existingConfig.model === "string" ? existingConfig.model : "",
+  const [values, setValues] = useState<Values>(() =>
+    valuesFromConfig(agent?.adapter ?? "claude_code", existingConfig),
   );
-  const [command, setCommand] = useState<string>(
-    typeof existingConfig.command === "string" ? existingConfig.command : "",
+  const [rows, setRows] = useState<SecretRow[]>(() =>
+    agent && specFor(agent.adapter)
+      ? rowsFromConfig(existingConfig, specFor(agent.adapter)!.list.key)
+      : [],
   );
+  const [pendingKind, setPendingKind] = useState<AdapterKind | null>(null);
+  // What the settings were when they were last loaded from the server.
+  const [baseKind, setBaseKind] = useState<AdapterKind | undefined>(agent?.adapter);
+  const [baseConfig, setBaseConfig] = useState(existingConfig);
+  const [settingsBaseline, setSettingsBaseline] = useState(() =>
+    settingsSignature(adapter, values, rows),
+  );
+  const [stale, setStale] = useState(false);
   const [instructions, setInstructions] = useState(agent?.instructions ?? "");
   const [heartbeatSeconds, setHeartbeatSeconds] = useState<string>(
     agent?.heartbeat_interval_s != null ? String(agent.heartbeat_interval_s) : "",
@@ -60,11 +184,109 @@ export function AgentForm({
   const [trust, setTrust] = useState<AgentTrust>(agent?.trust ?? "trusted");
   const [error, setError] = useState<string | null>(null);
 
+  const spec = specFor(adapter);
+  /** An agent of a kind that has no adapter yet: shown as it is, settings left alone. */
+  const unavailable = !spec;
+  const originalKind = baseKind;
+
   const bossOptions = useMemo(() => {
     if (!agent) return agents;
     const forbidden = getAgentSubtreeIds(agents, agent.id);
     return agents.filter((other) => !forbidden.has(other.id));
   }, [agents, agent]);
+
+  // Unsaved changes: everything except the row ids, compared with how the form started.
+  const settingsChanged = settingsSignature(adapter, values, rows) !== settingsBaseline;
+  const fieldsSignature = JSON.stringify([
+    name, title, reportsTo, instructions, heartbeatSeconds, status, trust,
+  ]);
+  const [fieldsBaseline] = useState(fieldsSignature);
+  const dirty = fieldsSignature !== fieldsBaseline || settingsChanged;
+  const signature = fieldsSignature + settingsSignature(adapter, values, rows);
+  // A message about what was typed goes away when the form changes.
+  useEffect(() => setError(null), [signature]);
+  useEffect(() => {
+    setUnsavedGuard(dirty);
+    return () => setUnsavedGuard(false);
+  }, [dirty, setUnsavedGuard]);
+
+  function chooseKind(kind: AdapterKind) {
+    if (kind === adapter) return;
+    if (!agent) {
+      // A new agent has nothing saved to lose. Settings that exist in both kinds stay; the
+      // list is names of variables for one kind and of headers for the other, so it is cleared
+      // when it changes meaning.
+      if (specFor(kind)?.list.key !== spec?.list.key) setRows([]);
+      setAdapter(kind);
+      return;
+    }
+    if (kind === originalKind) {
+      // Back to what was saved: restore it without asking.
+      setAdapter(kind);
+      setValues(valuesFromConfig(kind, baseConfig));
+      setRows(specFor(kind) ? rowsFromConfig(baseConfig, specFor(kind)!.list.key) : []);
+      return;
+    }
+    setPendingKind(kind);
+  }
+
+  function confirmKind() {
+    if (!pendingKind) return;
+    // Settings do not carry over to another adapter.
+    setAdapter(pendingKind);
+    setValues(valuesFromConfig(pendingKind, {}));
+    setRows([]);
+    setPendingKind(null);
+  }
+
+  /** The settings of another device replace the ones in the form; the other fields stay. */
+  async function reloadSettings() {
+    const fresh = (await onReload?.()) ?? agent;
+    if (!fresh) return;
+    const config = getAdapterConfigRecord(fresh.adapter_config);
+    const nextValues = valuesFromConfig(fresh.adapter, config);
+    const nextRows = specFor(fresh.adapter)
+      ? rowsFromConfig(config, specFor(fresh.adapter)!.list.key)
+      : [];
+    setBaseKind(fresh.adapter);
+    setBaseConfig(config);
+    setAdapter(fresh.adapter);
+    setValues(nextValues);
+    setRows(nextRows);
+    setSettingsBaseline(settingsSignature(fresh.adapter, nextValues, nextRows));
+    setStale(false);
+    setError(null);
+  }
+
+  function buildConfig(): Record<string, JsonValue> | string {
+    const config: Record<string, JsonValue> = {};
+    if (!spec) return config;
+    for (const field of spec.fields) {
+      const value = fieldValue(values, field);
+      if (field.input === "checkbox") {
+        if (value !== field.defaultValue) config[field.key] = value === true;
+        continue;
+      }
+      const text = String(value).trim();
+      if (text === "") {
+        if ("required" in field && field.required) return `${field.label} is required.`;
+        continue;
+      }
+      if (field.input === "number") {
+        const parsed = Number(text);
+        if (!Number.isInteger(parsed) || parsed <= 0) {
+          return `${field.label} must be a positive whole number.`;
+        }
+        config[field.key] = parsed;
+      } else {
+        config[field.key] = text;
+      }
+    }
+    const list = rowsToConfig(rows, spec.list);
+    if (!list.ok) return list.error;
+    if (Object.keys(list.value).length > 0) config[spec.list.key] = list.value;
+    return config;
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -89,15 +311,18 @@ export function AgentForm({
       parsedHeartbeat = parsed;
     }
 
-    // Preserve any extra keys in existing adapter_config while updating model/command
-    const nextConfig: Record<string, JsonValue> = {};
-    for (const [k, v] of Object.entries(existingConfig)) {
-      if (k !== "model" && k !== "command") {
-        nextConfig[k] = v as JsonValue;
+    // A save that does not touch the settings does not send them, so a rename from a form that
+    // is out of date cannot undo what another device changed.
+    const sendSettings = !agent || (!unavailable && settingsChanged);
+    let nextConfig: Record<string, JsonValue> = {};
+    if (sendSettings) {
+      const built = buildConfig();
+      if (typeof built === "string") {
+        setError(built);
+        return;
       }
+      nextConfig = built;
     }
-    if (model.trim()) nextConfig.model = model.trim();
-    if (command.trim()) nextConfig.command = command.trim();
 
     setError(null);
     try {
@@ -108,8 +333,7 @@ export function AgentForm({
           name: trimmedName,
           title: trimmedTitle,
           reports_to: reportsTo || null,
-          adapter,
-          adapter_config: nextConfig,
+          ...(sendSettings ? { adapter, adapter_config: nextConfig } : {}),
           status,
           trust,
           heartbeat_interval_s: parsedHeartbeat,
@@ -131,7 +355,10 @@ export function AgentForm({
         });
       }
     } catch (err) {
-      setError(formatErrorMessage(err, "Could not save agent."));
+      // Everything typed stays in the form.
+      const message = formatErrorMessage(err, "Could not save agent.");
+      if (message.includes("no saved value to keep")) setStale(true);
+      else setError(message);
     }
   }
 
@@ -160,69 +387,90 @@ export function AgentForm({
         </Field>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <Field label="Reports to" htmlFor="agent-reports-to">
-          <Select
-            id="agent-reports-to"
-            value={reportsTo}
-            onChange={(e) => setReportsTo(e.target.value)}
-            disabled={submitting}
-          >
-            <option value="">Top of org (no manager)</option>
-            {bossOptions.map((boss) => (
-              <option key={boss.id} value={boss.id}>
-                {boss.name} — {boss.title}
-              </option>
-            ))}
-          </Select>
-        </Field>
+      <Field label="Reports to" htmlFor="agent-reports-to">
+        <Select
+          id="agent-reports-to"
+          value={reportsTo}
+          onChange={(e) => setReportsTo(e.target.value)}
+          disabled={submitting}
+        >
+          <option value="">Top of org (no manager)</option>
+          {bossOptions.map((boss) => (
+            <option key={boss.id} value={boss.id}>
+              {boss.name} — {boss.title}
+            </option>
+          ))}
+        </Select>
+      </Field>
 
-        <Field label="Adapter" htmlFor="agent-adapter">
+      <section
+        className="space-y-4 rounded-xl border border-[var(--border)] p-3.5"
+      >
+        <Field
+          label="Adapter"
+          htmlFor="agent-adapter"
+          hint={spec?.summary}
+        >
           <Select
             id="agent-adapter"
             value={adapter}
-            onChange={(e) => setAdapter(e.target.value as AdapterKind)}
+            onChange={(e) => chooseKind(e.target.value as AdapterKind)}
             disabled={submitting}
           >
-            {ADAPTER_KINDS.map((kind) => (
+            {unavailable ? (
+              <option value={adapter} disabled>
+                {ADAPTER_LABELS[adapter]} (not available yet)
+              </option>
+            ) : null}
+            {AVAILABLE_KINDS.map((kind) => (
               <option key={kind} value={kind}>
                 {ADAPTER_LABELS[kind]}
               </option>
             ))}
           </Select>
         </Field>
-      </div>
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <Field
-          label="Model"
-          htmlFor="agent-model"
-          hint="Optional adapter model override."
-        >
-          <Input
-            id="agent-model"
-            placeholder="sonnet"
-            value={model}
-            onChange={(e) => setModel(e.target.value)}
-            disabled={submitting}
-          />
-        </Field>
-
-        <Field
-          label="Command override"
-          htmlFor="agent-command"
-          hint="Optional path or binary name for the adapter."
-        >
-          <Input
-            id="agent-command"
-            placeholder="claude"
-            className="font-mono"
-            value={command}
-            onChange={(e) => setCommand(e.target.value)}
-            disabled={submitting}
-          />
-        </Field>
-      </div>
+        {spec ? (
+          <>
+            {spec.fields.map((field) => (
+              <SettingInput
+                key={`${adapter}-${field.key}`}
+                field={field}
+                value={fieldValue(values, field)}
+                onChange={(value) =>
+                  setValues((current) => ({ ...current, [field.key]: value }))
+                }
+                disabled={submitting}
+              />
+            ))}
+            <SecretListEditor
+              key={spec.list.key}
+              spec={spec.list}
+              rows={rows}
+              onChange={setRows}
+              disabled={submitting}
+            />
+            {spec.notes.length > 0 ? (
+              <div
+                className="space-y-1.5 rounded-lg bg-[var(--surface-subtle)] px-3 py-2.5 text-xs text-[var(--text-secondary)]"
+                data-testid="adapter-notes"
+              >
+                {spec.notes.map((note) => (
+                  <p key={note}>{note}</p>
+                ))}
+              </div>
+            ) : null}
+          </>
+        ) : (
+          <>
+            <InlineAlert tone="warning">
+              {ADAPTER_LABELS[adapter]} is not available yet, so this agent cannot run and its
+              settings cannot be edited here. Choose another adapter to give it settings.
+            </InlineAlert>
+            {adapter === baseKind ? <UnavailableSettings config={baseConfig} /> : null}
+          </>
+        )}
+      </section>
 
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Field
@@ -292,11 +540,31 @@ export function AgentForm({
         />
       </Field>
 
+      {stale ? (
+        <InlineAlert tone="warning">
+          <span className="block">
+            This agent's settings changed on another device, so a value you kept is no longer
+            saved. Load the saved settings again to continue. Everything else you typed stays.
+          </span>
+          <Button
+            size="sm"
+            variant="secondary"
+            className="mt-2"
+            onClick={() => void reloadSettings()}
+          >
+            Load saved settings
+          </Button>
+        </InlineAlert>
+      ) : null}
       {error ? <InlineAlert>{error}</InlineAlert> : null}
 
       <div className="flex justify-end gap-2 pt-2">
         {onCancel ? (
-          <Button variant="ghost" onClick={onCancel} disabled={submitting}>
+          <Button
+            variant="ghost"
+            onClick={() => confirmLeave(onCancel)}
+            disabled={submitting}
+          >
             Cancel
           </Button>
         ) : null}
@@ -308,6 +576,21 @@ export function AgentForm({
               : "Create agent"}
         </Button>
       </div>
+
+      <ConfirmDialog
+        open={pendingKind !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingKind(null);
+        }}
+        title="Change the adapter?"
+        description={`Settings do not carry over to another adapter. Changing ${agent?.name ?? "this agent"} to ${
+          pendingKind ? ADAPTER_LABELS[pendingKind] : ""
+        } clears its command, model, environment and the other settings of ${ADAPTER_LABELS[adapter]}. Nothing changes until you save.`}
+        confirmLabel="Change adapter"
+        cancelLabel="Keep current"
+        confirmVariant="primary"
+        onConfirm={confirmKind}
+      />
     </form>
   );
 }

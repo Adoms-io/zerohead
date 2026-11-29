@@ -8,7 +8,8 @@ import type { JsonValue } from "./serde_json/JsonValue";
 
 export type Agent = { id: AgentId, name: string, title: string, reports_to: AgentId | null, adapter: AdapterKind, 
 /**
- * Adapter-specific settings, such as a `command` override.
+ * Adapter-specific settings, such as a `command` override. Every value under `env` and
+ * `headers` is secret: a client is only shown `{"set": true}` in its place (design section 5).
  */
 adapter_config: JsonValue, status: AgentStatus, trust: AgentTrust, 
 /**

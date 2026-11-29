@@ -21,6 +21,8 @@ import {
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { AgentForm } from "../components/AgentForm";
+import { AgentSettingsView } from "../components/agent/AgentSettingsView";
+import { useUnsavedGuard } from "../components/UnsavedGuard";
 import { AgentStatusBadge, AgentTrustBadge } from "../components/Badges";
 import { HoldNotice } from "../components/governance/HoldNotice";
 import { Sheet } from "../components/Sheet";
@@ -62,6 +64,7 @@ export function AgentDetailPage() {
 
   const pendingApprovalsQuery = useApprovals(activeCompanyId, "pending");
   const updateAgent = useUpdateAgent();
+  const { confirmLeave } = useUnsavedGuard();
   const runAgentNow = useRunAgentNow();
   const createTask = useCreateTask();
 
@@ -124,7 +127,6 @@ export function AgentDetailPage() {
   const directReports = agents.filter((a) => a.reports_to === agent.id);
   const cfg = getAdapterConfigRecord(agent.adapter_config);
   const model = typeof cfg.model === "string" ? cfg.model : null;
-  const command = typeof cfg.command === "string" ? cfg.command : null;
   const assignedTasks = tasksQuery.data ?? [];
   const runs = runsQuery.data ?? [];
 
@@ -272,15 +274,14 @@ export function AgentDetailPage() {
               )}
             </dd>
           </div>
-          {command ? (
-            <div>
-              <dt className="text-xs text-[var(--text-muted)]">Command</dt>
-              <dd className="mt-0.5 break-all font-mono text-xs text-[var(--text-secondary)]">
-                {command}
-              </dd>
-            </div>
-          ) : null}
         </dl>
+
+        <div className="border-t border-[var(--border)] pt-3">
+          <h2 className="mb-1.5 text-xs font-medium text-[var(--text-muted)]">
+            Adapter settings
+          </h2>
+          <AgentSettingsView agent={agent} />
+        </div>
 
         {agent.instructions ? (
           <div className="border-t border-[var(--border)] pt-3">
@@ -332,7 +333,9 @@ export function AgentDetailPage() {
 
       <Sheet
         open={editOpen}
-        onOpenChange={setEditOpen}
+        onOpenChange={(open) =>
+          open ? setEditOpen(true) : confirmLeave(() => setEditOpen(false))
+        }
         title={`Edit ${agent.name}`}
       >
         <AgentForm
@@ -345,6 +348,7 @@ export function AgentDetailPage() {
             setEditOpen(false);
           }}
           onCancel={() => setEditOpen(false)}
+          onReload={async () => (await agentQuery.refetch()).data}
         />
       </Sheet>
 

@@ -98,7 +98,7 @@ export function UnsavedGuardProvider({ children }: { children: ReactNode }) {
           setPendingOpen(false);
         }}
         title="Discard unsaved changes?"
-        description="You have unsaved text in the editor. Leaving now will discard your draft."
+        description="You have unsaved changes. Leaving now will discard them."
         confirmLabel="Discard changes"
         cancelLabel="Keep editing"
         confirmVariant="danger"
