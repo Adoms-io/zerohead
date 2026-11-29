@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rmcp::model::{
@@ -37,7 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{Catalog, catalog};
 use crate::config::{Connector, Limits};
-use crate::secret::{Redactor, clean_line, cut};
+use crate::secret::{Redactor, Shape};
 
 const MAX_DETAIL: usize = 512;
 /// How long closing a session may take before it is dropped instead.
@@ -87,12 +87,43 @@ impl fmt::Display for Failure {
     }
 }
 
+impl StdError for Failure {}
+
 impl Failure {
     fn new(kind: FailureKind, stage: Stage, detail: impl Into<String>) -> Self {
         Self {
             kind,
             stage,
             detail: detail.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_panic_is_reported_in_the_stage_it_happened_in() {
+        let upstream = Upstream::new(Limits::default()).unwrap();
+        for stage in [Stage::Connect, Stage::List, Stage::Call] {
+            let failure = upstream
+                .quietly(|progress| async move {
+                    progress.enter(stage);
+                    panic!("the SDK fell over");
+                    #[allow(unreachable_code)]
+                    Ok(())
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (failure.kind, failure.stage),
+                (FailureKind::Protocol, stage)
+            );
+            assert_eq!(
+                failure.detail,
+                "the connector's client stopped unexpectedly"
+            );
         }
     }
 }
@@ -139,6 +170,32 @@ impl fmt::Debug for Upstream {
     }
 }
 
+/// The stage an operation is in, shared with whoever waits for it.
+#[derive(Clone)]
+struct Progress(Arc<Mutex<Stage>>);
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Stage::Connect)))
+    }
+}
+
+impl Progress {
+    fn enter(&self, stage: Stage) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = stage;
+    }
+
+    fn stage(&self) -> Stage {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
 /// Stops the task when whoever waits for it goes away.
 struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
@@ -172,25 +229,30 @@ impl Upstream {
         })
     }
 
-    /// Runs `work` on the silent runtime and waits for it.
-    async fn quietly<T: Send + 'static>(
-        &self,
-        stage: Stage,
-        work: impl Future<Output = Result<T, Failure>> + Send + 'static,
-    ) -> Result<T, Failure> {
-        let stopped = || {
+    /// Runs `work` on the silent runtime and waits for it. `work` is given a [`Progress`]
+    /// and says which stage it enters, so that a panic inside the SDK is reported in the stage
+    /// it happened in.
+    async fn quietly<T, W>(&self, work: impl FnOnce(Progress) -> W) -> Result<T, Failure>
+    where
+        T: Send + 'static,
+        W: Future<Output = Result<T, Failure>> + Send + 'static,
+    {
+        let progress = Progress::default();
+        let stopped = |progress: &Progress| {
             Failure::new(
                 FailureKind::Protocol,
-                stage,
+                progress.stage(),
                 "the connector's client stopped unexpectedly",
             )
         };
         let Some(runtime) = &self.inner.runtime else {
-            return Err(stopped());
+            return Err(stopped(&progress));
         };
-        let mut task = AbortOnDrop(runtime.spawn(work));
+        let mut task = AbortOnDrop(runtime.spawn(work(progress.clone())));
         // A panic inside the SDK ends here, as a failed call.
-        (&mut task.0).await.unwrap_or_else(|_| Err(stopped()))
+        (&mut task.0)
+            .await
+            .unwrap_or_else(|_| Err(stopped(&progress)))
     }
 
     /// Connects, reads the tool list and closes.
@@ -202,8 +264,10 @@ impl Upstream {
     ) -> Result<Catalog, Failure> {
         let (inner, connector) = (self.inner.clone(), connector.clone());
         let (redactor, cancel) = (redactor.clone(), cancel.clone());
-        self.quietly(Stage::Connect, async move {
-            let (session, catalog) = inner.open(&connector, &redactor, &cancel).await?;
+        self.quietly(|progress| async move {
+            let (session, catalog) = inner
+                .open(&connector, &redactor, &cancel, &progress)
+                .await?;
             session.close().await;
             Ok(catalog)
         })
@@ -224,12 +288,15 @@ impl Upstream {
     ) -> Result<Option<Value>, Failure> {
         let (inner, connector, tool) = (self.inner.clone(), connector.clone(), tool.to_owned());
         let (redactor, cancel) = (redactor.clone(), cancel.clone());
-        self.quietly(Stage::Connect, async move {
-            let (session, catalog) = inner.open(&connector, &redactor, &cancel).await?;
+        self.quietly(|progress| async move {
+            let (session, catalog) = inner
+                .open(&connector, &redactor, &cancel, &progress)
+                .await?;
             if !catalog.tools.iter().any(|listed| listed.name == tool) {
                 session.close().await;
                 return Ok(None);
             }
+            progress.enter(Stage::Call);
             let called = session
                 .call(&tool, arguments, &inner.limits, &redactor, &cancel)
                 .await;
@@ -246,9 +313,12 @@ impl Inner {
         connector: &Connector,
         redactor: &Redactor,
         cancel: &CancellationToken,
+        progress: &Progress,
     ) -> Result<(Session, Catalog), Failure> {
+        progress.enter(Stage::Connect);
         let session =
             Session::connect(&self.http, connector, &self.limits, redactor, cancel).await?;
+        progress.enter(Stage::List);
         match session.list(&self.limits, redactor, cancel).await {
             Ok(raw) => {
                 let catalog = catalog(&connector.config().slug, &raw, &self.limits, redactor);
@@ -452,11 +522,12 @@ fn request_failure(error: &ServiceError, stage: Stage, redactor: &Redactor) -> F
     }
 }
 
-/// A protocol error the server sent in full. Its text is the server's, so it is flattened to
-/// one line, redacted and cut, in that order.
+/// A protocol error the server sent in full. Its text is the server's, so it goes through
+/// the one door for outside text: redacted as sent, flattened to one line, then cut.
 fn said(stage: Stage, message: &str, redactor: &Redactor) -> Failure {
-    let mut text = redactor.text(&clean_line(message));
-    if cut(&mut text, MAX_DETAIL) {
+    let shown = redactor.show(message, Shape::Line, MAX_DETAIL);
+    let mut text = shown.text;
+    if shown.cut {
         text.push('…');
     }
     Failure::new(
@@ -511,13 +582,6 @@ fn transport_failure(error: &(dyn StdError + 'static), stage: Stage) -> Failure 
                     "the connection to the server broke",
                 );
             }
-            Some(HttpError::Sse(_)) if sse_too_large(current) => {
-                return Failure::new(
-                    FailureKind::TooLarge,
-                    stage,
-                    "the server's answer was larger than the limit",
-                );
-            }
             _ => {}
         }
         link = current.source();
@@ -527,13 +591,6 @@ fn transport_failure(error: &(dyn StdError + 'static), stage: Stage) -> Failure 
         stage,
         "the server's answer was not the protocol",
     )
-}
-
-/// Whether a stream error is the SDK's event-size limit. It has no type of its own to match
-/// on, so this reads the SDK's wording. A wrong guess only changes which failure is reported.
-fn sse_too_large(error: &(dyn StdError + 'static)) -> bool {
-    let text = error.to_string().to_ascii_lowercase();
-    text.contains("too large") || text.contains("exceed")
 }
 
 fn unauthorized(stage: Stage) -> Failure {
@@ -560,8 +617,6 @@ fn network(error: &reqwest::Error, stage: Stage) -> Failure {
         "could not connect to the server"
     } else if error.is_timeout() {
         "the server did not answer in time"
-    } else if error.is_redirect() {
-        "the server answered with a redirect, which is not followed"
     } else {
         "the connection to the server broke"
     };

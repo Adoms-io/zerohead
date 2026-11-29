@@ -3,7 +3,9 @@
 //!
 //! The sealed text is what the server stores in a company's database. `context` names where
 //! it is stored (the company and the connector), and a sealed credential only opens with the
-//! same context, so one cannot be copied onto another connector or company.
+//! same context, so one cannot be copied onto another connector or company. The context is a
+//! list of parts, each bound in with its length, so no two different lists mean the same
+//! thing whatever characters an ID has.
 
 use std::fmt;
 use std::io::Write as _;
@@ -31,6 +33,8 @@ pub enum VaultError {
     Malformed,
     #[error("the credential could not be opened: wrong key, wrong place, or damaged")]
     CannotOpen,
+    #[error("the credential could not be sealed")]
+    CannotSeal,
     #[error("the connector key file could not be read or written: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -71,7 +75,7 @@ impl SecretKey {
     /// The file is created private to the current user (mode 0600 on Unix; on Windows it
     /// inherits the folder's permissions) and is never overwritten.
     pub fn load_or_create(path: &Path) -> Result<Self, VaultError> {
-        match std::fs::read_to_string(path) {
+        match read_key_text(path) {
             Ok(text) => return Self::decode(&text),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -85,7 +89,7 @@ impl SecretKey {
             Ok(_) => Ok(key),
             // Someone else created it first: theirs is the key.
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                Self::decode(&std::fs::read_to_string(path)?)
+                Self::decode(&read_key_text(path)?)
             }
             Err(error) => Err(error.error.into()),
         }
@@ -96,6 +100,22 @@ impl SecretKey {
     }
 }
 
+/// The key file's text, wiped from memory when dropped.
+fn read_key_text(path: &Path) -> std::io::Result<Zeroizing<String>> {
+    std::fs::read_to_string(path).map(Zeroizing::new)
+}
+
+/// What a sealed credential is bound to: every part with its length in front, so that
+/// `["a/b", "c"]` and `["a", "b/c"]` are different places.
+fn bind(context: &[&str]) -> Vec<u8> {
+    let mut bound = Vec::new();
+    for part in context {
+        bound.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        bound.extend_from_slice(part.as_bytes());
+    }
+    bound
+}
+
 impl fmt::Debug for SecretKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SecretKey([redacted])")
@@ -103,8 +123,8 @@ impl fmt::Debug for SecretKey {
 }
 
 /// Seals `secret` for storage. `context` says where it will be stored, for example
-/// `"<company id>/<connector id>"`.
-pub fn seal(key: &SecretKey, context: &str, secret: &Secret) -> Result<String, VaultError> {
+/// `&[company_id, connector_id]`.
+pub fn seal(key: &SecretKey, context: &[&str], secret: &Secret) -> Result<String, VaultError> {
     let nonce = XNonce::generate();
     let sealed = key
         .cipher()
@@ -112,17 +132,17 @@ pub fn seal(key: &SecretKey, context: &str, secret: &Secret) -> Result<String, V
             &nonce,
             Payload {
                 msg: secret.expose().as_bytes(),
-                aad: context.as_bytes(),
+                aad: &bind(context),
             },
         )
-        .map_err(|_| VaultError::CannotOpen)?;
+        .map_err(|_| VaultError::CannotSeal)?;
     let mut bytes = nonce.to_vec();
     bytes.extend_from_slice(&sealed);
     Ok(format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)))
 }
 
 /// Opens what [`seal`] produced with the same key and the same `context`.
-pub fn open(key: &SecretKey, context: &str, sealed: &str) -> Result<Secret, VaultError> {
+pub fn open(key: &SecretKey, context: &[&str], sealed: &str) -> Result<Secret, VaultError> {
     let bytes = sealed
         .strip_prefix(PREFIX)
         .and_then(|text| URL_SAFE_NO_PAD.decode(text).ok())
@@ -136,7 +156,7 @@ pub fn open(key: &SecretKey, context: &str, sealed: &str) -> Result<Secret, Vaul
                 &nonce,
                 Payload {
                     msg: sealed,
-                    aad: context.as_bytes(),
+                    aad: &bind(context),
                 },
             )
             .map_err(|_| VaultError::CannotOpen)?,
@@ -154,18 +174,18 @@ mod tests {
     #[test]
     fn a_sealed_credential_opens_with_the_same_key_and_place() {
         let key = SecretKey::generate();
-        let sealed = seal(&key, "company-1/connector-1", &Secret::new(TOKEN)).unwrap();
-        let opened = open(&key, "company-1/connector-1", &sealed).unwrap();
+        let sealed = seal(&key, &["company-1", "connector-1"], &Secret::new(TOKEN)).unwrap();
+        let opened = open(&key, &["company-1", "connector-1"], &sealed).unwrap();
         assert_eq!(opened, Secret::new(TOKEN));
         // Sealing twice gives different text, so equal credentials cannot be spotted.
-        let again = seal(&key, "company-1/connector-1", &Secret::new(TOKEN)).unwrap();
+        let again = seal(&key, &["company-1", "connector-1"], &Secret::new(TOKEN)).unwrap();
         assert_ne!(sealed, again);
     }
 
     #[test]
     fn the_stored_form_does_not_contain_the_credential() {
         let key = SecretKey::generate();
-        let sealed = seal(&key, "c", &Secret::new(TOKEN)).unwrap();
+        let sealed = seal(&key, &["c"], &Secret::new(TOKEN)).unwrap();
         assert!(sealed.starts_with("v1."));
         assert!(!sealed.contains(TOKEN));
         let raw = URL_SAFE_NO_PAD.decode(&sealed[3..]).unwrap();
@@ -179,7 +199,7 @@ mod tests {
     #[test]
     fn a_wrong_key_a_wrong_place_and_damage_all_fail_cleanly() {
         let key = SecretKey::generate();
-        let sealed = seal(&key, "company-1/connector-1", &Secret::new(TOKEN)).unwrap();
+        let sealed = seal(&key, &["company-1", "connector-1"], &Secret::new(TOKEN)).unwrap();
         let fails = |result: Result<Secret, VaultError>| {
             let error = result.unwrap_err();
             assert!(matches!(error, VaultError::CannotOpen), "{error:?}");
@@ -187,19 +207,19 @@ mod tests {
         };
         fails(open(
             &SecretKey::generate(),
-            "company-1/connector-1",
+            &["company-1", "connector-1"],
             &sealed,
         ));
         // Copied onto another connector, or another company.
-        fails(open(&key, "company-1/connector-2", &sealed));
-        fails(open(&key, "company-2/connector-1", &sealed));
+        fails(open(&key, &["company-1", "connector-2"], &sealed));
+        fails(open(&key, &["company-2", "connector-1"], &sealed));
         // One character changed.
         let mut damaged = sealed.clone().into_bytes();
         let last = damaged.len() - 1;
         damaged[last] = if damaged[last] == b'A' { b'B' } else { b'A' };
         fails(open(
             &key,
-            "company-1/connector-1",
+            &["company-1", "connector-1"],
             &String::from_utf8(damaged).unwrap(),
         ));
         for malformed in [
@@ -210,12 +230,31 @@ mod tests {
             "v1.not base64!",
             &sealed[..20],
         ] {
-            let error = open(&key, "company-1/connector-1", malformed).unwrap_err();
+            let error = open(&key, &["company-1", "connector-1"], malformed).unwrap_err();
             assert!(
                 matches!(error, VaultError::Malformed),
                 "{malformed:?}: {error:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_place_is_its_parts_and_not_the_text_they_make_when_joined() {
+        let key = SecretKey::generate();
+        let sealed = seal(&key, &["a/b", "c"], &Secret::new(TOKEN)).unwrap();
+        // The same characters, split differently, are another place.
+        assert!(matches!(
+            open(&key, &["a", "b/c"], &sealed),
+            Err(VaultError::CannotOpen)
+        ));
+        assert!(matches!(
+            open(&key, &["a/b/c"], &sealed),
+            Err(VaultError::CannotOpen)
+        ));
+        assert_eq!(
+            open(&key, &["a/b", "c"], &sealed).unwrap(),
+            Secret::new(TOKEN)
+        );
     }
 
     #[test]
@@ -226,8 +265,8 @@ mod tests {
         let second = SecretKey::load_or_create(&path).unwrap();
         assert_eq!(first.encode(), second.encode());
         // What one seals the other opens, and the file holds the key's text form.
-        let sealed = seal(&first, "c", &Secret::new(TOKEN)).unwrap();
-        assert_eq!(open(&second, "c", &sealed).unwrap(), Secret::new(TOKEN));
+        let sealed = seal(&first, &["c"], &Secret::new(TOKEN)).unwrap();
+        assert_eq!(open(&second, &["c"], &sealed).unwrap(), Secret::new(TOKEN));
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, *first.encode());
         assert_eq!(

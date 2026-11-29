@@ -356,11 +356,18 @@ impl Access {
         self.connectors.iter().find(|c| c.config().id == id)
     }
 
-    /// Whether `agent_id` holds any grant on the connector.
+    /// Whether `agent_id` holds a grant on the connector that covers anything. A grant that
+    /// names no tools covers nothing, so it reaches nothing: the server is not contacted and
+    /// the credential is not sent for it.
     pub(crate) fn reaches(&self, agent_id: &str, connector_id: &str) -> bool {
-        self.grants
-            .iter()
-            .any(|g| g.agent_id == agent_id && g.connector_id == connector_id)
+        self.grants.iter().any(|g| {
+            g.agent_id == agent_id
+                && g.connector_id == connector_id
+                && match &g.scope {
+                    GrantScope::Connector => true,
+                    GrantScope::Tools(tools) => !tools.is_empty(),
+                }
+        })
     }
 
     /// Whether `agent_id` may use `tool` of the connector.
@@ -705,6 +712,47 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&grant).unwrap(),
             r#"{"agent_id":"a","connector_id":"c1","scope":{"type":"connector"}}"#
+        );
+    }
+
+    #[test]
+    fn a_grant_that_names_no_tools_reaches_nothing() {
+        let connector = Connector::new(
+            ConnectorConfig {
+                id: "c1".into(),
+                slug: "s".into(),
+                name: "S".into(),
+                url: "https://example.test/mcp".into(),
+                auth: AuthScheme::None,
+                headers: BTreeMap::new(),
+                enabled: true,
+                approval: ApprovalRule::Never,
+            },
+            None,
+        )
+        .unwrap();
+        let grant = |scope| Grant {
+            agent_id: "a".into(),
+            connector_id: "c1".into(),
+            scope,
+        };
+        let reach = |scopes: Vec<GrantScope>| {
+            let grants = scopes.into_iter().map(grant).collect();
+            let access = Access::new(vec![connector.clone()], grants).unwrap();
+            (access.reaches("a", "c1"), access.allows("a", "c1", "read"))
+        };
+        assert_eq!(
+            reach(vec![GrantScope::Tools(BTreeSet::new())]),
+            (false, false)
+        );
+        assert_eq!(reach(vec![]), (false, false));
+        let read = GrantScope::Tools(BTreeSet::from(["read".to_owned()]));
+        assert_eq!(reach(vec![read.clone()]), (true, true));
+        assert_eq!(reach(vec![GrantScope::Connector]), (true, true));
+        // An empty grant beside another changes nothing.
+        assert_eq!(
+            reach(vec![GrantScope::Tools(BTreeSet::new()), read]),
+            (true, true)
         );
     }
 

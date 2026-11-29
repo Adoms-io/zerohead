@@ -9,10 +9,14 @@
 //! 4. the arguments must be a JSON object within the size limit, and must not repeat a
 //!    credential of any of the company's connectors;
 //! 5. a tool that needs approval stops here, unless the owner approved this exact call;
-//! 6. only then: connect, read the tool list, and call the tool if the server still lists it.
+//! 6. an approved call is claimed: the caller marks the approval used, in one step that
+//!    fails if it was already used, and the call goes no further if it fails;
+//! 7. only then: connect, read the tool list, and call the tool if the server still lists it.
 //!
 //! Every path ends in a [`CallReport`], which always carries a [`CallRecord`].
 
+use std::future::Future;
+use std::io;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::future::join_all;
@@ -24,8 +28,8 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog::{
     Catalog, ExposedTool, ToolOutput, arguments_digest, expose, output, summarise, summarise_text,
 };
-use crate::config::{Access, Connector, Limits, split_exposed};
-use crate::secret::{Redactor, clean_line, cut};
+use crate::config::{Access, Connector, Limits, exposed_name, split_exposed};
+use crate::secret::{Redactor, Shape};
 use crate::upstream::{Failure, FailureKind, Upstream};
 
 const MAX_SHOWN_NAME: usize = 64;
@@ -61,8 +65,11 @@ pub enum Denial {
     /// The arguments are not a JSON object, are larger than the limit, or repeat a
     /// connector's credential.
     BadArguments,
-    /// An approved call whose arguments no longer match what was approved.
+    /// An approved call whose arguments no longer match what was approved, or which does not
+    /// describe a tool of the connector it names.
     ApprovalMismatch,
+    /// An approved call whose approval could not be claimed: it was already used.
+    ApprovalUsed,
 }
 
 /// What the server needs to ask the owner, and later to make the call. It can be stored as
@@ -79,7 +86,8 @@ pub struct ApprovalRequest {
     pub exposed_name: String,
     /// The exact arguments. Approving means approving these and no others.
     pub arguments: Value,
-    /// [`arguments_digest`] of `arguments`, for matching a repeated call to an approval.
+    /// [`arguments_digest`] of `arguments`, for matching a repeated call to an approval. No
+    /// arguments, `null` and `{}` have the same digest.
     pub arguments_digest: String,
     /// A short, redacted picture of the arguments, for the approval card.
     pub arguments_summary: String,
@@ -208,7 +216,10 @@ impl Gateway {
     }
 
     /// Everything a connector's server offers right now, for the owner's settings screen:
-    /// the tools that can be exposed, and the ones refused with the reason.
+    /// the tools that can be exposed, and the ones refused with the reason. It is for a
+    /// connector that may not be saved yet, so it knows only that connector's credential and
+    /// redacts that one; what it returns is for the owner, not for agents. Agents' listings
+    /// ([`Gateway::tools_for`]) redact the credentials of all the company's connectors.
     pub async fn inspect(
         &self,
         connector: &Connector,
@@ -283,7 +294,13 @@ impl Gateway {
             Value::Null => Value::Object(Map::new()),
             given => given,
         };
-        let mut attempt = Attempt::start(access, &request.agent_id, &request.tool, &arguments);
+        let mut attempt = Attempt::start(
+            access,
+            &self.limits,
+            &request.agent_id,
+            &request.tool,
+            &arguments,
+        );
         // No tool is ever listed under a name that repeats a credential, so a call by such a
         // name is a guess, and nothing of it may travel further.
         if attempt.redactor.finds(&request.tool) {
@@ -303,7 +320,10 @@ impl Gateway {
             arguments,
             approved: false,
         };
-        self.run(access, call, &mut attempt, cancel).await
+        match self.check(access, call, &mut attempt) {
+            Ok(ready) => self.execute(ready, &mut attempt, cancel).await,
+            Err(report) => report,
+        }
     }
 
     /// Makes a call the owner approved. `approved` is the [`ApprovalRequest`] that
@@ -311,14 +331,30 @@ impl Gateway {
     /// skipped: the connector must still be on, the grant must still stand, and the
     /// arguments must still match their digest. Agents never reach this: the tool endpoint
     /// only ever calls [`Gateway::call`].
-    pub async fn call_approved(
+    ///
+    /// **An approval makes at most one call.** Once every check that needs no outside server
+    /// has passed, and before the outside server is contacted, the gateway awaits `claim`.
+    /// `claim` must mark the approval used in one atomic step that fails if it was already
+    /// used (in SQL, `UPDATE ... SET used_at = ? WHERE id = ? AND used_at IS NULL`, true
+    /// when one row changed), and answer whether it succeeded. If it answers `false`, for
+    /// any reason, nothing is sent and the report is `Denied(ApprovalUsed)`. If it answers
+    /// `true` and the call then fails, the approval stays used and the agent must ask again:
+    /// a call that might have reached the outside tool is never repeated. `claim` is not run
+    /// when an earlier check refuses the call, so a revoked grant does not spend an approval.
+    pub async fn call_approved<F, Fut>(
         &self,
         access: &Access,
         approved: &ApprovalRequest,
+        claim: F,
         cancel: &CancellationToken,
-    ) -> CallReport {
+    ) -> CallReport
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = bool>,
+    {
         let mut attempt = Attempt::start(
             access,
+            &self.limits,
             &approved.agent_id,
             &approved.exposed_name,
             &approved.arguments,
@@ -327,6 +363,17 @@ impl Gateway {
         let Some(connector) = access.by_id(&approved.connector_id) else {
             return attempt.denied(Denial::UnknownTool, "the connector no longer exists");
         };
+        // The stored request is the server's, but it is checked as if it were not: it must
+        // describe a tool this connector can expose, under the name an agent would use.
+        let describes_a_tool = !attempt.redactor.finds(&approved.tool)
+            && exposed_name(&connector.config().slug, &approved.tool).as_deref()
+                == Some(approved.exposed_name.as_str());
+        if !describes_a_tool {
+            return attempt.denied(
+                Denial::ApprovalMismatch,
+                "the approval does not describe a tool of this connector",
+            );
+        }
         if attempt.record.arguments_digest != approved.arguments_digest {
             attempt.note(connector, &approved.tool);
             return attempt.denied(
@@ -342,38 +389,49 @@ impl Gateway {
             arguments: approved.arguments.clone(),
             approved: true,
         };
-        self.run(access, call, &mut attempt, cancel).await
+        let ready = match self.check(access, call, &mut attempt) {
+            Ok(ready) => ready,
+            Err(report) => return report,
+        };
+        if !claim().await {
+            return attempt.denied(
+                Denial::ApprovalUsed,
+                "the approval was already used, or could not be claimed",
+            );
+        }
+        self.execute(ready, &mut attempt, cancel).await
     }
 
-    async fn run(
+    /// Everything that can be decided without the outside server (steps 2 to 5).
+    fn check<'a>(
         &self,
         access: &Access,
-        call: Call<'_>,
+        call: Call<'a>,
         attempt: &mut Attempt,
-        cancel: &CancellationToken,
-    ) -> CallReport {
+    ) -> Result<Ready<'a>, CallReport> {
         let config = call.connector.config();
         attempt.note(call.connector, call.tool);
         if !config.enabled {
-            return attempt.denied(Denial::ConnectorOff, "the connector is switched off");
+            return Err(attempt.denied(Denial::ConnectorOff, "the connector is switched off"));
         }
         if !access.allows(call.agent_id, &config.id, call.tool) {
-            return attempt.denied(Denial::NotGranted, "the agent holds no grant for this tool");
+            return Err(
+                attempt.denied(Denial::NotGranted, "the agent holds no grant for this tool")
+            );
         }
         let Value::Object(arguments) = call.arguments else {
-            return attempt.denied(Denial::BadArguments, "the arguments are not an object");
+            return Err(attempt.denied(Denial::BadArguments, "the arguments are not an object"));
         };
-        let size = serde_json::to_string(&arguments).map_or(usize::MAX, |text| text.len());
-        if size > self.limits.max_arguments_bytes {
-            return attempt.denied(Denial::BadArguments, "the arguments are too large");
+        if attempt.too_large {
+            return Err(attempt.denied(Denial::BadArguments, "the arguments are too large"));
         }
         // An agent has no business holding a credential. If one turns up in its arguments it
         // goes nowhere: not to this server, not to another connector's, not into storage.
         if attempt.carries_credential {
-            return attempt.denied(
+            return Err(attempt.denied(
                 Denial::BadArguments,
                 "the arguments repeat a connector's credential",
-            );
+            ));
         }
         if !call.approved && config.approval.needs_approval(call.tool) {
             let request = ApprovalRequest {
@@ -386,26 +444,41 @@ impl Gateway {
                 arguments_summary: attempt.record.arguments_summary.clone(),
                 arguments: Value::Object(arguments),
             };
-            return attempt.finish(
+            return Err(attempt.finish(
                 CallOutcome::NeedsApproval(request),
                 CallStatus::NeedsApproval,
                 Some("the tool needs the owner's approval".to_owned()),
-            );
+            ));
         }
+        Ok(Ready {
+            connector: call.connector,
+            tool: call.tool,
+            arguments,
+        })
+    }
+
+    /// Step 7: talks to the outside server.
+    async fn execute(
+        &self,
+        ready: Ready<'_>,
+        attempt: &mut Attempt,
+        cancel: &CancellationToken,
+    ) -> CallReport {
+        let slug = &ready.connector.config().slug;
         let called = self
             .upstream
             .call(
-                call.connector,
+                ready.connector,
                 &attempt.redactor,
-                call.tool,
-                arguments,
+                ready.tool,
+                ready.arguments,
                 cancel,
             )
             .await;
         match called {
             Ok(Some(raw)) => {
-                let out = output(&config.slug, &raw, &self.limits, &attempt.redactor);
-                attempt.record.result_summary = Some(summarise_text(&out.text));
+                let out = output(slug, &raw, &self.limits, &attempt.redactor);
+                attempt.record.result_summary = Some(summarise_text(&out.text, &attempt.redactor));
                 attempt.record.result_bytes = Some(out.bytes as u64);
                 let status = if out.is_error {
                     CallStatus::ToolError
@@ -418,6 +491,13 @@ impl Gateway {
             Err(failure) => attempt.failed(failure),
         }
     }
+}
+
+/// A call that passed every check that needs no outside server.
+struct Ready<'a> {
+    connector: &'a Connector,
+    tool: &'a str,
+    arguments: Map<String, Value>,
 }
 
 /// A call after its name has led to a connector.
@@ -436,20 +516,38 @@ struct Attempt {
     redactor: Redactor,
     /// The arguments contain a credential of one of the company's connectors.
     carries_credential: bool,
+    /// The arguments are larger than the limit. Nothing was made of them.
+    too_large: bool,
     clock: Instant,
 }
 
 impl Attempt {
-    fn start(access: &Access, agent_id: &str, exposed_name: &str, arguments: &Value) -> Self {
+    fn start(
+        access: &Access,
+        limits: &Limits,
+        agent_id: &str,
+        exposed_name: &str,
+        arguments: &Value,
+    ) -> Self {
         let redactor = access.redactor();
-        let mut shown = redactor.text(&clean_line(exposed_name));
-        cut(&mut shown, MAX_SHOWN_NAME);
+        let shown = redactor
+            .show(exposed_name, Shape::Line, MAX_SHOWN_NAME)
+            .text;
         let started_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |since| since.as_millis() as i64);
-        let mut redacted = arguments.clone();
-        redactor.value(&mut redacted);
-        let carries_credential = redacted != *arguments;
+        // The size comes first, so that arguments over the limit are never copied, hashed or
+        // summarised.
+        let too_large = !fits(arguments, limits.max_arguments_bytes);
+        let (digest, summary, carries_credential) = if too_large {
+            (String::new(), "(too large to show)".to_owned(), false)
+        } else {
+            (
+                arguments_digest(arguments),
+                summarise(arguments, &redactor),
+                redactor.finds_value(arguments),
+            )
+        };
         let record = CallRecord {
             agent_id: agent_id.to_owned(),
             exposed_name: shown,
@@ -460,8 +558,8 @@ impl Attempt {
             status: CallStatus::Failed,
             detail: None,
             approved: false,
-            arguments_digest: arguments_digest(arguments),
-            arguments_summary: summarise(arguments, &redactor),
+            arguments_digest: digest,
+            arguments_summary: summary,
             result_summary: None,
             result_bytes: None,
         };
@@ -469,6 +567,7 @@ impl Attempt {
             record,
             redactor,
             carries_credential,
+            too_large,
             clock: Instant::now(),
         }
     }
@@ -476,7 +575,7 @@ impl Attempt {
     /// Records which connector and tool the name led to.
     fn note(&mut self, connector: &Connector, tool: &str) {
         self.record.connector_id = Some(connector.config().id.clone());
-        self.record.tool = Some(self.redactor.text(tool));
+        self.record.tool = Some(self.redactor.show(tool, Shape::Line, MAX_SHOWN_NAME).text);
     }
 
     fn finish(
@@ -511,4 +610,25 @@ impl Attempt {
         let detail = Some(failure.detail.clone());
         self.finish(CallOutcome::Failed(failure), status, detail)
     }
+}
+
+/// Whether `value` written as JSON is at most `max` bytes, found without building the text.
+fn fits(value: &Value, max: usize) -> bool {
+    struct Counting {
+        left: usize,
+    }
+    impl io::Write for Counting {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.left = self
+                .left
+                .checked_sub(buf.len())
+                .ok_or_else(|| io::Error::other("over the limit"))?;
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Counting { left: max }, value).is_ok()
 }

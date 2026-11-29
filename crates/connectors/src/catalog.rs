@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::{ConnectorConfig, Limits, exposed_name, valid_tool};
-use crate::secret::{Redactor, clean_line, clean_text, cut, walk_strings};
+use crate::secret::{Redactor, Shape, Shown};
 
 /// How many refused tools are listed by name. The rest are only counted.
 const MAX_SKIPPED_LISTED: usize = 32;
@@ -19,6 +19,11 @@ const MAX_SHOWN_NAME: usize = 64;
 const MAX_SUMMARY: usize = 512;
 /// A string argument longer than this is shortened in a call's summary.
 const MAX_SUMMARY_STRING: usize = 64;
+/// How deeply an argument schema may nest. Deeper ones are refused with the too-large ones:
+/// stricter model APIs than this crate reject them, and nobody writes a real schema this deep.
+const MAX_SCHEMA_DEPTH: usize = 32;
+/// A file's address or media type is shown at most this long.
+const MAX_SHOWN_FIELD: usize = 256;
 
 /// One tool of an outside server, made safe to show.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,8 +82,13 @@ pub(crate) fn catalog(slug: &str, raw: &[Value], limits: &Limits, redactor: &Red
             Err(reason) => {
                 out.skipped_total += 1;
                 if out.skipped.len() < MAX_SKIPPED_LISTED {
-                    let mut name = redactor.text(&clean_line(tool["name"].as_str().unwrap_or("")));
-                    cut(&mut name, MAX_SHOWN_NAME);
+                    let name = redactor
+                        .show(
+                            tool["name"].as_str().unwrap_or(""),
+                            Shape::Line,
+                            MAX_SHOWN_NAME,
+                        )
+                        .text;
                     out.skipped.push(SkippedTool { name, reason });
                 }
             }
@@ -113,12 +123,20 @@ fn sanitise(
     if !input_schema.is_object() {
         return Err(SkipReason::SchemaNotObject);
     }
-    walk_strings(&mut input_schema, &|text| redactor.text(&clean_text(text)));
+    if nesting(&input_schema) > MAX_SCHEMA_DEPTH {
+        return Err(SkipReason::SchemaTooLarge);
+    }
+    redactor.show_value(&mut input_schema);
     if input_schema.to_string().len() > limits.max_schema_bytes {
         return Err(SkipReason::SchemaTooLarge);
     }
-    let mut description = redactor.text(&clean_line(raw["description"].as_str().unwrap_or("")));
-    if cut(&mut description, limits.max_description_bytes) {
+    let shown = redactor.show(
+        raw["description"].as_str().unwrap_or(""),
+        Shape::Line,
+        limits.max_description_bytes,
+    );
+    let mut description = shown.text;
+    if shown.cut {
         description.push('…');
     }
     Ok(CatalogTool {
@@ -126,6 +144,15 @@ fn sanitise(
         description,
         input_schema,
     })
+}
+
+/// How many levels of arrays and objects `value` has.
+fn nesting(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(nesting).max().unwrap_or(0),
+        Value::Object(map) => 1 + map.values().map(nesting).max().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// One connector tool as an agent sees it.
@@ -192,10 +219,15 @@ pub struct ToolOutput {
 pub(crate) fn output(slug: &str, raw: &Value, limits: &Limits, redactor: &Redactor) -> ToolOutput {
     let mut parts = Vec::new();
     for block in raw["content"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+        // A media type or an address, as the server sent it, through the one door.
         let shown = |field: &Value| {
-            let mut text = clean_line(field.as_str().unwrap_or("unknown"));
-            cut(&mut text, 256);
-            text
+            redactor
+                .show(
+                    field.as_str().unwrap_or("unknown"),
+                    Shape::Line,
+                    MAX_SHOWN_FIELD,
+                )
+                .text
         };
         parts.push(match block["type"].as_str().unwrap_or("") {
             "text" => block["text"].as_str().unwrap_or("").to_owned(),
@@ -212,11 +244,17 @@ pub(crate) fn output(slug: &str, raw: &Value, limits: &Limits, redactor: &Redact
     }
     let mut body = parts.join("\n");
     if body.trim().is_empty() && !raw["structuredContent"].is_null() {
-        body = raw["structuredContent"].to_string();
+        // Every string and key is cleaned of credentials as the server sent it, and only
+        // then is the value written out, so JSON escaping cannot hide one.
+        let mut structured = raw["structuredContent"].clone();
+        redactor.show_value(&mut structured);
+        body = structured.to_string();
     }
-    let mut body = redactor.text(&clean_text(&body));
-    let bytes = body.len();
-    let truncated = cut(&mut body, limits.max_result_bytes);
+    let Shown {
+        text: mut body,
+        cut: truncated,
+        bytes,
+    } = redactor.show(&body, Shape::Text, limits.max_result_bytes);
     if truncated {
         body.push_str(&format!(
             "\n[cut by zerohead: the result was {bytes} bytes, the limit is {}]",
@@ -240,10 +278,11 @@ pub(crate) fn output(slug: &str, raw: &Value, limits: &Limits, redactor: &Redact
 /// whole, long strings by their start and length.
 pub(crate) fn summarise(arguments: &Value, redactor: &Redactor) -> String {
     let mut value = arguments.clone();
-    redactor.value(&mut value);
+    redactor.show_value(&mut value);
     shorten(&mut value);
-    let mut text = value.to_string();
-    if cut(&mut text, MAX_SUMMARY) {
+    let shown = redactor.show(&value.to_string(), Shape::Text, MAX_SUMMARY);
+    let mut text = shown.text;
+    if shown.cut {
         text.push('…');
     }
     text
@@ -265,9 +304,10 @@ fn shorten(value: &mut Value) {
 }
 
 /// The first part of a result, for the record.
-pub(crate) fn summarise_text(text: &str) -> String {
-    let mut text = text.to_owned();
-    if cut(&mut text, MAX_SUMMARY) {
+pub(crate) fn summarise_text(text: &str, redactor: &Redactor) -> String {
+    let shown = redactor.show(text, Shape::Text, MAX_SUMMARY);
+    let mut text = shown.text;
+    if shown.cut {
         text.push('…');
     }
     text
@@ -275,9 +315,17 @@ pub(crate) fn summarise_text(text: &str) -> String {
 
 /// A SHA-256 over the arguments with object keys in order, as lowercase hex. The same
 /// arguments always give the same digest, which is how an approval is tied to one exact call.
+///
+/// No arguments, `null` and an empty object are the same arguments and give the same digest:
+/// a call that leaves `arguments` out is a call with an empty object, and the digest the
+/// gateway puts in an [`ApprovalRequest`](crate::ApprovalRequest) must be the one the server
+/// computes from the repeated call.
 pub fn arguments_digest(arguments: &Value) -> String {
     let mut text = String::new();
-    canonical(arguments, &mut text);
+    match arguments {
+        Value::Null => text.push_str("{}"),
+        other => canonical(other, &mut text),
+    }
     Sha256::digest(text.as_bytes())
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -479,6 +527,60 @@ mod tests {
         assert!(summary.contains("… (300 characters)"));
         assert!(!summary.contains("ABCDEFGH"), "{summary}");
         assert!(summary.len() <= MAX_SUMMARY + '…'.len_utf8());
+    }
+
+    #[test]
+    fn a_schema_nested_too_deep_is_refused_and_a_reasonable_one_is_not() {
+        let nested = |name: &str, levels: usize| {
+            let mut schema = json!({"type": "string"});
+            for _ in 0..levels {
+                schema = json!({"type": "object", "properties": {"a": schema}});
+            }
+            json!({"name": name, "inputSchema": schema})
+        };
+        // Each level is an object inside an object, so two nestings per level.
+        let built = catalog(
+            "s",
+            &[nested("shallow", 10), nested("deep", 20)],
+            &limits(),
+            &Redactor::default(),
+        );
+        assert_eq!(built.tools.len(), 1);
+        assert_eq!(built.skipped[0].reason, SkipReason::SchemaTooLarge);
+        assert_eq!(built.skipped_total, 1);
+    }
+
+    #[test]
+    fn a_description_with_a_spaced_credential_is_redacted_before_it_is_flattened() {
+        let secret = Secret::new("ApiKey  super-secret-value-9999");
+        let redactor = Redactor::new([&secret]);
+        let raw = json!({
+            "name": "t",
+            "description": "use ApiKey  super-secret-value-9999 now",
+            "inputSchema": {"description": "ApiKey  super-secret-value-9999"},
+        });
+        let built = catalog("s", &[raw], &limits(), &redactor);
+        assert_eq!(built.tools[0].description, "use [redacted] now");
+        assert_eq!(built.tools[0].input_schema["description"], "[redacted]");
+    }
+
+    #[test]
+    fn a_credential_in_a_resource_link_is_gone_before_the_address_is_cut() {
+        let secret = Secret::new("tok_ABCDEFGHIJKLMNOP");
+        let uri = format!("{}tok_ABCDEFGHIJKLMNOP/tail", "a".repeat(250));
+        let raw = json!({"content": [{"type": "resource_link", "name": "n", "uri": uri}]});
+        let out = output("s", &raw, &limits(), &Redactor::new([&secret]));
+        assert!(!out.text.contains("tok_"), "{}", out.text);
+        // The cut falls inside the marker that replaced the credential, not inside the key.
+        assert!(out.text.ends_with("[redac]"), "{}", out.text);
+    }
+
+    #[test]
+    fn the_digest_treats_no_arguments_null_and_an_empty_object_as_one() {
+        let empty = arguments_digest(&json!({}));
+        assert_eq!(arguments_digest(&Value::Null), empty);
+        assert_ne!(arguments_digest(&json!({"a": null})), empty);
+        assert_ne!(arguments_digest(&json!([])), empty);
     }
 
     #[test]

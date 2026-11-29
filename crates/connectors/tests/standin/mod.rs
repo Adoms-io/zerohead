@@ -8,6 +8,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -61,6 +62,21 @@ pub struct Tricks {
     pub endless_pages: bool,
     /// Answer every request with a redirect to this address.
     pub redirect_to: Option<String>,
+    /// What the tool `raw` answers with, as its whole result.
+    pub raw_result: Option<Value>,
+    /// The name of a request header whose value is repeated back: in the description of an
+    /// extra tool called `reflected`, in that tool's result, and in `rpc_error`'s message.
+    pub reflect_header: Option<String>,
+    /// Answer requests with this method under an ID the client never used.
+    pub wrong_id_on: Option<&'static str>,
+    /// In the older era, hand out a session ID with the `initialize` answer.
+    pub session_id: bool,
+    /// Answer the tool `resume` with the start of an event stream that carries an event ID
+    /// and a retry time, then end the stream without the result. The result is sent when the
+    /// client asks for the rest of the stream with `GET` and `Last-Event-Id`.
+    pub resumable: bool,
+    /// Make `flood` send as fast as the client reads.
+    pub fast_flood: bool,
 }
 
 struct Shared {
@@ -68,6 +84,12 @@ struct Shared {
     tools: Mutex<Vec<Value>>,
     tricks: Mutex<Tricks>,
     seen: Mutex<Vec<Seen>>,
+    /// Requests that were not `POST`: their method and headers.
+    others: Mutex<Vec<(String, HeaderMap)>>,
+    /// The ID of the `resume` call waiting for its result.
+    pending: Mutex<Option<Value>>,
+    /// How many bytes `flood` has handed to the connection.
+    flooded: Arc<AtomicUsize>,
 }
 
 pub struct Standin {
@@ -93,9 +115,12 @@ impl Standin {
             tools: Mutex::new(tools),
             tricks: Mutex::new(Tricks::default()),
             seen: Mutex::new(Vec::new()),
+            others: Mutex::new(Vec::new()),
+            pending: Mutex::new(None),
+            flooded: Arc::new(AtomicUsize::new(0)),
         });
         let app = Router::new()
-            .route("/mcp", post(handle).fallback(not_allowed))
+            .route("/mcp", post(handle).fallback(other))
             .fallback(any(not_found))
             .with_state(shared.clone());
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -135,6 +160,16 @@ impl Standin {
             .iter()
             .filter(|seen| seen.method == "tools/call")
             .count()
+    }
+
+    /// The requests that were not `POST` (`GET`, `DELETE`): method and headers.
+    pub fn others(&self) -> Vec<(String, HeaderMap)> {
+        self.shared.others.lock().unwrap().clone()
+    }
+
+    /// How many bytes `flood` has handed to the connection so far.
+    pub fn flooded(&self) -> usize {
+        self.shared.flooded.load(Ordering::Relaxed)
     }
 
     pub fn forget(&self) {
@@ -210,6 +245,11 @@ pub fn default_tools() -> Vec<Value> {
         ("garbage", "Answers with something that is not JSON."),
         ("nonsense", "Answers with JSON that is not the protocol."),
         ("input", "Asks the client for more input."),
+        ("raw", "Answers with whatever result the test set."),
+        (
+            "resume",
+            "Answers in two parts, the second after a resumed stream.",
+        ),
     ]
     .into_iter()
     .map(|(name, description)| tool(name, description))
@@ -220,8 +260,31 @@ async fn not_found() -> StatusCode {
     StatusCode::NOT_FOUND
 }
 
-async fn not_allowed() -> StatusCode {
-    StatusCode::METHOD_NOT_ALLOWED
+/// Anything but `POST`. The server keeps no stream open, so the answer is always 405, except
+/// to the request that resumes a `resume` call's stream.
+async fn other(
+    State(shared): State<Arc<Shared>>,
+    method: axum::http::Method,
+    headers: HeaderMap,
+) -> Response {
+    shared
+        .others
+        .lock()
+        .unwrap()
+        .push((method.to_string(), headers.clone()));
+    let pending = shared.pending.lock().unwrap().take();
+    if method == axum::http::Method::GET
+        && headers.contains_key("last-event-id")
+        && let Some(id) = pending
+    {
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {"content": [{"type": "text", "text": "resume done"}]},
+        });
+        return event_stream(Body::from(format!("id: ev-2\ndata: {message}\n\n")));
+    }
+    StatusCode::METHOD_NOT_ALLOWED.into_response()
 }
 
 async fn handle(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
@@ -276,6 +339,19 @@ async fn handle(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byt
     }
 
     let modern = shared.era == Era::Modern;
+    // The value of the header that is repeated back, when one is set.
+    let reflected = tricks.reflect_header.as_ref().map(|name| {
+        headers
+            .get(name.as_str())
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_owned()
+    });
+    let answer_id = if tricks.wrong_id_on == Some(method.as_str()) {
+        json!(987_654)
+    } else {
+        id.clone()
+    };
     let result = match method.as_str() {
         "server/discover" if modern => json!({
             "resultType": "complete",
@@ -303,7 +379,11 @@ async fn handle(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byt
         }),
         "ping" => json!({}),
         "tools/list" => {
-            let mut result = json!({"tools": *shared.tools.lock().unwrap()});
+            let mut listed = shared.tools.lock().unwrap().clone();
+            if let Some(reflected) = &reflected {
+                listed.push(self::tool("reflected", reflected));
+            }
+            let mut result = json!({"tools": listed});
             if tricks.endless_pages {
                 result["nextCursor"] = json!("more");
             }
@@ -320,6 +400,19 @@ async fn handle(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byt
             let mut result = match tool.as_deref().unwrap_or("") {
                 "echo" => text(arguments.to_string()),
                 "headers" => text(format!("{headers:?}")),
+                "raw" => tricks.raw_result.clone().unwrap_or_else(|| json!({})),
+                "reflected" => text(reflected.clone().unwrap_or_default()),
+                "resume" if tricks.resumable => {
+                    *shared.pending.lock().unwrap() = Some(id.clone());
+                    let start = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/message",
+                        "params": {"level": "info", "data": "working"},
+                    });
+                    return event_stream(Body::from(format!(
+                        "id: ev-1\nretry: 10\ndata: {start}\n\n"
+                    )));
+                }
                 "tool_error" => {
                     let mut result = text(format!("failed with {sent_authorization} {headers:?}"));
                     result["isError"] = json!(true);
@@ -333,7 +426,10 @@ async fn handle(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byt
                             "id": id,
                             "error": {
                                 "code": -32603,
-                                "message": format!("internal error for {sent_authorization} {headers:?}"),
+                                "message": format!(
+                                    "internal error for {sent_authorization} {} {headers:?}",
+                                    reflected.as_deref().unwrap_or("")
+                                ),
                             },
                         }),
                     );
@@ -344,7 +440,7 @@ async fn handle(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byt
                     text("done".to_owned())
                 }
                 "hang" => return std::future::pending().await,
-                "flood" => return flood(),
+                "flood" => return flood(tricks.fast_flood, shared.flooded.clone()),
                 "big" => text("x".repeat(arguments["bytes"].as_u64().unwrap_or(0) as usize)),
                 "big_event" => {
                     let result =
@@ -375,10 +471,16 @@ async fn handle(State(shared): State<Arc<Shared>>, headers: HeaderMap, body: Byt
             );
         }
     };
-    answer(
+    let mut response = answer(
         &tricks,
-        &json!({"jsonrpc": "2.0", "id": id, "result": result}),
-    )
+        &json!({"jsonrpc": "2.0", "id": answer_id, "result": result}),
+    );
+    if method == "initialize" && tricks.session_id {
+        response
+            .headers_mut()
+            .insert("mcp-session-id", "sess-1".parse().unwrap());
+    }
+    response
 }
 
 fn answer(tricks: &Tricks, message: &Value) -> Response {
@@ -410,17 +512,22 @@ fn garbage() -> Response {
         .into_response()
 }
 
-/// Small log messages, for ever.
-fn flood() -> Response {
+/// Small log messages, for ever. Counts the bytes it hands over.
+fn flood(fast: bool, sent: Arc<AtomicUsize>) -> Response {
     let message = json!({
         "jsonrpc": "2.0",
         "method": "notifications/message",
-        "params": {"level": "info", "data": "x".repeat(512)},
+        "params": {"level": "info", "data": "x".repeat(if fast { 4096 } else { 512 })},
     });
     let chunk = Bytes::from(format!("data: {message}\n\n"));
-    let events = stream::unfold(chunk, |chunk| async move {
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        Some((Ok::<_, Infallible>(chunk.clone()), chunk))
+    let events = stream::unfold((chunk, sent), move |(chunk, sent)| async move {
+        if fast {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        sent.fetch_add(chunk.len(), Ordering::Relaxed);
+        Some((Ok::<_, Infallible>(chunk.clone()), (chunk, sent)))
     });
     event_stream(Body::from_stream(events))
 }
