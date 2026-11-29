@@ -88,37 +88,40 @@ pub(crate) struct Redactor {
 
 impl Redactor {
     pub(crate) fn new<'a>(secrets: impl IntoIterator<Item = &'a Secret>) -> Self {
-        let mut needles: Vec<String> = Vec::new();
+        // Every copy of a credential made here is wiped when it is dropped.
+        let mut needles: Vec<Zeroizing<String>> = Vec::new();
         for secret in secrets {
             let value = secret.expose();
             if value.len() < MIN_SECRET_LEN {
                 continue;
             }
-            let collapsed = value.split_whitespace().collect::<Vec<_>>().join(" ");
+            let collapsed = Zeroizing::new(value.split_whitespace().collect::<Vec<_>>().join(" "));
             for form in [value, collapsed.as_str()] {
-                let json = serde_json::to_string(form).unwrap_or_default();
-                let percent = percent_encode(form);
+                // The JSON form of a string, without the quotes that go around it.
+                let json = Zeroizing::new(serde_json::to_string(form).unwrap_or_default());
+                let json_inner = json
+                    .get(1..json.len().saturating_sub(1))
+                    .unwrap_or_default();
+                let percent = Zeroizing::new(percent_encode(form));
                 for variant in [
-                    form.to_owned(),
-                    json.trim_matches('"').to_owned(),
-                    percent.replace("%20", "+"),
-                    percent,
-                    STANDARD.encode(form),
-                    STANDARD_NO_PAD.encode(form),
-                    URL_SAFE.encode(form),
-                    URL_SAFE_NO_PAD.encode(form),
+                    Zeroizing::new(form.to_owned()),
+                    Zeroizing::new(json_inner.to_owned()),
+                    Zeroizing::new(percent.replace("%20", "+")),
+                    percent.clone(),
+                    Zeroizing::new(STANDARD.encode(form)),
+                    Zeroizing::new(STANDARD_NO_PAD.encode(form)),
+                    Zeroizing::new(URL_SAFE.encode(form)),
+                    Zeroizing::new(URL_SAFE_NO_PAD.encode(form)),
                 ] {
                     if variant.len() >= MIN_SECRET_LEN {
-                        needles.push(variant.to_ascii_lowercase());
+                        needles.push(Zeroizing::new(variant.to_ascii_lowercase()));
                     }
                 }
             }
         }
-        needles.sort_unstable();
-        needles.dedup();
-        Self {
-            needles: needles.into_iter().map(Zeroizing::new).collect(),
-        }
+        needles.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        needles.dedup_by(|a, b| a.as_str() == b.as_str());
+        Self { needles }
     }
 
     /// `text` with every copy of every credential replaced.
@@ -412,6 +415,18 @@ mod tests {
             r.show(split, Shape::Line, 1000).text,
             "tok_ABCD EFGHIJKLMNOP"
         );
+    }
+
+    #[test]
+    fn a_credential_ending_in_a_quote_is_found_in_its_json_form() {
+        let r = redactor(&["key-ends-in-quote\""]);
+        let json = serde_json::to_string(&serde_json::json!({"k": "key-ends-in-quote\""})).unwrap();
+        assert!(json.contains("quote\\\"\""), "{json}");
+        assert_eq!(
+            r.show(&json, Shape::Text, 1000).text,
+            "{\"k\":\"[redacted]\"}"
+        );
+        assert_eq!(r.text("a key-ends-in-quote\\\" b"), "a [redacted] b");
     }
 
     #[test]

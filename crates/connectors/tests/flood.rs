@@ -1,4 +1,6 @@
-//! A server that talks for ever costs time, not memory. This runs alone in its own process
+//! A server that talks for ever costs time, not memory: a call is ended by the caller, and
+//! what was read in the meantime is not kept.
+//! This runs alone in its own process
 //! so that nothing else moves the process's memory while it is measured.
 
 mod standin;
@@ -53,39 +55,52 @@ async fn an_endless_stream_is_ended_by_the_time_limit_without_growing_memory() {
         }],
     )
     .unwrap();
+    // The call is cancelled once a fixed volume has been sent, however fast this machine is.
     let gateway = Gateway::new(Limits {
-        call_timeout: Duration::from_millis(1500),
+        call_timeout: Duration::from_secs(120),
         ..Limits::default()
     })
     .unwrap();
-    let token = CancellationToken::new();
-    let call = || {
-        gateway.call(
-            &access,
-            CallRequest {
-                agent_id: "agent-1".to_owned(),
-                tool: "x_s_flood".to_owned(),
-                arguments: json!({}),
-            },
-            &token,
-        )
+    let (gateway, access, server) = (&gateway, &access, &server);
+    let run = |volume: usize| async move {
+        let token = CancellationToken::new();
+        let heard = server.handle();
+        let canceller = token.clone();
+        tokio::spawn(async move {
+            let give_up = std::time::Instant::now() + Duration::from_secs(60);
+            while heard.flooded() < volume && std::time::Instant::now() < give_up {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            canceller.cancel();
+        });
+        gateway
+            .call(
+                access,
+                CallRequest {
+                    agent_id: "agent-1".to_owned(),
+                    tool: "x_s_flood".to_owned(),
+                    arguments: json!({}),
+                },
+                &token,
+            )
+            .await
     };
     // One run to warm up, so what is measured is growth and not first use.
-    call().await;
+    run(4 * 1024 * 1024).await;
     let before = resident();
     let sent_before = server.flooded();
-    let report = call().await;
+    let report = run(sent_before + 24 * 1024 * 1024).await;
     let sent = server.flooded() - sent_before;
     let after = resident();
 
     match report.outcome {
         zerohead_connectors::CallOutcome::Failed(failure) => {
-            assert_eq!(failure.kind, FailureKind::TimedOut)
+            assert_eq!(failure.kind, FailureKind::Cancelled)
         }
-        other => panic!("expected a time-out, got {other:?}"),
+        other => panic!("expected a cancel, got {other:?}"),
     }
     // A great deal was sent, and a small part of it is still held.
-    assert!(sent > 16 * 1024 * 1024, "only {sent} bytes were sent");
+    assert!(sent >= 24 * 1024 * 1024, "only {sent} bytes were sent");
     if let (Some(before), Some(after)) = (before, after) {
         let grown = after.saturating_sub(before);
         assert!(

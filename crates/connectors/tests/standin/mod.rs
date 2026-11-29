@@ -197,6 +197,11 @@ impl Heard {
             .collect()
     }
 
+    /// How many bytes `flood` has handed to the connection so far.
+    pub fn flooded(&self) -> usize {
+        self.0.flooded.load(Ordering::Relaxed)
+    }
+
     pub fn calls(&self) -> usize {
         self.methods()
             .iter()

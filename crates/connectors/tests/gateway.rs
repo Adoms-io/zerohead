@@ -1876,6 +1876,30 @@ async fn an_approval_that_cannot_be_claimed_makes_no_call_and_a_refused_call_cla
         .await;
     assert_eq!(denial(&report), Denial::ApprovalUsed);
     assert!(server.seen().is_empty());
+    let (said, is_error) = report.outcome.for_agent();
+    assert!(
+        is_error && said.contains("already used") && said.contains("ask again"),
+        "{said}"
+    );
+    let mut forged = request.clone();
+    forged.arguments = json!({"n": 9});
+    let report = gateway
+        .call_approved(&access, &forged, || async { true }, &token)
+        .await;
+    assert!(report.outcome.for_agent().0.contains("does not match"));
+    // A cancelled call spends nothing.
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let report = gateway
+        .call_approved(
+            &access,
+            &request,
+            || async { panic!("claimed") },
+            &cancelled,
+        )
+        .await;
+    assert_eq!(failure(&report).0, FailureKind::Cancelled);
+    assert!(server.seen().is_empty());
 
     // Calls refused before the claim do not spend the approval.
     let claims = AtomicUsize::new(0);

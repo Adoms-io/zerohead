@@ -30,7 +30,7 @@ use crate::catalog::{
 };
 use crate::config::{Access, Connector, Limits, exposed_name, split_exposed};
 use crate::secret::{Redactor, Shape};
-use crate::upstream::{Failure, FailureKind, Upstream};
+use crate::upstream::{Failure, FailureKind, Stage, Upstream};
 
 const MAX_SHOWN_NAME: usize = 64;
 
@@ -116,6 +116,16 @@ impl CallOutcome {
                 "The arguments were refused: they must be a JSON object within the size limit, \
                  and must not contain a connector's credential."
                     .to_owned(),
+                true,
+            ),
+            Self::Denied(Denial::ApprovalUsed) => (
+                "The owner's approval for this call was already used, so the call was not made. \
+                 If it is still needed, ask again."
+                    .to_owned(),
+                true,
+            ),
+            Self::Denied(Denial::ApprovalMismatch) => (
+                "This call does not match what the owner approved, so it was not made.".to_owned(),
                 true,
             ),
             Self::Denied(_) => ("That is not a tool you can use.".to_owned(), true),
@@ -393,6 +403,14 @@ impl Gateway {
             Ok(ready) => ready,
             Err(report) => return *report,
         };
+        // A call that is already cancelled spends no approval.
+        if cancel.is_cancelled() {
+            return attempt.failed(Failure {
+                kind: FailureKind::Cancelled,
+                stage: Stage::Connect,
+                detail: "the call was cancelled".to_owned(),
+            });
+        }
         if !claim().await {
             return attempt.denied(
                 Denial::ApprovalUsed,

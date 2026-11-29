@@ -255,7 +255,8 @@ The second line is redaction of everything that comes back or is written down.
   a JSON value): tool output of every content kind, structured content, error text, the
   call record's summaries, tool names and descriptions. No other code in the crate cleans,
   cuts or redacts text; `clean_line`, `clean_text` and `cut` are private to the module that
-  holds the door.
+  holds the door. (The one other place text is shortened, the long strings in an argument
+  summary, works on values the door has already cleaned.)
 - **In that door, removing credentials is the first step, on the value exactly as the
   server sent it.** Then the text is tidied (invisible characters, whitespace), then
   credentials are removed once more (tidying can join the two halves of a credential the
@@ -384,7 +385,10 @@ would both read "unused", and both would run.
   the call times out): the approval stays used. The call may have reached the outside tool,
   so it is not made again; the agent asks, and the owner approves, again.
 - A call refused before the claim (connector off, grant gone, arguments changed) does not
-  run `claim`, so it does not spend the approval.
+  run `claim`, so it does not spend the approval. Neither does a call whose cancel token has
+  already fired.
+- `for_agent()` words both refusals: "already used, so the call was not made; ask again" and
+  "does not match what the owner approved".
 
 **Recommended flow for the wiring task**, which keeps the call inside a run (property 4):
 

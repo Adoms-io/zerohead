@@ -47,7 +47,7 @@ pub enum SkipReason {
     Duplicate,
     /// The argument schema is not a JSON object.
     SchemaNotObject,
-    /// The argument schema is larger than the limit.
+    /// The argument schema is larger than the limit, or nested deeper than 32 levels.
     SchemaTooLarge,
     /// The server has more tools than one connector may bring.
     TooManyTools,
