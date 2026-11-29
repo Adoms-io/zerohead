@@ -14,6 +14,10 @@ Captured on this machine for parser authors. Versions below are the installed CL
 - Codex runs used `--ephemeral` and `--ignore-user-config`, so they did not load `~/.codex/config.toml` and did not write a resumable session file (help text). Auth still uses `CODEX_HOME`.
 - Redacted absolute home paths in the Claude JSONL to `<redacted-home>`. Codex streams had none. Session ids are unchanged.
 
+## Proxy settings of the child
+
+Every child process an adapter starts (Claude Code, Codex, OpenCode, Pi and `process`) inherits the server's environment, including `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, so the agent's own traffic to its model provider still uses the owner's proxy. Because the agent calls zerohead's `/mcp` on loopback with the per-run token, `platform::command` sets `NO_PROXY` and `no_proxy` to whatever the server's `NO_PROXY` and `no_proxy` list plus `127.0.0.1`, `localhost` and `::1` (each once), so that request is never proxied. The agent's `env` setting is applied after this, so an owner can replace `NO_PROXY` on purpose. Proven with the fake agent for all five adapters; whether each real CLI honours `NO_PROXY` is its own behaviour and is unverified.
+
 ## Claude Code 2.1.332
 
 Binary help: `tests/fixtures/claude/help/help.txt`. `claude -p --help` is the same option list with the subcommand section removed (`tests/fixtures/claude/help/print-help.txt`).
@@ -606,7 +610,7 @@ No proxy: the client is built with `no_proxy()`, so `HTTP_PROXY`, `HTTPS_PROXY`,
 
 Token policy (`runner::http::may_send_token`): the MCP bearer token is included only for `https` URLs or plain `http` loopback addresses (`localhost`, `127.0.0.0/8`, `::1`). For plain `http` to any other host, the run still executes, `mcp.token` is omitted, and a `Stderr` event records why.
 
-A 2xx response is `succeeded` (capped at 1 MiB); if the body is a JSON object with a string `result`, that string is `result_text`, otherwise the raw body text is used. Redirects (3xx), non-2xx responses (the body snippet is redacted first, then cut at 4 KiB, then any fragment of a secret left at the cut is removed), oversized bodies (> 1 MiB), and transport errors are `failed`. The run's timeout (`TimedOut`) and cancel (`Cancelled`) drop the request future immediately, aborting the connection.
+A 2xx response is `succeeded` (capped at 1 MiB); if the body is a JSON object with a string `result`, that string is `result_text`, otherwise the raw body text is used. Redirects (3xx), non-2xx responses (the body snippet is redacted first and then cut at 4 KiB; a fragment of a secret is removed at every cut, including the read limit of 4 KiB plus the longest secret, whatever length redaction leaves), oversized bodies (> 1 MiB), and transport errors are `failed`. The run's timeout (`TimedOut`) and cancel (`Cancelled`) drop the request future immediately, aborting the connection.
 
 `config` keys: `url` (required, `http` or `https`), `headers` (optional map; every value is treated as a secret and added to redaction, and never echoed in validation errors), `secrets`. Setting `args` is rejected.
 
@@ -712,7 +716,7 @@ All process-based adapters resolve the executable with the `which` crate (`PATH`
 
 Each stdout line is parsed before any secret is removed. The MCP token and `config.secrets` are then replaced with `[redacted]` in the text fields of the events, in errors, and in stored strings. Replacement is one left-to-right pass over the original text: a longer secret wins when two overlap, and `[redacted]` is not scanned again. Secrets shorter than 8 characters are ignored. A secret cut in half by the line cap is not stored: a trailing prefix is stripped when the truncated text is stored, after parsing. Stderr is plain text, so it is capped and then redacted once as stored text. There is one implementation, `runner::redact`, used from the process supervisor. It is not applied twice.
 
-One line is read up to 64 KiB. Only a line longer than that is truncated. The stored form is cut on a character boundary so the marker `…[truncated]` fits, and an incomplete UTF-8 sequence at the cut is dropped before the bytes are decoded. Bytes past the cap are discarded, not buffered. The stderr text on a failed `Finished` is the last 4 KiB of those lines. A final line with no newline is still parsed.
+One line is read up to 64 KiB. Only a line longer than that is truncated. The stored form is cut on a character boundary so the marker `…[truncated]` fits, and an incomplete UTF-8 sequence at the cut is dropped before the bytes are decoded. Bytes past the cap are discarded, not buffered. The stderr text on a failed `Finished` is the last 4 KiB of those lines. The front of that tail is cut at a line break when there is one; when one very long line is cut mid-line, a leading fragment of a secret is removed from the start of what is kept. A final line with no newline is still parsed.
 
 After a cancel or timeout the supervisor waits at most 10 seconds for the process to exit, then emits `Finished` and drops the wait. It does not wait again. The prompt writer is aborted if it is still blocked when the run ends, the same way the output readers are. `tokio::process::Child::wait` is reactor-based and drops cleanly; it does not block a worker thread.
 
