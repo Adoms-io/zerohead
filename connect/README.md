@@ -116,7 +116,7 @@ Both clients reach the service through a recording proxy (`scripts/interop-proxy
 
 ### The browser stage
 
-`scripts/interop-browser.ts` runs after the stages above, once everything has stopped, with its own service, proxy, computer and browser. It builds the hosted app (`pnpm --dir web build:hosted`), starts the Worker serving it, links a fresh `zerohead serve`, and drives the app in Chromium (the new headless mode of the full browser, which is what lets a notification permission be granted) at 360×740 and 1280×800: a pass for each size, each with its own account.
+`scripts/interop-browser.ts` runs after the stages above, once everything has stopped, with its own service, proxy, computer and browser. The run builds the hosted app (`pnpm --dir web build:hosted`) before its first stage, because the service will not start without it; this stage starts the Worker serving it, links a fresh `zerohead serve`, and drives the app in Chromium (the new headless mode of the full browser, which is what lets a notification permission be granted) at 360×740 and 1280×800: a pass for each size, each with its own account.
 
 | Check | How |
 |---|---|
