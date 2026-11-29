@@ -489,12 +489,14 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       assert(appearsOnTheWire(company) === null, `the company name reached the service in ${appearsOnTheWire(company)}`);
     });
 
+    let liveTitle = "";
     await check(`${viewport.name}: an event another client caused on /ws arrives live`, async () => {
       const local = await localClient();
       try {
         const companies = (await local.call("companies.list"))["companies"] as Json[];
         const id = String(companies.find((c) => c["name"] === company)?.["id"]);
         const title = secret("TASK");
+        liveTitle = title;
         await local.call("tasks.create", { company_id: id, title });
         await visible(title).waitFor({ timeout: 15_000 });
         await shot("07-live-task");
@@ -502,6 +504,23 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       } finally {
         local.close();
       }
+    });
+
+    await check(`${viewport.name}: a request and an answer larger than one frame cross the relay`, async () => {
+      // 1.3 MB in one comment: more than a channel message holds, so the request leaves the app in
+      // two, the answer and the event come back in two each, and the page shows all of it.
+      await visible(liveTitle).click();
+      const marker = secret("BIG");
+      const body = `${marker} ${"y".repeat(1_300_000)} END-${marker}`;
+      await page.getByLabel("Add a comment").fill(body);
+      await page.getByRole("button", { name: "Comment" }).click();
+      await until("the large comment to be shown", 60_000, () =>
+        page.evaluate((end: string) => document.body.innerText.includes(end), `END-${marker}`),
+      );
+      assert(appearsOnTheWire(marker) === null, `a large comment reached the service in ${appearsOnTheWire(marker)}`);
+      await shot("07a-large-comment");
+      await page.goBack();
+      await visible(liveTitle).waitFor();
     });
 
     await check(`${viewport.name}: the app's menus and dialogs work under the policy`, async () => {
