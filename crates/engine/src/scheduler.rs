@@ -13,6 +13,7 @@ use zerohead_core::{
 use zerohead_runner::{CancelHandle, McpEndpoint, RunHandle, RunSpec};
 use zerohead_store::{CompanyDb, RunFinish, new_token};
 
+use crate::agent_config;
 use crate::budgets::StartCheck;
 use crate::prompt::{self, TaskBrief};
 use crate::run_log::RunLog;
@@ -537,13 +538,15 @@ impl Engine {
         token: String,
     ) -> std::result::Result<RunHandle, String> {
         let config = &self.inner.config;
-        let adapter = (config.adapters)(agent.adapter).map_err(|error| error.to_string())?;
+        let saved = &agent.adapter_config;
+        let adapter = (config.adapters)(agent.adapter)
+            .map_err(|error| agent_config::redact(&error.to_string(), saved))?;
         let spec = RunSpec {
             run_id: run_id.to_string(),
             agent_id: agent.id.to_string(),
             task_id,
             adapter: agent.adapter,
-            config: agent.adapter_config.clone(),
+            config: agent_config::config_for_run(saved),
             cwd,
             prompt,
             system_append: None,
@@ -552,7 +555,10 @@ impl Engine {
             resume_session: None,
             timeout: config.run_timeout,
         };
-        adapter.start(spec).await.map_err(|error| error.to_string())
+        adapter
+            .start(spec)
+            .await
+            .map_err(|error| agent_config::redact(&error.to_string(), saved))
     }
 
     /// Runs on a blocking thread for the life of the run.

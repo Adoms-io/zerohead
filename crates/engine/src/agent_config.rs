@@ -1,0 +1,686 @@
+//! An agent's `adapter_config`: what each adapter accepts, and how secrets stay on the server
+//! (design section 5, "Agent settings").
+//!
+//! The values under `env` and `headers` are secrets. [`mask`] is what any client is shown: the
+//! names stay, every value becomes the marker `{"set": true}`. [`prepare`] is what a client's
+//! save goes through: it checks the settings against the adapter and turns each marker back into
+//! the value that was saved, so the marker can never end up stored as a value.
+
+use serde_json::{Map, Value, json};
+use zerohead_core::{AdapterKind, Agent, Event, enum_str};
+
+/// What a client sees in place of a saved secret value.
+pub fn marker() -> Value {
+    json!({"set": true})
+}
+
+/// Secrets shorter than this are not redacted from run output (same rule as the runner).
+const MIN_REDACTED: usize = 8;
+const MAX_ROWS: usize = 100;
+const MAX_NAME: usize = 128;
+const MAX_VALUE: usize = 8192;
+const MAX_TEXT: usize = 4096;
+
+// Keep these in step with the adapters in `zerohead-runner`.
+const PERMISSION_MODES: &[&str] = &[
+    "acceptEdits",
+    "auto",
+    "bypassPermissions",
+    "manual",
+    "dontAsk",
+    "plan",
+];
+const SANDBOXES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
+const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+#[derive(Clone, Copy)]
+enum Ty {
+    Text,
+    Url,
+    Bool,
+    Count,
+    OneOf(&'static [&'static str]),
+}
+
+struct Setting {
+    key: &'static str,
+    ty: Ty,
+    required: bool,
+}
+
+const fn opt(key: &'static str, ty: Ty) -> Setting {
+    Setting {
+        key,
+        ty,
+        required: false,
+    }
+}
+
+const fn req(key: &'static str, ty: Ty) -> Setting {
+    Setting {
+        key,
+        ty,
+        required: true,
+    }
+}
+
+const CLAUDE_CODE: &[Setting] = &[
+    opt("command", Ty::Text),
+    opt("model", Ty::Text),
+    opt("permission_mode", Ty::OneOf(PERMISSION_MODES)),
+    opt("allowed_tools", Ty::Text),
+    opt("max_turns", Ty::Count),
+    opt("inherit_user_mcp", Ty::Bool),
+    opt("inherit_user_settings", Ty::Bool),
+];
+const CODEX: &[Setting] = &[
+    opt("command", Ty::Text),
+    opt("model", Ty::Text),
+    opt("sandbox", Ty::OneOf(SANDBOXES)),
+    opt("bypass_approvals_and_sandbox", Ty::Bool),
+];
+const OPENCODE: &[Setting] = &[
+    opt("command", Ty::Text),
+    opt("model", Ty::Text),
+    opt("agent", Ty::Text),
+    opt("auto_approve", Ty::Bool),
+];
+const PI: &[Setting] = &[
+    opt("command", Ty::Text),
+    opt("provider", Ty::Text),
+    opt("model", Ty::Text),
+    opt("thinking", Ty::OneOf(THINKING_LEVELS)),
+    opt("tools", Ty::Text),
+    opt("exclude_tools", Ty::Text),
+    opt("session_dir", Ty::Text),
+];
+const HTTP: &[Setting] = &[req("url", Ty::Url)];
+const PROCESS: &[Setting] = &[req("command", Ty::Text)];
+/// What an unavailable kind (`cursor`) may still show, so an old agent is displayed as it is.
+const UNAVAILABLE: &[Setting] = &[opt("command", Ty::Text), opt("model", Ty::Text)];
+
+fn settings(kind: AdapterKind) -> &'static [Setting] {
+    match kind {
+        AdapterKind::ClaudeCode => CLAUDE_CODE,
+        AdapterKind::Codex => CODEX,
+        AdapterKind::Opencode => OPENCODE,
+        AdapterKind::Pi => PI,
+        AdapterKind::Http => HTTP,
+        AdapterKind::Process => PROCESS,
+        AdapterKind::Cursor => UNAVAILABLE,
+    }
+}
+
+/// The name of the secret list this kind has: `headers` for `http`, `env` for the others.
+fn list_key(kind: AdapterKind) -> &'static str {
+    match kind {
+        AdapterKind::Http => "headers",
+        _ => "env",
+    }
+}
+
+/// Whether an adapter exists for this kind of agent.
+pub fn is_available(kind: AdapterKind) -> bool {
+    zerohead_runner::adapter(kind).is_ok()
+}
+
+fn setting_names(kind: AdapterKind) -> String {
+    let mut names: Vec<&str> = settings(kind).iter().map(|setting| setting.key).collect();
+    names.push(list_key(kind));
+    names.join(", ")
+}
+
+/// What a client may be shown of `config`: the settings the kind has, with every secret value
+/// replaced by the marker. Anything else in the stored JSON (an old `secrets` list, a key the
+/// adapter does not know) is left out, so nothing a person typed into it can leave the server.
+pub fn mask(kind: AdapterKind, config: &Value) -> Value {
+    let mut out = Map::new();
+    let Some(config) = config.as_object() else {
+        return Value::Object(out);
+    };
+    for setting in settings(kind) {
+        if let Some(value) = config.get(setting.key)
+            && matches!(value, Value::String(_) | Value::Bool(_) | Value::Number(_))
+        {
+            out.insert(setting.key.to_owned(), value.clone());
+        }
+    }
+    let list = list_key(kind);
+    if let Some(value) = config.get(list) {
+        let names = match value {
+            Value::Object(rows) => rows.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        out.insert(
+            list.to_owned(),
+            Value::Object(names.into_iter().map(|name| (name, marker())).collect()),
+        );
+    }
+    Value::Object(out)
+}
+
+/// The agent as any client may see it.
+pub fn mask_agent(mut agent: Agent) -> Agent {
+    agent.adapter_config = mask(agent.adapter, &agent.adapter_config);
+    agent
+}
+
+/// The event as any client may see it. Every event goes through here before it is sent.
+pub fn mask_event(event: Event) -> Event {
+    match event {
+        Event::AgentCreated { agent } => Event::AgentCreated {
+            agent: mask_agent(agent),
+        },
+        Event::AgentUpdated { agent } => Event::AgentUpdated {
+            agent: mask_agent(agent),
+        },
+        other => other,
+    }
+}
+
+/// Checks a client's settings for `kind` and returns what to store.
+///
+/// `stored` is the agent's saved config when the kind is not changing, and `None` for a new
+/// agent or a new kind (nothing carries over to a different adapter).
+///
+/// In the secret list, a string is a new value, the marker keeps the saved value of the same
+/// name, and a name that is not sent is removed. A marker with nothing saved under that name is
+/// refused. The marker object is never stored. Errors name the setting and never contain a value.
+pub fn prepare(kind: AdapterKind, stored: Option<&Value>, sent: &Value) -> Result<Value, String> {
+    let name = enum_str(&kind);
+    if !is_available(kind) {
+        return Err(format!(
+            "adapter: {name} is not available yet; there is no {name} adapter to run it"
+        ));
+    }
+    let sent = sent.as_object().ok_or("adapter_config must be an object")?;
+    if sent.contains_key("args") {
+        return Err(format!(
+            "adapter_config.args: free-form arguments are not supported; the settings are {}",
+            setting_names(kind)
+        ));
+    }
+    if sent.contains_key("secrets") {
+        return Err(
+            "adapter_config.secrets: not a setting; values in env and headers are hidden and \
+             kept out of run output automatically"
+                .to_owned(),
+        );
+    }
+    let list = list_key(kind);
+    let mut out = Map::new();
+    for (key, value) in sent {
+        if key == list {
+            continue;
+        }
+        let Some(setting) = settings(kind).iter().find(|setting| setting.key == key) else {
+            return Err(format!(
+                "adapter_config.{key}: not a setting of the {name} adapter; the settings are {}",
+                setting_names(kind)
+            ));
+        };
+        out.insert(key.clone(), check_setting(&name, setting, value)?);
+    }
+    for setting in settings(kind) {
+        if setting.required && !out.contains_key(setting.key) {
+            return Err(format!(
+                "adapter_config.{}: required for {} agents",
+                setting.key,
+                if kind == AdapterKind::Http {
+                    "an http"
+                } else {
+                    "a process"
+                }
+            ));
+        }
+    }
+    if kind == AdapterKind::Pi && out.contains_key("provider") && !out.contains_key("model") {
+        return Err("adapter_config.provider: needs `model` as well for a pi agent".to_owned());
+    }
+    if let Some(sent_list) = sent.get(list) {
+        let saved = stored
+            .and_then(|config| config.get(list))
+            .and_then(Value::as_object);
+        out.insert(list.to_owned(), check_list(kind, list, sent_list, saved)?);
+    }
+    // Old redaction lists are server-only: never shown, never replaced from outside.
+    if let Some(secrets) = stored.and_then(|config| config.get("secrets")) {
+        out.insert("secrets".to_owned(), secrets.clone());
+    }
+    Ok(Value::Object(out))
+}
+
+fn check_setting(adapter: &str, setting: &Setting, value: &Value) -> Result<Value, String> {
+    let key = setting.key;
+    match (setting.ty, value) {
+        (Ty::Bool, Value::Bool(_)) => Ok(value.clone()),
+        (Ty::Bool, _) => Err(format!("adapter_config.{key}: must be true or false")),
+        (Ty::Count, Value::Number(number)) if number.as_u64().is_some_and(|n| n > 0) => {
+            Ok(value.clone())
+        }
+        (Ty::Count, _) => Err(format!(
+            "adapter_config.{key}: must be a whole number above 0"
+        )),
+        (ty, Value::String(text)) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return Err(format!(
+                    "adapter_config.{key}: must not be empty; leave it out to use the default"
+                ));
+            }
+            if text.len() > MAX_TEXT {
+                return Err(format!("adapter_config.{key}: is too long"));
+            }
+            match ty {
+                Ty::OneOf(choices) if !choices.contains(&text) => Err(format!(
+                    "adapter_config.{key}: must be one of {}",
+                    choices.join(", ")
+                )),
+                Ty::Url => check_url(text).map(|()| Value::String(text.to_owned())),
+                _ => Ok(Value::String(text.to_owned())),
+            }
+        }
+        _ => Err(format!(
+            "adapter_config.{key}: must be text for the {adapter} adapter"
+        )),
+    }
+}
+
+fn check_url(text: &str) -> Result<(), String> {
+    let rest = text
+        .strip_prefix("http://")
+        .or_else(|| text.strip_prefix("https://"));
+    match rest {
+        Some(rest)
+            if !rest.is_empty()
+                && !rest.starts_with('/')
+                && !text.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+        {
+            Ok(())
+        }
+        _ => Err("adapter_config.url: must be an http:// or https:// address".to_owned()),
+    }
+}
+
+fn check_list(
+    kind: AdapterKind,
+    list: &str,
+    sent: &Value,
+    saved: Option<&Map<String, Value>>,
+) -> Result<Value, String> {
+    let rows = sent
+        .as_object()
+        .ok_or_else(|| format!("adapter_config.{list}: must be an object of names and values"))?;
+    if rows.len() > MAX_ROWS {
+        return Err(format!(
+            "adapter_config.{list}: at most {MAX_ROWS} entries are allowed"
+        ));
+    }
+    let mut out = Map::new();
+    for (name, value) in rows {
+        let at = format!("adapter_config.{list}.{name}");
+        check_name(kind, name).map_err(|why| format!("adapter_config.{list}: {why}"))?;
+        let value = match value {
+            Value::String(text) if text.is_empty() => {
+                return Err(format!(
+                    "{at}: the value must not be empty; remove the entry to unset it"
+                ));
+            }
+            Value::String(text) if text.len() > MAX_VALUE => {
+                return Err(format!("{at}: the value is too long"));
+            }
+            Value::String(text) if kind == AdapterKind::Http && !header_value_ok(text) => {
+                return Err(format!(
+                    "{at}: the value must be one line of visible characters"
+                ));
+            }
+            Value::String(text) if text.contains('\0') => {
+                return Err(format!("{at}: the value must not contain a NUL character"));
+            }
+            Value::String(_) => value.clone(),
+            keep if *keep == marker() => match saved.and_then(|rows| rows.get(name)) {
+                Some(Value::String(text)) if !text.is_empty() => Value::String(text.clone()),
+                _ => return Err(format!("{at}: there is no saved value to keep")),
+            },
+            _ => return Err(format!("{at}: the value must be text")),
+        };
+        out.insert(name.clone(), value);
+    }
+    Ok(Value::Object(out))
+}
+
+fn check_name(kind: AdapterKind, name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > MAX_NAME {
+        return Err("a name must be 1 to 128 characters".to_owned());
+    }
+    let ok = if kind == AdapterKind::Http {
+        // An HTTP header name is a token (RFC 9110).
+        name.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c))
+    } else {
+        name.chars()
+            .all(|c| !c.is_whitespace() && !c.is_control() && c != '=')
+    };
+    if ok {
+        Ok(())
+    } else if kind == AdapterKind::Http {
+        Err("a header name may only use letters, digits and !#$%&'*+-.^_`|~".to_owned())
+    } else {
+        Err("a name must not contain spaces, control characters or `=`".to_owned())
+    }
+}
+
+fn header_value_ok(text: &str) -> bool {
+    text.chars()
+        .all(|c| c == '\t' || (c >= ' ' && c != '\u{7f}'))
+}
+
+/// The saved values the runner must keep out of run output, besides the run's own token.
+pub fn secret_values(config: &Value) -> Vec<String> {
+    let mut values = Vec::new();
+    for key in ["env", "headers"] {
+        if let Some(rows) = config.get(key).and_then(Value::as_object) {
+            values.extend(rows.values().filter_map(Value::as_str).map(str::to_owned));
+        }
+    }
+    if let Some(list) = config.get("secrets").and_then(Value::as_array) {
+        values.extend(list.iter().filter_map(Value::as_str).map(str::to_owned));
+    }
+    values.retain(|value| value.len() >= MIN_REDACTED);
+    values
+}
+
+/// The config handed to the runner: what was saved, plus every saved secret value in `secrets`
+/// so the runner removes it from output.
+pub fn config_for_run(config: &Value) -> Value {
+    let mut config = config.clone();
+    let values = secret_values(&config);
+    if let Some(object) = config.as_object_mut() {
+        object.insert("secrets".to_owned(), json!(values));
+    }
+    config
+}
+
+/// Removes every saved secret value from text that is going to be stored or shown.
+pub fn redact(text: &str, config: &Value) -> String {
+    let mut values = secret_values(config);
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    let mut text = text.to_owned();
+    for value in values {
+        text = text.replace(&value, "[redacted]");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(kind: AdapterKind, stored: Option<&Value>, sent: Value) -> Value {
+        prepare(kind, stored, &sent).unwrap()
+    }
+
+    fn err(kind: AdapterKind, stored: Option<&Value>, sent: Value) -> String {
+        prepare(kind, stored, &sent).unwrap_err()
+    }
+
+    #[test]
+    fn mask_keeps_names_and_hides_every_value() {
+        let stored = json!({
+            "command": "claude", "model": "opus", "max_turns": 3,
+            "env": {"ANTHROPIC_API_KEY": "sk-secret-value", "OTHER": "x"},
+            "secrets": ["sk-secret-value"],
+            "api_key": "sk-typed-into-a-wrong-key",
+        });
+        let view = mask(AdapterKind::ClaudeCode, &stored);
+        assert_eq!(
+            view,
+            json!({
+                "command": "claude", "model": "opus", "max_turns": 3,
+                "env": {"ANTHROPIC_API_KEY": {"set": true}, "OTHER": {"set": true}},
+            })
+        );
+        let view = mask(
+            AdapterKind::Http,
+            &json!({"url": "https://x.test", "headers": {"Authorization": "Bearer abc"}}),
+        );
+        assert_eq!(
+            view,
+            json!({"url": "https://x.test", "headers": {"Authorization": {"set": true}}})
+        );
+        assert!(!view.to_string().contains("abc"));
+        // A corrupt list never leaks either.
+        let view = mask(AdapterKind::Process, &json!({"env": "TOKEN=abcdefgh"}));
+        assert_eq!(view, json!({"env": {}}));
+        assert_eq!(mask(AdapterKind::Codex, &json!("text")), json!({}));
+    }
+
+    #[test]
+    fn keep_replace_and_remove_a_secret() {
+        let stored = json!({"command": "run", "env": {"A": "alpha-value", "B": "beta-value", "C": "gamma-value"}});
+        let saved = ok(
+            AdapterKind::Process,
+            Some(&stored),
+            json!({"command": "run", "env": {"A": {"set": true}, "B": "new-beta", "D": "delta"}}),
+        );
+        assert_eq!(
+            saved,
+            json!({"command": "run", "env": {"A": "alpha-value", "B": "new-beta", "D": "delta"}})
+        );
+        // Not sent means removed; sending no list at all removes them all.
+        let saved = ok(
+            AdapterKind::Process,
+            Some(&stored),
+            json!({"command": "run"}),
+        );
+        assert_eq!(saved, json!({"command": "run"}));
+    }
+
+    #[test]
+    fn the_marker_cannot_be_saved_as_a_value() {
+        let marker_row = json!({"command": "run", "env": {"NEW": {"set": true}}});
+        let message = err(AdapterKind::Process, None, marker_row.clone());
+        assert!(
+            message.contains("env.NEW") && message.contains("no saved value"),
+            "{message}"
+        );
+        let stored = json!({"command": "run", "env": {"OTHER": "value-1234"}});
+        let message = err(AdapterKind::Process, Some(&stored), marker_row);
+        assert!(message.contains("env.NEW"), "{message}");
+        // Other shapes are refused too.
+        for bad in [
+            json!({"set": false}),
+            json!({"set": true, "x": 1}),
+            json!(true),
+            json!(5),
+            json!(null),
+            json!(["a"]),
+        ] {
+            let message = err(
+                AdapterKind::Process,
+                Some(&stored),
+                json!({"command": "run", "env": {"OTHER": bad}}),
+            );
+            assert!(message.contains("env.OTHER"), "{message}");
+        }
+        // The text of the marker is just a string like any other.
+        let saved = ok(
+            AdapterKind::Process,
+            None,
+            json!({"command": "run", "env": {"X": "{\"set\":true}"}}),
+        );
+        assert_eq!(saved["env"]["X"], json!("{\"set\":true}"));
+    }
+
+    #[test]
+    fn changing_kind_carries_nothing_over() {
+        let stored = json!({"command": "x", "env": {"A": "alpha-value"}});
+        // The caller passes `None` for a new kind, so a marker has nothing to keep.
+        let message = err(
+            AdapterKind::Codex,
+            None,
+            json!({"env": {"A": {"set": true}}}),
+        );
+        assert!(message.contains("env.A"), "{message}");
+        let _ = stored;
+    }
+
+    #[test]
+    fn validation_names_the_setting() {
+        let cases = [
+            (AdapterKind::Http, json!({}), "url"),
+            (AdapterKind::Http, json!({"url": "ftp://x"}), "url"),
+            (AdapterKind::Http, json!({"url": "https://"}), "url"),
+            (
+                AdapterKind::Http,
+                json!({"url": "https://x", "env": {}}),
+                "env",
+            ),
+            (
+                AdapterKind::Http,
+                json!({"url": "https://x", "command": "a"}),
+                "command",
+            ),
+            (
+                AdapterKind::Http,
+                json!({"url": "https://x", "headers": {"Bad Name": "v"}}),
+                "headers",
+            ),
+            (
+                AdapterKind::Http,
+                json!({"url": "https://x", "headers": {"A": "v\nw"}}),
+                "headers.A",
+            ),
+            (AdapterKind::Process, json!({}), "command"),
+            (AdapterKind::Process, json!({"command": " "}), "command"),
+            (
+                AdapterKind::Process,
+                json!({"command": "a", "model": "m"}),
+                "model",
+            ),
+            (
+                AdapterKind::Process,
+                json!({"command": "a", "args": ["x"]}),
+                "args",
+            ),
+            (
+                AdapterKind::Process,
+                json!({"command": "a", "secrets": ["abcdefgh"]}),
+                "secrets",
+            ),
+            (
+                AdapterKind::Process,
+                json!({"command": "a", "env": {"A=B": "v"}}),
+                "env",
+            ),
+            (
+                AdapterKind::Process,
+                json!({"command": "a", "env": {"A": ""}}),
+                "env.A",
+            ),
+            (
+                AdapterKind::Codex,
+                json!({"sandbox": "everything"}),
+                "sandbox",
+            ),
+            (
+                AdapterKind::Codex,
+                json!({"bypass_approvals_and_sandbox": "yes"}),
+                "bypass_approvals_and_sandbox",
+            ),
+            (
+                AdapterKind::ClaudeCode,
+                json!({"max_turns": 0}),
+                "max_turns",
+            ),
+            (
+                AdapterKind::ClaudeCode,
+                json!({"max_turns": "3"}),
+                "max_turns",
+            ),
+            (
+                AdapterKind::ClaudeCode,
+                json!({"permission_mode": "yolo"}),
+                "permission_mode",
+            ),
+            (
+                AdapterKind::Opencode,
+                json!({"auto_approve": 1}),
+                "auto_approve",
+            ),
+            (AdapterKind::Pi, json!({"provider": "openai"}), "provider"),
+            (AdapterKind::Pi, json!({"thinking": "lots"}), "thinking"),
+        ];
+        for (kind, config, named) in cases {
+            let message = err(kind, None, config.clone());
+            assert!(message.starts_with("adapter_config"), "{config}: {message}");
+            assert!(message.contains(named), "{config}: {message}");
+        }
+        let message = err(AdapterKind::Cursor, None, json!({}));
+        assert!(
+            message.contains("cursor") && message.contains("not available yet"),
+            "{message}"
+        );
+        assert_eq!(
+            err(AdapterKind::Codex, None, json!("x")),
+            "adapter_config must be an object"
+        );
+    }
+
+    #[test]
+    fn valid_settings_are_accepted_for_every_kind() {
+        let cases = [
+            (AdapterKind::ClaudeCode, json!({})),
+            (
+                AdapterKind::ClaudeCode,
+                json!({"command": "claude", "model": "opus", "permission_mode": "plan", "allowed_tools": "Bash", "max_turns": 5, "inherit_user_mcp": true, "inherit_user_settings": false, "env": {"K": "v"}}),
+            ),
+            (
+                AdapterKind::Codex,
+                json!({"sandbox": "read-only", "bypass_approvals_and_sandbox": false}),
+            ),
+            (
+                AdapterKind::Opencode,
+                json!({"agent": "build", "auto_approve": false, "model": "a/b"}),
+            ),
+            (
+                AdapterKind::Pi,
+                json!({"provider": "openai", "model": "gpt", "thinking": "high", "tools": "a,b", "exclude_tools": "c", "session_dir": "d", "env": {"OPENAI_API_KEY": "sk-1234567890"}}),
+            ),
+            (
+                AdapterKind::Http,
+                json!({"url": "https://agent.test/run", "headers": {"Authorization": "Bearer abcdefgh", "X-Api-Key": "k"}}),
+            ),
+            (
+                AdapterKind::Process,
+                json!({"command": "./run.sh", "env": {"A": "b"}}),
+            ),
+        ];
+        for (kind, config) in cases {
+            assert_eq!(ok(kind, None, config.clone()), config, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn old_redaction_lists_are_kept_but_never_sent() {
+        let stored = json!({"command": "run", "secrets": ["old-secret-value"]});
+        let saved = ok(
+            AdapterKind::Process,
+            Some(&stored),
+            json!({"command": "run2"}),
+        );
+        assert_eq!(saved["secrets"], json!(["old-secret-value"]));
+        assert!(mask(AdapterKind::Process, &saved).get("secrets").is_none());
+    }
+
+    #[test]
+    fn run_config_and_error_redaction_use_every_saved_secret() {
+        let config = json!({"command": "run", "env": {"A": "alpha-secret", "S": "short"}, "headers": {"H": "header-secret"}});
+        let run = config_for_run(&config);
+        assert_eq!(run["secrets"], json!(["alpha-secret", "header-secret"]));
+        assert_eq!(
+            redact("failed with alpha-secret and short", &config),
+            "failed with [redacted] and short"
+        );
+    }
+}
