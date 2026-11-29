@@ -8,7 +8,9 @@ mod db;
 mod instance;
 mod secret;
 
-pub use company::{CompanyDb, NewAgent, NewTask, RunFilter, RunFinish, TaskFilter, TaskPatch};
+pub use company::{
+    CompanyDb, NewAgent, NewTask, RecordedProcess, RunFilter, RunFinish, TaskFilter, TaskPatch,
+};
 pub use instance::Store;
 pub use secret::new_token;
 

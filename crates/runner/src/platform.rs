@@ -2,9 +2,10 @@
 //! (process groups on macOS and Linux, a Job Object on Windows, both through `process-wrap`),
 //! and the signals that ask zerohead itself to stop.
 //!
-//! [`process_start_time`] and [`kill_process_tree`] are for a later server restart: record the
-//! start time when a run starts, and after a crash kill that process only if the same one is
-//! still there. The start time is not on `RunEvent`, because that type lives in `zerohead-core`.
+//! [`process_start_time`] and [`kill_process_tree`] identify a process by id and start time.
+//! The engine records [`ProcessStartedAt`] when a run starts and, after a crash, kills that
+//! process only if the same one is still there. The start time is not on `RunEvent`, because
+//! that type lives in `zerohead-core`.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -24,6 +25,18 @@ pub(crate) type Child = Box<dyn ChildWrapper>;
 /// Elsewhere it is seconds since the unix epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProcessStartedAt(u128);
+
+impl ProcessStartedAt {
+    /// Decimal text for storage. A start time does not fit in a 64-bit integer.
+    pub fn to_persist(self) -> String {
+        self.0.to_string()
+    }
+
+    /// The inverse of [`Self::to_persist`]. Anything else is `None`, so it is never used to kill.
+    pub fn from_persist(value: &str) -> Option<Self> {
+        value.parse().ok().map(Self)
+    }
+}
 
 /// The start time of a running process.
 ///
@@ -318,6 +331,19 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn a_start_time_round_trips_as_decimal_text() {
+        let started = ProcessStartedAt(1_234_567_890_123_456_789);
+        assert_eq!(
+            ProcessStartedAt::from_persist(&started.to_persist()),
+            Some(started)
+        );
+        assert_eq!(ProcessStartedAt::from_persist("not-a-time"), None);
+        assert_eq!(ProcessStartedAt::from_persist(""), None);
+        assert_eq!(ProcessStartedAt::from_persist("1.0"), None);
+        assert_eq!(ProcessStartedAt::from_persist(" 1"), None);
+    }
 
     #[test]
     fn stat_comm_may_contain_parentheses() {

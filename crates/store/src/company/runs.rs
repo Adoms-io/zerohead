@@ -26,6 +26,15 @@ pub struct RunFinish {
     pub result_text: Option<String>,
 }
 
+/// An agent process recorded on a run that a crash may have left alive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedProcess {
+    pub run_id: RunId,
+    pub pid: u32,
+    /// Decimal process start time. Empty when the row has a pid and no start time.
+    pub started_at: String,
+}
+
 impl CompanyDb {
     // Wakeups
 
@@ -136,6 +145,96 @@ impl CompanyDb {
         Ok(runs.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Records the process that is running this run. Both values are required: a pid with no
+    /// start time must not be stored, because a later restart would not know which process it was.
+    pub fn set_run_process(&self, id: &RunId, pid: u32, started_at: &str) -> Result<()> {
+        let updated = self.conn().execute(
+            "UPDATE runs SET pid = ?2, process_started_at = ?3, updated_at = ?4 WHERE id = ?1",
+            params![id.as_str(), i64::from(pid), started_at, now_ms()],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::NotFound(format!("run {id}")));
+        }
+        Ok(())
+    }
+
+    /// The recorded process, or `None` when this run has no pid and no start time.
+    pub fn run_process(&self, id: &RunId) -> Result<Option<(u32, String)>> {
+        let found = self
+            .conn()
+            .query_row(
+                "SELECT pid, process_started_at FROM runs WHERE id = ?1",
+                [id.as_str()],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<i64>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((pid, started_at)) = found else {
+            return Err(StoreError::NotFound(format!("run {id}")));
+        };
+        match (pid, started_at) {
+            (Some(pid), Some(started_at)) => {
+                let pid = u32::try_from(pid).map_err(|_| {
+                    StoreError::Conflict(format!("run {id} has a pid that is not a process id"))
+                })?;
+                Ok(Some((pid, started_at)))
+            }
+            (None, None) => Ok(None),
+            _ => Ok(None),
+        }
+    }
+
+    /// Queued or running runs that have a pid. Recovery uses this before it fails those runs.
+    /// A missing start time is an empty string, which the caller must not treat as a real one.
+    pub fn orphaned_processes(&self) -> Result<Vec<RecordedProcess>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT id, pid, process_started_at FROM runs
+             WHERE status IN ('queued', 'running') AND pid IS NOT NULL",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        let mut recorded = Vec::new();
+        for row in rows {
+            let (id, pid, started_at) = row?;
+            let Ok(pid) = u32::try_from(pid) else {
+                continue;
+            };
+            recorded.push(RecordedProcess {
+                run_id: RunId::from(id),
+                pid,
+                started_at: started_at.unwrap_or_default(),
+            });
+        }
+        Ok(recorded)
+    }
+
+    /// Appends `note` to the run's error without changing its status.
+    pub fn note_run_error(&self, id: &RunId, note: &str) -> Result<()> {
+        let updated = self.conn().execute(
+            "UPDATE runs SET error = CASE
+                 WHEN error IS NULL OR error = '' THEN ?2
+                 ELSE error || '; ' || ?2
+             END,
+             updated_at = ?3
+             WHERE id = ?1",
+            params![id.as_str(), note, now_ms()],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::NotFound(format!("run {id}")));
+        }
+        Ok(())
+    }
+
     /// The agent process has started.
     pub fn mark_run_running(&self, id: &RunId) -> Result<Run> {
         let conn = self.conn();
@@ -238,8 +337,9 @@ impl CompanyDb {
 
     /// Restart recovery. Nothing is running when the server starts, so in one transaction: runs
     /// still queued or running become `failed` with error `orphaned`, every task checkout is
-    /// released and claimed wakeups are marked done. Pending wakeups are kept. Returns the runs
-    /// it failed.
+    /// released and claimed wakeups are marked done. Pending wakeups are kept. A note already
+    /// stored on the run (a process that could not be killed) is kept after `orphaned`. Returns
+    /// the runs it failed.
     pub fn fail_orphaned_runs(&self) -> Result<Vec<Run>> {
         let now = now_ms();
         let mut conn = self.conn();
@@ -251,8 +351,12 @@ impl CompanyDb {
             ids.collect::<rusqlite::Result<_>>()?
         };
         tx.execute(
-            "UPDATE runs SET status = 'failed', error = 'orphaned', finished_at = ?1,
-                 updated_at = ?1
+            "UPDATE runs SET status = 'failed',
+                 error = CASE
+                     WHEN error IS NULL OR error = '' THEN 'orphaned'
+                     ELSE 'orphaned; ' || error
+                 END,
+                 finished_at = ?1, updated_at = ?1
              WHERE status IN ('queued', 'running')",
             [now],
         )?;
@@ -546,6 +650,39 @@ mod tests {
         assert_eq!(
             db.get_wakeup(&wakeup.id).unwrap().status,
             WakeupStatus::Done
+        );
+    }
+
+    #[test]
+    fn a_recorded_process_is_kept_on_the_orphan_error_when_it_could_not_be_killed() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        db.add_wakeup(&agent.id, None, WakeReason::Manual).unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        db.mark_run_running(&run.id).unwrap();
+        assert_eq!(db.run_process(&run.id).unwrap(), None);
+        db.set_run_process(&run.id, 4242, "99").unwrap();
+        assert_eq!(
+            db.run_process(&run.id).unwrap(),
+            Some((4242, "99".to_owned()))
+        );
+        let recorded = db.orphaned_processes().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].run_id, run.id);
+        assert_eq!(recorded[0].pid, 4242);
+        assert_eq!(recorded[0].started_at, "99");
+
+        db.note_run_error(&run.id, "could not kill process 4242: permission denied")
+            .unwrap();
+        let orphans = db.fail_orphaned_runs().unwrap();
+        assert_eq!(
+            orphans[0].error.as_deref(),
+            Some("orphaned; could not kill process 4242: permission denied")
+        );
+        assert!(
+            db.orphaned_processes().unwrap().is_empty(),
+            "a finished run is not killed again"
         );
     }
 

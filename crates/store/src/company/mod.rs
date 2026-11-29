@@ -16,13 +16,14 @@ use zerohead_core::{
 use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
 use crate::{Result, StoreError};
 
-pub use runs::{RunFilter, RunFinish};
+pub use runs::{RecordedProcess, RunFilter, RunFinish};
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
 
 const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0001_init.sql"),
     include_str!("../../migrations/company/0002_pending_wakeups_index.sql"),
     include_str!("../../migrations/company/0003_agent_limits_and_heartbeat.sql"),
+    include_str!("../../migrations/company/0004_run_process.sql"),
 ];
 
 pub struct CompanyDb {

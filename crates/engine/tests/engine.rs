@@ -287,7 +287,7 @@ fn drain(events: &mut tokio::sync::broadcast::Receiver<Published>) -> Vec<Event>
     seen
 }
 
-async fn eventually(what: &str, check: impl Fn() -> bool) {
+async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
     let deadline = Instant::now() + PATIENCE;
     while !check() {
         assert!(Instant::now() < deadline, "never happened: {what}");
@@ -1353,4 +1353,218 @@ async fn a_hung_agent_is_killed_at_the_timeout() {
     assert_eq!(h.db.get_task(&task.id).unwrap().checkout_run_id, None);
     h.run_once().await;
     assert_eq!(h.runs().len(), 1, "a timed-out run is not retried");
+}
+
+#[tokio::test]
+async fn a_started_run_records_the_process_it_started() {
+    let fake_agent = zerohead_fake_agent::binary_path();
+    let h = harness_with(Mode::Succeed, |config| {
+        config.adapters = Arc::new(zerohead_runner::adapter);
+        config.run_timeout = Duration::from_secs(60);
+        config.mcp_url = None;
+    });
+    let agent = h.agent_with("Ada", |new| {
+        new.adapter_config = json!({
+            "command": fake_agent,
+            "env": {"ZEROHEAD_FAKE_SCENARIO": "hang"},
+        });
+    });
+    h.task("Hang", Some(&agent));
+    h.engine.tick().await.unwrap();
+
+    eventually("the run records its process", || {
+        let Some(run) = h.runs().into_iter().next() else {
+            return false;
+        };
+        let Ok(Some((pid, started))) = h.db.run_process(&run.id) else {
+            return false;
+        };
+        zerohead_runner::platform::process_start_time(pid)
+            .is_ok_and(|actual| actual.to_persist() == started)
+    })
+    .await;
+
+    let run = h.runs().remove(0);
+    let (pid, started) = h.db.run_process(&run.id).unwrap().unwrap();
+    h.shutdown().await;
+    match zerohead_runner::platform::process_start_time(pid) {
+        Err(_) => {}
+        Ok(actual) => assert_ne!(
+            actual.to_persist(),
+            started,
+            "shutdown left the agent process running"
+        ),
+    }
+    assert_eq!(h.db.get_run(&run.id).unwrap().status, RunStatus::Cancelled);
+}
+
+/// A hang the engine does not own, so dropping the test does not depend on the runner's
+/// kill-on-drop. `Drop` still kills it if recovery does not.
+struct Hang {
+    child: Option<std::process::Child>,
+    pid: u32,
+    started: zerohead_runner::platform::ProcessStartedAt,
+    port: u16,
+}
+
+impl Drop for Hang {
+    fn drop(&mut self) {
+        let _ = zerohead_runner::platform::kill_process_tree(self.pid, self.started);
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn spawn_hang() -> Hang {
+    let mut child = std::process::Command::new(zerohead_fake_agent::binary_path())
+        .env("ZEROHEAD_FAKE_SCENARIO", "hang")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the fake agent starts");
+    let pid = child.id();
+    let started = zerohead_runner::platform::process_start_time(pid).expect("start time");
+    let stdout = child.stdout.take().expect("stdout");
+    let port = read_leaf_port(stdout);
+    Hang {
+        child: Some(child),
+        pid,
+        started,
+        port,
+    }
+}
+
+fn read_leaf_port(stdout: std::process::ChildStdout) -> u16 {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let reader = std::io::BufReader::new(stdout);
+        for line in std::io::BufRead::lines(reader) {
+            let Ok(line) = line else {
+                return;
+            };
+            let Some(index) = line.find("leaf port ") else {
+                continue;
+            };
+            let digits: String = line[index + "leaf port ".len()..]
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect();
+            if let Ok(port) = digits.parse::<u16>() {
+                let _ = sender.send(port);
+            }
+            return;
+        }
+    });
+    receiver
+        .recv_timeout(PATIENCE)
+        .expect("the hang never reported a leaf port")
+}
+
+fn port_open(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200))
+        .is_ok()
+}
+
+fn unused_pid() -> u32 {
+    let mut pid = u32::MAX;
+    while zerohead_runner::platform::process_start_time(pid).is_ok() {
+        pid = pid.saturating_sub(1);
+        assert!(pid > 1_000_000, "could not find an unused pid");
+    }
+    pid
+}
+
+fn leave_running(h: &Harness, name: &str) -> Run {
+    let agent = h.agent(name);
+    assert!(
+        h.db.add_wakeup(&agent.id, None, WakeReason::Manual)
+            .unwrap()
+    );
+    let wakeup =
+        h.db.pending_wakeups()
+            .unwrap()
+            .into_iter()
+            .find(|wakeup| wakeup.agent_id == agent.id)
+            .expect("the wakeup");
+    let run = h.db.claim_wakeup(&wakeup).unwrap().unwrap();
+    h.db.mark_run_running(&run.id).unwrap()
+}
+
+#[tokio::test]
+async fn recovery_kills_a_process_left_by_a_crash_and_spares_a_reused_id() {
+    let mut victim = spawn_hang();
+    let spare = spawn_hang();
+    assert!(port_open(victim.port), "the victim leaf is listening");
+    assert!(port_open(spare.port), "the spared leaf is listening");
+
+    let h = harness(Mode::Succeed);
+    let victim_run = leave_running(&h, "Victim");
+    let spare_run = leave_running(&h, "Spare");
+    let unreadable = leave_running(&h, "Unreadable");
+    let gone = leave_running(&h, "Gone");
+    let wrong = spare
+        .started
+        .to_persist()
+        .parse::<u128>()
+        .unwrap()
+        .wrapping_add(1)
+        .to_string();
+    let unused = unused_pid();
+    h.db.set_run_process(&victim_run.id, victim.pid, &victim.started.to_persist())
+        .unwrap();
+    h.db.set_run_process(&spare_run.id, spare.pid, &wrong)
+        .unwrap();
+    h.db.set_run_process(&unreadable.id, unused, "not-a-time")
+        .unwrap();
+    h.db.set_run_process(&gone.id, unused_pid(), "1").unwrap();
+
+    // The engine does not own these processes. This is the restart after a hard crash.
+    h.engine.recover().unwrap();
+
+    eventually("the crashed agent's port closes", || {
+        !port_open(victim.port)
+    })
+    .await;
+    eventually("the crashed agent exits", || {
+        victim
+            .child
+            .as_mut()
+            .and_then(|child| child.try_wait().ok())
+            .flatten()
+            .is_some()
+    })
+    .await;
+    assert!(
+        port_open(spare.port),
+        "a recorded id whose start time does not match is left alone"
+    );
+    // Reaped above. A new process would have a different start time.
+    match zerohead_runner::platform::process_start_time(victim.pid) {
+        Err(_) => {}
+        Ok(actual) => assert_ne!(actual.to_persist(), victim.started.to_persist()),
+    }
+    assert_eq!(
+        zerohead_runner::platform::process_start_time(spare.pid)
+            .unwrap()
+            .to_persist(),
+        spare.started.to_persist()
+    );
+
+    let error = |run: &Run| h.db.get_run(&run.id).unwrap().error;
+    assert_eq!(error(&victim_run).as_deref(), Some("orphaned"));
+    assert_eq!(error(&spare_run).as_deref(), Some("orphaned"));
+    assert_eq!(error(&gone).as_deref(), Some("orphaned"));
+    let unreadable_error = format!(
+        "orphaned; could not kill process {unused}: start time \"not-a-time\" is not a process start time"
+    );
+    assert_eq!(
+        error(&unreadable).as_deref(),
+        Some(unreadable_error.as_str())
+    );
+    for run in [&victim_run, &spare_run, &unreadable, &gone] {
+        assert_eq!(h.db.get_run(&run.id).unwrap().status, RunStatus::Failed);
+    }
 }
