@@ -14,7 +14,17 @@ pub(crate) struct TaskBrief {
     pub blockers: Vec<Task>,
 }
 
-pub(crate) fn build(agent: &Agent, brief: Option<&TaskBrief>) -> String {
+/// Relevant company memory for a run: a search summary and the task's handoff page, if any.
+pub(crate) struct MemoryBrief {
+    pub summary: String,
+    pub handoff: Option<String>,
+}
+
+pub(crate) fn build(
+    agent: &Agent,
+    brief: Option<&TaskBrief>,
+    memory: Option<&MemoryBrief>,
+) -> String {
     let mut prompt = format!(
         "You are {}, {}, working at a company that is run through zerohead.\n",
         agent.name, agent.title
@@ -29,8 +39,30 @@ pub(crate) fn build(agent: &Agent, brief: Option<&TaskBrief>) -> String {
              matters most.\n",
         ),
     }
+    if let Some(memory) = memory {
+        memory_section(&mut prompt, memory);
+    }
     prompt.push_str(HOW_TO_WORK);
     prompt
+}
+
+fn memory_section(prompt: &mut String, memory: &MemoryBrief) {
+    let summary = memory.summary.trim();
+    let handoff = memory
+        .handoff
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    if summary.is_empty() && handoff.is_none() {
+        return;
+    }
+    prompt.push_str("\n## Company memory\n");
+    if !summary.is_empty() {
+        let _ = write!(prompt, "\n{summary}\n");
+    }
+    if let Some(handoff) = handoff {
+        let _ = write!(prompt, "\n### Task handoff\n\n{handoff}\n");
+    }
 }
 
 fn task_section(prompt: &mut String, brief: &TaskBrief) {
@@ -80,6 +112,17 @@ Use the zerohead tools:
 - task_set_status: move a task to in_progress, in_review, blocked or done. A task with open \
 blockers cannot be set to done.
 - task_create: create a task for yourself or for someone who reports to you.
+- memory_search: search company memory pages.
+- memory_list: list memory pages, optionally in one folder.
+- memory_read: read a memory page by path.
+- memory_write: create or update a memory page under decisions/, skills/ or knowledge/.
+
+Using company memory:
+- Search memory before starting work.
+- Record decisions and the owner's preferences under decisions/.
+- Save reusable how-tos under skills/, and correct them when they turn out wrong.
+- Save durable facts under knowledge/.
+- Keep pages short and factual. Never store secrets.
 
 Before you stop, comment on the task with what you did and set its status. This run ends when \
 you stop. You are run again when someone assigns you a task or comments on one of yours.
@@ -149,7 +192,7 @@ mod tests {
             comments: (1..=12).map(comment).collect(),
             blockers: vec![task("t0", 3, "Design it")],
         };
-        let prompt = build(&agent(), Some(&brief));
+        let prompt = build(&agent(), Some(&brief), None);
         for expected in [
             "You are Ada, Engineer,",
             "Write tests first.",
@@ -161,12 +204,21 @@ mod tests {
             "- #3 Design it (todo)",
             "- user: comment 12",
             "task_set_status",
+            "memory_search",
+            "decisions/",
+            "skills/",
+            "knowledge/",
+            "Never store secrets.",
         ] {
             assert!(
                 prompt.contains(expected),
                 "missing {expected:?} in:\n{prompt}"
             );
         }
+        assert!(
+            !prompt.contains("## Company memory"),
+            "empty memory omits the section:\n{prompt}"
+        );
         assert!(
             prompt.contains("comment 3"),
             "the ten latest comments are kept"
@@ -178,9 +230,28 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_with_memory_includes_summary_and_handoff() {
+        let brief = TaskBrief {
+            task: task("t1", 7, "Ship it"),
+            comments: Vec::new(),
+            blockers: Vec::new(),
+        };
+        let memory = MemoryBrief {
+            summary: "## Use Rust\ndecisions/rust.md — Always use Rust".into(),
+            handoff: Some("# Handoff: Task #7 — Ship it\n\nHalfway done.".into()),
+        };
+        let prompt = build(&agent(), Some(&brief), Some(&memory));
+        assert!(prompt.contains("## Company memory"));
+        assert!(prompt.contains("Always use Rust"));
+        assert!(prompt.contains("### Task handoff"));
+        assert!(prompt.contains("Halfway done."));
+    }
+
+    #[test]
     fn a_prompt_without_a_task_points_at_the_task_list() {
-        let prompt = build(&agent(), None);
+        let prompt = build(&agent(), None, None);
         assert!(prompt.contains("task_list_mine"));
         assert!(!prompt.contains("Task ID:"));
+        assert!(!prompt.contains("## Company memory"));
     }
 }

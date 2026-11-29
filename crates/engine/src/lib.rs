@@ -3,6 +3,7 @@
 //! Everything here is synchronous and meant for blocking threads, except [`Engine::tick`],
 //! [`Engine::start`] and [`Engine::shutdown`].
 
+pub mod memory;
 mod prompt;
 mod run_log;
 mod scheduler;
@@ -63,6 +64,8 @@ pub enum EngineError {
     Conflict(String),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Memory(#[from] zerohead_memory::MemoryError),
     #[error("file error: {0}")]
     Io(#[from] std::io::Error),
     #[error("{0}")]
@@ -103,6 +106,8 @@ struct Inner {
     store: Arc<Store>,
     config: EngineConfig,
     events: broadcast::Sender<Published>,
+    /// Per-company memory repositories, opened lazily on first use.
+    memory: Mutex<HashMap<CompanyId, memory::MemorySlot>>,
     /// Runs from the moment they are claimed until they finish.
     active: Mutex<HashMap<RunId, ActiveRun>>,
     /// The threads pumping events of active runs.
@@ -125,6 +130,7 @@ impl Engine {
                 store,
                 config,
                 events,
+                memory: Mutex::default(),
                 active: Mutex::default(),
                 pumps: Mutex::default(),
                 tick_lock: tokio::sync::Mutex::default(),

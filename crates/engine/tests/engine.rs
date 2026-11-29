@@ -404,6 +404,7 @@ async fn an_assigned_task_is_run_logged_and_announced() {
             "run.event",
             "run.event",
             "run.event",
+            "memory.changed", // handoff
             "run.finished",
             "task.updated", // released
         ]
@@ -1569,4 +1570,209 @@ async fn recovery_kills_a_process_left_by_a_crash_and_spares_a_reused_id() {
     for run in [&victim_run, &spare_run, &unreadable, &gone] {
         assert_eq!(h.db.get_run(&run.id).unwrap().status, RunStatus::Failed);
     }
+}
+
+#[tokio::test]
+async fn prompt_includes_memory_summary_and_handoff_and_omits_them_when_empty() {
+    // Use the real claude_code adapter with zerohead-fake-agent echoing stdin back as its result,
+    // so we assert directly on the prompt the fake agent actually received.
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let company = store.create_company("Acme").unwrap();
+    let db = store.company(&company.id).unwrap();
+    let engine = Engine::new(store.clone(), EngineConfig::default());
+
+    let ada = db
+        .create_agent(NewAgent {
+            name: "Ada".into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: json!({
+                "command": zerohead_fake_agent::binary_path(),
+                "env": {
+                    "ZEROHEAD_FAKE_SCENARIO": "text_only",
+                    "ZEROHEAD_FAKE_ECHO_PROMPT": "1",
+                }
+            }),
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+        })
+        .unwrap();
+
+    // Run 1: empty memory — no "Company memory" section in the prompt.
+    let task = engine
+        .create_task(
+            &company.id,
+            NewTask {
+                title: "Build billing ledger".into(),
+                description: "Reconcile invoice totals in USD".into(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::High,
+                project_id: None,
+                assignee_agent_id: Some(ada.id.clone()),
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: Vec::new(),
+            },
+        )
+        .unwrap();
+    engine.tick().await.unwrap();
+    tokio::time::timeout(PATIENCE, engine.idle()).await.unwrap();
+
+    let runs = db.list_runs(&RunFilter::default(), 10).unwrap();
+    assert_eq!(runs.len(), 1);
+    let first_prompt = runs[0].result_text.as_deref().unwrap();
+    assert!(
+        !first_prompt.contains("## Company memory"),
+        "empty memory should omit the Company memory section:\n{first_prompt}"
+    );
+    assert!(
+        first_prompt.contains("decisions/") && first_prompt.contains("Never store secrets."),
+        "standing memory instructions should always be present:\n{first_prompt}"
+    );
+
+    // Populate memory with a relevant knowledge page and a task handoff.
+    let repo = engine.memory(&company.id).unwrap();
+    let user = zerohead_engine::memory::author_for_user();
+    repo.write(
+        "knowledge/billing.md",
+        "# Billing Rules\n\nAll invoice totals are stored as integer cents in USD.",
+        &user,
+        "add billing rules",
+    )
+    .unwrap();
+    repo.write(
+        &format!("handoffs/task-{}.md", task.number),
+        "# Handoff: Task #1 — Build billing ledger\n\nPreviously finished schema draft.",
+        &zerohead_engine::memory::author_for_system(),
+        "seed handoff",
+    )
+    .unwrap();
+
+    // Run 2: trigger a new run on the same task; the fake agent echoes the new prompt.
+    engine
+        .run_now(&company.id, &ada.id, Some(&task.id))
+        .unwrap();
+    engine.tick().await.unwrap();
+    tokio::time::timeout(PATIENCE, engine.idle()).await.unwrap();
+
+    let runs = db.list_runs(&RunFilter::default(), 10).unwrap();
+    assert_eq!(runs.len(), 2);
+    let second_prompt = runs[0].result_text.as_deref().unwrap();
+    assert!(
+        second_prompt.contains("## Company memory"),
+        "missing Company memory section:\n{second_prompt}"
+    );
+    assert!(
+        second_prompt.contains("knowledge/billing.md"),
+        "missing relevant summary hit:\n{second_prompt}"
+    );
+    assert!(
+        second_prompt.contains("### Task handoff")
+            && second_prompt.contains("Previously finished schema draft."),
+        "missing task handoff:\n{second_prompt}"
+    );
+}
+
+#[tokio::test]
+async fn handoffs_are_written_replaced_skipped_without_task_and_never_fail_runs_or_wake_agents() {
+    // 1. Written on a finished run with a task, authored as system, with memory.changed event.
+    let h = harness(Mode::Succeed);
+    let ada = h.agent("Ada");
+    let _task = h.task("Ship handoffs", Some(&ada));
+    let mut events = h.engine.subscribe();
+
+    h.run_once().await;
+
+    let repo = h.engine.memory(&h.company.id).unwrap();
+    let handoff = repo.read("handoffs/task-1.md").unwrap();
+    assert!(
+        handoff.content.contains("Ship handoffs"),
+        "{}",
+        handoff.content
+    );
+    assert!(handoff.content.contains("Ada"), "{}", handoff.content);
+    assert!(handoff.content.contains("succeeded"), "{}", handoff.content);
+    assert!(handoff.content.contains("all done"), "{}", handoff.content);
+
+    let changes = repo.changes(10, None).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].author_id, "system");
+    assert_eq!(changes[0].author_name, "system");
+
+    let seen = drain(&mut events);
+    assert!(
+        seen.iter().any(
+            |event| matches!(event, Event::MemoryChanged { change } if change.author_id == "system")
+        ),
+        "handoff write must publish memory.changed"
+    );
+
+    // Runaway check: writing the handoff must not wake the agent again.
+    assert!(h.pending().is_empty(), "handoff must never create a wakeup");
+    h.run_once().await;
+    assert_eq!(h.runs().len(), 1, "still only one run after another tick");
+
+    // 2. Replaced on the next run for the same task.
+    let h2 = harness_with(Mode::Succeed, |_| {});
+    let ada2 = h2.agent("Ada");
+    let task2 = h2.task("Iterative work", Some(&ada2));
+    let repo2 = h2.engine.memory(&h2.company.id).unwrap();
+    repo2
+        .write(
+            &format!("handoffs/task-{}.md", task2.number),
+            "# Old handoff\n\nStale content from an earlier attempt.",
+            &zerohead_engine::memory::author_for_system(),
+            "old handoff",
+        )
+        .unwrap();
+    h2.run_once().await;
+    let updated = repo2
+        .read(&format!("handoffs/task-{}.md", task2.number))
+        .unwrap();
+    assert!(
+        updated.content.contains("all done")
+            && !updated
+                .content
+                .contains("Stale content from an earlier attempt."),
+        "new run must replace the previous handoff:\n{}",
+        updated.content
+    );
+
+    // 3. Runs without a task write no handoff.
+    let h3 = harness(Mode::Succeed);
+    let ada3 = h3.agent("Ada");
+    h3.engine.run_now(&h3.company.id, &ada3.id, None).unwrap();
+    h3.run_once().await;
+    let repo3 = h3.engine.memory(&h3.company.id).unwrap();
+    assert!(
+        repo3.list(Some("handoffs")).unwrap().is_empty(),
+        "runs without a task must not write a handoff"
+    );
+
+    // 4. A memory failure must never fail the run.
+    let h4 = harness(Mode::Succeed);
+    // Block memory initialization by placing a regular file where `<company>/memory` belongs.
+    std::fs::write(
+        h4.store.company_dir(&h4.company.id).join("memory"),
+        "not a dir",
+    )
+    .unwrap();
+    let ada4 = h4.agent("Ada");
+    let _task4 = h4.task("Resilient run", Some(&ada4));
+    h4.run_once().await;
+    let runs4 = h4.runs();
+    assert_eq!(runs4.len(), 1);
+    assert_eq!(
+        runs4[0].status,
+        RunStatus::Succeeded,
+        "a memory error must never fail the run"
+    );
+    assert!(
+        h4.engine.memory(&h4.company.id).is_err(),
+        "memory repo really did fail to open"
+    );
 }

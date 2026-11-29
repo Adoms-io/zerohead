@@ -290,7 +290,8 @@ impl Engine {
             }),
             None => None,
         };
-        Ok((prompt::build(agent, brief.as_ref()), cwd))
+        let memory = self.memory_brief(company_id, brief.as_ref().map(|b| &b.task));
+        Ok((prompt::build(agent, brief.as_ref(), memory.as_ref()), cwd))
     }
 
     /// Starts the agent and a thread that pumps its events.
@@ -501,6 +502,7 @@ impl Engine {
             active.cancel.cancel();
         }
         let run = db.finish_run(&context.run_id, finish)?;
+        self.write_handoff(&context.company_id, db, &run);
         self.after_run(&context.company_id, db, &run)?;
         self.publish_task(context, db)
     }

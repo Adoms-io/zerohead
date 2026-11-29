@@ -330,24 +330,38 @@ impl MemoryRepo {
     }
 
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, MemoryError> {
+        self.search_with_join(query, limit, " AND ")
+    }
+
+    fn search_with_join(
+        &self,
+        query: &str,
+        limit: usize,
+        joiner: &str,
+    ) -> Result<Vec<SearchHit>, MemoryError> {
         let _guard = self.lock()?;
+        let mut seen = std::collections::BTreeSet::new();
         let mut words = Vec::new();
         let mut current = String::new();
         for ch in query.chars() {
             if ch.is_alphanumeric() || ch == '_' {
                 current.push(ch);
             } else if !current.is_empty() {
-                words.push(std::mem::take(&mut current));
+                let word = std::mem::take(&mut current);
+                if seen.insert(word.to_lowercase()) {
+                    words.push(word);
+                }
             }
         }
-        if !current.is_empty() {
+        if !current.is_empty() && seen.insert(current.to_lowercase()) {
             words.push(current);
         }
+        words.truncate(64);
         let tokens = words
             .into_iter()
             .map(|word| format!("\"{word}\""))
             .collect::<Vec<_>>()
-            .join(" AND ");
+            .join(joiner);
         if tokens.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
@@ -368,7 +382,9 @@ impl MemoryRepo {
         if max_chars == 0 {
             return Ok(String::new());
         }
-        let hits = self.search(text, 20)?;
+        // Task titles and descriptions contain many words that will not all appear in any one
+        // page; OR with bm25 ranks pages matching more of the terms first.
+        let hits = self.search_with_join(text, 20, " OR ")?;
         let recent = self.recent_decisions(3)?;
         let mut seen = std::collections::BTreeSet::new();
         let mut output = String::new();

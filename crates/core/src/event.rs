@@ -36,6 +36,10 @@ pub enum Event {
     RunEvent { run_id: RunId, entry: RunLogEntry },
     #[serde(rename = "run.finished")]
     RunFinished { run: Run },
+    #[serde(rename = "memory.changed")]
+    MemoryChanged { change: MemoryChange },
+    #[serde(rename = "memory.proposal_created")]
+    MemoryProposalCreated { proposal: MemoryProposal },
 }
 
 impl Event {
