@@ -43,6 +43,7 @@ const ECHO_PROMPT: &str = "ZEROHEAD_FAKE_ECHO_PROMPT";
 enum Format {
     Claude,
     Codex,
+    Plain,
 }
 
 fn main() -> ExitCode {
@@ -51,7 +52,9 @@ fn main() -> ExitCode {
     if scenario == "hang_leaf" {
         return hang_leaf();
     }
-    let format = if args.first().map(String::as_str) == Some("exec") {
+    let format = if args.is_empty() {
+        Format::Plain
+    } else if args.first().map(String::as_str) == Some("exec") {
         Format::Codex
     } else {
         Format::Claude
@@ -109,6 +112,11 @@ fn text_only(format: Format, prompt: &str) -> ExitCode {
             agent_message(&reply);
             turn_completed();
         }
+        Format::Plain => {
+            for line in reply.lines() {
+                raw_line(line);
+            }
+        }
     }
     ExitCode::SUCCESS
 }
@@ -123,6 +131,7 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
             thread_started();
             turn_started();
         }
+        Format::Plain => {}
     }
     match try_complete_task(format, args, prompt) {
         Ok(()) => {
@@ -132,6 +141,7 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     agent_message("Task completed.");
                     turn_completed();
                 }
+                Format::Plain => raw_line("Task completed."),
             }
             ExitCode::SUCCESS
         }
@@ -139,6 +149,7 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
             match format {
                 Format::Claude => result(true, &error),
                 Format::Codex => emit(json!({"type": "error", "message": error})),
+                Format::Plain => eprintln!("{error}"),
             }
             ExitCode::FAILURE
         }
@@ -157,6 +168,7 @@ fn try_complete_task(format: Format, args: &[String], prompt: &str) -> Result<()
             Mcp::from_config(value_of(args, "--mcp-config").ok_or("no --mcp-config argument")?)?
         }
         Format::Codex => Mcp::from_codex_args(args)?,
+        Format::Plain => Mcp::from_process_env()?,
     };
 
     mcp.request(
@@ -192,6 +204,7 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
             thread_started();
             turn_started();
         }
+        Format::Plain => {}
     }
     match try_write_memory(format, args, prompt) {
         Ok(()) => {
@@ -201,6 +214,7 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     agent_message("Memory updated and task completed.");
                     turn_completed();
                 }
+                Format::Plain => raw_line("Memory updated and task completed."),
             }
             ExitCode::SUCCESS
         }
@@ -208,6 +222,7 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
             match format {
                 Format::Claude => result(true, &error),
                 Format::Codex => emit(json!({"type": "error", "message": error})),
+                Format::Plain => eprintln!("{error}"),
             }
             ExitCode::FAILURE
         }
@@ -226,6 +241,7 @@ fn try_write_memory(format: Format, args: &[String], prompt: &str) -> Result<(),
             Mcp::from_config(value_of(args, "--mcp-config").ok_or("no --mcp-config argument")?)?
         }
         Format::Codex => Mcp::from_codex_args(args)?,
+        Format::Plain => Mcp::from_process_env()?,
     };
 
     mcp.request(
@@ -274,6 +290,7 @@ fn fail(format: Format) -> ExitCode {
             thread_started();
             emit(json!({"type": "error", "message": "zerohead-fake-agent: failing on purpose"}));
         }
+        Format::Plain => {}
     }
     eprintln!("zerohead-fake-agent: failing on purpose");
     ExitCode::FAILURE
@@ -286,6 +303,7 @@ fn hang(format: Format) -> ExitCode {
             init();
         }
         Format::Codex => thread_started(),
+        Format::Plain => {}
     }
     let leaf = std::env::current_exe().and_then(|exe| {
         Command::new(exe)
@@ -314,6 +332,7 @@ fn no_turn(format: Format) -> ExitCode {
     match format {
         Format::Claude => init(),
         Format::Codex => thread_started(),
+        Format::Plain => {}
     }
     ExitCode::SUCCESS
 }
@@ -359,6 +378,9 @@ fn leak(format: Format, args: &[String], fail: bool) -> ExitCode {
             } else {
                 turn_completed();
             }
+        }
+        Format::Plain => {
+            raw_line(&blob);
         }
     }
     if fail {
@@ -439,6 +461,7 @@ fn partial(format: Format) -> ExitCode {
         Format::Codex => {
             r#"{"type":"turn.completed","usage":{"input_tokens":1,"output_tokens":2}}"#
         }
+        Format::Plain => "partial-ok",
     };
     let mut stdout = std::io::stdout();
     let _ = stdout.write_all(line.as_bytes());
@@ -512,6 +535,11 @@ fn discover_token(format: Format, args: &[String]) -> String {
                 .map(|mcp| mcp.token())
                 .unwrap_or_default()
         }
+        Format::Plain => std::env::var("ZEROHEAD_MCP_TOKEN_FILE")
+            .ok()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default(),
     }
 }
 
@@ -522,9 +550,14 @@ fn write_report(args: &[String], format: Format) {
     };
     let token = discover_token(format, args);
     let argv_has_token = !token.is_empty() && args.iter().any(|arg| arg.contains(&token));
-    let mcp_arg =
-        value_of(args, "--mcp-config").filter(|value| !value.trim_start().starts_with('{'));
-    let mcp_path = mcp_arg.map(std::path::PathBuf::from);
+    let mcp_path = match format {
+        Format::Plain => std::env::var("ZEROHEAD_MCP_TOKEN_FILE")
+            .ok()
+            .map(std::path::PathBuf::from),
+        _ => value_of(args, "--mcp-config")
+            .filter(|value| !value.trim_start().starts_with('{'))
+            .map(std::path::PathBuf::from),
+    };
     let dir = mcp_path
         .as_ref()
         .and_then(|path| path.parent().map(std::path::Path::to_path_buf));
@@ -540,6 +573,8 @@ fn write_report(args: &[String], format: Format) {
         "mode": mcp_path.as_deref().and_then(file_mode),
         "dir_mode": dir.as_deref().and_then(file_mode),
         "token_in_file": token_in_file,
+        "run_id": std::env::var("ZEROHEAD_RUN_ID").ok(),
+        "mcp_url": std::env::var("ZEROHEAD_MCP_URL").ok(),
     });
     let _ = std::fs::write(path, body.to_string());
 }
@@ -575,6 +610,7 @@ fn speak(format: Format, text: &str) {
     match format {
         Format::Claude => say(text),
         Format::Codex => agent_message(text),
+        Format::Plain => raw_line(text),
     }
 }
 
@@ -725,6 +761,19 @@ impl Mcp {
         })
     }
 
+    /// Reads the URL and private token file path from the `process` adapter's environment.
+    fn from_process_env() -> Result<Self, String> {
+        let url = std::env::var("ZEROHEAD_MCP_URL").map_err(|_| "ZEROHEAD_MCP_URL is not set")?;
+        let path = std::env::var("ZEROHEAD_MCP_TOKEN_FILE")
+            .map_err(|_| "ZEROHEAD_MCP_TOKEN_FILE is not set")?;
+        let token = std::fs::read_to_string(&path)
+            .map_err(|error| format!("bad ZEROHEAD_MCP_TOKEN_FILE: {error}"))?;
+        Ok(Self {
+            url,
+            authorization: format!("Bearer {}", token.trim()),
+        })
+    }
+
     fn post(&self, body: Value) -> Result<String, String> {
         let mut response = ureq::post(&self.url)
             .header("Authorization", &self.authorization)
@@ -819,6 +868,9 @@ impl Mcp {
                         "status": if is_error { "failed" } else { "completed" }
                     }
                 }));
+            }
+            Format::Plain => {
+                raw_line(&format!("tool {name}: {text}"));
             }
         }
         outcome

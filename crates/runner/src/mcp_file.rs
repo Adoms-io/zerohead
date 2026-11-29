@@ -44,24 +44,60 @@ impl Drop for PrivateFile {
 }
 
 pub(crate) fn write(contents: &str) -> io::Result<PrivateFile> {
-    let mut file = open_private()?;
+    write_named("zerohead-mcp-", None, "mcp", ".json", contents)
+}
+
+/// Creates a private per-run directory (mode `0700` on Unix) and an optional private subdirectory,
+/// writes one current-user-only file (`0600` on Unix) inside it, and removes everything on drop.
+pub(crate) fn write_named(
+    dir_prefix: &str,
+    subdir: Option<&str>,
+    file_prefix: &str,
+    file_suffix: &str,
+    contents: &str,
+) -> io::Result<PrivateFile> {
+    let mut file = open_private_named(dir_prefix, subdir, file_prefix, file_suffix)?;
     file.write_secret(contents)?;
     Ok(file)
 }
 
 /// Creates an empty file that is already private. The secret is written afterwards.
+#[cfg(test)]
 fn open_private() -> io::Result<PrivateFile> {
+    open_private_named("zerohead-mcp-", None, "mcp", ".json")
+}
+
+fn open_private_named(
+    dir_prefix: &str,
+    subdir: Option<&str>,
+    file_prefix: &str,
+    file_suffix: &str,
+) -> io::Result<PrivateFile> {
     let mut dirs = tempfile::Builder::new();
-    dirs.prefix("zerohead-mcp-");
+    dirs.prefix(dir_prefix);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         dirs.permissions(std::fs::Permissions::from_mode(0o700));
     }
     let dir = dirs.tempdir()?;
+    let target_dir = match subdir {
+        Some(sub) => {
+            let nested = dir.path().join(sub);
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(&nested)?;
+            nested
+        }
+        None => dir.path().to_path_buf(),
+    };
     let mut files = tempfile::Builder::new();
-    files.prefix("mcp").suffix(".json").rand_bytes(0);
-    let file = files.tempfile_in(dir.path())?;
+    files.prefix(file_prefix).suffix(file_suffix).rand_bytes(0);
+    let file = files.tempfile_in(&target_dir)?;
     Ok(PrivateFile { file, dir })
 }
 
