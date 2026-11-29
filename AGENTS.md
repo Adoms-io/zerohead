@@ -29,9 +29,10 @@ day one, and its main edge is living company memory (see `plan/02` §4).
 
 ## Status
 
-**Phase 1: building. The core loop and server-side company memory are in place:**
+**Phase 1: building. The core loop and company memory (server and web) are in place:**
 the Rust workspace (including `memory` wired into prompts, `/mcp` tools, automatic
-handoffs and `/ws` API), the Claude Code and Codex adapters, and the web app.
+handoffs and `/ws` API), the Claude Code and Codex adapters, and the web app
+(including the memory screens).
 Next: the rest of `plan/04-first-build.md`; `plan/06-build-log.md` tracks each
 layer.
 
@@ -57,8 +58,8 @@ layer.
 ## Stack
 
 Built so far: the Rust server (`crates/`, including company memory) and the web
-app (`web/`). Connect, the memory web screens, the other agents and the
-connectors are planned.
+app (`web/`, including company memory screens). Connect, the other agents and
+the connectors are planned.
 
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,
   running as a per-user background service. No WSL requirement.
