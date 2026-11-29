@@ -1,21 +1,27 @@
 # 06 — Build Log
 
-Status of the first build, the decisions made while building it, and what has and hasn't been verified. Updated at every layer boundary.
+Status of the first build, the decisions made while building it, and what has and hasn't been verified. Updated at every layer boundary. Last updated 2026-11-29, with the core loop.
 
 ## Status by layer
 
-Each layer is a branch with its own pull request, stacked on the one above it in this table. Nothing is merged; every pull request waits for the owner.
+Each layer is a branch with its own pull request, stacked on the one above it in this table. Review and merge them from the top of the table down. Nothing is merged; every pull request waits for the owner.
 
 | Layer | Branch | Pull request | State | How it was checked |
 |---|---|---|---|---|
 | Plans | `docs/first-build-plan` | #2 | Open | Docs only |
-| Foundation | `build/01-foundation` | — | In progress | — |
-| Core loop | `build/02-core-loop` | — | Not started | — |
-| Company memory | `build/03-memory` | — | Not started | — |
-| Budgets and approvals | `build/04-budgets-approvals` | — | Not started | — |
-| More agents | `build/05-agents` | — | Not started | — |
-| zerohead Connect | `build/06-connect` | — | Not started | — |
+| Foundation | `build/01-foundation` | #3 | Open. CI green on Linux, Windows and macOS | Two independent reviews, a fix round, and a re-review that approved it |
+| Core loop | `build/02-core-loop` | #4 | Open | Adapters and web app each reviewed twice, with two fix rounds each. One real Claude Code run. The web app driven in a real headless browser at phone and desktop sizes |
+| Company memory | `build/03-memory` | — | Storage reviewed and fixed over three rounds. Server wiring built, in review. Screens being built | Tests only so far, on Linux |
+| Budgets and approvals | `build/04-budgets-approvals` | — | Being built | — |
+| More agents | `build/05-agents` | — | Parts built, not integrated: the Cursor sidecar, and captured OpenCode and Pi output | The sidecar is not reviewed |
+| zerohead Connect | `build/06-connect` | — | Parts built, not integrated: the hosted service (`connect/`) and the computer's client (`crates/link`) | Each reviewed and fixed, against each other on loopback only. Never deployed |
 | Connectors | `build/07-connectors` | — | Not started | — |
+
+How the work was done: each piece was written by one AI model and reviewed by a different one (Claude, GPT, Grok and Gemini were used), with the findings sent back for fixing and then re-checked. A piece got at most two fix rounds; after that the orchestrating agent checked the result itself instead of ordering a third review.
+
+## What works in the core loop
+
+Run `cargo run -p zerohead -- serve`, pair a browser with `cargo run -p zerohead -- pair`, and then in the web app: create a company, add an agent (Claude Code or Codex), create a task and assign it. The server starts the agent, shows its run log live, and the agent comments on the task and closes it through zerohead's tools. Commands are in `AGENTS.md`.
 
 ## Decisions made during the build
 
@@ -28,17 +34,46 @@ Made by the orchestrating agent while the owner was away (night of 2026-11-28). 
 | 3 | SQLite through `rusqlite` with SQLite compiled in. | Nothing to install on any OS, and full-text search is built in. | Low |
 | 4 | Company memory calls the `git` command instead of linking a git library. | zerohead already needs git for coding work, and it avoids a C library on Windows. | Low |
 | 5 | Runaway protection defaults: no automatic retry of failed runs, at most 12 runs per agent per hour, runs killed after 30 minutes, a finished run never wakes its own agent. | A scheduling bug must never burn a subscription overnight. | None: they are settings |
-| 6 | Tests never run a real agent CLI. They use a fake agent that speaks Claude Code's output format. | Same reason, and tests must work offline. | None |
-| 7 | Connect's end-to-end encryption uses HPKE (RFC 9180) with P-256, HKDF-SHA256 and AES-256-GCM. | A standard construction with libraries in both Rust and the browser, instead of a hand-written handshake. | Medium. **Not security reviewed.** |
+| 6 | Tests never run a real agent CLI. They use a fake agent that speaks the Claude Code and Codex output formats. | Same reason, and tests must work offline. | None |
+| 7 | Connect's end-to-end encryption uses HPKE (RFC 9180) with P-256, HKDF-SHA256 and AES-256-GCM, in its authenticated mode: the device's registered key is the sender key, so a session also proves which device is talking. | A standard construction with libraries in both Rust and the browser, instead of a hand-written handshake. | Medium. **Not security reviewed.** |
 | 8 | Default port 4747, loopback only; data in the platform data directory or `ZEROHEAD_HOME`. | Needed a default. | None |
 | 9 | Each layer is pushed once, when it is integrated. | CI runs on Windows, macOS and Linux, and hosted Windows and macOS minutes are billed at a multiple on private repos. | None |
+| 10 | An agent that reaches its hourly run limit waits for the hour to pass. It is not paused. | A paused agent would stay stopped until the owner noticed. | None |
+| 11 | A comment on a finished or cancelled task wakes nobody. | Otherwise two agents thanking each other could keep each other running. | Low |
+| 12 | A heartbeat interval is counted from when it is switched on, so switching it on never starts a run at once. | Turning a setting on should not spend money immediately. | Low |
+| 13 | The server answers only requests whose `Host` and `Origin` it expects (loopback by default, more through `ZEROHEAD_ALLOWED_HOSTS`). | Without it, a web page open in the owner's browser could reach the local server. | None: it is a setting |
+| 14 | Agent processes left behind by a server crash are killed at the next start, matched by process id and start time. | A leftover agent keeps spending. The start time stops zerohead killing an unrelated process that reused the id. | Low |
+| 15 | Local agents run without permission prompts: Claude Code with `bypassPermissions`, Codex with its `workspace-write` sandbox. | An unattended agent cannot answer a prompt; it would hang until the timeout. | Low: it is a per-agent setting. See question 1 |
+| 16 | Claude Code agents load only the project's and the folder's settings, not the owner's personal ones. An agent can opt in with `inherit_user_settings`. | In the real run, the owner's personal plugins and hooks loaded into the agent's session: more cost per run, and behaviour that differs from machine to machine. | Low. See question 2 |
+| 17 | Agent settings have no free-form list of extra command-line arguments. | A list of forbidden flags can never be complete, and one wrong flag removes the sandbox. Specific settings are added as they are needed. | Low |
+| 18 | The per-run token is handed to the agent in a private temporary file, never on the command line, and is removed from stored run logs. | Command lines are visible to other processes on the machine. | Low |
+| 19 | Captured CLI output used as test data was scrubbed of the owner's plugin names and hook output before it was committed. | The repository is meant to become public. | None |
+| 20 | The Rust toolchain is pinned to 1.98.1 in `rust-toolchain.toml` and in CI. | A newer stable release deprecated a function, and because warnings are errors, CI went red on all three systems. | None: bump it deliberately |
+| 21 | The browser test (`pnpm --dir web e2e`) is local only, and its Chromium lives in the user-level Playwright cache, not in the repository. | It needs a 150 MB browser download and several minutes; too slow and costly for every CI run. | None |
+| 22 | The Cursor sidecar uses `@cursor/sdk` from npm and copies none of its code into this repository. It stays out of the server's build until the owner has read the SDK's terms. | `@cursor/sdk` is published under Cursor's own terms, not an open-source licence. See question 3 | Low |
+| 23 | Connect's access passes are signed tokens valid for 60 seconds, checked offline by the computer, and each can be used once (the computer remembers the ones it has seen). | The relay must not be able to replay a pass, and the computer must not need the service to be reachable for every request. | Medium |
+| 24 | Agents have a trust level. A trusted agent (the default) writes to company memory directly; a low-trust agent's changes wait for the owner. No agent can delete pages, undo changes, or write the handoff pages zerohead writes itself. | Matches `plan/04`: agents write, the owner can undo, and low-trust writes become proposals. | Low |
 
 ## Not verified live
 
-Things built against mocks or documentation only, because they need accounts, keys or machines that weren't available:
+Things built against mocks, captured output or documentation only, because they need accounts, keys or machines that weren't available.
 
-_(filled in as layers land)_
+- **Claude Code agent.** One real run passed (the agent received the task, called zerohead's tools, closed the task, and ran exactly once). Two details of how the agent is started changed after that run and have not been re-run for real: decision 16 and decision 18. The installed CLI does accept the flag decision 16 uses. To check, run the Claude smoke test in `AGENTS.md`; it takes about 15 seconds and spends a few cents of the subscription.
+- **Codex agent.** The real run reached zerohead's tools, but Codex refused to call them without an approval nobody was there to give. A setting that pre-approves zerohead's own tools was added. It has never been tried: the Codex CLI's usage limit was reached first. Treat the Codex adapter as unproven until its smoke test passes.
+- **Windows and macOS.** The foundation is green in CI on both. Nothing has been run by hand on either, and no installer exists yet.
+- **The web app** has been driven in headless Chromium at 360×740 and 1280×800 against the real server and the fake agent. It has not been opened on a real phone, installed as an app, or tried in Safari or Firefox.
+- **zerohead Connect.** The service has run only under the local Cloudflare Workers test runtime. It has never been deployed, sign-in has never been used with a real account, and no push message has gone through a real push service. Its encryption has not had a security review.
+- **Cursor sidecar.** Written against the SDK's published types. Never run against a Cursor account.
+- **OpenCode and Pi.** Their output has been captured for the parsers; the adapters are not written.
 
 ## Questions for the owner
 
-_(filled in as they come up; none of them block the build)_
+None of these block the build; each has a default in place.
+
+1. **Permission mode for local agents** (decision 15). Is running without permission prompts the right default, or should new agents start in a stricter mode and be loosened by hand?
+2. **Claude Code settings** (decision 16). Should agents see your personal Claude Code plugins, hooks and skills by default, or stay isolated as they are now?
+3. **Cursor SDK terms** (decision 22). `@cursor/sdk` is not open source ("use is subject to Cursor's Terms of Service"). Is depending on it from npm acceptable, or should Cursor support wait?
+4. **Licences of build tools.** Three dependencies are not MIT, Apache or BSD: `lightningcss` (MPL-2.0) and `caniuse-lite` (CC-BY-4.0), both pulled in by Tailwind and Vite at build time, and `unicode-ident` (Unicode-3.0) in Rust. None of their code is copied into this repository. Acceptable?
+5. **CI cost.** Every push to a pull request runs the tests on three systems, and GitHub bills Windows and macOS minutes at a multiple on private repositories. Keep all three on every push, or run Windows and macOS only before merging?
+6. **Connect needs a security review** before anyone relies on it. Who does it?
+7. Still open from `plan/03`: paid tiers and domain names.
