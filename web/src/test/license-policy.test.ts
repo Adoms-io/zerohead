@@ -91,6 +91,10 @@ function resolveDepDir(
   return null;
 }
 
+// These tests read every package in node_modules. On a busy machine or a slow CI runner that
+// takes longer than the default five seconds.
+const LICENSE_SCAN_TIMEOUT_MS = 60_000;
+
 describe("Dependency license policy (M12 guardrail)", () => {
   it("keeps the entire production dependency tree strictly permissive (MIT/ISC/0BSD/BSD/Apache-2.0)", async () => {
     const fs = (await import(/* @vite-ignore */ `node:${"fs"}`)) as FsLike;
@@ -140,7 +144,7 @@ describe("Dependency license policy (M12 guardrail)", () => {
     const prodNames = new Set(prodPackages.map((p) => p.name));
     expect(prodNames.has("lightningcss")).toBe(false);
     expect(prodNames.has("caniuse-lite")).toBe(false);
-  });
+  }, LICENSE_SCAN_TIMEOUT_MS);
 
   it("bounds non-permissive dev-only transitive packages strictly to the documented toolchain allowlist", async () => {
     const fs = (await import(/* @vite-ignore */ `node:${"fs"}`)) as FsLike;
@@ -189,5 +193,5 @@ describe("Dependency license policy (M12 guardrail)", () => {
     }
 
     expect(unexpected).toEqual([]);
-  });
+  }, LICENSE_SCAN_TIMEOUT_MS);
 });
