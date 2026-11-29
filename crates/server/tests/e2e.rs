@@ -347,3 +347,155 @@ async fn a_paired_device_gets_a_task_done_by_a_codex_agent() {
 
     server.stop().await;
 }
+
+#[tokio::test]
+async fn a_run_writes_memory_produces_a_handoff_and_can_be_undone() {
+    let server = TestServer::start().await;
+    let token = server.pair("Laptop").await;
+    let mut client = server.connect().await;
+    client.ok("auth.login", json!({"token": token})).await;
+
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone();
+    let company_id = company["id"].as_str().unwrap().to_owned();
+    client
+        .ok("events.subscribe", json!({"company_id": company_id}))
+        .await;
+
+    let agent = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": company_id,
+                "name": "Ada",
+                "title": "Engineer",
+                "adapter": "claude_code",
+                "adapter_config": fake_agent("write_memory"),
+            }),
+        )
+        .await["agent"]
+        .clone();
+    let agent_id = agent["id"].as_str().unwrap().to_owned();
+
+    let task = client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": company_id,
+                "title": "Document architecture notes",
+                "assignee_agent_id": agent_id,
+            }),
+        )
+        .await["task"]
+        .clone();
+
+    let mut events = Vec::new();
+    loop {
+        let event = client.event().await;
+        let name = event["event"].as_str().unwrap().to_owned();
+        events.push(event);
+        if name == "run.finished" {
+            break;
+        }
+    }
+
+    let memory_events: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["event"] == "memory.changed")
+        .collect();
+    assert_eq!(
+        memory_events.len(),
+        2,
+        "expected one memory.changed from the agent and one from the handoff: {memory_events:?}"
+    );
+
+    // The task finished.
+    let done = client
+        .ok(
+            "tasks.get",
+            json!({"company_id": company_id, "task_id": task["id"]}),
+        )
+        .await["task"]
+        .clone();
+    assert_eq!(done["status"], "done");
+
+    // The page written by the agent exists.
+    let page = client
+        .ok(
+            "memory.read",
+            json!({"company_id": company_id, "path": "knowledge/fake-agent-note.md"}),
+        )
+        .await["page"]
+        .clone();
+    assert_eq!(page["title"], "Fake Agent Note");
+    assert!(
+        page["content"]
+            .as_str()
+            .unwrap()
+            .contains("Recorded during the task run.")
+    );
+
+    // The automatic handoff page exists and names the task, agent, outcome and result.
+    let handoff = client
+        .ok(
+            "memory.read",
+            json!({"company_id": company_id, "path": "handoffs/task-1.md"}),
+        )
+        .await["page"]
+        .clone();
+    let handoff_body = handoff["content"].as_str().unwrap();
+    for expected in [
+        "Document architecture notes",
+        "Ada",
+        "succeeded",
+        "Memory updated and task completed.",
+    ] {
+        assert!(
+            handoff_body.contains(expected),
+            "missing {expected:?} in handoff:\n{handoff_body}"
+        );
+    }
+
+    // The change feed has both the handoff (system) and the agent's page write (agent:<id>).
+    let changes = client
+        .ok("memory.changes", json!({"company_id": company_id}))
+        .await["changes"]
+        .clone();
+    let changes = changes.as_array().unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0]["author_id"], "system");
+    let agent_change = &changes[1];
+    assert_eq!(agent_change["author_id"], format!("agent:{agent_id}"));
+    assert_eq!(agent_change["author_name"], "Ada");
+    assert_eq!(agent_change["message"], "Record note from fake agent");
+
+    // The owner can undo the agent's change through the API.
+    let undone = client
+        .ok(
+            "memory.undo",
+            json!({"company_id": company_id, "change_id": agent_change["id"]}),
+        )
+        .await["change"]
+        .clone();
+    assert_eq!(undone["author_id"], "user");
+    let undo_event = client.event_named("memory.changed").await;
+    assert_eq!(undo_event["data"]["change"]["id"], undone["id"]);
+    assert_eq!(
+        client
+            .fails(
+                "memory.read",
+                json!({"company_id": company_id, "path": "knowledge/fake-agent-note.md"}),
+            )
+            .await,
+        "not_found"
+    );
+
+    // Runaway protection: neither the agent's memory write, nor the handoff, nor the undo woke the agent.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let runs = client
+        .ok("runs.list", json!({"company_id": company_id}))
+        .await["runs"]
+        .clone();
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+
+    server.stop().await;
+}

@@ -740,3 +740,22 @@ fn leftover_page_temp_file_is_not_committed_as_an_outside_edit() {
     assert!(repo.changes(10, None).unwrap().is_empty());
     assert!(repo.list(Some("knowledge")).unwrap().is_empty());
 }
+
+#[test]
+fn summary_for_matches_relevant_pages_on_multi_word_text() {
+    let (_dir, repo) = setup();
+    repo.write(
+        "knowledge/billing.md",
+        "# Billing\n\nAll invoice totals are stored in USD cents.",
+        &ada(),
+        "billing",
+    )
+    .unwrap();
+    let summary = repo
+        .summary_for(
+            "Build billing ledger\nReconcile invoice totals in USD",
+            1000,
+        )
+        .unwrap();
+    assert!(summary.contains("knowledge/billing.md"), "{summary}");
+}

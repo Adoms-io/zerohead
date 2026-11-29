@@ -682,4 +682,13 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn missing_git_error_for_tools_says_git_is_required() {
+        let message = memory_tool_error(MemoryError::GitUnavailable);
+        assert!(
+            message.to_lowercase().contains("git is required"),
+            "{message}"
+        );
+    }
 }

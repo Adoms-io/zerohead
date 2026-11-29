@@ -63,6 +63,7 @@ fn main() -> ExitCode {
     match scenario.as_str() {
         "text_only" => text_only(format, &prompt),
         "complete_task" => complete_task(format, &args, &prompt),
+        "write_memory" => write_memory(format, &args, &prompt),
         "fail" => fail(format),
         "hang" => hang(format),
         "no_turn" => no_turn(format),
@@ -168,6 +169,88 @@ fn try_complete_task(format: Format, args: &[String], prompt: &str) -> Result<()
         format,
         "task_comment",
         json!({"task_id": task_id, "body": "Done by the fake agent."}),
+    )?;
+    mcp.tool(
+        format,
+        "task_set_status",
+        json!({"task_id": task_id, "status": "done"}),
+    )?;
+    Ok(())
+}
+
+fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
+    match format {
+        Format::Claude => {
+            claude_noise();
+            init();
+        }
+        Format::Codex => {
+            thread_started();
+            turn_started();
+        }
+    }
+    match try_write_memory(format, args, prompt) {
+        Ok(()) => {
+            match format {
+                Format::Claude => result(false, "Memory updated and task completed."),
+                Format::Codex => {
+                    agent_message("Memory updated and task completed.");
+                    turn_completed();
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            match format {
+                Format::Claude => result(true, &error),
+                Format::Codex => emit(json!({"type": "error", "message": error})),
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn try_write_memory(format: Format, args: &[String], prompt: &str) -> Result<(), String> {
+    let task_id = prompt
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Task ID: "))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or("the prompt names no task (`Task ID: <id>`)")?;
+    let mcp = match format {
+        Format::Claude => {
+            Mcp::from_config(value_of(args, "--mcp-config").ok_or("no --mcp-config argument")?)?
+        }
+        Format::Codex => Mcp::from_codex_args(args)?,
+    };
+
+    mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "zerohead-fake-agent", "version": env!("CARGO_PKG_VERSION")}
+        }),
+    )?;
+    mcp.notify("notifications/initialized")?;
+    speak(
+        format,
+        "I will search memory, record a note, comment on the task and mark it done.",
+    );
+    mcp.tool(format, "memory_search", json!({"query": "decision"}))?;
+    mcp.tool(
+        format,
+        "memory_write",
+        json!({
+            "path": "knowledge/fake-agent-note.md",
+            "content": "# Fake Agent Note\n\nRecorded during the task run.\n",
+            "message": "Record note from fake agent",
+        }),
+    )?;
+    mcp.tool(
+        format,
+        "task_comment",
+        json!({"task_id": task_id, "body": "Saved memory note and completed the task."}),
     )?;
     mcp.tool(
         format,
