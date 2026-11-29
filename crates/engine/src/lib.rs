@@ -4,8 +4,6 @@
 //! [`Engine::start`] and [`Engine::shutdown`].
 
 mod approvals;
-
-pub use approvals::ApprovalAsk;
 mod budgets;
 pub mod memory;
 mod prompt;
@@ -14,6 +12,8 @@ mod scheduler;
 mod tasks;
 pub mod tree;
 mod usage;
+
+pub use approvals::ApprovalAsk;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

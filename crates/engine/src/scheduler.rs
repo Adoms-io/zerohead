@@ -514,70 +514,18 @@ impl Engine {
                     input_tokens,
                     output_tokens,
                     cost_e7,
-                } => {
-                    db.set_run_usage(
-                        &context.run_id,
-                        *input_tokens as i64,
-                        *output_tokens as i64,
-                        *cost_e7,
-                    )?;
-                    if let Err(error) = self.note_usage(
-                        company_id,
-                        db,
-                        &context.agent_id,
-                        &context.run_id,
-                        crate::budgets::UsageReport {
-                            input_tokens: *input_tokens,
-                            output_tokens: *output_tokens,
-                            cost_e7: *cost_e7,
-                        },
-                    ) {
-                        tracing::error!(
-                            run = %context.run_id,
-                            %error,
-                            "could not record usage; blocking further runs"
-                        );
-                        if let Err(block_error) =
-                            self.fail_closed_budget(company_id, db, &context.agent_id)
-                        {
-                            tracing::error!(
-                                %block_error,
-                                "could not mark the agent budget-blocked"
-                            );
-                            self.set_budget_fault();
-                        }
-                    }
-                }
+                } => self.record_usage(
+                    company_id,
+                    db,
+                    &context.run_id,
+                    &context.agent_id,
+                    (*input_tokens, *output_tokens, *cost_e7),
+                )?,
                 RunEvent::UsageWindow {
                     label,
                     used_pct,
                     resets_at,
-                } => match db.get_agent(&context.agent_id) {
-                    Ok(agent) => {
-                        if let Err(error) =
-                            self.observe_usage(agent.adapter, label, *used_pct, *resets_at)
-                        {
-                            tracing::error!(
-                                run = %context.run_id,
-                                %error,
-                                "could not store a usage window"
-                            );
-                            if let Err(error) =
-                                self.observe_usage(agent.adapter, "unreadable", 100.0, None)
-                            {
-                                tracing::error!(
-                                    %error,
-                                    "could not record an unreadable usage window"
-                                );
-                                self.set_usage_fault();
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "could not load the agent for a usage window");
-                        self.set_usage_fault();
-                    }
-                },
+                } => self.record_usage_window(db, &context.agent_id, label, *used_pct, *resets_at),
                 RunEvent::Finished {
                     outcome,
                     exit_code,

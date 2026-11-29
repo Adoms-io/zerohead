@@ -20,6 +20,9 @@ use crate::AppState;
 use crate::rpc::{self, Failure};
 
 const TTL: u32 = 86_400;
+/// A push payload is limited to about 4 KB, so the text in it is kept short.
+const MAX_NOTICE_CHARS: usize = 200;
+const MAX_FIELD_CHARS: usize = 2048;
 const VAPID_SUBJECT: &str = "mailto:zerohead@localhost";
 
 /// One encrypted notification, ready for an HTTP POST.
@@ -73,8 +76,11 @@ pub(crate) async fn listen(state: AppState, mut events: broadcast::Receiver<Publ
                 match received {
                     Ok(published) => {
                         if let Some(notice) = notice_for(&state, &published.event) {
+                            // A slow push service must not hold up the next event.
                             let state = state.clone();
-                            let _ = tokio::task::spawn_blocking(move || deliver(&state, &notice, None)).await;
+                            drop(tokio::task::spawn_blocking(move || {
+                                deliver(&state, &notice, None);
+                            }));
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -100,11 +106,12 @@ fn notice_for(state: &AppState, event: &Event) -> Option<Notice> {
             };
             let body = run
                 .error
-                .clone()
-                .unwrap_or_else(|| "The run did not finish.".into());
+                .as_deref()
+                .and_then(|error| error.lines().find(|line| !line.trim().is_empty()))
+                .unwrap_or("The run did not finish.");
             Some(Notice {
                 title: title.into(),
-                body,
+                body: body.to_owned(),
                 navigate,
             })
         }
@@ -160,6 +167,15 @@ fn notice_for(state: &AppState, event: &Event) -> Option<Notice> {
     }
 }
 
+/// At most [`MAX_NOTICE_CHARS`] characters, ending in an ellipsis when cut.
+fn short(text: &str) -> String {
+    if text.chars().count() <= MAX_NOTICE_CHARS {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(MAX_NOTICE_CHARS - 1).collect();
+    format!("{cut}…")
+}
+
 fn usage_fingerprint(label: &str, used_pct: f32, resets_at: &Option<i64>) -> String {
     match resets_at {
         Some(at) => format!("{label}|{used_pct}|{at}"),
@@ -193,8 +209,8 @@ fn deliver(state: &AppState, notice: &Notice, only_device: Option<&DeviceId>) {
     let payload = json!({
         "web_push": 8030,
         "notification": {
-            "title": notice.title,
-            "body": notice.body,
+            "title": short(&notice.title),
+            "body": short(&notice.body),
             "navigate": notice.navigate,
         }
     })
@@ -246,11 +262,22 @@ pub(crate) fn subscribe(
     if !subscription.endpoint.starts_with("https://") {
         return Err(zerohead_core::RpcError::invalid("a push endpoint must use https").into());
     }
-    if subscription.keys.p256dh.is_empty() || subscription.keys.auth.is_empty() {
+    let fields = [
+        &subscription.endpoint,
+        &subscription.keys.p256dh,
+        &subscription.keys.auth,
+    ];
+    if fields.iter().any(|field| field.is_empty()) {
         return Err(zerohead_core::RpcError::invalid(
-            "a push subscription needs p256dh and auth keys",
+            "a push subscription needs an endpoint and p256dh and auth keys",
         )
         .into());
+    }
+    if fields
+        .iter()
+        .any(|field| field.chars().count() > MAX_FIELD_CHARS)
+    {
+        return Err(zerohead_core::RpcError::invalid("a push subscription is too long").into());
     }
     let private_key = vapid_private(state).map_err(|error| {
         tracing::error!(%error, "could not load the VAPID key");

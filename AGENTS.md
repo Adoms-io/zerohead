@@ -32,7 +32,9 @@ day one, and its main edge is living company memory (see `plan/02` §4).
 **Phase 1: building. The core loop and company memory (server and web) are in place:**
 the Rust workspace (including `memory` wired into prompts, `/mcp` tools, automatic
 handoffs and `/ws` API), the Claude Code and Codex adapters, and the web app
-(including the memory screens).
+(including the memory screens). The server also has cost records, monthly dollar
+budgets, subscription usage windows, approvals and Web Push (`plan/05` §3, §7); their
+web screens are not built yet.
 Next: the rest of `plan/04-first-build.md`; `plan/06-build-log.md` tracks each
 layer.
 
@@ -73,6 +75,9 @@ the connectors are planned.
 - **Database:** SQLite everywhere: one file per company plus one for the
   install. The cloud runs one server per customer.
 - **Company memory:** Markdown pages in a git repo per company.
+- **Push notifications:** Web Push straight from the server (VAPID, `sad-web-push`, a
+  maintained pure-Rust fork of `web-push`); the sender is a trait, so tests inject a fake and
+  no test contacts a push service.
 - **First agents:** Claude Code, Codex, OpenCode (CLIs), Cursor (TypeScript SDK
   in a sidecar), Pi (SDK or RPC mode), and HTTP/script agents.
 - **First connectors:** GitHub, a generic MCP gateway, Slack, Google Workspace.
@@ -118,6 +123,11 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 - **License:** MIT (`LICENSE`). The GitHub repo is private for now but is
   meant to be cloned and forked later, so don't commit secrets, personal data,
   or anything that can't be released under MIT.
+- **Spending safety:** a bug must never make agents run in a loop, because each run
+  spends the owner's subscription. When a budget or usage check cannot be made, the
+  run does not start. Nothing that only reports (incidents, events, pushes, decision
+  pages) may wake an agent; only an approval decision does, once. Unpriced usage
+  (`cost_e7` null) is never $0 and never counts toward a dollar budget.
 - **Cross-platform from day one:** CI runs on Windows, macOS and Linux. Keep
   OS-specific code in the runner's platform module (see `plan/03`).
 - **Git workflow:** every change, docs included, goes on its own branch with a

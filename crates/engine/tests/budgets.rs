@@ -958,3 +958,111 @@ async fn a_usage_that_cannot_be_recorded_does_not_start_another_run() {
         "the agent stays blocked on the next tick"
     );
 }
+
+#[tokio::test]
+async fn a_decision_stands_when_memory_cannot_be_written() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.enqueue(succeeded(vec![]));
+    let task = h.task("Ship it", &ada);
+    h.run_once().await;
+    let run_id = h.runs()[0].id.clone();
+    h.engine
+        .set_memory_git_for_test(&h.company.id, "/nonexistent/git");
+
+    let approval = h
+        .engine
+        .request_approval(
+            &h.company.id,
+            ApprovalAsk {
+                agent_id: ada.id.clone(),
+                run_id,
+                task_id: Some(task.id.clone()),
+                title: "Ship it".into(),
+                details: "Deploy.".into(),
+                kind: None,
+            },
+        )
+        .unwrap();
+    let mut events = h.engine.subscribe();
+    let decided = h
+        .engine
+        .decide_approval(
+            &h.company.id,
+            &approval.id,
+            zerohead_core::ApprovalDecision::Approved,
+            None,
+        )
+        .expect("memory failing must not fail the decision");
+    assert_eq!(decided.status, zerohead_core::ApprovalStatus::Approved);
+    assert_eq!(h.db.get_task(&task.id).unwrap().status, TaskStatus::Todo);
+    assert_eq!(h.db.pending_wakeups().unwrap().len(), 1);
+    let seen = drain(&mut events);
+    assert!(
+        seen.iter()
+            .any(|published| matches!(published.event, Event::ApprovalDecided { .. }))
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|published| matches!(published.event, Event::MemoryChanged { .. }))
+    );
+}
+
+#[tokio::test]
+async fn approval_text_is_kept_to_one_short_line() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.enqueue(succeeded(vec![]));
+    h.task("Ask", &ada);
+    h.run_once().await;
+    let run_id = h.runs()[0].id.clone();
+    let ask = |title: &str, kind: Option<&str>, details: String| ApprovalAsk {
+        agent_id: ada.id.clone(),
+        run_id: run_id.clone(),
+        task_id: None,
+        title: title.into(),
+        details,
+        kind: kind.map(str::to_owned),
+    };
+    let approval = h
+        .engine
+        .request_approval(
+            &h.company.id,
+            ask("  Spend\n## $50  ", Some("spend\nplan"), "d".into()),
+        )
+        .unwrap();
+    assert_eq!(approval.title, "Spend ## $50");
+    assert_eq!(approval.kind, "spend plan");
+    assert!(!approval.blocked_task, "no task, nothing to block");
+    assert!(matches!(
+        h.engine
+            .decide_approval(
+                &h.company.id,
+                &approval.id,
+                zerohead_core::ApprovalDecision::Rejected,
+                Some(&"r".repeat(2_001)),
+            )
+            .unwrap_err(),
+        EngineError::Invalid(_)
+    ));
+    assert_eq!(
+        h.engine
+            .get_approval(&h.company.id, &approval.id)
+            .unwrap()
+            .status,
+        zerohead_core::ApprovalStatus::Pending,
+        "a refused decision changes nothing"
+    );
+    for bad in [
+        ask("   ", None, "d".into()),
+        ask(&"t".repeat(201), None, "d".into()),
+        ask("t", Some(&"k".repeat(51)), "d".into()),
+        ask("t", None, "d".repeat(20_001)),
+    ] {
+        assert!(matches!(
+            h.engine.request_approval(&h.company.id, bad).unwrap_err(),
+            EngineError::Invalid(_)
+        ));
+    }
+}

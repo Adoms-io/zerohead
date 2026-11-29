@@ -5,7 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use zerohead_core::{AdapterKind, Event, UsageWindow};
+use zerohead_core::{AdapterKind, AgentId, Event, UsageWindow};
+use zerohead_store::CompanyDb;
 
 use crate::{Engine, Result, lock};
 
@@ -60,6 +61,33 @@ impl Engine {
             zerohead_core::now_ms(),
         )?;
         Ok(())
+    }
+
+    /// A `UsageWindow` event from a run of `agent_id`. When it cannot be stored, the adapter is
+    /// treated as full for an hour, and when even that fails nothing starts.
+    pub(super) fn record_usage_window(
+        &self,
+        db: &CompanyDb,
+        agent_id: &AgentId,
+        label: &str,
+        used_pct: f32,
+        resets_at: Option<i64>,
+    ) {
+        let adapter = match db.get_agent(agent_id) {
+            Ok(agent) => agent.adapter,
+            Err(error) => {
+                tracing::error!(%error, "could not load the agent for a usage window");
+                self.set_usage_fault();
+                return;
+            }
+        };
+        if let Err(error) = self.observe_usage(adapter, label, used_pct, resets_at) {
+            tracing::error!(%error, "could not store a usage window");
+            if let Err(error) = self.observe_usage(adapter, "unreadable", 100.0, None) {
+                tracing::error!(%error, "could not record an unreadable usage window");
+                self.set_usage_fault();
+            }
+        }
     }
 
     /// Recomputes each adapter's latch from the latest windows. Returns one entry per transition,

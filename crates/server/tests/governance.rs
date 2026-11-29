@@ -560,6 +560,42 @@ async fn push_follows_each_trigger_and_drops_a_gone_subscription() {
             .await,
         "invalid"
     );
+    for endpoint in [
+        "HTTP://push.example.com/sub/1",
+        "ftp://push.example.com/sub/1",
+        "javascript:alert(1)",
+        "https://",
+        "",
+    ] {
+        assert_eq!(
+            rig.client
+                .fails("push.subscribe", subscription(endpoint, &p256dh, &auth_key))
+                .await,
+            "invalid",
+            "{endpoint:?}"
+        );
+    }
+    for keys in [("not a key", auth_key.as_str()), (p256dh.as_str(), "")] {
+        assert_eq!(
+            rig.client
+                .fails(
+                    "push.subscribe",
+                    subscription("https://push.example.com/sub/1", keys.0, keys.1)
+                )
+                .await,
+            "invalid",
+            "{keys:?}"
+        );
+    }
+    assert!(
+        rig.server
+            .server
+            .store()
+            .list_push_subscriptions()
+            .unwrap()
+            .is_empty(),
+        "refused subscriptions are not stored"
+    );
     rig.client
         .ok(
             "push.subscribe",
@@ -691,8 +727,7 @@ async fn push_follows_each_trigger_and_drops_a_gone_subscription() {
     .await;
     let usage = messages(&rig.recorder, &secret, auth)
         .into_iter()
-        .filter(|message| message["notification"]["title"] == "Usage limit")
-        .last()
+        .rfind(|message| message["notification"]["title"] == "Usage limit")
         .unwrap();
     assert_eq!(usage["notification"]["navigate"], "/usage");
     assert!(
@@ -767,6 +802,27 @@ async fn push_follows_each_trigger_and_drops_a_gone_subscription() {
         rig.recorder.sent().len(),
         before_decide,
         "deciding does not push"
+    );
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for title in [
+        "Run failed",
+        "Run timed out",
+        "Budget incident",
+        "Usage limit",
+        "Approval needed",
+    ] {
+        assert_eq!(
+            count_title(&rig.recorder, &secret, auth, title),
+            1,
+            "one message for {title}"
+        );
+    }
+    let total = rig.recorder.sent().len();
+    assert_eq!(
+        count_title(&rig.recorder, &secret, auth, "Test") + 5,
+        total,
+        "nothing else was sent"
     );
 
     *rig.recorder.result.lock().unwrap() = Ok(410);
@@ -911,4 +967,254 @@ fn b64_encode(bytes: &[u8]) -> String {
 
 fn b64_decode(text: &str) -> Vec<u8> {
     Base64UrlSafeNoPadding::decode_to_vec(text, None).unwrap()
+}
+
+#[tokio::test]
+async fn subscriptions_belong_to_a_device_and_a_404_drops_one() {
+    let mut rig = rig().await;
+    let (_, p256dh, auth_key) = push_keys();
+    let mut phone = rig.server.connect().await;
+    let token = rig.server.pair("Phone").await;
+    phone.ok("auth.login", json!({"token": token})).await;
+    let mut laptop = rig.server.connect().await;
+    let laptop_token = rig.server.pair("Laptop").await;
+    laptop
+        .ok("auth.login", json!({"token": laptop_token}))
+        .await;
+    laptop
+        .ok(
+            "push.subscribe",
+            subscription("https://push.example.com/laptop", &p256dh, &auth_key),
+        )
+        .await;
+    phone
+        .ok(
+            "push.subscribe",
+            subscription("https://push.example.com/phone", &p256dh, &auth_key),
+        )
+        .await;
+    let store = rig.server.server.store();
+    assert_eq!(store.list_push_subscriptions().unwrap().len(), 2);
+
+    // A test push reaches only the device that asked.
+    phone.ok("push.test", json!({})).await;
+    wait_for("the phone is pushed", async || {
+        !rig.recorder.sent().is_empty()
+    })
+    .await;
+    assert!(
+        rig.recorder
+            .sent()
+            .iter()
+            .all(|message| message.endpoint == "https://push.example.com/phone")
+    );
+
+    // Unsubscribing without an endpoint drops this device's subscriptions only.
+    phone.ok("push.unsubscribe", json!({})).await;
+    let left = store.list_push_subscriptions().unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].endpoint, "https://push.example.com/laptop");
+
+    // Revoking a device removes its subscriptions.
+    let devices = laptop.ok("devices.list", json!({})).await;
+    let laptop_id = devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|device| device["name"] == "Laptop")
+        .map(|device| device["id"].clone())
+        .expect("the laptop is listed");
+    rig.client
+        .ok("devices.revoke", json!({"device_id": laptop_id}))
+        .await;
+    assert!(store.list_push_subscriptions().unwrap().is_empty());
+
+    // A push service that reports a subscription gone with 404 also drops it.
+    *rig.recorder.result.lock().unwrap() = Ok(404);
+    rig.client
+        .ok(
+            "push.subscribe",
+            subscription("https://push.example.com/admin", &p256dh, &auth_key),
+        )
+        .await;
+    rig.client.ok("push.test", json!({})).await;
+    wait_for("404 deletes the subscription", async || {
+        store.list_push_subscriptions().unwrap().is_empty()
+    })
+    .await;
+    rig.server.stop().await;
+}
+
+#[tokio::test]
+async fn deciding_wakes_the_agent_once_and_the_decision_reaches_its_prompt() {
+    let mut rig = rig().await;
+    rig.client
+        .ok("events.subscribe", json!({"company_id": rig.company_id}))
+        .await;
+    rig.enqueue(Script::Hold);
+    let ada = rig.agent("Ada").await;
+    let task = rig
+        .client
+        .ok(
+            "tasks.create",
+            json!({"company_id": rig.company_id, "title": "Deploy", "assignee_agent_id": ada}),
+        )
+        .await["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let spec = next_run(&mut rig.specs).await;
+    let token = spec.mcp.unwrap().token;
+    assert_eq!(
+        rig.tool(
+            &token,
+            "approval_request",
+            json!({"title": "x", "details": "y", "task_id": "someone-elses-task"})
+        )
+        .await
+        .unwrap_err(),
+        "you can only ask for approval on the task this run is about"
+    );
+    rig.tool(
+        &token,
+        "approval_request",
+        json!({
+            "title": "Deploy to production",
+            "details": "The change is tested.",
+            "kind": "external_action",
+            "task_id": task,
+        }),
+    )
+    .await
+    .unwrap();
+    let requested = rig.client.event_named("approval.requested").await;
+    let approval = requested["data"]["approval"].clone();
+    assert_eq!(approval["status"], "pending");
+    assert_eq!(approval["kind"], "external_action");
+    assert_eq!(approval["task_id"], task);
+    assert_eq!(approval["blocked_task"], true);
+    let view = rig
+        .client
+        .ok(
+            "tasks.get",
+            json!({"company_id": rig.company_id, "task_id": task}),
+        )
+        .await;
+    assert_eq!(view["task"]["status"], "blocked");
+
+    // The run ends, then the owner decides.
+    rig.client
+        .ok(
+            "runs.cancel",
+            json!({"company_id": rig.company_id, "run_id": spec.run_id}),
+        )
+        .await;
+    wait_for("the run is over", async || {
+        let runs = rig
+            .client
+            .ok("runs.list", json!({"company_id": rig.company_id}))
+            .await;
+        runs["runs"][0]["status"] == "cancelled"
+    })
+    .await;
+    rig.enqueue(Script::Play(success(vec![])));
+    assert_eq!(
+        rig.client
+            .fails(
+                "approvals.decide",
+                json!({"company_id": rig.company_id, "approval_id": "nope", "decision": "approved"})
+            )
+            .await,
+        "not_found"
+    );
+    let decided = rig
+        .client
+        .ok(
+            "approvals.decide",
+            json!({
+                "company_id": rig.company_id,
+                "approval_id": approval["id"],
+                "decision": "approved",
+                "reason": "Go ahead, after hours.",
+            }),
+        )
+        .await;
+    assert_eq!(decided["approval"]["status"], "approved");
+    let event = rig.client.event_named("approval.decided").await;
+    assert_eq!(
+        event["data"]["approval"]["reason"],
+        "Go ahead, after hours."
+    );
+    assert_eq!(
+        rig.client
+            .fails(
+                "approvals.decide",
+                json!({
+                    "company_id": rig.company_id,
+                    "approval_id": approval["id"],
+                    "decision": "rejected",
+                })
+            )
+            .await,
+        "conflict",
+        "a decision is final"
+    );
+
+    let woken = next_run(&mut rig.specs).await;
+    assert!(
+        woken.prompt.contains(
+            "The owner approved your request \"Deploy to production\" (external_action)."
+        ),
+        "{}",
+        woken.prompt
+    );
+    assert!(
+        woken.prompt.contains("Reason: Go ahead, after hours."),
+        "{}",
+        woken.prompt
+    );
+    let wakeup_runs = rig
+        .client
+        .ok("runs.list", json!({"company_id": rig.company_id}))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        rig.specs.try_recv().is_err(),
+        "one decision starts one run: {wakeup_runs}"
+    );
+    let page = rig
+        .client
+        .ok(
+            "memory.read",
+            json!({
+                "company_id": rig.company_id,
+                "path": format!("decisions/approval-{}.md", approval["id"].as_str().unwrap()),
+            }),
+        )
+        .await;
+    let content = page["page"]["content"].as_str().unwrap();
+    for expected in [
+        "Deploy to production",
+        "The change is tested.",
+        "Approved",
+        "Go ahead, after hours.",
+    ] {
+        assert!(content.contains(expected), "{expected}: {content}");
+    }
+    let changes = rig
+        .client
+        .ok("memory.changes", json!({"company_id": rig.company_id}))
+        .await;
+    let change = changes["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|change| {
+            change["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("Decide approval"))
+        })
+        .expect("the decision is a memory change");
+    assert_eq!(change["author_id"], "user");
+    rig.server.stop().await;
 }

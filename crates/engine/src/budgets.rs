@@ -281,6 +281,37 @@ impl Engine {
         Ok(())
     }
 
+    /// A `Usage` event: the run's totals, a cost row, then the budget checks. When the cost cannot
+    /// be recorded the agent is blocked, and when even that fails nothing starts.
+    pub(super) fn record_usage(
+        &self,
+        company_id: &CompanyId,
+        db: &CompanyDb,
+        run_id: &RunId,
+        agent_id: &AgentId,
+        (input_tokens, output_tokens, cost_e7): (u64, u64, Option<i64>),
+    ) -> Result<()> {
+        db.set_run_usage(
+            run_id,
+            as_i64_tokens(input_tokens),
+            as_i64_tokens(output_tokens),
+            cost_e7,
+        )?;
+        let usage = UsageReport {
+            input_tokens,
+            output_tokens,
+            cost_e7,
+        };
+        if let Err(error) = self.note_usage(company_id, db, agent_id, run_id, usage) {
+            tracing::error!(run = %run_id, %error, "could not record usage; blocking further runs");
+            if let Err(block_error) = self.fail_closed_budget(company_id, db, agent_id) {
+                tracing::error!(%block_error, "could not mark the agent budget-blocked");
+                self.set_budget_fault();
+            }
+        }
+        Ok(())
+    }
+
     /// Stores one cost row, then warns or hard-stops. A failure here must not be treated as
     /// success: the caller blocks further runs, and a cost row that could not be written stops
     /// every run until the server restarts.
@@ -414,5 +445,17 @@ mod tests {
         assert_eq!(month_bounds(february).0, "2026-02");
         assert_eq!(month_bounds(february - 1).0, "2026-01");
         assert_eq!(format_utc(january), "2026-01-01 00:00:00 UTC");
+    }
+
+    #[test]
+    fn december_ends_at_the_next_january_and_leap_days_count() {
+        // 2027-12-31 23:59:59.999 UTC, then 2024-02-29 12:00 UTC.
+        assert_eq!(
+            month_bounds(1_830_297_599_999),
+            ("2027-12".into(), 1_827_619_200_000, 1_830_297_600_000)
+        );
+        let (month, start, end) = month_bounds(1_709_208_000_000);
+        assert_eq!(month, "2024-02");
+        assert_eq!((end - start) / DAY_MS, 29);
     }
 }
