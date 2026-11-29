@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use common::{Client, HoldingAdapter, TestServer, get, next_run, post, post_text};
@@ -133,6 +134,84 @@ async fn host_and_origin_must_be_allowed_before_request_handling() {
         assert_eq!(response.status(), 403);
     }
     server.stop().await;
+}
+
+#[tokio::test]
+async fn host_and_origin_refusals_use_the_http_error_envelope() {
+    let server = TestServer::start_with(|config| {
+        config.allowed_hosts = vec!["desk.example".into()];
+    })
+    .await;
+    let address = server.server.address();
+    let port = address.port();
+
+    let (status, body) = raw_http(
+        address,
+        &format!(
+            "GET /api/health HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
+        "forbidden"
+    );
+
+    let (status, body) = raw_http(
+        address,
+        &format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
+        "forbidden"
+    );
+
+    let (status, body) = raw_http(
+        address,
+        &format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert_eq!(status, 400, "two Host headers are refused: {body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"]["code"],
+        "invalid"
+    );
+
+    let (status, body) = raw_http(
+        address,
+        &format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(
+        status, 200,
+        "one allowed Host still reaches the route: {body}"
+    );
+    server.stop().await;
+}
+
+async fn raw_http(address: SocketAddr, request: &str) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_ref(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, body.to_owned())
 }
 
 #[tokio::test]

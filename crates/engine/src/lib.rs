@@ -34,7 +34,8 @@ pub struct EngineConfig {
     pub max_runs: usize,
     /// A run is killed after this long.
     pub run_timeout: Duration,
-    /// An agent that tries to start more runs than this in an hour is paused.
+    /// How many runs an agent may start in a rolling hour. At the limit it stays active and no
+    /// further run starts until the window opens. `0` starts no runs.
     pub runs_per_hour: u32,
     /// The tool endpoint agents are given, such as `http://127.0.0.1:4747/mcp`.
     pub mcp_url: Option<String>,

@@ -49,18 +49,67 @@ impl Engine {
         Ok(())
     }
 
-    /// Restart recovery. Call once before `start`: runs a previous server left `queued` or
-    /// `running` become `failed` with error `orphaned`, their checkouts are released, and their
-    /// tasks get a system comment. Pending wakeups are kept.
+    /// Restart recovery. Call once before `start`. A run the previous server left `queued` or
+    /// `running` has its recorded process tree killed when that same process is still alive,
+    /// then becomes `failed` with error `orphaned`. A kill that fails is written onto the error
+    /// and does not stop recovery. Checkouts are released and tasks get a system comment.
+    /// Pending wakeups are kept.
     pub fn recover(&self) -> Result<()> {
         for company in self.inner.store.list_companies()? {
             let db = self.inner.store.company(&company.id)?;
+            self.kill_orphaned_processes(&db);
             for run in db.fail_orphaned_runs()? {
                 tracing::warn!(run = %run.id, "run was orphaned by a restart");
                 self.after_run(&company.id, &db, &run)?;
             }
         }
         Ok(())
+    }
+
+    /// Kills processes a crash left behind. One failure is recorded on that run and recovery
+    /// moves on to the next process and then to marking the runs failed.
+    fn kill_orphaned_processes(&self, db: &CompanyDb) {
+        let recorded = match db.orphaned_processes() {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                tracing::error!(%error, "could not list agent processes left by a restart");
+                return;
+            }
+        };
+        for process in recorded {
+            let Some(started) =
+                zerohead_runner::platform::ProcessStartedAt::from_persist(&process.started_at)
+            else {
+                let note = format!(
+                    "could not kill process {}: start time \"{}\" is not a process start time",
+                    process.pid, process.started_at
+                );
+                record_kill_failure(db, &process.run_id, &note);
+                continue;
+            };
+            match zerohead_runner::platform::kill_process_tree(process.pid, started) {
+                Ok(true) => tracing::warn!(
+                    run = %process.run_id,
+                    pid = process.pid,
+                    "killed an agent process left behind by a restart"
+                ),
+                Ok(false) => tracing::info!(
+                    run = %process.run_id,
+                    pid = process.pid,
+                    "agent process left by a restart was already gone"
+                ),
+                Err(error) => {
+                    let note = format!("could not kill process {}: {error}", process.pid);
+                    tracing::error!(
+                        run = %process.run_id,
+                        pid = process.pid,
+                        %error,
+                        "could not kill an agent process left behind by a restart"
+                    );
+                    record_kill_failure(db, &process.run_id, &note);
+                }
+            }
+        }
     }
 
     fn plan(&self, now: i64) -> Result<Vec<Planned>> {
@@ -88,21 +137,21 @@ impl Engine {
         let mut agents: HashMap<AgentId, Agent> = HashMap::new();
         for mut agent in db.list_agents()? {
             let limit = i64::from(self.inner.config.runs_per_hour);
-            let run_count = db.count_runs_since(&agent.id, now - HOUR_MS)?;
+            let since = now - HOUR_MS;
+            let run_count = db.count_runs_since(&agent.id, since)?;
             if run_count >= limit {
-                let oldest = db
-                    .oldest_run_since(&agent.id, now - HOUR_MS)?
-                    .unwrap_or(now);
-                let until = oldest + HOUR_MS;
+                // A limit of zero counts no runs, so there is no oldest run to pin `until` to.
+                // Keep a stamp that is still in the future; otherwise every tick would write a
+                // new `agent.rate_limited` row. When that stamp passes, one new hour is recorded.
+                let until = match db.oldest_run_since(&agent.id, since)? {
+                    Some(oldest) => oldest + HOUR_MS,
+                    None => match agent.limited_until {
+                        Some(existing) if existing > now => existing,
+                        _ => now + HOUR_MS,
+                    },
+                };
                 if agent.limited_until != Some(until) {
-                    agent = db.set_agent_limited_until(&agent.id, Some(until))?;
-                    db.add_activity(
-                        &Actor::System,
-                        "agent.rate_limited",
-                        "agent",
-                        agent.id.as_str(),
-                        json!({"runs_per_hour": limit, "limited_until": until}),
-                    )?;
+                    agent = db.record_rate_limit(&agent.id, until, limit)?;
                     self.publish(
                         company_id,
                         Event::AgentUpdated {
@@ -420,6 +469,22 @@ impl Engine {
                         result_text: result_text.clone(),
                     });
                 }
+                // A pid without a start time is not stored: recovery must not kill whatever
+                // later reuses that id. Failing to read the start time leaves this run's own
+                // tree to kill the process when the run ends; only a hard crash would strand it.
+                RunEvent::Started { pid } => {
+                    match zerohead_runner::platform::process_start_time(*pid) {
+                        Ok(started) => {
+                            db.set_run_process(&context.run_id, *pid, &started.to_persist())?
+                        }
+                        Err(error) => tracing::warn!(
+                            run = %context.run_id,
+                            pid,
+                            %error,
+                            "could not read the agent process start time; it will not be killed after a crash"
+                        ),
+                    }
+                }
                 _ => {}
             }
             let entry = log.append(event)?;
@@ -476,6 +541,12 @@ impl Engine {
     pub(crate) fn run_log_path(&self, company_id: &CompanyId, run_id: &RunId) -> PathBuf {
         let runs = self.inner.store.company_dir(company_id).join("runs");
         runs.join(format!("{run_id}.ndjson"))
+    }
+}
+
+fn record_kill_failure(db: &CompanyDb, run_id: &RunId, note: &str) {
+    if let Err(error) = db.note_run_error(run_id, note) {
+        tracing::error!(run = %run_id, %error, "could not record the kill failure");
     }
 }
 

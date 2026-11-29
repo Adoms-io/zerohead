@@ -29,9 +29,9 @@ day one, and its main edge is living company memory (see `plan/02` §4).
 
 ## Status
 
-**Phase 1: building. Foundation layer exists.** The Rust workspace runs the
-core loop end to end against a fake agent. Next: the rest of the first build in
-`plan/04-first-build.md`; `plan/06-build-log.md` tracks each layer.
+**Phase 1: building. The core loop is in place:** the Rust workspace, the Claude
+Code and Codex adapters, and the web app. Next: the rest of `plan/04-first-build.md`;
+`plan/06-build-log.md` tracks each layer.
 
 ## Repo layout
 
@@ -46,13 +46,15 @@ core loop end to end against a fake agent. Next: the rest of the first build in
 | `plan/05-technical-design.md` | The contract code is built against: layout, conventions, client protocol, schema, adapter interface, engine rules |
 | `plan/06-build-log.md` | Status of each layer, decisions made during the build, and what isn't verified live |
 | `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `engine`, `server`, `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
-| `web/src/api/generated/` | TypeScript types generated from `crates/core`. Never edit by hand |
+| `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand |
+| `crates/runner/ADAPTER-NOTES.md` | Real CLI flags the Claude Code and Codex adapters are written against |
+| `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
 | `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux |
 
 ## Stack
 
-Built so far: the Rust server (`crates/`). The web UI, the Connect service,
+Built so far: the Rust server (`crates/`) and the web app (`web/`). Connect,
 company memory, the other agents and the connectors are planned.
 
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,
@@ -90,10 +92,13 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Web dev server | `pnpm --dir web dev` (proxies `/ws` and `/api` to the server) |
 | Web check & test | `pnpm --dir web typecheck && pnpm --dir web test` |
 | Web build | `pnpm --dir web build` (outputs `web/dist`) |
+| Web browser test | `pnpm --dir web e2e` (Playwright). Not part of CI |
+| Real-agent smoke | `ZEROHEAD_REAL_AGENTS=1 cargo test -p zerohead-server --test real_agents -- --ignored --nocapture real_claude` (and `real_codex`). Ignored unless that variable is set. Each run spends the subscription. Never run these in CI, and never run them unless the owner asks |
 
 - The end-to-end gate is `crates/server/tests/e2e.rs`. Every change must keep it green.
-- Tests never run a real agent CLI. They use `zerohead-fake-agent`
-  (`crates/fake-agent`), found through `zerohead_fake_agent::binary_path()`.
+- Tests use `zerohead-fake-agent` (`crates/fake-agent`), found through
+  `zerohead_fake_agent::binary_path()`. The real-agent smokes above are the only
+  exception, and only when the owner asks.
 - Changing a type in `crates/core` changes the generated TypeScript. CI fails if
   the committed files are stale.
 
