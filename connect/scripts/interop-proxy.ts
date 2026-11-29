@@ -81,6 +81,23 @@ export class RecordingProxy {
    * bytes go on the wire instead and the hook is cleared.
    */
   tamper: ((frame: FrameRecord) => Buffer | null) | null = null;
+  /** When each frame of a held stream reached the service (after its release). */
+  readonly released: Array<{ socket: FrameRecord["socket"]; direction: FrameRecord["direction"]; at: number }> = [];
+  /** Streams (`socket:direction`) whose frames are held back, in order, until `release`. */
+  private readonly holding = new Set<string>();
+  private readonly held = new Map<string, Array<() => void>>();
+
+  /** Holds back the frames of one stream, as a stalled network would. */
+  hold(socket: FrameRecord["socket"], direction: FrameRecord["direction"]): void {
+    this.holding.add(`${socket}:${direction}`);
+  }
+
+  /** Sends what was held of a stream in one bunch; with `stop`, stops holding it too. */
+  release(socket: FrameRecord["socket"], direction: FrameRecord["direction"], stop = false): void {
+    const key = `${socket}:${direction}`;
+    if (stop) this.holding.delete(key);
+    for (const send of (this.held.get(key) ?? []).splice(0)) send();
+  }
 
   private readonly server = http.createServer((req, res) => void this.forward(req, res));
   private readonly sockets = new WebSocketServer({ noServer: true, maxPayload: 2 * 1024 * 1024 });
@@ -207,7 +224,22 @@ export class RecordingProxy {
       // Record what the service itself handled: after tampering on the way in,
       // before tampering on the way out.
       this.frames.push(direction === "to-service" && altered ? { ...frame, data: altered } : frame);
-      if (to.readyState === WebSocket.OPEN) to.send(altered ?? frame.data, { binary });
+      const key = `${socket}:${direction}`;
+      const forward = () => {
+        if (this.holding.has(key) || this.held.has(key)) {
+          this.released.push({ socket, direction, at: Date.now() });
+        }
+        if (to.readyState === WebSocket.OPEN) to.send(altered ?? frame.data, { binary });
+      };
+      const queue = this.held.get(key);
+      if (this.holding.has(key)) {
+        if (queue) queue.push(forward);
+        else this.held.set(key, [forward]);
+      } else if (queue && queue.length > 0) {
+        queue.push(forward);
+      } else {
+        forward();
+      }
     });
     from.on("close", (code, reason) => {
       this.open.delete(from);

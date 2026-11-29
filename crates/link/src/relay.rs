@@ -619,6 +619,14 @@ async fn connect_once(
                 }
             }
             outbound = out_rx.recv(), if pacer.data_allowed() => {
+                // A close requested before this item was queued is in the control channel by
+                // now (a session's own `1000` close comes only after its closer has spoken):
+                // apply it first, so the item is dropped as stale and the code is not lost.
+                while let Ok(request) = control_rx.try_recv() {
+                    if apply_close(&mut sink, stop, write_timeout, &mut pacer, &mut live, request).await.is_err() {
+                        return ConnectEnd::Retryable { was_online: true };
+                    }
+                }
                 if let Some(command) = outbound {
                     match command {
                         Outbound::Data { conn_id, session_id, payload } => {

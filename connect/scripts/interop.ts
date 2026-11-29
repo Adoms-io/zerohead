@@ -767,6 +767,53 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     }
   });
 
+  // --- The pacing margin, against the real relay code --------------------------
+  await check("the computer sends at its full budget, bunched by 5 seconds, and the relay keeps it connected", async () => {
+    // Three windows' worth of the link's data budget (500 per 16 s), while every frame the
+    // computer writes is held back and reaches the relay in one bunch every 5 seconds, as
+    // after a stalled network. The relay closes a computer that sends 600 in its 10 s.
+    const total = 1_500;
+    const closesBefore = proxy.closes.length;
+    const statusesBefore = computer.count("status");
+    const releasedBefore = proxy.released.length;
+    proxy.hold("computer", "to-service");
+    computer.command({ cmd: "flood", count: total });
+    let received = 0;
+    const receiving = (async () => {
+      while (received < total) {
+        const message = JSON.parse(utf8Decode(await channel.receive())) as Json;
+        if (message["kind"] === "flood") received++;
+      }
+    })();
+    const releasing = (async () => {
+      while (received < total) {
+        await sleep(5_000);
+        proxy.release("computer", "to-service");
+      }
+    })();
+    await within(receiving, 120_000, "every flooded message to arrive");
+    proxy.release("computer", "to-service", true);
+    await releasing;
+    await computer.next("flooded");
+    const computerCloses = proxy.closes.slice(closesBefore).filter((c) => c.socket === "computer");
+    assert(computerCloses.length === 0, `the relay closed the computer: ${JSON.stringify(computerCloses)}`);
+    const offline = computer.events
+      .filter((event) => event["event"] === "status")
+      .slice(statusesBefore)
+      .filter((event) => event["status"] !== "online");
+    assert(offline.length === 0, `the computer's link went ${JSON.stringify(offline)}`);
+    // What the relay got from the computer in its worst 10 seconds.
+    const arrivals = proxy.released.slice(releasedBefore).map((entry) => entry.at);
+    let most = 0;
+    for (let end = 0, start = 0; end < arrivals.length; end++) {
+      while (arrivals[end]! - arrivals[start]! >= 10_000) start++;
+      most = Math.max(most, end - start + 1);
+    }
+    console.log(`      (the relay received at most ${most} frames from the computer in 10 s)`);
+    assert(most <= 590, `the relay received ${most} frames in 10 s`);
+    await ask(channel, secret("AFTER-FLOOD"));
+  });
+
   // --- Tampering -------------------------------------------------------------
   const flipLastBit = (data: Buffer): Buffer => {
     const copy = Buffer.from(data);

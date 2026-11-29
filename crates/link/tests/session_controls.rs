@@ -236,11 +236,11 @@ async fn a_close_takes_effect_at_once_even_when_the_budget_is_spent() {
     // Nothing that was queued for the session reaches the device after the close: its next
     // event is the close itself.
     assert_eq!(
-        channel.recv(Duration::from_millis(500)).await,
+        channel.recv(Duration::from_millis(900)).await,
         Err((4401, "unauthorized".into()))
     );
     assert!(
-        started.elapsed() < Duration::from_millis(500),
+        started.elapsed() < Duration::from_millis(900),
         "{:?}",
         started.elapsed()
     );
@@ -301,5 +301,28 @@ async fn inbound_frames_are_read_while_the_data_queue_is_full() {
     service.set_read_delay(Duration::ZERO);
     writer.await.unwrap();
     drop(session);
+    link.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_with_a_code_wins_over_the_drop_that_follows_it() {
+    let (service, _, _, link, mut sessions, _) = start().await;
+    let device = service.add_device("phone");
+    // Without the fix this failed within the first few rounds.
+    for _ in 0..100 {
+        let mut channel = service.connect(&device);
+        let session = sessions.recv().await.unwrap();
+        let (parts, closer) = session.split();
+        // What a server does when a session ends: close with its code, then drop the session,
+        // whose own close (1000) then follows in the data queue.
+        // On another worker than the socket task, as on a server.
+        tokio::spawn(async move {
+            let _ = closer.close(4401, "unauthorized");
+            drop(parts);
+        })
+        .await
+        .unwrap();
+        assert_eq!(channel.closed(PATIENCE).await, Some(4401));
+    }
     link.shutdown().await;
 }

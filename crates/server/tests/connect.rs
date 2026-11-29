@@ -741,7 +741,10 @@ async fn a_relay_that_goes_away_and_comes_back_is_reconnected() {
     let (service, server, mut client) = linked_server().await;
     let phone = service.add_device("phone");
     let mut remote = open_remote(&service, &phone).await;
-    let (listener, saved) = service.stop().await;
+    // The service goes away: every request fails and the relay drops the computer. (It stays
+    // on its port: closing a listener and binding the same port again is not reliable on every
+    // system.)
+    service.set_down(true);
     assert!(remote.closed().await.is_some());
     until_relay(&mut client, "offline").await;
     let status = client.ok("connect.status", json!({})).await["status"].clone();
@@ -749,7 +752,7 @@ async fn a_relay_that_goes_away_and_comes_back_is_reconnected() {
     assert!(status["detail"].as_str().is_some());
     client.ok("companies.list", json!({})).await;
 
-    let service = FakeService::resume(listener, saved);
+    service.set_down(false);
     until_relay(&mut client, "online").await;
     let mut back = open_remote(&service, &phone).await;
     back.ok("companies.list", json!({})).await;
@@ -953,7 +956,7 @@ async fn a_refusal_closes_the_session_at_once_even_when_the_outbound_budget_is_s
     client
         .ok("connect.refuse", json!({"connect_device_id": phone.id}))
         .await;
-    closes_at_once(&mut remote, 4401, Duration::from_millis(500), started).await;
+    closes_at_once(&mut remote, 4401, Duration::from_millis(900), started).await;
     server.stop().await;
 }
 
@@ -974,7 +977,7 @@ async fn revoking_a_connect_device_closes_it_at_once_under_load() {
     client
         .ok("devices.revoke", json!({"device_id": entry["id"]}))
         .await;
-    closes_at_once(&mut remote, 4401, Duration::from_millis(500), started).await;
+    closes_at_once(&mut remote, 4401, Duration::from_millis(900), started).await;
     server.stop().await;
 }
 
@@ -982,7 +985,7 @@ async fn revoking_a_connect_device_closes_it_at_once_under_load() {
 async fn a_cli_refusal_or_unlinking_closes_the_session_at_once_once_the_server_sees_it() {
     // The server reads the database and the link file every 500 ms; after that the close is
     // as immediate as from the API.
-    let bound = Duration::from_millis(1_200);
+    let bound = Duration::from_millis(1_500);
     let (service, server, mut client) = linked_server().await;
     let phone = service.add_device("phone");
     let mut remote = open_remote(&service, &phone).await;

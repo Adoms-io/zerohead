@@ -377,40 +377,6 @@ impl FakeService {
         }
     }
 
-    /// Stops answering, keeps its state, and hands back the port so it can come back.
-    pub async fn stop(self) -> (tokio::net::TcpListener, ServiceState) {
-        let address = SocketAddr::new(
-            self.url.host_str().expect("host").parse().expect("ip"),
-            self.url.port().expect("port"),
-        );
-        self.drop_relay();
-        self.task.abort();
-        while !self.task.is_finished() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let state = ServiceState(self.inner.clone());
-        drop(self);
-        // The old server's listener is gone with its task; bind the same port again.
-        let mut attempts = 0;
-        let listener = loop {
-            match tokio::net::TcpListener::bind(address).await {
-                Ok(listener) => break listener,
-                Err(_) if attempts < 100 => {
-                    attempts += 1;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(error) => panic!("could not bind {address} again: {error}"),
-            }
-        };
-        (listener, state)
-    }
-
-    /// Brings a stopped service back with the state it had.
-    pub fn resume(listener: tokio::net::TcpListener, state: ServiceState) -> Self {
-        let url = state.0.url.lock().unwrap().clone();
-        Self::serve(listener, url, state.0)
-    }
-
     /// While down, every HTTP request answers 503 and the relay refuses sockets.
     pub fn set_down(&self, down: bool) {
         self.inner.down.store(down, Ordering::SeqCst);
@@ -651,9 +617,6 @@ impl FakeService {
         self.inner.end_channels(code, reason);
     }
 }
-
-/// The stand-in's state while it is stopped.
-pub struct ServiceState(Arc<Inner>);
 
 impl Inner {
     fn end_channels(&self, code: u16, reason: &str) {
