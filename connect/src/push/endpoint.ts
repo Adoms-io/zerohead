@@ -76,14 +76,30 @@ export function isAllowedPushHost(
   return false;
 }
 
+/** True only when the local interop flag is explicitly enabled. */
+export function allowPushLoopback(raw: string | undefined): boolean {
+  return raw === "1" || raw === "true";
+}
+
+function isLoopbackHttp(url: URL): boolean {
+  if (url.protocol !== "http:" || url.port === "") return false;
+  const host = url.hostname.toLowerCase();
+  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+}
+
 /**
  * Validates that a push subscription endpoint is an HTTPS URL targeting an
  * allowlisted browser push service on the default HTTPS port (443) with no
  * embedded credentials.
+ *
+ * When `allowLoopback` is true, `http://127.0.0.1`, `http://localhost`, and
+ * `http://[::1]` with an explicit port are also accepted. The default remains
+ * the public https allowlist. Production leaves the flag unset.
  */
 export function validatePushEndpoint(
   raw: unknown,
   extraAllowedHostsRaw?: string,
+  allowLoopback = false,
 ): string {
   if (
     typeof raw !== "string" ||
@@ -108,19 +124,23 @@ export function validatePushEndpoint(
     );
   }
 
-  if (url.protocol !== "https:") {
-    throw new ConnectError(
-      400,
-      "invalid_push_endpoint",
-      "Push subscription endpoint must use https",
-    );
-  }
-
   if (url.username !== "" || url.password !== "") {
     throw new ConnectError(
       400,
       "invalid_push_endpoint",
       "Push subscription endpoint must not include credentials",
+    );
+  }
+
+  if (allowLoopback && isLoopbackHttp(url)) {
+    return url.toString();
+  }
+
+  if (url.protocol !== "https:") {
+    throw new ConnectError(
+      400,
+      "invalid_push_endpoint",
+      "Push subscription endpoint must use https",
     );
   }
 

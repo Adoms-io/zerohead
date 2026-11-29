@@ -6,7 +6,7 @@ import {
 } from "../db/repository.js";
 import type { Env } from "../env.js";
 import { ConnectError } from "../errors.js";
-import { validatePushEndpoint } from "./endpoint.js";
+import { allowPushLoopback, validatePushEndpoint } from "./endpoint.js";
 
 export type PushFetch = (
   input: string | URL | Request,
@@ -111,6 +111,7 @@ export async function sendPushNotification(
   const validatedEndpoint = validatePushEndpoint(
     sub.endpoint,
     input.env.PUSH_ALLOWED_EXTRA_HOSTS,
+    allowPushLoopback(input.env.PUSH_ALLOW_LOOPBACK),
   );
 
   const { authorization } = await signVapidAuthorizationHeader({

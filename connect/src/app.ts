@@ -463,6 +463,7 @@ export function createApp(options: AppOptions = {}) {
       deviceId,
       endpoint: body["endpoint"],
       extraAllowedHosts: c.env.PUSH_ALLOWED_EXTRA_HOSTS,
+      allowLoopback: c.env.PUSH_ALLOW_LOOPBACK === "1" || c.env.PUSH_ALLOW_LOOPBACK === "true",
     });
     return c.json({
       device_id: subscription.device_id,

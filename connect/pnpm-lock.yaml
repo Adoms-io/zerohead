@@ -8,6 +8,9 @@ importers:
 
   .:
     dependencies:
+      '@hpke/core':
+        specifier: ^1.10.0
+        version: 1.10.1
       better-auth:
         specifier: ^1.7.0
         version: 1.7.28(vitest@5.1.2(@types/node@26.6.11)(vite@8.4.0(@types/node@26.6.11)(esbuild@0.28.2)(tsx@4.23.15)))
@@ -21,9 +24,6 @@ importers:
       '@cloudflare/workers-types':
         specifier: ^5.20261120.0
         version: 5.20261127.1
-      '@hpke/core':
-        specifier: ^1.10.0
-        version: 1.10.1
       '@types/node':
         specifier: ^26.6.11
         version: 26.6.11

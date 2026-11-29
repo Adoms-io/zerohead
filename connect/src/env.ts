@@ -22,6 +22,13 @@ export interface Env {
    */
   PUSH_ALLOWED_EXTRA_HOSTS?: string;
 
+  /**
+   * Local interop only. "1" or "true" lets the push path accept
+   * http://127.0.0.1, http://localhost, and http://[::1] with an explicit port.
+   * Leave unset in production.
+   */
+  PUSH_ALLOW_LOOPBACK?: string;
+
   /** Relay operational limits (stringified integers from Wrangler vars). */
   RELAY_MAX_DEVICES_PER_COMPUTER?: string;
   RELAY_DEVICE_RATE_LIMIT_MAX?: string;

@@ -414,9 +414,14 @@ export async function upsertPushSubscription(
     deviceId: string;
     endpoint: unknown;
     extraAllowedHosts?: string;
+    allowLoopback?: boolean;
   },
 ): Promise<PushSubscriptionRecord> {
-  const endpoint = validatePushEndpoint(input.endpoint, input.extraAllowedHosts);
+  const endpoint = validatePushEndpoint(
+    input.endpoint,
+    input.extraAllowedHosts,
+    input.allowLoopback === true,
+  );
   const device = await getDeviceForUser(db, input.userId, input.deviceId);
   if (!device) {
     throw new ConnectError(404, "device_not_found", "Device not found");

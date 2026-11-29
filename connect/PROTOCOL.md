@@ -5,7 +5,7 @@ This document specifies the complete wire protocol for **zerohead Connect**: the
 It is the single contract for:
 - the hosted Connect service (`connect/`, TypeScript on Cloudflare Workers),
 - the computer client (`crates/link`, Rust), and
-- the phone/browser client (`web/`, TypeScript PWA).
+- the phone/browser device library (`connect/device/`, TypeScript; the web app calls it).
 
 ---
 
@@ -465,7 +465,7 @@ Every binary WebSocket message uses a **5-byte big-endian header**:
 | `0x02` | `DATA` | Bidirectional | Opaque binary E2EE frame forwarded verbatim to/from device socket `conn_id`. |
 | `0x03` | `CLOSE` | Bidirectional | Optional: `[code: u16 big-endian][reason: UTF-8, max 123 bytes]`. Empty payload means code `1000`, empty reason. Relay → Computer notifies device closure (sent at most once per `conn_id`, and not echoed when the computer itself sent `CLOSE`); Computer → Relay instructs relay to close device socket `conn_id`. |
 
-`conn_id` is always `>= 1` (`0` is invalid and triggers `1002 protocol_error`).
+`conn_id` is always `>= 1`. A computer frame whose header cannot be decoded, whose `conn_id` is `0`, or whose `type` is `OPEN` (the computer must not send `OPEN`) is malformed and closes that computer socket with `1002`. A `DATA` or `CLOSE` frame for a `conn_id` that has no live device socket is not malformed: the relay drops it and leaves the computer socket open. The computer does the same for a `DATA` frame whose `conn_id` is unknown or already closed, so one stale frame does not drop every other device.
 
 ### 6.4 Keepalive Pings (Hibernation-Safe)
 
@@ -489,7 +489,7 @@ Every binary WebSocket message uses a **5-byte big-endian header**:
 | Code | Reason | Meaning |
 |---|---|---|
 | `1000` | `normal_closure` | Clean shutdown |
-| `1002` | `protocol_error` | Malformed binary relay frame or invalid frame direction |
+| `1002` | `protocol_error` | Malformed binary relay frame (undecodable header, `conn_id` 0, or a computer-sent `OPEN`). `DATA` or `CLOSE` for an unknown or already-closed `conn_id` is ignored (§6.3) |
 | `1003` | `unsupported_data` | Unexpected text frame (anything other than `"ping"`) |
 | `1009` | `message_too_big` | Payload exceeded 1 MiB limit |
 | `4001` | `replaced_by_new_connection` | Sent to old computer socket when a new computer socket connects |
@@ -509,7 +509,7 @@ Every binary WebSocket message uses a **5-byte big-endian header**:
 
 > **Security Review Notice:** **This end-to-end encryption design has not been security reviewed.** Do not treat it as audited cryptography until an independent cryptographic review is completed.
 
-The Connect relay never implements, holds keys for, or inspects this layer. Encryption and decryption occur exclusively in the device (`web/`) and the computer (`crates/link`).
+The Connect relay never implements, holds keys for, or inspects this layer. Encryption and decryption occur exclusively in the device library (`connect/device/`) and the computer (`crates/link`).
 
 ### 7.1 Cipher Suite, Mode & Key Management
 
@@ -699,7 +699,7 @@ Committed test vectors generated with `@hpke/core` live in:
 - `connect/protocol/vectors/key-generation.json` — deterministic RFC 9180 `DeriveKeyPair` outputs, raw/base64url public keys, and `device_pub_hash` (`mode_auth = 0x02`).
 - `connect/protocol/vectors/session-roundtrip.json` — complete HPKE `mode_auth` session setup (`skR`/`pkR`, `skS`/`pkS`, `enc`), exported `c2d_key` & `c2d_base_nonce`, handshake message 0 (`0x01 || enc || pkS || ct_0`), two Device → Computer messages (`seq = 1, 2`), and two Computer → Device messages (`seq = 0, 1`).
 
-Both `crates/link` (Rust) and `web/` (TypeScript) MUST verify against these exact vectors in CI.
+Both `crates/link` (Rust) and `connect/device` (TypeScript) MUST verify against these exact vectors in CI.
 
 ---
 
@@ -717,6 +717,7 @@ To prevent SSRF and outbound-proxy abuse, Connect accepts a push subscription `e
   - exact hosts: `fcm.googleapis.com`, `updates.push.services.mozilla.com`
   - host suffixes (subdomains only): `.push.apple.com`, `.notify.windows.com`
   - (for local/automated testing only, extra hosts/suffixes may be configured via `PUSH_ALLOWED_EXTRA_HOSTS`)
+  - Local interop only: when `PUSH_ALLOW_LOOPBACK` is exactly `1` or `true`, Connect also accepts `http://127.0.0.1`, `http://localhost`, and `http://[::1]` (hostname `::1` is the same host) with an explicit port and no userinfo. `https://127.0.0.1` stays rejected. An endpoint that embeds userinfo is rejected before this exception. Any other value, including unset, keeps the public https allowlist. Do not set this in production.
 
 1. Device fetches Connect's VAPID public key via `GET /v1/push/vapid-public-key` and passes it as `applicationServerKey` to `PushManager.subscribe({ userVisibleOnly: true, applicationServerKey })`.
 2. Device registers only the resulting `subscription.endpoint` URL with Connect:
@@ -760,3 +761,26 @@ To prevent SSRF and outbound-proxy abuse, Connect accepts a push subscription `e
   - Disallowed stored endpoint: `400 invalid_push_endpoint`.
   - Missing subscription: `404 push_subscription_not_found`.
   - Other upstream failures: `502 push_delivery_failed` with `details.upstream_status`.
+
+---
+
+## 9. Device
+
+The device library in `connect/device/` does the phone's part of this document. It has no UI. It uses WebCrypto, `fetch`, and WebSocket, so the same code runs in a browser and in Node 22+ tests. A browser stores the key with `IndexedDbKeyStore`. Tests use `MemoryKeyStore`. The private key is created non-extractable (`extractable: false`, usage `deriveBits`) and the library refuses to use an extractable private key.
+
+The library:
+
+1. Creates or loads the device key pair and registers it with `POST /v1/devices`.
+2. Lists the account's computers with `GET /v1/computers`.
+3. Fetches an access pass with `POST /v1/computers/:computerId/access-pass`.
+4. Opens `GET /v1/relay/device/:computerId?device_id=...`, sends Message 0, then offers a byte channel (`send` / `receive`). `closed` resolves with the close code and reason, including every code in §6.6. Close `4001` means the computer was replaced; the computer stops and does not open another socket.
+5. Answers a text frame `"ping"` with `"pong"`. Any other text frame closes the device socket with `1003`.
+6. Refuses, then wipes session keys and stays closed:
+   - a pinned computer public key that does not match the key on this pass: close `4400` **before** the socket opens and before Message 0 is built;
+   - a handshake that is short, the wrong version, or not two uncompressed P-256 points: `4400`;
+   - an application frame that is short, tampered, replayed, gapped, or reordered: `4400`, and the sequence check happens before decryption;
+   - a frame larger than `1,048,576` bytes, or plaintext larger than `1,048,552` bytes: `1009`.
+
+The access-pass JSON field `computer_public_key` is not inside the signed JWT. The device pins the key from the first channel it opens for that `computer_id`. A later pass that names a different key is refused locally with `4400`. That pin does not detect a substitution on first use; first use trusts the service that issued the pass (§7.7).
+
+The device does not ask the computer to check an access pass. The computer does that offline and closes with `4401` when the pass is bad. The device surfaces that close and does not retry the same channel.
