@@ -181,6 +181,27 @@ export function createApp(options: AppOptions = {}) {
     return errorResponse(new ConnectError(500, "internal_error", "Internal server error"));
   });
 
+  // --- Where a /v1 request comes from ---
+  // A browser says which origin a request comes from; a page on any other
+  // origin must not be able to act with the owner's session cookie. The check
+  // is made here, on the server, and does not rely on cookie attributes. A
+  // client that is not a browser (the computer) sends neither header.
+  app.use("/v1/*", async (c, next) => {
+    const origin = c.req.header("origin");
+    const site = c.req.header("sec-fetch-site");
+    if (
+      (origin !== undefined && origin !== new URL(getIssuer(c.env)).origin) ||
+      (site !== undefined && site !== "same-origin" && site !== "none")
+    ) {
+      throw new ConnectError(
+        403,
+        "invalid_origin",
+        "Request Origin must match the Connect service origin",
+      );
+    }
+    await next();
+  });
+
   // --- Health & discovery ---
 
   app.get("/health", (c) => {

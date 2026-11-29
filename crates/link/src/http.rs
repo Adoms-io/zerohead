@@ -316,7 +316,8 @@ pub async fn send_push(
         });
     }
     let code = parse_code(&bytes);
-    if status.as_u16() == 401 || code.as_deref() == Some("unauthenticated") {
+    // Status 401 already returned above; this is the same refusal named in the body.
+    if code.as_deref() == Some("unauthenticated") {
         return Err(LinkError::Unlinked);
     }
     match code.as_deref() {

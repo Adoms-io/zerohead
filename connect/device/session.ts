@@ -9,7 +9,7 @@ import {
   HkdfSha256,
   type SenderContext,
 } from "@hpke/core";
-import { concat, u64be, utf8Encode } from "./bytes.js";
+import { concat, MAX_U64, u64be, utf8Encode } from "./bytes.js";
 import { CloseCodes, CloseReasons } from "./close.js";
 import { exportPublicKey, type DeviceKeyPair } from "./keys.js";
 
@@ -68,6 +68,8 @@ export class Session {
       if (!this.sender) throw new SessionError(CloseCodes.decryptionFailed);
       const seq = this.sendSeq;
       try {
+        // §7.6: the sequence number never wraps. Past the last one, the session is over.
+        if (seq > MAX_U64) throw new SessionError(CloseCodes.decryptionFailed);
         const ciphertext = await this.sender.seal(plaintext, messageAad(DEVICE_TO_COMPUTER, seq));
         this.sendSeq = seq + 1n;
         return concat(u64be(seq), new Uint8Array(ciphertext));
@@ -92,6 +94,8 @@ export class Session {
           throw new SessionError(CloseCodes.decryptionFailed);
         }
         const seq = this.receiveSeq;
+        // §7.6: after the frame numbered 2^64 - 1 there is no next frame to accept.
+        if (seq > MAX_U64) throw new SessionError(CloseCodes.decryptionFailed);
         const seqBytes = u64be(seq);
         for (let i = 0; i < 8; i++) {
           if (frame[i] !== seqBytes[i]) throw new SessionError(CloseCodes.decryptionFailed);

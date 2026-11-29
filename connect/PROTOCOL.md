@@ -61,7 +61,13 @@ Better Auth is mounted at `/api/auth/*`, with Connect-owned CSRF-hardened handle
 
 Non-browser clients may store the opaque `token` from the JSON response (or `set-auth-token` header) and send `Authorization: Bearer <token>` on subsequent requests.
 
-**Origin check.** `POST /api/auth/sign-up/email` and `POST /api/auth/sign-in/email` refuse a browser request that does not come from `<CONNECT_URL>`. A request to either route that carries a cookie, an `Origin` or `Referer` header, or any Fetch Metadata header (`Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`) MUST have an `Origin` whose origin equals that of `<CONNECT_URL>` (when there is no `Origin`, the `Referer` is used instead). Otherwise the service answers `403` in Better Auth's error shape: `{"message": "...", "code": "MISSING_OR_NULL_ORIGIN"}` when neither header is present, or `{"message": "...", "code": "INVALID_ORIGIN"}` when the origin is another one. Every browser sends such headers, so a page that signs up or signs in has to be served from `<CONNECT_URL>`; no other origin is trusted. A request with none of these headers, such as one from the computer or a script, is not checked. On the other state-changing `/api/auth/*` routes handled by Better Auth, the same check applies to any request that carries a cookie.
+**Where a request comes from.** The service refuses a browser request that does not come from `<CONNECT_URL>`. It decides this on the server, from the request's own headers, and does not rely on cookie attributes such as `SameSite`. Three rules apply:
+
+1. **Sign-up and sign-in.** A request to `POST /api/auth/sign-up/email` or `POST /api/auth/sign-in/email` that carries a cookie, an `Origin` or `Referer` header, or any Fetch Metadata header (`Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`) MUST have an `Origin` whose origin equals that of `<CONNECT_URL>` (when there is no `Origin`, the `Referer` is used instead). Otherwise the service answers `403` in Better Auth's error shape, `{"message": "...", "code": "..."}`, with one of three codes: `MISSING_OR_NULL_ORIGIN` when neither header is present, `INVALID_ORIGIN` when the origin is another one, and `CROSS_SITE_NAVIGATION_LOGIN_BLOCKED` when the request is a cross-site navigation (`Sec-Fetch-Site: cross-site` with `Sec-Fetch-Mode: navigate`).
+2. **The other `/api/auth/*` routes** handled by Better Auth apply the same Origin check to any state-changing request that carries a cookie. The device-code approval routes have their own stricter rule (§3.2).
+3. **Every `/v1/*` route**, whatever its method and including the relay WebSocket upgrades, is refused with `403 invalid_origin` (in the `/v1` error envelope of §1) when the request has an `Origin` header that is not exactly the origin of `<CONNECT_URL>` (`null` included), or a `Sec-Fetch-Site` header other than `same-origin` or `none`. A browser attaches `Origin` to every request that changes state and to every WebSocket, so a page on another site, or on a sibling subdomain, cannot register a device, unlink a computer, fetch an access pass or open a relay socket with the owner's cookie.
+
+Every browser sends these headers, so the pages that sign up, sign in and use `/v1/*` have to be served from `<CONNECT_URL>`; no other origin is trusted. A client that is not a browser, such as the computer or a script, sends none of these headers and is not affected: it is authenticated by its bearer token or computer credential alone.
 
 ### 3.2 Device-Code Flow for Computers (RFC 8628)
 
@@ -437,7 +443,7 @@ One Cloudflare Durable Object (`ComputerRelay`) is instantiated per `computer_id
   - Non-browser clients may alternatively pass `X-Zerohead-Device-Id: <device_id>`.
 - **Auth:** Account Session (`Cookie` or `Authorization: Bearer <session_token>`).
 - **Authorization checks:** The Worker verifies that both `:computerId` and `device_id` exist and belong to the authenticated account.
-- **Errors before upgrade:** `400 invalid_request`, `401 unauthenticated`, `403 device_not_registered`, `404 computer_not_found`, `426 upgrade_required`.
+- **Errors before upgrade:** `400 invalid_request`, `401 unauthenticated`, `403 invalid_origin` (§3.1), `403 device_not_registered`, `404 computer_not_found`, `426 upgrade_required`.
 - **Presence & `conn_id` allocation on connect:**
   - If the computer is **offline**, the relay completes the upgrade and immediately closes the device socket with close code **`4002`** (`computer_offline`). (Completing the upgrade ensures browser `WebSocket` clients receive the exact code and reason in `onclose`.)
   - If the concurrent device connection cap is reached, the relay closes the new device socket with **`4008`** (`too_many_connections`).
@@ -793,7 +799,7 @@ The pin detects a later substitution, not a wrong key on first use: the first co
 ### 9.3 Opening a channel
 
 1. The device builds Message 0 (§7.3) with a fresh ephemeral key, then opens `GET /v1/relay/device/:computerId?device_id=<device_id>` and sends Message 0 as the first binary frame.
-2. A browser authenticates that socket with its session cookie. A non-browser client sends `Authorization: Bearer <session_token>`.
+2. A browser authenticates that socket with its session cookie, and the page that opens it must be served from `<CONNECT_URL>`: the service refuses a socket whose `Origin` is any other (§3.1). A non-browser client sends `Authorization: Bearer <session_token>` and no `Origin`.
 3. **The computer sends no acknowledgement.** If it accepts the handshake, nothing happens until either side sends a message. If it refuses, the relay closes the socket with `4400` (the handshake did not decrypt) or `4401` (the pass, the device key or the device identity was refused). After `4401` the device MUST NOT send the same pass again.
 4. When the service refuses the upgrade itself (`401`, `403 device_not_registered`, `404 computer_not_found`), a browser reports only an abnormal close (`1006`) with no detail. The device can learn the reason from the access-pass route, which fails with the matching error.
 
@@ -802,6 +808,8 @@ The pin detects a later substitution, not a wrong key on first use: the first co
 - Device → computer frames are sealed as in §7.4, with `seq` starting at `1`. The device MUST seal and send them one at a time, in order: the HPKE context and the sequence number advance together.
 - Computer → device frames are opened as in §7.5, in arrival order, one at a time. The expected `seq` starts at `0`, is compared before decryption, and advances only after a frame decrypts.
 - The largest plaintext in either direction is `1,048,552` bytes. The device refuses to send a larger one without ending the channel.
+- Sequence numbers never wrap (§7.6). After the frame numbered `2^64 - 1` in either direction, the device seals no further frame and accepts none: it ends the channel with `4400`.
+- If the socket refuses a frame the device has already sealed, the device ends the channel (`1006`, reason `send_failed`). That frame's sequence number is spent, so no later frame may follow it on that channel.
 
 ### 9.5 What a device refuses
 
@@ -819,7 +827,7 @@ A device answers the text frame `"ping"` with `"pong"` and ignores `"pong"` (§6
 
 ### 9.6 When a channel closes
 
-The device reports the code and reason of every close, its own or the peer's, and does not reconnect by itself. Codes from §6.6 that a device sees from the relay or the computer:
+The device reports the code and reason of every close, its own or the peer's, and does not reconnect by itself. When the other side closes, the device first opens and delivers, in order, every frame that arrived before the close; only then does it discard the session keys and report the close. If one of those frames does not open, the channel ends with `4400` instead. Codes from §6.6 that a device sees from the relay or the computer:
 
 | Code | What the device should do |
 |---|---|
@@ -831,6 +839,6 @@ The device reports the code and reason of every close, its own or the peer's, an
 | `4008`, `4009`, `4010` | A limit was hit. Wait before trying again |
 | `4400` | The session failed. Connect again with a new pass |
 | `4401` | The computer refused the pass or the device. Do not resend that pass |
-| `1006` | The socket dropped, or the service refused the upgrade (§9.3) |
+| `1006` | The socket dropped, could not be opened in time, or refused a write, or the service refused the upgrade (§9.3) |
 
 Codes `4001`, `1002`, `1003` and `1009` are sent to the computer or by the relay in answer to a misbehaving client; a correct device does not normally receive them, and reports them like any other code if it does.

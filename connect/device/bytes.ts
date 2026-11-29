@@ -49,7 +49,12 @@ export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return diff === 0;
 }
 
+/** The largest sequence number: one never wraps past it (PROTOCOL.md §7.6). */
+export const MAX_U64 = (1n << 64n) - 1n;
+
 export function u64be(value: bigint): Uint8Array<ArrayBuffer> {
+  // DataView would silently reduce the value modulo 2^64.
+  if (value < 0n || value > MAX_U64) throw new RangeError("value does not fit in 64 bits");
   const out = new Uint8Array(8);
   new DataView(out.buffer).setBigUint64(0, value, false);
   return out;

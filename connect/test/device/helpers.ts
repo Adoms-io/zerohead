@@ -37,7 +37,11 @@ export class FakeSocket implements WebSocketLike {
     this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
   }
 
+  /** Set to make `send` throw, as a socket does once its connection is gone. */
+  failSend = false;
+
   send(data: string | Uint8Array): void {
+    if (this.failSend) throw new DOMException("the socket is not open", "InvalidStateError");
     this.sent.push(typeof data === "string" ? data : data.slice());
   }
 
@@ -103,8 +107,14 @@ export class FakeComputer {
   }
 
   /** Seals a reply. `version` and `direction` let a test build a frame the device must refuse. */
-  async seal(seq: number, text: string, version = 0x01, direction = 0x01): Promise<Uint8Array> {
-    const seqBytes = u64be(BigInt(seq));
+  async seal(
+    seq: number | bigint,
+    text: string,
+    version = 0x01,
+    direction = 0x01,
+  ): Promise<Uint8Array> {
+    const seqBytes = new Uint8Array(8);
+    new DataView(seqBytes.buffer).setBigUint64(0, BigInt(seq), false);
     const iv = this.replyNonce.slice();
     for (let i = 0; i < 8; i++) iv[4 + i] = iv[4 + i]! ^ seqBytes[i]!;
     const ciphertext = await crypto.subtle.encrypt(

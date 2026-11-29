@@ -554,6 +554,16 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     assert(listed.length === 1, `expected one computer, got ${listed.length}`);
     assert(listed[0]!.id === computerId && listed[0]!.online === true, "the computer is not listed online");
     assert(listed[0]!.public_key === computerPublicKey, "the service lists another key for the computer");
+    // A page on another origin cannot use the owner's session on these routes (§3.1).
+    const elsewhere = await api(origin, "POST", "/v1/devices", {
+      token,
+      body: { name: "from another site", public_key: await throwawayPublicKey() },
+      headers: { origin: "https://evil.example" },
+    });
+    assert(
+      elsewhere.status === 403 && errorOf(elsewhere.body).code === "invalid_origin",
+      `a request from another origin answered ${elsewhere.status} ${JSON.stringify(elsewhere.body)}`,
+    );
     // Kept until the end of the run, when it has expired.
     passToExpire = await device.fetchAccessPass(computerId, deviceId);
     assert(passToExpire.expires_at - Date.now() > 55_000, "a pass should last 60 seconds");
@@ -759,7 +769,12 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
   };
   const relayClose = (direction: "to-service" | "from-service", code: number): boolean =>
     proxy.frames.some(
-      (f) => f.socket === "computer" && f.direction === direction && f.data[0] === 0x03 && f.data.readUInt16BE(5) === code,
+      // A CLOSE frame may carry no code at all (§6.3), which means 1000.
+      (f) =>
+        f.socket === "computer" &&
+        f.direction === direction &&
+        f.data[0] === 0x03 &&
+        (f.data.length >= 7 ? f.data.readUInt16BE(5) : 1000) === code,
     );
 
   await check("a device frame altered in transit is rejected by the computer: close 4400", async () => {

@@ -61,6 +61,47 @@ describe("opening a channel", () => {
     expect(sockets[0]!.sent).toHaveLength(0);
   });
 
+  it("treats a connect that timed out as over: a late open sends and pins nothing", async () => {
+    const key = await newComputerKey();
+    const pins = new MemoryPinStore();
+    const sockets: FakeSocket[] = [];
+    const client = fakeClient(sockets, { autoOpen: false, connectTimeoutMs: 20, pins });
+    await expect(
+      client.connect({ computerId: "c", deviceId: "d", accessPass: passFor("c", key.raw) }),
+    ).rejects.toMatchObject({ code: 1006, reason: "connect_timeout" });
+    const socket = sockets[0]!;
+    const closesAfterTimeout = socket.closes.length;
+    socket.emit("open");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(socket.sent).toHaveLength(0);
+    expect(await pins.get("c")).toBeNull();
+    expect(socket.closes.length).toBeGreaterThan(closesAfterTimeout);
+  });
+
+  it("rejects, and does not hang, when the handshake cannot be sent", async () => {
+    const key = await newComputerKey();
+    const pins = new MemoryPinStore();
+    const sockets: FakeSocket[] = [];
+    const client = new DeviceClient({
+      baseUrl: "https://connect.example",
+      keyStore: new MemoryKeyStore(),
+      pins,
+      connectTimeoutMs: 200,
+      webSocket: (url) => {
+        const socket = new FakeSocket(url);
+        socket.failSend = true;
+        sockets.push(socket);
+        queueMicrotask(() => socket.emit("open"));
+        return socket;
+      },
+    });
+    await expect(
+      client.connect({ computerId: "c", deviceId: "d", accessPass: passFor("c", key.raw) }),
+    ).rejects.toMatchObject({ name: "DeviceClosed", code: 1006, reason: "send_failed" });
+    expect(await pins.get("c")).toBeNull();
+    expect(sockets[0]!.closes).toHaveLength(1);
+  });
+
   it("gives up when the socket does not open in time", async () => {
     const key = await newComputerKey();
     const sockets: FakeSocket[] = [];
@@ -153,6 +194,26 @@ describe("messages", () => {
     await expect(channel.send(new Uint8Array(MAX_PLAINTEXT_BYTES + 1))).rejects.toThrow(RangeError);
     await channel.send(utf8Encode("still here"));
     expect(await computer.open(socket.sent[1] as Uint8Array)).toBe("still here");
+  });
+
+  it("ends the channel when a frame cannot be put on the socket", async () => {
+    const { channel, socket } = await connect();
+    socket.failSend = true;
+    const failed = await channel.send(utf8Encode("lost")).catch((err: unknown) => err);
+    expect(failed).toMatchObject({ name: "DeviceClosed", code: 1006, reason: "send_failed" });
+    expect(await channel.closed).toBe(failed);
+    // The channel is over: no later frame can go out under a sequence number that skipped one.
+    socket.failSend = false;
+    await expect(channel.send(utf8Encode("after"))).rejects.toBe(failed);
+    expect(socket.sent).toHaveLength(1);
+    expect(socket.closes).toHaveLength(1);
+  });
+
+  it("ends the channel when the keepalive answer cannot be sent", async () => {
+    const { channel, socket } = await connect();
+    socket.failSend = true;
+    socket.text("ping");
+    expect(await channel.closed).toMatchObject({ code: 1006, reason: "send_failed" });
   });
 
   it("answers the keepalive ping, ignores pong, and delivers nothing for either", async () => {
@@ -248,12 +309,39 @@ describe("close codes", () => {
     expect(await channel.closed).toMatchObject({ code: 1006 });
   });
 
-  it("still delivers messages that arrived before the close", async () => {
+  it("delivers every message that arrived before the close, then reports the close", async () => {
     const { channel, socket, computer } = await connect();
+    const first = await computer.seal(0, "next to last");
+    const second = await computer.seal(1, "last words");
+    // All three events arrive back to back: neither frame is decrypted yet when the close lands.
+    socket.binary(first);
+    socket.binary(second);
+    socket.remoteClose(4002, "bye");
+    await expect(channel.send(utf8Encode("too late"))).rejects.toMatchObject({ code: 4002 });
+    expect(utf8Decode(await channel.receive())).toBe("next to last");
+    expect(utf8Decode(await channel.receive())).toBe("last words");
+    await expect(channel.receive()).rejects.toMatchObject({ code: 4002, reason: "bye" });
+    expect(await channel.closed).toMatchObject({ code: 4002, reason: "bye" });
+    expect(socket.sent).toHaveLength(1);
+  });
+
+  it("hands a message that arrived before the close to a reader that was already waiting", async () => {
+    const { channel, socket, computer } = await connect();
+    const waiting = channel.receive();
     socket.binary(await computer.seal(0, "last words"));
-    await vi.waitFor(async () => expect(utf8Decode(await channel.receive())).toBe("last words"));
-    socket.remoteClose(4002);
-    await expect(channel.receive()).rejects.toMatchObject({ code: 4002 });
+    socket.remoteClose(1000, "bye");
+    expect(utf8Decode(await waiting)).toBe("last words");
+    expect(await channel.closed).toMatchObject({ code: 1000, reason: "bye" });
+  });
+
+  it("still fails closed when a frame that arrived before the close does not decrypt", async () => {
+    const { channel, socket, computer } = await connect();
+    socket.binary(await computer.seal(0, "good"));
+    socket.binary(tamper(await computer.seal(1, "bad")));
+    socket.remoteClose(1000, "bye");
+    expect(utf8Decode(await channel.receive())).toBe("good");
+    await expect(channel.receive()).rejects.toMatchObject({ code: 4400 });
+    expect(await channel.closed).toMatchObject({ code: 4400, reason: "decryption_failed" });
   });
 
   it("closes normally when the application asks, and only once", async () => {

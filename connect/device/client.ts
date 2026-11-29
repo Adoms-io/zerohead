@@ -82,6 +82,10 @@ export class DeviceChannel {
   /** Resolves once, with the code and reason, when the channel ends for any reason. */
   readonly closed: Promise<DeviceClosed>;
   private end: DeviceClosed | null = null;
+  /** Set when the other side closed while frames it sent earlier are still being opened. */
+  private peerClosed: DeviceClosed | null = null;
+  /** Settles when every frame received so far has been opened and delivered. */
+  private delivered: Promise<void> = Promise.resolve();
   private resolveClosed!: (end: DeviceClosed) => void;
   private readonly inbox: Uint8Array[] = [];
   private readonly waiters: Array<{
@@ -100,14 +104,23 @@ export class DeviceChannel {
     socket.binaryType = "arraybuffer";
     socket.addEventListener("message", (event) => this.onMessage(event.data));
     socket.addEventListener("close", (event) => {
+      if (this.end || this.peerClosed) return;
       const code = typeof event.code === "number" && event.code > 0 ? event.code : 1006;
-      this.finish(code, event.reason || CloseReasons[code] || "");
+      // What arrived before the close is still delivered, in order. Only then
+      // are the keys dropped and the close reported.
+      this.peerClosed = new DeviceClosed(code, event.reason || CloseReasons[code] || "");
+      void this.delivered.then(() => this.finish(code, this.peerClosed!.reason));
     });
+  }
+
+  /** @internal True once the channel has ended, or the other side has closed it. */
+  get ended(): boolean {
+    return this.end !== null || this.peerClosed !== null;
   }
 
   /** Encrypts and sends one message. Messages go out in the order `send` was called. */
   async send(message: Uint8Array): Promise<void> {
-    if (this.end) throw this.end;
+    this.assertOpen();
     let frame: Uint8Array<ArrayBuffer>;
     try {
       frame = await this.session.seal(message);
@@ -116,8 +129,11 @@ export class DeviceChannel {
       this.abort(CloseCodes.decryptionFailed);
       throw this.end ?? err;
     }
-    if (this.end) throw this.end;
-    this.socket.send(frame);
+    this.assertOpen();
+    this.put(frame);
+    // The frame was sealed, so its sequence number is spent. If it did not go
+    // out, the channel has ended and no later frame can follow it.
+    this.assertOpen();
   }
 
   /** The next decrypted message, in order. Rejects with `DeviceClosed` once none are left. */
@@ -144,11 +160,25 @@ export class DeviceChannel {
     }
   }
 
+  private assertOpen(): void {
+    const over = this.end ?? this.peerClosed;
+    if (over) throw over;
+  }
+
+  /** Writes to the socket. A socket that refuses the write ends the channel. */
+  private put(data: string | Uint8Array<ArrayBuffer>): void {
+    try {
+      this.socket.send(data);
+    } catch {
+      this.abort(1006, "send_failed");
+    }
+  }
+
   private onMessage(data: unknown): void {
-    if (this.end) return;
+    if (this.ended) return;
     if (typeof data === "string") {
       // §6.4 keepalive. Any other text frame is not part of the protocol.
-      if (data === "ping") this.socket.send("pong");
+      if (data === "ping") this.put("pong");
       else if (data !== "pong") this.abort(CloseCodes.unsupportedData);
       return;
     }
@@ -160,7 +190,7 @@ export class DeviceChannel {
       this.abort(CloseCodes.messageTooBig);
       return;
     }
-    this.session.open(new Uint8Array(data)).then(
+    this.delivered = this.session.open(new Uint8Array(data)).then(
       (message) => {
         if (this.end) return;
         const waiter = this.waiters.shift();
@@ -176,7 +206,7 @@ export class DeviceChannel {
   private finish(code: number, reason: string): void {
     if (this.end) return;
     this.session.wipe();
-    this.end = new DeviceClosed(code, reason);
+    this.end = this.peerClosed?.code === code ? this.peerClosed : new DeviceClosed(code, reason);
     this.resolveClosed(this.end);
     for (const waiter of this.waiters.splice(0)) waiter.reject(this.end);
   }
@@ -301,9 +331,24 @@ export class DeviceClient {
         if (!opened) reject(end);
       });
       socket.addEventListener("open", () => {
-        opened = true;
         clearTimeout(timer);
-        socket.send(started.handshake);
+        // A connect that already failed (it timed out, or the socket closed) is
+        // over: nothing is sent, nothing is remembered, and the socket is closed.
+        if (channel.ended) {
+          try {
+            socket.close();
+          } catch {
+            // Already closed.
+          }
+          return;
+        }
+        try {
+          socket.send(started.handshake);
+        } catch {
+          channel.abort(1006, "send_failed");
+          return;
+        }
+        opened = true;
         Promise.resolve(pinned ? undefined : this.pins.pin(input.computerId, computerKey)).then(
           () => resolve(channel),
           (err: unknown) => {
@@ -316,7 +361,8 @@ export class DeviceClient {
   }
 
   private key(): Promise<DeviceKeyPair> {
-    this.keyPair ??= (async () => {
+    if (this.keyPair) return this.keyPair;
+    const lookup = (async () => {
       let pair = await this.options.keyStore.load();
       if (!pair) {
         pair = await createDeviceKeyPair();
@@ -327,7 +373,12 @@ export class DeviceClient {
       }
       return pair;
     })();
-    return this.keyPair;
+    this.keyPair = lookup;
+    // A lookup that failed is not remembered: the next call asks the store again.
+    lookup.catch(() => {
+      if (this.keyPair === lookup) this.keyPair = null;
+    });
+    return lookup;
   }
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {

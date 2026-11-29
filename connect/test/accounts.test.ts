@@ -108,6 +108,99 @@ describe("Accounts, Device-Code Flow, Computers, Devices & Plan Limits", () => {
     expect((await attempt("sign-in", email, {})).status).toBe(200);
   });
 
+  it("refuses a browser request to /v1 that does not come from the service's own origin (PROTOCOL.md §3.1)", async () => {
+    const owner = await signUpUser(`origin-${crypto.randomUUID()}@example.com`);
+    const key = await generateP256PublicKey();
+    const call = (method: string, path: string, headers: Record<string, string>, body?: unknown) =>
+      apiFetch(path, {
+        method,
+        headers: {
+          Cookie: owner.cookie,
+          ...(body === undefined ? {} : { "Content-Type": "text/plain" }),
+          ...headers,
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+    const refused = async (response: Response) => {
+      expect(response.status).toBe(403);
+      expect(((await response.json()) as { error: { code: string } }).error.code).toBe("invalid_origin");
+    };
+    const device = { name: "Attacker's phone", public_key: key.base64url };
+
+    // Another site, a sibling subdomain, and an opaque origin, each with the owner's cookie.
+    await refused(await call("POST", "/v1/devices", { Origin: "https://evil.example" }, device));
+    await refused(await call("POST", "/v1/devices", { Origin: "https://evil.connect.test" }, device));
+    await refused(await call("POST", "/v1/devices", { Origin: "http://connect.test" }, device));
+    await refused(await call("POST", "/v1/devices", { Origin: "null" }, device));
+    // A request the browser itself labels as not same-origin, even without an Origin header.
+    await refused(await call("POST", "/v1/devices", { "Sec-Fetch-Site": "same-site" }, device));
+    await refused(await call("POST", "/v1/devices", { "Sec-Fetch-Site": "cross-site" }, device));
+    await refused(
+      await call("POST", "/v1/devices", { Origin: "https://connect.test", "Sec-Fetch-Site": "cross-site" }, device),
+    );
+    // Reads and the other state-changing routes are covered too.
+    await refused(await call("GET", "/v1/me", { Origin: "https://evil.example" }));
+    await refused(await call("POST", "/v1/computers", { Origin: "https://evil.example" }, device));
+    await refused(await call("DELETE", "/v1/devices/anything", { Origin: "https://evil.example" }));
+    await refused(
+      await call("PUT", "/v1/devices/anything/push-subscription", { Origin: "https://evil.example" }, {}),
+    );
+    await refused(
+      await call("POST", "/v1/computers/anything/access-pass", { Origin: "https://evil.example" }, {}),
+    );
+    // A relay socket opened by a page on another origin.
+    await refused(
+      await call("GET", "/v1/relay/device/anything?device_id=x", {
+        Origin: "https://evil.example",
+        Upgrade: "websocket",
+      }),
+    );
+    // Nothing above created anything.
+    const usage = async () =>
+      ((await (await call("GET", "/v1/me", {})).json()) as { usage: unknown }).usage;
+    expect(await usage()).toEqual({ computers: 0, devices: 0 });
+
+    // The service's own pages are accepted, with or without the browser's own label.
+    const sameOrigin = await call(
+      "POST",
+      "/v1/devices",
+      { Origin: "https://connect.test", "Sec-Fetch-Site": "same-origin" },
+      device,
+    );
+    expect(sameOrigin.status).toBe(201);
+    expect((await call("GET", "/v1/me", { "Sec-Fetch-Site": "none" })).status).toBe(200);
+    // A client that is not a browser sends neither header and is not affected:
+    // the computer's client with its bearer credential, for one.
+    const bearer = await apiFetch("/v1/computers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${owner.bearerToken}` },
+      body: JSON.stringify({ name: "Computer", public_key: key.base64url }),
+    });
+    expect(bearer.status).toBe(201);
+    const { credential } = (await bearer.json()) as { credential: string };
+    const asComputer = await apiFetch("/v1/computers/me", {
+      headers: { Authorization: `Bearer ${credential}` },
+    });
+    expect(asComputer.status).toBe(200);
+    expect(await usage()).toEqual({ computers: 1, devices: 1 });
+  });
+
+  it("names the third refusal Better Auth gives a browser sign-in (PROTOCOL.md §3.1)", async () => {
+    const response = await apiFetch("/api/auth/sign-in/email", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Sec-Fetch-Site": "cross-site",
+        "Sec-Fetch-Mode": "navigate",
+      },
+      body: JSON.stringify({ email: "nobody@example.com", password: "irrelevant-password" }),
+    });
+    expect(response.status).toBe(403);
+    expect(((await response.json()) as { code: string }).code).toBe(
+      "CROSS_SITE_NAVIGATION_LOGIN_BLOCKED",
+    );
+  });
+
   it("resists GET state-changes and cross-origin CSRF, and completes the full RFC 8628 device-code flow", async () => {
     const owner = await signUpUser(`device-flow-${crypto.randomUUID()}@example.com`);
 

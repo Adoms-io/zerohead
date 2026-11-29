@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { base64UrlEncode, utf8Decode, utf8Encode } from "../../device/bytes.js";
+import { base64UrlEncode, u64be, utf8Decode, utf8Encode } from "../../device/bytes.js";
 import type { DeviceKeyPair } from "../../device/index.js";
 import {
   MAX_FRAME_BYTES,
@@ -171,6 +171,41 @@ describe("session", () => {
     const one = await reorder.computer.seal(1, "one");
     await expect(reorder.session.open(one)).rejects.toMatchObject({ code: 4400 });
     await expect(reorder.session.open(zero)).rejects.toMatchObject({ code: 4400 });
+  });
+
+  // PROTOCOL.md §7.6: a sequence number never wraps past 2^64 - 1.
+  const MAX_SEQ = (1n << 64n) - 1n;
+  const force = (session: Session, field: "sendSeq" | "receiveSeq", value: bigint) => {
+    (session as unknown as Record<string, bigint>)[field] = value;
+  };
+
+  it("opens the frame numbered 2^64 - 1 and then refuses everything, including sequence 0", async () => {
+    const { session, computer } = await pair();
+    force(session, "receiveSeq", MAX_SEQ);
+    expect(utf8Decode(await session.open(await computer.seal(MAX_SEQ, "the last one")))).toBe(
+      "the last one",
+    );
+    // A wrapped counter would accept this frame, under a nonce that was already used.
+    await expect(session.open(await computer.seal(0, "wrapped"))).rejects.toMatchObject({
+      code: 4400,
+    });
+    await expect(session.seal(utf8Encode("after"))).rejects.toMatchObject({ code: 4400 });
+  });
+
+  it("seals the frame numbered 2^64 - 1 and then refuses to seal another", async () => {
+    const { session, computer } = await pair();
+    force(session, "sendSeq", MAX_SEQ);
+    const last = await session.seal(utf8Encode("the last one"));
+    expect(toHex(last.slice(0, 8))).toBe("ffffffffffffffff");
+    await expect(session.seal(utf8Encode("one too many"))).rejects.toMatchObject({ code: 4400 });
+    // The session is over in both directions.
+    await expect(session.open(await computer.seal(0, "reply"))).rejects.toMatchObject({ code: 4400 });
+  });
+
+  it("refuses to encode a number that does not fit in 64 bits", () => {
+    expect(() => u64be(MAX_SEQ + 1n)).toThrow(RangeError);
+    expect(() => u64be(-1n)).toThrow(RangeError);
+    expect(toHex(u64be(MAX_SEQ))).toBe("ffffffffffffffff");
   });
 
   it("refuses a frame over 1 MiB with 1009", async () => {

@@ -69,13 +69,15 @@ The service tells the device the computer's public key next to each pass, outsid
 | Member | Does |
 |---|---|
 | `send(bytes)` | Encrypts and sends one message. Messages leave in the order `send` was called. A message over `MAX_PLAINTEXT_BYTES` (1,048,552) rejects with `RangeError` and the channel stays open. |
-| `receive()` | Resolves with the next decrypted message, in order. Once the channel has ended and nothing is left to read, it rejects with the `DeviceClosed`. |
+| `receive()` | Resolves with the next decrypted message, in order. Once the channel has ended and nothing is left to read, it rejects with the `DeviceClosed`. Messages that arrived before the other side closed are still delivered first. |
 | `closed` | A promise that resolves once with a `DeviceClosed` (`code`, `reason`) when the channel ends for any reason. |
 | `close()` | Ends the channel with code `1000`. |
 
 `connect` resolves when the socket is open and the handshake has been sent. **The computer does not acknowledge the handshake.** If it refuses, the channel closes with `4400` or `4401` shortly afterwards, so watch `closed`. If the socket never opens, `connect` rejects with a `DeviceClosed`: `1006` when the service refused the upgrade or the network failed (a browser gives no more detail; `fetchAccessPass` fails with the reason), or the relay's own code such as `4002` when the computer is offline.
 
 The library does not reconnect. Every `connect` needs a new pass.
+
+In a browser the page must be served from the Connect origin: the service refuses account calls and relay sockets whose `Origin` is any other (PROTOCOL.md §3.1).
 
 ### Close codes
 
@@ -94,7 +96,7 @@ Ended by the relay or the computer, reported unchanged:
 | `4400` | The computer could not decrypt the handshake or a message |
 | `4401` | The computer refused the access pass or this device |
 | `1002` / `1003` / `1009` / `4001` | Reported if received; a correct device does not normally see them |
-| `1006` | The socket dropped without a close frame |
+| `1006` | The socket dropped without a close frame. With reason `connect_timeout`: the socket did not open in time; nothing was sent and the computer's key was not remembered. With reason `send_failed`: the socket refused a write, so the channel was ended |
 
 Ended by the library, which then discards the session keys and opens nothing more:
 
@@ -104,6 +106,7 @@ Ended by the library, which then discards the session keys and opens nothing mor
 | A frame over 1,048,576 bytes | `1009` |
 | A text frame other than `ping` or `pong` | `1003` |
 | A computer key that differs from the pin, or is not a P-256 point | `4400`, before any socket is opened |
+| A sequence number past `2^64 - 1`, in either direction | `4400` |
 
 A browser cannot send close codes `1003` and `1009`, so for those two the socket is closed with `4400` and the reason `unsupported_data` or `message_too_big`. The application still gets `1003` or `1009`.
 

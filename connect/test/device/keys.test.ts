@@ -57,6 +57,22 @@ describe("device key", () => {
     await expect(client.publicKey()).rejects.toThrow(/non-extractable/);
   });
 
+  it("tries the key store again after a lookup that failed", async () => {
+    const real = new MemoryKeyStore();
+    let failures = 1;
+    const keyStore: KeyStore = {
+      load: async () => {
+        if (failures-- > 0) throw new Error("the store is busy");
+        return real.load();
+      },
+      save: (pair) => real.save(pair),
+    };
+    const client = new DeviceClient({ baseUrl: "https://connect.example", keyStore });
+    await expect(client.publicKey()).rejects.toThrow("the store is busy");
+    expect((await client.publicKey()).byteLength).toBe(65);
+    expect(await real.load()).not.toBeNull();
+  });
+
   it("survives IndexedDB without becoming extractable, and still handshakes", async () => {
     const dbName = `zerohead-test-${crypto.randomUUID()}`;
     expect(await new IndexedDbKeyStore(dbName).load()).toBeNull();
