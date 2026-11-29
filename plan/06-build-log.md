@@ -1,6 +1,6 @@
 # 06 — Build Log
 
-Status of the first build, the decisions made while building it, and what has and hasn't been verified. Updated at every layer boundary. Last updated 2026-11-29, with the core loop.
+Status of the first build, the decisions made while building it, and what has and hasn't been verified. Updated at every layer boundary. Last updated 2026-11-29, with company memory.
 
 ## Status by layer
 
@@ -11,11 +11,11 @@ Each layer is a branch with its own pull request, stacked on the one above it in
 | Plans | `docs/first-build-plan` | #2 | Open | Docs only |
 | Foundation | `build/01-foundation` | #3 | Open. CI green on Linux, Windows and macOS | Two independent reviews, a fix round, and a re-review that approved it |
 | Core loop | `build/02-core-loop` | #4 | Open. CI green on Linux, Windows and macOS | Adapters and web app each reviewed twice, with two fix rounds each. One real Claude Code run. The web app driven in a real headless browser at phone and desktop sizes |
-| Company memory | `build/03-memory` | — | Storage reviewed and fixed over three rounds. Server wiring built, in review. Screens being built | Tests only so far, on Linux |
-| Budgets and approvals | `build/04-budgets-approvals` | — | Being built | — |
-| More agents | `build/05-agents` | — | Parts built, not integrated: the Cursor sidecar, and captured OpenCode and Pi output | The sidecar is not reviewed |
-| zerohead Connect | `build/06-connect` | — | Parts built, not integrated: the hosted service (`connect/`) and the computer's client (`crates/link`) | Each reviewed and fixed on its own. The client was tested against a stand-in for the service, never against the service itself. Never deployed |
-| Connectors | `build/07-connectors` | — | Not started | — |
+| Company memory | `build/03-memory` | #5 | Open | Storage reviewed and fixed over three rounds. Server wiring reviewed and fixed. Screens reviewed and fixed over two rounds. Then a final review of the whole layer and one last fix round. Screens driven in a real headless browser at phone and desktop sizes |
+| Budgets and approvals | `build/04-budgets-approvals` | — | Server side being built | — |
+| More agents | `build/05-agents` | — | Built, not integrated: script, HTTP, OpenCode and Pi adapters, and the Cursor sidecar | Adapters reviewed, fixed, fixes being re-checked. Sidecar reviewed, fixed and approved |
+| zerohead Connect | `build/06-connect` | — | Parts built, not integrated: the hosted service (`connect/`) and the computer's client (`crates/link`). The device side and a first end-to-end run are being built | Each reviewed and fixed on its own. The client was tested against a stand-in for the service, never against the service itself. Never deployed |
+| Connectors | `build/07-connectors` | — | Design and the gateway being built | — |
 
 How the work was done: each piece was written by one AI model and reviewed by a different one (Claude, GPT, Grok and Gemini were used), with the findings sent back for fixing and then re-checked. A piece got at most two fix rounds; after that the orchestrating agent checked the result itself instead of ordering a third review.
 
@@ -56,6 +56,11 @@ Made by the orchestrating agent while the owner was away (night of 2026-11-28). 
 | 25 | Everything from company memory enters an agent's prompt quoted, labelled as information, and after zerohead's own instructions. | Pages and handoffs are written by agents. A page must not be able to pose as zerohead's instructions to the next agent. | Low |
 | 26 | A low-trust agent gets no automatic handoff page. Its result stays on the run record. | Its text must not reach another agent's prompt without the owner's approval, and one proposal per run would flood the owner. | Low |
 | 27 | `scripts/cross-lint.sh` lints the workspace for macOS and Windows from Linux. It needs two extra Rust targets, installed with `rustup target add`. | CI failed on code that is only used on one system, and each failed run is a full three-system round. | None |
+| 28 | A save from the app says which version of the page it was based on, and is refused if the page changed in between. Agents' own writes through their tools are not checked this way. | The owner's edit must never silently replace a newer version. An agent's write is always in the change feed and can be undone. | Low |
+| 29 | Approving a proposal is refused when the page changed after the proposal was made. The owner rejects it and the agent proposes again. | An old proposal must not replace the owner's newer page. | Low |
+| 30 | The HTTP agent adapter always connects directly. It never uses a proxy from the environment. | The request carries the run's token, and a proxy is not the agent the token was made for. An owner who can only reach a remote agent through a proxy cannot use this adapter yet. | Low |
+| 31 | The Pi adapter never reads or copies the owner's Pi sign-in. Pi agents sign in through API keys in their settings, and Pi runs do not resume. | Copying the sign-in file into a per-run folder could sign the owner out of Pi when a token is refreshed. | Low. See question 8 |
+| 32 | Connectors are built as one gateway to outside MCP servers, with GitHub, Slack and Google Workspace as presets on it. No OAuth sign-in flows and no chat channels in the first version. | One mechanism to secure (credentials never reach an agent, nothing is visible until granted, any tool can need approval) instead of four. OAuth needs app registrations that do not exist yet. | Medium. See question 9 |
 
 ## Not verified live
 
@@ -67,7 +72,7 @@ Things built against mocks, captured output or documentation only, because they 
 - **The web app** has been driven in headless Chromium at 360×740 and 1280×800 against the real server and the fake agent. It has not been opened on a real phone, installed as an app, or tried in Safari or Firefox.
 - **zerohead Connect.** The service has run only under the local Cloudflare Workers test runtime. It has never been deployed, sign-in has never been used with a real account, and no push message has gone through a real push service. The computer's client was tested against a stand-in for the service, written from the protocol document: the client and the service have never been run against each other. The encryption has not had a security review.
 - **Cursor sidecar.** Written against the SDK's published types. Never run against a Cursor account.
-- **OpenCode and Pi.** Their output has been captured for the parsers; the adapters are not written.
+- **OpenCode and Pi.** The adapters are written from documentation and captured help text. Neither CLI has ever been run. OpenCode's output format in particular is assumed, not observed.
 
 ## Questions for the owner
 
@@ -80,3 +85,5 @@ None of these block the build; each has a default in place.
 5. **CI cost.** Every push to a pull request runs the tests on three systems, and GitHub bills Windows and macOS minutes at a multiple on private repositories. Keep all three on every push, or run Windows and macOS only before merging?
 6. **Connect needs a security review** before anyone relies on it. Who does it?
 7. Still open from `plan/03`: paid tiers and domain names.
+8. **Pi sign-in** (decision 31). Is signing Pi agents in with API keys only acceptable, or do you need zerohead to use a `pi auth login` sign-in?
+9. **Connectors scope** (decision 32). Is a gateway with presets the right first version, or do you want Slack as a way to talk to agents, or OAuth sign-in, sooner?
