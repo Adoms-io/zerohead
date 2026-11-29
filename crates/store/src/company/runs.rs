@@ -244,11 +244,13 @@ impl CompanyDb {
         Ok(())
     }
 
-    /// The agent process has started.
+    /// The agent process has started. Preserves `started_at` if already set.
     pub fn mark_run_running(&self, id: &RunId) -> Result<Run> {
         let conn = self.conn();
         conn.execute(
-            "UPDATE runs SET status = 'running', started_at = ?2, updated_at = ?2 WHERE id = ?1",
+            "UPDATE runs SET status = 'running', started_at = COALESCE(started_at, ?2),
+                 updated_at = ?2
+             WHERE id = ?1",
             params![id.as_str(), now_ms()],
         )?;
         get_run(&conn, id)
@@ -424,6 +426,7 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         input_tokens: row.get("input_tokens")?,
         output_tokens: row.get("output_tokens")?,
         cost_e7: row.get("cost_e7")?,
+        estimated_cost_e7: row.get("estimated_cost_e7")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })

@@ -190,7 +190,10 @@ impl Engine {
         }
         match self.budget_blocks_agent(&db, agent_id, now) {
             Ok(true) => {
-                if let Err(error) = self.fail_closed_budget(company_id, &db, agent_id) {
+                if let Err(error) = self.apply_holds(company_id, &db, &agent, now).or_else(|_| {
+                    self.fail_closed_budget(company_id, &db, agent_id)
+                        .map(|()| agent.clone())
+                }) {
                     tracing::error!(%error, "could not mark the agent budget-blocked");
                 }
                 return Err(EngineError::BudgetExceeded("monthly budget reached".into()));

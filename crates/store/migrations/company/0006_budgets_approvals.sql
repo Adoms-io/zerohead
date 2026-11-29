@@ -5,6 +5,8 @@
 ALTER TABLE agents ADD COLUMN budget_blocked INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE agents ADD COLUMN usage_limited_until INTEGER;
 ALTER TABLE agents ADD COLUMN hold_reason TEXT;
+ALTER TABLE agents ADD COLUMN holds TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE runs ADD COLUMN estimated_cost_e7 INTEGER CHECK (estimated_cost_e7 IS NULL OR estimated_cost_e7 >= 0);
 
 CREATE TABLE costs (
     id            TEXT PRIMARY KEY,
@@ -45,12 +47,17 @@ CREATE UNIQUE INDEX budgets_one_company ON budgets (scope) WHERE scope = 'compan
 CREATE UNIQUE INDEX budgets_one_agent ON budgets (agent_id) WHERE scope = 'agent';
 
 CREATE TABLE budget_incidents (
-    id         TEXT PRIMARY KEY,
-    budget_id  TEXT NOT NULL REFERENCES budgets (id) ON DELETE CASCADE,
-    agent_id   TEXT REFERENCES agents (id),
-    kind       TEXT NOT NULL CHECK (kind IN ('warning', 'stop', 'blocked')),
-    month      TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    id              TEXT PRIMARY KEY,
+    budget_id       TEXT NOT NULL REFERENCES budgets (id) ON DELETE CASCADE,
+    budget_scope    TEXT NOT NULL CHECK (budget_scope IN ('company', 'agent')),
+    budget_agent_id TEXT REFERENCES agents (id),
+    agent_id        TEXT REFERENCES agents (id),
+    kind            TEXT NOT NULL CHECK (kind IN ('warning', 'stop', 'blocked')),
+    month           TEXT NOT NULL,
+    spend_e7        INTEGER NOT NULL CHECK (spend_e7 >= 0),
+    limit_e7        INTEGER NOT NULL CHECK (limit_e7 >= 0),
+    reservation_e7  INTEGER NOT NULL CHECK (reservation_e7 >= 0),
+    created_at      INTEGER NOT NULL
 );
 
 -- A warning or a stop is once per budget per month. A block is once per budget per agent per month.

@@ -8,4 +8,9 @@ export type Run = { id: RunId, agent_id: AgentId, task_id: TaskId | null, status
 /**
  * Cost in units of $0.0000001. `null` when the price is unknown.
  */
-cost_e7: number | null, created_at: number, updated_at: number, };
+cost_e7: number | null, 
+/**
+ * Estimate charged when the run ended without any usage report. Counted toward budgets,
+ * kept apart from `cost_e7`.
+ */
+estimated_cost_e7?: number | null, created_at: number, updated_at: number, };

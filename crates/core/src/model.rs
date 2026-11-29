@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use crate::governance::AgentHold;
 use crate::ids::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
@@ -225,6 +226,10 @@ pub struct Agent {
     /// Why the agent is not starting runs, when `budget_blocked` or `usage_limited_until` says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_reason: Option<String>,
+    /// Typed reasons this agent is not starting runs right now. Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional = nullable)]
+    pub holds: Vec<AgentHold>,
     pub instructions: String,
     pub created_at: i64,
     pub updated_at: i64,
@@ -295,6 +300,10 @@ pub struct Run {
     pub output_tokens: Option<i64>,
     /// Cost in units of $0.0000001. `null` when the price is unknown.
     pub cost_e7: Option<i64>,
+    /// Estimate charged when the run ended without any usage report. Counted toward budgets,
+    /// kept apart from `cost_e7`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_cost_e7: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }

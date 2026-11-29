@@ -234,6 +234,7 @@ mod tests {
             budget_blocked: false,
             usage_limited_until: None,
             hold_reason: None,
+            holds: Vec::new(),
             instructions: "Write tests first.".into(),
             created_at: 0,
             updated_at: 0,

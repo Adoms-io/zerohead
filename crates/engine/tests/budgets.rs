@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use serde_json::json;
 use tokio::sync::broadcast;
 use zerohead_core::{
-    Actor, AdapterKind, Agent, AgentId, AgentTrust, BudgetIncidentKind, BudgetScope,
+    Actor, AdapterKind, Agent, AgentHold, AgentId, AgentTrust, BudgetIncidentKind, BudgetScope,
     BudgetsSetParams, Company, CostGroup, CostsSummaryParams, Event, Run, RunEvent, RunOutcome,
     RunStatus, SPEND_FAULT_HOLD_REASON, Task, TaskId, TaskKind, TaskPriority, TaskStatus,
     WakeReason, now_ms,
@@ -229,7 +229,7 @@ impl Harness {
         limit_e7: i64,
         hard_stop: bool,
         reservation_e7: Option<i64>,
-    ) {
+    ) -> zerohead_core::Budget {
         self.engine
             .set_budget(
                 &self.company.id,
@@ -243,7 +243,7 @@ impl Harness {
                     reservation_e7,
                 },
             )
-            .unwrap();
+            .unwrap()
     }
 
     async fn run_at(&self, now: i64) {
@@ -2195,4 +2195,392 @@ async fn a_stored_fault_keeps_its_reason_when_a_budget_also_holds_the_agent() {
     let held = h.db.get_agent(&ada.id).unwrap();
     assert!(held.budget_blocked);
     assert_eq!(held.hold_reason.as_deref(), Some(SPEND_FAULT_HOLD_REASON));
+}
+
+#[tokio::test]
+async fn agent_holds_carry_typed_reasons_for_each_case() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let bea = h.agent("Bea");
+
+    // 1. Waiting behind an in-flight run's reservation: BudgetReserved (not budget_blocked).
+    let company_budget = h.budget(BudgetScope::Company, None, 8_000_000, true, Some(5_000_000));
+    let gate = h.enqueue_gated(priced(1_000_000));
+    h.enqueue(priced(1_000_000));
+    h.task("A", &ada);
+    h.task("B", &bea);
+    h.tick_only().await;
+    let bea_waiting = h.db.get_agent(&bea.id).unwrap();
+    assert!(
+        !bea_waiting.budget_blocked,
+        "waiting behind a running run does not mark budget_blocked"
+    );
+    assert_eq!(
+        bea_waiting.holds,
+        vec![AgentHold::BudgetReserved {
+            budget_id: company_budget.id.clone(),
+            scope: BudgetScope::Company,
+        }]
+    );
+    assert!(
+        h.db.get_agent(&ada.id).unwrap().holds.is_empty(),
+        "the running agent itself is not marked as waiting on a reservation"
+    );
+
+    // Once Ada's run finishes ($0.10 spent), Bea's reservation wait clears.
+    gate.add_permits(1);
+    tokio::time::timeout(PATIENCE, h.engine.idle())
+        .await
+        .unwrap();
+    assert!(
+        h.db.get_agent(&bea.id).unwrap().holds.is_empty(),
+        "finishing Ada's run clears Bea's BudgetReserved hold"
+    );
+
+    // 2. Agent's own budget reached vs company budget reached.
+    let agent_budget = h.budget(BudgetScope::Agent, Some(&ada.id), 1_000_000, true, Some(0));
+    let ada_held = h.db.get_agent(&ada.id).unwrap();
+    assert!(ada_held.budget_blocked);
+    assert_eq!(
+        ada_held.holds,
+        vec![AgentHold::BudgetReached {
+            budget_id: agent_budget.id.clone(),
+            scope: BudgetScope::Agent,
+        }]
+    );
+    assert!(
+        !h.db.get_agent(&bea.id).unwrap().budget_blocked,
+        "Ada's budget does not hold Bea"
+    );
+
+    // Lowering the company budget adds a Company BudgetReached hold alongside Ada's own.
+    let company_budget = h.budget(BudgetScope::Company, None, 1_000_000, true, Some(0));
+    let ada_both = h.db.get_agent(&ada.id).unwrap();
+    assert!(ada_both.holds.contains(&AgentHold::BudgetReached {
+        budget_id: company_budget.id.clone(),
+        scope: BudgetScope::Company,
+    }));
+    assert!(ada_both.holds.contains(&AgentHold::BudgetReached {
+        budget_id: agent_budget.id.clone(),
+        scope: BudgetScope::Agent,
+    }));
+    assert_eq!(
+        h.db.get_agent(&bea.id).unwrap().holds,
+        vec![AgentHold::BudgetReached {
+            budget_id: company_budget.id.clone(),
+            scope: BudgetScope::Company,
+        }]
+    );
+
+    // 3. Exhausted usage window carries adapter, label and resets_at.
+    let reset = now_ms() + 60 * 60 * 1000;
+    h.store
+        .upsert_usage_window(
+            AdapterKind::ClaudeCode,
+            "seven_day",
+            100.0,
+            Some(reset),
+            now_ms(),
+        )
+        .unwrap();
+    h.tick_only().await;
+    assert!(
+        h.db.get_agent(&bea.id)
+            .unwrap()
+            .holds
+            .contains(&AgentHold::UsageExhausted {
+                adapter: AdapterKind::ClaudeCode,
+                label: "seven_day".into(),
+                resets_at: reset,
+            })
+    );
+
+    // 4. Spend fault produces SpendFault (plus UsageExhausted while usage is full).
+    h.engine
+        .delete_budget(&h.company.id, &company_budget.id)
+        .unwrap();
+    h.engine
+        .delete_budget(&h.company.id, &agent_budget.id)
+        .unwrap();
+    h.engine
+        .clear_usage_window(AdapterKind::ClaudeCode, "seven_day")
+        .unwrap();
+    failing_costs(&h);
+    h.enqueue(priced(5));
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(
+        h.db.get_agent(&ada.id).unwrap().holds,
+        vec![AgentHold::SpendFault]
+    );
+}
+
+#[tokio::test]
+async fn lowering_a_budget_to_or_below_spend_announces_stop_at_once() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.enqueue(priced(3_000_000));
+    h.task("Spend", &ada);
+    h.run_once().await;
+    assert_eq!(incident_count(&h, BudgetIncidentKind::Stop), 0);
+
+    // Setting a limit above spend or with hard_stop off records no stop incident.
+    let mut events = h.engine.subscribe();
+    h.budget(BudgetScope::Company, None, 5_000_000, true, Some(0));
+    assert_eq!(incident_count(&h, BudgetIncidentKind::Stop), 0);
+    h.budget(BudgetScope::Company, None, 3_000_000, false, Some(0));
+    assert_eq!(incident_count(&h, BudgetIncidentKind::Stop), 0);
+    let _ = drain(&mut events);
+
+    // Lowering (or turning hard_stop on) at or below spend records Stop and publishes immediately.
+    let budget = h.budget(BudgetScope::Company, None, 3_000_000, true, Some(5_000_000));
+    assert_eq!(incident_count(&h, BudgetIncidentKind::Stop), 1);
+    let published = drain(&mut events);
+    let incident = published
+        .iter()
+        .find_map(|p| match &p.event {
+            Event::BudgetIncident { incident } => Some(incident),
+            _ => None,
+        })
+        .expect("lowering a budget to spend must emit budget.incident at once");
+    assert_eq!(incident.kind, BudgetIncidentKind::Stop);
+    assert_eq!(incident.budget_id, budget.id);
+    assert_eq!(incident.budget_scope, BudgetScope::Company);
+    assert_eq!(incident.budget_agent_id, None);
+    assert_eq!(incident.spend_e7, 3_000_000);
+    assert_eq!(incident.limit_e7, 3_000_000);
+    assert_eq!(incident.reservation_e7, 5_000_000);
+    assert!(h.db.get_agent(&ada.id).unwrap().budget_blocked);
+}
+
+#[tokio::test]
+async fn a_run_without_usage_shows_its_estimate_on_the_run_record() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    h.budget(
+        BudgetScope::Company,
+        None,
+        100_000_000,
+        true,
+        Some(4_000_000),
+    );
+    h.enqueue(ended(RunOutcome::TimedOut, Some("timed out")));
+    h.task("Silent", &ada);
+    h.run_once().await;
+
+    let run = &h.runs()[0];
+    assert_eq!(run.cost_e7, None, "no priced usage was reported");
+    assert_eq!(
+        run.estimated_cost_e7,
+        Some(4_000_000),
+        "run carries the estimate separately from cost_e7"
+    );
+}
+
+#[tokio::test]
+async fn a_same_millisecond_stored_window_does_not_wipe_an_unsaved_full_hold() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let reset = now_ms() + 60 * 60 * 1000;
+    // First store a 40% window in SQLite.
+    h.store
+        .upsert_usage_window(
+            AdapterKind::ClaudeCode,
+            "five_hour",
+            40.0,
+            Some(reset),
+            now_ms(),
+        )
+        .unwrap();
+    // Now make usage_windows reject writes and observe a 100% window (goes to unsaved_windows).
+    instance_sql(
+        &h,
+        "CREATE TRIGGER no_windows BEFORE UPDATE ON usage_windows
+         BEGIN SELECT RAISE(ABORT, 'full'); END",
+    );
+    h.enqueue(succeeded(vec![RunEvent::UsageWindow {
+        label: "five_hour".into(),
+        used_pct: 100.0,
+        resets_at: Some(reset),
+    }]));
+    h.task("Full", &ada);
+    h.run_once().await;
+
+    let windows = h.engine.list_usage_windows().unwrap();
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].used_pct, 100.0);
+    let unsaved_at = windows[0].observed_at;
+
+    // Align the stored 40% row's observed_at to the exact same millisecond as the unsaved 100% hold.
+    instance_sql(&h, "DROP TRIGGER no_windows");
+    instance_sql(
+        &h,
+        &format!(
+            "UPDATE usage_windows SET observed_at = {unsaved_at} WHERE adapter = 'claude_code' AND label = 'five_hour'"
+        ),
+    );
+
+    // Same-millisecond stored row must NOT wipe the unsaved 100% hold.
+    let listed = h.engine.list_usage_windows().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].used_pct, 100.0);
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(
+        h.runs().len(),
+        1,
+        "the unsaved 100% hold must still block the next run"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_usage_clear_keeps_the_unsaved_in_memory_hold() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let reset = now_ms() + 60 * 60 * 1000;
+    // An earlier observation is stored in SQLite; then the table rejects writes and deletes.
+    h.store
+        .upsert_usage_window(
+            AdapterKind::ClaudeCode,
+            "five_hour",
+            40.0,
+            Some(reset),
+            now_ms() - 1000,
+        )
+        .unwrap();
+    instance_sql(
+        &h,
+        "CREATE TRIGGER no_windows BEFORE UPDATE ON usage_windows
+         BEGIN SELECT RAISE(ABORT, 'full'); END;
+         CREATE TRIGGER no_delete_windows BEFORE DELETE ON usage_windows
+         BEGIN SELECT RAISE(ABORT, 'read only'); END;",
+    );
+    h.enqueue(succeeded(vec![RunEvent::UsageWindow {
+        label: "five_hour".into(),
+        used_pct: 100.0,
+        resets_at: Some(reset),
+    }]));
+    h.task("Full", &ada);
+    h.run_once().await;
+
+    assert!(
+        h.engine
+            .clear_usage_window(AdapterKind::ClaudeCode, "five_hour")
+            .is_err(),
+        "delete trigger makes clear fail"
+    );
+    let listed = h.engine.list_usage_windows().unwrap();
+    assert_eq!(
+        listed.len(),
+        1,
+        "a failed clear must not drop the in-memory hold"
+    );
+    assert_eq!(listed[0].used_pct, 100.0);
+    h.wake(&ada, None);
+    h.run_once().await;
+    assert_eq!(
+        h.runs().len(),
+        1,
+        "adapter must stay held after failed clear"
+    );
+}
+
+#[tokio::test]
+async fn a_mid_tick_store_error_still_launches_an_already_claimed_run() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let bea = h.agent("Bea");
+    h.budget(
+        BudgetScope::Company,
+        None,
+        10_000_000,
+        true,
+        Some(5_000_000),
+    );
+    h.enqueue(priced(1_000_000));
+    h.enqueue(priced(1_000_000));
+    // Ada's wakeup is created first (oldest); Bea's fails inside claim_wakeup.
+    h.task("A", &ada);
+    h.task("B", &bea);
+    company_sql(
+        &h,
+        &format!(
+            "CREATE TRIGGER fail_bea_run BEFORE INSERT ON runs
+             WHEN NEW.agent_id = '{}'
+             BEGIN SELECT RAISE(ABORT, 'injected mid-tick error'); END",
+            bea.id.as_str()
+        ),
+    );
+
+    let tick_result = h.engine.tick().await;
+    assert!(tick_result.is_err(), "Bea's claim failure surfaces as Err");
+    tokio::time::timeout(PATIENCE, h.engine.idle())
+        .await
+        .unwrap();
+
+    // Ada's already-claimed run must have launched and finished, releasing its reservation.
+    let runs = h.runs();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].agent_id, ada.id);
+    assert_eq!(runs[0].status, RunStatus::Succeeded);
+    let position = h.db.budget_position(None, 0, i64::MAX).unwrap();
+    assert_eq!(
+        position.unsettled_runs, 0,
+        "no queued run stranded holding a reservation"
+    );
+
+    company_sql(&h, "DROP TRIGGER fail_bea_run");
+    h.run_once().await;
+    assert_eq!(
+        h.runs().len(),
+        2,
+        "Bea runs cleanly once the store recovers"
+    );
+}
+
+#[tokio::test]
+async fn a_second_failure_while_spend_fault_is_unwritable_does_not_announce_twice() {
+    let h = harness();
+    let ada = h.agent("Ada");
+    let bea = h.agent("Bea");
+    let gate = h.enqueue_gated(priced(10));
+    h.enqueue(priced(10));
+    h.task("A", &ada);
+    h.task("B", &bea);
+    failing_costs(&h);
+
+    let mut events = h.engine.subscribe();
+    h.tick_only().await;
+    // Wait until Bea's failed cost insert has stored the spend fault in SQLite.
+    while h.db.spend_fault().unwrap().is_none() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let first_batch = drain(&mut events);
+    assert_eq!(
+        first_batch
+            .iter()
+            .filter(|p| matches!(p.event, Event::BudgetFaultRaised { .. }))
+            .count(),
+        1
+    );
+
+    // Now make spend_fault unwritable and let Ada's in-flight run hit a second cost failure.
+    company_sql(
+        &h,
+        "CREATE TRIGGER no_fault BEFORE INSERT ON spend_fault BEGIN SELECT RAISE(ABORT, 'x'); END",
+    );
+    gate.add_permits(1);
+    tokio::time::timeout(PATIENCE, h.engine.idle())
+        .await
+        .unwrap();
+
+    let second_batch = drain(&mut events);
+    assert_eq!(
+        second_batch
+            .iter()
+            .filter(|p| matches!(p.event, Event::BudgetFaultRaised { .. }))
+            .count(),
+        0,
+        "a second failure while spend_fault is already stored must not emit a second event"
+    );
 }

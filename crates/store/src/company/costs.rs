@@ -1,6 +1,6 @@
 //! One row per `Usage` event. A null `cost_e7` is unpriced and is not treated as zero.
 
-use rusqlite::params;
+use rusqlite::{TransactionBehavior, params};
 use zerohead_core::{
     AdapterKind, AgentId, CostGroup, CostId, CostSummaryRow, RunId, enum_str, now_ms,
 };
@@ -61,10 +61,13 @@ impl CompanyDb {
     }
 
     /// Charges `run_id` the estimate, unless the run already has any cost row (a usage report or
-    /// an earlier estimate). `true` when a row was written. One statement, so two callers cannot
-    /// both write one.
+    /// an earlier estimate). `true` when a row was written. One transaction, so two callers cannot
+    /// both write one, and the run's `estimated_cost_e7` stays in step with the cost row.
     pub fn insert_estimate_if_unreported(&self, estimate: &NewEstimate<'_>) -> Result<bool> {
-        let inserted = self.conn().execute(
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let inserted = tx.execute(
             "INSERT INTO costs (id, run_id, agent_id, adapter, model, input_tokens, output_tokens,
                  cost_e7, estimate, created_at)
              SELECT ?1, ?2, ?3, ?4, ?5, 0, 0, ?6, 1, ?7
@@ -76,9 +79,16 @@ impl CompanyDb {
                 enum_str(&estimate.adapter),
                 estimate.model,
                 estimate.cost_e7,
-                now_ms(),
+                now,
             ],
         )?;
+        if inserted == 1 {
+            tx.execute(
+                "UPDATE runs SET estimated_cost_e7 = ?2, updated_at = ?3 WHERE id = ?1",
+                params![estimate.run_id.as_str(), estimate.cost_e7, now],
+            )?;
+        }
+        tx.commit()?;
         Ok(inserted == 1)
     }
 

@@ -122,7 +122,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 53] = [
+pub const METHODS: [&str; 54] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -166,6 +166,7 @@ pub const METHODS: [&str; 53] = [
     "budgets.list",
     "budgets.set",
     "budgets.delete",
+    "budgets.incidents",
     "budgets.acknowledge_fault",
     "usage.windows",
     "usage.clear",
@@ -891,6 +892,8 @@ pub struct Methods {
     pub budgets_set: MethodDef<BudgetsSetParams, BudgetResult>,
     #[ts(rename = "budgets.delete")]
     pub budgets_delete: MethodDef<BudgetsDeleteParams, Empty>,
+    #[ts(rename = "budgets.incidents")]
+    pub budgets_incidents: MethodDef<BudgetsIncidentsParams, BudgetsIncidentsResult>,
     #[ts(rename = "budgets.acknowledge_fault")]
     pub budgets_acknowledge_fault: MethodDef<BudgetsAcknowledgeFaultParams, Empty>,
     #[ts(rename = "usage.windows")]

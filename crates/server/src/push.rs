@@ -146,11 +146,7 @@ fn notice_for(state: &AppState, event: &Event) -> Option<Notice> {
                 .as_deref()
                 .and_then(|error| error.lines().find(|line| !line.trim().is_empty()))
                 .unwrap_or("The run did not finish.");
-            let body = match held {
-                0 => body.to_owned(),
-                1 => format!("{body} (1 more failed run since the last notice.)"),
-                n => format!("{body} ({n} more failed runs since the last notice.)"),
-            };
+            let body = failure_body(body, held);
             Some(Notice {
                 title: title.into(),
                 body,
@@ -214,13 +210,32 @@ fn notice_for(state: &AppState, event: &Event) -> Option<Notice> {
     }
 }
 
-/// At most [`MAX_NOTICE_CHARS`] characters, ending in an ellipsis when cut.
-fn short(text: &str) -> String {
-    if text.chars().count() <= MAX_NOTICE_CHARS {
+/// At most `max` characters, ending in an ellipsis when cut.
+fn short_to(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
         return text.to_owned();
     }
-    let cut: String = text.chars().take(MAX_NOTICE_CHARS - 1).collect();
+    if max == 0 {
+        return String::new();
+    }
+    let cut: String = text.chars().take(max - 1).collect();
     format!("{cut}…")
+}
+
+/// At most [`MAX_NOTICE_CHARS`] characters, ending in an ellipsis when cut.
+fn short(text: &str) -> String {
+    short_to(text, MAX_NOTICE_CHARS)
+}
+
+/// Formats a run-failure notice body so a long error line never clips the suppressed-failure count.
+fn failure_body(error_line: &str, held: u32) -> String {
+    let suffix = match held {
+        0 => return short(error_line),
+        1 => " (1 more failed run since the last notice.)".to_owned(),
+        n => format!(" ({n} more failed runs since the last notice.)"),
+    };
+    let room = MAX_NOTICE_CHARS.saturating_sub(suffix.chars().count());
+    format!("{}{suffix}", short_to(error_line, room))
 }
 
 fn usage_fingerprint(label: &str, used_pct: f32, resets_at: &Option<i64>) -> String {
@@ -478,5 +493,24 @@ mod tests {
         assert_eq!(limiter.admit(&ada, 1_000 + hour), Some(2), "two were held");
         assert_eq!(limiter.admit(&ada, 1_000 + hour + 1), None);
         assert_eq!(limiter.admit(&ada, 1_000 + 2 * hour), Some(1));
+    }
+
+    #[test]
+    fn a_long_error_line_keeps_the_suppressed_failure_count() {
+        let long = "x".repeat(250);
+        let one = short(&failure_body(&long, 1));
+        assert!(one.chars().count() <= MAX_NOTICE_CHARS, "{one}");
+        assert!(
+            one.ends_with(" (1 more failed run since the last notice.)"),
+            "{one}"
+        );
+
+        let many = short(&failure_body(&long, 4));
+        assert!(many.chars().count() <= MAX_NOTICE_CHARS, "{many}");
+        assert!(
+            many.ends_with(" (4 more failed runs since the last notice.)"),
+            "{many}"
+        );
+        assert!(many.contains('…'), "{many}");
     }
 }

@@ -15,7 +15,7 @@ mod usage;
 
 pub use approvals::ApprovalAsk;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -109,6 +109,8 @@ struct ActiveRun {
     cancel: CancelHandle,
     /// The adapter started the agent. Until then no spend can have happened.
     started: bool,
+    /// The scheduler clock when the run was planned, so virtual-clock runs stay in their month.
+    clock: i64,
 }
 
 #[derive(Clone)]
@@ -133,6 +135,9 @@ struct Inner {
     /// Spend faults that could not be stored in their company's database. Each one still holds
     /// its company, and is stored as soon as that database accepts a write.
     spend_faults: Mutex<HashMap<CompanyId, SpendFault>>,
+    /// Companies whose current spend fault has already emitted `budget.fault_raised` in this
+    /// process, so a second failure while `spend_fault` is unwritable does not announce twice.
+    announced_faults: Mutex<HashSet<CompanyId>>,
     /// Exhausted windows that could not be stored. They hold their adapter until their reset
     /// time, a newer stored observation, or `usage.clear`. A restart forgets them.
     unsaved_windows: Mutex<HashMap<(AdapterKind, String), UsageWindow>>,
@@ -157,6 +162,7 @@ impl Engine {
                 ticker: Mutex::default(),
                 stop: CancellationToken::new(),
                 spend_faults: Mutex::default(),
+                announced_faults: Mutex::default(),
                 unsaved_windows: Mutex::default(),
             }),
         }

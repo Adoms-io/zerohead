@@ -3,8 +3,8 @@
 use zerohead_core::{
     ApprovalResult, ApprovalsDecideParams, ApprovalsGetParams, ApprovalsListParams,
     ApprovalsListResult, BudgetResult, BudgetsAcknowledgeFaultParams, BudgetsDeleteParams,
-    BudgetsListParams, BudgetsListResult, BudgetsSetParams, CostsSummaryParams, CostsSummaryResult,
-    UsageClearParams, UsageWindowsResult,
+    BudgetsIncidentsParams, BudgetsIncidentsResult, BudgetsListParams, BudgetsListResult,
+    BudgetsSetParams, CostsSummaryParams, CostsSummaryResult, UsageClearParams, UsageWindowsResult,
 };
 
 use crate::AppState;
@@ -46,6 +46,21 @@ pub(crate) fn budgets_delete(
         .engine
         .delete_budget(&params.company_id, &params.budget_id)?;
     Ok(zerohead_core::rpc::Empty {})
+}
+
+pub(crate) fn budgets_incidents(
+    state: &AppState,
+    params: BudgetsIncidentsParams,
+) -> rpc::Outcome<BudgetsIncidentsResult> {
+    let (incidents, next_before) = state.engine.list_budget_incidents(
+        &params.company_id,
+        rpc::limit(params.limit),
+        params.before.as_ref(),
+    )?;
+    Ok(BudgetsIncidentsResult {
+        incidents,
+        next_before,
+    })
 }
 
 pub(crate) fn budgets_acknowledge_fault(

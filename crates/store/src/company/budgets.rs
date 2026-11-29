@@ -2,8 +2,8 @@
 
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use zerohead_core::{
-    AgentId, Budget, BudgetId, BudgetIncident, BudgetIncidentKind, BudgetScope, IncidentId,
-    enum_str, now_ms, parse_enum,
+    AgentHold, AgentId, Budget, BudgetId, BudgetIncident, BudgetIncidentKind, BudgetScope,
+    IncidentId, enum_str, now_ms, parse_enum,
 };
 
 use super::CompanyDb;
@@ -111,31 +111,43 @@ impl CompanyDb {
     /// `None` means it was already recorded.
     pub fn insert_incident(
         &self,
-        budget_id: &BudgetId,
+        budget: &Budget,
         agent_id: Option<&AgentId>,
         kind: BudgetIncidentKind,
         month: &str,
+        spend_e7: i64,
     ) -> Result<Option<BudgetIncident>> {
         let now = now_ms();
         let incident = BudgetIncident {
             id: IncidentId::new(),
-            budget_id: budget_id.clone(),
+            budget_id: budget.id.clone(),
+            budget_scope: budget.scope,
+            budget_agent_id: budget.agent_id.clone(),
             agent_id: agent_id.cloned(),
             kind,
             month: month.to_owned(),
+            spend_e7,
+            limit_e7: budget.limit_e7,
+            reservation_e7: budget.reservation_e7,
             created_at: now,
         };
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let inserted = tx.execute(
-            "INSERT INTO budget_incidents (id, budget_id, agent_id, kind, month, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO budget_incidents (id, budget_id, budget_scope, budget_agent_id, agent_id,
+                 kind, month, spend_e7, limit_e7, reservation_e7, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 incident.id.as_str(),
-                budget_id.as_str(),
+                budget.id.as_str(),
+                enum_str(&budget.scope),
+                budget.agent_id.as_ref().map(AgentId::as_str),
                 agent_id.map(AgentId::as_str),
                 enum_str(&kind),
                 month,
+                spend_e7,
+                budget.limit_e7,
+                budget.reservation_e7,
                 now,
             ],
         );
@@ -150,12 +162,17 @@ impl CompanyDb {
              VALUES (?1, 'system', 'budget.incident', 'budget', ?2, ?3, ?4)",
             params![
                 zerohead_core::ActivityId::new().as_str(),
-                budget_id.as_str(),
+                budget.id.as_str(),
                 serde_json::json!({
                     "incident_id": incident.id,
+                    "budget_scope": budget.scope,
+                    "budget_agent_id": budget.agent_id,
                     "kind": kind,
                     "month": month,
                     "agent_id": agent_id,
+                    "spend_e7": spend_e7,
+                    "limit_e7": budget.limit_e7,
+                    "reservation_e7": budget.reservation_e7,
                 })
                 .to_string(),
                 now,
@@ -181,23 +198,56 @@ impl CompanyDb {
         Ok(incidents.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Writes the three hold columns together. The caller publishes `agent.updated` when they change.
+    /// Newest first, paged with `before` (strictly older incident ID). Returns the page and the
+    /// cursor for the next older page when more rows exist.
+    pub fn list_incidents_page(
+        &self,
+        limit: u32,
+        before: Option<&IncidentId>,
+    ) -> Result<(Vec<BudgetIncident>, Option<IncidentId>)> {
+        let page_size = limit as usize;
+        let fetch = i64::from(limit) + 1;
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT * FROM budget_incidents
+             WHERE (?1 IS NULL OR id < ?1)
+             ORDER BY id DESC
+             LIMIT ?2",
+        )?;
+        let rows = statement.query_map(
+            params![before.map(IncidentId::as_str), fetch],
+            incident_from_row,
+        )?;
+        let mut incidents: Vec<BudgetIncident> = rows.collect::<rusqlite::Result<_>>()?;
+        let next_before = if incidents.len() > page_size {
+            incidents.truncate(page_size);
+            incidents.last().map(|incident| incident.id.clone())
+        } else {
+            None
+        };
+        Ok((incidents, next_before))
+    }
+
+    /// Writes the hold columns together. The caller publishes `agent.updated` when they change.
     pub fn set_agent_holds(
         &self,
         id: &AgentId,
         budget_blocked: bool,
         usage_limited_until: Option<i64>,
         hold_reason: Option<&str>,
+        holds: &[AgentHold],
     ) -> Result<zerohead_core::Agent> {
+        let holds_json = serde_json::json!(holds).to_string();
         let updated = self.conn().execute(
             "UPDATE agents SET budget_blocked = ?2, usage_limited_until = ?3, hold_reason = ?4,
-                 updated_at = ?5
+                 holds = ?5, updated_at = ?6
              WHERE id = ?1",
             params![
                 id.as_str(),
                 i64::from(budget_blocked),
                 usage_limited_until,
                 hold_reason,
+                holds_json,
                 now_ms(),
             ],
         )?;
@@ -224,13 +274,19 @@ fn budget_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Budget> {
 }
 
 fn incident_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BudgetIncident> {
+    let scope: String = row.get("budget_scope")?;
     let kind: String = row.get("kind")?;
     Ok(BudgetIncident {
         id: row.get::<_, String>("id")?.into(),
         budget_id: row.get::<_, String>("budget_id")?.into(),
+        budget_scope: parse_enum(&scope).ok_or_else(|| bad_value("budget_scope", &scope))?,
+        budget_agent_id: get_opt_id(row, "budget_agent_id")?,
         agent_id: get_opt_id(row, "agent_id")?,
         kind: parse_enum(&kind).ok_or_else(|| bad_value("kind", &kind))?,
         month: row.get("month")?,
+        spend_e7: row.get("spend_e7")?,
+        limit_e7: row.get("limit_e7")?,
+        reservation_e7: row.get("reservation_e7")?,
         created_at: row.get("created_at")?,
     })
 }

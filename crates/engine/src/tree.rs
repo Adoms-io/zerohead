@@ -45,6 +45,7 @@ mod tests {
             budget_blocked: false,
             usage_limited_until: None,
             hold_reason: None,
+            holds: Vec::new(),
             instructions: String::new(),
             created_at: 0,
             updated_at: 0,

@@ -5,9 +5,9 @@
 //! is a fault: no run starts in that company until the owner acknowledges it.
 
 use zerohead_core::{
-    Actor, Agent, AgentId, Budget, BudgetId, BudgetIncidentKind, BudgetScope, BudgetsSetParams,
-    CompanyId, CostSummaryRow, CostsSummaryParams, DEFAULT_RESERVATION_E7, Event, RunId,
-    SPEND_FAULT_HOLD_REASON, SpendFault,
+    Actor, Agent, AgentHold, AgentId, Budget, BudgetId, BudgetIncident, BudgetIncidentKind,
+    BudgetScope, BudgetsSetParams, CompanyId, CostSummaryRow, CostsSummaryParams,
+    DEFAULT_RESERVATION_E7, Event, IncidentId, RunId, SPEND_FAULT_HOLD_REASON, SpendFault,
 };
 use zerohead_store::{BudgetPosition, CompanyDb, NewCost, NewEstimate};
 
@@ -109,12 +109,19 @@ fn warning_reached(budget: &Budget, spend: i64) -> bool {
     i128::from(spend) * 100 >= i128::from(budget.limit_e7) * i128::from(budget.warn_percent)
 }
 
-fn hold_reason(fault: bool, budget_blocked: bool, usage_limited: bool) -> Option<String> {
+fn hold_reason(
+    fault: bool,
+    budget_blocked: bool,
+    budget_reserved: bool,
+    usage_limited: bool,
+) -> Option<String> {
     let mut reasons = Vec::new();
     if fault {
         reasons.push(SPEND_FAULT_HOLD_REASON);
     } else if budget_blocked {
         reasons.push("monthly budget reached");
+    } else if budget_reserved {
+        reasons.push("waiting for a running run to finish");
     }
     if usage_limited {
         reasons.push("subscription usage is full");
@@ -152,6 +159,19 @@ fn fault_message() -> String {
 impl Engine {
     pub fn list_budgets(&self, company_id: &CompanyId) -> Result<Vec<Budget>> {
         Ok(self.inner.store.company(company_id)?.list_budgets()?)
+    }
+
+    pub fn list_budget_incidents(
+        &self,
+        company_id: &CompanyId,
+        limit: u32,
+        before: Option<&IncidentId>,
+    ) -> Result<(Vec<BudgetIncident>, Option<IncidentId>)> {
+        Ok(self
+            .inner
+            .store
+            .company(company_id)?
+            .list_incidents_page(limit, before)?)
     }
 
     pub fn set_budget(&self, company_id: &CompanyId, params: BudgetsSetParams) -> Result<Budget> {
@@ -202,16 +222,35 @@ impl Engine {
         )?;
         // A new limit, warning point or hard-stop setting starts the month's notices over, so
         // crossing it is announced again.
+        let now = zerohead_core::now_ms();
+        let (month, from, to) = month_bounds(now);
         let changed = before.is_some_and(|before| {
             before.limit_e7 != budget.limit_e7
                 || before.warn_percent != budget.warn_percent
                 || before.hard_stop != budget.hard_stop
         });
         if changed {
-            let (month, _, _) = month_bounds(zerohead_core::now_ms());
             db.clear_incidents(&budget.id, &month)?;
         }
-        if let Err(error) = self.refresh_holds(company_id, &db, zerohead_core::now_ms()) {
+        // Setting a hard-stop limit at or below what is already spent announces the stop at once,
+        // not only when the next run is refused.
+        if budget.hard_stop {
+            let position = db.budget_position(budget.agent_id.as_ref(), from, to)?;
+            if i128::from(position.spend_e7) >= i128::from(budget.limit_e7) {
+                self.record_incident(
+                    company_id,
+                    &db,
+                    IncidentNote {
+                        budget: &budget,
+                        agent_id: budget.agent_id.as_ref(),
+                        kind: BudgetIncidentKind::Stop,
+                        month: &month,
+                        spend_e7: position.spend_e7,
+                    },
+                )?;
+            }
+        }
+        if let Err(error) = self.refresh_holds(company_id, &db, now) {
             tracing::error!(%error, "could not refresh budget holds after saving a budget");
         }
         Ok(budget)
@@ -244,19 +283,19 @@ impl Engine {
             .cost_summary(from, to, params.group_by)?)
     }
 
-    /// Each applicable budget and what it says about starting one more run for `agent_id`.
+    /// Each applicable budget, its position and what it says about starting one more run for `agent_id`.
     fn judgements(
         &self,
         db: &CompanyDb,
         agent_id: &AgentId,
         now: i64,
-    ) -> Result<Vec<(Budget, StartCheck)>> {
+    ) -> Result<Vec<(Budget, BudgetPosition, StartCheck)>> {
         let budgets = db.list_budgets()?;
         let (_, from, to) = month_bounds(now);
         let mut judged = Vec::new();
         for budget in applicable(&budgets, agent_id) {
             let position = position_for(db, budget, agent_id, from, to)?;
-            judged.push((budget.clone(), judge(budget, position)));
+            judged.push((budget.clone(), position, judge(budget, position)));
         }
         Ok(judged)
     }
@@ -271,7 +310,7 @@ impl Engine {
     ) -> Result<StartCheck> {
         let judged = self.judgements(db, agent_id, now)?;
         let mut result = StartCheck::Go;
-        for (_, check) in judged {
+        for (_, _, check) in judged {
             match check {
                 StartCheck::Blocked => return Ok(StartCheck::Blocked),
                 StartCheck::Deferred => result = StartCheck::Deferred,
@@ -292,10 +331,10 @@ impl Engine {
         Ok(self
             .judgements(db, agent_id, now)?
             .iter()
-            .any(|(_, check)| *check == StartCheck::Blocked))
+            .any(|(_, _, check)| *check == StartCheck::Blocked))
     }
 
-    /// Writes the three hold columns when they differ from `agent`, and publishes `agent.updated`
+    /// Writes the hold columns when they differ from `agent`, and publishes `agent.updated`
     /// only then.
     pub(super) fn apply_holds(
         &self,
@@ -305,12 +344,55 @@ impl Engine {
         now: i64,
     ) -> Result<Agent> {
         let fault = self.fault_in(company_id, db)?.is_some();
-        let budget_blocked = fault || self.budget_blocks_agent(db, &agent.id, now)?;
-        let usage_limited_until = self.usage_hold_until(agent.adapter, now)?;
-        let reason = hold_reason(fault, budget_blocked, usage_limited_until.is_some());
+        let usage_hold = self.usage_hold(agent.adapter, now)?;
+        let usage_limited_until = usage_hold.as_ref().map(|(_, until)| *until);
+        let mut holds = Vec::new();
+        let mut budget_blocked = false;
+        if fault {
+            budget_blocked = true;
+            holds.push(AgentHold::SpendFault);
+        } else {
+            let has_active = db.has_active_run(&agent.id)?;
+            for (budget, _, check) in self.judgements(db, &agent.id, now)? {
+                match check {
+                    StartCheck::Blocked => {
+                        budget_blocked = true;
+                        holds.push(AgentHold::BudgetReached {
+                            budget_id: budget.id,
+                            scope: budget.scope,
+                        });
+                    }
+                    StartCheck::Deferred if !has_active => {
+                        holds.push(AgentHold::BudgetReserved {
+                            budget_id: budget.id,
+                            scope: budget.scope,
+                        });
+                    }
+                    StartCheck::Deferred | StartCheck::Go => {}
+                }
+            }
+        }
+        if let Some((label, resets_at)) = usage_hold {
+            holds.push(AgentHold::UsageExhausted {
+                adapter: agent.adapter,
+                label,
+                resets_at,
+            });
+        }
+        let budget_reserved = !budget_blocked
+            && holds
+                .iter()
+                .any(|hold| matches!(hold, AgentHold::BudgetReserved { .. }));
+        let reason = hold_reason(
+            fault,
+            budget_blocked,
+            budget_reserved,
+            usage_limited_until.is_some(),
+        );
         if agent.budget_blocked == budget_blocked
             && agent.usage_limited_until == usage_limited_until
             && agent.hold_reason == reason
+            && agent.holds == holds
         {
             return Ok(agent.clone());
         }
@@ -319,6 +401,7 @@ impl Engine {
             budget_blocked,
             usage_limited_until,
             reason.as_deref(),
+            &holds,
         )?;
         self.publish(
             company_id,
@@ -350,15 +433,18 @@ impl Engine {
         now: i64,
     ) -> Result<()> {
         let (month, _, _) = month_bounds(now);
-        for (budget, check) in self.judgements(db, &agent.id, now)? {
+        for (budget, position, check) in self.judgements(db, &agent.id, now)? {
             if check == StartCheck::Blocked {
                 self.record_incident(
                     company_id,
                     db,
-                    &budget,
-                    Some(&agent.id),
-                    BudgetIncidentKind::Blocked,
-                    &month,
+                    IncidentNote {
+                        budget: &budget,
+                        agent_id: Some(&agent.id),
+                        kind: BudgetIncidentKind::Blocked,
+                        month: &month,
+                        spend_e7: position.spend_e7,
+                    },
                 )?;
             }
         }
@@ -512,12 +598,26 @@ impl Engine {
             .fault_in(company_id, db)
             .map(|fault| fault.is_some())
             .unwrap_or(false);
-        let reason = hold_reason(fault, true, agent.usage_limited_until.is_some());
-        if agent.budget_blocked && agent.hold_reason == reason {
+        let reason = hold_reason(fault, true, false, agent.usage_limited_until.is_some());
+        let mut holds: Vec<AgentHold> = agent
+            .holds
+            .iter()
+            .filter(|hold| matches!(hold, AgentHold::UsageExhausted { .. }))
+            .cloned()
+            .collect();
+        if fault {
+            holds.insert(0, AgentHold::SpendFault);
+        }
+        if agent.budget_blocked && agent.hold_reason == reason && agent.holds == holds {
             return Ok(());
         }
-        let updated =
-            db.set_agent_holds(agent_id, true, agent.usage_limited_until, reason.as_deref())?;
+        let updated = db.set_agent_holds(
+            agent_id,
+            true,
+            agent.usage_limited_until,
+            reason.as_deref(),
+            &holds,
+        )?;
         self.publish(company_id, Event::AgentUpdated { agent: updated });
         Ok(())
     }
@@ -560,14 +660,27 @@ impl Engine {
         if memory.contains_key(company_id) {
             return;
         }
+        let mut announced = lock(&self.inner.announced_faults);
         let first = match db.raise_spend_fault(&fault) {
-            Ok(first) => first,
+            Ok(true) => announced.insert(company_id.clone()),
+            Ok(false) => {
+                announced.insert(company_id.clone());
+                false
+            }
             Err(error) => {
-                tracing::error!(%error, company = %company_id, "could not store a spend fault; holding the company in memory");
-                memory.insert(company_id.clone(), fault.clone());
-                true
+                // If a fault is already stored in SQLite, keep it as the single fault and do not
+                // announce a second time.
+                if matches!(db.spend_fault(), Ok(Some(_))) {
+                    announced.insert(company_id.clone());
+                    false
+                } else {
+                    tracing::error!(%error, company = %company_id, "could not store a spend fault; holding the company in memory");
+                    memory.insert(company_id.clone(), fault.clone());
+                    announced.insert(company_id.clone())
+                }
             }
         };
+        drop(announced);
         drop(memory);
         tracing::error!(company = %company_id, detail = %fault.detail, "spend could not be recorded; no run will start in this company");
         if first {
@@ -627,6 +740,7 @@ impl Engine {
             _ => {}
         }
         memory.remove(company_id);
+        lock(&self.inner.announced_faults).remove(company_id);
         drop(memory);
         self.publish(company_id, Event::BudgetFaultCleared {});
         if let Err(error) = self.refresh_holds(company_id, &db, zerohead_core::now_ms()) {
@@ -649,7 +763,6 @@ impl Engine {
         let now = zerohead_core::now_ms();
         let budgets = db.list_budgets()?;
         let (month, from, to) = month_bounds(now);
-        let mut hard_stopped = false;
         for budget in applicable(&budgets, &agent.id) {
             let spend = position_for(db, budget, &agent.id, from, to)?.spend_e7;
             // Crossing the limit says more than crossing the warning line, so it says only that.
@@ -660,13 +773,20 @@ impl Engine {
                     (BudgetIncidentKind::Warning, warning_reached(budget, spend))
                 };
             if reached {
-                self.record_incident(company_id, db, budget, Some(&agent.id), kind, &month)?;
+                self.record_incident(
+                    company_id,
+                    db,
+                    IncidentNote {
+                        budget,
+                        agent_id: Some(&agent.id),
+                        kind,
+                        month: &month,
+                        spend_e7: spend,
+                    },
+                )?;
             }
-            hard_stopped |= kind == BudgetIncidentKind::Stop && reached;
         }
-        if hard_stopped {
-            self.fail_closed_budget(company_id, db, &agent.id)?;
-        }
+        self.refresh_holds(company_id, db, now)?;
         Ok(())
     }
 
@@ -674,12 +794,15 @@ impl Engine {
         &self,
         company_id: &CompanyId,
         db: &CompanyDb,
-        budget: &Budget,
-        agent_id: Option<&AgentId>,
-        kind: BudgetIncidentKind,
-        month: &str,
+        note: IncidentNote<'_>,
     ) -> Result<bool> {
-        match db.insert_incident(&budget.id, agent_id, kind, month)? {
+        match db.insert_incident(
+            note.budget,
+            note.agent_id,
+            note.kind,
+            note.month,
+            note.spend_e7,
+        )? {
             Some(incident) => {
                 self.publish(company_id, Event::BudgetIncident { incident });
                 Ok(true)
@@ -687,6 +810,14 @@ impl Engine {
             None => Ok(false),
         }
     }
+}
+
+struct IncidentNote<'a> {
+    budget: &'a Budget,
+    agent_id: Option<&'a AgentId>,
+    kind: BudgetIncidentKind,
+    month: &'a str,
+    spend_e7: i64,
 }
 
 #[cfg(test)]

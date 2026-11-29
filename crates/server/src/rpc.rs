@@ -173,6 +173,7 @@ pub(crate) fn dispatch(
         "budgets.list" => call(raw, |p| crate::governance::budgets_list(state, p)),
         "budgets.set" => call(raw, |p| crate::governance::budgets_set(state, p)),
         "budgets.delete" => call(raw, |p| crate::governance::budgets_delete(state, p)),
+        "budgets.incidents" => call(raw, |p| crate::governance::budgets_incidents(state, p)),
         "budgets.acknowledge_fault" => call(raw, |p| {
             crate::governance::budgets_acknowledge_fault(state, p)
         }),

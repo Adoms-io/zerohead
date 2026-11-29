@@ -125,8 +125,9 @@ impl Engine {
         }
     }
 
-    /// The stored windows, with those that could not be stored. A stored observation that is as
-    /// new as an unsaved one replaces it.
+    /// The stored windows, with those that could not be stored. A stored observation that is
+    /// strictly newer than an unsaved one replaces it; a successful `record_usage_window` in the
+    /// same millisecond already removes the unsaved entry.
     fn windows_with_unsaved(&self) -> Result<Vec<UsageWindow>> {
         let mut windows = self.inner.store.list_usage_windows()?;
         let mut unsaved = lock(&self.inner.unsaved_windows);
@@ -134,7 +135,7 @@ impl Engine {
             !windows.iter().any(|stored| {
                 stored.adapter == *adapter
                     && stored.label == *label
-                    && stored.observed_at >= held.observed_at
+                    && stored.observed_at > held.observed_at
             })
         });
         for held in unsaved.values() {
@@ -154,10 +155,11 @@ impl Engine {
         label: &str,
     ) -> Result<Vec<UsageWindow>> {
         let label = stored_label(label);
+        // Delete from the store first so a store failure never drops the in-memory hold.
+        let forgot_stored = self.inner.store.delete_usage_window(adapter, label)?;
         let forgot_unsaved = lock(&self.inner.unsaved_windows)
             .remove(&(adapter, label.to_owned()))
             .is_some();
-        let forgot_stored = self.inner.store.delete_usage_window(adapter, label)?;
         if !forgot_unsaved && !forgot_stored {
             return Err(EngineError::Store(zerohead_store::StoreError::NotFound(
                 format!("usage window {label}"),
@@ -260,12 +262,16 @@ impl Engine {
         Ok(())
     }
 
-    /// When the adapter is full: the time its limit ends.
-    pub(super) fn usage_hold_until(&self, adapter: AdapterKind, now: i64) -> Result<Option<i64>> {
+    /// When the adapter is full: the limiting window's label and the time its limit ends.
+    pub(super) fn usage_hold(
+        &self,
+        adapter: AdapterKind,
+        now: i64,
+    ) -> Result<Option<(String, i64)>> {
         let state = self.inner.store.usage_limit(adapter)?;
-        Ok(state
-            .filter(|state| state.limited)
-            .and_then(|state| state.resets_at)
-            .filter(|resets| *resets > now))
+        Ok(state.filter(|state| state.limited).and_then(|state| {
+            let resets_at = state.resets_at?;
+            (resets_at > now).then(|| (state.label.unwrap_or_else(|| "window".into()), resets_at))
+        }))
     }
 }

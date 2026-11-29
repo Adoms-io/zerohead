@@ -293,6 +293,8 @@ fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
 }
 
 fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
+    let holds_json: String = row.get("holds")?;
+    let holds = serde_json::from_str(&holds_json).map_err(|_| bad_value("holds", &holds_json))?;
     Ok(Agent {
         id: get_id(row, "id")?,
         name: row.get("name")?,
@@ -307,6 +309,7 @@ fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         budget_blocked: row.get::<_, i64>("budget_blocked")? != 0,
         usage_limited_until: row.get("usage_limited_until")?,
         hold_reason: row.get("hold_reason")?,
+        holds,
         instructions: row.get("instructions")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,

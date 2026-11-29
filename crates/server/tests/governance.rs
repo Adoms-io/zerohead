@@ -1646,6 +1646,12 @@ async fn the_owner_can_clear_a_usage_window_and_estimates_show_in_the_summary() 
         .await;
     assert_eq!(summary["rows"][0]["cost_e7"], 0);
     assert_eq!(summary["rows"][0]["unpriced_input_tokens"], 0);
+    let runs = rig
+        .client
+        .ok("runs.list", json!({"company_id": rig.company_id}))
+        .await;
+    assert_eq!(runs["runs"][0]["cost_e7"], Value::Null);
+    assert_eq!(runs["runs"][0]["estimated_cost_e7"], 4_000_000);
 
     rig.server
         .server
@@ -1685,5 +1691,230 @@ async fn the_owner_can_clear_a_usage_window_and_estimates_show_in_the_summary() 
         .await;
     assert_eq!(left["windows"], json!([]));
     wait_event(&mut rig.client, "usage.cleared").await;
+    rig.server.stop().await;
+}
+
+#[tokio::test]
+async fn budgets_incidents_lists_newest_first_with_amounts_and_paging() {
+    let mut rig = rig().await;
+    let ada = rig.agent("Ada").await;
+    let company_budget = rig
+        .client
+        .ok(
+            "budgets.set",
+            json!({
+                "company_id": rig.company_id,
+                "scope": "company",
+                "limit_e7": 10_000_000,
+                "warn_percent": 50,
+                "hard_stop": true,
+                "reservation_e7": 5_000_000,
+            }),
+        )
+        .await;
+    let agent_budget = rig
+        .client
+        .ok(
+            "budgets.set",
+            json!({
+                "company_id": rig.company_id,
+                "scope": "agent",
+                "agent_id": ada,
+                "limit_e7": 20_000_000,
+                "warn_percent": 30,
+                "hard_stop": true,
+                "reservation_e7": 5_000_000,
+            }),
+        )
+        .await;
+
+    // Spend $0.60: warns on company ($0.60/$1.00 = 60% >= 50%) and on Ada ($0.60/$2.00 = 30%).
+    // Then a second task is blocked by the company budget ($0.60 + $0.50 > $1.00).
+    rig.enqueue(Script::Play(vec![
+        RunEvent::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_e7: Some(6_000_000),
+        },
+        RunEvent::Finished {
+            outcome: RunOutcome::Succeeded,
+            exit_code: Some(0),
+            result_text: Some("ok".into()),
+            error: None,
+        },
+    ]));
+    rig.client
+        .ok(
+            "tasks.create",
+            json!({"company_id": rig.company_id, "title": "First", "assignee_agent_id": ada}),
+        )
+        .await;
+    let company_id = rig.company_id.clone();
+    wait_for("two warning incidents", async || {
+        let res = rig
+            .client
+            .ok(
+                "budgets.incidents",
+                json!({"company_id": company_id, "limit": 10}),
+            )
+            .await;
+        res["incidents"].as_array().unwrap().len() >= 2
+    })
+    .await;
+
+    rig.client
+        .ok(
+            "tasks.create",
+            json!({"company_id": rig.company_id, "title": "Second", "assignee_agent_id": ada}),
+        )
+        .await;
+    let company_id = rig.company_id.clone();
+    wait_for("blocked incident", async || {
+        let res = rig
+            .client
+            .ok(
+                "budgets.incidents",
+                json!({"company_id": company_id, "limit": 10}),
+            )
+            .await;
+        res["incidents"].as_array().unwrap().len() >= 3
+    })
+    .await;
+
+    // Paged newest first with limit 2.
+    let page1 = rig
+        .client
+        .ok(
+            "budgets.incidents",
+            json!({"company_id": rig.company_id, "limit": 2}),
+        )
+        .await;
+    let items1 = page1["incidents"].as_array().unwrap();
+    assert_eq!(items1.len(), 2);
+    assert_eq!(items1[0]["kind"], "blocked");
+    assert_eq!(items1[0]["budget_id"], company_budget["budget"]["id"]);
+    assert_eq!(items1[0]["budget_scope"], "company");
+    assert_eq!(items1[0]["budget_agent_id"], Value::Null);
+    assert_eq!(items1[0]["agent_id"], ada);
+    assert_eq!(items1[0]["spend_e7"], 6_000_000);
+    assert_eq!(items1[0]["limit_e7"], 10_000_000);
+    assert_eq!(items1[0]["reservation_e7"], 5_000_000);
+    let next_before = page1["next_before"]
+        .as_str()
+        .expect("page 1 must return next_before");
+    assert_eq!(next_before, items1[1]["id"].as_str().unwrap());
+
+    let page2 = rig
+        .client
+        .ok(
+            "budgets.incidents",
+            json!({"company_id": rig.company_id, "limit": 2, "before": next_before}),
+        )
+        .await;
+    let items2 = page2["incidents"].as_array().unwrap();
+    assert_eq!(items2.len(), 1);
+    assert!(
+        page2.get("next_before").is_none(),
+        "last page omits next_before: {page2}"
+    );
+    let all: Vec<_> = items1.iter().chain(items2.iter()).collect();
+    assert!(
+        all.iter().any(|inc| inc["budget_scope"] == "agent"
+            && inc["budget_id"] == agent_budget["budget"]["id"]
+            && inc["budget_agent_id"] == ada
+            && inc["limit_e7"] == 20_000_000),
+        "{all:?}"
+    );
+
+    // Typed holds on agents.get and estimated_cost_e7 on runs.get.
+    let held = rig
+        .client
+        .ok(
+            "agents.get",
+            json!({"company_id": rig.company_id, "agent_id": ada}),
+        )
+        .await;
+    assert_eq!(
+        held["agent"]["holds"],
+        json!([{
+            "type": "budget_reached",
+            "budget_id": company_budget["budget"]["id"],
+            "scope": "company",
+        }])
+    );
+
+    rig.server.stop().await;
+}
+
+#[tokio::test]
+async fn lowering_a_budget_below_spend_sends_incident_event_and_push_at_once() {
+    let mut rig = rig().await;
+    let (secret, p256dh, auth_key) = push_keys();
+    let auth = b"0123456789abcdef";
+    rig.client
+        .ok(
+            "push.subscribe",
+            subscription("https://push.example.com/sub/lower", &p256dh, &auth_key),
+        )
+        .await;
+    rig.client
+        .ok("events.subscribe", json!({"company_id": rig.company_id}))
+        .await;
+    let ada = rig.agent("Ada").await;
+
+    // Spend $0.50 with no budget yet.
+    rig.enqueue(Script::Play(vec![
+        RunEvent::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cost_e7: Some(5_000_000),
+        },
+        RunEvent::Finished {
+            outcome: RunOutcome::Succeeded,
+            exit_code: Some(0),
+            result_text: Some("ok".into()),
+            error: None,
+        },
+    ]));
+    rig.client
+        .ok(
+            "tasks.create",
+            json!({"company_id": rig.company_id, "title": "Work", "assignee_agent_id": ada}),
+        )
+        .await;
+    wait_event(&mut rig.client, "run.finished").await;
+    assert_eq!(
+        count_title(&rig.recorder, &secret, auth, "Budget incident"),
+        0
+    );
+
+    // Now set a $0.40 hard-stop budget: Stop incident, event and push happen immediately.
+    rig.client
+        .ok(
+            "budgets.set",
+            json!({
+                "company_id": rig.company_id,
+                "scope": "company",
+                "limit_e7": 4_000_000,
+                "hard_stop": true,
+                "reservation_e7": 0,
+            }),
+        )
+        .await;
+    let event = wait_event(&mut rig.client, "budget.incident").await;
+    assert_eq!(event["data"]["incident"]["kind"], "stop");
+    assert_eq!(event["data"]["incident"]["spend_e7"], 5_000_000);
+    assert_eq!(event["data"]["incident"]["limit_e7"], 4_000_000);
+
+    wait_for("the stop push", async || {
+        count_title(&rig.recorder, &secret, auth, "Budget incident") >= 1
+    })
+    .await;
+    let incidents = rig
+        .client
+        .ok("budgets.incidents", json!({"company_id": rig.company_id}))
+        .await;
+    assert_eq!(incidents["incidents"].as_array().unwrap().len(), 1);
+    assert_eq!(incidents["incidents"][0]["kind"], "stop");
     rig.server.stop().await;
 }

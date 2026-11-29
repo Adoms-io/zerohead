@@ -52,11 +52,45 @@ pub enum BudgetIncidentKind {
 pub struct BudgetIncident {
     pub id: IncidentId,
     pub budget_id: BudgetId,
+    pub budget_scope: BudgetScope,
+    pub budget_agent_id: Option<AgentId>,
     pub agent_id: Option<AgentId>,
     pub kind: BudgetIncidentKind,
     /// UTC calendar month, `YYYY-MM`.
     pub month: String,
+    /// Month's counted spend (priced + estimated) when the incident happened.
+    pub spend_e7: i64,
+    /// The budget's monthly limit when the incident happened.
+    pub limit_e7: i64,
+    /// The budget's per-run reservation when the incident happened.
+    pub reservation_e7: i64,
     pub created_at: i64,
+}
+
+/// One typed reason an agent is not starting runs right now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[ts(export)]
+pub enum AgentHold {
+    /// A monthly budget with hard stop on leaves no room for a run.
+    BudgetReached {
+        budget_id: BudgetId,
+        scope: BudgetScope,
+    },
+    /// Room exists for one run alone, but not beside the reservations of runs still going.
+    /// No action is needed from the owner; the run starts when one of them finishes.
+    BudgetReserved {
+        budget_id: BudgetId,
+        scope: BudgetScope,
+    },
+    /// Spend could not be recorded for this company; the owner must acknowledge it.
+    SpendFault,
+    /// One of the adapter's subscription usage windows is full until `resets_at`.
+    UsageExhausted {
+        adapter: AdapterKind,
+        label: String,
+        resets_at: i64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
@@ -224,6 +258,27 @@ pub struct BudgetsListResult {
 #[ts(export)]
 pub struct BudgetsAcknowledgeFaultParams {
     pub company_id: CompanyId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct BudgetsIncidentsParams {
+    pub company_id: CompanyId,
+    /// Newest first. Defaults to 50, at most 500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Return incidents strictly older than this incident ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<IncidentId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct BudgetsIncidentsResult {
+    pub incidents: Vec<BudgetIncident>,
+    /// Pass as `before` to load the next page; omitted when there are no older incidents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<IncidentId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
