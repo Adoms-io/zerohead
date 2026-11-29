@@ -1805,6 +1805,7 @@ dependencies = [
  "futures-util",
  "http-body",
  "http-body-util",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

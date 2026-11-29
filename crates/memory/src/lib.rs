@@ -19,7 +19,10 @@ use thiserror::Error;
 const MAX_PAGE_BYTES: usize = 256 * 1024;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_PAGE_TEMP_ID: AtomicU64 = AtomicU64::new(1);
-static NEXT_SNIPPET_MARKER_ID: AtomicU64 = AtomicU64::new(1);
+/// How often a search picks fresh snippet markers before it gives up on highlighting.
+const SNIPPET_MARKER_ATTEMPTS: usize = 3;
+const MAX_SNIPPET_PIECE_CHARS: usize = 2_000;
+const MAX_SNIPPET_CHARS: usize = 4_000;
 /// Matches the names `atomic_write_page` gives its temporary files.
 const PAGE_TEMP_EXCLUDE: &str = ".*.zerohead-*.tmp\n";
 const INDEX_VERSION: &str = "2";
@@ -44,6 +47,9 @@ pub enum MemoryError {
     Git(String),
     #[error("invalid memory page path: {0}")]
     InvalidPath(String),
+    /// The memory store itself is in a state it cannot be used in (not the caller's input).
+    #[error("memory store is unavailable: {0}")]
+    Unavailable(String),
     #[error("page exceeds the 256 KiB limit")]
     PageTooLarge,
     #[error("memory page not found: {0}")]
@@ -136,6 +142,10 @@ pub struct Proposal {
     pub author: Author,
     pub message: String,
     pub created_at: i64,
+    /// Revision of the page when the proposal was made, or [`REVISION_ABSENT`]. Approving it
+    /// after the page changed is a conflict. `None` for proposals saved before this existed.
+    #[serde(default)]
+    pub base_revision: Option<String>,
 }
 
 pub struct MemoryRepo {
@@ -165,7 +175,7 @@ impl MemoryRepo {
         let pending = company_dir.join("memory-pending");
         fs::create_dir_all(&pending)?;
         if fs::symlink_metadata(&pending)?.file_type().is_symlink() {
-            return Err(MemoryError::InvalidPath(
+            return Err(MemoryError::Unavailable(
                 "memory-pending is a symlink".into(),
             ));
         }
@@ -174,7 +184,7 @@ impl MemoryRepo {
         let git_dir = fs::symlink_metadata(repo.join(".git"));
         if matches!(git_dir, Ok(ref metadata) if metadata.file_type().is_symlink() || !metadata.is_dir())
         {
-            return Err(MemoryError::InvalidPath(
+            return Err(MemoryError::Unavailable(
                 "memory .git directory is not a real directory".into(),
             ));
         }
@@ -308,27 +318,10 @@ impl MemoryRepo {
         let full = self.repo.join(&path);
         ensure_page_parent_no_symlink(&self.repo, &path, &full)?;
         self.sync_external_locked()?;
-        if let Some(expected) = base_revision {
-            match fs::symlink_metadata(&full) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    if expected != REVISION_ABSENT {
-                        return Err(MemoryError::RevisionConflict);
-                    }
-                }
-                Err(error) => return Err(error.into()),
-                Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
-                    return Err(MemoryError::InvalidPath(path));
-                }
-                Ok(_) => {
-                    if expected == REVISION_ABSENT {
-                        return Err(MemoryError::RevisionConflict);
-                    }
-                    let current = fs::read(&full)?;
-                    if revision_for(&current) != expected {
-                        return Err(MemoryError::RevisionConflict);
-                    }
-                }
-            }
+        if let Some(expected) = base_revision
+            && page_revision(&full, &path)? != expected
+        {
+            return Err(MemoryError::RevisionConflict);
         }
         let revision = revision_for(content.as_bytes());
         if git_output(
@@ -505,6 +498,27 @@ impl MemoryRepo {
         limit: usize,
         joiner: &str,
     ) -> Result<Vec<SearchHit>, MemoryError> {
+        self.search_with_markers(query, limit, joiner, &mut random_nonce)
+    }
+
+    /// Test hook: `search` with the source of marker values replaced.
+    #[doc(hidden)]
+    pub fn search_with_marker_source_for_test(
+        &self,
+        query: &str,
+        limit: usize,
+        marker_source: &mut dyn FnMut() -> String,
+    ) -> Result<Vec<SearchHit>, MemoryError> {
+        self.search_with_markers(query, limit, " AND ", marker_source)
+    }
+
+    fn search_with_markers(
+        &self,
+        query: &str,
+        limit: usize,
+        joiner: &str,
+        marker_nonce: &mut dyn FnMut() -> String,
+    ) -> Result<Vec<SearchHit>, MemoryError> {
         let _guard = self.lock()?;
         let mut seen = std::collections::BTreeSet::new();
         let mut words = Vec::new();
@@ -532,42 +546,17 @@ impl MemoryRepo {
             return Ok(Vec::new());
         }
         let conn = Connection::open(&self.index)?;
-        loop {
-            let nonce = NEXT_SNIPPET_MARKER_ID.fetch_add(1, Ordering::Relaxed);
+        for _ in 0..SNIPPET_MARKER_ATTEMPTS {
+            let nonce = marker_nonce();
             let open = format!("\u{001e}ZH_M_S_{nonce}\u{001f}");
             let close = format!("\u{001e}ZH_M_E_{nonce}\u{001f}");
-            let mut stmt = conn.prepare(
-                "SELECT path, title, snippet(pages, 2, ?3, ?4, '…', 12), bm25(pages), \
-                 instr(body, ?3) + instr(body, ?4) \
-                 FROM pages WHERE pages MATCH ?1 ORDER BY bm25(pages), path LIMIT ?2",
-            )?;
-            let mut collision = false;
-            let mut hits = Vec::new();
-            let rows = stmt.query_map(params![tokens, limit as i64, open, close], |r| {
-                let path: String = r.get(0)?;
-                let title: String = r.get(1)?;
-                let raw_snippet: String = r.get(2)?;
-                let score: f64 = r.get(3)?;
-                let marker_hit: i64 = r.get(4)?;
-                Ok((path, title, raw_snippet, score, marker_hit))
-            })?;
-            for row in rows {
-                let (path, title, raw_snippet, score, marker_hit) = row?;
-                if marker_hit > 0 {
-                    collision = true;
-                    break;
-                }
-                hits.push(SearchHit {
-                    path,
-                    title,
-                    snippet: parse_snippet_parts(&raw_snippet, &open, &close),
-                    score,
-                });
-            }
-            if !collision {
+            if let Some(hits) = run_search(&conn, &tokens, limit, &open, &close)? {
                 return Ok(hits);
             }
         }
+        // Every attempt met a page holding the markers. Give up on highlighting rather than
+        // retry for as long as a page likes: the text comes back as one unmarked piece.
+        Ok(run_search(&conn, &tokens, limit, "", "")?.unwrap_or_default())
     }
 
     pub fn summary_for(&self, text: &str, max_chars: usize) -> Result<String, MemoryError> {
@@ -615,6 +604,9 @@ impl MemoryRepo {
         validate_author(author)?;
         validate_message(message)?;
         let _guard = self.lock()?;
+        let full = self.repo.join(&path);
+        ensure_page_parent_no_symlink(&self.repo, &path, &full)?;
+        let base_revision = Some(page_revision(&full, &path)?);
         let proposal = Proposal {
             id: new_id(),
             path,
@@ -622,6 +614,7 @@ impl MemoryRepo {
             author: author.clone(),
             message: message.into(),
             created_at: now_ms(),
+            base_revision,
         };
         ensure_pending_root(&self.pending)?;
         let target = self.pending.join(format!("{}.json", proposal.id));
@@ -668,7 +661,7 @@ impl MemoryRepo {
         ensure_pending_root(&self.pending)?;
         let path = self.pending.join(format!("{proposal_id}.json"));
         if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-            return Err(MemoryError::InvalidPath(
+            return Err(MemoryError::Unavailable(
                 "proposal file is a symlink".into(),
             ));
         }
@@ -686,6 +679,11 @@ impl MemoryRepo {
         self.sync_external_locked()?;
         let file = self.repo.join(&proposal_path);
         ensure_page_parent_no_symlink(&self.repo, &proposal_path, &file)?;
+        if let Some(base) = &proposal.base_revision
+            && page_revision(&file, &proposal_path)? != *base
+        {
+            return Err(MemoryError::RevisionConflict);
+        }
         let previous = git_output(
             &self.repo,
             &self.git_program,
@@ -740,7 +738,7 @@ impl MemoryRepo {
         ensure_pending_root(&self.pending)?;
         let path = self.pending.join(format!("{proposal_id}.json"));
         if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-            return Err(MemoryError::InvalidPath(
+            return Err(MemoryError::Unavailable(
                 "proposal file is a symlink".into(),
             ));
         }
@@ -1235,6 +1233,8 @@ fn git_command(repo: &Path, git_program: &Path, args: &[&str]) -> Command {
     cmd.arg("-C")
         .arg(repo)
         .args([
+            // Page paths are literal names, never patterns (a name may hold `[` and `]`).
+            "--literal-pathspecs",
             "-c",
             "core.autocrlf=false",
             "-c",
@@ -1295,6 +1295,17 @@ pub fn validate_path(path: &str) -> Result<String, MemoryError> {
         return Err(fail());
     }
     Ok(path.into())
+}
+/// The revision of the page file, or [`REVISION_ABSENT`] when there is none.
+fn page_revision(full: &Path, path: &str) -> Result<String, MemoryError> {
+    match fs::symlink_metadata(full) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(REVISION_ABSENT.into()),
+        Err(error) => Err(error.into()),
+        Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
+            Err(MemoryError::InvalidPath(path.into()))
+        }
+        Ok(_) => Ok(revision_for(&fs::read(full)?)),
+    }
 }
 fn is_reserved_device(component: &str) -> bool {
     let stem = component
@@ -1413,13 +1424,13 @@ fn atomic_write_page(repo: &Path, path: &str, bytes: &[u8]) -> Result<(), Memory
 }
 fn ensure_repo_root(repo: &Path) -> Result<(), MemoryError> {
     if fs::symlink_metadata(repo)?.file_type().is_symlink() {
-        return Err(MemoryError::InvalidPath("memory root is a symlink".into()));
+        return Err(MemoryError::Unavailable("memory root is a symlink".into()));
     }
     Ok(())
 }
 fn ensure_pending_root(pending: &Path) -> Result<(), MemoryError> {
     if fs::symlink_metadata(pending)?.file_type().is_symlink() {
-        return Err(MemoryError::InvalidPath(
+        return Err(MemoryError::Unavailable(
             "memory-pending is a symlink".into(),
         ));
     }
@@ -1491,6 +1502,85 @@ fn init_index_conn(conn: &Connection) -> Result<(), MemoryError> {
          CREATE TABLE IF NOT EXISTS page_meta(path TEXT PRIMARY KEY, changed_at INTEGER NOT NULL, author_name TEXT NOT NULL, author_id TEXT NOT NULL);",
     )?;
     Ok(())
+}
+
+/// 192 bits from the process's randomly keyed hasher: a page cannot know the markers in advance.
+fn random_nonce() -> String {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    let mut out = String::with_capacity(48);
+    for _ in 0..3 {
+        let _ = write!(out, "{:016x}", RandomState::new().build_hasher().finish());
+    }
+    out
+}
+
+/// One search pass with the given markers. `None` means a page's text contains a marker, so the
+/// pass cannot tell the page's text from a match. Empty markers return plain text (never `None`).
+fn run_search(
+    conn: &Connection,
+    tokens: &str,
+    limit: usize,
+    open: &str,
+    close: &str,
+) -> Result<Option<Vec<SearchHit>>, MemoryError> {
+    let mut stmt = conn.prepare(
+        "SELECT path, title, snippet(pages, 2, ?3, ?4, '…', 12), bm25(pages), \
+         instr(body, ?3) + instr(body, ?4) \
+         FROM pages WHERE pages MATCH ?1 ORDER BY bm25(pages), path LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(params![tokens, limit as i64, open, close], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, f64>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })?;
+    let mut hits = Vec::new();
+    for row in rows {
+        let (path, title, raw_snippet, score, marker_hit) = row?;
+        let snippet = if open.is_empty() {
+            vec![SnippetPart {
+                text: raw_snippet,
+                matched: false,
+            }]
+        } else if marker_hit > 0 {
+            return Ok(None);
+        } else {
+            parse_snippet_parts(&raw_snippet, open, close)
+        };
+        hits.push(SearchHit {
+            path,
+            title,
+            snippet: cap_snippet(snippet),
+            score,
+        });
+    }
+    Ok(Some(hits))
+}
+
+/// Bounds a snippet: each piece and the whole are cut on character boundaries.
+fn cap_snippet(parts: Vec<SnippetPart>) -> Vec<SnippetPart> {
+    let mut left = MAX_SNIPPET_CHARS;
+    let mut out = Vec::new();
+    for mut part in parts {
+        let take = part
+            .text
+            .chars()
+            .count()
+            .min(MAX_SNIPPET_PIECE_CHARS)
+            .min(left);
+        if take == 0 {
+            break;
+        }
+        if let Some((cut, _)) = part.text.char_indices().nth(take) {
+            part.text.truncate(cut);
+        }
+        left -= take;
+        out.push(part);
+    }
+    out
 }
 
 fn parse_snippet_parts(raw: &str, open: &str, close: &str) -> Vec<SnippetPart> {

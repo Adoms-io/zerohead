@@ -568,6 +568,21 @@ fn memory_err(repo: &zerohead_memory::MemoryRepo) -> impl FnOnce(MemoryError) ->
     move |error| Failure(map_memory_error(error, Some(repo.repo_path())))
 }
 
+/// Records an owner action in the activity log. The memory change has already happened by now,
+/// so a log failure is logged on the server and never turned into a failed answer.
+fn log_memory_activity(
+    db: &zerohead_store::CompanyDb,
+    actor: &Actor,
+    action: &str,
+    entity_type: &str,
+    entity_id: &str,
+    details: serde_json::Value,
+) {
+    if let Err(error) = db.add_activity(actor, action, entity_type, entity_id, details) {
+        tracing::error!(%error, action, "memory change succeeded but the activity log write failed");
+    }
+}
+
 fn memory_message(requested: Option<&str>, fallback: String) -> String {
     match requested {
         Some(message) if !message.trim().is_empty() => message.trim().to_owned(),
@@ -607,13 +622,14 @@ fn memory_write(state: &AppState, p: MemoryWriteParams) -> Outcome<MemoryWriteRe
         .map_err(memory_err(&repo))?;
     let change = to_core_change(written.change);
     if change.changed {
-        db.add_activity(
+        log_memory_activity(
+            &db,
             &Actor::User,
             "memory.written",
             "memory",
             &p.path,
             json!({"change_id": change.id}),
-        )?;
+        );
         state.engine.publish(
             &p.company_id,
             Event::MemoryChanged {
@@ -641,13 +657,14 @@ fn memory_delete(state: &AppState, p: MemoryDeleteParams) -> Outcome<MemoryChang
         .map_err(memory_err(&repo))?,
     );
     if change.changed {
-        db.add_activity(
+        log_memory_activity(
+            &db,
             &Actor::User,
             "memory.deleted",
             "memory",
             &p.path,
             json!({"change_id": change.id}),
-        )?;
+        );
         state.engine.publish(
             &p.company_id,
             Event::MemoryChanged {
@@ -710,13 +727,14 @@ fn memory_undo(state: &AppState, p: MemoryUndoParams) -> Outcome<MemoryChangeRes
             .map_err(memory_err(&repo))?,
     );
     if change.changed {
-        db.add_activity(
+        log_memory_activity(
+            &db,
             &Actor::User,
             "memory.undone",
             "memory",
             &p.change_id,
             json!({"change_id": change.id}),
-        )?;
+        );
         state.engine.publish(
             &p.company_id,
             Event::MemoryChanged {
@@ -746,13 +764,14 @@ fn memory_approve(state: &AppState, p: MemoryApproveParams) -> Outcome<MemoryCha
             .map_err(memory_err(&repo))?,
     );
     if change.changed {
-        db.add_activity(
+        log_memory_activity(
+            &db,
             &Actor::User,
             "memory.proposal_approved",
             "memory",
             &p.proposal_id,
             json!({"change_id": change.id}),
-        )?;
+        );
         state.engine.publish(
             &p.company_id,
             Event::MemoryChanged {
@@ -776,13 +795,14 @@ fn memory_reject(state: &AppState, p: MemoryRejectParams) -> Outcome<Empty> {
     let reason = p.reason.as_deref().unwrap_or("");
     repo.reject(&p.proposal_id, &author_for_user(), reason)
         .map_err(memory_err(&repo))?;
-    db.add_activity(
+    log_memory_activity(
+        &db,
         &Actor::User,
         "memory.proposal_rejected",
         "memory",
         &p.proposal_id,
         json!({"reason": reason}),
-    )?;
+    );
     state.engine.publish(
         &p.company_id,
         Event::MemoryProposalResolved {
@@ -892,5 +912,17 @@ mod tests {
         assert_eq!(io_err.code, zerohead_core::ErrorCode::Internal);
         assert_eq!(io_err.message, "company memory is unavailable right now");
         assert!(io_logged.as_deref().unwrap().contains("/var/lib/zerohead"));
+    }
+
+    #[test]
+    fn a_broken_memory_store_is_unavailable_and_logged_not_invalid_input() {
+        let mut logged = None;
+        let error = map_memory_error_with(
+            MemoryError::Unavailable("memory root is a symlink".into()),
+            |detail| logged = Some(detail.to_string()),
+        );
+        assert_eq!(error.code, zerohead_core::ErrorCode::Internal);
+        assert_eq!(error.message, "company memory is unavailable right now");
+        assert!(logged.unwrap().contains("memory root is a symlink"));
     }
 }

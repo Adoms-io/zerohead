@@ -688,8 +688,8 @@ fn important_list_and_reindex_reject_symlinked_memory_root_without_changing_inde
         return;
     }
 
-    assert!(matches!(r.list(None), Err(MemoryError::InvalidPath(_))));
-    assert!(matches!(r.reindex(), Err(MemoryError::InvalidPath(_))));
+    assert!(matches!(r.list(None), Err(MemoryError::Unavailable(_))));
+    assert!(matches!(r.reindex(), Err(MemoryError::Unavailable(_))));
     assert_eq!(r.search("sentinel", 5).unwrap().len(), 1);
     assert!(r.search("LeakedTitle", 5).unwrap().is_empty());
 }
@@ -967,6 +967,9 @@ fn base_revision_guards_writes_and_deletes() {
 #[test]
 fn racing_writers_with_same_base_have_exactly_one_winner() {
     use std::sync::{Arc, Barrier};
+    // Several writers per round, so a lock that is missing or released between the revision
+    // check and the write lets two of them through almost every time.
+    const WRITERS: usize = 6;
 
     let (_d, r) = setup();
     let repo = Arc::new(r);
@@ -981,48 +984,38 @@ fn racing_writers_with_same_base_have_exactly_one_winner() {
         .unwrap()
         .revision;
 
-    for round in 1..=20 {
-        let barrier = Arc::new(Barrier::new(2));
-        let r1 = Arc::clone(&repo);
-        let r2 = Arc::clone(&repo);
-        let b1 = Arc::clone(&barrier);
-        let b2 = Arc::clone(&barrier);
-        let base1 = rev.clone();
-        let base2 = rev.clone();
-
-        let t1 = std::thread::spawn(move || {
-            b1.wait();
-            r1.write_checked(
-                "knowledge/race.md",
-                &format!("# Race\nwriter-1 round {round}"),
-                &owner(),
-                &format!("w1-{round}"),
-                Some(&base1),
-            )
-        });
-        let t2 = std::thread::spawn(move || {
-            b2.wait();
-            r2.write_checked(
-                "knowledge/race.md",
-                &format!("# Race\nwriter-2 round {round}"),
-                &ada(),
-                &format!("w2-{round}"),
-                Some(&base2),
-            )
-        });
-
-        let res1 = t1.join().unwrap();
-        let res2 = t2.join().unwrap();
-        match (res1, res2) {
-            (Ok(win), Err(MemoryError::RevisionConflict))
-            | (Err(MemoryError::RevisionConflict), Ok(win)) => {
-                rev = win.revision;
-                assert_eq!(repo.read("knowledge/race.md").unwrap().revision, rev);
-            }
-            (a, b) => panic!(
-                "round {round}: expected exactly one winner and one conflict, got ({a:?}, {b:?})"
-            ),
-        }
+    for round in 1..=30 {
+        let barrier = Arc::new(Barrier::new(WRITERS));
+        let threads: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let repo = Arc::clone(&repo);
+                let barrier = Arc::clone(&barrier);
+                let base = rev.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    repo.write_checked(
+                        "knowledge/race.md",
+                        &format!("# Race\nwriter-{writer} round {round}"),
+                        &owner(),
+                        &format!("w{writer}-{round}"),
+                        Some(&base),
+                    )
+                })
+            })
+            .collect();
+        let results: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        let winners: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        let conflicts = results
+            .iter()
+            .filter(|r| matches!(r, Err(MemoryError::RevisionConflict)))
+            .count();
+        assert!(
+            winners.len() == 1 && conflicts == WRITERS - 1,
+            "round {round}: expected one winner and {} conflicts, got {results:?}",
+            WRITERS - 1
+        );
+        rev = winners[0].revision.clone();
+        assert_eq!(repo.read("knowledge/race.md").unwrap().revision, rev);
     }
 }
 
@@ -1239,4 +1232,227 @@ fn search_snippets_return_structured_parts_without_bracket_corruption() {
         Some(("omega", true))
     );
     assert!(parts.iter().all(|p| !p.text.is_empty()));
+}
+
+fn snippet_text(hit: &zerohead_memory::SearchHit) -> String {
+    hit.snippet.iter().map(|p| p.text.as_str()).collect()
+}
+
+#[test]
+fn a_page_full_of_old_style_markers_cannot_slow_search_down() {
+    let (_d, r) = setup();
+    // The markers the search used before it picked them at random: numbers 1 to 15,000.
+    let mut body = String::from("# Trap\nzebra ");
+    for n in 1..=15_000 {
+        body.push_str(&format!("\u{1e}ZH_M_S_{n}\u{1f}"));
+    }
+    r.write("knowledge/trap.md", &body, &ada(), "trap").unwrap();
+    let started = std::time::Instant::now();
+    let hits = r.search("zebra", 5).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "search took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(hits.len(), 1);
+    let matched: Vec<&str> = hits[0]
+        .snippet
+        .iter()
+        .filter(|p| p.matched)
+        .map(|p| p.text.as_str())
+        .collect();
+    assert_eq!(matched, vec!["zebra"]);
+}
+
+#[test]
+fn search_gives_up_marking_after_three_collisions_and_returns_unmarked_text() {
+    let (_d, r) = setup();
+    r.write(
+        "knowledge/collide.md",
+        "# Collide\nzebra \u{1e}ZH_M_S_fixed\u{1f} and \u{1e}ZH_M_E_fixed\u{1f} end",
+        &ada(),
+        "collide",
+    )
+    .unwrap();
+    let mut calls = 0;
+    let hits = r
+        .search_with_marker_source_for_test("zebra", 5, &mut || {
+            calls += 1;
+            "fixed".to_owned()
+        })
+        .unwrap();
+    assert_eq!(calls, 3, "exactly three attempts, then stop");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].snippet.len(), 1);
+    assert!(!hits[0].snippet[0].matched);
+    assert!(hits[0].snippet[0].text.contains("zebra"));
+}
+
+#[test]
+fn search_snippet_pieces_and_total_are_bounded() {
+    let (_d, r) = setup();
+    let pad1 = "é".repeat(3_000);
+    let pad2 = "ü".repeat(3_000);
+    r.write(
+        "knowledge/huge.md",
+        &format!("{pad1} needle {pad2}"),
+        &ada(),
+        "huge",
+    )
+    .unwrap();
+    let hits = r.search("needle", 5).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(
+        hits[0]
+            .snippet
+            .iter()
+            .all(|p| p.text.chars().count() <= 2_000)
+    );
+    assert_eq!(snippet_text(&hits[0]).chars().count(), 4_000);
+    assert!(
+        hits[0]
+            .snippet
+            .iter()
+            .any(|p| p.matched && p.text == "needle")
+    );
+
+    r.write(
+        "knowledge/oneword.md",
+        &"x".repeat(200_000),
+        &ada(),
+        "oneword",
+    )
+    .unwrap();
+    let hits = r.search(&"x".repeat(200_000), 5).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(snippet_text(&hits[0]).chars().count(), 2_000);
+}
+
+#[test]
+fn change_feed_page_filter_is_a_literal_path_not_a_pattern() {
+    let (_d, r) = setup();
+    r.write("decisions/a.md", "# A", &owner(), "a").unwrap();
+    r.write("decisions/b.md", "# B", &owner(), "b").unwrap();
+    let both = r
+        .write("decisions/[ab].md", "# Both", &owner(), "both")
+        .unwrap();
+    let changes = r
+        .changes_for_path(10, None, Some("decisions/[ab].md"))
+        .unwrap();
+    assert_eq!(
+        changes.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        vec![both.id.as_str()]
+    );
+    assert_eq!(changes[0].message, "both");
+}
+
+fn approver() -> Author {
+    Author {
+        name: "Owner".into(),
+        id: "user".into(),
+    }
+}
+
+#[test]
+fn approving_a_proposal_for_a_page_that_changed_is_a_conflict_and_changes_nothing() {
+    let (_d, r) = setup();
+    // The page existed when the proposal was made.
+    r.write("knowledge/p.md", "# P\nv1", &owner(), "v1")
+        .unwrap();
+    let stale = r
+        .propose("knowledge/p.md", "# P\nfrom agent", &ada(), "agent edit")
+        .unwrap();
+    r.write("knowledge/p.md", "# P\nowner v2", &owner(), "v2")
+        .unwrap();
+    let before = r.changes(50, None).unwrap().len();
+    assert!(matches!(
+        r.approve(&stale.id, &approver()),
+        Err(MemoryError::RevisionConflict)
+    ));
+    assert_eq!(r.read("knowledge/p.md").unwrap().content, "# P\nowner v2");
+    assert_eq!(r.changes(50, None).unwrap().len(), before);
+    assert_eq!(r.proposals().unwrap().len(), 1, "stays until rejected");
+    r.reject(&stale.id, &approver(), "stale").unwrap();
+    // The agent proposes again, against the new version; that one can be approved.
+    let fresh = r
+        .propose("knowledge/p.md", "# P\nagent again", &ada(), "again")
+        .unwrap();
+    r.approve(&fresh.id, &approver()).unwrap();
+    assert_eq!(
+        r.read("knowledge/p.md").unwrap().content,
+        "# P\nagent again"
+    );
+
+    // The page did not exist when the proposal was made, then the owner created it.
+    let absent = r
+        .propose("knowledge/q.md", "# Q\nproposal", &ada(), "new page")
+        .unwrap();
+    r.write_checked(
+        "knowledge/q.md",
+        "# Q\nowner",
+        &owner(),
+        "owner creates",
+        Some(zerohead_memory::REVISION_ABSENT),
+    )
+    .unwrap();
+    assert!(matches!(
+        r.approve(&absent.id, &approver()),
+        Err(MemoryError::RevisionConflict)
+    ));
+    assert_eq!(r.read("knowledge/q.md").unwrap().content, "# Q\nowner");
+
+    // An edit made outside zerohead counts too.
+    let outside = r
+        .propose("knowledge/p.md", "# P\nagent third", &ada(), "third")
+        .unwrap();
+    fs::write(
+        _d.path().join("memory/knowledge/p.md"),
+        "# P\nedited by hand",
+    )
+    .unwrap();
+    assert!(matches!(
+        r.approve(&outside.id, &approver()),
+        Err(MemoryError::RevisionConflict)
+    ));
+}
+
+#[test]
+fn a_proposal_saved_without_a_base_revision_still_approves() {
+    let (d, r) = setup();
+    let p = r
+        .propose("knowledge/old.md", "# Old", &ada(), "old format")
+        .unwrap();
+    let file = d.path().join(format!("memory-pending/{}.json", p.id));
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    json.as_object_mut().unwrap().remove("base_revision");
+    fs::write(&file, serde_json::to_vec(&json).unwrap()).unwrap();
+    r.approve(&p.id, &approver()).unwrap();
+    assert_eq!(r.read("knowledge/old.md").unwrap().content, "# Old");
+}
+
+#[test]
+fn a_broken_memory_directory_is_unavailable_not_bad_input() {
+    let dir = tempdir().unwrap();
+    drop(MemoryRepo::open(dir.path()).unwrap());
+    let git_dir = dir.path().join("memory/.git");
+    fs::remove_dir_all(&git_dir).unwrap();
+    fs::write(&git_dir, "gitdir: elsewhere").unwrap();
+    assert!(matches!(
+        MemoryRepo::open(dir.path()),
+        Err(MemoryError::Unavailable(_))
+    ));
+
+    #[cfg(unix)]
+    {
+        let dir = tempdir().unwrap();
+        drop(MemoryRepo::open(dir.path()).unwrap());
+        let pending = dir.path().join("memory-pending");
+        fs::remove_dir_all(&pending).unwrap();
+        fs::create_dir(dir.path().join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &pending).unwrap();
+        assert!(matches!(
+            MemoryRepo::open(dir.path()),
+            Err(MemoryError::Unavailable(_))
+        ));
+    }
 }

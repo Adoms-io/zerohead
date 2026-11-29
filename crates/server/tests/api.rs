@@ -2210,3 +2210,185 @@ async fn ws_memory_revisions_metadata_path_filter_snippets_and_proposal_resolved
 
     server.stop().await;
 }
+
+fn agent_author() -> zerohead_memory::Author {
+    zerohead_memory::Author {
+        name: "Intern".into(),
+        id: "agent:intern-1".into(),
+    }
+}
+
+#[tokio::test]
+async fn memory_actions_that_happened_are_not_reported_failed_when_the_activity_log_breaks() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+    let id = zerohead_core::CompanyId::from(company_id.as_str());
+    let repo = server.server.engine().memory(&id).unwrap();
+
+    // Only the activity log breaks: its table is gone from under the open connection.
+    rusqlite::Connection::open(
+        server
+            .server
+            .store()
+            .company_dir(&id)
+            .join("company.sqlite"),
+    )
+    .unwrap()
+    .execute_batch("DROP TABLE activity")
+    .unwrap();
+
+    // write
+    let written = client
+        .ok(
+            "memory.write",
+            json!({"company_id": company_id, "path": "knowledge/a.md", "content": "# A\n1"}),
+        )
+        .await;
+    client.event_named("memory.changed").await;
+    let write_change = written["change"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(repo.read("knowledge/a.md").unwrap().content, "# A\n1");
+
+    // undo
+    client
+        .ok(
+            "memory.undo",
+            json!({"company_id": company_id, "change_id": write_change}),
+        )
+        .await;
+    client.event_named("memory.changed").await;
+    assert!(repo.read("knowledge/a.md").is_err());
+
+    // delete
+    repo.write("knowledge/b.md", "# B", &agent_author(), "b")
+        .unwrap();
+    client
+        .ok(
+            "memory.delete",
+            json!({"company_id": company_id, "path": "knowledge/b.md"}),
+        )
+        .await;
+    client.event_named("memory.changed").await;
+    assert!(repo.read("knowledge/b.md").is_err());
+
+    // approve and reject
+    let approve = repo
+        .propose("skills/p.md", "# P", &agent_author(), "p")
+        .unwrap();
+    let reject = repo
+        .propose("skills/r.md", "# R", &agent_author(), "r")
+        .unwrap();
+    client
+        .ok(
+            "memory.approve",
+            json!({"company_id": company_id, "proposal_id": approve.id}),
+        )
+        .await;
+    assert_eq!(
+        client.event_named("memory.proposal_resolved").await["data"]["resolution"],
+        "approved"
+    );
+    client
+        .ok(
+            "memory.reject",
+            json!({"company_id": company_id, "proposal_id": reject.id}),
+        )
+        .await;
+    assert_eq!(
+        client.event_named("memory.proposal_resolved").await["data"]["resolution"],
+        "rejected"
+    );
+    assert_eq!(repo.read("skills/p.md").unwrap().content, "# P");
+    assert!(repo.proposals().unwrap().is_empty());
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn proposal_resolved_is_not_delivered_to_a_client_of_another_company() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+    let mut other = server.client().await;
+    let other_company = other.ok("companies.create", json!({"name": "Other"})).await;
+    let other_id = other_company["company"]["id"].as_str().unwrap().to_owned();
+    other
+        .ok("events.subscribe", json!({"company_id": other_id}))
+        .await;
+    other.event_named("company.created").await;
+    let mut same = server.client().await;
+    same.ok("events.subscribe", json!({"company_id": company_id}))
+        .await;
+
+    let repo = server
+        .server
+        .engine()
+        .memory(&zerohead_core::CompanyId::from(company_id.as_str()))
+        .unwrap();
+    let approve = repo
+        .propose("skills/a.md", "# A", &agent_author(), "a")
+        .unwrap();
+    let reject = repo
+        .propose("skills/b.md", "# B", &agent_author(), "b")
+        .unwrap();
+    client
+        .ok(
+            "memory.approve",
+            json!({"company_id": company_id, "proposal_id": approve.id}),
+        )
+        .await;
+    client
+        .ok(
+            "memory.reject",
+            json!({"company_id": company_id, "proposal_id": reject.id}),
+        )
+        .await;
+
+    // The same company's second client sees both; the other company's client sees nothing.
+    same.event_named("memory.proposal_resolved").await;
+    same.event_named("memory.proposal_resolved").await;
+    assert!(other.no_event_within(Duration::from_millis(500)).await);
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn approving_a_stale_proposal_over_ws_is_a_conflict_and_the_proposal_stays() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+    let repo = server
+        .server
+        .engine()
+        .memory(&zerohead_core::CompanyId::from(company_id.as_str()))
+        .unwrap();
+    client
+        .ok(
+            "memory.write",
+            json!({"company_id": company_id, "path": "knowledge/s.md", "content": "# S\nv1"}),
+        )
+        .await;
+    let stale = repo
+        .propose("knowledge/s.md", "# S\nagent", &agent_author(), "agent")
+        .unwrap();
+    client
+        .ok(
+            "memory.write",
+            json!({"company_id": company_id, "path": "knowledge/s.md", "content": "# S\nowner"}),
+        )
+        .await;
+    assert_eq!(
+        client
+            .fails(
+                "memory.approve",
+                json!({"company_id": company_id, "proposal_id": stale.id}),
+            )
+            .await,
+        "conflict"
+    );
+    assert_eq!(repo.read("knowledge/s.md").unwrap().content, "# S\nowner");
+    let listed = client
+        .ok("memory.proposals", json!({"company_id": company_id}))
+        .await["proposals"]
+        .clone();
+    assert_eq!(names(&listed, "id"), [stale.id.as_str()]);
+
+    server.stop().await;
+}
