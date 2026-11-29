@@ -561,6 +561,9 @@ async fn the_mcp_config_file_is_private_and_removed_however_the_run_ends() {
                     !process_cmdline(pid).contains(SENTINEL),
                     "{kind:?} cmdline still has the token"
                 );
+                // Only Linux exposes another process's command line to read back.
+                #[cfg(not(target_os = "linux"))]
+                let _ = pid;
             }
             if kind == AdapterKind::ClaudeCode {
                 assert_eq!(info["token_in_file"], json!(true), "{ending} {info}");
