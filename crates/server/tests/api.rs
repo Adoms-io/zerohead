@@ -534,7 +534,14 @@ async fn every_method_in_the_design_is_implemented() {
             client.ok(method, json!({"token": token})).await;
             continue;
         }
-        let expects_success = matches!(method, "devices.list" | "companies.list");
+        let expects_success = matches!(
+            method,
+            "devices.list"
+                | "companies.list"
+                | "usage.windows"
+                | "push.public_key"
+                | "push.unsubscribe"
+        );
         match client.call(method, json!({})).await {
             Ok(_) => assert!(
                 expects_success,
@@ -557,7 +564,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 39);
+    assert_eq!(METHODS.len(), 51);
     server.stop().await;
 }
 

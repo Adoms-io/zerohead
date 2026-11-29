@@ -137,7 +137,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 9] = [
+const TOOLS: [Tool; 10] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -196,6 +196,14 @@ const TOOLS: [Tool; 9] = [
         properties: r#"{"path": {"type": "string"}, "content": {"type": "string"}, "message": {"type": "string"}}"#,
         required: &["path", "content", "message"],
     },
+    Tool {
+        name: "approval_request",
+        description: "Ask the owner to approve something, then stop and wait. When you are \
+                      working on a task, that task is blocked until they decide. Pass your own \
+                      task as task_id, or leave it out.",
+        properties: r#"{"title": {"type": "string"}, "details": {"type": "string"}, "kind": {"type": "string"}, "task_id": {"type": "string"}}"#,
+        required: &["title", "details"],
+    },
 ];
 
 fn tool_list() -> Vec<Value> {
@@ -246,6 +254,7 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "memory_list" => parse(arguments).and_then(|args| caller.memory_list(args)),
         "memory_read" => parse(arguments).and_then(|args| caller.memory_read(args)),
         "memory_write" => parse(arguments).and_then(|args| caller.memory_write(args)),
+        "approval_request" => parse(arguments).and_then(|args| caller.approval_request(args)),
         _ => Err(format!("unknown tool `{name}`")),
     };
 
@@ -261,8 +270,11 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "error": outcome.as_ref().err(),
     });
     let actor = Actor::Agent(context.agent_id.clone());
-    let committed_with_mutation =
-        outcome.is_ok() && matches!(name, "task_comment" | "task_set_status" | "task_create");
+    let committed_with_mutation = outcome.is_ok()
+        && matches!(
+            name,
+            "task_comment" | "task_set_status" | "task_create" | "approval_request"
+        );
     if !committed_with_mutation
         && let Err(error) = db.add_activity(
             &actor,
@@ -341,6 +353,14 @@ struct MemoryWrite {
     message: String,
 }
 
+#[derive(Deserialize)]
+struct ApprovalRequestArgs {
+    title: String,
+    details: String,
+    kind: Option<String>,
+    task_id: Option<TaskId>,
+}
+
 /// The agent behind a tool call.
 struct Caller<'a> {
     state: &'a AppState,
@@ -351,6 +371,32 @@ struct Caller<'a> {
 impl Caller<'_> {
     fn actor(&self) -> Actor {
         Actor::Agent(self.context.agent_id.clone())
+    }
+
+    /// Asks the owner to decide, and tells this run to stop. The activity row is written
+    /// with the approval, in the same transaction.
+    fn approval_request(&self, args: ApprovalRequestArgs) -> ToolOutcome {
+        if let Some(task_id) = &args.task_id
+            && self.context.task_id.as_ref() != Some(task_id)
+        {
+            return Err("you can only ask for approval on the task this run is about".into());
+        }
+        let approval = self
+            .state
+            .engine
+            .request_approval(
+                &self.context.company_id,
+                zerohead_engine::ApprovalAsk {
+                    agent_id: self.context.agent_id.clone(),
+                    run_id: self.context.run_id.clone(),
+                    task_id: self.context.task_id.clone(),
+                    title: args.title,
+                    details: args.details,
+                    kind: args.kind,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(zerohead_engine::Engine::approval_wait_message(&approval))
     }
 
     /// The caller and every agent below it in the tree.
@@ -677,6 +723,7 @@ mod tests {
                 "memory_list",
                 "memory_read",
                 "memory_write",
+                "approval_request",
             ]
         );
         for tool in &tools {

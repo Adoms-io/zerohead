@@ -215,6 +215,16 @@ pub struct Agent {
     pub heartbeat_interval_s: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limited_until: Option<i64>,
+    /// Set when a monthly budget says this agent must not start another run. Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional = nullable, type = "boolean")]
+    pub budget_blocked: bool,
+    /// While `now` is before this instant, the agent's subscription usage window is full.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_limited_until: Option<i64>,
+    /// Why the agent is not starting runs, when `budget_blocked` or `usage_limited_until` says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_reason: Option<String>,
     pub instructions: String,
     pub created_at: i64,
     pub updated_at: i64,

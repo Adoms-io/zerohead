@@ -96,6 +96,7 @@ fn main() -> Result<()> {
                     run_timeout: Duration::from_secs(run_timeout_s.max(1)),
                     ..EngineConfig::default()
                 },
+                push: None,
             };
             tokio::runtime::Runtime::new()?.block_on(serve(config))
         }

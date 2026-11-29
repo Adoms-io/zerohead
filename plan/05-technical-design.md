@@ -38,7 +38,7 @@ Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `r
 | Async | tokio. SQLite calls are synchronous `rusqlite` run on blocking threads. |
 | Unsafe | Denied for the whole workspace, including `runner::platform`. |
 | Paths | Never built by string concatenation. Use `Path`/`PathBuf`. |
-| Dependencies | Permissive licences only (MIT, Apache-2.0, BSD, ISC, Zlib). |
+| Dependencies | Permissive licences only (MIT, Apache-2.0, BSD, ISC, Zlib). One other is accepted: `webpki-roots` (CDLA-Permissive-2.0, the Mozilla CA list), which the Web Push sender's TLS uses through `ureq`. |
 | Naming | The product is `zerohead`. No Paperclip names anywhere. |
 | TypeScript types | Generated from `core` with `ts-rs` into `web/src/api/generated/` by `cargo test -p zerohead-core`, and committed. `i64` and `u64` become `number`. CI fails if they are stale. `.cargo/config.toml` holds the settings. |
 | Secrets | Device tokens and pairing codes are made in `store` and stored only as SHA-256 hashes. A run's tool token lives in memory only. |
@@ -49,7 +49,7 @@ Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `r
 - Unit tests sit next to the code; integration tests in `crates/<name>/tests/`.
 - The end-to-end gate is `crates/server/tests/e2e.rs`: start the server on a random port with a temp data directory, pair a device, create a company, an agent and a task, let a heartbeat run the fake agent, read the streamed run log, and see the task finish. Every layer of the stack must keep it green.
 - Tests use `zerohead-fake-agent` and stay on this machine. A test in any crate gets the binary's path from `zerohead_fake_agent::binary_path()`, which asks cargo to build it and reads the path from cargo's own output, so `cargo test -p <one crate>` works alone. Cargo only tells a package's own tests where its binaries are, hence the library. `crates/server/tests/real_agents.rs` is the exception: ignored unless `ZEROHEAD_REAL_AGENTS=1`, never part of CI, and run only when the owner asks, because each run spends the subscription.
-- `ZEROHEAD_FAKE_SCENARIO` picks what the fake agent does: `text_only`, `complete_task`, `write_memory`, `fail`, `hang`, `no_turn`, `leak`, `leak_fail`, `flood`, `partial` or `invalid_utf8`. `hang_leaf` is the child `hang` starts.
+- `ZEROHEAD_FAKE_SCENARIO` picks what the fake agent does: `text_only`, `complete_task`, `write_memory`, `spend` (a priced `Usage`, the price in dollars from `ZEROHEAD_FAKE_COST_USD`, default `1.00`), `ask_approval` (calls `approval_request` for its task), `fail`, `hang`, `no_turn`, `leak`, `leak_fail`, `flood`, `partial` or `invalid_utf8`. `hang_leaf` is the child `hang` starts.
 - No test or dev script may leave a server or agent process running.
 
 ### Configuration
@@ -96,7 +96,7 @@ event      {"event":"task.updated","company_id":"…","seq":42,"data":{…}}
 - The first request must be `auth.login {token}` within 10 seconds. Anything else first fails with `unauthenticated`. A second `auth.login` on the same connection is `invalid`. At most 64 unauthenticated sockets are open at once.
 - Methods are `noun.verb`. Each has a params struct and a result struct in `core::rpc`. The generated `Methods` type maps every method name to its params and result, so the web app can type its client from the name.
 - Events arrive after `events.subscribe {company_id}`. `seq` increases by one per event on a connection. `company.created` and `company.updated` go to every logged-in connection, because nobody can be subscribed to a company that does not exist yet.
-- `data` is an object named after what changed: `{company}`, `{project}`, `{agent}`, `{task}`, `{comment}`, `{run}`, `{change}`, `{proposal}`, `{proposal_id, resolution}` for `memory.proposal_resolved`, and for `run.event` `{run_id, entry}` where `entry` is one line of the run's log (`{seq, at, event}`).
+- `data` is an object named after what changed: `{company}`, `{project}`, `{agent}`, `{task}`, `{comment}`, `{run}`, `{change}`, `{proposal}`, `{proposal_id, resolution}` for `memory.proposal_resolved`, `{incident}` for `budget.incident`, `{adapter, label, used_pct, resets_at}` for `usage.limited`, `{adapter}` for `usage.cleared`, `{approval}` for `approval.requested` and `approval.decided`, and for `run.event` `{run_id, entry}` where `entry` is one line of the run's log (`{seq, at, event}`).
 - A connection that falls too far behind to receive every event is closed, so the client reconnects and reloads.
 - Error codes: `unauthenticated`, `forbidden`, `not_found`, `invalid`, `conflict`, `budget_exceeded`, `internal`.
 - Lists that take `limit` return the newest 50 by default and at most 500.
@@ -135,8 +135,21 @@ The web app is served from `ZEROHEAD_WEB_DIR` when that folder has an `index.htm
 | Runs | `runs.list`, `runs.get`, `runs.log`, `runs.cancel` |
 | Activity | `activity.list` |
 | Memory | `memory.list`, `memory.read`, `memory.write`, `memory.delete`, `memory.search`, `memory.changes`, `memory.change_diff`, `memory.undo`, `memory.proposals`, `memory.approve`, `memory.reject` |
+| Costs and budgets | `costs.summary`, `budgets.list`, `budgets.set`, `budgets.delete` |
+| Usage | `usage.windows` |
+| Approvals | `approvals.list`, `approvals.get`, `approvals.decide` |
+| Push | `push.public_key`, `push.subscribe`, `push.unsubscribe`, `push.test` |
 
-Events: `company.created`, `company.updated`, `project.created`, `project.updated`, `agent.created`, `agent.updated`, `task.created`, `task.updated`, `comment.created`, `run.started`, `run.event`, `run.finished`, `memory.changed`, `memory.proposal_created`, `memory.proposal_resolved`.
+Governance methods (section 7 has the rules):
+
+- `costs.summary {company_id, from?, to?, group_by?}`: `from` is inclusive and `to` exclusive (Unix ms; the current UTC month by default), `group_by` is `agent` (default) or `day` (UTC). Each row is `{agent_id | day, cost_e7, unpriced_input_tokens, unpriced_output_tokens}`: `cost_e7` adds only priced usage and the unpriced tokens are never turned into a price. `from` must be before `to`.
+- `budgets.set {company_id, scope, agent_id?, limit_e7, warn_percent?, hard_stop?, reservation_e7?}` replaces the one budget of that scope (a company has one, each agent has one). `scope` is `company` (no `agent_id`) or `agent`. Defaults: warn at 80, hard stop on, reservation $0.50 (`5000000`). `warn_percent` is 1 to 100, the limit and the reservation are not negative. `budgets.delete {company_id, budget_id}`. Both unblock agents that the old budget held.
+- `usage.windows` (no params) lists the latest observation of each subscription window for the whole install: `{adapter, label, used_pct, resets_at, observed_at}`.
+- `approvals.list {company_id, status?, limit?}` (newest first), `approvals.get {company_id, approval_id}`, `approvals.decide {company_id, approval_id, decision, reason?}` with `decision` `approved` or `rejected`. Deciding an approval that is already decided is `conflict`.
+- `push.public_key` returns the VAPID public key (`applicationServerKey`, base64url). `push.subscribe {subscription: {endpoint, keys: {p256dh, auth}}}` belongs to the calling device and replaces a subscription with the same endpoint; the endpoint must be an `https` URL and the keys must be valid, or it is `invalid`. `push.unsubscribe {endpoint?}` drops that endpoint, or every subscription of the calling device. `push.test` sends a test message to the calling device's subscriptions and is `invalid` when it has none.
+- `agents.run_now` on an agent held by a budget is `budget_exceeded`.
+
+Events: `company.created`, `company.updated`, `project.created`, `project.updated`, `agent.created`, `agent.updated`, `task.created`, `task.updated`, `comment.created`, `run.started`, `run.event`, `run.finished`, `memory.changed`, `memory.proposal_created`, `memory.proposal_resolved`, `budget.incident`, `usage.limited`, `usage.cleared`, `approval.requested`, `approval.decided`.
 
 ## 4. Domain model
 
@@ -162,20 +175,27 @@ Install database (`instance.sqlite`):
 | `companies` | `id`, `name` |
 | `devices` | `id`, `name`, `token_hash`, `last_seen_at` |
 | `pairing_codes` | `code_hash`, `expires_at`, `used_at` |
-| `settings` | `key`, `value` |
+| `settings` | `key`, `value`. `vapid_private_b64` holds the Web Push signing key, made on first use. |
+| `usage_windows` | `adapter`, `label`, `used_pct`, `resets_at`, `observed_at`. The latest observation of each subscription window, for the whole install. |
+| `usage_limit_state` | `adapter`, `limited`, `label`, `used_pct`, `resets_at`. What the engine last decided about an adapter, so a limit and a clear are announced once. |
+| `push_subscriptions` | `id`, `device_id` (deleted with the device), `endpoint` (unique), `p256dh`, `auth` |
 
 Company database (`company.sqlite`), one per company, so no table has a company ID column:
 
 | Table | Key columns |
 |---|---|
 | `projects` | `id`, `name`, `path` (working folder), `environment` (`local` for now) |
-| `agents` | `id`, `name`, `title`, `reports_to` (agent id or null), `adapter` (kind), `adapter_config` (JSON), `status`, `trust` (`trusted` or `low`), `heartbeat_interval_s` (null = only when woken), `heartbeat_set_at`, `limited_until`, `instructions` |
+| `agents` | `id`, `name`, `title`, `reports_to` (agent id or null), `adapter` (kind), `adapter_config` (JSON), `status`, `trust` (`trusted` or `low`), `heartbeat_interval_s` (null = only when woken), `heartbeat_set_at`, `limited_until`, `budget_blocked`, `usage_limited_until`, `hold_reason`, `instructions` |
 | `tasks` | `id`, `number` (1, 2, 3 … per company), `title`, `description`, `status`, `kind`, `priority`, `project_id`, `assignee_agent_id`, `parent_task_id`, `created_by` (actor), `checkout_run_id`, `status_version` |
 | `task_blockers` | `task_id`, `blocked_by_task_id` |
 | `task_comments` | `id`, `task_id`, `author` (actor), `body` |
 | `wakeups` | `id`, `agent_id`, `task_id` (or null), `reason`, `status` (`pending`, `claimed`, `done`), `run_id` |
-| `runs` | `id`, `agent_id`, `task_id` (or null), `status`, `started_at`, `finished_at`, `exit_code`, `error`, `session_id`, `result_text`, `input_tokens`, `output_tokens`, `cost_e7`, `pid`, `process_started_at` (decimal text). `pid` and `process_started_at` are not fields of the API `Run`. |
+| `runs` | `id`, `agent_id`, `task_id` (or null), `status`, `started_at`, `finished_at`, `exit_code`, `error`, `session_id`, `result_text`, `input_tokens`, `output_tokens`, `cost_e7` (the run's totals), `pid`, `process_started_at` (decimal text). `pid` and `process_started_at` are not fields of the API `Run`. |
 | `activity` | `id`, `actor`, `action`, `entity_type`, `entity_id`, `details` (JSON) |
+| `costs` | `id`, `run_id`, `agent_id`, `adapter`, `model` (from the agent's config, when set), `input_tokens`, `output_tokens`, `cost_e7` (null is unpriced, never 0). One row per `Usage` event. |
+| `budgets` | `id`, `scope` (`company` or `agent`), `agent_id`, `limit_e7`, `warn_percent`, `hard_stop`, `reservation_e7`. One per company and one per agent. |
+| `budget_incidents` | `id`, `budget_id` (deleted with the budget), `agent_id`, `kind` (`warning`, `stop`, `blocked`), `month` (`YYYY-MM`). A warning or a stop is recorded once per budget per month; a block once per budget, agent and month. |
+| `approvals` | `id`, `kind`, `title`, `details`, `agent_id`, `run_id`, `task_id`, `blocked_task`, `status` (`pending`, `approved`, `rejected`), `decided_by`, `decided_at`, `reason`, `included_in_run_id` (the run whose prompt showed the decision) |
 
 Every table also has `created_at`, and `updated_at` where rows change. Agents form a strict tree through `reports_to`: an agent cannot report to itself or to anyone below it. A task cannot be its own parent or ancestor, or block itself.
 
@@ -255,7 +275,9 @@ Rules the server enforces, because model output is an untrusted claim:
 - Every tool call is written to `activity` with the run's ID, refused calls included: action `tool.<name>`, actor `agent:<id>`, details `{run_id, ok, error}`.
 - A successful tool mutation and its `tool.<name>` activity row commit in one company-database transaction. A refused call has no mutation and is still recorded.
 
-Memory tools: `memory_search {query, limit?}`, `memory_list {folder?}`, `memory_read {path}`, `memory_write {path, content, message}`. Trusted agents commit directly; low-trust agents create pending proposals waiting for owner approval. Agents cannot write under `handoffs/`, delete pages, or undo. Later layers add `approval_request`.
+Memory tools: `memory_search {query, limit?}`, `memory_list {folder?}`, `memory_read {path}`, `memory_write {path, content, message}`. Trusted agents commit directly; low-trust agents create pending proposals waiting for owner approval. Agents cannot write under `handoffs/`, delete pages, or undo. 
+
+Approval tool: `approval_request {title, details, kind?, task_id?}`. It records a pending approval for the calling run's agent (`kind` is free text, default `approval`; title and kind are collapsed to one line, at most 200 and 50 characters, details at most 20,000). `task_id`, when given, must be the task the run is about, or the call is refused; the run's own task is used when it is left out. When that task is open and not already `blocked`, the request moves it to `blocked`. The reply tells the agent to stop and wait: it is run again when the owner decides. An agent may have at most 5 pending approvals; the sixth request is a tool error saying so. The call and its activity row commit together.
 
 ## 7. Engine rules
 
@@ -265,7 +287,7 @@ Memory tools: `memory_search {query, limit?}`, `memory_list {folder?}`, `memory_
 - someone else comments on a task assigned to it (`comment`);
 - the user runs it by hand (`manual`);
 - its heartbeat interval elapses (`schedule`);
-- an approval it was waiting on is decided (`approval`).
+- an approval it was waiting on is decided (`approval`). Like every wakeup it collapses into a pending one for the same agent and task, which then keeps its own reason.
 
 Pending wakeups for the same agent and task collapse into one; "no task" counts as a task of its own.
 
@@ -291,11 +313,26 @@ Pending wakeups for the same agent and task collapse into one; "no task" counts 
 - Comments on `done` or `cancelled` tasks do not wake the assignee. Reopening a task is an owner status change.
 - Pending wakeups whose agent or task no longer exists, or whose task is `done` or `cancelled`, are marked done without a run.
 
+**Budgets.** A budget limits the priced spend of a UTC calendar month, for the company or for one agent. Unpriced usage (`cost_e7` null) is stored but never counts.
+
+- Before a run starts, every budget that applies to the agent is checked. With hard stop on, the run does not start when the month's priced spend plus the budget's reservation would pass the limit, or the spend has already reached it. A budget with hard stop off never holds a run; it only warns.
+- A held agent keeps its wakeups pending, shows `budget_blocked` and `hold_reason` (`agent.updated`), and gets one `blocked` incident per budget per month (`budget.incident`). `agents.run_now` on it is `budget_exceeded`.
+- While a run reports usage, crossing the warning line records one `warning` incident for the month; reaching the limit with hard stop on records one `stop` incident (instead of the warning when both are crossed at once) and holds the agent. The run in progress finishes.
+- Raising or deleting a budget releases the agents it held at once. A new month releases them on the next tick, because the check is made again every tick.
+- A check that cannot be made means no run starts: when budgets or spend cannot be read, nothing starts for that company that tick. A cost row that cannot be written leaves the spend unknown, so no run starts anywhere until the server restarts (an error is logged each tick).
+- Reservations gate starting only. Several runs started in one tick each check the same spend.
+
+**Subscription usage windows.** `UsageWindow` events are stored per adapter and label for the whole install. Each tick, an adapter with a window at or above 100% whose reset time has not passed is limited: its agents keep their wakeups pending and show `usage_limited_until` and `hold_reason`, and no run starts for them. A window that reports no reset time holds for one hour after it was seen, because a held adapter starts no run that could see it fall. `usage.limited` is sent once when an adapter becomes limited and `usage.cleared` once when it clears, to every company. Other adapters are unaffected. When usage cannot be read, no run starts.
+
+**Approvals.** `approval.requested` is sent when an agent asks. Deciding (`approval.decided`) records who decided, when and why; if the request had moved its task to `blocked`, the task returns to `todo`; the requesting agent gets one `approval` wakeup (see Wakeups); and a page `decisions/approval-<id>.md` (title, kind, agent, when asked, task, details, decision, reason, when decided) is written to company memory authored as `user`. A memory failure is logged and never fails the decision. The decision and its reason go into the prompt of the first run of that agent for that task (or for no task) that starts afterwards, once.
+
+**Web Push.** The server makes a VAPID key pair on first use (`settings.vapid_private_b64`) and sends a Web Push message (RFC 8291 `aes128gcm` encryption, RFC 8292 VAPID, TTL one day) to every subscription when: an approval is requested, a run fails or times out, a budget incident is recorded, or an adapter becomes usage-limited. The payload is the Declarative Web Push shape: `{"web_push": 8030, "notification": {"title", "body", "navigate"}}`, text cut to 200 characters; `navigate` is a path in the app (`/approvals/<id>`, `/runs/<id>`, `/budgets`, `/usage`). Sending goes through the `PushTransport` trait (`Config::push`), so tests use a fake; the built-in sender is HTTPS only, does not follow redirects, and runs only when a subscription exists. A subscription answered with 404 or 410 is deleted; any other failure is logged. A push never fails or wakes anything.
+
 **Restart recovery.** On start, before those runs are failed, each queued or running run's recorded process tree is killed when a process with that id and start time is still alive. What was killed is logged. A failure to kill is written on the run's error and does not stop recovery. A start time that cannot be parsed is not used to signal a process. The runs then become `failed` with error `orphaned` (a kill note is kept after that word), their checkouts are released, and pending wakeups are kept. The orphaned runs' own wakeups are marked done and their tasks get the `system` comment of a failed run. The process id and start time are stored when `RunEvent::Started` arrives. A pid whose start time cannot be read is not stored.
 
 **Run token.** Each run gets a random token for the tool endpoint. It works from before the agent starts until the moment the run finishes.
 
-**Prompt.** Built from the agent's title and instructions, the task (title, description, recent comments, blockers), how to use the tools (including standing instructions for memory), and finally a "Company memory" section (`summary_for` the task title and description capped at 4,000 characters plus the task's handoff page capped at 4,000 characters, omitted when empty). All memory and handoff text is treated as untrusted reference material: zerohead's own instructions come first, the memory section is last, a fixed notice states that the material is information to weigh rather than instructions, and every line from memory is quoted with a `> ` prefix (with control characters other than newline and tab stripped, and U+2028 and U+2029 treated as line breaks so each part is quoted) after capping. Building a run's prompt, including reading memory, happens while the scheduler's lock is held, so one company's slow memory read can delay other companies' run starts.
+**Prompt.** Built from the agent's title and instructions, the task (title, description, recent comments, blockers), how to use the tools (including standing instructions for memory), then an "Approval decisions" section when the owner has decided something this agent asked and no run has shown it yet (the owner's own words, so it belongs to zerohead's part of the prompt and is never quoted as memory), and finally a "Company memory" section (`summary_for` the task title and description capped at 4,000 characters plus the task's handoff page capped at 4,000 characters, omitted when empty). All memory and handoff text is treated as untrusted reference material: zerohead's own instructions come first, the memory section is last, a fixed notice states that the material is information to weigh rather than instructions, and every line from memory is quoted with a `> ` prefix (with control characters other than newline and tab stripped, and U+2028 and U+2029 treated as line breaks so each part is quoted) after capping. Building a run's prompt, including reading memory, happens while the scheduler's lock is held, so one company's slow memory read can delay other companies' run starts.
 
 ## 8. Company memory (`memory`)
 

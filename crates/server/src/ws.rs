@@ -240,7 +240,7 @@ async fn handle(
                 if !state.store.device_exists(&device)? {
                     return Err(RpcError::unauthenticated("this device was revoked").into());
                 }
-                rpc::dispatch(&state, &method, raw)
+                rpc::dispatch(&state, &device, &method, raw)
             })
             .await
         }

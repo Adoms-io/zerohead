@@ -17,7 +17,17 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use zerohead_core::{AdapterKind, RpcError, RunEvent, RunOutcome};
 use zerohead_engine::EngineConfig;
 use zerohead_runner::{AgentAdapter, CancelHandle, RunHandle, RunSpec, RunnerError};
-use zerohead_server::{Config, PAIRING_CODE_LIFETIME, Server};
+use zerohead_server::{Config, PAIRING_CODE_LIFETIME, PushMessage, PushTransport, Server};
+
+/// The push sender every test server starts with, so no test can reach a real push service.
+/// A test that looks at pushes puts its own recorder in `Config::push`.
+struct NoPush;
+
+impl PushTransport for NoPush {
+    fn send(&self, _: &PushMessage) -> Result<u16, String> {
+        Err("tests do not contact push services".into())
+    }
+}
 
 /// No test should ever wait longer than this for anything.
 pub const PATIENCE: Duration = Duration::from_secs(30);
@@ -45,6 +55,7 @@ impl TestServer {
                 tick: Duration::from_millis(20),
                 ..EngineConfig::default()
             },
+            push: Some(Arc::new(NoPush)),
         };
         configure(&mut config);
         let server = Server::start(config).await.unwrap();

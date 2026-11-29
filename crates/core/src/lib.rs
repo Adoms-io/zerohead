@@ -5,12 +5,14 @@
 //! zerohead-core` into `web/src/api/generated/`.
 
 pub mod event;
+pub mod governance;
 pub mod ids;
 pub mod model;
 pub mod rpc;
 pub mod run_event;
 
 pub use event::{Event, EventFrame};
+pub use governance::*;
 pub use ids::*;
 pub use model::*;
 pub use rpc::{ErrorCode, Request, Response, RpcError};

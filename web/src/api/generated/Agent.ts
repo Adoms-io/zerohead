@@ -13,4 +13,16 @@ adapter_config: JsonValue, status: AgentStatus, trust: AgentTrust,
 /**
  * `null` means the agent only runs when woken.
  */
-heartbeat_interval_s: number | null, limited_until?: number | null, instructions: string, created_at: number, updated_at: number, };
+heartbeat_interval_s: number | null, limited_until?: number | null, 
+/**
+ * Set when a monthly budget says this agent must not start another run. Left out when false.
+ */
+budget_blocked?: boolean, 
+/**
+ * While `now` is before this instant, the agent's subscription usage window is full.
+ */
+usage_limited_until?: number | null, 
+/**
+ * Why the agent is not starting runs, when `budget_blocked` or `usage_limited_until` says so.
+ */
+hold_reason?: string | null, instructions: string, created_at: number, updated_at: number, };

@@ -1,0 +1,293 @@
+//! Costs, budgets, subscription usage windows, approvals and push subscriptions.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::ids::*;
+use crate::model::AdapterKind;
+
+/// $0.50, held back before a run starts so a run cannot slip past the limit by its own price.
+pub const DEFAULT_RESERVATION_E7: i64 = 5_000_000;
+
+/// How many approvals one agent may leave waiting.
+pub const MAX_PENDING_APPROVALS: i64 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BudgetScope {
+    Company,
+    Agent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Budget {
+    pub id: BudgetId,
+    pub scope: BudgetScope,
+    pub agent_id: Option<AgentId>,
+    /// Monthly limit in units of $0.0000001.
+    pub limit_e7: i64,
+    /// Warn once the month's priced spend reaches this percent of the limit.
+    pub warn_percent: i64,
+    /// When set, crossing the limit blocks further runs. The run that crosses it finishes.
+    pub hard_stop: bool,
+    /// Priced spend plus this amount must fit under the limit before a run starts.
+    pub reservation_e7: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BudgetIncidentKind {
+    Warning,
+    Stop,
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BudgetIncident {
+    pub id: IncidentId,
+    pub budget_id: BudgetId,
+    pub agent_id: Option<AgentId>,
+    pub kind: BudgetIncidentKind,
+    /// UTC calendar month, `YYYY-MM`.
+    pub month: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CostGroup {
+    #[default]
+    Agent,
+    Day,
+}
+
+/// One row of `costs.summary`. Priced cost and unpriced tokens are never mixed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CostSummaryRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
+    /// UTC day `YYYY-MM-DD` when grouped by day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day: Option<String>,
+    pub cost_e7: i64,
+    pub unpriced_input_tokens: i64,
+    pub unpriced_output_tokens: i64,
+}
+
+/// The latest observation of one subscription usage window, for the whole install.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UsageWindow {
+    pub adapter: AdapterKind,
+    pub label: String,
+    pub used_pct: f32,
+    pub resets_at: Option<i64>,
+    pub observed_at: i64,
+}
+
+/// What the install last decided about an adapter's usage limit. Not sent to clients.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageLimitState {
+    pub limited: bool,
+    pub label: Option<String>,
+    pub used_pct: Option<f32>,
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ApprovalDecision {
+    Approved,
+    Rejected,
+}
+
+impl ApprovalDecision {
+    pub fn status(self) -> ApprovalStatus {
+        match self {
+            Self::Approved => ApprovalStatus::Approved,
+            Self::Rejected => ApprovalStatus::Rejected,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct Approval {
+    pub id: ApprovalId,
+    pub kind: String,
+    pub title: String,
+    pub details: String,
+    pub agent_id: AgentId,
+    pub run_id: RunId,
+    pub task_id: Option<TaskId>,
+    /// The request moved its task to `blocked`, so deciding it may move the task back to `todo`.
+    pub blocked_task: bool,
+    pub status: ApprovalStatus,
+    pub decided_by: Option<String>,
+    pub decided_at: Option<i64>,
+    pub reason: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// A browser push subscription, as the Push API reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PushSubscription {
+    pub endpoint: String,
+    pub keys: PushSubscriptionKeys,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PushSubscriptionKeys {
+    pub p256dh: String,
+    pub auth: String,
+}
+
+// Client method params. They live with the records they carry.
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct CostsSummaryParams {
+    pub company_id: CompanyId,
+    /// Inclusive start, Unix milliseconds. Defaults to the start of the current UTC month.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<i64>,
+    /// Exclusive end, Unix milliseconds. Defaults to the start of the next UTC month.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<i64>,
+    #[serde(default)]
+    pub group_by: CostGroup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CostsSummaryResult {
+    pub rows: Vec<CostSummaryRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BudgetsListParams {
+    pub company_id: CompanyId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BudgetsListResult {
+    pub budgets: Vec<Budget>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct BudgetsSetParams {
+    pub company_id: CompanyId,
+    pub scope: BudgetScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<AgentId>,
+    pub limit_e7: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warn_percent: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hard_stop: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation_e7: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BudgetResult {
+    pub budget: Budget,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BudgetsDeleteParams {
+    pub company_id: CompanyId,
+    pub budget_id: BudgetId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UsageWindowsResult {
+    pub windows: Vec<UsageWindow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ApprovalsListParams {
+    pub company_id: CompanyId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ApprovalStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApprovalsListResult {
+    pub approvals: Vec<Approval>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApprovalsGetParams {
+    pub company_id: CompanyId,
+    pub approval_id: ApprovalId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ApprovalResult {
+    pub approval: Approval,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ApprovalsDecideParams {
+    pub company_id: CompanyId,
+    pub approval_id: ApprovalId,
+    pub decision: ApprovalDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PushPublicKeyResult {
+    /// Uncompressed VAPID public key, base64url without padding. This is `applicationServerKey`.
+    pub public_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PushSubscribeParams {
+    pub subscription: PushSubscription,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct PushUnsubscribeParams {
+    /// Drops this endpoint. Without one, drops every subscription of this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+}

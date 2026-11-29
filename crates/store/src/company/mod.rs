@@ -1,6 +1,9 @@
 //! One company's database (`company.sqlite`): projects, agents and the activity log here; tasks
 //! and runs in the submodules.
 
+mod approvals;
+mod budgets;
+mod costs;
 mod runs;
 mod tasks;
 
@@ -16,6 +19,8 @@ use zerohead_core::{
 use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
 use crate::{Result, StoreError};
 
+pub use approvals::ApprovalRequest;
+pub use costs::NewCost;
 pub use runs::{RecordedProcess, RunFilter, RunFinish};
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
 
@@ -25,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0003_agent_limits_and_heartbeat.sql"),
     include_str!("../../migrations/company/0004_run_process.sql"),
     include_str!("../../migrations/company/0005_agent_trust.sql"),
+    include_str!("../../migrations/company/0006_budgets_approvals.sql"),
 ];
 
 pub struct CompanyDb {
@@ -297,6 +303,9 @@ fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         trust: get_enum(row, "trust")?,
         heartbeat_interval_s: row.get("heartbeat_interval_s")?,
         limited_until: row.get("limited_until")?,
+        budget_blocked: row.get::<_, i64>("budget_blocked")? != 0,
+        usage_limited_until: row.get("usage_limited_until")?,
+        hold_reason: row.get("hold_reason")?,
         instructions: row.get("instructions")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
