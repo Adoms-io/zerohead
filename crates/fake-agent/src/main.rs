@@ -23,6 +23,8 @@
 //! - `leak`: print the MCP token and `ZEROHEAD_FAKE_EXTRA` on stdout, stderr, in a tool summary
 //!   and in the final result.
 //! - `leak_fail`: the same, and the run fails with those secrets in the error.
+//! - `leak_long_line_fail`: exit 1 after one stderr line, longer than the 4 KiB failure tail, that
+//!   holds the token so that it starts 8 bytes before the front cut of that tail.
 //! - `flood`: write 10 MiB with no newline on stdout and on stderr.
 //! - `flood_fail`: write many stderr lines and exit 1, with no result line.
 //! - `reap_leaves`: start two `hang_leaf` children and reap them as they exit.
@@ -95,6 +97,7 @@ fn main() -> ExitCode {
         "no_turn" => no_turn(format),
         "leak" => leak(format, &args, false),
         "leak_fail" => leak(format, &args, true),
+        "leak_long_line_fail" => leak_long_line_fail(format, &args),
         "flood" => flood(),
         "flood_fail" => flood_fail(),
         "reap_leaves" => reap_leaves(),
@@ -597,6 +600,14 @@ fn leak(format: Format, args: &[String], fail: bool) -> ExitCode {
     } else {
         ExitCode::SUCCESS
     }
+}
+
+fn leak_long_line_fail(format: Format, args: &[String]) -> ExitCode {
+    let token = discover_token(format, args);
+    // The runner keeps the last 4096 bytes of stderr: the token starts 8 bytes before that cut.
+    let tail_after = (4096 + 8usize).saturating_sub(token.len());
+    eprintln!("{}{token}{}", "q".repeat(500), "z".repeat(tail_after));
+    ExitCode::FAILURE
 }
 
 fn flood() -> ExitCode {

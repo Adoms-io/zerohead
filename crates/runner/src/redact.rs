@@ -84,6 +84,28 @@ pub(crate) fn strip_partial_secret(text: &mut String, secrets: &[String]) {
     }
 }
 
+/// Drops a leading fragment of a secret: the text starts with the last characters of a secret
+/// whose first part was cut away. Used when the front of kept text was cut inside a line.
+/// Secrets shorter than 8 characters are ignored, same as [`redact`].
+pub(crate) fn strip_leading_partial_secret(text: &mut String, secrets: &[String]) {
+    let bytes = text.as_bytes();
+    let mut cut = 0usize;
+    for secret in secrets {
+        let secret = secret.as_bytes();
+        if secret.len() < MIN_SECRET {
+            continue;
+        }
+        let max = secret.len().saturating_sub(1).min(bytes.len());
+        for len in (1..=max).rev() {
+            if bytes.starts_with(&secret[secret.len() - len..]) && text.is_char_boundary(len) {
+                cut = cut.max(len);
+                break;
+            }
+        }
+    }
+    text.drain(..cut);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,5 +145,15 @@ mod tests {
         strip_partial_secret(&mut text, &["sekret-token".into()]);
         assert_eq!(text, "prefix ");
         assert!(!text.contains("sekret"));
+    }
+
+    #[test]
+    fn a_leading_secret_fragment_is_removed() {
+        let mut text = "-token rest".to_owned();
+        strip_leading_partial_secret(&mut text, &["sekret-token".into()]);
+        assert_eq!(text, " rest");
+        let mut text = "short rest".to_owned();
+        strip_leading_partial_secret(&mut text, &["tiny".into()]);
+        assert_eq!(text, "short rest");
     }
 }
