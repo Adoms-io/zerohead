@@ -44,6 +44,7 @@ enum Format {
     Claude,
     Codex,
     Opencode,
+    Pi,
     Plain,
 }
 
@@ -59,12 +60,14 @@ fn main() -> ExitCode {
         Format::Codex
     } else if args.first().map(String::as_str) == Some("run") {
         Format::Opencode
+    } else if args.windows(2).any(|pair| pair == ["--mode", "json"]) {
+        Format::Pi
     } else {
         Format::Claude
     };
     write_report(&args, format);
     let prompt = match format {
-        Format::Opencode => args.last().cloned().unwrap_or_default(),
+        Format::Opencode | Format::Pi => args.last().cloned().unwrap_or_default(),
         _ => read_prompt(),
     };
     if matches!(format, Format::Codex) {
@@ -86,6 +89,8 @@ fn main() -> ExitCode {
         "partial" => partial(format),
         "invalid_utf8" => invalid_utf8(format, &prompt),
         "opencode_unknown" => opencode_unknown(),
+        "pi_zero_exit_error" => pi_zero_exit_error(),
+        "pi_zero_exit_aborted" => pi_zero_exit_aborted(),
         other => {
             eprintln!("zerohead-fake-agent: unknown scenario `{other}`");
             ExitCode::from(2)
@@ -123,6 +128,11 @@ fn text_only(format: Format, prompt: &str) -> ExitCode {
             opencode_text(&reply);
             opencode_step_finish();
         }
+        Format::Pi => {
+            pi_start();
+            pi_text(&reply, true);
+            pi_settle(false);
+        }
         Format::Plain => {
             for line in reply.lines() {
                 raw_line(line);
@@ -142,6 +152,7 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
             thread_started();
             turn_started();
         }
+        Format::Pi => pi_start(),
         Format::Opencode | Format::Plain => {}
     }
     match try_complete_task(format, args, prompt) {
@@ -156,6 +167,10 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     opencode_text("Task completed.");
                     opencode_step_finish();
                 }
+                Format::Pi => {
+                    pi_text("Task completed.", true);
+                    pi_settle(false);
+                }
                 Format::Plain => raw_line("Task completed."),
             }
             ExitCode::SUCCESS
@@ -166,6 +181,10 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
                 Format::Codex => emit(json!({"type": "error", "message": error})),
                 Format::Opencode => {
                     emit(json!({"type": "error", "error": {"message": error}}));
+                }
+                Format::Pi => {
+                    pi_error_end(&error);
+                    pi_settle(false);
                 }
                 Format::Plain => eprintln!("{error}"),
             }
@@ -187,6 +206,7 @@ fn try_complete_task(format: Format, args: &[String], prompt: &str) -> Result<()
         }
         Format::Codex => Mcp::from_codex_args(args)?,
         Format::Opencode => Mcp::from_opencode_env()?,
+        Format::Pi => Mcp::from_pi_args(args)?,
         Format::Plain => Mcp::from_process_env()?,
     };
 
@@ -223,6 +243,7 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
             thread_started();
             turn_started();
         }
+        Format::Pi => pi_start(),
         Format::Opencode | Format::Plain => {}
     }
     match try_write_memory(format, args, prompt) {
@@ -237,6 +258,10 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     opencode_text("Memory updated and task completed.");
                     opencode_step_finish();
                 }
+                Format::Pi => {
+                    pi_text("Memory updated and task completed.", true);
+                    pi_settle(false);
+                }
                 Format::Plain => raw_line("Memory updated and task completed."),
             }
             ExitCode::SUCCESS
@@ -247,6 +272,10 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
                 Format::Codex => emit(json!({"type": "error", "message": error})),
                 Format::Opencode => {
                     emit(json!({"type": "error", "error": {"message": error}}));
+                }
+                Format::Pi => {
+                    pi_error_end(&error);
+                    pi_settle(false);
                 }
                 Format::Plain => eprintln!("{error}"),
             }
@@ -268,6 +297,7 @@ fn try_write_memory(format: Format, args: &[String], prompt: &str) -> Result<(),
         }
         Format::Codex => Mcp::from_codex_args(args)?,
         Format::Opencode => Mcp::from_opencode_env()?,
+        Format::Pi => Mcp::from_pi_args(args)?,
         Format::Plain => Mcp::from_process_env()?,
     };
 
@@ -317,6 +347,11 @@ fn fail(format: Format) -> ExitCode {
             thread_started();
             emit(json!({"type": "error", "message": "zerohead-fake-agent: failing on purpose"}));
         }
+        Format::Pi => {
+            pi_start();
+            pi_error_end("zerohead-fake-agent: failing on purpose");
+            pi_settle(false);
+        }
         Format::Opencode | Format::Plain => {}
     }
     eprintln!("zerohead-fake-agent: failing on purpose");
@@ -330,6 +365,7 @@ fn hang(format: Format) -> ExitCode {
             init();
         }
         Format::Codex => thread_started(),
+        Format::Pi => pi_start(),
         Format::Opencode | Format::Plain => {}
     }
     let leaf = std::env::current_exe().and_then(|exe| {
@@ -359,6 +395,7 @@ fn no_turn(format: Format) -> ExitCode {
     match format {
         Format::Claude => init(),
         Format::Codex => thread_started(),
+        Format::Pi => pi_start(),
         Format::Opencode | Format::Plain => {}
     }
     ExitCode::SUCCESS
@@ -413,6 +450,14 @@ fn leak(format: Format, args: &[String], fail: bool) -> ExitCode {
             } else {
                 opencode_step_finish();
             }
+        }
+        Format::Pi => {
+            pi_start();
+            pi_text(&blob, false);
+            if fail {
+                pi_error_end(&blob);
+            }
+            pi_settle(false);
         }
         Format::Plain => {
             raw_line(&blob);
@@ -499,6 +544,7 @@ fn partial(format: Format) -> ExitCode {
         Format::Opencode => {
             r#"{"type":"text","sessionID":"fake-session","part":{"text":"partial-ok"}}"#
         }
+        Format::Pi => r#"{"type":"agent_settled","aborted":false}"#,
         Format::Plain => "partial-ok",
     };
     let mut stdout = std::io::stdout();
@@ -563,7 +609,9 @@ fn codex_tool(summary: &str) {
 
 fn discover_token(format: Format, args: &[String]) -> String {
     match format {
-        Format::Codex | Format::Opencode => std::env::var("ZEROHEAD_MCP_TOKEN").unwrap_or_default(),
+        Format::Codex | Format::Opencode | Format::Pi => {
+            std::env::var("ZEROHEAD_MCP_TOKEN").unwrap_or_default()
+        }
         Format::Claude => {
             let Some(config) = value_of(args, "--mcp-config") else {
                 return String::new();
@@ -605,6 +653,11 @@ fn write_report(args: &[String], format: Format) {
             let p = d
                 .as_ref()
                 .map(|root| root.join("opencode").join("opencode.json"));
+            (p, d)
+        }
+        Format::Pi => {
+            let d = value_of(args, "--agent-dir").map(std::path::PathBuf::from);
+            let p = d.as_ref().map(|root| root.join("mcp.json"));
             (p, d)
         }
         _ => {
@@ -668,8 +721,103 @@ fn speak(format: Format, text: &str) {
         Format::Claude => say(text),
         Format::Codex => agent_message(text),
         Format::Opencode => opencode_text(text),
+        Format::Pi => pi_text(text, false),
         Format::Plain => raw_line(text),
     }
+}
+
+fn pi_start() {
+    emit(json!({
+        "type": "session",
+        "version": 3,
+        "id": "fake-session",
+        "timestamp": "2026-11-29T00:00:00.000Z",
+        "cwd": "."
+    }));
+    emit(json!({"type": "agent_start"}));
+    emit(json!({"type": "turn_start"}));
+}
+
+fn pi_text(text: &str, with_usage: bool) {
+    emit(json!({
+        "type": "message_start",
+        "message": {"role": "assistant", "content": [], "stopReason": "pending"}
+    }));
+    if with_usage {
+        emit(json!({
+            "type": "message_update",
+            "usage": {
+                "input": 10,
+                "output": 5,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": 15,
+                "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.0123}
+            },
+            "assistantMessageEvent": {
+                "type": "text_delta",
+                "contentIndex": 0,
+                "delta": text
+            }
+        }));
+    } else {
+        emit(json!({
+            "type": "message_update",
+            "assistantMessageEvent": {
+                "type": "text_delta",
+                "contentIndex": 0,
+                "delta": text
+            }
+        }));
+    }
+    emit(json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": text}],
+            "stopReason": "stop"
+        }
+    }));
+    emit(json!({
+        "type": "turn_end",
+        "message": {"role": "assistant", "stopReason": "stop"},
+        "toolResults": []
+    }));
+}
+
+fn pi_error_end(error: &str) {
+    emit(json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": [],
+            "stopReason": "error",
+            "errorMessage": error
+        }
+    }));
+    emit(json!({
+        "type": "turn_end",
+        "message": {"role": "assistant", "stopReason": "error", "errorMessage": error},
+        "toolResults": []
+    }));
+}
+
+fn pi_settle(aborted: bool) {
+    emit(json!({"type": "agent_end", "messages": [], "willRetry": false}));
+    emit(json!({"type": "agent_settled", "aborted": aborted}));
+}
+
+fn pi_zero_exit_error() -> ExitCode {
+    pi_start();
+    pi_error_end("pi reported an error despite exit 0");
+    pi_settle(false);
+    ExitCode::SUCCESS
+}
+
+fn pi_zero_exit_aborted() -> ExitCode {
+    pi_start();
+    pi_settle(true);
+    ExitCode::SUCCESS
 }
 
 fn opencode_text(text: &str) {
@@ -868,6 +1016,27 @@ impl Mcp {
         Ok(Self { url, authorization })
     }
 
+    /// Reads the Pi MCP config from `<--agent-dir>/mcp.json` and expands `${VAR}` in the
+    /// Authorization header.
+    fn from_pi_args(args: &[String]) -> Result<Self, String> {
+        let dir = value_of(args, "--agent-dir").ok_or("no --agent-dir argument")?;
+        let path = std::path::PathBuf::from(dir).join("mcp.json");
+        let text =
+            std::fs::read_to_string(&path).map_err(|error| format!("bad pi mcp.json: {error}"))?;
+        let config: Value =
+            serde_json::from_str(&text).map_err(|error| format!("bad pi mcp.json: {error}"))?;
+        let server = &config["mcpServers"]["zerohead"];
+        let url = server["url"]
+            .as_str()
+            .ok_or("pi mcp.json has no mcpServers.zerohead.url")?
+            .to_owned();
+        let raw_auth = server["headers"]["Authorization"]
+            .as_str()
+            .ok_or("pi mcp.json has no Authorization header")?;
+        let authorization = expand_pi_env(raw_auth)?;
+        Ok(Self { url, authorization })
+    }
+
     /// Reads the URL and private token file path from the `process` adapter's environment.
     fn from_process_env() -> Result<Self, String> {
         let url = std::env::var("ZEROHEAD_MCP_URL").map_err(|_| "ZEROHEAD_MCP_URL is not set")?;
@@ -991,6 +1160,22 @@ impl Mcp {
                     }
                 }));
             }
+            Format::Pi => {
+                let id = format!("call_{name}");
+                emit(json!({
+                    "type": "tool_execution_start",
+                    "toolCallId": id,
+                    "toolName": format!("mcp__zerohead__{name}"),
+                    "args": arguments
+                }));
+                emit(json!({
+                    "type": "tool_execution_end",
+                    "toolCallId": id,
+                    "toolName": format!("mcp__zerohead__{name}"),
+                    "result": {"content": [{"type": "text", "text": text}], "details": {}},
+                    "isError": is_error
+                }));
+            }
             Format::Plain => {
                 raw_line(&format!("tool {name}: {text}"));
             }
@@ -1033,6 +1218,25 @@ fn expand_opencode_env(input: &str) -> Result<String, String> {
         let after = &rest[start + 5..];
         let Some(end) = after.find('}') else {
             return Err("unterminated {env:...} placeholder".to_owned());
+        };
+        let var = &after[..end];
+        let value = std::env::var(var).map_err(|_| format!("{var} is not set"))?;
+        out.push_str(&value);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Expands `${NAME}` placeholders in Pi `mcp.json` header values.
+fn expand_pi_env(input: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = input;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find('}') else {
+            return Err("unterminated ${...} placeholder".to_owned());
         };
         let var = &after[..end];
         let value = std::env::var(var).map_err(|_| format!("{var} is not set"))?;

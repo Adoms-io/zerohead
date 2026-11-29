@@ -11,10 +11,11 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-/// `file` is dropped first, which closes and deletes it, and then `dir` is removed.
-/// On Windows a directory cannot be removed while a file inside it is still open.
+/// `file` and `extra_files` are dropped first, which closes and deletes them, and then `dir` is
+/// removed. On Windows a directory cannot be removed while a file inside it is still open.
 pub(crate) struct PrivateFile {
     file: tempfile::NamedTempFile,
+    extra_files: Vec<tempfile::NamedTempFile>,
     dir: tempfile::TempDir,
 }
 
@@ -27,6 +28,22 @@ impl PrivateFile {
         self.dir.path()
     }
 
+    /// Creates another current-user-only file inside this private directory.
+    pub(crate) fn add_file(
+        &mut self,
+        prefix: &str,
+        suffix: &str,
+        contents: &[u8],
+    ) -> io::Result<()> {
+        let mut files = tempfile::Builder::new();
+        files.prefix(prefix).suffix(suffix).rand_bytes(0);
+        let mut extra = files.tempfile_in(self.dir.path())?;
+        extra.write_all(contents)?;
+        extra.flush()?;
+        self.extra_files.push(extra);
+        Ok(())
+    }
+
     fn write_secret(&mut self, contents: &str) -> io::Result<()> {
         self.file.write_all(contents.as_bytes())?;
         self.file.flush()?;
@@ -36,8 +53,9 @@ impl PrivateFile {
 
 impl Drop for PrivateFile {
     fn drop(&mut self) {
-        // `file` is declared first, so it is closed and deleted before `dir`. Touch `dir`
-        // here so that order stays obvious; the directory itself is removed by its own drop.
+        // `file` and `extra_files` are declared first, so they are closed and deleted before
+        // `dir`. Touch `dir` here so that order stays obvious; the directory itself is removed by
+        // its own drop.
         let _ = self.dir.path();
     }
 }
@@ -100,7 +118,11 @@ fn open_private_named(
     let mut files = tempfile::Builder::new();
     files.prefix(file_prefix).suffix(file_suffix).rand_bytes(0);
     let file = files.tempfile_in(&target_dir)?;
-    Ok(PrivateFile { file, dir })
+    Ok(PrivateFile {
+        file,
+        extra_files: Vec::new(),
+        dir,
+    })
 }
 
 #[cfg(test)]

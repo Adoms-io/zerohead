@@ -10,6 +10,8 @@ pub mod http;
 mod mcp_file;
 mod opencode;
 pub mod opencode_stream;
+mod pi;
+pub mod pi_stream;
 pub mod platform;
 mod process;
 mod process_adapter;
@@ -27,6 +29,7 @@ pub use claude_code::ClaudeCode;
 pub use codex::Codex;
 pub use http::Http;
 pub use opencode::Opencode;
+pub use pi::Pi;
 pub use process_adapter::Process;
 pub use zerohead_core::{AdapterKind, RunEvent, RunOutcome};
 
@@ -112,6 +115,7 @@ pub fn adapter(kind: AdapterKind) -> Result<Arc<dyn AgentAdapter>, RunnerError> 
         AdapterKind::ClaudeCode => Ok(Arc::new(ClaudeCode)),
         AdapterKind::Codex => Ok(Arc::new(Codex)),
         AdapterKind::Opencode => Ok(Arc::new(Opencode)),
+        AdapterKind::Pi => Ok(Arc::new(Pi)),
         AdapterKind::Http => Ok(Arc::new(Http)),
         AdapterKind::Process => Ok(Arc::new(Process)),
         other => Err(RunnerError::Unsupported(other)),
@@ -128,15 +132,17 @@ mod tests {
             AdapterKind::ClaudeCode,
             AdapterKind::Codex,
             AdapterKind::Opencode,
+            AdapterKind::Pi,
             AdapterKind::Http,
             AdapterKind::Process,
         ] {
             assert_eq!(adapter(kind).unwrap().kind(), kind);
         }
-        for kind in [AdapterKind::Cursor, AdapterKind::Pi] {
-            let error = adapter(kind).err().expect("unsupported").to_string();
-            assert!(error.contains("not supported yet"), "{error}");
-            assert!(error.contains(&zerohead_core::enum_str(&kind)), "{error}");
-        }
+        let error = adapter(AdapterKind::Cursor)
+            .err()
+            .expect("unsupported")
+            .to_string();
+        assert!(error.contains("not supported yet"), "{error}");
+        assert!(error.contains("cursor"), "{error}");
     }
 }
