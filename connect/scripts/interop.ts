@@ -1319,6 +1319,8 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     const turnedAway = await zhPhone.connect({ computerId: zhComputer.id, deviceId: zhDevice.id });
     await expectClose(turnedAway, 4401, "a new session of the refused device");
     await zerohead("connect", "allow", zhDevice.id);
+    // The CLI writes only the data directory; the running server reads it every half second.
+    await sleep(1_500);
     zh = await openZerohead();
     await zh.call("companies.list");
   });

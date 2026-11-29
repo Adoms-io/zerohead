@@ -266,6 +266,6 @@ pub fn allow(home: &Path, connect_device_id: &str) -> Result<()> {
     if !Store::open(home)?.allow_connect_device(id)? {
         bail!("this computer has no record of a Connect device {id}");
     }
-    println!("Allowed {id} again.");
+    println!("Allowed {id} again. A running server lets it in within a second.");
     Ok(())
 }

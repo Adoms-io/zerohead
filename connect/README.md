@@ -71,13 +71,14 @@ pnpm run generate:device-vector    # the third
 pnpm --dir connect interop
 ```
 
-One command, on this machine only, not part of CI. It needs the Rust toolchain (it builds `crates/link`) and takes about two minutes, one of which is spent waiting for a 60-second pass to expire.
+One command, on this machine only, not part of CI. It needs the Rust toolchain (it builds `crates/link` and `zerohead`) and takes about three minutes, one of which is spent waiting for a 60-second pass to expire.
 
 It runs the three real parts against each other over loopback:
 
 - **the service**: this Worker in the local Workers runtime (`wrangler dev`), with a fresh database (migrations applied), fresh relay state and fresh keys, all in a temporary folder;
 - **the computer**: the Rust client `zerohead-link`, as the example program `crates/link/examples/interop_computer.rs`, linked through the real device-code flow;
-- **the device**: the library in [`device/`](./device/README.md).
+- **the device**: the library in [`device/`](./device/README.md);
+- **zerohead itself**: the `zerohead` binary (`serve`, `connect`, `disconnect`), in the last stage.
 
 Both clients reach the service through a recording proxy (`scripts/interop-proxy.ts`). The proxy sees every HTTP body and every WebSocket frame that enters or leaves the service, tells the computer's requests from the run's own, and can alter a frame in transit the way a hostile relay could. A small local listener stands in for the browser push service.
 
@@ -97,6 +98,7 @@ Both clients reach the service through a recording proxy (`scripts/interop-proxy
 | Replacement | A second relay connection for the same computer closes the first with `4001`; the replaced client stops and does not connect again; the device's session closes with `4005`; the new connection serves devices. |
 | Offline and unlinked | A device connecting to a computer that is not connected gets `4002`. Unlinking the computer closes the device's session and the computer's connection with `4003`, and the client stops for good. |
 | Push | The computer encrypts a notification for the device's push subscription and asks the service to deliver it. The stand-in receives it with a VAPID signature that verifies against the service's published key, and it decrypts with the subscription's keys. The service only ever held the ciphertext and the endpoint URL. |
+| The real zerohead server | `zerohead serve` with a fresh data directory, never linked, makes no request to the service. `zerohead connect` refuses a plain `http` address, then links the running server through the device-code flow (and says so instead of linking twice). The device library calls zerohead's API through the relay (`companies.list`, `companies.create`, `events.subscribe`, `projects.create`, `connect.status`, `devices.list`) and receives its events; none of that text reaches the service. `push.test` arrives at the stand-in push service through the service, and decrypts. `zerohead connect refuse` closes the device's session with `4401` and turns its next one away until `zerohead connect allow`. After `zerohead disconnect` the session closes with `4003`, the server does not connect again, and the service no longer lists the computer or issues passes for it. The server stops cleanly. |
 | Cleanup | Every process the run started has exited and nothing answers on the service's port. This also happens when a check fails. |
 
 ### What it does not prove
