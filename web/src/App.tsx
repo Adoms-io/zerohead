@@ -122,7 +122,12 @@ function AuthenticatedShell() {
   }, [companies, activeCompanyId, setActiveCompanyId]);
 
   // Through Connect, until the computer answers: say what is happening, and why when it fails.
-  if (HostedProblemScreen && hosted && !companies && connection.state !== "connected") {
+  // A stop (refused, unlinked, ...) always gets the whole screen, with what to do about it.
+  if (
+    HostedProblemScreen &&
+    hosted &&
+    (connection.state === "blocked" || (!companies && connection.state !== "connected"))
+  ) {
     return (
       <Suspense fallback={<RouteFallback />}>
         <HostedProblemScreen />

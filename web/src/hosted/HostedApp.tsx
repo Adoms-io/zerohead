@@ -190,7 +190,9 @@ export default function HostedApp() {
           }}
           forgetDevice={() => forget(phase.device.id)}
           refresh={() => {
-            setAutoOpen(false);
+            // The owner asked for this (signing in again, registering again), and a stop never
+            // reconnects by itself, so opening the computer again cannot loop.
+            setAutoOpen(true);
             void load();
           }}
         />
@@ -221,7 +223,7 @@ function Connected({
     () =>
       new ZeroheadClient({
         url: window.location.origin,
-        relay: { deviceId: device.id },
+        relay: { deviceId: device.id, deviceName: device.name },
         // A new socket is a new channel with a new access pass; its frames are paced on their own.
         createSocket: () =>
           new RelaySocket(

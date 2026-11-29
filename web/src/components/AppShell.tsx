@@ -24,6 +24,7 @@ import {
   getPwaUpdateState,
   subscribePwaUpdate,
 } from "../lib/pwa";
+import { useNow } from "../lib/useNow";
 import { ConnectionPill } from "./Badges";
 import { CompanySwitcher } from "./CompanySwitcher";
 import { UnsavedGuardProvider } from "./UnsavedGuard";
@@ -84,9 +85,14 @@ export function AppShell({ companies }: { companies: Company[] }) {
   const isConnecting =
     connection.state === "connecting" || connection.state === "authenticating";
 
+  const now = useNow(connection.retryAt !== null);
+  const retryIn =
+    connection.retryAt !== null && connection.state === "reconnecting"
+      ? ` Next try in ${Math.max(0, Math.ceil((connection.retryAt - now) / 1000))}s.`
+      : "";
   const bannerMessage =
     connection.problem && connection.state !== "connecting"
-      ? `${connection.problem.title}. ${connection.problem.message} Cached data may be out of date.`
+      ? `${connection.problem.title}. ${connection.problem.message}${retryIn} Cached data may be out of date.`
       : connection.state === "reconnecting"
       ? `Connection lost. Reconnecting (attempt ${connection.reconnectAttempt})… Cached data may be out of date.`
       : connection.state === "connecting"

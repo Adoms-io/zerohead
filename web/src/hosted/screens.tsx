@@ -90,7 +90,7 @@ export function HostedFrame({
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
             <span className="min-w-0 break-all">Signed in as {account.user.email}</span>
             {onSignOut ? (
-              <Button size="sm" variant="ghost" onClick={onSignOut}>
+              <Button size="sm" variant="ghost" className="-ml-2.5" onClick={onSignOut}>
                 <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
                 Sign out
               </Button>

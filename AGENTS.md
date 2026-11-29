@@ -38,8 +38,10 @@ app has their screens too (approvals, spending, usage, held agents, notification
 zerohead Connect exists on the computer's side: the service (`connect/`), the computer's
 client (`crates/link`) and the device library (`connect/device/`), with `zerohead connect`
 / `disconnect` linking the install and `zerohead serve` serving verified device sessions
-through the relay with the `/ws` code (`plan/05` §9). The hosted web app that uses it is not
-built yet, and nothing is deployed.
+through the relay with the `/ws` code (`plan/05` §9). The hosted web app uses it: the same `web/`
+app built in hosted mode (sign in, register this browser, pick the computer, then the same screens
+through the encrypted relay), served by the Connect worker under a strict Content-Security-Policy,
+plus a Remote access screen in Settings. Nothing is deployed.
 Next: the rest of `plan/04-first-build.md`; `plan/06-build-log.md` tracks each
 layer.
 
@@ -61,6 +63,8 @@ layer.
 | `connect/` | The hosted Connect service (TypeScript, Cloudflare Workers): accounts, relay, access passes, push relay. `connect/PROTOCOL.md` is the wire contract; `connect/README.md` |
 | `connect/device/` | The device library a browser uses to reach a computer through the relay. `connect/device/README.md` |
 | `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand. `web/public/push-sw.js` is the Web Push and notification-tap code, imported by the generated service worker (`importScripts` in `web/vite.config.ts`) |
+| `web/src/hosted/` | Only the hosted build (`--mode hosted`, flag `__ZEROHEAD_HOSTED__`): the relay socket and its framing, sign in, this device, computers, the connection-problem screen, the account calls. `web/src/api/problems.ts` maps every close code to a state. The one API client (`web/src/api/ws.ts`) connects either way. Output: `web/dist-hosted` |
+| `connect/src/hosted-app.ts` | How the Connect worker serves `web/dist-hosted`: the headers and the policy of every response that carries the app (`plan/05` §9, "The hosted app") |
 | `crates/runner/ADAPTER-NOTES.md` | Real CLI flags, documented formats, and adapter command lines (`claude_code`, `codex`, `opencode`, `pi`, `http`, `process`) |
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
@@ -73,7 +77,7 @@ Built so far: the Rust server (`crates/`, including company memory and the
 `claude_code`, `codex`, `opencode`, `pi`, `http`, and `process` adapters), the
 web app (`web/`, including the company memory, approvals, spending and notification
 screens), and Connect's service, client and device library, wired into the server and CLI.
-Cursor (sidecar), Connect's hosted web app, and the connectors are planned.
+Cursor (sidecar) and the connectors are planned.
 
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,
   running as a per-user background service. No WSL requirement.
@@ -113,10 +117,10 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Is it running? | `cargo run -p zerohead -- status` |
 | Link to Connect | `cargo run -p zerohead -- connect --url <https service>` (`--relink` to replace a link); `connect status`, `connect refuse <id>`, `connect allow <id>`, `disconnect`. Plain http only for a loopback address |
 | Connect service check & test | `pnpm --dir connect install --frozen-lockfile`, then `pnpm --dir connect typecheck && pnpm --dir connect test` |
-| Connect end-to-end run | `pnpm --dir connect interop` (local only, ~4 minutes): the real service in local workerd, the link example, the device library, and a stage that drives the real `zerohead serve`. Not part of CI. Deploys nothing |
+| Connect end-to-end run | `pnpm --dir connect interop` (local only, ~10 minutes): the real service in local workerd, the link example, the device library, a stage that drives the real `zerohead serve`, and a browser stage (`connect/scripts/interop-browser.ts`) in which Playwright's Chromium drives the hosted app at 360×740 and 1280×800. Needs `pnpm --dir web install` and Playwright's Chromium (`pnpm --dir web exec playwright install chromium`); builds the hosted app itself. Screenshots go to `connect/interop-screenshots/` (and `ZEROHEAD_E2E_SCREENSHOT_COPY_DIR` if set). Not part of CI. Deploys nothing |
 | Web dev server | `pnpm --dir web dev` (proxies `/ws` and `/api` to the server) |
 | Web check & test | `pnpm --dir web typecheck && pnpm --dir web test` |
-| Web build | `pnpm --dir web build` (outputs `web/dist`) |
+| Web build | `pnpm --dir web build` (outputs `web/dist`); `pnpm --dir web build:hosted` builds the hosted app (outputs `web/dist-hosted`, which the Connect worker serves) |
 | Web browser test | `pnpm --dir web e2e` (Playwright). Not part of CI |
 | Real-agent smoke | `ZEROHEAD_REAL_AGENTS=1 cargo test -p zerohead-server --test real_agents -- --ignored --nocapture real_claude` (and `real_codex`). Ignored unless that variable is set. Each run spends the subscription. Never run these in CI, and never run them unless the owner asks |
 
@@ -127,6 +131,7 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 - Tests use `zerohead-fake-agent` (`crates/fake-agent`), found through
   `zerohead_fake_agent::binary_path()`. The real-agent smokes above are the only
   exception, and only when the owner asks.
+- The hosted app runs under a Content-Security-Policy with no inline script or style, no `eval`, no `data:` image and nothing from another address (`connect/src/hosted-app.ts`). Keep every change to `web/` inside it: styles in the stylesheet, no `<style>` injected at run time, no font or script from a CDN. `pnpm --dir connect interop` fails on a violation. In the hosted build, nothing about the computer may be asked over plain HTTP (`/api/health`, `/api/pair`): it all goes through the channel.
 - Changing a type in `crates/core` changes the generated TypeScript. CI fails if
   the committed files are stale.
 

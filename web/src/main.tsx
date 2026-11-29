@@ -7,6 +7,13 @@ import { appRoutes } from "./App";
 import { registerServiceWorker } from "./lib/pwa";
 import "./styles/app.css";
 
+if (__ZEROHEAD_HOSTED__) {
+  // The service puts a nonce for styles in the page. The libraries that add a <style> element
+  // when a dialog opens look for it here.
+  const nonce = document.querySelector('meta[name="csp-nonce"]')?.getAttribute("content");
+  if (nonce) (window as unknown as { __webpack_nonce__?: string }).__webpack_nonce__ = nonce;
+}
+
 registerServiceWorker();
 
 const queryClient = new QueryClient({

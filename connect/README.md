@@ -32,11 +32,23 @@ See [PROTOCOL.md](./PROTOCOL.md) for the full wire specification (HTTP routes, R
    pnpm run db:migrate:local
    ```
 
-4. **Start the local Worker + D1 + Durable Objects server:**
+4. **Build the hosted web app** (the Worker serves it from `../web/dist-hosted`, and `wrangler dev` refuses to start without that folder):
+   ```bash
+   pnpm --dir ../web install --frozen-lockfile
+   pnpm --dir ../web build:hosted
+   ```
+
+5. **Start the local Worker + D1 + Durable Objects server:**
    ```bash
    pnpm run dev
    ```
-   The service listens on `http://127.0.0.1:8787`. Visit `/health`, `/.well-known/jwks.json`, `/v1/push/vapid-public-key`, or `/device`.
+   The service listens on `http://127.0.0.1:8787`. Open it for the app, or visit `/health`, `/.well-known/jwks.json`, `/v1/push/vapid-public-key`, or `/device`.
+
+---
+
+## The hosted web app
+
+The Worker serves the hosted build of `web/` (`pnpm --dir web build:hosted` → `web/dist-hosted`) from its own address, with `assets` in `wrangler.jsonc` and `src/hosted-app.ts`. The Worker runs first for every request, so the service's own routes (`/v1/*`, `/api/auth/*`, the relay socket, `/device`, `/health`, `/.well-known/*`) can never be shadowed by a file or by the app's page; an unknown address under `/v1/`, `/api/` or `/.well-known/` is the service's JSON `404`. Every response that carries the app has a strict Content-Security-Policy (nothing but the service's own address, no inline script or style, no `eval`, no framing), `nosniff`, `Referrer-Policy: no-referrer` and `X-Frame-Options: DENY`; the page, the manifest and the service worker are `no-store`, and files with a hash in their name are cached for a year. The exact policy and the reasons are in `plan/05` §9 ("The hosted app"). The tests (`test/hosted-app.test.ts`) serve a small fixture (`test/app-fixture/`), so they do not need the web build.
 
 ---
 
@@ -79,6 +91,7 @@ It runs the three real parts against each other over loopback:
 - **the computer**: the Rust client `zerohead-link`, as the example program `crates/link/examples/interop_computer.rs`, linked through the real device-code flow;
 - **the device**: the library in [`device/`](./device/README.md);
 - **zerohead itself**: the `zerohead` binary (`serve`, `connect`, `disconnect`), in the last stage.
+- **a browser** (the browser stage, below): Playwright's Chromium drives the hosted web app, served by this Worker, against the real `zerohead serve`.
 
 Both clients reach the service through a recording proxy (`scripts/interop-proxy.ts`). The proxy sees every HTTP body and every WebSocket frame that enters or leaves the service, tells the computer's requests from the run's own, and can alter a frame in transit the way a hostile relay could. A small local listener stands in for the browser push service.
 
@@ -101,9 +114,26 @@ Both clients reach the service through a recording proxy (`scripts/interop-proxy
 | The real zerohead server | `zerohead serve` with a fresh data directory, never linked, makes no request to the service. `zerohead connect` refuses a plain `http` address, then links the running server through the device-code flow (and says so instead of linking twice). The device library calls zerohead's API through the relay (`companies.list`, `companies.create`, `events.subscribe`, `projects.create`, `connect.status`, `devices.list`) and receives its events; none of that text reaches the service. `push.test` arrives at the stand-in push service through the service, and decrypts. `zerohead connect refuse` closes the device's session with `4401` and turns its next one away until `zerohead connect allow`. After `zerohead disconnect` the session closes with `4003`, the server does not connect again, and the service no longer lists the computer or issues passes for it. The server stops cleanly. |
 | Cleanup | Every process the run started has exited and nothing answers on the service's port. This also happens when a check fails. |
 
+### The browser stage
+
+`scripts/interop-browser.ts` runs after the stages above, once everything has stopped, with its own service, proxy, computer and browser. It builds the hosted app (`pnpm --dir web build:hosted`), starts the Worker serving it, links a fresh `zerohead serve`, and drives the app in Chromium (the new headless mode of the full browser, which is what lets a notification permission be granted) at 360×740 and 1280×800: a pass for each size, each with its own account.
+
+| Check | How |
+|---|---|
+| The app and its headers | The page, a deep link and the service's own pages (`/device`, `/health`) are served as they should be; every response that carries the app has the policy, `nosniff`, no referrer, no framing, and the page is `no-store`. |
+| Account, device, computer | An account is created in the app; this browser is registered once (its key is checked to be non-extractable and no session is in `localStorage`, `sessionStorage` or a script-readable cookie); `zerohead connect` links the computer, and the app opens it without a tap. |
+| Through the channel | A company is created and shown; a task created by another client on `/ws` appears live. Their text never appears in any frame or body the service handled. |
+| Remote access | Linked, online, with this device listed and marked. |
+| Notifications | Turned on (the service's key, the endpoint at the service, the keys at the computer); a test arrives at the stand-in push service through the service, is decrypted with the subscription's keys, and is shown by the app's service worker. A tap's message opens the right screen, and so does a cold start at that path. Turned off removes both. Headless Chromium cannot subscribe (that needs Google's push service), so the page gets a `PushManager` that hands out a subscription whose endpoint is the stand-in on loopback; everything after that is the real code. |
+| States | The computer stopped: the app says it is offline and retries slowly (at most 4 attempts in 12 s) and comes back by itself. The device refused on the computer: the app says so, makes at most one more attempt in 10 s, and returns once allowed and the owner presses Try again. A second device on the free plan: the limit is explained; removing the other device shows "removed from your account" on the first browser and lets it register again. |
+| Sign out | The account session ends at the service; the device and its key stay. |
+| Throughout | No console error or warning, no Content-Security-Policy violation, no request to any address but the service's. |
+
+Screenshots of every screen and state are written to `connect/interop-screenshots/` (git-ignored) and, if `ZEROHEAD_E2E_SCREENSHOT_COPY_DIR` is set, to that folder too. `ZEROHEAD_INTEROP_PASS=phone` (or `desktop`) runs one size; run the stage alone with `node node_modules/tsx/dist/cli.mjs scripts/interop-browser.ts` from `connect/`.
+
 ### What it does not prove
 
-Nothing is deployed. No Cloudflare account, no real email and no real push service are involved, and the run contacts nothing outside this machine. So it says nothing about the deployed platform: its WebSocket size limits, hibernation in production, real push services, or TLS. The device library runs in Node here, not in a browser. The end-to-end encryption design itself has not had a security review (PROTOCOL.md §7).
+Nothing is deployed. No Cloudflare account, no real email and no real push service are involved, and the run contacts nothing outside this machine. So it says nothing about the deployed platform: its WebSocket size limits, hibernation in production, real push services, or TLS. The device library runs in Node in the stages above, and in Chromium in the browser stage; no Safari, Firefox or phone is involved. The end-to-end encryption design itself has not had a security review (PROTOCOL.md §7).
 
 ### What the run changes
 
@@ -136,7 +166,9 @@ Do not run these steps during automated/local test runs. When ready to deploy to
    - Update `vars.VAPID_SUBJECT` to your contact URI (e.g., `mailto:ops@<your-domain>`).
    - Add a `routes` entry (custom domain) in `wrangler.jsonc` or bind the custom domain in the Cloudflare dashboard.
 
-5. **Generate and upload production secrets:**
+5. **Build the hosted web app** the Worker serves: `pnpm --dir ../web install --frozen-lockfile && pnpm --dir ../web build:hosted`.
+
+6. **Generate and upload production secrets:**
    Generate strong production values locally (e.g. using `pnpm run generate:dev-vars` into a temporary file, or `openssl` / WebCrypto) and upload each secret via Wrangler (never commit them):
    ```bash
    pnpm exec wrangler secret put BETTER_AUTH_SECRET
@@ -145,12 +177,12 @@ Do not run these steps during automated/local test runs. When ready to deploy to
    ```
    - To rotate the access-pass signing key without invalidating existing passes, set `ACCESS_PASS_EXTRA_PUBLIC_JWKS` to a JSON array containing the previous public JWK(s) before rotating `ACCESS_PASS_PRIVATE_KEY_JWK`.
 
-6. **Deploy the Worker:**
+7. **Deploy the Worker:**
    ```bash
    pnpm exec wrangler deploy
    ```
 
-7. **Verify post-deploy:**
+8. **Verify post-deploy:**
    - `GET https://connect.<your-domain>/health` -> `{"ok":true,"service":"zerohead-connect"}`
    - `GET https://connect.<your-domain>/.well-known/jwks.json` -> verify public key only (no `"d"` field)
    - `GET https://connect.<your-domain>/v1/push/vapid-public-key` -> verify 87-char base64url VAPID public key

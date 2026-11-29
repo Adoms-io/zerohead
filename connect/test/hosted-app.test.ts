@@ -79,12 +79,31 @@ describe("the hosted app", () => {
     for (const path of paths) {
       const response = await get(path, navigate);
       const csp = response.headers.get("content-security-policy") ?? "";
-      expect(csp, path).toBe(contentSecurityPolicy(BASE_URL));
+      const nonce = /'nonce-([^']+)'/.exec(csp)?.[1];
+      const isPage = (response.headers.get("content-type") ?? "").includes("text/html");
+      expect(csp, path).toBe(contentSecurityPolicy(BASE_URL, isPage ? nonce : undefined));
+      expect(Boolean(nonce), path).toBe(isPage);
       expect(response.headers.get("x-content-type-options"), path).toBe("nosniff");
       expect(response.headers.get("referrer-policy"), path).toBe("no-referrer");
       expect(response.headers.get("x-frame-options"), path).toBe("DENY");
       expect(csp, path).toContain("frame-ancestors 'none'");
     }
+  });
+
+  it("gives each page its own nonce for styles, in the policy and in the page, and never the same twice", async () => {
+    const seen = new Set<string>();
+    for (const path of ["/", "/", "/tasks", "/settings"]) {
+      const response = await get(path, navigate);
+      const nonce = /style-src 'self' 'nonce-([A-Za-z0-9_-]{24})'/.exec(response.headers.get("content-security-policy") ?? "")?.[1];
+      expect(nonce, path).toBeTruthy();
+      const body = await response.text();
+      expect(body).toContain(`<meta name="csp-nonce" content="${nonce}" />`);
+      expect(body).not.toContain("__CSP_NONCE__");
+      seen.add(nonce!);
+    }
+    expect(seen.size).toBe(4);
+    // Scripts never get one: only what the app's dialogs need.
+    expect((await get("/", navigate)).headers.get("content-security-policy")).toMatch(/script-src 'self';/);
   });
 
   it("allows nothing but its own address", () => {
@@ -101,6 +120,7 @@ describe("the hosted app", () => {
     expect(csp).not.toContain("unsafe-eval");
     expect(csp).not.toContain("data:");
     expect(csp).not.toContain("*");
+    expect(contentSecurityPolicy("https://connect.example", "abc")).toContain("style-src 'self' 'nonce-abc'");
     // On a loopback address the socket is plain ws, and only to that same address.
     expect(contentSecurityPolicy("http://127.0.0.1:8787")).toContain("connect-src 'self' ws://127.0.0.1:8787");
   });
@@ -114,7 +134,7 @@ describe("the hosted app", () => {
       "public, max-age=31536000, immutable",
     );
     expect((await get("/assets/index-Qrs456tuv.css")).headers.get("cache-control")).toContain("immutable");
-    expect(appHeaders(new URL("https://x.test/assets/missing-Abc123xyz.js"))["Cache-Control"]).toContain("immutable");
+    expect(appHeaders("https://x.test", "/assets/missing-Abc123xyz.js")["Cache-Control"]).toContain("immutable");
   });
 
   it("still refuses a /v1 request from another origin", async () => {

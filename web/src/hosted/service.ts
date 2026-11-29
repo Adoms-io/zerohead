@@ -60,9 +60,14 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
   return (await response.json().catch(() => ({}))) as T;
 }
 
-/** The signed-in account, or `null` when there is no session. */
+/**
+ * The signed-in account, or `null` when there is no session. The session route answers `null`
+ * for "nobody" with a 200, so a signed-out page does not make the browser log a failed request.
+ */
 export async function getAccount(): Promise<AccountInfo | null> {
   try {
+    const session = await call<{ user?: unknown } | null>("GET", "/api/auth/get-session");
+    if (!session?.user) return null;
     return await call<AccountInfo>("GET", "/v1/me");
   } catch (error) {
     if (error instanceof DeviceRequestError && error.status === 401) return null;

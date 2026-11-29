@@ -3,10 +3,6 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { VitePWA } from "vite-plugin-pwa";
 
-// What the page itself says about what it may load. The service's headers say the same, and more.
-const HOSTED_META_CSP =
-  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; object-src 'none';";
-
 const apiTarget =
   (globalThis as { process?: { env?: Record<string, string | undefined> } })
     .process?.env?.ZEROHEAD_API_TARGET ?? "http://127.0.0.1:4747";
@@ -20,18 +16,21 @@ export default defineConfig(({ mode }) => {
   define: { __ZEROHEAD_HOSTED__: JSON.stringify(hosted) },
   build: hosted ? { outDir: "dist-hosted", emptyOutDir: true } : {},
   plugins: [
-    // The hosted page is protected by the service's response headers. This copy in the page keeps
-    // the same limits if the file is ever served some other way (`frame-ancestors` cannot be
-    // set from a <meta> element, so it is only in the header).
+    // The hosted page is protected by the service's response headers, which carry a fresh nonce
+    // for styles with every page (connect/src/hosted-app.ts replaces the placeholder). A policy
+    // in a <meta> element could not know that nonce and would block what the header allows, so
+    // the hosted page has none.
     {
       name: "zerohead-hosted-csp",
       apply: "build",
       transformIndexHtml(html) {
         if (!hosted) return html;
-        return html.replace(
-          /content="default-src[^"]*"/,
-          `content="${HOSTED_META_CSP}"`,
-        );
+        return html
+          .replace(/\s*<meta\s+http-equiv="Content-Security-Policy"[^>]*>/, "")
+          .replace(
+            /(<meta charset="UTF-8"\s*\/>)/,
+            '$1\n    <meta name="csp-nonce" content="__CSP_NONCE__" />',
+          );
       },
     },
     // Relax inline script CSP only in the Vite dev server (React Fast Refresh injects a preamble)

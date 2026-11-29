@@ -1,4 +1,5 @@
 import type { Env } from "./env.js";
+import { getIssuer } from "./env.js";
 import { ConnectError, errorResponse } from "./errors.js";
 
 /**
@@ -15,13 +16,19 @@ const SERVICE_PREFIXES = ["/v1/", "/api/", "/.well-known/"];
  * from its own address, and connect only there (the API and the relay socket). It has no inline
  * script and no `eval`, cannot be shown inside another page, and cannot be turned into a base
  * for other addresses or post a form anywhere else.
+ *
+ * The one thing beyond that is a nonce for styles, on the page only. The dialogs and menus of
+ * the app (Radix) lock page scrolling by adding a small `<style>` element when they open, and
+ * that library puts the page's nonce on it. A nonce is made for each response and is not
+ * guessable, and the page cannot run a script of its own to use it, so this lets in exactly
+ * those elements and nothing else.
  */
-export function contentSecurityPolicy(origin: string): string {
+export function contentSecurityPolicy(origin: string, nonce?: string): string {
   const socket = origin.replace(/^http/, "ws");
   return [
     "default-src 'none'",
     "script-src 'self'",
-    "style-src 'self'",
+    nonce ? `style-src 'self' 'nonce-${nonce}'` : "style-src 'self'",
     "img-src 'self'",
     "font-src 'self'",
     // `'self'` covers the WebSocket in current browsers; the explicit address covers the rest.
@@ -40,9 +47,13 @@ function isHashed(pathname: string): boolean {
   return /^\/assets\/[^/]+-[A-Za-z0-9_-]{6,}\.[a-z0-9]+$/.test(pathname);
 }
 
-export function appHeaders(url: URL): Record<string, string> {
+/**
+ * `origin` is the service's own address (`BETTER_AUTH_URL`), not what a proxy in front of it
+ * says: it is the address the owner trusts, and the one the Origin checks use.
+ */
+export function appHeaders(origin: string, pathname: string, nonce?: string): Record<string, string> {
   return {
-    "Content-Security-Policy": contentSecurityPolicy(url.origin),
+    "Content-Security-Policy": contentSecurityPolicy(origin, nonce),
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "X-Frame-Options": "DENY",
@@ -51,8 +62,16 @@ export function appHeaders(url: URL): Record<string, string> {
     "Cross-Origin-Resource-Policy": "same-origin",
     // The page, the manifest and the service worker are always fetched fresh, so the hosted app
     // is always the latest. Only hashed files are kept.
-    "Cache-Control": isHashed(url.pathname) ? "public, max-age=31536000, immutable" : "no-store",
+    "Cache-Control": isHashed(pathname) ? "public, max-age=31536000, immutable" : "no-store",
   };
+}
+
+/** What `web/vite.config.ts` puts in the page's `<meta name="csp-nonce">`. */
+const NONCE_PLACEHOLDER = "__CSP_NONCE__";
+
+function randomNonce(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(18));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_");
 }
 
 /** The browser is asking for a page, not for a script or an image that is not there. */
@@ -79,7 +98,19 @@ export async function serveApp(request: Request, env: Env): Promise<Response> {
     response = await env.ASSETS.fetch(new Request(`${url.origin}/`, request));
   }
   const headers = new Headers(response.headers);
-  for (const [name, value] of Object.entries(appHeaders(url))) headers.set(name, value);
+  // The page carries a fresh nonce, in its policy and in a <meta> element the app reads once.
+  const isPage = (headers.get("content-type") ?? "").includes("text/html");
+  const nonce = isPage ? randomNonce() : undefined;
+  for (const [name, value] of Object.entries(appHeaders(new URL(getIssuer(env)).origin, url.pathname, nonce))) {
+    headers.set(name, value);
+  }
+  if (nonce && request.method === "GET") {
+    return new Response((await response.text()).replaceAll(NONCE_PLACEHOLDER, nonce), {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+  }
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,

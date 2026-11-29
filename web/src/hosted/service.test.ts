@@ -52,12 +52,20 @@ describe("the account calls", () => {
     await expect(signIn("a@b.co", "x")).rejects.toBeInstanceOf(DeviceRequestError);
   });
 
-  it("no session is `null`, not an error; any other failure is", async () => {
-    respond(401, { error: { code: "unauthenticated", message: "Valid account session required" } });
+  it("no session is `null`, not an error, and not a failed request; any other failure is", async () => {
+    const none = respond(200, null);
+    expect(await getAccount()).toBeNull();
+    expect(none.mock.calls.map(([url]) => url)).toEqual(["/api/auth/get-session"]);
+    // The session ended between the two calls.
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ user: { id: "u" } })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { code: "unauthenticated", message: "x" } }), { status: 401 }));
     expect(await getAccount()).toBeNull();
     respond(500, { error: { code: "internal_error", message: "x" } });
     await expect(getAccount()).rejects.toMatchObject({ status: 500 });
-    respond(200, { user: { id: "u", email: "e", name: "n" }, plan: {}, usage: {} });
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(new Response(JSON.stringify({ user: { id: "u" } })))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ user: { id: "u", email: "e", name: "n" }, plan: {}, usage: {} })));
     expect((await getAccount())?.user.id).toBe("u");
   });
 });

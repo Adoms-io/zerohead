@@ -279,6 +279,18 @@ async function main(): Promise<void> {
     await cleanup();
   }
   console.log(`\ninterop: all ${passed.length} checks passed, everything stopped`);
+
+  // The browser stage starts its own service, computer and browser, after everything above has
+  // stopped (see scripts/interop-browser.ts).
+  console.log("\nbrowser stage: the hosted web app in Chromium");
+  await new Promise<void>((resolve, reject) => {
+    const stage = spawn(process.execPath, [path.join(connectDir, "node_modules", "tsx", "dist", "cli.mjs"), path.join(connectDir, "scripts", "interop-browser.ts")], {
+      cwd: connectDir,
+      stdio: "inherit",
+    });
+    stage.once("error", reject);
+    stage.once("exit", (code) => (code === 0 ? resolve() : reject(new Error(`the browser stage failed (exit ${code})`))));
+  });
 }
 
 async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Promise<void> {

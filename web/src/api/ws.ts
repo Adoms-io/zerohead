@@ -37,6 +37,11 @@ export interface RelayOptions {
   /** This device's ID at the Connect service, to find its own entry in `devices.list`. */
   deviceId: string;
   /**
+   * The name it was registered under. The computer learns it from the service a moment after the
+   * first session, and calls the device "Connect device" until then; this device knows better.
+   */
+  deviceName?: string;
+  /**
    * Requests waiting for an answer at one time. The computer closes a session that has more than
    * 32 waiting, so the default stays well under that; the rest wait here, unsent.
    */
@@ -597,8 +602,8 @@ export class ZeroheadClient {
       .then(([, listed]) => {
         if (this.socket !== ws) return;
         const devices = (listed as MethodResult<"devices.list">).devices;
-        const own = devices.find((device) => device.connect_device_id === relay.deviceId) ?? null;
-        this.becomeConnected(ws, own);
+        const found = devices.find((device) => device.connect_device_id === relay.deviceId);
+        this.becomeConnected(ws, found ? { ...found, name: relay.deviceName ?? found.name } : null);
       })
       .catch((error: unknown) => {
         if (this.socket !== ws) return;

@@ -1,6 +1,6 @@
 # The device library (`connect/device/`)
 
-The phone's half of zerohead Connect: everything [PROTOCOL.md](../PROTOCOL.md) asks of a device (§9). The web app will use it to reach a computer through the relay.
+The phone's half of zerohead Connect: everything [PROTOCOL.md](../PROTOCOL.md) asks of a device (§9). The hosted web app (`web/src/hosted/`) uses it to reach a computer through the relay.
 
 It has no UI and no framework. It uses only WebCrypto, `fetch` and the standard `WebSocket`, so the same code runs in a browser and in Node 22 or newer. Its one dependency is [`@hpke/core`](https://github.com/dajiaji/hpke-js) (MIT) for HPKE.
 
@@ -57,6 +57,8 @@ A refused account call throws `DeviceRequestError` with the HTTP `status` and th
 ### The device key
 
 The key pair is P-256 ECDH, created with `extractable: false`. Nothing in the library, and no script on the page, can read the private key. `IndexedDbKeyStore` stores the `CryptoKey` objects themselves. A store that returns an extractable private key is refused.
+
+`deleteDeviceStorage()` deletes the key pair and every pin together ("forget this device"); the next `DeviceClient` makes a new key, and the device has to be registered again.
 
 To write your own store, implement `KeyStore` (`load`, `save`) or `ComputerPinStore` (`get`, `pin`).
 
@@ -118,4 +120,4 @@ A browser cannot send close codes `1003` and `1009`, so for those two the socket
 
 ## Not verified
 
-The library has not run in a browser. Its tests run in Node, where IndexedDB is a stand-in (`fake-indexeddb`). The end-to-end encryption design has not had a security review (PROTOCOL.md §7).
+Its tests run in Node, where IndexedDB is a stand-in (`fake-indexeddb`); the browser stage of `pnpm --dir connect interop` runs it in Chromium (not Safari or Firefox). The end-to-end encryption design has not had a security review (PROTOCOL.md §7).
