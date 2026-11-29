@@ -16,6 +16,8 @@ const EXTRA: &str = "extra-secret-value-9f3c";
 fn spec(scenario: &str, timeout: Duration) -> RunSpec {
     RunSpec {
         run_id: "run-proc-1".into(),
+        agent_id: "agent-1".into(),
+        task_id: None,
         adapter: AdapterKind::Process,
         config: json!({
             "command": zerohead_fake_agent::binary_path(),
@@ -217,6 +219,8 @@ async fn token_lives_only_in_private_file_never_in_args_or_events_and_is_removed
         assert!(!raw.contains(SENTINEL), "{ending}: {raw}");
         assert_eq!(info["argv_has_token"], json!(false), "{ending}: {info}");
         assert_eq!(info["token_in_file"], json!(true), "{ending}: {info}");
+        // The token is not an environment value: only the path of its file is.
+        assert_eq!(info["token_in_env"], json!(false), "{ending}: {info}");
         assert_eq!(info["run_id"], json!("run-proc-1"), "{ending}: {info}");
         assert_eq!(
             info["mcp_url"],
@@ -262,6 +266,39 @@ async fn token_lives_only_in_private_file_never_in_args_or_events_and_is_removed
         }
         let _ = std::fs::remove_file(&report);
     }
+}
+
+async fn report_of(mut spec: RunSpec, name: &str) -> serde_json::Value {
+    let report = std::env::temp_dir().join(format!(
+        "zerohead-proc-report-{}-{name}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&report);
+    spec.config["env"]["ZEROHEAD_FAKE_REPORT"] = json!(report);
+    let run = start(spec).await;
+    let info = wait_for_report(&report).await;
+    all_events(run).await;
+    let _ = std::fs::remove_file(&report);
+    info
+}
+
+#[tokio::test]
+async fn the_program_gets_the_agent_id_and_the_task_id_when_there_is_one() {
+    let mut with_task = spec("text_only", PATIENCE);
+    with_task.agent_id = "agent-7".into();
+    with_task.task_id = Some("task-42".into());
+    let info = report_of(with_task, "with-task").await;
+    assert_eq!(info["run_id"], json!("run-proc-1"), "{info}");
+    assert_eq!(info["agent_id"], json!("agent-7"), "{info}");
+    assert_eq!(info["task_id"], json!("task-42"), "{info}");
+
+    // No task: the variable is absent, even if something upstream had set it.
+    let mut without_task = spec("text_only", PATIENCE);
+    without_task.agent_id = "agent-7".into();
+    without_task.env = vec![("ZEROHEAD_TASK_ID".into(), "stale".into())];
+    let info = report_of(without_task, "no-task").await;
+    assert_eq!(info["agent_id"], json!("agent-7"), "{info}");
+    assert_eq!(info["task_id"], json!(null), "{info}");
 }
 
 #[tokio::test]

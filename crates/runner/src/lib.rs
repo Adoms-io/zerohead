@@ -37,6 +37,10 @@ pub use zerohead_core::{AdapterKind, RunEvent, RunOutcome};
 #[derive(Debug, Clone)]
 pub struct RunSpec {
     pub run_id: String,
+    /// The agent this run belongs to.
+    pub agent_id: String,
+    /// The task this run works on. Some runs (an idle check-in, say) have none.
+    pub task_id: Option<String>,
     pub adapter: AdapterKind,
     /// Adapter-specific: command override, model, env, and the other keys that adapter accepts.
     pub config: serde_json::Value,
@@ -62,6 +66,9 @@ pub enum RunnerError {
     Unsupported(AdapterKind),
     #[error("invalid adapter config: {0}")]
     InvalidConfig(String),
+    /// The adapter cannot pass this prompt to its program safely.
+    #[error("the prompt cannot be sent: {0}")]
+    InvalidPrompt(String),
     /// The program is not on `PATH` (or the configured path does not exist).
     #[error("could not find `{command}`. {hint}")]
     MissingCommand { command: String, hint: String },

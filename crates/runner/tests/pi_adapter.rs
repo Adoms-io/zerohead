@@ -16,6 +16,8 @@ const EXTRA: &str = "extra-secret-value-9f3c";
 fn spec(scenario: &str, timeout: Duration) -> RunSpec {
     RunSpec {
         run_id: "run-pi-1".into(),
+        agent_id: "agent-1".into(),
+        task_id: None,
         adapter: AdapterKind::Pi,
         config: json!({
             "command": zerohead_fake_agent::binary_path(),
@@ -116,9 +118,8 @@ async fn successful_run_streams_events_and_finishes() {
     assert_eq!(
         &events[1..],
         [
-            RunEvent::Session {
-                id: "fake-session".into(),
-            },
+            // The stream has a session header; it is not reported, because the run's agent folder
+            // (and the session file in it) is deleted and the session cannot be resumed.
             RunEvent::Text {
                 text: "Hello from the fake agent.".into(),
             },
@@ -182,6 +183,115 @@ async fn failing_exit_and_zero_exit_stream_failures_are_failed() {
             error: Some("the agent exited before it finished".into()),
         }
     );
+}
+
+#[tokio::test]
+async fn a_resume_request_is_ignored_and_no_session_is_reported() {
+    let mut resume = spec("text_only", PATIENCE);
+    resume.resume_session = Some("old-session".into());
+    let events = all_events(start(resume).await).await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RunEvent::Session { .. })),
+        "{events:?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(RunEvent::Finished {
+            outcome: RunOutcome::Succeeded,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn the_owners_pi_folder_is_never_read_copied_or_written() {
+    const AUTH: &[u8] = br#"{"openai":{"type":"oauth","refresh":"single-use-refresh-token"}}"#;
+    for with_mcp in [true, false] {
+        let home = tempfile::tempdir().unwrap();
+        let auth = home.path().join("auth.json");
+        std::fs::write(&auth, AUTH).unwrap();
+        let before = std::fs::metadata(&auth).unwrap().modified().unwrap();
+        let report = std::env::temp_dir().join(format!(
+            "zerohead-pi-owner-report-{}-{with_mcp}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&report);
+
+        let mut spec = spec("text_only", PATIENCE);
+        let folder = json!(home.path());
+        // Every way the owner's folder could be named to the run.
+        spec.config["env"]["PI_CODING_AGENT_DIR"] = folder.clone();
+        spec.config["env"]["HOME"] = folder.clone();
+        spec.config["env"]["USERPROFILE"] = folder.clone();
+        spec.config["env"]["ZEROHEAD_FAKE_REPORT"] = json!(report);
+        spec.env = vec![(
+            "PI_CODING_AGENT_DIR".into(),
+            home.path().display().to_string(),
+        )];
+        if with_mcp {
+            spec.mcp = Some(McpEndpoint {
+                url: "http://127.0.0.1:4747/mcp".into(),
+                token: SENTINEL.into(),
+            });
+        }
+        let run = start(spec).await;
+        let info = wait_for_report(&report).await;
+        all_events(run).await;
+
+        // The run's own folder holds exactly what zerohead wrote, and is not the owner's folder.
+        assert_eq!(
+            info["dir_entries"],
+            json!(["mcp.json"]),
+            "{with_mcp}: {info}"
+        );
+        assert_ne!(
+            info["dir"].as_str().map(PathBuf::from),
+            Some(home.path().to_path_buf()),
+            "{with_mcp}: {info}"
+        );
+        assert_eq!(std::fs::read(&auth).unwrap(), AUTH, "{with_mcp}");
+        assert_eq!(
+            std::fs::metadata(&auth).unwrap().modified().unwrap(),
+            before,
+            "{with_mcp}"
+        );
+        assert_eq!(
+            std::fs::read_dir(home.path()).unwrap().count(),
+            1,
+            "{with_mcp}: the owner's folder gained or lost a file"
+        );
+        let _ = std::fs::remove_file(&report);
+    }
+}
+
+#[tokio::test]
+async fn with_no_provider_key_pis_own_error_ends_the_run_failed_and_is_redacted() {
+    // Pi exits non-zero; and the odd case of exit 0 with no stream must not lose the message.
+    for scenario in ["pi_no_key", "pi_no_key_exit_zero"] {
+        let mut no_key = spec(scenario, PATIENCE);
+        no_key.config["secrets"] = json!([EXTRA]);
+        no_key.config["env"]["ZEROHEAD_FAKE_EXTRA"] = json!(EXTRA);
+        let events = all_events(start(no_key).await).await;
+        let Some(RunEvent::Finished {
+            outcome: RunOutcome::Failed,
+            error: Some(error),
+            ..
+        }) = events.last()
+        else {
+            panic!("{scenario}: {events:?}");
+        };
+        assert!(
+            error.contains("No API key found for provider"),
+            "{scenario}: {error}"
+        );
+        assert!(error.contains("[redacted]"), "{scenario}: {error}");
+        assert!(
+            !format!("{events:?}").contains(EXTRA),
+            "{scenario}: {events:?}"
+        );
+    }
 }
 
 #[tokio::test]

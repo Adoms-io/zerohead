@@ -9,7 +9,8 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use url::{Host, Url};
 
-use crate::redact::{for_run, redact};
+use crate::process::truncate_to;
+use crate::redact::{for_run, redact, strip_partial_secret};
 use crate::{
     AdapterKind, AgentAdapter, CancelHandle, RunEvent, RunHandle, RunOutcome, RunSpec, RunnerError,
 };
@@ -59,10 +60,9 @@ struct RequestBody<'a> {
     prompt: &'a str,
     system_append: Option<&'a str>,
     cwd: String,
+    agent_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     task_id: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    agent_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mcp: Option<RequestMcp<'a>>,
 }
@@ -102,6 +102,9 @@ impl AgentAdapter for Http {
         let client = reqwest::Client::builder()
             // Never follow redirects: the request body carries the per-run MCP token.
             .redirect(reqwest::redirect::Policy::none())
+            // Always connect directly. A proxy named by the environment or the system is not the
+            // agent the token was made for, and it would see the whole request.
+            .no_proxy()
             .build()
             .map_err(|error| {
                 RunnerError::InvalidConfig(format!("could not build HTTP client: {error}"))
@@ -180,13 +183,6 @@ fn parse_config(config: &Value) -> Result<ParsedConfig, RunnerError> {
     })
 }
 
-fn env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    env.iter()
-        .rev()
-        .find(|(name, _)| name == key)
-        .map(|(_, value)| value.as_str())
-}
-
 fn build_request_body(
     spec: &RunSpec,
     url: &Url,
@@ -206,8 +202,8 @@ fn build_request_body(
         prompt: &spec.prompt,
         system_append: spec.system_append.as_deref(),
         cwd: spec.cwd.to_string_lossy().into_owned(),
-        task_id: env_value(&spec.env, "ZEROHEAD_TASK_ID"),
-        agent_id: env_value(&spec.env, "ZEROHEAD_AGENT_ID"),
+        agent_id: &spec.agent_id,
+        task_id: spec.task_id.as_deref(),
         mcp,
     };
     Ok((serde_json::to_string(&payload)?, warning))
@@ -242,7 +238,7 @@ async fn run_http(
         let _ = events.send(RunEvent::Stderr { line }).await;
     }
 
-    let request = execute_request(&client, parsed.url, parsed.headers, body);
+    let request = execute_request(&client, parsed.url, parsed.headers, body, &secrets);
     let finished = tokio::select! {
         outcome = request => match outcome {
             Ok(result_text) => {
@@ -286,6 +282,7 @@ async fn execute_request(
     url: Url,
     headers: HeaderMap,
     body: String,
+    secrets: &[String],
 ) -> Result<Option<String>, String> {
     let mut request = client.post(url);
     if !headers.contains_key(CONTENT_TYPE) {
@@ -303,7 +300,7 @@ async fn execute_request(
         return Err(format!("HTTP {} redirect not followed", status.as_u16()));
     }
     if !status.is_success() {
-        let snippet = read_capped_text(&mut response, ERROR_SNIPPET_CAP, false).await;
+        let snippet = error_snippet(&mut response, secrets).await;
         let snippet = snippet.trim();
         return if snippet.is_empty() {
             Err(format!("HTTP {}", status.as_u16()))
@@ -340,20 +337,26 @@ async fn read_bounded_body(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-async fn read_capped_text(response: &mut reqwest::Response, limit: usize, _strict: bool) -> String {
+/// The start of a non-2xx body, safe to store. It reads a little past the cap so that a secret
+/// that starts inside the cap is whole when it is replaced. The whole text is redacted first and
+/// cut second, and a fragment of a secret left at the cut is removed.
+async fn error_snippet(response: &mut reqwest::Response, secrets: &[String]) -> String {
+    let longest = secrets.iter().map(String::len).max().unwrap_or(0);
+    let limit = ERROR_SNIPPET_CAP + longest;
     let mut bytes = Vec::new();
     while let Ok(Some(chunk)) = response.chunk().await {
-        let remaining = limit.saturating_sub(bytes.len());
-        if remaining == 0 {
-            break;
-        }
-        let take = chunk.len().min(remaining);
+        let take = chunk.len().min(limit - bytes.len());
         bytes.extend_from_slice(&chunk[..take]);
         if bytes.len() >= limit {
             break;
         }
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    let mut text = redact(&String::from_utf8_lossy(&bytes), secrets);
+    if text.len() > ERROR_SNIPPET_CAP {
+        truncate_to(&mut text, ERROR_SNIPPET_CAP);
+        strip_partial_secret(&mut text, secrets);
+    }
+    text
 }
 
 /// Parses a 2xx body: if it is a JSON object with a string `result`, returns that string;
@@ -476,6 +479,8 @@ mod tests {
     fn non_loopback_plain_http_withholds_the_token_and_warns() {
         let spec = RunSpec {
             run_id: "r1".into(),
+            agent_id: "agent-1".into(),
+            task_id: Some("task-1".into()),
             adapter: AdapterKind::Http,
             config: json!({"url": "http://example.com/agent"}),
             cwd: std::path::PathBuf::from("/work"),
@@ -485,10 +490,7 @@ mod tests {
                 url: "http://127.0.0.1:4747/mcp".into(),
                 token: "sekret-token-should-not-leak".into(),
             }),
-            env: vec![
-                ("ZEROHEAD_TASK_ID".into(), "task-1".into()),
-                ("ZEROHEAD_AGENT_ID".into(), "agent-1".into()),
-            ],
+            env: Vec::new(),
             resume_session: None,
             timeout: std::time::Duration::from_secs(30),
         };
@@ -496,6 +498,8 @@ mod tests {
         let (body, warning) = build_request_body(&spec, &remote_http).unwrap();
         assert!(!body.contains("sekret-token-should-not-leak"), "{body}");
         let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["agent_id"], "agent-1");
+        assert_eq!(parsed["task_id"], "task-1");
         assert_eq!(parsed["mcp"]["url"], "http://127.0.0.1:4747/mcp");
         assert!(parsed["mcp"].get("token").is_none(), "{parsed}");
         assert!(warning.as_deref().is_some_and(|w| w.contains("withheld")));
@@ -505,5 +509,32 @@ mod tests {
         let parsed: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["mcp"]["token"], "sekret-token-should-not-leak");
         assert!(warning.is_none());
+    }
+
+    #[test]
+    fn a_run_without_a_task_sends_the_agent_id_and_no_task_id() {
+        let mut spec = RunSpec {
+            run_id: "r1".into(),
+            agent_id: "agent-1".into(),
+            task_id: None,
+            adapter: AdapterKind::Http,
+            config: json!({"url": "https://example.com/agent"}),
+            cwd: std::path::PathBuf::from("/work"),
+            prompt: "hello".into(),
+            system_append: None,
+            mcp: None,
+            env: Vec::new(),
+            resume_session: None,
+            timeout: std::time::Duration::from_secs(30),
+        };
+        let url = Url::parse("https://example.com/agent").unwrap();
+        let (body, _) = build_request_body(&spec, &url).unwrap();
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["agent_id"], "agent-1");
+        assert!(parsed.get("task_id").is_none(), "{parsed}");
+        spec.task_id = Some("task-9".into());
+        let (body, _) = build_request_body(&spec, &url).unwrap();
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["task_id"], "task-9");
     }
 }

@@ -578,7 +578,7 @@ The bearer token is the environment variable `ZEROHEAD_MCP_TOKEN`, set on the ch
 
 No arguments are passed; if the command needs arguments, wrap it in a script. `command` is required. The prompt (with `system_append` prepended when set) is written to stdin and stdin is closed. Working directory is `spec.cwd`.
 
-Environment set on the child after `config.env` and `spec.env` so zerohead's values win: `ZEROHEAD_RUN_ID`, and when an MCP endpoint exists, `ZEROHEAD_MCP_URL` and `ZEROHEAD_MCP_TOKEN_FILE` (a current-user-only private file `zerohead-token-<random>/token`, mode `0600` inside a `0700` dir on Unix, removed before `Finished`). The token never appears in arguments.
+Environment set on the child after `config.env` and `spec.env` so zerohead's values win: `ZEROHEAD_RUN_ID`, `ZEROHEAD_AGENT_ID`, `ZEROHEAD_TASK_ID` (absent, not empty, when the run has no task) and, when an MCP endpoint exists, `ZEROHEAD_MCP_URL` and `ZEROHEAD_MCP_TOKEN_FILE` (a current-user-only private file `zerohead-token-<random>/token`, mode `0600` inside a `0700` dir on Unix, removed before `Finished`). The token never appears in arguments.
 
 Each stdout line becomes a `Text` event; stderr lines become `Stderr` events. Exit 0 is `succeeded` with the last non-empty stdout line as `result_text`; any other exit is `failed` with the last 4 KiB of stderr.
 
@@ -591,6 +591,8 @@ No child process is started. Sends one `POST` request with `Content-Type: applic
 ```json
 {
   "run_id": "...",
+  "agent_id": "...",
+  "task_id": "...",
   "prompt": "...",
   "system_append": null,
   "cwd": "...",
@@ -598,11 +600,13 @@ No child process is started. Sends one `POST` request with `Content-Type: applic
 }
 ```
 
-Optional `task_id` and `agent_id` fields are included when present in `spec.env` (`ZEROHEAD_TASK_ID`, `ZEROHEAD_AGENT_ID`); `RunSpec` itself does not carry them.
+`agent_id` is always sent; `task_id` is left out when the run has no task. Both come from `RunSpec::agent_id` and `RunSpec::task_id`, which the engine fills in.
+
+No proxy: the client is built with `no_proxy()`, so `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and the system proxy are never used, for any URL (the body carries the per-run token, and a proxy is not the agent it was made for). **Limit:** an owner who can reach a remote agent only through a proxy cannot use this adapter yet.
 
 Token policy (`runner::http::may_send_token`): the MCP bearer token is included only for `https` URLs or plain `http` loopback addresses (`localhost`, `127.0.0.0/8`, `::1`). For plain `http` to any other host, the run still executes, `mcp.token` is omitted, and a `Stderr` event records why.
 
-A 2xx response is `succeeded` (capped at 1 MiB); if the body is a JSON object with a string `result`, that string is `result_text`, otherwise the raw body text is used. Redirects (3xx), non-2xx responses (body snippet capped at 4 KiB), oversized bodies (> 1 MiB), and transport errors are `failed`. The run's timeout (`TimedOut`) and cancel (`Cancelled`) drop the request future immediately, aborting the connection.
+A 2xx response is `succeeded` (capped at 1 MiB); if the body is a JSON object with a string `result`, that string is `result_text`, otherwise the raw body text is used. Redirects (3xx), non-2xx responses (the body snippet is redacted first, then cut at 4 KiB, then any fragment of a secret left at the cut is removed), oversized bodies (> 1 MiB), and transport errors are `failed`. The run's timeout (`TimedOut`) and cancel (`Cancelled`) drop the request future immediately, aborting the connection.
 
 `config` keys: `url` (required, `http` or `https`), `headers` (optional map; every value is treated as a secret and added to redaction, and never echoed in validation errors), `secrets`. Setting `args` is rejected.
 
@@ -649,10 +653,10 @@ The child receives `XDG_CONFIG_HOME=<private dir>` and `ZEROHEAD_MCP_TOKEN=<toke
 None of the following were executed against a real `opencode` v2.4.2 binary:
 
 1. **Config discovery via `XDG_CONFIG_HOME`:** assumes `opencode run --standalone` reads `$XDG_CONFIG_HOME/opencode/opencode.json` on Linux/macOS/Windows and still loads saved credentials from `XDG_DATA_HOME` (`opencode.db`). Also assumes the task's project directory does not define a conflicting `zerohead` entry in `.opencode/opencode.json` (which has higher precedence).
-2. **Prompt as positional argument and closed stdin:** `run --help` documents `[<message...>]` as positional; assumes closing stdin immediately does not cause `opencode run` to error or stall, and that prompts starting with `-` do not require a `--` separator (which `run --help` does not list).
+2. **Prompt as positional argument and closed stdin:** `run --help` documents `[<message...>]` as positional; assumes closing stdin immediately does not cause `opencode run` to error or stall. The captured help text (`run-help.txt`) does not show that a `--` before the prompt is accepted, so the adapter does not add one: **a prompt that starts with `-` is refused** with an error (`the prompt cannot be sent: …`), since it could be read as an option. The prompt zerohead builds starts with "You are", so this is not met in normal runs. If one real run shows `--` is accepted, add it and drop the refusal.
 3. **`{env:ZEROHEAD_MCP_TOKEN}` substitution:** from v2.4.2 docs; unverified locally with `--standalone` and `oauth: false`.
 4. **`--format json` event schema:** v2.4.2 does not publish a JSONL schema. The tolerant parser (`runner::opencode_stream`) extracts `sessionID`/`session_id`, `type: text|message|assistant` (`part.text`/`text`/`content`), `type: tool_use|tool_call` (`part.tool`, `part.state.{input,status,output,error}`), `type: tool_result`, `type: step_finish|usage|result` (`part.tokens`/`usage`, `cost`), and `type: error`. Any JSON line whose structure does not match, and any malformed/non-JSON line, is emitted verbatim as `RunEvent::Text` and never dropped or failed.
-5. **Exit code semantics:** assumes exit code 0 means success and non-zero means failure; `opencode_stream` does not fail a zero exit on stream content alone.
+5. **Exit code semantics:** assumes exit code 0 means success and non-zero means failure. **Fail closed (assumption to check against one real run):** an explicit `{"type":"error",…}` event makes the run `failed` even when the exit code is 0, with the event's message as the error (`OpenCode reported an error` when the message is not where the parser looks). Nothing else in the stream fails a zero exit. If a real OpenCode prints an `error` event for something it recovers from and still finishes the task, this rule is too strict.
 
 ### Pi
 
@@ -665,16 +669,16 @@ pi \
   [--tools <tools>] \
   [--exclude-tools <tools>] \
   [--append-system-prompt <system_append>] \
-  [--session <session_id>] \
   [--session-dir <session_dir>] \
-  [--agent-dir <private_dir> | --no-mcp] \
+  --agent-dir <private_dir> \
+  [--no-mcp] \
   -- \
   <prompt>
 ```
 
 `provider` requires `model` (validated up front). `thinking` must be one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. `--` terminates option parsing before `<prompt>` so a leading `-` is never parsed as a flag. Stdin is closed immediately. Working directory is `spec.cwd`.
 
-When an MCP endpoint exists, a private per-run directory `zerohead-pi-<random>/` (`0700` on Unix) receives `mcp.json` (`0600` on Unix):
+Every run gets a private per-run directory `zerohead-pi-<random>/` (`0700` on Unix) that receives `mcp.json` (`0600` on Unix) and nothing else. With an MCP endpoint it is:
 
 ```json
 {
@@ -690,11 +694,15 @@ When an MCP endpoint exists, a private per-run directory `zerohead-pi-<random>/`
 }
 ```
 
-Pi 1.7.0 has no per-run `--mcp-config` flag; `--agent-dir` isolates `mcp.json` cleanly without modifying `~/.pi/agent/mcp.json` or writing `.pi/mcp.json` into the project repo (which would also require `--approve`). Because `--agent-dir` also relocates `auth.json`, the adapter copies an existing regular `auth.json` from `PI_CODING_AGENT_DIR` or `~/.pi/agent/auth.json` into the private per-run directory (mode `0600`, deleted when the run ends) so signed-in owners stay signed in. OAuth token refreshes written during a run will not persist back to `~/.pi/agent/auth.json`, and `~/.pi/agent/settings.json` / `models.json` are not copied. When there is no MCP endpoint, `--no-mcp` is passed and no private directory is created.
+Without an endpoint `mcp.json` is `{"mcpServers": {}}` and `--no-mcp` is also passed. `PI_CODING_AGENT_DIR` is removed from the child's environment before `config.env` is applied; `--agent-dir` overrides it anyway (help text).
+
+Pi 1.7.0 has no per-run `--mcp-config` flag; `--agent-dir` isolates `mcp.json` cleanly without modifying `~/.pi/agent/mcp.json` or writing `.pi/mcp.json` into the project repo (which would also require `--approve`). `--agent-dir` also relocates `auth.json`, and that is the point: **the adapter never reads, copies, links or writes the owner's Pi folder or its `auth.json`.** An earlier version copied `auth.json` into the private directory; that was removed because a refreshed single-use sign-in token written to the copy would be deleted with it, while the provider had already invalidated the token still in the owner's real file. A run therefore signs in only through provider API keys named in the agent's `env` setting (for example `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`); an owner who has only an OAuth sign-in from `pi auth login` has no sign-in for zerohead runs. No key is passed on the command line. With no key Pi's own error ends the run as `failed`, and its text (from stdout events or the last stderr lines, redacted as usual) is the run's `error`; an exit 0 with no finished stream keeps that stderr text too (`the agent exited before it finished: …`).
+
+**No resume.** The private directory, and the session file in it, is deleted when the run ends, so there is nothing a later run could resume. The adapter ignores `resume_session` (no `--session` flag is passed) and drops the stream's `session` header, so no `Session` event is emitted and the run has no `session_id`. `session_dir` only chooses where Pi writes its own session file.
 
 `config` keys: `command` (default `pi`), `provider`, `model`, `thinking`, `tools`, `exclude_tools`, `session_dir`, `env`, `secrets`. Setting `args` is rejected.
 
-The stream parser (`runner::pi_stream`) parses the documented v1.7.0 events (`session`, `message_start`, `message_update`, `message_end`, `tool_execution_start`, `tool_execution_end`, `turn_end`, `auto_retry_end`, `agent_end`, `agent_settled`, `extension_error`). Because Pi's JSON mode can exit 0 on a failed or aborted response, success requires exit 0, `agent_settled` with `aborted: false`, no unresolved `auto_retry_end` / `assistantMessageEvent` error, and a final `stopReason` other than `error`, `aborted`, or `length`. A stream ending without `agent_settled` fails with `the agent exited before it finished`. **Unverified against a real Pi 1.7.0 run:** `--agent-dir` with copied `auth.json` + `${ZEROHEAD_MCP_TOKEN}` expansion, closed stdin behavior in JSON mode, and whether real v1.7.0 streams match the documented fixtures verbatim.
+The stream parser (`runner::pi_stream`) parses the documented v1.7.0 events (`session`, `message_start`, `message_update`, `message_end`, `tool_execution_start`, `tool_execution_end`, `turn_end`, `auto_retry_end`, `agent_end`, `agent_settled`, `extension_error`). Because Pi's JSON mode can exit 0 on a failed or aborted response, success requires exit 0, `agent_settled` with `aborted: false`, no unresolved `auto_retry_end` / `assistantMessageEvent` error, and a final `stopReason` other than `error`, `aborted`, or `length`. A stream ending without `agent_settled` fails with `the agent exited before it finished`. **Unverified against a real Pi 1.7.0 run:** `--agent-dir` with `${ZEROHEAD_MCP_TOKEN}` expansion, whether Pi starts and reports a clear error with an empty agent directory and no provider key, whether API keys from `env` are enough to sign in, closed stdin behavior in JSON mode, and whether real v1.7.0 streams match the documented fixtures verbatim.
 
 ### Shared
 

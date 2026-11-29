@@ -2,13 +2,15 @@
 //! MCP server configuration and the bearer token in an environment variable.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::RunEvent;
 use crate::pi_stream::Parser;
+use crate::process::StreamParser;
 use crate::redact::for_run;
 use crate::{
     AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, mcp_file, platform,
@@ -24,6 +26,31 @@ const CONFIG_KEYS: &str =
 
 /// `--thinking` levels from the captured Pi 1.7.0 help text.
 const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The Pi stream parser without its `Session` event. A run's private agent folder is deleted when
+/// the run ends, and the session file with it, so there is nothing a later run could resume.
+#[derive(Default)]
+struct NoSession(Parser);
+
+impl StreamParser for NoSession {
+    fn on_line(&mut self, line: &str) -> Vec<RunEvent> {
+        let mut events = self.0.on_line(line);
+        events.retain(|event| !matches!(event, RunEvent::Session { .. }));
+        events
+    }
+
+    fn result_text(&self) -> Option<String> {
+        self.0.result_text()
+    }
+
+    fn failure_message(&self) -> Option<String> {
+        self.0.failure_message()
+    }
+
+    fn zero_exit_succeeds(&self) -> bool {
+        self.0.zero_exit_succeeds()
+    }
+}
 
 /// Environment variable holding this run's MCP bearer token. Referenced by `${ZEROHEAD_MCP_TOKEN}`
 /// in the per-run `mcp.json`; the secret is never written into the file or arguments.
@@ -47,7 +74,8 @@ struct Config {
     tools: Option<String>,
     /// Passed to `--exclude-tools` (comma-separated denylist).
     exclude_tools: Option<String>,
-    /// Passed to `--session-dir` so sessions persist outside the throwaway `--agent-dir`.
+    /// Passed to `--session-dir`. zerohead cannot resume a Pi session (the run's agent folder is
+    /// deleted), so this only chooses where Pi writes its session file.
     session_dir: Option<String>,
     /// Extra environment variables.
     env: BTreeMap<String, String>,
@@ -66,24 +94,25 @@ impl AgentAdapter for Pi {
         let program = config.command.as_deref().unwrap_or("pi");
         // Reject the config and resolve the executable before creating any private directory.
         let mut command = platform::command(program, HINT)?;
-        let agent_dir = match &spec.mcp {
-            Some(mcp) => {
-                let mut dir =
-                    mcp_file::write_named("zerohead-pi-", None, "mcp", ".json", &mcp_config(mcp))
-                        .map_err(|error| {
-                        RunnerError::InvalidConfig(format!(
-                            "could not create the private Pi agent directory: {error}"
-                        ))
-                    })?;
-                copy_existing_auth(&mut dir, &config.env, &spec.env);
-                Some(dir)
-            }
-            None => None,
-        };
-        let agent_dir_path = agent_dir.as_ref().map(|dir| dir.dir().to_path_buf());
+        // A private agent folder for this run, with only what zerohead writes. The owner's own Pi
+        // folder (sign-in, settings) is never read, copied, linked or written.
+        let agent_dir = mcp_file::write_named(
+            "zerohead-pi-",
+            None,
+            "mcp",
+            ".json",
+            &mcp_config(spec.mcp.as_ref()),
+        )
+        .map_err(|error| {
+            RunnerError::InvalidConfig(format!(
+                "could not create the private Pi agent directory: {error}"
+            ))
+        })?;
         command
-            .args(arguments(&spec, &config, agent_dir_path.as_deref()))
+            .args(arguments(&spec, &config, agent_dir.dir()))
             .current_dir(&spec.cwd)
+            // The flag wins anyway; not inheriting the owner's value keeps them apart.
+            .env_remove("PI_CODING_AGENT_DIR")
             .envs(&config.env)
             .envs(spec.env.iter().map(|(name, value)| (name, value)));
         match &spec.mcp {
@@ -100,9 +129,9 @@ impl AgentAdapter for Pi {
             command,
             String::new(),
             spec.timeout,
-            Parser::default(),
+            NoSession::default(),
             secrets,
-            agent_dir,
+            Some(agent_dir),
         )
     }
 }
@@ -134,7 +163,7 @@ fn parse_config(config: &Value) -> Result<Config, RunnerError> {
     Ok(config)
 }
 
-fn arguments(spec: &RunSpec, config: &Config, agent_dir: Option<&Path>) -> Vec<String> {
+fn arguments(spec: &RunSpec, config: &Config, agent_dir: &Path) -> Vec<String> {
     let mut args = vec!["--mode".to_owned(), "json".to_owned()];
     if let Some(provider) = &config.provider {
         args.extend(["--provider".to_owned(), provider.clone()]);
@@ -154,25 +183,27 @@ fn arguments(spec: &RunSpec, config: &Config, agent_dir: Option<&Path>) -> Vec<S
     if let Some(system_append) = &spec.system_append {
         args.extend(["--append-system-prompt".to_owned(), system_append.clone()]);
     }
-    if let Some(session) = &spec.resume_session {
-        args.extend(["--session".to_owned(), session.clone()]);
-    }
+    // `spec.resume_session` is ignored on purpose: see `NoSession`.
     if let Some(session_dir) = &config.session_dir {
         args.extend(["--session-dir".to_owned(), session_dir.clone()]);
     }
-    match agent_dir {
-        Some(dir) => args.extend(["--agent-dir".to_owned(), dir.to_string_lossy().into_owned()]),
-        None => args.push("--no-mcp".to_owned()),
+    args.extend([
+        "--agent-dir".to_owned(),
+        agent_dir.to_string_lossy().into_owned(),
+    ]);
+    if spec.mcp.is_none() {
+        args.push("--no-mcp".to_owned());
     }
     args.push("--".to_owned());
     args.push(spec.prompt.clone());
     args
 }
 
-/// Pi `mcp.json` server block. The bearer token stays in `ZEROHEAD_MCP_TOKEN`, never in the file.
-pub(crate) fn mcp_config(mcp: &McpEndpoint) -> String {
-    json!({
-        "mcpServers": {
+/// Pi `mcp.json`. The bearer token stays in `ZEROHEAD_MCP_TOKEN`, never in the file. Without an
+/// endpoint the file names no server.
+pub(crate) fn mcp_config(mcp: Option<&McpEndpoint>) -> String {
+    let servers = match mcp {
+        Some(mcp) => json!({
             "zerohead": {
                 "type": "http",
                 "url": mcp.url,
@@ -180,58 +211,10 @@ pub(crate) fn mcp_config(mcp: &McpEndpoint) -> String {
                     "Authorization": format!("Bearer ${{{MCP_TOKEN_ENV}}}")
                 }
             }
-        }
-    })
-    .to_string()
-}
-
-/// Copies the owner's existing `auth.json` (if present as a regular file) into the per-run
-/// `--agent-dir` so a user signed in with `pi auth login` stays signed in without zerohead
-/// modifying `~/.pi/agent/mcp.json` or writing `.pi/mcp.json` into the project tree.
-fn copy_existing_auth(
-    private_dir: &mut mcp_file::PrivateFile,
-    config_env: &BTreeMap<String, String>,
-    spec_env: &[(String, String)],
-) {
-    let Some(source_dir) = existing_agent_dir(config_env, spec_env) else {
-        return;
+        }),
+        None => json!({}),
     };
-    let auth_path = source_dir.join("auth.json");
-    let Ok(meta) = std::fs::symlink_metadata(&auth_path) else {
-        return;
-    };
-    if !meta.file_type().is_file() {
-        return;
-    }
-    if let Ok(bytes) = std::fs::read(&auth_path) {
-        let _ = private_dir.add_file("auth", ".json", &bytes);
-    }
-}
-
-fn existing_agent_dir(
-    config_env: &BTreeMap<String, String>,
-    spec_env: &[(String, String)],
-) -> Option<PathBuf> {
-    if let Some((_, dir)) = spec_env
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "PI_CODING_AGENT_DIR")
-        && !dir.is_empty()
-    {
-        return Some(PathBuf::from(dir));
-    }
-    if let Some(dir) = config_env.get("PI_CODING_AGENT_DIR")
-        && !dir.is_empty()
-    {
-        return Some(PathBuf::from(dir));
-    }
-    if let Some(dir) = std::env::var_os("PI_CODING_AGENT_DIR")
-        && !dir.is_empty()
-    {
-        return Some(PathBuf::from(dir));
-    }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
-    Some(PathBuf::from(home).join(".pi").join("agent"))
+    json!({ "mcpServers": servers }).to_string()
 }
 
 #[cfg(test)]
@@ -246,6 +229,8 @@ mod tests {
     fn spec() -> RunSpec {
         RunSpec {
             run_id: "r1".into(),
+            agent_id: "agent-1".into(),
+            task_id: None,
             adapter: AdapterKind::Pi,
             config: json!(null),
             cwd: PathBuf::from("/work/project"),
@@ -258,7 +243,7 @@ mod tests {
         }
     }
 
-    fn line(spec: &RunSpec, config: Value, agent_dir: Option<&Path>) -> Vec<String> {
+    fn line(spec: &RunSpec, config: Value, agent_dir: &Path) -> Vec<String> {
         let config = parse_config(&config).unwrap();
         arguments(spec, &config, agent_dir)
     }
@@ -267,12 +252,25 @@ mod tests {
     fn command_lines_golden() {
         let plain = spec();
         assert_eq!(
-            line(&plain, json!(null), None),
-            ["--mode", "json", "--no-mcp", "--", "Do the thing"]
+            line(&plain, json!(null), Path::new("/tmp/zerohead-pi-1")),
+            [
+                "--mode",
+                "json",
+                "--agent-dir",
+                "/tmp/zerohead-pi-1",
+                "--no-mcp",
+                "--",
+                "Do the thing"
+            ]
         );
 
         let mut full = spec();
         full.system_append = Some("Be brief.".into());
+        full.mcp = Some(McpEndpoint {
+            url: "http://127.0.0.1:4747/mcp".into(),
+            token: "sekret-token-should-not-leak".into(),
+        });
+        // Ignored: a Pi run cannot be resumed.
         full.resume_session = Some("sess-1".into());
         full.prompt = "- leading dash".into();
         assert_eq!(
@@ -286,7 +284,7 @@ mod tests {
                     "exclude_tools": "write",
                     "session_dir": "/sessions",
                 }),
-                Some(Path::new("/tmp/zerohead-pi-123"))
+                Path::new("/tmp/zerohead-pi-123")
             ),
             [
                 "--mode",
@@ -303,8 +301,6 @@ mod tests {
                 "write",
                 "--append-system-prompt",
                 "Be brief.",
-                "--session",
-                "sess-1",
                 "--session-dir",
                 "/sessions",
                 "--agent-dir",
@@ -322,7 +318,7 @@ mod tests {
             url: "http://127.0.0.1:4747/mcp".into(),
             token: token.into(),
         };
-        let raw = mcp_config(&mcp);
+        let raw = mcp_config(Some(&mcp));
         assert!(!raw.contains(token), "{raw}");
         let parsed: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(
@@ -342,34 +338,21 @@ mod tests {
     }
 
     #[test]
-    fn copies_existing_auth_json_into_private_dir_and_removes_it_on_drop() {
-        let fake_home = tempfile::tempdir().unwrap();
-        std::fs::write(fake_home.path().join("auth.json"), r#"{"provider":"ok"}"#).unwrap();
-        let mut private =
-            mcp_file::write_named("zerohead-pi-", None, "mcp", ".json", "{}").unwrap();
-        let mut env = BTreeMap::new();
-        env.insert(
-            "PI_CODING_AGENT_DIR".into(),
-            fake_home.path().to_string_lossy().into_owned(),
+    fn mcp_config_without_an_endpoint_names_no_server() {
+        let parsed: Value = serde_json::from_str(&mcp_config(None)).unwrap();
+        assert_eq!(parsed, json!({"mcpServers": {}}));
+    }
+
+    #[test]
+    fn the_session_event_is_dropped_and_the_rest_of_the_stream_is_kept() {
+        let mut parser = NoSession::default();
+        let events = parser.on_line(
+            r#"{"type":"session","version":3,"id":"s1","timestamp":"2026-01-01T00:00:00Z","cwd":"/"}"#,
         );
-        copy_existing_auth(&mut private, &env, &[]);
-        let copied = private.dir().join("auth.json");
-        assert_eq!(
-            std::fs::read_to_string(&copied).unwrap(),
-            r#"{"provider":"ok"}"#
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&copied).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-        let dir = private.dir().to_path_buf();
-        drop(private);
-        assert!(!copied.exists());
-        assert!(!dir.exists());
-        // Original auth.json is untouched.
-        assert!(fake_home.path().join("auth.json").exists());
+        assert!(events.is_empty(), "{events:?}");
+        parser.on_line(r#"{"type":"agent_end","messages":[],"willRetry":false}"#);
+        parser.on_line(r#"{"type":"agent_settled","aborted":false}"#);
+        assert!(parser.zero_exit_succeeds());
     }
 
     #[test]

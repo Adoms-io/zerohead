@@ -21,6 +21,8 @@ const HINT: &str = "Set `command` in the adapter config to an executable on PATH
 const CONFIG_KEYS: &str = "command, env, secrets";
 
 pub const RUN_ID_ENV: &str = "ZEROHEAD_RUN_ID";
+pub const AGENT_ID_ENV: &str = "ZEROHEAD_AGENT_ID";
+pub const TASK_ID_ENV: &str = "ZEROHEAD_TASK_ID";
 pub const MCP_URL_ENV: &str = "ZEROHEAD_MCP_URL";
 pub const MCP_TOKEN_FILE_ENV: &str = "ZEROHEAD_MCP_TOKEN_FILE";
 
@@ -97,7 +99,13 @@ impl AgentAdapter for Process {
             .current_dir(&spec.cwd)
             .envs(&config.env)
             .envs(spec.env.iter().map(|(name, value)| (name, value)))
-            .env(RUN_ID_ENV, &spec.run_id);
+            .env(RUN_ID_ENV, &spec.run_id)
+            .env(AGENT_ID_ENV, &spec.agent_id);
+        // Absent, not empty, when the run has no task. Also clears a value the server inherited.
+        match &spec.task_id {
+            Some(task_id) => command.env(TASK_ID_ENV, task_id),
+            None => command.env_remove(TASK_ID_ENV),
+        };
         match (&spec.mcp, &token_file) {
             (Some(mcp), Some(file)) => {
                 command

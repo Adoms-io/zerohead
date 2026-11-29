@@ -21,6 +21,8 @@ const SENTINEL: &str = "sekret-token-should-not-leak";
 fn spec(kind: AdapterKind, scenario: &str, timeout: Duration) -> RunSpec {
     RunSpec {
         run_id: "run-1".into(),
+        agent_id: "agent-1".into(),
+        task_id: None,
         adapter: kind,
         config: json!({
             "command": zerohead_fake_agent::binary_path(),

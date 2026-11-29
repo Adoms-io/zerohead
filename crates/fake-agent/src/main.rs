@@ -22,6 +22,10 @@
 //! - `reap_leaves`: start two `hang_leaf` children and reap them as they exit.
 //! - `partial`: a valid final line with no trailing newline.
 //! - `invalid_utf8`: a stderr line containing a byte that is not UTF-8.
+//! - `opencode_zero_exit_error`: an OpenCode `error` event, then exit 0.
+//! - `pi_no_key`: what Pi does with no provider API key: a message on stderr (naming
+//!   `ZEROHEAD_FAKE_EXTRA` when it is set), no stream, exit 1.
+//! - `pi_no_key_exit_zero`: the same, but the exit code is 0.
 //!
 //! `ZEROHEAD_FAKE_REPORT`, when set, is a path. At startup the process writes a JSON object
 //! there describing its arguments and the MCP config file. The token itself is never written.
@@ -89,6 +93,9 @@ fn main() -> ExitCode {
         "partial" => partial(format),
         "invalid_utf8" => invalid_utf8(format, &prompt),
         "opencode_unknown" => opencode_unknown(),
+        "opencode_zero_exit_error" => opencode_zero_exit_error(),
+        "pi_no_key" => pi_no_key(ExitCode::FAILURE),
+        "pi_no_key_exit_zero" => pi_no_key(ExitCode::SUCCESS),
         "pi_zero_exit_error" => pi_zero_exit_error(),
         "pi_zero_exit_aborted" => pi_zero_exit_aborted(),
         other => {
@@ -675,8 +682,17 @@ fn write_report(args: &[String], format: Format) {
             .ok()
             .is_some_and(|text| !token.is_empty() && text.contains(&token))
     });
+    let dir_entries: Option<Vec<String>> = dir.as_deref().and_then(|dir| {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .ok()?
+            .filter_map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
+            .collect();
+        names.sort();
+        Some(names)
+    });
     let body = json!({
         "argv_has_token": argv_has_token,
+        "dir_entries": dir_entries,
         "mcp_config_path": mcp_path,
         "dir": dir,
         "mode": mcp_path.as_deref().and_then(file_mode),
@@ -684,6 +700,8 @@ fn write_report(args: &[String], format: Format) {
         "token_in_file": token_in_file,
         "token_in_env": !token.is_empty() && std::env::var("ZEROHEAD_MCP_TOKEN").ok().as_deref() == Some(token.as_str()),
         "run_id": std::env::var("ZEROHEAD_RUN_ID").ok(),
+        "agent_id": std::env::var("ZEROHEAD_AGENT_ID").ok(),
+        "task_id": std::env::var("ZEROHEAD_TASK_ID").ok(),
         "mcp_url": std::env::var("ZEROHEAD_MCP_URL").ok(),
     });
     let _ = std::fs::write(path, body.to_string());
@@ -844,6 +862,20 @@ fn opencode_unknown() -> ExitCode {
     raw_line("not-json malformed {line");
     opencode_text("Recognized line.");
     ExitCode::SUCCESS
+}
+
+fn opencode_zero_exit_error() -> ExitCode {
+    opencode_text("Started.");
+    emit(
+        json!({"type": "error", "error": {"message": "opencode reported an error despite exit 0"}}),
+    );
+    ExitCode::SUCCESS
+}
+
+fn pi_no_key(exit: ExitCode) -> ExitCode {
+    let extra = std::env::var("ZEROHEAD_FAKE_EXTRA").unwrap_or_default();
+    eprintln!("No API key found for provider \"openai\". Set OPENAI_API_KEY. {extra}");
+    exit
 }
 
 // Output.

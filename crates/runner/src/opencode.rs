@@ -53,6 +53,7 @@ impl AgentAdapter for Opencode {
 
     async fn start(&self, spec: RunSpec) -> Result<RunHandle, RunnerError> {
         let config = parse_config(&spec.config)?;
+        check_prompt(&prompt_text(&spec))?;
         let program = config.command.as_deref().unwrap_or("opencode");
         // Reject the config and resolve the executable before creating the private config folder.
         let mut command = platform::command(program, HINT)?;
@@ -113,6 +114,20 @@ fn parse_config(config: &Value) -> Result<Config, RunnerError> {
     Config::deserialize(config).map_err(|error| RunnerError::InvalidConfig(error.to_string()))
 }
 
+/// The prompt is a bare argument, and `opencode run --help` does not say a `--` before it is
+/// accepted. So a prompt that starts with `-` could be read as an option: refuse it rather than
+/// guess. The text zerohead builds starts with "You are", so this is not met in normal runs.
+fn check_prompt(prompt: &str) -> Result<(), RunnerError> {
+    if prompt.starts_with('-') {
+        return Err(RunnerError::InvalidPrompt(
+            "OpenCode takes the prompt as a bare argument, so a prompt that starts with `-` \
+             could be read as an option; start the prompt with other text"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn arguments(spec: &RunSpec, config: &Config) -> Vec<String> {
     let mut args = vec![
         "run".to_owned(),
@@ -168,6 +183,8 @@ mod tests {
     fn spec() -> RunSpec {
         RunSpec {
             run_id: "r1".into(),
+            agent_id: "agent-1".into(),
+            task_id: None,
             adapter: AdapterKind::Opencode,
             config: json!(null),
             cwd: PathBuf::from("/work/project"),
@@ -226,6 +243,17 @@ mod tests {
                 "# Additional instructions\n\nBe brief.\n\n# Task\n\nDo the thing",
             ]
         );
+    }
+
+    #[test]
+    fn a_prompt_starting_with_a_dash_is_refused() {
+        for bad in ["-x", "--model evil", "-"] {
+            let error = check_prompt(bad).unwrap_err().to_string();
+            assert!(error.contains("starts with `-`"), "{error}");
+        }
+        for fine in ["Do the thing", " -x", "# Additional instructions", ""] {
+            assert!(check_prompt(fine).is_ok(), "{fine:?}");
+        }
     }
 
     #[test]

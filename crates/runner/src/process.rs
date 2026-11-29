@@ -211,7 +211,11 @@ fn failure_text(
         return message;
     }
     if status.success() {
-        return "the agent exited before it finished".to_owned();
+        // What the program printed on stderr usually says why (Pi with no API key, say).
+        return match stderr_tail {
+            Some(line) => format!("the agent exited before it finished: {line}"),
+            None => "the agent exited before it finished".to_owned(),
+        };
     }
     let exit = match status.code() {
         Some(code) => format!("exited with code {code}"),
@@ -314,7 +318,7 @@ fn redact_stored(text: &str, secrets: &[String]) -> String {
     text
 }
 
-fn truncate_to(text: &mut String, max: usize) {
+pub(crate) fn truncate_to(text: &mut String, max: usize) {
     if text.len() <= max {
         return;
     }

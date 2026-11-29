@@ -3,7 +3,8 @@
 //!
 //! Recognized fields become structured `RunEvent`s. Any JSON object whose shape is not understood
 //! and any non-JSON or malformed line is kept verbatim as `RunEvent::Text` — never dropped and
-//! never treated as a parse failure. The run's outcome comes from the process exit code.
+//! never treated as a parse failure. The outcome is the exit code, except that an explicit
+//! `error` event fails the run even when the exit code is 0 (assumed, see `ADAPTER-NOTES.md`).
 
 use std::collections::HashMap;
 
@@ -13,6 +14,8 @@ use crate::RunEvent;
 use crate::claude_stream::{content_text, decimal_to_e7, json_number};
 use crate::process::StreamParser;
 use crate::summary::one_line;
+
+const UNKNOWN_ERROR: &str = "OpenCode reported an error";
 
 #[derive(Debug, Default)]
 pub struct Parser {
@@ -256,9 +259,8 @@ impl Parser {
             .or_else(|| message["error"]["message"].as_str())
             .or_else(|| message["message"].as_str())
             .or_else(|| message["error"].as_str());
-        let Some(text) = text else {
-            return false;
-        };
+        // An error event whose message is not where we look still fails the run.
+        let text = text.unwrap_or(UNKNOWN_ERROR);
         self.error_message = Some(text.to_owned());
         events.push(RunEvent::Text {
             text: text.to_owned(),
@@ -283,7 +285,7 @@ impl StreamParser for Parser {
     }
 
     fn zero_exit_succeeds(&self) -> bool {
-        true
+        self.error_message.is_none()
     }
 }
 
@@ -381,7 +383,7 @@ mod tests {
     }
 
     #[test]
-    fn error_event_records_failure_message_but_exit_code_decides_outcome() {
+    fn an_error_event_fails_the_run_even_when_the_exit_code_is_zero() {
         let mut parser = Parser::default();
         assert_eq!(
             parser.line(r#"{"type":"error","error":{"message":"rate limited"}}"#),
@@ -390,9 +392,17 @@ mod tests {
             }]
         );
         assert_eq!(parser.failure_message().as_deref(), Some("rate limited"));
-        assert!(
-            parser.zero_exit_succeeds(),
-            "outcome comes from the exit code"
-        );
+        assert!(!parser.zero_exit_succeeds());
+
+        // No message in a place we know: still an error.
+        let mut parser = Parser::default();
+        parser.line(r#"{"type":"error","code":42}"#);
+        assert_eq!(parser.failure_message().as_deref(), Some(UNKNOWN_ERROR));
+        assert!(!parser.zero_exit_succeeds());
+
+        // Without an error event the exit code decides.
+        let mut parser = Parser::default();
+        parser.line(r#"{"type":"future_v2_event"}"#);
+        assert!(parser.zero_exit_succeeds());
     }
 }

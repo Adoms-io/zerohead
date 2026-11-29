@@ -2,18 +2,59 @@
 //!
 //! Each test mirrors the gate in `e2e.rs`: start a real server, pair a device, create a company,
 //! an agent of that adapter kind, and a task, let the scheduler run it through `/mcp`, verify the
-//! task finishes and exactly one run happens.
+//! task finishes and exactly one run happens for it.
 
 mod common;
 
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
+use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use common::{TestServer, fake_agent};
 use serde_json::{Value, json};
+
+/// Runaway protection without a sleep. `first_task` is done and has had one run. Give the same
+/// agent a second task and wait for that run to finish. The scheduler works in order, so a
+/// second run for the first task would have started and finished before this one does. Then
+/// exactly two runs exist, one for each task.
+async fn assert_one_run_per_task(
+    client: &mut common::Client,
+    company_id: &str,
+    agent: &Value,
+    first_task: &Value,
+    label: &str,
+) {
+    let second = client
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": company_id,
+                "title": format!("Second task with {label}"),
+                "assignee_agent_id": agent["id"],
+            }),
+        )
+        .await["task"]
+        .clone();
+    let finished = client.event_named("run.finished").await["data"]["run"].clone();
+    assert_eq!(finished["task_id"], second["id"], "{label}: {finished}");
+    let runs = client
+        .ok("runs.list", json!({"company_id": company_id}))
+        .await["runs"]
+        .clone();
+    let mut tasks: Vec<_> = runs
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|run| run["task_id"].clone())
+        .collect();
+    tasks.sort_by_key(Value::to_string);
+    let mut expected = vec![first_task["id"].clone(), second["id"].clone()];
+    expected.sort_by_key(Value::to_string);
+    assert_eq!(tasks, expected, "{label}: one run for each task");
+}
 
 async fn run_fake_cli_adapter_e2e(adapter_name: &str, expect_session: bool, expect_usage: bool) {
     let server = TestServer::start().await;
@@ -80,6 +121,9 @@ async fn run_fake_cli_adapter_e2e(adapter_name: &str, expect_session: bool, expe
             finished["session_id"], "fake-session",
             "{adapter_name}: {finished}"
         );
+    } else {
+        // `process` has no sessions, and a Pi run cannot be resumed.
+        assert_eq!(finished["session_id"], Value::Null, "{adapter_name}");
     }
     if expect_usage {
         assert_eq!(
@@ -103,13 +147,7 @@ async fn run_fake_cli_adapter_e2e(adapter_name: &str, expect_session: bool, expe
         "{adapter_name}"
     );
 
-    // Runaway protection: after extra ticks, exactly one run happened.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let runs = client
-        .ok("runs.list", json!({"company_id": company_id}))
-        .await["runs"]
-        .clone();
-    assert_eq!(runs.as_array().unwrap().len(), 1, "{adapter_name}");
+    assert_one_run_per_task(&mut client, &company_id, &agent, &task, adapter_name).await;
 
     server.stop().await;
 }
@@ -126,18 +164,19 @@ async fn e2e_opencode_adapter_completes_a_task_in_one_run() {
 
 #[tokio::test]
 async fn e2e_pi_adapter_completes_a_task_in_one_run() {
-    run_fake_cli_adapter_e2e("pi", true, true).await;
+    run_fake_cli_adapter_e2e("pi", false, true).await;
 }
 
-async fn http_agent_handler(body: String) -> impl IntoResponse {
+/// What the HTTP agent was sent, as `(agent_id, task_id)` JSON fields of each request.
+type Seen = Arc<Mutex<Vec<(Value, Value)>>>;
+
+async fn http_agent_handler(State(seen): State<Seen>, body: String) -> impl IntoResponse {
     let payload: Value = serde_json::from_str(&body).unwrap();
-    let prompt = payload["prompt"].as_str().unwrap_or_default();
-    let task_id = prompt
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Task ID: "))
-        .map(str::trim)
+    seen.lock()
         .unwrap()
-        .to_owned();
+        .push((payload["agent_id"].clone(), payload["task_id"].clone()));
+    // The task comes from the JSON field the server sent, not from the prompt text.
+    let task_id = payload["task_id"].as_str().unwrap().to_owned();
     let mcp_url = payload["mcp"]["url"].as_str().unwrap().to_owned();
     let mcp_token = payload["mcp"]["token"].as_str().unwrap().to_owned();
 
@@ -201,7 +240,10 @@ async fn http_agent_handler(body: String) -> impl IntoResponse {
 async fn e2e_http_adapter_completes_a_task_in_one_run() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = Router::new().route("/run", post(http_agent_handler));
+    let seen = Seen::default();
+    let app = Router::new()
+        .route("/run", post(http_agent_handler))
+        .with_state(Arc::clone(&seen));
     let http_server = tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -266,12 +308,13 @@ async fn e2e_http_adapter_completes_a_task_in_one_run() {
     assert_eq!(comments.as_array().unwrap().len(), 1);
     assert_eq!(comments[0]["body"], "Done by the HTTP agent.");
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let runs = client
-        .ok("runs.list", json!({"company_id": company_id}))
-        .await["runs"]
-        .clone();
-    assert_eq!(runs.as_array().unwrap().len(), 1);
+    assert_one_run_per_task(&mut client, &company_id, &agent, &task, "http").await;
+    // Each request carried the real agent id and that run's task id as JSON fields.
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[0], (agent["id"].clone(), task["id"].clone()));
+    assert_eq!(seen[1].0, agent["id"]);
+    assert!(seen[1].1.is_string());
 
     server.stop().await;
     http_server.abort();

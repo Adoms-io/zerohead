@@ -16,6 +16,8 @@ const EXTRA: &str = "extra-secret-value-9f3c";
 fn spec(scenario: &str, timeout: Duration) -> RunSpec {
     RunSpec {
         run_id: "run-opencode-1".into(),
+        agent_id: "agent-1".into(),
+        task_id: None,
         adapter: AdapterKind::Opencode,
         config: json!({
             "command": zerohead_fake_agent::binary_path(),
@@ -177,6 +179,34 @@ async fn unknown_and_malformed_lines_survive_as_text_events() {
             error: None,
         }
     );
+}
+
+#[tokio::test]
+async fn an_error_event_fails_the_run_even_with_exit_code_zero() {
+    let events = all_events(start(spec("opencode_zero_exit_error", PATIENCE)).await).await;
+    assert_eq!(
+        events.last().unwrap(),
+        &RunEvent::Finished {
+            outcome: RunOutcome::Failed,
+            exit_code: Some(0),
+            result_text: Some("Started.".into()),
+            error: Some("opencode reported an error despite exit 0".into()),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_prompt_starting_with_a_dash_is_refused_before_anything_starts() {
+    let mut refused = spec("text_only", PATIENCE);
+    refused.prompt = "--model evil/model do it".into();
+    let err = adapter(AdapterKind::Opencode)
+        .unwrap()
+        .start(refused)
+        .await
+        .err()
+        .expect("a prompt that looks like an option must be refused");
+    assert!(matches!(err, RunnerError::InvalidPrompt(_)), "{err}");
+    assert!(err.to_string().contains("starts with `-`"), "{err}");
 }
 
 #[tokio::test]
