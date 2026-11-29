@@ -849,9 +849,9 @@ pub(crate) async fn agent_tools(state: &AppState, context: &RunContext) -> Vec<V
 /// What `prepare` found out before the call.
 enum Prepared {
     Ready {
-        access: zc::Access,
+        access: Box<zc::Access>,
         /// An approved, unused approval to spend on this call.
-        approved: Option<(ApprovalId, ExternalRequest)>,
+        approved: Option<Box<(ApprovalId, ExternalRequest)>>,
     },
     /// The call is refused before anything is sent, and why, for the agent.
     Refused(String),
@@ -926,7 +926,7 @@ async fn run_call(
         tokio::task::spawn_blocking(move || prepare(&state, &context, &source)).await
     };
     let (access, approved) = match prepared {
-        Ok(Ok(Prepared::Ready { access, approved })) => (access, approved),
+        Ok(Ok(Prepared::Ready { access, approved })) => (*access, approved.map(|boxed| *boxed)),
         Ok(Ok(Prepared::Refused(why))) => return Err(why),
         Ok(Err(error)) => {
             tracing::error!(%error, "a connector call could not be prepared");
@@ -1068,8 +1068,8 @@ fn prepare(state: &AppState, context: &RunContext, source: &Source) -> Result<Pr
         Source::Approval(id) => {
             return match check_approval(state, context, &db, &access, id)? {
                 Ok(external) => Ok(Prepared::Ready {
-                    access,
-                    approved: Some((id.clone(), external)),
+                    access: Box::new(access),
+                    approved: Some(Box::new((id.clone(), external))),
                 }),
                 Err(why) => {
                     // A refusal is on the record too, as for every tool.
@@ -1114,7 +1114,10 @@ fn prepare(state: &AppState, context: &RunContext, source: &Source) -> Result<Pr
             .map_err(|error| error.to_string())?,
         _ => None,
     };
-    Ok(Prepared::Ready { access, approved })
+    Ok(Prepared::Ready {
+        access: Box::new(access),
+        approved: approved.map(Box::new),
+    })
 }
 
 /// Everything `approval_run` checks before the call is handed to the gateway (which checks the
