@@ -29,22 +29,24 @@ The whole app reflects one state for the selected company. When several apply, t
 
 | State | When (from the engine's own facts, `plan/05` §7) | What changes |
 |---|---|---|
-| **Stopped** | The company has a spend fault (`AgentHold::SpendFault`), or the company budget has stopped every agent (`AgentHold::BudgetReached` with company scope) | Title "Everything is stopped." with the reason; the running line is amber and still; every agent shows "Held"; one card with the way out (Acknowledge, or Raise budget) |
-| **Needs you** | Any pending approval (every kind, including `external_action` and memory changes waiting for review), or any agent held by its own budget (`BudgetReached`, agent scope) or by a usage window (`UsageExhausted`) | Title "N things need you."; cards for each, at most three then "Show all N"; the running line is amber, and its water segment still travels while an agent runs |
-| **Working** | At least one run is in progress | Title "N agents are at work."; the water segment travels down the running line; working agents' faces pulse |
+| **Stopped** | The company has a spend fault (`budgets.list` answers a `fault`, and every agent carries `AgentHold::SpendFault`), or every agent is held by the company budget (`AgentHold::BudgetReached` whose `scope` is the company) | Title "Everything is stopped." with the reason; the running line is amber and still; every agent shows "Held"; one card with the way out as its main button. A spend fault: **Acknowledge**, which opens a confirmation saying spend could not be recorded, with a link to Activity (raising a budget does not clear a fault). The company budget: **Raise budget**, which opens the budget form |
+| **Needs you** | Any pending approval of the company (`approvals.list`, every kind, including `external_action`), any memory proposal waiting for review (`memory.proposals`), or any agent of the company held by its own budget (`AgentHold::BudgetReached` whose `scope` is the agent) | Title "N things need you."; cards for each, at most three then "Show all N"; the running line is amber, and its water segment still travels while an agent runs |
+| **Working** | At least one run of the company is running (`runs.list` and the run events the app already receives) | Title "N agents are at work."; the water segment travels down the running line; working agents' faces pulse |
 | **Quiet** | None of the above | Title "All quiet."; everything still |
 
-- `AgentHold::BudgetReserved` (a run that waits for room beside runs already going) needs nothing from the owner. It counts as working, and the agent's line says "Waiting for room in the budget".
+- `AgentHold::BudgetReserved` (a run that waits for room beside runs already going) needs nothing from the owner and is not running: it adds nothing to the count of agents at work and gets no ring. The agent's line says "Waiting for room in the budget".
+- A full usage window (`AgentHold::UsageExhausted`) holds every agent of that adapter across the install until it resets. The owner can only wait, so it is not "needs you": the agent's line says "Paused until 15:20, usage window full", and Spending shows the window.
+- An agent may have at most five pending approvals; there is no limit on the total, and "Show all N" lists every one.
 - The page tint changes with the state, as set in `DESIGN.md`, and stays subtle.
 - Everything that changes is also said in words, and every animation stops under `prefers-reduced-motion`.
 - The state comes from data the app already receives: agents with their `holds`, runs, approvals, and the budget fault from `budgets.list`. The first build adds no server method for it. If the app turns out to need several requests per screen to compute it, a server-side summary is a later change.
-- **Failed runs** are shown in amber with the word "Failed" in run lists and on the task, but do not count toward "needs you" in the first build, because the server has no mark for a failure the owner has already seen. Whether to add one is question 2 in §9.
+- **Failed runs** say "Failed" in plain text with an alert icon, in run lists and on the task. They are not amber and do not count toward "needs you" in the first build, because the server has no mark for a failure the owner has already seen. Whether to add one is question 2 in §9.
 
 ## 3. The app
 
 ### Shell
 
-As in `DESIGN.md`, Layout: a sidebar (mark and name, company switcher, Home, Tasks, Team, Memory, the agents, spend, setup steps left, More) and a working area with one title sentence and a docked box to write in. More holds Runs, Projects, Spending, Connectors, Activity and Settings. Search (Ctrl K) is a button at the top right of the working area; in the first build it searches tasks, agents and memory pages by title.
+As in `DESIGN.md`, Layout: a sidebar (mark and name, company switcher, Home, Tasks, Team, Memory, the agents, spend, setup steps left, More) and a working area with one title sentence and a docked box to write in. More holds Runs, Projects, Spending, Connectors, Activity and Settings. Search (Ctrl K) is a button at the top right of the working area. In the first build it filters the tasks and agents the app has already loaded and asks `memory.search` for pages; no new server method.
 
 On a phone: a strip of agent faces at the top, the working area, and a bottom bar with Home, Tasks, Team, Memory and More.
 
@@ -52,9 +54,9 @@ On a phone: a strip of agent faces at the top, the working area, and a bottom ba
 
 Drawn and approved (`plan/07-mockups/app.html`):
 
-- **Home** is the inbox. The title says the state. Then the cards for what needs the owner (at most three, then "Show all N", which expands in place), "Running now" (each running agent with the last line of its run, the time it has run, and Watch), and "Finished today". The write box creates a task.
+- **Home** is the inbox. The title says the state. Then the cards for what needs the owner (at most three, then "Show all N", which expands in place), "Running now" (each running agent with the latest step of its run as a plain sentence, the time it has run, and Watch), and "Finished today". The write box creates a task.
 - **Tasks:** filter words (Open, Waiting on you, Finished, All), then rows: agent face, title, task number with agent and project, state in words with a dot, cost.
-- **One task:** a crumb (Tasks / 14), the title, one meta row (agent, state, project, cost of its budget), an approval card when one is pending (the reason in a sentence and the exact command or arguments), then "What happened" as plain sentences with times, links to the raw log, the changed files and the memory pages read, and a docked box to write to the agent.
+- **One task:** a crumb (Tasks / 14), the title, one meta row (agent, state, project, cost so far; the mockup's "of $2.00" is dropped, because a task has no budget of its own), an approval card when one is pending (the reason in a sentence and the exact command or arguments), then "What happened" as plain sentences with times, links to the raw log, the changed files and the memory pages read, and a docked box to write to the agent.
 
 Not drawn yet. Each is drawn in the mockup and shown to the owner before it is built:
 
@@ -67,7 +69,21 @@ Every existing feature keeps working. The redesign changes how screens look and 
 ### Words
 
 - Titles are sentences that say the state: "Three things need you.", "Fix the login redirect".
-- An agent's line says what it does now: "Fixing the login redirect", "Waiting on you", "Held, budget used up", "Designer, idle".
+- An agent's line in the sidebar says what it does now:
+
+  | The agent | Its line |
+  |---|---|
+  | Running a task | the task's title (the mockup's "Fixing…" wording would need verbs rewritten, so the build uses the title as written) |
+  | Running without a task | "Working" |
+  | Waiting on an approval | "Waiting on you" (amber) |
+  | Held by its own budget | "Held, budget used up" (amber) |
+  | Held by the company budget | "Held, company budget used up" (amber) |
+  | Held by a spend fault | "Held until you acknowledge" (amber) |
+  | Paused by a usage window | "Paused until 15:20, usage window full" |
+  | Waiting for room in the budget | "Waiting for room in the budget" |
+  | Idle | its role and "idle", as in "Designer, idle" |
+
+- "What happened" and the latest step on Home are built from the run's structured events, never from raw output: the owner's request, each tool call said in words ("Read the memory page Login flow", "Changed 2 files", "Ran the tests"), the agent's own message lines, and the live step last. Phase 3 writes the mapping for each adapter's events; anything it cannot say in words shows as "Working". The raw log stays behind "Show the raw log".
 - No event codes, JSON or diff headers on a main screen.
 
 ## 4. The shared design system
@@ -77,7 +93,8 @@ Every existing feature keeps working. The redesign changes how screens look and 
 - `DESIGN.md`'s frontmatter and `design/tokens.css` must carry the same values. The first phase adds a check that fails when they differ, and moves the contrast test from `web/` to `design/`.
 - **Components are not shared.** The app builds its own in React; the website uses Nuxt UI themed through the tokens. Both follow `DESIGN.md`'s Components section.
 - `web/` and `site/` depend on it with `"@zerohead/design": "link:../design"`. No root workspace for now.
-- One theme, dark. The app's light theme is removed (question 1 in §9).
+- The tokens the app uses today map like this: `--accent`, `--accent-solid` and `--accent-text` become the main button (the text colour, filled) and links (the text colour, underlined); `--accent-soft` becomes `stone-current`; `--warning*` becomes amber, used only where something needs the owner; `--danger*` and `--success*` become plain text with an icon, and destructive actions become outline buttons with a confirmation.
+- One theme, dark: the light block and the `prefers-color-scheme` switch are removed (question 1 in §9 asks about a light theme later).
 
 ## 5. The website
 
@@ -92,7 +109,8 @@ Approved picture: `plan/07-mockups/site.html`.
 - **Nuxt 4** with **Nuxt UI** and **Nuxt Content**. Pages and docs are Markdown in `site/content/`, kept in git.
 - **The CMS is Nuxt Studio** (free, MIT, self-hosted): it edits `site/content/` and commits to the repository. It needs a server route for sign-in, so it runs on a separate editing deployment; the public site is generated as static files. If Studio does not work on Cloudflare Workers (untested), the second choice is Decap CMS.
 - **Hosting:** Cloudflare Workers static assets. Deploying is set up by the owner; agents never log in to Cloudflare or deploy.
-- Fonts, icons and images are files on the same address, like the app.
+- Fonts, icons and images are files on the same address, like the app. Icons come from the Lucide collection installed locally (`@iconify-json/lucide`), so Nuxt UI never calls the Iconify service. There is no colour-mode switch (one theme).
+- The site loads nothing from another address. Its exact Content-Security-Policy is set in phase 6, after measuring what Nuxt generates: Nuxt writes inline scripts into static pages, so the site's policy may not match the hosted app's.
 - Avoid Nitro v3, Nuxt 5 and the CSS `light-dark()` function until they are stable.
 
 ## 6. Code layout
@@ -109,7 +127,7 @@ site/     new: Nuxt app; content/ holds the pages and docs; depends on design/
 
 Each step is its own branch and pull request, and each keeps the end-to-end test (`crates/server/tests/e2e.rs`), the web tests and the hosted app's policy check green.
 
-1. **`design/` package.** Tokens, fonts, the check, and `web/` switched to the new tokens with no layout change, so the whole app turns dark in the new colours at once.
+1. **`design/` package.** Tokens, fonts, the check, and `web/` switched to the new tokens with no layout change, so the whole app turns dark in the new colours at once. The `link:` dependency needs Vite's `server.fs.allow`, a lockfile change, the CI cache path and the Connect interop build checked, and the service worker must precache the font files.
 2. **App shell and Home.** Sidebar with the agents and the running line, the agents' state with its tint, the new Home.
 3. **Tasks and one task.**
 4. **Team and Memory**, drawn first and shown to the owner, then built.
@@ -120,7 +138,7 @@ A step-by-step build plan is written after the owner approves this document.
 
 ## 8. How each step is checked
 
-- Screenshots at 1280×800 and 360 px wide in all four agents' states, compared with `plan/07-mockups/`.
+- Screenshots at 1280×800 and 360 px wide in all four agents' states, compared with `plan/07-mockups/`. The fake agent produces working and needs you; a company budget set at or below the month's spend with hard stop produces stopped at once (`plan/05` §3, `budgets.set`).
 - Contrast measured on every surface, in every state.
 - Keyboard: every control reachable, focus visible.
 - Reduced motion: nothing moves, and the state is still said in words.

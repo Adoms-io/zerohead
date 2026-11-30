@@ -28,7 +28,7 @@ Success means the owner hands real work to agents and trusts the result. They de
 
 - The owner works on a desktop browser at the computer that runs the server, and from a phone, today on the same network and later through zerohead Connect.
 - Agents are driven through their own command-line tools (Claude Code, Codex, OpenCode, Cursor, Pi) or as a script or an HTTP service. Each run spends the owner's subscription or API budget.
-- What reaches the owner: approvals (a risky step, an outside tool call, a memory page), agents held by a budget or a usage window, failed runs, and a company stopped because spend could not be recorded.
+- What reaches the owner: approvals (a risky step, an outside tool call), memory proposals waiting for review, agents held by a budget, failed runs, and a company stopped because spend could not be recorded or its budget is used up. A full usage window pauses agents until it resets; the owner is told, but there is nothing to decide.
 
 ## Capabilities and Constraints
 
@@ -37,7 +37,7 @@ Success means the owner hands real work to agents and trusts the result. They de
 - The hosted build of the app runs under a strict Content-Security-Policy: no inline script or style, nothing from another address, no `data:` images. Fonts, icons and images ship as files from the same address.
 - Secrets never reach a client: an agent's `env` and `headers` values show as "set".
 - Terminology: company, agent, task, run, company memory (pages), approval, budget, usage window, connector, the owner.
-- Undecided: paid tiers, the domain name, and whether the app gets a light theme.
+- The app is dark only. Undecided: paid tiers, the domain name, and whether a light theme comes later.
 
 ## Brand Commitments
 

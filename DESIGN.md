@@ -25,6 +25,7 @@ colors:
   action: "#ece7dc"
   action-text: "#191917"
   action-hover: "#fbf7ee"
+  field-line: "#6e6a62"
 typography:
   title:
     fontFamily: "Newsreader, Georgia, serif"
@@ -130,16 +131,17 @@ There is one theme, dark. The approved pictures are in `plan/07-mockups/` (`app.
 
 ### Primary
 
-- **Light** (`#e9a43e`): only for what needs the owner. Words such as "Waiting on you" and "Held", the count on Home, the dot and ring of an agent that waits, the running line when something needs the owner, the underline in the Home sentence. Failed runs need a decision, so they use it too.
+- **Light** (`#e9a43e`): only for what needs the owner. Words such as "Waiting on you" and "Held", the count on Home, the dot and ring of an agent that waits, the running line when something needs the owner, the underline in the Home sentence. Nothing else uses it: not failures, not warnings, not decoration.
 
 ### Secondary
 
-- **Water** (`#9fcdc4`): only for what is running. The segment that travels down the running line, the ring around a working agent's face, the dot in the mark, the dot before "Running". Never text on its own.
+- **Water** (`#9fcdc4`): only for what is running. The segment that travels down the running line, the ring around a working agent's face, the dot in the mark, the dot before "Running". Never text: the word "Running" is in the supporting text colour, beside a water dot.
 
 ### Neutral
 
-- **Stone** surfaces: page `#191917`, sidebar `#141412` (one step darker), raised `#272623` for cards and the write box. Each agents' state has its own set (see the frontmatter), only a few shades from working.
-- **Text**: `#ece7dc` for what matters, `#c2bcaf` for supporting text, `#a8a295` for the quietest text. All three pass 4.5:1 on every surface, including the raised surface of every state.
+- **Stone** surfaces: page `#191917`, sidebar `#141412` (one step darker), raised `#272623` for cards and the write box. These three are the working state; quiet, needs you and stopped have their own sets (see the frontmatter), only a few shades away. Hover, current and line are see-through and the same in every state.
+- **Text**: `#ece7dc` for what matters, `#c2bcaf` for supporting text, `#a8a295` for the quietest text.
+- **Measured contrast**, lowest across all twelve surfaces (the raised surface of "needs you" in every case): text 12.1:1, supporting 7.9:1, quietest 5.9:1, water 8.5:1, amber 7.0:1. The main button's label is 14.3:1. The write box's border (`#6e6a62`) is at least 3:1 against the page around it.
 - **The main button** is the text colour filled (`#ece7dc` with dark text). It is not a colour.
 
 ### Named Rules
@@ -148,7 +150,7 @@ There is one theme, dark. The approved pictures are in `plan/07-mockups/` (`app.
 
 **Water moves, stone never does.** Only things tied to a running agent move. Every animation stops under reduced motion, and the state is still said in words.
 
-**No red and no green.** A failure needs the owner, so it is amber with the word "Failed". Finished things are plain text. A destructive action is an outline button with a confirmation, not a red one.
+**No red and no green.** A failed run says "Failed" in plain text with an alert icon; it is not amber in the first build, because nothing yet marks a failure as seen (`plan/07` §9). Finished things are plain text. A destructive action is an outline button with a confirmation, not a red one.
 
 **Tints stay subtle.** The page tints of the four states sit within a few shades of each other. The owner asked twice for less: never raise them.
 
@@ -210,7 +212,7 @@ A card is a thing that needs the owner: a sentence with the agent's name in bold
 
 ### Inputs / Fields
 
-The write box: raised surface, hairline border, 10 px corners, docked at the bottom. Its border lightens on focus. Placeholder text in the quietest text colour.
+The write box: raised surface, a `field-line` border (at least 3:1 against the page), 10 px corners, docked at the bottom. On focus it gets a 2 px ring in the text colour. Placeholder text in the quietest text colour.
 
 ### Navigation
 
@@ -222,7 +224,7 @@ The sidebar's right edge is a 1 px line. It is still when the company is quiet. 
 
 ### Agent faces (signature)
 
-A 26 px circle with the agent's initial. Working: a water ring that slowly pulses outward. Waiting on the owner or held: an amber ring. Idle: no ring. Next to the face, in the sidebar, one line says what the agent is doing ("Fixing the login redirect", "Waiting on you", "Designer, idle").
+A 26 px circle with the agent's initial. Working: a water ring that slowly pulses outward. Waiting on the owner, or held by a budget: an amber ring. Paused (a full usage window, or waiting for room in the budget) and idle: no ring. Next to the face, in the sidebar, one line says what the agent is doing (the wording is listed in `plan/07` §3). It is cut to one line with an ellipsis; the full line is on the agent's page.
 
 ### What happened (signature)
 
@@ -236,7 +238,7 @@ A task's history is a list of plain sentences with times: what the owner asked, 
 - **Do** keep one main button per screen.
 - **Do** measure contrast against the surface text actually sits on, in every agents' state.
 - **Do** ship fonts, icons and images as files from the same address (the hosted app's policy forbids anything else).
-- **Do** use Lucide icons at 17 px with a 1.75 stroke.
+- **Do** use Lucide icons at 17 px with a 1.75 stroke, installed with the code (never fetched from an icon service).
 
 ### Don't:
 
