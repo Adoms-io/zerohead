@@ -939,7 +939,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       headers: { origin },
     });
     assert(other.status === 200, `the second sign-up answered ${other.status}`);
-    const otherToken = String(other.body["token"]);
+    const otherToken = other.cookieToken ?? "";
     const otherComputer = await api(origin, "POST", "/v1/computers", {
       token: otherToken,
       body: { name: "another computer", public_key: await throwawayPublicKey() },
