@@ -99,11 +99,12 @@ export default defineConfig(({ mode }) => {
       },
       workbox: hosted
         ? {
-            // Only the files with a hash in their name. The page itself is never kept, so the
+            // The files with a hash in their name, and the few named below, which Workbox gives a
+            // revision of their own. The page itself is never kept, so the
             // hosted app is always the latest one, and no route is registered for the service's
             // own addresses (/v1, /api, the relay socket): a request the worker has no route for
             // is not touched by it.
-            globPatterns: ["assets/*.{js,css,woff2}", "icons/*.png", "favicon.svg"],
+            globPatterns: ["assets/*.{js,css,woff2}", "icons/*.png", "favicon.svg", "theme-boot.js"],
             importScripts: ["push-sw.js"],
             navigateFallback: null,
             cleanupOutdatedCaches: true,

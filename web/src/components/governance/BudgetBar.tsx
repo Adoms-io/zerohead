@@ -10,14 +10,13 @@ import { formatMoneyE7 } from "../../lib/money";
 const FILL: Record<BudgetLevel, string> = {
   ok: "bg-[var(--text-muted)]",
   warning: "bg-[var(--text)]",
-  // Over the limit needs the owner: the only amber fill.
-  over: "bg-[var(--warning)]",
+  over: "bg-[var(--text)]",
 };
 
 const TEXT: Record<BudgetLevel, string> = {
   ok: "text-[var(--text-secondary)]",
   warning: "text-[var(--text)]",
-  over: "text-[var(--warning)]",
+  over: "text-[var(--text)]",
 };
 
 function LevelIcon({ level }: { level: BudgetLevel }) {
@@ -42,6 +41,11 @@ export function BudgetBar({
 }) {
   const status = budgetStatus(budget, spentE7);
   const fill = status.level === "over" ? 100 : Math.min(100, status.percent);
+  // Amber only when the budget holds agents (over the limit with a hard stop): then it waits on
+  // the owner. Over a budget that never stops runs is plain text.
+  const holds = status.level === "over" && budget.hard_stop;
+  const fillClass = holds ? "bg-[var(--warning)]" : FILL[status.level];
+  const textClass = holds ? "text-[var(--warning)]" : TEXT[status.level];
   return (
     <div className="space-y-1.5">
       <div
@@ -54,7 +58,7 @@ export function BudgetBar({
         className="relative h-3 w-full overflow-hidden rounded-full border border-[var(--border-strong)] bg-[var(--surface-subtle)]"
       >
         <div
-          className={`h-full ${FILL[status.level]} ${
+          className={`h-full ${fillClass} ${
             status.level === "over"
               ? "bg-[repeating-linear-gradient(135deg,transparent_0_5px,color-mix(in_srgb,var(--bg)_45%,transparent)_5px_9px)]"
               : ""
@@ -71,7 +75,7 @@ export function BudgetBar({
         />
       </div>
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5 text-xs">
-        <span className={`inline-flex items-center gap-1 font-medium ${TEXT[status.level]}`}>
+        <span className={`inline-flex items-center gap-1 font-medium ${textClass}`}>
           <LevelIcon level={status.level} />
           {BUDGET_LEVEL_LABELS[status.level]} · {status.percent}%
         </span>

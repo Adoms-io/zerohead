@@ -274,6 +274,15 @@ describe("why an agent is held", () => {
     expect(hold!.ends).toContain("ZEROHEAD_RUNS_PER_HOUR");
   });
 
+  it("only what waits on the owner is a warning: the hourly limit and a full usage window are not", () => {
+    const [hourly] = agentHolds({ ...AGENT, limited_until: NOW + 60_000 }, NOW, 0);
+    expect(hourly!.tone).toBe("info");
+    const [usage] = agentHolds({ ...AGENT, usage_limited_until: NOW + 60_000 }, NOW, 0);
+    expect(usage!.tone).toBe("info");
+    const [approval] = agentHolds(AGENT, NOW, 1);
+    expect(approval!.tone).toBe("warning");
+  });
+
   it("pending approvals say deciding them ends the wait", () => {
     const [one] = agentHolds(AGENT, NOW, 1);
     expect(one!.rule).toBe("approval");

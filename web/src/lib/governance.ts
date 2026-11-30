@@ -458,7 +458,8 @@ export function agentHolds(
     items.push({
       key: "flag:hourly_limit",
       rule: "hourly_limit",
-      tone: "warning",
+      // It lifts by itself; the owner has nothing to decide (plan/07 §2), so it is not amber.
+      tone: "info",
       title: "Held by the hourly run limit. It started too many runs in the last hour.",
       ends: `Runs can start again at ${formatUtc(agent.limited_until)}. To allow more, raise ZEROHEAD_RUNS_PER_HOUR and restart the server.`,
       to: "/runs",

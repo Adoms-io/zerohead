@@ -243,19 +243,54 @@ test("each agents' state picks its own surfaces, and every name the app uses res
       assert.ok(defined.has(ref), `${name} uses ${ref}, which tokens.css does not define`);
     }
   }
-  for (const name of [
-    "--bg", "--surface", "--surface-sidebar", "--surface-subtle", "--surface-hover", "--border",
-    "--border-strong", "--accent", "--accent-text", "--accent-soft", "--accent-solid",
-    "--accent-solid-hover", "--accent-solid-text", "--accent-hover", "--warning", "--warning-soft",
-    "--danger", "--danger-soft", "--success", "--success-soft", "--overlay",
-  ]) {
-    assert.ok(defined.has(name), `the app's token ${name} is not defined`);
+});
+
+// What each name the app used before must point at (plan/07 §4). A change such as
+// `--warning: var(--water)` or `--danger: var(--light)` fails here.
+const ALIASES = {
+  "--bg": "var(--page)",
+  "--surface": "var(--raised)",
+  "--surface-sidebar": "var(--side)",
+  "--surface-subtle": "var(--hover)",
+  "--surface-hover": "var(--hover)",
+  "--border": "var(--line)",
+  "--border-strong": "var(--field-line)",
+  "--accent": "var(--text)",
+  "--accent-text": "var(--text)",
+  "--accent-soft": "var(--current)",
+  "--accent-solid": "var(--action)",
+  "--accent-solid-hover": "var(--action-hover)",
+  "--accent-solid-text": "var(--action-text)",
+  "--accent-hover": "var(--action-hover)",
+  "--warning": "var(--light)",
+  "--warning-soft": "var(--current)",
+  "--danger": "var(--text)",
+  "--danger-soft": "var(--current)",
+  "--success": "var(--text-secondary)",
+  "--success-soft": "var(--current)",
+};
+
+test("the app's old names point at the right tokens, in both themes", () => {
+  for (const [name, target] of Object.entries(ALIASES)) {
+    assert.equal(theme.dark[name], target, `${name} must be ${target}`);
+    for (const selector of [SELECTORS.light, SELECTORS.lightSystem]) {
+      assert.equal(blocks[selector][name], undefined, `${name} must not be redefined in ${selector}`);
+    }
+  }
+  for (const state of ["quiet", "needs", "stopped"]) {
+    const block = blocks[`:root[data-agents-state="${state}"]`];
+    for (const name of Object.keys(ALIASES)) {
+      assert.equal(block[name], undefined, `${name} must not be redefined for the ${state} state`);
+    }
   }
 });
 
 // --- 2. Contrast ---------------------------------------------------------------------------------
 
 const TEXT_TOKENS = ["--text", "--text-secondary", "--text-muted", "--light"];
+
+/** The lowest ratio measured for each colour, per theme (reported by the last test). */
+const lowest = { dark: {}, light: {} };
 
 for (const which of ["dark", "light"]) {
   for (const state of STATES) {
@@ -268,29 +303,45 @@ for (const which of ["dark", "light"]) {
         raised: colour(`--${state}-raised`),
       };
       const failures = [];
-      const need = (label, fg, bg, min) => {
+      const need = (label, fg, bg, min, record) => {
         const ratio = contrast(fg, bg);
+        if (record) lowest[which][record] = Math.min(lowest[which][record] ?? Infinity, ratio);
         if (ratio < min) failures.push(`${label}: ${ratio.toFixed(2)}:1 < ${min}:1`);
       };
+      // Every surface of the state, plain and under the see-through current-item fill (the
+      // current nav item, labels, the "-soft" fills of the app).
       for (const [surfaceName, surface] of Object.entries(surfaces)) {
-        for (const name of TEXT_TOKENS) need(`${name} on ${surfaceName}`, colour(name), surface, 4.5);
-        need(`--water on ${surfaceName}`, colour("--water"), surface, 3);
+        for (const [under, bg] of [["", surface], ["current over ", over(colour("--current"), surface)]]) {
+          for (const name of TEXT_TOKENS) need(`${name} on ${under}${surfaceName}`, colour(name), bg, 4.5, name);
+          need(`--water on ${under}${surfaceName}`, colour("--water"), bg, 3, "--water");
+        }
+        // The edge of every field and outline button, wherever it sits.
+        need(`--field-line on ${surfaceName}`, colour("--field-line"), surface, 3, "--field-line");
       }
-      // Text on the see-through current fill (labels, the "-soft" fills of the app) over the page
-      // and over cards. On the sidebar the fill holds only the current item, in --text or
-      // --text-secondary: in light, the quietest text and amber reach 4.25:1 there, not 4.5.
-      for (const surfaceName of ["page", "raised", "sidebar"]) {
-        const fill = over(colour("--current"), surfaces[surfaceName]);
-        const names = surfaceName === "sidebar" ? ["--text", "--text-secondary"] : TEXT_TOKENS;
-        for (const name of names) need(`${name} on current over ${surfaceName}`, colour(name), fill, 4.5);
+      need("--action-text on --action", colour("--action-text"), colour("--action"), 4.5, "--action-text");
+      need("--action-text on --action-hover", colour("--action-text"), colour("--action-hover"), 4.5, "--action-text");
+
+      // Bars (budget and usage): each fill against the empty track (the hover fill on a card),
+      // and the warning mark (a text-coloured core with a card-coloured edge) on every fill.
+      const track = over(colour("--hover"), surfaces.raised);
+      for (const fill of ["--text-muted", "--text", "--light", "--action"]) {
+        need(`bar fill ${fill} on the track`, colour(fill), track, 3);
+        need(`bar mark edge on ${fill}`, surfaces.raised, colour(fill), 3);
       }
-      need("--field-line against the page", colour("--field-line"), surfaces.page, 3);
-      need("--action-text on --action", colour("--action-text"), colour("--action"), 4.5);
-      need("--action-text on --action-hover", colour("--action-text"), colour("--action-hover"), 4.5);
+      need("bar mark core on its edge", colour("--text"), surfaces.raised, 3);
+
       assert.deepEqual(failures, [], `${which} theme, ${state}:\n  ${failures.join("\n  ")}`);
     });
   }
 }
+
+test("the lowest contrast measured (for DESIGN.md)", (t) => {
+  for (const which of ["dark", "light"]) {
+    const figures = Object.entries(lowest[which]).map(([name, ratio]) => `${name} ${ratio.toFixed(2)}:1`);
+    assert.ok(figures.length >= 7, "the contrast tests did not run first");
+    t.diagnostic(`${which}: ${figures.join(", ")}`);
+  }
+});
 
 // The functions above are tested once against known values, so a broken formula cannot pass.
 test("the contrast formula gives the known values", () => {
