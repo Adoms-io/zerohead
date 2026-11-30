@@ -131,7 +131,7 @@ function ChangeRow({
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
               <span className="inline-flex items-center gap-1 font-semibold text-[var(--text)]">
                 {isSystem ? (
-                  <Terminal className="h-3.5 w-3.5 text-[var(--warning)]" aria-hidden="true" />
+                  <Terminal className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
                 ) : isAgent ? (
                   <Bot className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
                 ) : (

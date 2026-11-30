@@ -32,7 +32,7 @@ export function FirstCompanyPage() {
     <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] px-4 py-8">
       <div className="w-full max-w-md space-y-4">
         <div className="flex items-center gap-2.5">
-          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent-solid)] text-base font-bold text-white">
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent-solid)] text-base font-bold text-[var(--accent-solid-text)]">
             z
           </span>
           <div>

@@ -1,14 +1,19 @@
 name: CI
 
-# Changes that only touch Markdown files don't run CI.
+# Changes that only touch Markdown files don't run CI, except DESIGN.md: the design check
+# compares its values with design/tokens.css. The web job runs on every change, design/ included.
 on:
   pull_request:
-    paths-ignore:
-      - "**.md"
+    paths:
+      - "**"
+      - "!**.md"
+      - "DESIGN.md"
   push:
     branches: [main]
-    paths-ignore:
-      - "**.md"
+    paths:
+      - "**"
+      - "!**.md"
+      - "DESIGN.md"
 
 # A newer push to the same branch or pull request replaces the run in progress.
 concurrency:
@@ -99,6 +104,20 @@ jobs:
 
       - name: Build the hosted app
         run: pnpm build:hosted
+
+  design:
+    name: Design package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # No dependencies: DESIGN.md against design/tokens.css, and contrast in every theme and state.
+      - name: Check
+        run: node --test design/scripts/check.mjs
 
   connect:
     name: Connect service

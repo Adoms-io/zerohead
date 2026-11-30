@@ -190,7 +190,7 @@ export function ActivityPage() {
                       <span className="inline-flex items-center gap-1 font-medium text-[var(--text)]">
                         {isSystem ? (
                           <Terminal
-                            className="h-3.5 w-3.5 text-[var(--warning)]"
+                            className="h-3.5 w-3.5 text-[var(--text-muted)]"
                             aria-hidden="true"
                           />
                         ) : isAgent ? (

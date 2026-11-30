@@ -48,7 +48,7 @@ export function AddConnectorForm({
                     className={`rounded px-1.5 py-0.5 text-xs font-medium ${
                       ready
                         ? "bg-[var(--success-soft)] text-[var(--success)]"
-                        : "bg-[var(--warning-soft)] text-[var(--warning)]"
+                        : "bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
                     }`}
                   >
                     {ready ? "Works now" : "Waiting on sign-in"}

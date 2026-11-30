@@ -1,0 +1,194 @@
+/*
+ * zerohead's design tokens: the values of DESIGN.md's frontmatter as CSS custom properties.
+ * `pnpm --dir design check` fails when a colour here differs from DESIGN.md.
+ *
+ * Dark is the default. Light applies when the system prefers it, unless the root element has
+ * data-theme="dark", and always when it has data-theme="light". The agents' state picks the
+ * page, sidebar and raised surfaces with data-agents-state on the root element (quiet,
+ * working, needs, stopped); without it the working set applies.
+ *
+ * Each theme block holds every value of that theme; the state blocks below only choose among
+ * them, so a state needs no block per theme.
+ */
+
+/* Dark (default). */
+:root {
+  color-scheme: dark;
+
+  --working-page: #191917;
+  --working-side: #141412;
+  --working-raised: #272623;
+  --quiet-page: #16171a;
+  --quiet-side: #111215;
+  --quiet-raised: #242529;
+  --needs-page: #1b1a17;
+  --needs-side: #151412;
+  --needs-raised: #292723;
+  --stopped-page: #111214;
+  --stopped-side: #0c0d0f;
+  --stopped-raised: #1f2023;
+
+  --hover: rgb(236 231 220 / 0.06);
+  --current: rgb(236 231 220 / 0.09);
+  --line: rgb(236 231 220 / 0.12);
+
+  --text: #ece7dc;
+  --text-secondary: #c2bcaf;
+  --text-muted: #a8a295;
+  --water: #9fcdc4;
+  --light: #e9a43e;
+  --action: #ece7dc;
+  --action-text: #191917;
+  --action-hover: #fbf7ee;
+  --field-line: #7a756c;
+
+  /* Not in DESIGN.md: the dimmed page behind a dialog. */
+  --overlay: rgb(8 8 7 / 0.7);
+}
+
+/* Light, when the system prefers it and the owner did not pick Dark. */
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) {
+    color-scheme: light;
+
+    --working-page: #f3f1ec;
+    --working-side: #e9e6df;
+    --working-raised: #fcfbf8;
+    --quiet-page: #f1f2f3;
+    --quiet-side: #e7e8ea;
+    --quiet-raised: #fbfbfc;
+    --needs-page: #f4f1ea;
+    --needs-side: #eae6dd;
+    --needs-raised: #fdfbf7;
+    --stopped-page: #eceeef;
+    --stopped-side: #e2e4e6;
+    --stopped-raised: #f7f8f9;
+
+    --hover: rgb(29 28 25 / 0.05);
+    --current: rgb(29 28 25 / 0.08);
+    --line: rgb(29 28 25 / 0.12);
+
+    --text: #1d1c19;
+    --text-secondary: #4a463f;
+    --text-muted: #5f5a50;
+    --water: #3c7f74;
+    --light: #824d06;
+    --action: #1d1c19;
+    --action-text: #f3f1ec;
+    --action-hover: #33312c;
+    --field-line: #7f7a70;
+
+    --overlay: rgb(29 28 25 / 0.4);
+  }
+}
+
+/* Light, picked by the owner. The same values as the block above (the check compares them). */
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --working-page: #f3f1ec;
+  --working-side: #e9e6df;
+  --working-raised: #fcfbf8;
+  --quiet-page: #f1f2f3;
+  --quiet-side: #e7e8ea;
+  --quiet-raised: #fbfbfc;
+  --needs-page: #f4f1ea;
+  --needs-side: #eae6dd;
+  --needs-raised: #fdfbf7;
+  --stopped-page: #eceeef;
+  --stopped-side: #e2e4e6;
+  --stopped-raised: #f7f8f9;
+
+  --hover: rgb(29 28 25 / 0.05);
+  --current: rgb(29 28 25 / 0.08);
+  --line: rgb(29 28 25 / 0.12);
+
+  --text: #1d1c19;
+  --text-secondary: #4a463f;
+  --text-muted: #5f5a50;
+  --water: #3c7f74;
+  --light: #824d06;
+  --action: #1d1c19;
+  --action-text: #f3f1ec;
+  --action-hover: #33312c;
+  --field-line: #7f7a70;
+
+  --overlay: rgb(29 28 25 / 0.4);
+}
+
+/* The agents' state: which surfaces of the theme apply. */
+:root {
+  --page: var(--working-page);
+  --side: var(--working-side);
+  --raised: var(--working-raised);
+}
+
+:root[data-agents-state="quiet"] {
+  --page: var(--quiet-page);
+  --side: var(--quiet-side);
+  --raised: var(--quiet-raised);
+}
+
+:root[data-agents-state="needs"] {
+  --page: var(--needs-page);
+  --side: var(--needs-side);
+  --raised: var(--needs-raised);
+}
+
+:root[data-agents-state="stopped"] {
+  --page: var(--stopped-page);
+  --side: var(--stopped-side);
+  --raised: var(--stopped-raised);
+}
+
+/* Fonts, corners and spacing (the same in both themes). */
+:root {
+  --font-title: "Newsreader", Georgia, serif;
+  --font-body: "Figtree", system-ui, sans-serif;
+  --font-code: "IBM Plex Mono", ui-monospace, monospace;
+
+  --rounded-control: 7px;
+  --rounded-card: 8px;
+  --rounded-input: 10px;
+  --rounded-site-shot: 10px;
+  --rounded-agent: 50%;
+
+  --space-xs: 4px;
+  --space-sm: 8px;
+  --space-md: 16px;
+  --space-lg: 24px;
+  --space-xl: 44px;
+  --sidebar-width: 232px;
+  --column-width: 760px;
+}
+
+/*
+ * The names the app used before this package (plan/07 §4), kept so existing uses keep working.
+ * --accent* is the main button (the text colour, filled) and links (the text colour);
+ * --warning* is the amber light, only for what needs the owner; --danger* and --success* are
+ * plain text. Every "-soft" fill is the see-through current fill.
+ */
+:root {
+  --bg: var(--page);
+  --surface: var(--raised);
+  --surface-sidebar: var(--side);
+  --surface-subtle: var(--hover);
+  --surface-hover: var(--hover);
+  --border: var(--line);
+  --border-strong: var(--field-line);
+
+  --accent: var(--text);
+  --accent-text: var(--text);
+  --accent-soft: var(--current);
+  --accent-solid: var(--action);
+  --accent-solid-hover: var(--action-hover);
+  --accent-solid-text: var(--action-text);
+  --accent-hover: var(--action-hover);
+
+  --warning: var(--light);
+  --warning-soft: var(--current);
+  --danger: var(--text);
+  --danger-soft: var(--current);
+  --success: var(--text-secondary);
+  --success-soft: var(--current);
+}

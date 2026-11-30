@@ -157,6 +157,7 @@ async fn serve_web_file(web_dir: &Path, uri: Uri) -> Response {
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
         Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
     };
     Response::builder()
@@ -190,5 +191,19 @@ mod tests {
         );
         let collected = body.collect().await.unwrap().to_bytes();
         assert_eq!(&collected[..], &bytes[..]);
+    }
+
+    #[tokio::test]
+    async fn a_font_is_served_as_a_font() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("figtree.woff2"), b"wOF2").unwrap();
+
+        let response = super::serve_web_file(dir.path(), "/figtree.woff2".parse().unwrap()).await;
+
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            response.headers()[axum::http::header::CONTENT_TYPE],
+            "font/woff2"
+        );
     }
 }

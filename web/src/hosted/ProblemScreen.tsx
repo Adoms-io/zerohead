@@ -56,7 +56,7 @@ export default function ProblemScreen() {
         <div role={stopped ? "alert" : "status"} aria-live="polite" className="flex items-start gap-3">
           <Icon
             className={`mt-0.5 h-5 w-5 shrink-0 ${
-              connecting ? "animate-spin text-[var(--accent)]" : stopped ? "text-[var(--danger)]" : "text-[var(--warning)]"
+              connecting ? "animate-spin text-[var(--accent)]" : stopped ? "text-[var(--danger)]" : "text-[var(--text-secondary)]"
             }`}
             aria-hidden="true"
           />
