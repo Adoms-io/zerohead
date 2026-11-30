@@ -271,6 +271,19 @@ describe("the hosted app", () => {
     expect(Object.keys(window.localStorage)).toEqual([]);
   });
 
+  it("signing out asks the service to drop a subscription only when this browser has one", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.listComputers.mockResolvedValue([COMPUTER, { ...COMPUTER, id: "comp-2", name: "Linux box", online: false }]);
+    const registration = { pushManager: { getSubscription: async () => null } };
+    Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: { getRegistration: async () => registration } });
+    mountApp();
+    await screen.findByRole("heading", { name: "Your computers" });
+    await userEvent.setup().click(screen.getByRole("button", { name: /Sign out/ }));
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();
+    expect(world.pushRemoved).toEqual([]);
+  });
+
   it("forgetting the device forgets the active company too", async () => {
     world.account = ACCOUNT;
     world.devices = [{ ...DEVICE, public_key: "AQID" }];

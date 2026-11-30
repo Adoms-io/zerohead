@@ -57,6 +57,16 @@ const SCREENSHOT_DIRS = [
   ...(process.env["ZEROHEAD_E2E_SCREENSHOT_COPY_DIR"] ? [process.env["ZEROHEAD_E2E_SCREENSHOT_COPY_DIR"]] : []),
 ];
 
+/**
+ * Page script: everything a page reports about its own Content-Security-Policy goes to the test
+ * process (the function `__reportViolation`, exposed on the context), so a page load cannot lose it.
+ */
+const REPORT_VIOLATIONS = `
+  document.addEventListener("securitypolicyviolation", (event) => {
+    window.__reportViolation(location.pathname + ": " + event.violatedDirective + " blocked " + (event.blockedURI || "inline") + " (" + event.sourceFile + ":" + event.lineNumber + ")");
+  });
+`;
+
 const passed: string[] = [];
 /** The page to photograph when a check fails: what the browser showed is the best clue. */
 let currentPage: { screenshot(options: object): Promise<Buffer>; evaluate<T>(fn: () => T): Promise<T> } | null = null;
@@ -254,6 +264,10 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     // Granted for this origin only, as an owner's tap on "Allow" would: the prompt itself is not
     // testable in a headless browser, and the app asks for it only from a tap (unit-tested).
     await context.grantPermissions(["notifications"], { origin });
+    const violationLog: string[] = [];
+    await context.exposeFunction("__reportViolation", (text: string) => {
+      violationLog.push(text);
+    });
     // A string, not a function: this runs under a loader that adds helper calls to functions,
     // which do not exist in the page.
     await context.addInitScript({
@@ -272,11 +286,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
           });
           PushManager.prototype.subscribe = async () => { sessionStorage.setItem("fake-push", "1"); return make(); };
           PushManager.prototype.getSubscription = async () => (sessionStorage.getItem("fake-push") ? make() : null);
-          // Everything the page reports about its own Content-Security-Policy.
-          window.__violations = [];
-          document.addEventListener("securitypolicyviolation", (event) => {
-            window.__violations.push(event.violatedDirective + " blocked " + (event.blockedURI || "inline") + " (" + event.sourceFile + ":" + event.lineNumber + ")");
-          });
+          ${REPORT_VIOLATIONS}
         })();
       `,
     });
@@ -286,10 +296,17 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     const problems: string[] = [];
     const foreignRequests: string[] = [];
     const appResponses: Array<{ url: string; csp: string | null; nosniff: string | null; referrer: string | null; cache: string | null; frame: string | null }> = [];
-    page.on("console", (message: any) => {
+    // Every page of the context, and the service worker: a violation in either is a failure.
+    context.on("console", (message: any) => {
       if (message.type() === "error" || message.type() === "warning") problems.push(`console ${message.type()}: ${message.text()}`);
     });
-    page.on("pageerror", (error: Error) => problems.push(`page error: ${error.message}`));
+    context.on("weberror", (error: any) => problems.push(`page error: ${error.error().message}`));
+    const watchWorker = (worker: any) =>
+      worker.on("console", (message: any) => {
+        if (message.type() === "error" || message.type() === "warning") problems.push(`service worker ${message.type()}: ${message.text()}`);
+      });
+    context.on("serviceworker", watchWorker);
+    for (const worker of context.serviceWorkers()) watchWorker(worker);
     context.on("request", (request: any) => {
       const url = request.url();
       if (/^(about|data|blob):/.test(url)) return;
@@ -340,8 +357,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       const buffer = await target.screenshot({ fullPage: false });
       for (const dir of SCREENSHOT_DIRS) fs.writeFileSync(path.join(dir, file), buffer);
     }
-    const violations = async (target: Page = page) =>
-      target.evaluate(() => (window as unknown as { __violations?: string[] }).__violations ?? []);
+    const violations = async () => [...violationLog];
     // Both a sidebar and a phone header list the companies; only one is on screen.
     const visible = (text: string | RegExp, target: Page = page) => target.getByText(text).filter({ visible: true }).first();
     const deviceCode = async () => {
@@ -395,6 +411,8 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       const device = await page.request.get("/device?user_code=ABCD1234");
       assert((await device.text()).includes("Approve Computer"), "the service's own approval page is shadowed");
       assert((await (await page.request.get("/health")).json() as Json)["service"] === "zerohead-connect", "/health is shadowed");
+      assert((await (await page.request.get("/health/")).json() as Json)["service"] === "zerohead-connect", "/health/ is shadowed");
+      assert((await (await page.request.get("/device/")).text()).includes("Approve Computer"), "/device/ is shadowed");
       // The installed app: a manifest with icons, and a service worker that never touches the service's own addresses.
       const manifest = (await (await page.request.get("/manifest.webmanifest")).json()) as { icons: Array<{ src: string }>; display: string };
       assert(manifest.display === "standalone" && manifest.icons.length >= 2, "the manifest is incomplete");
@@ -440,20 +458,55 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
         return { extractable: pair.privateKey.extractable, exported };
       });
       assert(!keyState.extractable && keyState.exported === "refused", `the device key is readable: ${JSON.stringify(keyState)}`);
+      // The service keeps the session token away from a page's script: the session lookup the page
+      // can make does not carry it.
+      const lookup = await page.evaluate(async () => (await fetch("/api/auth/get-session", { credentials: "same-origin" })).json());
+      assert(lookup?.user && lookup?.session && !("token" in lookup.session), `a script can read the session token: ${JSON.stringify(lookup?.session ?? null)}`);
       const stores = await page.evaluate(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }) + document.cookie);
       assert(!/session|token|zerohead\.device_token|better-auth/i.test(stores), `the session is somewhere a script can read: ${stores}`);
     });
 
     // ---- Link the real zerohead server ------------------------------------------------------
-    await check(`${viewport.name}: the computer is linked from the command line, and the app opens it`, async () => {
+    /**
+     * Approves a computer's code through the service's own page, `/device`, in the browser. In the
+     * phone pass the browser already has the account's session; in the desktop pass a browser with
+     * none signs in through the page's own form first.
+     */
+    const approveThroughPage = async (code: string, signInInThePage: boolean) => {
+      let ctx = context;
+      if (signInInThePage) {
+        ctx = await browser.newContext({ viewport: { width: viewport.width, height: viewport.height }, baseURL: origin });
+        cleanups.push(() => ctx.close());
+        await ctx.exposeFunction("__reportViolation", (text: string) => {
+          violationLog.push(text);
+        });
+        await ctx.addInitScript({ content: REPORT_VIOLATIONS });
+        ctx.on("console", (message: any) => {
+          if (message.type() === "error" || message.type() === "warning") problems.push(`console ${message.type()}: ${message.text()}`);
+        });
+      }
+      const devicePage = await ctx.newPage();
+      const response = await devicePage.goto(`/device?user_code=${encodeURIComponent(code)}`);
+      const headers = response!.headers();
+      assert(/script-src 'sha256-[A-Za-z0-9+/=]+'/.test(headers["content-security-policy"] ?? ""), "the page for approving a code has no policy with a hash");
+      assert(headers["x-frame-options"] === "DENY" && headers["x-content-type-options"] === "nosniff", "the page for approving a code has no framing protection");
+      if (signInInThePage) {
+        await devicePage.getByLabel("Email").fill(account.email);
+        await devicePage.getByLabel("Password").fill(account.password);
+        await shot("04b-device-page-signed-out", devicePage);
+        await devicePage.getByRole("button", { name: "Sign in" }).click();
+      }
+      await devicePage.locator("#approve-btn").waitFor({ state: "visible", timeout: 30_000 });
+      await shot("04c-device-page", devicePage);
+      await devicePage.locator("#approve-btn").click();
+      await devicePage.getByText("Approved. You can return to your computer now.").waitFor({ timeout: 30_000 });
+      await shot("04d-device-page-approved", devicePage);
+      await devicePage.close();
+    };
+
+    await check(`${viewport.name}: the computer is linked from the command line, approved on the service's own page, and the app opens it`, async () => {
       const linking = await deviceCode();
-      const bearer = await accountToken();
-      const approved = await fetch(`${origin}/api/auth/device/approve`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json", origin, "sec-fetch-site": "same-origin", "x-interop-harness": "1" },
-        body: JSON.stringify({ userCode: linking.code }),
-      });
-      assert(approved.status === 200, `approve answered ${approved.status}`);
+      await approveThroughPage(linking.code, viewport.name === "desktop");
       await linking.done();
       await until("the server to come online", 30_000, async () => (await zerohead("connect", "status")).includes("Relay: online"));
       await page.getByRole("button", { name: /Check again/ }).click();
@@ -552,6 +605,16 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       await page.goto("/projects");
       await page.getByRole("button", { name: "New project" }).first().click();
       await page.getByRole("dialog").waitFor();
+      await page.keyboard.press("Escape");
+      await page.getByRole("dialog").waitFor({ state: "hidden" });
+      // The connectors screens, with their sheet for adding one (the presets come through the channel).
+      await page.goto("/connectors");
+      await page.locator("h1", { hasText: "Connectors" }).waitFor({ timeout: 30_000 });
+      await shot("07e-connectors");
+      await page.getByRole("button", { name: "Add connector" }).first().click();
+      await page.getByRole("dialog").waitFor();
+      await page.getByRole("dialog").getByText(/GitHub|Slack|Google/).first().waitFor({ timeout: 30_000 });
+      await shot("07f-add-connector-sheet");
       await page.keyboard.press("Escape");
       await page.getByRole("dialog").waitFor({ state: "hidden" });
       const reported = await violations();
@@ -734,6 +797,8 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       await page.getByRole("button", { name: "Sign out" }).first().click();
       await page.getByRole("button", { name: "Sign in" }).first().waitFor();
       assert((await page.request.get("/v1/me")).status() === 401, "the account session is still valid");
+      const kept = await page.evaluate(() => JSON.stringify({ ...localStorage }));
+      assert(!/zerohead\./.test(kept), `signing out left something in localStorage: ${kept}`);
       const devices = (await accountApi("GET", "/v1/devices"))["devices"] as Json[];
       assert(devices.length === 1, "the device was not kept");
       const keys = await page.evaluate(async () => {
@@ -767,8 +832,13 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       await page.getByLabel("Email").fill(account.email);
       await page.getByLabel("Password").fill(account.password);
       await page.getByRole("button", { name: "Sign in" }).last().click();
-      // The same device: no registration screen, and the only computer opens.
-      await visible(company).waitFor({ timeout: 30_000 });
+      // The same device: no registration screen, and the only computer opens. Signing out forgot which
+      // company was shown, so the first one is.
+      const switcher = page.locator('button[aria-label="Switch company"]').filter({ visible: true }).first();
+      await switcher.waitFor({ timeout: 30_000 });
+      company = ((await switcher.textContent()) ?? "").trim();
+      assert(company.length > 0, "no company is shown after signing in again");
+      assert((await page.evaluate(() => localStorage.getItem("zerohead.active_company_id"))) !== null, "the active company is not remembered again");
       const before = ((await accountApi("GET", "/v1/devices"))["devices"] as Json[]) ?? [];
       assert(before.length === 1, "signing in registered another device");
       assert(before[0]!["public_key"] === (await storedPublicKey()), "the registered device is not this browser's key");
@@ -785,10 +855,10 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       // The new key is what gets registered, and the browser still knows it after a reload (no plan limit against its own orphan).
       await page.getByLabel("Device name").fill(`Interop ${viewport.name} again`);
       await page.getByRole("button", { name: /Register this device/ }).click();
-      await visible(company).waitFor({ timeout: 30_000 });
+      await switcher.waitFor({ timeout: 30_000 });
       assert((await storedPublicKey()) === fresh, "registering changed the key");
       await page.reload();
-      await visible(company).waitFor({ timeout: 30_000 });
+      await switcher.waitFor({ timeout: 30_000 });
       assert(!(await page.getByTestId("device-limit").isVisible().catch(() => false)), "the plan's limit was hit by this browser's own registration");
       const registered = ((await accountApi("GET", "/v1/devices"))["devices"] as Json[]) ?? [];
       assert(registered.length === 1 && registered[0]!["name"] === `Interop ${viewport.name} again`, "the registration is not this browser's");

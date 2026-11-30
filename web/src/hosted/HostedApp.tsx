@@ -59,12 +59,18 @@ async function findOwnDevice(client: DeviceClient): Promise<DeviceRecord | null>
 
 const router = createBrowserRouter(appRoutes);
 
-/** The browser's push subscription goes with the device when the device is forgotten. */
-async function dropBrowserPushSubscription(): Promise<void> {
+/**
+ * The browser's push subscription goes when the device is forgotten, and when the account signs
+ * out. `beforeDropping` runs while the subscription is still there, so the service can be told
+ * only when there is something to tell (a request for nothing is a 404 the browser logs).
+ */
+async function dropBrowserPushSubscription(beforeDropping?: () => Promise<void>): Promise<void> {
   try {
     const registration = await navigator.serviceWorker?.getRegistration();
     const subscription = await registration?.pushManager?.getSubscription();
-    await subscription?.unsubscribe();
+    if (!subscription) return;
+    await beforeDropping?.().catch(() => undefined);
+    await subscription.unsubscribe();
   } catch {
     // Nothing to drop, or the browser refused: the registration at the service is already gone.
   }
@@ -115,8 +121,8 @@ export default function HostedApp() {
     // A signed-out browser shows no notifications: its subscription is removed at the service (which
     // needs the session, so first) and in the browser. The computer keeps the keys it was given,
     // but with no endpoint at the service nothing it sends can be delivered.
-    if (deviceIdRef.current) await removePushSubscription(deviceIdRef.current).catch(() => undefined);
-    await dropBrowserPushSubscription();
+    const deviceId = deviceIdRef.current;
+    await dropBrowserPushSubscription(deviceId ? () => removePushSubscription(deviceId) : undefined);
     await signOutAtService();
     queryClient.clear();
     writeLastComputer(null);
