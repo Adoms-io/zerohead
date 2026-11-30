@@ -25,6 +25,8 @@ fn zerohead(home: &Path, args: &[&str]) -> Command {
         "ZEROHEAD_RUN_TIMEOUT_S",
         "ZEROHEAD_ALLOWED_HOSTS",
         "ZEROHEAD_WEB_DIR",
+        "ZEROHEAD_SERVICE_NAME",
+        "ZEROHEAD_SERVICE_RUNTIME",
     ] {
         command.env_remove(name);
     }
@@ -265,4 +267,14 @@ fn serve_shuts_down_cleanly_on_sigterm() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn version_prints_the_version() {
+    let home = tempfile::tempdir().unwrap();
+    let output = run(home.path(), &["--version"]);
+    assert_eq!(
+        output.trim(),
+        format!("zerohead {}", env!("CARGO_PKG_VERSION"))
+    );
 }

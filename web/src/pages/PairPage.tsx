@@ -72,7 +72,7 @@ export function PairPage() {
     })
       .then(() => {
         if (!mountedRef.current) return;
-        navigate("/tasks", { replace: true });
+        navigate("/", { replace: true });
       })
       .catch((err: unknown) => {
         if (!mountedRef.current) return;
@@ -105,7 +105,7 @@ export function PairPage() {
     try {
       await pairWithCode({ code: trimmedCode, device_name: trimmedName });
       setPendingConfirmCode(null);
-      navigate("/tasks", { replace: true });
+      navigate("/", { replace: true });
     } catch (err) {
       setError(
         formatErrorMessage(
@@ -121,7 +121,7 @@ export function PairPage() {
     <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] px-4 py-8">
       <div className="w-full max-w-md space-y-4">
         <div className="flex items-center gap-2.5">
-          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent-solid)] text-base font-bold text-white">
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--accent-solid)] text-base font-bold text-[var(--accent-solid-text)]">
             z
           </span>
           <div>
@@ -153,7 +153,7 @@ export function PairPage() {
         {alreadyPaired && !autoPairing ? (
           <div
             role="status"
-            className="space-y-2.5 rounded-xl border border-[var(--warning)]/35 bg-[var(--warning-soft)] p-3.5 text-sm"
+            className="space-y-2.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] p-3.5 text-sm"
           >
             <p className="font-medium text-[var(--text)]">
               This browser is already paired
@@ -167,7 +167,7 @@ export function PairPage() {
               <Button
                 size="sm"
                 variant="secondary"
-                onClick={() => navigate("/tasks", { replace: true })}
+                onClick={() => navigate("/", { replace: true })}
               >
                 Return to workspace
                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />

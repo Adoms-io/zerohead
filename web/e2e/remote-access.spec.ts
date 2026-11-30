@@ -19,7 +19,7 @@ for (const vp of VIEWPORTS) {
       await page.goto(`${server.baseUrl}/pair#code=${server.pairingCode}`);
       await page.getByLabel("Company name").fill("Remote Co");
       await page.getByRole("button", { name: "Create company" }).click();
-      await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
+      await expect(page.getByRole("heading", { level: 1, name: "All quiet." })).toBeVisible();
 
       await page.goto(`${server.baseUrl}/settings`);
       const card = page.getByTestId("remote-access");

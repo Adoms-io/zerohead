@@ -60,7 +60,7 @@ export function MemoryLayout({ children }: { children?: ReactNode }) {
               {showBadge ? (
                 <span
                   aria-label={`${pendingCount} pending proposal${pendingCount === 1 ? "" : "s"}`}
-                  className="inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1.5 py-0.5 text-[11px] leading-none font-semibold text-white tabular-nums"
+                  className="inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1.5 py-0.5 text-[11px] leading-none font-semibold text-[var(--accent-solid-text)] tabular-nums"
                 >
                   {pendingCount > 99 ? "99+" : pendingCount}
                 </span>

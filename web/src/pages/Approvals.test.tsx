@@ -149,10 +149,10 @@ describe("Approvals screens", () => {
       "href",
       "/settings",
     );
-    expect(screen.queryByTestId("approvals-badge-desktop")).toBeNull();
+    expect(screen.queryByTestId("needs-count-desktop")).toBeNull();
   });
 
-  it("shows the number waiting as a badge on every screen and keeps it live for a loaded list", async () => {
+  it("counts what waits on Home on every screen and keeps it live for a loaded list", async () => {
     const store = { approvals: [approval()] };
     const { emit } = await renderInShell({
       entry: "/approvals",
@@ -160,26 +160,27 @@ describe("Approvals screens", () => {
       handlers: baseHandlers(store),
     });
     expect(await screen.findByText("Ship the migration")).toBeInTheDocument();
-    expect(screen.getByTestId("approvals-badge-desktop")).toHaveTextContent("1");
-    expect(screen.getByTestId("approvals-badge-mobile")).toHaveTextContent("1");
-    expect(screen.getByRole("link", { name: "Approvals, 1 waiting" })).toBeInTheDocument();
+    expect(screen.getByTestId("needs-count-desktop")).toHaveTextContent("1");
+    expect(screen.getByTestId("needs-count-mobile")).toHaveTextContent("1");
+    // Home's count is the number of things that need the owner, and says so in words.
+    expect(screen.getAllByRole("link", { name: "Home 1 thing needs you" })).toHaveLength(2);
 
     const second = approval({ id: "ap-2", title: "A second request", created_at: Date.now() });
     store.approvals.push(second);
     await emit("approval.requested", { approval: second });
     expect(await screen.findByText("A second request")).toBeInTheDocument();
-    expect(screen.getByTestId("approvals-badge-desktop")).toHaveTextContent("2");
+    expect(screen.getByTestId("needs-count-desktop")).toHaveTextContent("2");
 
     await emit("approval.decided", {
       approval: { ...second, status: "approved", decided_by: "user", decided_at: Date.now() },
     });
-    await waitFor(() => expect(screen.getByTestId("approvals-badge-desktop")).toHaveTextContent("1"));
+    await waitFor(() => expect(screen.getByTestId("needs-count-desktop")).toHaveTextContent("1"));
     // It moved to the decided list.
     const decided = screen.getByRole("region", { name: "Decided" });
     expect(within(decided).getByText("A second request")).toBeInTheDocument();
   });
 
-  it("updates the badge from a live event when the approvals screen was never opened", async () => {
+  it("updates Home's count from a live event when the approvals screen was never opened", async () => {
     const store = { approvals: [] as Approval[] };
     const { emit, calls } = await renderInShell({
       entry: "/tasks",
@@ -187,14 +188,14 @@ describe("Approvals screens", () => {
       handlers: baseHandlers(store),
     });
     await screen.findByText("Tasks page");
-    expect(screen.queryByTestId("approvals-badge-desktop")).toBeNull();
+    expect(screen.queryByTestId("needs-count-desktop")).toBeNull();
     // Only the shell's pending list is loaded; the full list never was.
     expect(calls.filter((c) => c.method === "approvals.list")).toHaveLength(1);
 
     const fresh = approval();
     store.approvals.push(fresh);
     await emit("approval.requested", { approval: fresh });
-    await waitFor(() => expect(screen.getByTestId("approvals-badge-desktop")).toHaveTextContent("1"));
+    await waitFor(() => expect(screen.getByTestId("needs-count-desktop")).toHaveTextContent("1"));
     // The full list did not get created from the event alone.
     expect(calls.filter((c) => c.method === "approvals.list" && !c.params.status)).toHaveLength(0);
   });
@@ -279,7 +280,7 @@ describe("Approvals screens", () => {
     expect(await screen.findByText("The decision")).toBeInTheDocument();
     expect(screen.getByText("Backups are verified")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
-    await waitFor(() => expect(screen.queryByTestId("approvals-badge-desktop")).toBeNull());
+    await waitFor(() => expect(screen.queryByTestId("needs-count-desktop")).toBeNull());
   });
 
   it("rejects without a reason and sends no reason field", async () => {

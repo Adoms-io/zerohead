@@ -4,14 +4,15 @@ import type { HoldNoticeItem, HoldTone } from "../../lib/governance";
 
 const CARD_STYLE: Record<HoldTone, string> = {
   warning: "border-[var(--warning)]/35 bg-[var(--warning-soft)]",
-  danger: "border-[var(--danger)]/35 bg-[var(--danger-soft)]",
+  // A spend fault needs the owner too: amber, like every other hold.
+  danger: "border-[var(--warning)]/35 bg-[var(--warning-soft)]",
   info: "border-[var(--border-strong)] bg-[var(--surface-subtle)]",
 };
 
 function HoldIcon({ tone }: { tone: HoldTone }) {
   const cls = "mt-0.5 h-3.5 w-3.5 shrink-0";
   if (tone === "danger") {
-    return <AlertOctagon className={`${cls} text-[var(--danger)]`} aria-hidden="true" />;
+    return <AlertOctagon className={`${cls} text-[var(--warning)]`} aria-hidden="true" />;
   }
   if (tone === "info") {
     return <Clock className={`${cls} text-[var(--text-secondary)]`} aria-hidden="true" />;

@@ -14,6 +14,9 @@ const HostedProblemScreen = __ZEROHEAD_HOSTED__
   ? lazy(() => import("./hosted/ProblemScreen"))
   : null;
 
+const HomePage = lazy(() =>
+  import("./pages/HomePage").then((m) => ({ default: m.HomePage })),
+);
 const TasksPage = lazy(() =>
   import("./pages/TasksPage").then((m) => ({ default: m.TasksPage })),
 );
@@ -238,7 +241,14 @@ export const appRoutes: RouteObject[] = [
     path: "/",
     element: <AuthGate />,
     children: [
-      { index: true, element: <Navigate to="/tasks" replace /> },
+      {
+        index: true,
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <HomePage />
+          </Suspense>
+        ),
+      },
       {
         path: "tasks",
         element: (
@@ -434,7 +444,7 @@ export const appRoutes: RouteObject[] = [
           },
         ],
       },
-      { path: "*", element: <Navigate to="/tasks" replace /> },
+      { path: "*", element: <Navigate to="/" replace /> },
     ],
   },
 ];

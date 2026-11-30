@@ -157,6 +157,7 @@ pub(crate) fn dispatch(
         "runs.get" => call(raw, |p| runs_get(state, p)),
         "runs.log" => call(raw, |p| runs_log(state, p)),
         "runs.cancel" => call(raw, |p| runs_cancel(state, p)),
+        "runs.mark_seen" => call(raw, |p| runs_mark_seen(state, p)),
         "activity.list" => call(raw, |p| activity_list(state, p)),
         "memory.list" => call(raw, |p| memory_list(state, p)),
         "memory.read" => call(raw, |p| memory_read(state, p)),
@@ -586,6 +587,7 @@ fn runs_list(state: &AppState, p: RunsListParams) -> Outcome<RunsListResult> {
     let filter = RunFilter {
         agent_id: p.agent_id,
         task_id: p.task_id,
+        unseen_failed: p.unseen_failed.unwrap_or(false),
     };
     Ok(RunsListResult {
         runs: state
@@ -613,6 +615,20 @@ fn runs_log(state: &AppState, p: RunsLogParams) -> Outcome<RunsLogResult> {
 fn runs_cancel(state: &AppState, p: RunsCancelParams) -> Outcome<Empty> {
     state.engine.cancel_run(&p.company_id, &p.run_id)?;
     Ok(Empty {})
+}
+
+/// The owner opened a finished run. Only records that; it starts and wakes nothing.
+fn runs_mark_seen(state: &AppState, p: RunsMarkSeenParams) -> Outcome<RunResult> {
+    let (run, changed) = state
+        .store
+        .company(&p.company_id)?
+        .mark_run_seen(&p.run_id)?;
+    if changed {
+        state
+            .engine
+            .publish(&p.company_id, Event::RunUpdated { run: run.clone() });
+    }
+    Ok(RunResult { run })
 }
 
 // Activity

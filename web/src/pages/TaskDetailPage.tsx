@@ -9,6 +9,7 @@ import {
   useMemoryPages,
   useProjects,
   useRunAgentNow,
+  useMarkFailedRunsSeen,
   useRuns,
   useTask,
   useTaskComments,
@@ -57,6 +58,8 @@ export function TaskDetailPage() {
     taskId ? { task_id: taskId } : undefined,
   );
   const handoffsQuery = useMemoryPages(activeCompanyId, "handoffs");
+  // Opening a task is opening its runs: a failed one no longer needs the owner.
+  useMarkFailedRunsSeen(activeCompanyId, runsQuery.data);
 
   const updateTask = useUpdateTask();
   const createTask = useCreateTask();
@@ -221,9 +224,9 @@ export function TaskDetailPage() {
       </div>
 
       {task.checkout_run_id ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-3.5 py-2.5 text-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-sm">
           <div className="flex items-center gap-2 text-[var(--accent-text)]">
-            <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--accent)] animate-pulse-dot" />
+            <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--water)] animate-pulse-dot" />
             <span className="font-medium">
               An agent run is currently working on this task
             </span>

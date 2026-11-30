@@ -18,7 +18,7 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const variantClasses: Record<ButtonVariant, string> = {
   primary:
-    "bg-[var(--accent-solid)] text-white hover:bg-[var(--accent-solid-hover)] border border-transparent",
+    "bg-[var(--accent-solid)] text-[var(--accent-solid-text)] hover:bg-[var(--accent-solid-hover)] border border-transparent",
   secondary:
     "bg-[var(--surface)] text-[var(--text)] hover:bg-[var(--surface-hover)] border border-[var(--border-strong)]",
   ghost:
@@ -162,7 +162,7 @@ export function InlineAlert({
     tone === "success"
       ? "border-[var(--success)]/35 bg-[var(--success-soft)] text-[var(--success)]"
       : tone === "warning"
-        ? "border-[var(--warning)]/35 bg-[var(--warning-soft)] text-[var(--warning)]"
+        ? "border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[var(--text)]"
         : "border-[var(--danger)]/35 bg-[var(--danger-soft)] text-[var(--danger)]";
   return (
     <div
@@ -200,7 +200,7 @@ export function OfflineState({
       role="status"
       className="flex flex-col items-center justify-center rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface)] px-5 py-12 text-center"
     >
-      <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-[var(--warning-soft)] text-[var(--warning)]">
+      <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-full bg-[var(--surface-subtle)] text-[var(--text-secondary)]">
         <WifiOff className="h-5 w-5" aria-hidden="true" />
       </div>
       <h2 className="text-base font-semibold text-[var(--text)]">

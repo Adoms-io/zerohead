@@ -67,6 +67,13 @@ const JUNIOR: Agent = {
   updated_at: 2,
 };
 
+const SHELL_DEFAULTS: Record<string, unknown> = {
+  "approvals.list": { approvals: [] },
+  "budgets.list": { budgets: [] },
+  "runs.list": { runs: [] },
+  "costs.summary": { rows: [] },
+};
+
 function renderMemoryApp(
   initialEntries: string | string[],
   onFrame: (frame: SentFrame, ws: FakeWebSocket) => void,
@@ -79,7 +86,12 @@ function renderMemoryApp(
   const client = new ZeroheadClient({
     createSocket: () => {
       const ws = new FakeWebSocket();
-      ws.onSend = onFrame;
+      ws.onSend = (frame, socket) => {
+        // What the shell asks for that these tests do not care about: empty answers.
+        const shellDefault = SHELL_DEFAULTS[frame.method];
+        if (shellDefault) socket.replyOk(frame.id, shellDefault);
+        else onFrame(frame, socket);
+      };
       sockets.push(ws);
       return ws;
     },
@@ -178,9 +190,9 @@ describe("Memory screens", () => {
       screen.getByRole("button", { name: /Write the first page/i }),
     ).toBeInTheDocument();
 
-    // Proposal badge shows on Memory navigation entry (desktop + mobile)
-    expect(screen.getByTestId("memory-proposals-badge-desktop")).toHaveTextContent("1");
-    expect(screen.getByTestId("memory-proposals-badge-mobile")).toHaveTextContent("1");
+    // A proposal needs the owner: it is counted on Home (desktop + phone)
+    expect(screen.getByTestId("needs-count-desktop")).toHaveTextContent("1");
+    expect(screen.getByTestId("needs-count-mobile")).toHaveTextContent("1");
 
     // Live proposal_created increments the badge without reload
     const secondProposal: MemoryProposal = {
@@ -202,7 +214,7 @@ describe("Memory screens", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId("memory-proposals-badge-desktop")).toHaveTextContent("2");
+      expect(screen.getByTestId("needs-count-desktop")).toHaveTextContent("2");
     });
 
     // Live proposal_resolved (from another device) decrements and then clears the badge
@@ -216,8 +228,8 @@ describe("Memory screens", () => {
       });
     });
     await waitFor(() => {
-      expect(screen.getByTestId("memory-proposals-badge-desktop")).toHaveTextContent("1");
-      expect(screen.getByTestId("memory-proposals-badge-mobile")).toHaveTextContent("1");
+      expect(screen.getByTestId("needs-count-desktop")).toHaveTextContent("1");
+      expect(screen.getByTestId("needs-count-mobile")).toHaveTextContent("1");
     });
 
     proposals = [];
@@ -230,8 +242,8 @@ describe("Memory screens", () => {
       });
     });
     await waitFor(() => {
-      expect(screen.queryByTestId("memory-proposals-badge-desktop")).toBeNull();
-      expect(screen.queryByTestId("memory-proposals-badge-mobile")).toBeNull();
+      expect(screen.queryByTestId("needs-count-desktop")).toBeNull();
+      expect(screen.queryByTestId("needs-count-mobile")).toBeNull();
     });
 
     // Populate pages with server-supplied changed_at & changed_by (no memory.changes call needed)
@@ -275,7 +287,7 @@ describe("Memory screens", () => {
     expect(await screen.findByText("Tech Stack")).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "decisions/" })).toBeInTheDocument();
     expect(screen.getByRole("region", { name: "handoffs/" })).toBeInTheDocument();
-    expect(screen.getByText(/Ada/)).toBeInTheDocument();
+    expect(within(screen.getByRole("main")).getByText(/Ada/)).toBeInTheDocument();
     expect(
       screen.getByText(/Written by zerohead; replaced after each run/i),
     ).toBeInTheDocument();
@@ -334,7 +346,7 @@ describe("Memory screens", () => {
 
     // 1. Shell navigation link (Agents in sidebar/bottom bar) asks first; staying keeps text
     const mainNav = screen.getByRole("navigation", { name: "Main navigation" });
-    await user.click(within(mainNav).getByRole("link", { name: "Agents" }));
+    await user.click(within(mainNav).getByRole("link", { name: /^Team/ }));
     const navDialog = await screen.findByRole("dialog");
     expect(
       within(navDialog).getByRole("heading", { name: "Discard unsaved changes?" }),
@@ -345,7 +357,7 @@ describe("Memory screens", () => {
 
     // 2. Phone bottom-bar link (Tasks) asks first; staying keeps text
     const phoneNav = screen.getByRole("navigation", { name: "Primary navigation" });
-    await user.click(within(phoneNav).getByRole("link", { name: "Tasks" }));
+    await user.click(within(phoneNav).getByRole("link", { name: /^Tasks/ }));
     const phoneDialog = await screen.findByRole("dialog");
     await user.click(within(phoneDialog).getByRole("button", { name: "Keep editing" }));
     expect(screen.queryByText("Tasks page")).toBeNull();
@@ -464,7 +476,7 @@ describe("Memory screens", () => {
 
     // Leaving via shell nav asks first
     const mainNav = screen.getByRole("navigation", { name: "Main navigation" });
-    await user.click(within(mainNav).getByRole("link", { name: "Agents" }));
+    await user.click(within(mainNav).getByRole("link", { name: /^Team/ }));
     const leaveDialog = await screen.findByRole("dialog");
     await user.click(within(leaveDialog).getByRole("button", { name: "Keep editing" }));
     expect(screen.getByLabelText("Markdown content")).toHaveValue("# New Doc\n\nBody.");
@@ -1002,7 +1014,7 @@ describe("Memory screens", () => {
     });
 
     expect(await screen.findByText("Second change by Ada")).toBeInTheDocument();
-    expect(screen.getByText("Ada")).toBeInTheDocument();
+    expect(within(screen.getByRole("main")).getByText("Ada")).toBeInTheDocument();
 
     // Load older page via cursor with the server-side path filter preserved
     await user.click(screen.getByRole("button", { name: "Load older" }));

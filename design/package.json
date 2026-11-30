@@ -1,0 +1,17 @@
+{
+  "name": "@zerohead/design",
+  "version": "0.1.0",
+  "private": true,
+  "description": "zerohead's design tokens, fonts and Tailwind theme (DESIGN.md as CSS). No build step.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./tokens.css": "./tokens.css",
+    "./fonts.css": "./fonts.css",
+    "./tailwind.css": "./tailwind.css",
+    "./fonts/*": "./fonts/*"
+  },
+  "scripts": {
+    "check": "node --test scripts/check.mjs"
+  }
+}

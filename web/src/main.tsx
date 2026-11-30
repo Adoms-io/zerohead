@@ -1,3 +1,5 @@
+// First: the owner's theme is set on <html> before anything renders.
+import "./lib/theme";
 import { lazy, StrictMode, Suspense } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";

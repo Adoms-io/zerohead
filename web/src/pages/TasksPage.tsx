@@ -300,7 +300,7 @@ export function TasksPage() {
                         ) : null}
 
                         {task.blocked_by.length > 0 ? (
-                          <span className="inline-flex items-center gap-1 rounded-md border border-[var(--warning)]/35 bg-[var(--warning-soft)] px-1.5 py-0.5 font-medium text-[var(--warning)]">
+                          <span className="inline-flex items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-1.5 py-0.5 font-medium text-[var(--text)]">
                             <AlertTriangle className="h-3 w-3" aria-hidden="true" />
                             {task.blocked_by.length}
                           </span>

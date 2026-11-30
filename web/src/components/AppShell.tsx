@@ -1,60 +1,159 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
-  Activity,
   BookOpen,
-  Bot,
-  CheckSquare,
-  ClipboardCheck,
   Download,
-  FolderGit2,
+  House,
+  ListChecks,
   Loader2,
-  Play,
-  Plug,
   RefreshCw,
-  Settings,
-  Wallet,
+  Users,
   WifiOff,
   X,
 } from "lucide-react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
-import { useApprovals, useMemoryProposals } from "../api/hooks";
+import {
+  useCostsSummary,
+  useMemoryPages,
+  useProjects,
+  useTasks,
+} from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { Company } from "../api/types";
+import type { Agent, Company, Run } from "../api/types";
+import { agentLine, type AgentsStateResult } from "../lib/agentsState";
+import { pendingByAgent, totalCosts } from "../lib/governance";
+import { formatMoneyE7 } from "../lib/money";
 import {
   dismissPwaUpdate,
   getPwaUpdateState,
   subscribePwaUpdate,
 } from "../lib/pwa";
-import { useNow } from "../lib/useNow";
-import { ConnectionPill } from "./Badges";
+import { useAgentsState, useAgentsStateAttribute } from "../lib/useAgentsState";
+import { useNow, useThisMonth } from "../lib/useNow";
+import { AgentFace } from "./AgentFace";
 import { CompanySwitcher } from "./CompanySwitcher";
+import { MoreMenu } from "./MoreMenu";
+import { SetupSheet, useSetupSteps } from "./SetupSteps";
 import { UnsavedGuardProvider } from "./UnsavedGuard";
 import { Button } from "./ui";
 
-const NAV_ITEMS = [
-  { to: "/tasks", label: "Tasks", icon: CheckSquare },
-  { to: "/memory", label: "Memory", icon: BookOpen },
-  { to: "/agents", label: "Agents", icon: Bot },
-  { to: "/runs", label: "Runs", icon: Play },
-  { to: "/projects", label: "Projects", icon: FolderGit2 },
-  { to: "/activity", label: "Activity", icon: Activity },
-];
+/** The mark: two peaks holding a dot. The dot is water while any agent runs. */
+export function Mark({ running }: { running: boolean }) {
+  return (
+    <svg className="mark" viewBox="0 0 24 24" aria-hidden="true" data-running={running ? "true" : undefined}>
+      <path d="M2 19 8.5 7.5l3.5 6 3.5-7.5L22 19" />
+      <circle className="life" cx="12" cy="7.2" r="1.7" />
+    </svg>
+  );
+}
+
+const OPEN_TASK = (status: string) => status !== "done" && status !== "cancelled";
+
+const needsWords = (n: number) => `${n} ${n === 1 ? "thing needs" : "things need"} you`;
+
+/** "5 open tasks", "3 agents", "12 pages": what a section's count means, in words. */
+function countWords(label: string, n: number): string {
+  const unit = label === "Tasks" ? "open task" : label === "Team" ? "agent" : "page";
+  return `${n} ${unit}${n === 1 ? "" : "s"}`;
+}
+
+/**
+ * A section's count: the digit is what the eye reads, the words (visually hidden) are what a
+ * screen reader reads as part of the link's name.
+ */
+function NavCount({
+  count,
+  words,
+  you = false,
+  testId,
+}: {
+  count: number;
+  words: string;
+  you?: boolean;
+  testId?: string;
+}) {
+  return (
+    <>
+      <span className="nav-count" data-you={you ? "true" : undefined} data-testid={testId} aria-hidden="true">
+        {count}
+      </span>
+      <span className="sr-only">{` ${words}`}</span>
+    </>
+  );
+}
+
+interface AgentRowData {
+  agent: Agent;
+  line: ReturnType<typeof agentLine>;
+}
+
+function useAgentRows(
+  agents: Agent[],
+  result: AgentsStateResult | null,
+  pending: ReturnType<typeof pendingByAgent>,
+  taskTitle: (id: string | null) => string | null,
+  now: number,
+): AgentRowData[] {
+  return useMemo(() => {
+    const runningBy = new Map<string, Run>();
+    for (const run of result?.running ?? []) {
+      if (!runningBy.has(run.agent_id)) runningBy.set(run.agent_id, run);
+    }
+    return agents.map((agent) => {
+      const runningRun = runningBy.get(agent.id) ?? null;
+      return {
+        agent,
+        line: agentLine(agent, {
+          runningRun,
+          taskTitle: taskTitle(runningRun?.task_id ?? null),
+          pendingApprovals: pending.get(agent.id) ?? 0,
+          now,
+        }),
+      };
+    });
+  }, [agents, result, pending, taskTitle, now]);
+}
 
 export function AppShell({ companies }: { companies: Company[] }) {
   const { activeCompanyId, connection, reconnectNow } = useApi();
   const [pwaUpdate, setPwaUpdate] = useState(() => getPwaUpdateState());
-  const proposalsQuery = useMemoryProposals(activeCompanyId);
-  const pendingProposals = proposalsQuery.data?.length ?? 0;
-  const approvalsQuery = useApprovals(activeCompanyId, "pending");
-  const waitingApprovals = approvalsQuery.data?.length ?? 0;
-  const approvalsLabel =
-    waitingApprovals > 0
-      ? `Approvals, ${waitingApprovals} waiting`
-      : "Approvals";
+  const [setupOpen, setSetupOpen] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
-  const spendingActive =
-    location.pathname.startsWith("/budgets") || location.pathname.startsWith("/usage");
+
+  const state = useAgentsState(activeCompanyId);
+  const { result } = state;
+  useAgentsStateAttribute(activeCompanyId ? (result?.state ?? null) : null);
+
+  const tasksQuery = useTasks(activeCompanyId);
+  const pagesQuery = useMemoryPages(activeCompanyId);
+  // Projects are loaded here so the new-task form opens with them ready.
+  useProjects(activeCompanyId);
+  const monthRange = useThisMonth();
+  const costsQuery = useCostsSummary(activeCompanyId, monthRange, "agent");
+  const setup = useSetupSteps(activeCompanyId);
+  const now = useNow(true, 30_000);
+
+  const tasks = tasksQuery.data;
+  const taskTitle = useMemo(() => {
+    const byId = new Map((tasks ?? []).map((t) => [t.id, t.title]));
+    return (id: string | null) => (id ? (byId.get(id) ?? null) : null);
+  }, [tasks]);
+  const pending = useMemo(() => pendingByAgent(state.approvals), [state.approvals]);
+  const rows = useAgentRows(state.agents, result, pending, taskTitle, now);
+
+  const needsCount = result?.needs.length ?? 0;
+  const anyRunning = (result?.running.length ?? 0) > 0;
+  const amber = result?.state === "needs" || result?.state === "stopped";
+
+  const spend = useMemo(() => {
+    if (!costsQuery.data) return null;
+    const totals = totalCosts(costsQuery.data);
+    const budget = state.budgets.budgets.find((b) => b.scope === "company");
+    const amount = formatMoneyE7(totals.countedE7);
+    return `${budget ? `${amount} of ${formatMoneyE7(budget.limit_e7)}` : amount} this month${
+      totals.hasUnpriced ? ", some unpriced" : ""
+    }`;
+  }, [costsQuery.data, state.budgets]);
 
   useEffect(() => subscribePwaUpdate(setPwaUpdate), []);
 
@@ -86,10 +185,10 @@ export function AppShell({ companies }: { companies: Company[] }) {
   const isConnecting =
     connection.state === "connecting" || connection.state === "authenticating";
 
-  const now = useNow(connection.retryAt !== null);
+  const clock = useNow(connection.retryAt !== null);
   const retryIn =
     connection.retryAt !== null && connection.state === "reconnecting"
-      ? ` Next try in ${Math.max(0, Math.ceil((connection.retryAt - now) / 1000))}s.`
+      ? ` Next try in ${Math.max(0, Math.ceil((connection.retryAt - clock) / 1000))}s.`
       : "";
   const bannerMessage =
     connection.problem && connection.state !== "connecting"
@@ -102,276 +201,197 @@ export function AppShell({ companies }: { companies: Company[] }) {
           ? "Signing in to zerohead… Cached data may be out of date."
           : "Disconnected from the zerohead server. Cached data may be out of date.";
 
+  const isHome = location.pathname === "/";
+  const openTasks = tasks ? tasks.filter((t) => OPEN_TASK(t.status)).length : null;
+
+  const navItems = [
+    { to: "/", label: "Home", icon: House, end: true, count: null as number | null },
+    { to: "/tasks", label: "Tasks", icon: ListChecks, end: false, count: openTasks },
+    { to: "/agents", label: "Team", icon: Users, end: false, count: result ? state.agents.length : null },
+    { to: "/memory", label: "Memory", icon: BookOpen, end: false, count: pagesQuery.data?.length ?? null },
+  ];
+
   return (
     <UnsavedGuardProvider>
-    <div className="flex min-h-dvh flex-col bg-[var(--bg)] md:flex-row">
-      {/* Desktop sidebar */}
-      <aside className="hidden md:sticky md:top-0 md:flex md:h-dvh md:w-60 md:shrink-0 md:flex-col md:border-r md:border-[var(--border)] md:bg-[var(--surface)]">
-        <div className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-3.5">
-          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-solid)] text-sm font-bold text-white">
-            z
-          </span>
-          <span className="text-sm font-semibold tracking-tight text-[var(--text)]">
+      <div className="shell">
+        <a href="#content" className="skip-link">
+          Skip to content
+        </a>
+
+        <aside className="side" aria-label="Sidebar">
+          <div
+            className="runline"
+            aria-hidden="true"
+            data-tone={amber ? "amber" : "still"}
+            data-running={anyRunning ? "true" : undefined}
+          />
+          <Link to="/" className="brand" aria-label="zerohead, Home">
+            <Mark running={anyRunning} />
             zerohead
-          </span>
-        </div>
-
-        <div className="p-3">
+          </Link>
           <CompanySwitcher companies={companies} />
+
+          <nav className="nav" aria-label="Main navigation">
+            {navItems.map(({ to, label, icon: Icon, end, count }) => (
+              <NavLink key={to} to={to} end={end} className="nav-item">
+                <Icon className="icon" aria-hidden="true" />
+                {label}
+                {to === "/" ? (
+                  needsCount > 0 ? (
+                    <NavCount count={needsCount} words={needsWords(needsCount)} you testId="needs-count-desktop" />
+                  ) : null
+                ) : count !== null ? (
+                  <NavCount count={count} words={countWords(label, count)} />
+                ) : null}
+              </NavLink>
+            ))}
+          </nav>
+
+          <div className="side-agents">
+            <p className="side-label" id="side-agents-label">
+              Agents
+            </p>
+            {rows.length === 0 ? (
+              <p className="side-empty">{result ? "No agents yet." : "Loading…"}</p>
+            ) : null}
+            <ul className="agents" aria-labelledby="side-agents-label">
+              {rows.map(({ agent, line }) => (
+                <li key={agent.id}>
+                  <Link to={`/agents/${agent.id}`} className="agent-row">
+                    <AgentFace name={agent.name} ring={line.ring} />
+                    <span className="agent-text">
+                      <span className="agent-name">{agent.name}</span>
+                      <span className="doing" data-you={line.needsYou ? "true" : undefined} title={line.text}>
+                        {line.text}
+                      </span>
+                    </span>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          </div>
+
+          <ul className="strip-agents" aria-label="Agents">
+            {rows.map(({ agent, line }) => (
+              <li key={agent.id}>
+                <Link to={`/agents/${agent.id}`} className="agent-row" aria-label={`${agent.name}: ${line.text}`}>
+                  <AgentFace name={agent.name} ring={line.ring} />
+                  <span className="agent-name">{agent.name}</span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+
+          <div className="side-foot">
+            {spend ? (
+              <Link to="/budgets" className="foot-link">
+                {spend}
+              </Link>
+            ) : null}
+            {setup.steps && setup.left > 0 ? (
+              <button type="button" className="foot-link" onClick={() => setSetupOpen(true)}>
+                {setup.left} setup {setup.left === 1 ? "step" : "steps"} left
+              </button>
+            ) : null}
+            <MoreMenu variant="side" />
+          </div>
+        </aside>
+
+        <div className="main">
+          {showConnectionBanner ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface-subtle)] px-4 py-2 text-xs text-[var(--text)]"
+            >
+              <div className="flex items-center gap-2">
+                {isConnecting ? (
+                  <Loader2
+                    className="h-4 w-4 shrink-0 animate-spin text-[var(--text-secondary)]"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <WifiOff
+                    className="h-4 w-4 shrink-0 text-[var(--text-secondary)]"
+                    aria-hidden="true"
+                  />
+                )}
+                <span>{bannerMessage}</span>
+              </div>
+              {!isConnecting ? (
+                <Button size="sm" variant="secondary" onClick={reconnectNow}>
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Reconnect
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {pwaUpdate.needRefresh ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface-subtle)] px-4 py-2 text-xs text-[var(--text)]"
+            >
+              <div className="flex items-center gap-2">
+                <Download
+                  className="h-4 w-4 shrink-0 text-[var(--text-secondary)]"
+                  aria-hidden="true"
+                />
+                <span>A new version of zerohead is ready.</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => void pwaUpdate.applyUpdate()}
+                >
+                  Reload
+                </Button>
+                <button
+                  type="button"
+                  aria-label="Dismiss update notice"
+                  onClick={dismissPwaUpdate}
+                  className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] cursor-pointer"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          <main id="content" tabIndex={-1} className="main-area">
+            {isHome ? (
+              <Outlet key={activeCompanyId ?? "none"} />
+            ) : (
+              <div className="page-wrap">
+                <Outlet key={activeCompanyId ?? "none"} />
+              </div>
+            )}
+          </main>
         </div>
 
-        <nav aria-label="Main navigation" className="flex-1 space-y-0.5 px-2 py-1">
-          {NAV_ITEMS.map(({ to, label, icon: Icon }) => (
-            <NavLink
-              key={to}
-              to={to}
-              className={({ isActive }) =>
-                `flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                  isActive
-                    ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                    : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
-                }`
-              }
-            >
-              <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span className="flex-1">{label}</span>
-              {to === "/memory" && pendingProposals > 0 ? (
-                <span
-                  data-testid="memory-proposals-badge-desktop"
-                  aria-label={`${pendingProposals} pending proposal${pendingProposals === 1 ? "" : "s"}`}
-                  className="inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1.5 py-0.5 text-[11px] leading-none font-semibold text-white tabular-nums"
-                >
-                  {pendingProposals > 99 ? "99+" : pendingProposals}
-                </span>
+        <nav className="tabs" aria-label="Primary navigation">
+          {navItems.map(({ to, label, end }) => (
+            <NavLink key={to} to={to} end={end} className="tab">
+              {label}
+              {to === "/" && needsCount > 0 ? (
+                <NavCount count={needsCount} words={needsWords(needsCount)} you testId="needs-count-mobile" />
               ) : null}
             </NavLink>
           ))}
-          <NavLink
-            to="/approvals"
-            className={({ isActive }) =>
-              `flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                isActive
-                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
-              }`
-            }
-          >
-            <ClipboardCheck className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span className="flex-1">Approvals</span>
-            {waitingApprovals > 0 ? (
-              <span
-                data-testid="approvals-badge-desktop"
-                aria-label={`${waitingApprovals} approval${waitingApprovals === 1 ? "" : "s"} waiting`}
-                className="inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1.5 py-0.5 text-[11px] leading-none font-semibold text-white tabular-nums"
-              >
-                {waitingApprovals > 99 ? "99+" : waitingApprovals}
-              </span>
-            ) : null}
-          </NavLink>
-          <NavLink
-            to="/budgets"
-            className={`flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-              spendingActive
-                ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
-            }`}
-          >
-            <Wallet className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>Spending</span>
-          </NavLink>
-          <NavLink
-            to="/connectors"
-            className={({ isActive }) =>
-              `flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                isActive
-                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
-              }`
-            }
-          >
-            <Plug className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>Connectors</span>
-          </NavLink>
-          <NavLink
-            to="/settings"
-            className={({ isActive }) =>
-              `flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                isActive
-                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)]"
-              }`
-            }
-          >
-            <Settings className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>Settings</span>
-          </NavLink>
+          <MoreMenu variant="tab" setupLeft={setup.steps ? setup.left : 0} onOpenSetup={() => setSetupOpen(true)} />
         </nav>
 
-        <div className="border-t border-[var(--border)] px-4 py-3">
-          <Link
-            to="/settings"
-            className="flex items-center justify-between rounded-lg py-0.5 hover:opacity-80"
-          >
-            <ConnectionPill state={connection.state} />
-            {connection.device ? (
-              <span className="max-w-[110px] truncate text-xs text-[var(--text-muted)]">
-                {connection.device.name}
-              </span>
-            ) : null}
-          </Link>
-        </div>
-      </aside>
-
-      {/* Mobile top header */}
-      <header className="sticky top-0 z-30 flex items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface)]/95 px-3 py-2 backdrop-blur md:hidden">
-        <div className="min-w-0 flex-1">
-          <CompanySwitcher companies={companies} />
-        </div>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <Link
-            to="/approvals"
-            aria-label={approvalsLabel}
-            className="relative flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] text-[var(--text-secondary)]"
-          >
-            <ClipboardCheck className="h-5 w-5" aria-hidden="true" />
-            {waitingApprovals > 0 ? (
-              <span
-                data-testid="approvals-badge-mobile"
-                aria-hidden="true"
-                className="absolute -top-1.5 -right-1.5 inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1 py-0.5 text-[11px] leading-none font-semibold text-white tabular-nums"
-              >
-                {waitingApprovals > 99 ? "99+" : waitingApprovals}
-              </span>
-            ) : null}
-          </Link>
-          <Link
-            to="/budgets"
-            aria-label="Spending"
-            className="flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] text-[var(--text-secondary)]"
-          >
-            <Wallet className="h-5 w-5" aria-hidden="true" />
-          </Link>
-          <Link
-            to="/connectors"
-            aria-label="Connectors"
-            className="flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] text-[var(--text-secondary)]"
-          >
-            <Plug className="h-5 w-5" aria-hidden="true" />
-          </Link>
-          <Link
-            to="/settings"
-            aria-label={`Connection: ${connection.state}. Open settings`}
-            className="flex min-h-11 items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] px-3 text-xs font-medium text-[var(--text-secondary)]"
-          >
-            <ConnectionPill state={connection.state} compact />
-            <Settings className="h-4 w-4" aria-hidden="true" />
-          </Link>
-        </div>
-      </header>
-
-      {/* Main content area */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        {showConnectionBanner ? (
-          <div
-            role="status"
-            aria-live="polite"
-            className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--warning)]/30 bg-[var(--warning-soft)] px-4 py-2 text-xs text-[var(--text)]"
-          >
-            <div className="flex items-center gap-2">
-              {isConnecting ? (
-                <Loader2
-                  className="h-4 w-4 shrink-0 animate-spin text-[var(--warning)]"
-                  aria-hidden="true"
-                />
-              ) : (
-                <WifiOff
-                  className="h-4 w-4 shrink-0 text-[var(--warning)]"
-                  aria-hidden="true"
-                />
-              )}
-              <span>{bannerMessage}</span>
-            </div>
-            {!isConnecting ? (
-              <Button size="sm" variant="secondary" onClick={reconnectNow}>
-                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                Reconnect
-              </Button>
-            ) : null}
-          </div>
+        {setup.steps ? (
+          <SetupSheet
+            open={setupOpen}
+            onOpenChange={setSetupOpen}
+            steps={setup.steps}
+            onDismissNotifications={setup.dismissNotifications}
+          />
         ) : null}
-
-        {pwaUpdate.needRefresh ? (
-          <div
-            role="status"
-            aria-live="polite"
-            className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--accent)]/30 bg-[var(--accent-soft)] px-4 py-2 text-xs text-[var(--text)]"
-          >
-            <div className="flex items-center gap-2">
-              <Download
-                className="h-4 w-4 shrink-0 text-[var(--accent-text)]"
-                aria-hidden="true"
-              />
-              <span>A new version of zerohead is ready.</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <Button
-                size="sm"
-                variant="primary"
-                onClick={() => void pwaUpdate.applyUpdate()}
-              >
-                Reload
-              </Button>
-              <button
-                type="button"
-                aria-label="Dismiss update notice"
-                onClick={dismissPwaUpdate}
-                className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--surface-hover)] cursor-pointer"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
-          </div>
-        ) : null}
-
-        <main className="mx-auto w-full max-w-5xl flex-1 px-3 py-4 pb-6 sm:px-5 md:px-6 md:py-6 md:pb-8">
-          <Outlet key={activeCompanyId ?? "none"} />
-        </main>
       </div>
-
-      {/* Mobile bottom navigation */}
-      <nav
-        aria-label="Primary navigation"
-        className="sticky bottom-0 z-30 grid grid-cols-6 border-t border-[var(--border)] bg-[var(--surface)]/95 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden"
-      >
-        {NAV_ITEMS.map(({ to, label, icon: Icon }) => (
-          <NavLink
-            key={to}
-            to={to}
-            className={({ isActive }) =>
-              `flex min-h-14 flex-col items-center justify-center gap-1 px-0.5 py-2 text-[11px] font-medium transition-colors ${
-                isActive
-                  ? "text-[var(--accent-text)]"
-                  : "text-[var(--text-muted)]"
-              }`
-            }
-          >
-            <span className="relative inline-flex items-center justify-center">
-              <Icon className="h-5 w-5" aria-hidden="true" />
-              {to === "/memory" && pendingProposals > 0 ? (
-                <span
-                  data-testid="memory-proposals-badge-mobile"
-                  aria-label={`${pendingProposals} pending proposal${pendingProposals === 1 ? "" : "s"}`}
-                  className="absolute -top-1.5 -right-2.5 inline-flex min-w-4 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1 py-0.5 text-[10px] leading-none font-semibold text-white tabular-nums"
-                >
-                  {pendingProposals > 99 ? "99+" : pendingProposals}
-                </span>
-              ) : null}
-            </span>
-            <span className="max-w-full truncate">{label}</span>
-          </NavLink>
-        ))}
-      </nav>
-    </div>
     </UnsavedGuardProvider>
   );
 }

@@ -13,4 +13,9 @@ cost_e7: number | null,
  * Estimate charged when the run ended without any usage report. Counted toward budgets,
  * kept apart from `cost_e7`.
  */
-estimated_cost_e7?: number | null, created_at: number, updated_at: number, };
+estimated_cost_e7?: number | null, 
+/**
+ * When the owner first opened this run after it finished (`runs.mark_seen`). A failed run
+ * needs the owner until this is set. Omitted from the API while unset.
+ */
+seen_at?: number | null, created_at: number, updated_at: number, };

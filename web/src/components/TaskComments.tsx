@@ -82,7 +82,7 @@ export function TaskComments({
                 key={comment.id}
                 className={`rounded-xl border px-3.5 py-3 text-sm ${
                   isSystem
-                    ? "border-[var(--warning)]/30 bg-[var(--warning-soft)]"
+                    ? "border-[var(--border)] bg-[var(--surface-subtle)]"
                     : "border-[var(--border)] bg-[var(--surface)]"
                 }`}
               >
@@ -90,7 +90,7 @@ export function TaskComments({
                   <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text)]">
                     {isSystem ? (
                       <Terminal
-                        className="h-3.5 w-3.5 text-[var(--warning)]"
+                        className="h-3.5 w-3.5 text-[var(--text-muted)]"
                         aria-hidden="true"
                       />
                     ) : isAgent ? (

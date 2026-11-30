@@ -1510,7 +1510,7 @@ async fn the_status_lists_the_current_links_devices_and_every_refused_one() {
     assert_eq!(listed, expected, "{status}");
     // The answer also says which server this is.
     let answer = client.ok("connect.status", json!({})).await;
-    assert_eq!(answer["server"]["api_level"], 1);
+    assert_eq!(answer["server"]["api_level"], 2);
     assert_eq!(answer["server"]["min_app_level"], 1);
     assert_eq!(answer["server"]["version"], env!("CARGO_PKG_VERSION"));
     server.stop().await;
@@ -1524,7 +1524,7 @@ async fn auth_login_reports_the_server_version_and_levels() {
     let login = client.ok("auth.login", json!({"token": token})).await;
     assert_eq!(
         login["server"],
-        json!({"version": env!("CARGO_PKG_VERSION"), "api_level": 1, "min_app_level": 1})
+        json!({"version": env!("CARGO_PKG_VERSION"), "api_level": 2, "min_app_level": 1})
     );
     // `connect.changed` does not carry it.
     server.server.flood_connect_status_for_tests(1);
@@ -1542,7 +1542,7 @@ async fn a_relay_session_may_have_four_connection_tests_running_and_is_served_me
         home: dir.path().join("data"),
         bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         port: 0,
-        web_dir: dir.path().join("no-web-app"),
+        web_dir: Some(dir.path().join("no-web-app")),
         allowed_hosts: Vec::new(),
         engine: zerohead_engine::EngineConfig {
             tick: Duration::from_millis(20),

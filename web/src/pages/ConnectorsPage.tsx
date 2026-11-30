@@ -101,7 +101,7 @@ export function ConnectorsPage() {
                     </span>
                   ) : null}
                   {!connector.enabled ? (
-                    <span className="rounded bg-[var(--warning-soft)] px-1.5 py-0.5 font-semibold text-[var(--warning)]">
+                    <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 font-semibold text-[var(--text-secondary)]">
                       Off
                     </span>
                   ) : null}

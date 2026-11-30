@@ -1,0 +1,64 @@
+name: Site
+
+# The website and its docs. Runs for changes to the site (its Markdown docs included), to the design
+# package it links, and to this file, so a docs-only change runs this and not the Rust matrix in ci.yml.
+on:
+  pull_request:
+    paths:
+      - "site/**"
+      - "design/**"
+      - ".github/workflows/site.yml"
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "design/**"
+      - ".github/workflows/site.yml"
+
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  site:
+    name: Website
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: site/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      # The whole site as static files, in .output/public. A page that fails to render fails here.
+      - name: Generate
+        run: pnpm generate
+
+      - name: Every internal link resolves
+        run: pnpm links
+
+      # The download Worker (worker/download.js) against a stand-in bucket.
+      - name: Download Worker
+        run: pnpm test
+
+      # The install command is plain POSIX sh: it must at least parse.
+      - name: install.sh parses
+        run: sh -n public/install.sh

@@ -844,7 +844,8 @@ describe("Why an agent is held", () => {
       routes: ROUTES,
       handlers: { "agents.list": () => ({ agents: [ADA] }) },
     });
-    await screen.findByText("Ada");
+    // The sidebar names the agents too: look only at the screen.
+    await within(screen.getByRole("main")).findByText("Ada");
     expect(screen.queryByRole("list", { name: "Why this agent is not running" })).toBeNull();
   });
 

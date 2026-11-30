@@ -3,6 +3,7 @@ import type { FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router";
 import {
+  AlertTriangle,
   ArrowLeft,
   Eye,
   History,
@@ -526,9 +527,10 @@ export function MemoryPageViewPage() {
               <div
                 role="alert"
                 data-testid="memory-edit-conflict"
-                className="space-y-2.5 rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-3 text-xs text-[var(--text)]"
+                className="space-y-2.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-subtle)] p-3 text-xs text-[var(--text)]"
               >
-                <p className="font-medium text-[var(--warning)]">
+                <p className="flex items-center gap-1.5 font-medium text-[var(--text)]">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   {conflict.kind === "deleted"
                     ? "This page was deleted while you were editing."
                     : "This page changed while you were editing."}

@@ -1,0 +1,27 @@
+// The public website as a Cloudflare Workers static-assets deployment: the files `pnpm generate`
+// writes, plus one small Worker (worker/download.js) that answers only /download/* from the R2
+// bucket zerohead-downloads. It may name the site's own domain once the owner has named it, and
+// never holds an account id or a secret (AGENTS.md, "Deploying"). Local preview: `pnpm preview`
+// (wrangler dev, with a local stand-in bucket). Never `wrangler login` from an agent session.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "zerohead-site",
+  "compatibility_date": "2026-11-01",
+  "main": "./worker/download.js",
+  "assets": {
+    "directory": "./.output/public",
+    "binding": "ASSETS",
+    // Only these addresses are routed to the Worker; every other one is served as a static file.
+    "run_worker_first": ["/download/*"],
+    // /docs/get-started/install serves docs/get-started/install.html; with a trailing slash it redirects there.
+    "html_handling": "drop-trailing-slash",
+    // An unknown address gets 404.html with status 404.
+    "not_found_handling": "404-page"
+  },
+  // The site's own domain. The owner bought it; the zone must be in the owner's Cloudflare account.
+  "routes": [{ "pattern": "zerohead.app", "custom_domain": true }],
+  // The releases (.github/workflows/release.yml). Private: reached only through /download/*.
+  "r2_buckets": [{ "binding": "DOWNLOADS", "bucket_name": "zerohead-downloads" }],
+  "observability": { "enabled": false },
+  "send_metrics": false
+}

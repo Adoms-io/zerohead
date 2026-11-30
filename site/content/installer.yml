@@ -1,0 +1,6 @@
+# The installer switch. While it is false, the site says "The installer for Linux is coming" and
+# shows no install command, and the build does not serve /install.sh. Set it to true only when the
+# first release is in the download bucket (https://zerohead.app/download/latest/linux-x86_64
+# answers), then build and deploy. installer.ts reads this line; content.config.ts and
+# nuxt.config.ts use it.
+ready: false

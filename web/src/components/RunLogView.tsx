@@ -30,7 +30,7 @@ function formatToolName(name: string): string {
     : name;
 }
 
-function summarizeEntry(entry: RunLogEntry): string {
+export function summarizeEntry(entry: RunLogEntry): string {
   const { event } = entry;
   switch (event.type) {
     case "started":
@@ -52,6 +52,24 @@ function summarizeEntry(entry: RunLogEntry): string {
     case "finished":
       return `Run finished: ${event.outcome.replace("_", " ")}`;
   }
+}
+
+/** The kinds of log line that say what the agent itself is doing (not pid, session or usage). */
+const STEP_TYPES = new Set(["text", "tool_call", "tool_result"]);
+
+/**
+ * The run's latest step as one line of text, the way the log summarises it, for Home. Lines
+ * that are raw process data (pid, session, usage, stderr) are skipped; with nothing left it
+ * reads "Working".
+ */
+export function latestStep(entries: readonly RunLogEntry[] | undefined): string {
+  for (let i = (entries?.length ?? 0) - 1; i >= 0; i -= 1) {
+    const entry = entries![i]!;
+    if (!STEP_TYPES.has(entry.event.type)) continue;
+    const line = summarizeEntry(entry).replace(/\s+/g, " ").trim();
+    if (line) return line;
+  }
+  return "Working";
 }
 
 function prefersReducedMotion(): boolean {
@@ -179,9 +197,9 @@ const RunLogRow = memo(function RunLogRow({ entry }: { entry: RunLogEntry }) {
 
     case "stderr":
       return (
-        <div className="flex items-start gap-2 rounded-lg border border-[var(--warning)]/30 bg-[var(--warning-soft)] px-3 py-1.5 font-mono text-xs text-[var(--text-secondary)]">
+        <div className="flex items-start gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-1.5 font-mono text-xs text-[var(--text-secondary)]">
           <Terminal
-            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--warning)]"
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
             aria-hidden="true"
           />
           <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
@@ -340,7 +358,7 @@ export function RunLogView({
         {isRunning ? (
           <div className="flex flex-wrap items-center justify-between gap-2 px-1 pt-1 text-xs text-[var(--accent-text)]">
             <span className="inline-flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-[var(--accent)] animate-pulse-dot" />
+              <span className="h-2 w-2 rounded-full bg-[var(--water)] animate-pulse-dot" />
               <span>Streaming live…</span>
             </span>
             {!followTail ? (

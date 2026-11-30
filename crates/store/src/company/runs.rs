@@ -15,6 +15,8 @@ use crate::{Result, StoreError};
 pub struct RunFilter {
     pub agent_id: Option<AgentId>,
     pub task_id: Option<TaskId>,
+    /// Only failed runs the owner has not opened yet: the ones that need them.
+    pub unseen_failed: bool,
 }
 
 /// How a run ended.
@@ -132,6 +134,7 @@ impl CompanyDb {
         let mut statement = conn.prepare(
             "SELECT * FROM runs
              WHERE (?1 IS NULL OR agent_id = ?1) AND (?2 IS NULL OR task_id = ?2)
+               AND (?4 = 0 OR (status = 'failed' AND seen_at IS NULL))
              ORDER BY id DESC LIMIT ?3",
         )?;
         let runs = statement.query_map(
@@ -139,10 +142,25 @@ impl CompanyDb {
                 filter.agent_id.as_ref().map(AgentId::as_str),
                 filter.task_id.as_ref().map(TaskId::as_str),
                 limit,
+                filter.unseen_failed,
             ],
             run_from_row,
         )?;
         Ok(runs.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Records that the owner opened a finished run: sets `seen_at` once and never changes it
+    /// again. Returns the run and whether this call changed it. A run that has not finished is
+    /// left alone (it can still fail, and then it must need the owner). Touches nothing else:
+    /// not `updated_at`, no wakeup, no checkout.
+    pub fn mark_run_seen(&self, id: &RunId) -> Result<(Run, bool)> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE runs SET seen_at = ?2
+             WHERE id = ?1 AND seen_at IS NULL AND status NOT IN ('queued', 'running')",
+            params![id.as_str(), now_ms()],
+        )? == 1;
+        Ok((get_run(&conn, id)?, changed))
     }
 
     /// Runs that were claimed and have not finished, oldest first.
@@ -427,6 +445,7 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         output_tokens: row.get("output_tokens")?,
         cost_e7: row.get("cost_e7")?,
         estimated_cost_e7: row.get("estimated_cost_e7")?,
+        seen_at: row.get("seen_at")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -706,5 +725,110 @@ mod tests {
         let wakeup = db.pending_wakeups().unwrap().remove(0);
         db.drop_wakeup(&wakeup.id).unwrap();
         assert!(db.pending_wakeups().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_finished_run_is_marked_seen_once_and_a_running_one_is_left_alone() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        db.add_wakeup(&agent.id, None, WakeReason::Manual).unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        assert_eq!(run.seen_at, None, "a new run is unseen");
+
+        let (still, changed) = db.mark_run_seen(&run.id).unwrap();
+        assert!(
+            (still.seen_at, changed) == (None, false),
+            "queued: left alone"
+        );
+        db.mark_run_running(&run.id).unwrap();
+        assert!(!db.mark_run_seen(&run.id).unwrap().1, "running: left alone");
+
+        let failed = db.finish_run(&run.id, finish(RunStatus::Failed)).unwrap();
+        assert_eq!(failed.seen_at, None, "a failed run is unseen");
+
+        let (seen, changed) = db.mark_run_seen(&run.id).unwrap();
+        let first = seen.seen_at.expect("set now");
+        assert!(changed);
+        assert_eq!(seen.updated_at, failed.updated_at, "nothing else changes");
+        let (again, changed) = db.mark_run_seen(&run.id).unwrap();
+        assert!(!changed, "a second call changes nothing");
+        assert_eq!(again.seen_at, Some(first));
+        assert!(db.pending_wakeups().unwrap().is_empty(), "wakes nothing");
+
+        assert!(matches!(
+            db.mark_run_seen(&RunId::from("nope".to_owned())),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn only_unseen_failed_runs_are_listed_with_that_filter() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let other = db.create_agent(new_agent("B", None)).unwrap();
+        let mut ids = Vec::new();
+        for (owner, status) in [
+            (&agent, Some(RunStatus::Failed)),
+            (&agent, Some(RunStatus::Succeeded)),
+            (&agent, Some(RunStatus::Cancelled)),
+            (&other, Some(RunStatus::TimedOut)),
+            (&agent, Some(RunStatus::Failed)),
+            (&agent, None),
+        ] {
+            db.add_wakeup(&owner.id, None, WakeReason::Manual).unwrap();
+            let wakeup = db.pending_wakeups().unwrap().remove(0);
+            let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+            if let Some(status) = status {
+                db.finish_run(&run.id, finish(status)).unwrap();
+            }
+            ids.push(run.id);
+        }
+        // The newer failure has been opened; the older one has not.
+        db.mark_run_seen(&ids[4]).unwrap();
+
+        let unseen = RunFilter {
+            unseen_failed: true,
+            ..Default::default()
+        };
+        let listed: Vec<_> = db
+            .list_runs(&unseen, 10)
+            .unwrap()
+            .into_iter()
+            .map(|run| run.id)
+            .collect();
+        assert_eq!(listed, vec![ids[0].clone()], "only failed, not timed out");
+
+        let of_agent = RunFilter {
+            agent_id: Some(agent.id.clone()),
+            unseen_failed: true,
+            ..Default::default()
+        };
+        let listed: Vec<_> = db
+            .list_runs(&of_agent, 10)
+            .unwrap()
+            .into_iter()
+            .map(|run| run.id)
+            .collect();
+        assert_eq!(listed, vec![ids[0].clone()], "with the other filters");
+        // A second unseen failure: newest first, and the limit applies.
+        db.add_wakeup(&other.id, None, WakeReason::Manual).unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let newest = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        db.finish_run(&newest.id, finish(RunStatus::Failed))
+            .unwrap();
+        let listed: Vec<_> = db
+            .list_runs(&unseen, 10)
+            .unwrap()
+            .into_iter()
+            .map(|run| run.id)
+            .collect();
+        assert_eq!(
+            listed,
+            vec![newest.id.clone(), ids[0].clone()],
+            "newest first"
+        );
+        assert_eq!(db.list_runs(&unseen, 1).unwrap().len(), 1, "with the limit");
+        assert_eq!(db.list_runs(&RunFilter::default(), 10).unwrap().len(), 7);
     }
 }

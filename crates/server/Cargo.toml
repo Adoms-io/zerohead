@@ -9,6 +9,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Puts the built web app (web/dist, or ZEROHEAD_EMBED_WEB_DIR) inside the program. Only release
+# builds turn it on (scripts/release-linux.sh); tests and `cargo run` serve a folder.
+embedded-web = []
+
 [dependencies]
 zerohead-connectors.workspace = true
 zerohead-core.workspace = true

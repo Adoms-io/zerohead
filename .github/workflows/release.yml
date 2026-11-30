@@ -1,0 +1,135 @@
+# Builds the Linux release on a version tag (`v0.1.0`, matching `version` in Cargo.toml), runs the
+# install test against it, and uploads it to the download bucket `zerohead-downloads`, which the
+# website serves at https://zerohead.app/download/<path> (site/worker/download.js). Layout:
+#
+#   releases/<version>/zerohead-<version>-linux-x86_64.tar.gz(.sha256)   never replaced
+#   latest/linux-x86_64                                                  uploaded last
+#
+# It cannot upload until the owner adds three repository secrets (GitHub: Settings, Secrets and
+# variables, Actions, New repository secret):
+#
+#   R2_ACCOUNT_ID         the Cloudflare account id; the bucket's S3 address is
+#                         https://<account id>.r2.cloudflarestorage.com
+#   R2_ACCESS_KEY_ID      the Access Key ID of an R2 API token
+#   R2_SECRET_ACCESS_KEY  that token's Secret Access Key
+#
+# Make the token in the Cloudflare dashboard (R2, Manage API tokens, Create API token) with the
+# permission "Object Read & Write", applied to the bucket zerohead-downloads only. Nothing else.
+#
+# A re-run never replaces a published file. When releases/<version>/ is already in the bucket (a
+# run that stopped between the two uploads, or a tag pushed again), it uploads nothing there: if
+# latest/linux-x86_64 does not name that version (or a later one) yet, it writes that small file
+# from the checksum published in the bucket and uploads only it; otherwise it stops and says the
+# version is published.
+#
+# The actions are pinned to commits (their tag in a comment), because this workflow holds the
+# upload credentials.
+#
+# It never runs on pull requests: only a pushed tag starts it.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+# One release at a time, and never cancelled halfway through an upload.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: The tag is the version in Cargo.toml
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag $GITHUB_REF_NAME is not v$version, the version in Cargo.toml"
+            exit 1
+          fi
+
+      # The same Rust as ci.yml and rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-30
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-unknown-linux-musl
+
+      # musl-gcc compiles SQLite and ring for the static program.
+      - name: musl tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Build the release
+        run: scripts/release-linux.sh dist
+
+      # Without a user service manager on the runner, this checks the "start it yourself" path.
+      - name: Install test
+        run: scripts/test-install.sh dist
+
+      - name: Upload
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          # R2 does not need the checksums newer AWS CLIs add to every request.
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          if [ -z "$R2_ACCOUNT_ID" ] || [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
+            echo "::error::the R2 secrets are not set (see the top of .github/workflows/release.yml)"
+            exit 1
+          fi
+          endpoint="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
+          bucket=s3://zerohead-downloads
+          version="${GITHUB_REF_NAME#v}"
+          file="$(sed -n 's/^file=//p' dist/latest/linux-x86_64)"
+          s3() { aws s3 --endpoint-url "$endpoint" "$@"; }
+          if aws s3api head-object --endpoint-url "$endpoint" --bucket zerohead-downloads \
+              --key "releases/$version/$file" >/dev/null 2>&1; then
+            # Published before: never replace it. Finish a run that stopped before latest/, unless
+            # latest/ already names this version or a later one.
+            # No latest/ yet is the case this is for: it must not end the step.
+            current="$(s3 cp "$bucket/latest/linux-x86_64" - 2>/dev/null | sed -n 's/^version=//p' || true)"
+            if [ "$current" = "$version" ]; then
+              echo "::error::$version is already published (releases/$version and latest/linux-x86_64)"
+              exit 1
+            fi
+            if [ -n "$current" ] && [ "$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n 1)" = "$current" ]; then
+              echo "::error::latest/linux-x86_64 names $current, later than $version; nothing uploaded"
+              exit 1
+            fi
+            sum="$(s3 cp "$bucket/releases/$version/$file.sha256" - | cut -d' ' -f1)"
+            case "$sum" in
+              "" | *[!0-9a-f]*) echo "::error::releases/$version has no readable checksum"; exit 1 ;;
+            esac
+            printf 'version=%s\nfile=%s\nsha256=%s\n' "$version" "$file" "$sum" >latest-from-bucket
+            s3 cp latest-from-bucket "$bucket/latest/linux-x86_64" \
+              --cache-control "public, max-age=300" --content-type "text/plain; charset=utf-8"
+            echo "releases/$version was already uploaded; latest/linux-x86_64 now names it"
+            exit 0
+          fi
+          s3 cp --recursive "dist/releases/$version/" "$bucket/releases/$version/" \
+            --cache-control "public, max-age=31536000, immutable"
+          # Last, so latest/ never names a file that is not there yet.
+          s3 cp dist/latest/linux-x86_64 "$bucket/latest/linux-x86_64" \
+            --cache-control "public, max-age=300" --content-type "text/plain; charset=utf-8"

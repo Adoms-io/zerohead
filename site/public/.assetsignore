@@ -1,0 +1,2 @@
+# Not served: Nuxt's client-side fallback page, which would answer /200 with an empty shell.
+200.html

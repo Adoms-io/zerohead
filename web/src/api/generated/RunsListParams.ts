@@ -5,6 +5,11 @@ import type { TaskId } from "./TaskId";
 
 export type RunsListParams = { company_id: CompanyId, agent_id?: AgentId, task_id?: TaskId, 
 /**
+ * Only the failed runs the owner has not opened yet (`seen_at` unset): the failed runs
+ * that need the owner (`plan/07` §2).
+ */
+unseen_failed?: boolean, 
+/**
  * Newest first. Defaults to 50, at most 500.
  */
 limit?: number, };

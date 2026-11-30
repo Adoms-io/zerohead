@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Link, useParams } from "react-router";
 import { ArrowLeft, Bot, CheckSquare, StopCircle } from "lucide-react";
 import {
   useAgent,
   useCancelRun,
+  useMarkFailedRunsSeen,
   useRun,
   useRunLog,
   useTask,
@@ -38,6 +39,8 @@ export function RunDetailPage() {
   const [cancelError, setCancelError] = useState<string | null>(null);
 
   const run = runQuery.data;
+  const shownRuns = useMemo(() => (run ? [run] : undefined), [run]);
+  useMarkFailedRunsSeen(activeCompanyId, shownRuns);
   const agentQuery = useAgent(activeCompanyId, run?.agent_id ?? null);
   const taskQuery = useTask(activeCompanyId, run?.task_id ?? null);
 

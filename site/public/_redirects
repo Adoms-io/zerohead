@@ -1,0 +1,5 @@
+/docs /docs/get-started/install 301
+/docs/ /docs/get-started/install 301
+# Pages that moved on 2026-11-30, when the docs began with installing.
+/docs/get-started/quickstart /docs/get-started/install 301
+/docs/get-started/build-from-source /docs/contributing/build-from-source 301

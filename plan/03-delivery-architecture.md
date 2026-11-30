@@ -43,9 +43,9 @@ WSL stays useful as a place for agents to run (see below), not as the server's h
 ## The server
 
 - **One binary.** Subcommands are a proposal, e.g. `zerohead serve`, `zerohead pair`, `zerohead connect`, `zerohead status`, and later `zerohead runner` for remote machines.
-- **Per-user service.** It starts at login for the current user on Windows, as a LaunchAgent on macOS, and as a `systemd --user` service on Linux. Agents run as that user, so they use the user's own git config, SSH keys and CLI logins.
+- **Per-user service.** It starts at login for the current user on Windows, as a LaunchAgent on macOS, and as a `systemd --user` service on Linux. Agents run as that user, so they use the user's own git config, SSH keys and CLI logins. **Built for Linux (2026-11-30):** `zerohead service install | uninstall | status` (`crates/runner/src/platform/service.rs`, the CLI's `service.rs`). The unit (`~/.config/systemd/user/zerohead.service`) runs the program's `serve --no-pairing-code` with `--home`, `--bind` and `--port` written in, and the `PATH` of the terminal that installed it, so agents' CLIs are found as there. Each of the three is the one given on that command, else the one the installed unit has (read back from its `ExecStart=`), else the default, so an update never moves an install. Install rewrites, enables and restarts it, waits until the unit's own main process holds the listening socket and answers health, and prints the address and, while no device is paired, a pairing link; the service writes no code to the journal. It refuses when anything else answers on the port. A user service stops at the end of the user's last session unless lingering is on; install says so and never changes it. `Restart=on-failure`, at most 5 starts in 5 minutes. Without a user service manager it changes nothing and says how to run `zerohead serve` by hand. macOS and Windows say the service is not built there yet.
 - **Listens on `127.0.0.1` by default.** Remote access goes through Connect, Tailscale or an explicit LAN bind, never by default.
-- **Serves the web app** at `/`, so the local UI always matches the server version.
+- **Serves the web app** at `/`, so the local UI always matches the server version. A release build carries the built app inside the program (the `embedded-web` feature), so an install is one file.
 - **Stores everything in SQLite** (WAL mode): one file per company plus one for the install, all owned by the one server process. Postgres-specific patterns in `plan/01` translate: transactions plus in-process locks instead of row locks and `SKIP LOCKED`, and money as integer units of $0.0000001 instead of `numeric(24,7)`.
 - **Updates itself** with backup and rollback, like the reference system's managed installs (`docs/11`).
 
@@ -55,9 +55,11 @@ WSL stays useful as a place for agents to run (see below), not as the server's h
 |---|---|
 | Windows | A signed per-user MSI (no admin) and `winget install zerohead`. Needs a code-signing certificate, because SmartScreen warns users about unsigned downloads. |
 | macOS | A signed and notarized package, plus Homebrew. |
-| Linux | A `curl \| sh` script; distro packages later. |
+| Linux | A `curl \| sh` script; distro packages later. **Built (2026-11-30), not published yet.** |
 
-Every installer ends the same way: it starts the server and opens `http://localhost:<port>`, where setup finishes in the browser.
+Every installer ends the same way: it starts the server and sends the user to `http://localhost:<port>`, where setup finishes in the browser.
+
+**Linux, as built.** `curl -fsSL https://zerohead.app/install.sh | sh` (`site/public/install.sh`, plain POSIX `sh`, no `sudo`). It reads `latest/linux-x86_64` from `https://zerohead.app/download` (version, file, SHA-256), downloads the archive, refuses on a checksum mismatch, puts the program in `~/.local/bin` (or `$ZEROHEAD_INSTALL_DIR`) by renaming a temporary file, and runs `zerohead service install`, which prints the address and the pairing link. It prints the link rather than opening a browser: on WSL, over SSH and in containers there is often no browser to open. Running it again updates and restarts the service, keeping its data folder and port; `sh -s -- --uninstall` removes the program and the service and keeps the data, naming the folder the service used. The script is one block in braces, so a download cut short runs nothing; from an https address curl and wget use https only; the new program is checked to run beside the old one before it replaces it. Any other system or processor gets one sentence and no change. The program is static (musl, built by `scripts/release-linux.sh`), so it does not depend on the distribution's glibc. Releases go to the private R2 bucket `zerohead-downloads` (`releases/<version>/…`, then `latest/linux-x86_64`) from `.github/workflows/release.yml` on a version tag, and the website serves them at `/download/*` through a small Worker (`site/worker/download.js`). The website shows the command only once its installer switch (`site/content/installer.yml`) is on. macOS and Windows wait for code signing.
 
 ## Clients
 
@@ -196,7 +198,7 @@ connect/    Connect service: Better Auth accounts and the relay (TypeScript on C
 ## Open questions
 
 - **Paid tiers:** prices and limits, once the free tier is in use.
-- **Domains:** none bought yet, so the docs use `<domain>` placeholders. Needed: the product domain and the Connect service's address (the relay and the hosted app share it).
+- **Domains:** the product domain is `zerohead.app` (bought on 2026-11-30, with `zerohead.dev`); the website is there. Still needed: the Connect service's address (the relay and the hosted app share it), so the docs still use `<domain>` placeholders for it.
 
 ## Sources
 

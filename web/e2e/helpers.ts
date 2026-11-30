@@ -51,13 +51,42 @@ export async function saveScreenshot(page: Page, filename: string): Promise<void
   }
 }
 
+/**
+ * The page and raised colours of each theme (@zerohead/design/tokens.css). The agents' state
+ * picks one of four sets a few shades apart (quiet, working, needs, stopped), so a theme check
+ * accepts any of them.
+ */
+export const DARK_PAGES = /^rgb\((22, 23, 26|25, 25, 23|27, 26, 23|17, 18, 20)\)$/;
+export const LIGHT_PAGES = /^rgb\((241, 242, 243|243, 241, 236|244, 241, 234|236, 238, 239)\)$/;
+export const DARK_RAISED = /^rgb\((36, 37, 41|39, 38, 35|41, 39, 35|31, 32, 35)\)$/;
+export const LIGHT_RAISED = /^rgb\((251, 251, 252|252, 251, 248|253, 251, 247|247, 248, 249)\)$/;
+
 /** Takes a dark-theme screenshot and puts the page back to the light theme. */
 export async function saveDarkScreenshot(page: Page, filename: string): Promise<void> {
   await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
-  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(11, 15, 23)");
+  await expect(page.locator("body")).toHaveCSS("background-color", DARK_PAGES);
   await saveScreenshot(page, filename);
   await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
-  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(248, 250, 252)");
+  await expect(page.locator("body")).toHaveCSS("background-color", LIGHT_PAGES);
+}
+
+/** The four sections with their own link; every other screen is under More. */
+const MAIN_SECTIONS = ["Home", "Tasks", "Team", "Memory"];
+
+/**
+ * Opens a screen through the shell, as the owner would: Home, Tasks, Team and Memory are links in
+ * the sidebar (the bottom bar on a phone), the rest are items of the More menu. "Agents" is the
+ * old name of Team.
+ */
+export async function openSection(page: Page, isPhone: boolean, name: string): Promise<void> {
+  const label = name === "Agents" ? "Team" : name;
+  if (MAIN_SECTIONS.includes(label)) {
+    const nav = page.locator(`nav[aria-label="${isPhone ? "Primary navigation" : "Main navigation"}"]`);
+    await nav.getByRole("link", { name: new RegExp(`^${label}`) }).click();
+    return;
+  }
+  await page.getByRole("button", { name: "More", exact: true }).filter({ visible: true }).click();
+  await page.getByRole("menuitem", { name: label, exact: true }).click();
 }
 
 /**
@@ -190,7 +219,8 @@ export async function assertScreenLayout(
           tag === "select" ||
           tag === "textarea" ||
           (tag === "input" && inputType !== "hidden" && inputType !== "checkbox") ||
-          (tag === "a" && htmlEl.closest("nav") !== null);
+          (tag === "a" && htmlEl.closest("nav") !== null) ||
+          htmlEl.getAttribute("role") === "menuitem";
         // A checkbox is its label's tap target, which is checked as a label below.
         const isCheckboxLabel = tag === "label" && htmlEl.querySelector('input[type="checkbox"]');
         if ((isTarget || isCheckboxLabel) && rect.height < 43.5) {

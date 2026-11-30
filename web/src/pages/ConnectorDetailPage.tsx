@@ -172,7 +172,7 @@ function Header({ companyId, connector }: { companyId: CompanyId; connector: Con
           className={`rounded px-1.5 py-0.5 text-xs font-semibold ${
             connector.enabled
               ? "bg-[var(--success-soft)] text-[var(--success)]"
-              : "bg-[var(--warning-soft)] text-[var(--warning)]"
+              : "bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
           }`}
         >
           {connector.enabled ? "On" : "Off"}

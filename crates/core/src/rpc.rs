@@ -124,7 +124,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 69] = [
+pub const METHODS: [&str; 70] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -152,6 +152,7 @@ pub const METHODS: [&str; 69] = [
     "runs.get",
     "runs.log",
     "runs.cancel",
+    "runs.mark_seen",
     "activity.list",
     "memory.list",
     "memory.read",
@@ -594,6 +595,10 @@ pub struct RunsListParams {
     pub agent_id: Option<AgentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<TaskId>,
+    /// Only the failed runs the owner has not opened yet (`seen_at` unset): the failed runs
+    /// that need the owner (`plan/07` §2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unseen_failed: Option<bool>,
     /// Newest first. Defaults to 50, at most 500.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
@@ -637,6 +642,13 @@ pub struct RunsLogResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct RunsCancelParams {
+    pub company_id: CompanyId,
+    pub run_id: RunId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RunsMarkSeenParams {
     pub company_id: CompanyId,
     pub run_id: RunId,
 }
@@ -902,6 +914,8 @@ pub struct Methods {
     pub runs_log: MethodDef<RunsLogParams, RunsLogResult>,
     #[ts(rename = "runs.cancel")]
     pub runs_cancel: MethodDef<RunsCancelParams, Empty>,
+    #[ts(rename = "runs.mark_seen")]
+    pub runs_mark_seen: MethodDef<RunsMarkSeenParams, RunResult>,
     #[ts(rename = "activity.list")]
     pub activity_list: MethodDef<ActivityListParams, ActivityListResult>,
     #[ts(rename = "memory.list")]
