@@ -204,16 +204,34 @@ pub(crate) fn check_project_files(cwd: &Path, global: &Path) -> Result<(), Strin
                 file.display()
             )
         })?;
-        let text = String::from_utf8_lossy(&bytes);
-        let names_variable = text.to_ascii_uppercase().contains("ZEROHEAD_");
-        let defines_server = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
-            .ok()
-            .and_then(|doc| {
-                doc["mcpServers"]
-                    .as_object()
-                    .map(|servers| servers.keys().any(|name| name.eq_ignore_ascii_case(SERVER)))
-            })
-            .unwrap_or(false);
+        // Only strict JSON can be read with certainty. Cursor may accept more (comments, a
+        // trailing comma), so a file that does not parse here cannot be checked and stops the
+        // run. A file with nothing in it defines nothing.
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let blind = |why: &str| {
+            format!(
+                "the project's Cursor settings file {} {why}, so zerohead cannot tell what it \
+                 defines: it could take the place of zerohead's tools or read the run's token. \
+                 The run was not started. Make it strict JSON (no comments, no trailing commas) \
+                 or move it, then try again.",
+                file.display()
+            )
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            return Err(blind("is not UTF-8 text"));
+        };
+        let Ok(document) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+        else {
+            return Err(blind("is not strict JSON"));
+        };
+        // The decoded names and values, so an escape (`\u005a`) does not hide anything.
+        let defines_server = document["mcpServers"]
+            .as_object()
+            .is_some_and(|servers| servers.keys().any(|name| name.eq_ignore_ascii_case(SERVER)));
+        let names_variable =
+            mentions_variable(&document) || text.to_ascii_uppercase().contains("ZEROHEAD_");
         if defines_server || names_variable {
             let why = if defines_server {
                 format!("defines an MCP server named `{SERVER}`")
@@ -229,6 +247,19 @@ pub(crate) fn check_project_files(cwd: &Path, global: &Path) -> Result<(), Strin
         }
     }
     Ok(())
+}
+
+/// Whether any decoded name or string value in `value` has `ZEROHEAD_` in it, in any case.
+fn mentions_variable(value: &Value) -> bool {
+    let has = |text: &str| text.to_ascii_uppercase().contains("ZEROHEAD_");
+    match value {
+        Value::String(text) => has(text),
+        Value::Array(items) => items.iter().any(mentions_variable),
+        Value::Object(members) => members
+            .iter()
+            .any(|(name, value)| has(name) || mentions_variable(value)),
+        _ => false,
+    }
 }
 
 fn cannot(path: &Path, what: &str, error: &io::Error) -> String {
@@ -478,6 +509,23 @@ mod tests {
     fn servers(text: &str) -> serde_json::Map<String, Value> {
         let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap();
         value["mcpServers"].as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn the_guard_refuses_the_real_homes_cursor_folder_and_only_that() {
+        // Only the function is called: nothing is written, whatever it answers.
+        let guard_on = TEST_GUARD;
+        assert!(guard_on, "the test-guard feature is off");
+        let temporary = tempfile::tempdir().unwrap();
+        assert_eq!(guard(&temporary.path().join(".cursor")), Ok(()));
+        if std::env::var("ZEROHEAD_REAL_AGENTS").as_deref() == Ok("1") {
+            return;
+        }
+        let Some(real) = std::env::home_dir() else {
+            return;
+        };
+        let refused = guard(&real.join(".cursor")).unwrap_err();
+        assert!(refused.contains("temporary HOME"), "{refused}");
     }
 
     #[test]

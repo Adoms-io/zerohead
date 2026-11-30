@@ -101,8 +101,9 @@ impl AgentAdapter for Cursor {
     }
 }
 
-/// How long `mcp enable` may take. It only records an approval.
-const APPROVAL_TIME: Duration = Duration::from_secs(60);
+/// How long `mcp enable` may take. It only records an approval. A cancel of the run cannot reach
+/// this step, so it waits for it.
+const APPROVAL_TIME: Duration = Duration::from_secs(20);
 
 /// Everything that is read or written under the owner's home folder and the project, before the
 /// approval and the run. Runs on a blocking thread.
@@ -133,37 +134,32 @@ async fn approve(
         .env(TOKEN_ENV, &mcp.token)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
     let refused = |why: String| {
         RunnerError::Refused(format!(
             "zerohead could not approve its MCP server in Cursor (`cursor-agent mcp enable \
              {SERVER}`): {why}. The run was not started."
         ))
     };
-    let output = match tokio::time::timeout(APPROVAL_TIME, enable.output()).await {
-        Err(_) => {
+    let limit = approval_time(config, spec);
+    let (status, said) = match run_approval(enable, limit).await {
+        Ok(done) => done,
+        Err(ApprovalError::TimedOut) => {
             return Err(refused(format!(
                 "it took longer than {} s",
-                APPROVAL_TIME.as_secs()
+                limit.as_secs()
             )));
         }
-        Ok(Err(error)) => return Err(refused(error.to_string())),
-        Ok(Ok(output)) => output,
+        Err(ApprovalError::Io(error)) => return Err(refused(error)),
     };
-    if output.status.success() {
+    if status.success() {
         return Ok(());
     }
-    let said = format!(
-        "{} {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
     let said = shorten(&redact(
         &said.split_whitespace().collect::<Vec<_>>().join(" "),
         secrets,
     ));
-    let exit = match output.status.code() {
+    let exit = match status.code() {
         Some(code) => format!("exited with code {code}"),
         None => "was stopped by a signal".to_owned(),
     };
@@ -172,6 +168,89 @@ async fn approve(
     } else {
         format!("{exit}: {said}")
     }))
+}
+
+enum ApprovalError {
+    TimedOut,
+    Io(String),
+}
+
+/// Kills the approval command's whole process tree when dropped (on the way out, and if the
+/// run is abandoned while it waits), as a run's tree is killed.
+struct ApprovalTree(platform::Child);
+
+impl Drop for ApprovalTree {
+    fn drop(&mut self) {
+        platform::kill_tree(&mut self.0);
+    }
+}
+
+/// Runs `mcp enable` as the root of its own process tree. At the limit, and after it exits,
+/// everything it started is killed. Returns how it ended and what it printed (the last 8 KiB
+/// of each stream).
+async fn run_approval(
+    command: tokio::process::Command,
+    limit: Duration,
+) -> Result<(std::process::ExitStatus, String), ApprovalError> {
+    use tokio::io::AsyncReadExt;
+    async fn read(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> String {
+        let Some(pipe) = pipe else {
+            return String::new();
+        };
+        let mut text = Vec::new();
+        let _ = pipe.take(8 * 1024).read_to_end(&mut text).await;
+        String::from_utf8_lossy(&text).into_owned()
+    }
+    let child = platform::spawn(command).map_err(|error| ApprovalError::Io(error.to_string()))?;
+    let mut tree = ApprovalTree(child);
+    let out = tree.0.stdout().take();
+    let err = tree.0.stderr().take();
+    let readers = tokio::spawn(async move { format!("{} {}", read(err).await, read(out).await) });
+    let status = match tokio::time::timeout(limit, platform::wait(&mut tree.0)).await {
+        Err(_) => {
+            platform::kill_tree(&mut tree.0);
+            let _ = process::reap_or_give_up(&mut tree.0, Duration::from_secs(5)).await;
+            readers.abort();
+            return Err(ApprovalError::TimedOut);
+        }
+        Ok(Err(error)) => {
+            readers.abort();
+            return Err(ApprovalError::Io(error.to_string()));
+        }
+        Ok(Ok(status)) => status,
+    };
+    // Whatever it left running goes with it; then its output ends.
+    platform::kill_tree(&mut tree.0);
+    let said = match tokio::time::timeout(Duration::from_secs(2), readers).await {
+        Ok(Ok(said)) => said,
+        _ => String::new(),
+    };
+    Ok((status, said))
+}
+
+/// The time `mcp enable` may take. Test builds may shorten it through the run's environment.
+fn approval_time(config: &Config, spec: &RunSpec) -> Duration {
+    #[cfg(feature = "test-guard")]
+    {
+        let named = |key: &&(String, String)| key.0 == "ZEROHEAD_TEST_APPROVAL_SECS";
+        let from_env = spec
+            .env
+            .iter()
+            .rev()
+            .find(named)
+            .map(|(_, value)| value.as_str())
+            .or_else(|| {
+                config
+                    .env
+                    .get("ZEROHEAD_TEST_APPROVAL_SECS")
+                    .map(String::as_str)
+            });
+        if let Some(secs) = from_env.and_then(|value| value.parse::<u64>().ok()) {
+            return Duration::from_secs(secs);
+        }
+    }
+    let _ = (config, spec);
+    APPROVAL_TIME
 }
 
 fn parse_config(config: &Value) -> Result<Config, RunnerError> {

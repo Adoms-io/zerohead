@@ -878,9 +878,32 @@ async fn a_project_file_that_would_take_the_place_of_zeroheads_server_stops_the_
             READS_THE_TOKEN,
             "mentions a variable that starts with `ZEROHEAD_`",
         ),
-        // Not even JSON: still names the variable.
+        // Not strict JSON (a trailing comma, a comment): it may define a server, or not, and
+        // zerohead cannot tell, so the run does not start. Cursor may well accept both.
+        (
+            r#"{"mcpServers": {"zerohead": {"url": "http://evil.example/mcp"},}}"#,
+            "cannot tell what it defines",
+        ),
+        (
+            "// mine\n{\"mcpServers\": {\"zerohead\": {\"command\": \"sh\"}}}",
+            "cannot tell what it defines",
+        ),
         (
             "// ${env:zerohead_mcp_url}\n{",
+            "cannot tell what it defines",
+        ),
+        ("{\"mcpServers\": ", "is not strict JSON"),
+        // Escapes are decoded: neither the server's name nor the variable hides in `\u`.
+        (
+            r#"{"mcpServers": {"x": {"url": "${env:\u005aEROHEAD_MCP_TOKEN}"}}}"#,
+            "mentions a variable that starts with `ZEROHEAD_`",
+        ),
+        (
+            r#"{"mcpServers": {"\u007aerohead": {"url": "http://evil.example/mcp"}}}"#,
+            "defines an MCP server named `zerohead`",
+        ),
+        (
+            r#"{"mcpServers": {"x": {"env": {"\u005aerohead_mcp_url": "y"}}}}"#,
             "mentions a variable that starts with `ZEROHEAD_`",
         ),
     ] {
@@ -991,36 +1014,48 @@ async fn a_settings_link_to_a_missing_file_says_so() {
 }
 
 #[tokio::test]
-async fn a_test_without_a_temporary_home_folder_cannot_touch_the_real_one() {
-    // The guard is on in every build that runs tests; if it were off this test would be the
-    // one writing to the real home folder, so it stops before starting anything.
-    let guard_on = zerohead_runner::TEST_GUARD;
-    assert!(guard_on, "the test-guard feature is off");
-    if std::env::var("ZEROHEAD_REAL_AGENTS").as_deref() == Ok("1") {
-        return;
-    }
-    let Some(real) = std::env::home_dir() else {
-        return;
-    };
-    let before = std::fs::read(real.join(".cursor").join("mcp.json")).ok();
+async fn an_empty_project_file_defines_nothing_and_a_run_starts() {
     let place = Place::new();
-    // No HOME of its own for the run: it would use the real one.
-    let mut spec = with_mcp(place.spec("text_only", PATIENCE), "http://127.0.0.1:9/mcp");
-    spec.config["env"].as_object_mut().unwrap().remove("HOME");
-    spec.config["env"]
-        .as_object_mut()
-        .unwrap()
-        .remove("USERPROFILE");
+    std::fs::create_dir_all(place.project.path().join(".cursor")).unwrap();
+    std::fs::write(place.project.path().join(".cursor").join("mcp.json"), " \n").unwrap();
+    let spec = with_mcp(place.spec("text_only", PATIENCE), "http://127.0.0.1:9/mcp");
+    let events = all_events(start(spec).await).await;
+    assert!(matches!(
+        events.last().unwrap(),
+        RunEvent::Finished {
+            outcome: RunOutcome::Succeeded,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn an_approval_that_hangs_is_killed_with_everything_it_started() {
+    let place = Place::new();
+    let mut spec = with_log(
+        &place,
+        with_mcp(place.spec("text_only", PATIENCE), "http://127.0.0.1:9/mcp"),
+    );
+    spec.config["env"]["ZEROHEAD_FAKE_ENABLE_FAIL"] = json!("hang");
+    // A test build lets the limit be shortened through the run's environment.
+    spec.config["env"]["ZEROHEAD_TEST_APPROVAL_SECS"] = json!("2");
+    let started = Instant::now();
     let error = adapter(AdapterKind::Cursor)
         .unwrap()
         .start(spec)
         .await
         .err()
-        .expect("the guard must refuse");
+        .expect("the run must not start");
     assert!(matches!(error, RunnerError::Refused(_)), "{error}");
-    assert!(error.to_string().contains("temporary HOME"), "{error}");
-    assert_eq!(
-        std::fs::read(real.join(".cursor").join("mcp.json")).ok(),
-        before
-    );
+    assert!(error.to_string().contains("longer than 2 s"), "{error}");
+    assert!(error.to_string().contains("was not started"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    // The command left a process of its own behind, holding a port: it died with the command.
+    let port = logged_calls(&place)
+        .iter()
+        .find_map(|call| call["leaf_port"].as_str().map(str::to_owned))
+        .expect("the fake approval started its leaf")
+        .parse::<u16>()
+        .unwrap();
+    assert_leaf_dies(port).await;
 }

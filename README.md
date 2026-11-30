@@ -66,7 +66,7 @@ Every run spends your subscription or your API budget, so these rules hold every
 ## What is and isn't verified
 
 - **Tests:** the Rust tests run on Linux, Windows and macOS in CI. The web app and the Connect service have their own tests. A browser test drives the app at phone and desktop sizes.
-- **Real agents:** Claude Code has had one real run. Codex, OpenCode and Pi have not yet run for real.
+- **Real agents:** Claude Code has had one real run. Codex, OpenCode, Cursor and Pi have not yet run for real.
 - **Connectors:** nothing has contacted GitHub or any other real outside service.
 - **Connect:** nothing is deployed. It has not run on a real phone, and its encryption has not had a security review by a person. Do not rely on it before it has one.
 - **No installer yet.** You build from source.

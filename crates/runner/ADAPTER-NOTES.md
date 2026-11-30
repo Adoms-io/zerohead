@@ -480,11 +480,13 @@ Cursor is driven through its command-line agent, `cursor-agent` (also installed 
 
 ### Command line
 
-The approval, before each run that has zerohead's tool endpoint (in the run's folder, with the run's environment, 60 s limit, stdin closed):
+The approval, before each run that has zerohead's tool endpoint (in the run's folder, with the run's environment, stdin closed, 20 s limit):
 
 ```
 cursor-agent mcp enable zerohead
 ```
+
+The approval is started as the root of its own process tree (as a run is). At the limit, and after it exits, everything it started is killed. **A cancel of the run cannot reach this step**, because the run has not started: a cancel waits for the approval to end, for at most 20 s.
 
 The run:
 
@@ -515,7 +517,7 @@ An unattended run cannot answer a prompt, so each is answered up front (decision
 - **Workspace trust:** `--trust`.
 - **MCP approval: zerohead's server only, with the CLI's own command**, `cursor-agent mcp enable zerohead` ("Add an MCP server to the local approved list", help text). Cursor records the approval under the owner's `~/.cursor` (documented only as "the local approved list"; a community post shows per-workspace files `~/.cursor/projects/<workspace>/mcp-approvals.json`). If the command fails, the run does not start and the error says why (output redacted). **Not observed:** whether `mcp enable` contacts Cursor's service, whether it needs the server's environment variables, and whether the approval holds for the next run's different address and token (it is made before every run, so it does not have to).
 - **What stays available to the agent:** MCP servers the owner has already approved in Cursor stay available, and under `--force` their tools run without asking. Servers nobody approved, including a project's own `.cursor/mcp.json`, are **expected not to start**: this is an inference from the documentation (approval is a separate step, `mcp enable`, and `--approve-mcps` is the flag that skips it), **not yet observed**.
-- **A project cannot take zerohead's place or read its token.** Before anything is written or approved, the adapter reads `.cursor/mcp.json` in the run's folder and in every folder above it (the CLI also reads parent folders, per its MCP page); Cursor's own settings file is skipped. A file that defines a server named `zerohead` (any case) or mentions `ZEROHEAD_` (any case, even where the JSON cannot be read) stops the run and the error names the file. A file that cannot be read also stops it. Nested folders below the run's folder are not read.
+- **A project cannot take zerohead's place or read its token.** Before anything is written or approved, the adapter reads `.cursor/mcp.json` in the run's folder and in every folder above it (the CLI also reads parent folders, per its MCP page); Cursor's own settings file is skipped. **A file that is not strict JSON stops the run** (the error names the file and says zerohead cannot tell what it defines): the documentation does not say whether Cursor accepts comments or trailing commas, and if it does, such a file could define `zerohead` where this check cannot see it. A file with nothing in it but whitespace defines nothing. For a file that parses, the decoded names and string values are walked, so a `\u` escape hides nothing: a server named `zerohead` (any case) under `mcpServers`, or any name or value that contains `ZEROHEAD_` (any case), stops the run. A file that cannot be read, or is not UTF-8, also stops it. Nested folders below the run's folder are not read.
 - **Open choice for the owner, not built:** a sandboxed mode (no `--force`, `--sandbox enabled`) would need a second entry in the owner's Cursor settings, an allow rule `Mcp(zerohead:*)` in `~/.cursor/cli-config.json` (documented: print mode runs what `permissions.allow` covers and rejects the rest), and would reject commands the sandbox cannot run. Whether `--force --sandbox enabled` keeps the sandbox is not documented.
 - **Anything else that could wait:** a `mcp login` OAuth flow is not triggered, because the entry uses a static bearer header. Not observed: whether a first-run update check, a telemetry notice or another prompt exists. Stdin is closed after the prompt, and the run's timeout and cancel kill the CLI and everything it started.
 

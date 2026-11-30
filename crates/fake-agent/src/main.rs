@@ -7,7 +7,7 @@
 //! anything else is Claude Code. `mcp enable <name>` as the arguments is Cursor's approval
 //! command: it records the approval under `<home>/.cursor/projects/fake-approvals.json`, appends
 //! the call to the file named by `ZEROHEAD_FAKE_ENABLE_LOG` if that is set, and with
-//! `ZEROHEAD_FAKE_ENABLE_FAIL=1` (or `leak`, which also prints the run's token) fails. `ZEROHEAD_FAKE_SCENARIO` picks what it
+//! `ZEROHEAD_FAKE_ENABLE_FAIL=1` (or `leak`, which also prints the run's token) fails, and `hang` starts a leaf process and never ends. `ZEROHEAD_FAKE_SCENARIO` picks what it
 //! does:
 //!
 //! - `text_only`: print a reply and succeed (the default).
@@ -1324,6 +1324,33 @@ fn mcp_command(args: &[String]) -> ExitCode {
         Ok("1") => {
             eprintln!("Error: could not record the approval of {name}");
             return ExitCode::FAILURE;
+        }
+        Ok("hang") => {
+            // Start a process of its own that holds a port, tell the log, and never end.
+            let leaf = std::env::current_exe().and_then(|exe| {
+                Command::new(exe)
+                    .env(SCENARIO, "hang_leaf")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+            });
+            let port = leaf.ok().and_then(|mut leaf| {
+                let mut line = String::new();
+                BufReader::new(leaf.stdout.take()?)
+                    .read_line(&mut line)
+                    .ok()?;
+                Some(line.trim().to_owned())
+            });
+            if let (Ok(path), Some(port)) = (std::env::var("ZEROHEAD_FAKE_ENABLE_LOG"), port)
+                && let Ok(mut file) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+            {
+                let _ = writeln!(file, "{}", json!({"leaf_port": port}));
+            }
+            sleep_forever()
         }
         Ok("leak") => {
             let token = std::env::var("ZEROHEAD_MCP_TOKEN").unwrap_or_default();
