@@ -3,7 +3,11 @@
 //! Which stream it speaks comes from the arguments, the same ones the adapters pass: `exec` as the
 //! first argument is Codex, `run` OpenCode, `--mode json` Pi, `--trust` Cursor (whose agent reads
 //! zerohead's server from the `zerohead` entry of `<home>/.cursor/mcp.json`, expands `${env:NAME}`
-//! in it, and only loads it when `--approve-mcps` is there), anything else is Claude Code. `ZEROHEAD_FAKE_SCENARIO` picks what it
+//! in it, and only loads it once `mcp enable zerohead` has approved it for the working folder),
+//! anything else is Claude Code. `mcp enable <name>` as the arguments is Cursor's approval
+//! command: it records the approval under `<home>/.cursor/projects/fake-approvals.json`, appends
+//! the call to the file named by `ZEROHEAD_FAKE_ENABLE_LOG` if that is set, and with
+//! `ZEROHEAD_FAKE_ENABLE_FAIL=1` (or `leak`, which also prints the run's token) fails. `ZEROHEAD_FAKE_SCENARIO` picks what it
 //! does:
 //!
 //! - `text_only`: print a reply and succeed (the default).
@@ -48,6 +52,8 @@
 //! - `pi_no_key`: what Pi does with no provider API key: a message on stderr (naming
 //!   `ZEROHEAD_FAKE_EXTRA` when it is set), no stream, exit 1.
 //! - `pi_no_key_exit_zero`: the same, but the exit code is 0.
+//! - `no_usage`: succeed with a result line that carries no usage at all (Claude Code, Codex and
+//!   Cursor; Cursor never reports any).
 //! - `cursor_not_signed_in`: what Cursor's CLI says with no sign-in (assumed text): a message on
 //!   stderr, no stream, exit 1.
 //! - `cursor_unknown`: unknown and malformed lines among the known ones, then a normal end.
@@ -84,6 +90,9 @@ fn main() -> ExitCode {
     let scenario = std::env::var(SCENARIO).unwrap_or_else(|_| "text_only".to_owned());
     if scenario == "hang_leaf" {
         return hang_leaf();
+    }
+    if args.first().map(String::as_str) == Some("mcp") {
+        return mcp_command(&args);
     }
     let format = if args.is_empty() {
         Format::Plain
@@ -132,6 +141,7 @@ fn main() -> ExitCode {
         "pi_no_key_exit_zero" => pi_no_key(ExitCode::SUCCESS),
         "pi_zero_exit_error" => pi_zero_exit_error(),
         "pi_zero_exit_aborted" => pi_zero_exit_aborted(),
+        "no_usage" => no_usage(format, &prompt),
         "cursor_not_signed_in" => cursor_not_signed_in(),
         "cursor_unknown" => cursor_unknown(),
         "cursor_zero_exit_error" => cursor_zero_exit_error(),
@@ -1080,6 +1090,7 @@ fn write_report(args: &[String], format: Format) {
         "token_in_file": token_in_file,
         "token_in_env": !token.is_empty() && std::env::var("ZEROHEAD_MCP_TOKEN").ok().as_deref() == Some(token.as_str()),
         "args": args,
+        "approve_mcps_flag": args.iter().any(|arg| arg == "--approve-mcps"),
         "cwd": std::env::current_dir().ok(),
         "cursor_api_key": std::env::var("CURSOR_API_KEY").ok(),
         "run_id": std::env::var("ZEROHEAD_RUN_ID").ok(),
@@ -1263,6 +1274,77 @@ fn pi_no_key(exit: ExitCode) -> ExitCode {
     let extra = std::env::var("ZEROHEAD_FAKE_EXTRA").unwrap_or_default();
     eprintln!("No API key found for provider \"openai\". Set OPENAI_API_KEY. {extra}");
     exit
+}
+
+/// A successful run whose last line reports no usage at all.
+fn no_usage(format: Format, prompt: &str) -> ExitCode {
+    match format {
+        Format::Claude => {
+            init();
+            say("Done without a usage report.");
+            raw_line(
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"Done without a usage report."}"#,
+            );
+        }
+        Format::Codex => {
+            thread_started();
+            turn_started();
+            agent_message("Done without a usage report.");
+            raw_line(r#"{"type":"turn.completed"}"#);
+        }
+        _ => return text_only(format, prompt),
+    }
+    ExitCode::SUCCESS
+}
+
+/// Cursor's `mcp ...` commands: only `mcp enable <name>` is known.
+fn mcp_command(args: &[String]) -> ExitCode {
+    let name = args.get(2).cloned().unwrap_or_default();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    if let Ok(path) = std::env::var("ZEROHEAD_FAKE_ENABLE_LOG") {
+        let line = json!({
+            "args": args,
+            "cwd": cwd,
+            "token_env_set": std::env::var("ZEROHEAD_MCP_TOKEN").is_ok(),
+            "url_env_set": std::env::var("ZEROHEAD_MCP_URL").is_ok(),
+        });
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+    if args.get(1).map(String::as_str) != Some("enable") || name.is_empty() {
+        eprintln!("unknown mcp command");
+        return ExitCode::from(2);
+    }
+    match std::env::var("ZEROHEAD_FAKE_ENABLE_FAIL").as_deref() {
+        Ok("1") => {
+            eprintln!("Error: could not record the approval of {name}");
+            return ExitCode::FAILURE;
+        }
+        Ok("leak") => {
+            let token = std::env::var("ZEROHEAD_MCP_TOKEN").unwrap_or_default();
+            eprintln!("Error: could not record the approval of {name} (token {token})");
+            return ExitCode::FAILURE;
+        }
+        _ => {}
+    }
+    let Some(dir) = cursor_dir().map(|dir| dir.join("projects")) else {
+        eprintln!("no home folder");
+        return ExitCode::FAILURE;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join("fake-approvals.json");
+    let mut approved: Vec<Value> = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    approved.push(json!({"server": name, "cwd": cwd}));
+    let _ = std::fs::write(&file, Value::Array(approved).to_string());
+    ExitCode::SUCCESS
 }
 
 fn cursor_not_signed_in() -> ExitCode {
@@ -1528,10 +1610,21 @@ impl Mcp {
     }
 
     /// Reads the `zerohead` server the way Cursor's CLI does: from `<home>/.cursor/mcp.json`,
-    /// with `${env:NAME}` expanded, and only when `--approve-mcps` was given.
+    /// with `${env:NAME}` expanded, and only when `mcp enable zerohead` approved it for this
+    /// working folder. `--approve-mcps` would approve everything; the adapter never passes it.
     fn from_cursor(args: &[String]) -> Result<Self, String> {
-        if !args.iter().any(|arg| arg == "--approve-mcps") {
-            return Err("the MCP server `zerohead` is not approved (no --approve-mcps)".into());
+        let cwd = std::env::current_dir().map_err(|error| error.to_string())?;
+        let approvals = cursor_dir()
+            .map(|dir| dir.join("projects").join("fake-approvals.json"))
+            .and_then(|file| std::fs::read_to_string(file).ok())
+            .and_then(|text| serde_json::from_str::<Vec<Value>>(&text).ok())
+            .unwrap_or_default();
+        let approved = args.iter().any(|arg| arg == "--approve-mcps")
+            || approvals
+                .iter()
+                .any(|entry| entry["server"] == "zerohead" && entry["cwd"] == json!(cwd));
+        if !approved {
+            return Err("the MCP server `zerohead` is not approved (`mcp enable zerohead` was not run here)".into());
         }
         let path = cursor_dir().ok_or("no home folder")?.join("mcp.json");
         let text = std::fs::read_to_string(&path)

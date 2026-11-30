@@ -30,7 +30,8 @@ use tokio_util::sync::CancellationToken;
 
 pub use claude_code::ClaudeCode;
 pub use codex::Codex;
-pub use cursor::Cursor;
+pub use cursor::{Cursor, model_problem as cursor_model_problem};
+pub use cursor_config::TEST_GUARD;
 pub use http::Http;
 pub use opencode::Opencode;
 pub use pi::Pi;
@@ -70,6 +71,10 @@ pub enum RunnerError {
     Unsupported(AdapterKind),
     #[error("invalid adapter config: {0}")]
     InvalidConfig(String),
+    /// The run was not started, for a reason the message says in full (what the adapter found in
+    /// the owner's settings or in the project, or what the program said).
+    #[error("{0}")]
+    Refused(String),
     /// The adapter cannot pass this prompt to its program safely.
     #[error("the prompt cannot be sent: {0}")]
     InvalidPrompt(String),

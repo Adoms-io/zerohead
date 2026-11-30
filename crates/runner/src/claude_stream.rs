@@ -109,7 +109,11 @@ impl Parser {
 
         let usage = &message["usage"];
         let cost = cost_e7(line);
-        // A result with neither counts nor a price still reports usage, as zeros and no cost.
+        // A line with neither a usage object nor a price reports nothing: a made-up zero report
+        // would stop the engine charging its estimate for a run that reported no usage.
+        if !usage.is_object() && cost.is_none() {
+            return Vec::new();
+        }
         vec![RunEvent::Usage {
             input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
             output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
@@ -512,14 +516,29 @@ mod tests {
     }
 
     #[test]
-    fn a_result_without_usage_or_cost_still_reports_usage() {
+    fn a_result_without_usage_or_cost_reports_no_usage() {
+        // A made-up zero report would switch off the estimate the engine charges.
         let line = r#"{"type":"result","subtype":"success","is_error":false,"result":"Done."}"#;
+        assert_eq!(Parser::default().line(line), Vec::<RunEvent>::new());
+    }
+
+    #[test]
+    fn a_result_with_usage_and_no_price_stays_unpriced_and_a_price_alone_is_reported() {
+        let mut parser = Parser::default();
         assert_eq!(
-            Parser::default().line(line),
+            parser.line(r#"{"type":"result","subtype":"success","usage":{}}"#),
             vec![RunEvent::Usage {
                 input_tokens: 0,
                 output_tokens: 0,
                 cost_e7: None,
+            }]
+        );
+        assert_eq!(
+            parser.line(r#"{"type":"result","subtype":"success","total_cost_usd":0.5}"#),
+            vec![RunEvent::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_e7: Some(5_000_000),
             }]
         );
     }

@@ -1,22 +1,27 @@
 //! The Cursor adapter: `cursor-agent -p --output-format stream-json`, the prompt on stdin.
 //!
 //! zerohead's tools reach the agent through one static entry in the owner's `~/.cursor/mcp.json`
-//! that names two environment variables (see [`crate::cursor_config`]); each run sets them. The
-//! owner's sign-in is never touched: the run uses the owner's own Cursor folder as it is.
+//! that names two environment variables (see [`crate::cursor_config`]); each run sets them. Before
+//! each run only that server is approved, with the CLI's own `mcp enable zerohead`, and a project
+//! file that would take its place or read its token stops the run. The owner's sign-in is never
+//! touched: the run uses the owner's own Cursor folder as it is.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::codex::prompt_text;
-use crate::cursor_config::{self, TOKEN_ENV, URL_ENV};
+use crate::cursor_config::{self, SERVER, TOKEN_ENV, URL_ENV};
 use crate::cursor_stream::Parser;
 use crate::platform;
-use crate::redact::for_run;
-use crate::{AdapterKind, AgentAdapter, RunHandle, RunSpec, RunnerError, process};
+use crate::redact::{for_run, redact};
+use crate::summary::shorten;
+use crate::{AdapterKind, AgentAdapter, McpEndpoint, RunHandle, RunSpec, RunnerError, process};
 
 const HINT: &str = "Install Cursor's command-line agent so `cursor-agent` is on PATH (see \
 cursor.com/cli), or set `command` in the adapter config to the full path of the executable";
@@ -50,32 +55,40 @@ impl AgentAdapter for Cursor {
         let config = parse_config(&spec.config)?;
         resume_id(&spec)?;
         let program = config.command.as_deref().unwrap_or("cursor-agent");
-        // Reject the config and resolve the executable before touching the owner's settings, so
-        // a bad config or a missing command changes nothing.
+        // Reject the config and resolve the executable before touching anything, so a bad
+        // config or a missing command changes nothing.
         let mut command = platform::command(program, HINT)?;
         command
             .args(arguments(&spec, &config))
             .current_dir(&spec.cwd)
             .envs(&config.env)
             .envs(spec.env.iter().map(|(name, value)| (name, value)));
+        let secrets = for_run(&spec, &config.secrets);
         match &spec.mcp {
             Some(mcp) => {
                 // The agent's own copy of the home folder decides which settings file it reads.
                 let home = home_of(&config, &spec).ok_or_else(|| {
-                    RunnerError::InvalidConfig(
-                        "could not find the home folder, so Cursor's settings cannot be found"
+                    RunnerError::Refused(
+                        "could not find the home folder, so Cursor's settings cannot be found. \
+                         The run was not started"
                             .to_owned(),
                     )
                 })?;
-                cursor_config::ensure_entry(&home.join(".cursor"))
-                    .map_err(RunnerError::InvalidConfig)?;
+                let cwd = spec.cwd.clone();
+                // File reads, an fsync and a lock: not on an executor thread.
+                tokio::task::spawn_blocking(move || prepare_settings(&home, &cwd))
+                    .await
+                    .map_err(|error| {
+                        RunnerError::Refused(format!("settings check failed: {error}"))
+                    })?
+                    .map_err(RunnerError::Refused)?;
                 command.env(URL_ENV, &mcp.url).env(TOKEN_ENV, &mcp.token);
+                approve(program, &config, &spec, mcp, &secrets).await?;
             }
             None => {
                 command.env_remove(URL_ENV).env_remove(TOKEN_ENV);
             }
         }
-        let secrets = for_run(&spec, &config.secrets);
         // The prompt is not an argument: it cannot start a flag, and it is not in the process list.
         process::start(
             command,
@@ -86,6 +99,79 @@ impl AgentAdapter for Cursor {
             None,
         )
     }
+}
+
+/// How long `mcp enable` may take. It only records an approval.
+const APPROVAL_TIME: Duration = Duration::from_secs(60);
+
+/// Everything that is read or written under the owner's home folder and the project, before the
+/// approval and the run. Runs on a blocking thread.
+fn prepare_settings(home: &Path, cwd: &Path) -> Result<(), String> {
+    let cursor_dir = home.join(".cursor");
+    cursor_config::guard(&cursor_dir)?;
+    // First what could take the place of zerohead's server: nothing is written if it is there.
+    cursor_config::check_project_files(cwd, &cursor_config::file_in(&cursor_dir))?;
+    cursor_config::ensure_entry(&cursor_dir).map(drop)
+}
+
+/// Approves zerohead's server, and only that one, with Cursor's own command, in the run's folder
+/// and with the run's environment. The run does not start if it fails.
+async fn approve(
+    program: &str,
+    config: &Config,
+    spec: &RunSpec,
+    mcp: &McpEndpoint,
+    secrets: &[String],
+) -> Result<(), RunnerError> {
+    let mut enable = platform::command(program, HINT)?;
+    enable
+        .args(["mcp", "enable", SERVER])
+        .current_dir(&spec.cwd)
+        .envs(&config.env)
+        .envs(spec.env.iter().map(|(name, value)| (name, value)))
+        .env(URL_ENV, &mcp.url)
+        .env(TOKEN_ENV, &mcp.token)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let refused = |why: String| {
+        RunnerError::Refused(format!(
+            "zerohead could not approve its MCP server in Cursor (`cursor-agent mcp enable \
+             {SERVER}`): {why}. The run was not started."
+        ))
+    };
+    let output = match tokio::time::timeout(APPROVAL_TIME, enable.output()).await {
+        Err(_) => {
+            return Err(refused(format!(
+                "it took longer than {} s",
+                APPROVAL_TIME.as_secs()
+            )));
+        }
+        Ok(Err(error)) => return Err(refused(error.to_string())),
+        Ok(Ok(output)) => output,
+    };
+    if output.status.success() {
+        return Ok(());
+    }
+    let said = format!(
+        "{} {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let said = shorten(&redact(
+        &said.split_whitespace().collect::<Vec<_>>().join(" "),
+        secrets,
+    ));
+    let exit = match output.status.code() {
+        Some(code) => format!("exited with code {code}"),
+        None => "was stopped by a signal".to_owned(),
+    };
+    Err(refused(if said.is_empty() {
+        exit
+    } else {
+        format!("{exit}: {said}")
+    }))
 }
 
 fn parse_config(config: &Value) -> Result<Config, RunnerError> {
@@ -99,16 +185,23 @@ fn parse_config(config: &Value) -> Result<Config, RunnerError> {
     }
     let config = Config::deserialize(config)
         .map_err(|error| RunnerError::InvalidConfig(error.to_string()))?;
-    if let Some(model) = &config.model {
-        // A value that starts with `-` would be read as another flag.
-        if model.trim().is_empty() || model.starts_with('-') || model.chars().any(char::is_control)
-        {
-            return Err(RunnerError::InvalidConfig(
-                "model must be a model name: not empty, not starting with `-`".to_owned(),
-            ));
-        }
+    if let Some(model) = &config.model
+        && let Some(problem) = model_problem(model)
+    {
+        return Err(RunnerError::InvalidConfig(problem.to_owned()));
     }
     Ok(config)
+}
+
+/// Why `model` cannot be passed to `--model`, or `None`. The engine checks a saved setting with
+/// this too, so a name the runner would refuse cannot be saved.
+pub fn model_problem(model: &str) -> Option<&'static str> {
+    // A value that starts with `-` would be read as another flag.
+    if model.trim().is_empty() || model.starts_with('-') || model.chars().any(char::is_control) {
+        Some("model must be a model name: not empty, not starting with `-`, on one line")
+    } else {
+        None
+    }
 }
 
 /// The saved session to resume, when it looks like one the CLI gave out.
@@ -136,18 +229,16 @@ fn arguments(spec: &RunSpec, config: &Config) -> Vec<String> {
         "-p",
         "--output-format",
         "stream-json",
-        // Nobody is there to answer a prompt. `--force` runs every action, MCP tools included.
+        // Nobody is there to answer a prompt. `--force` runs every action, MCP tools included,
+        // without asking and with Cursor's sandbox off.
         "--force",
         // Trusting the workspace is asked in a prompt otherwise.
         "--trust",
     ]
     .map(str::to_owned)
     .to_vec();
-    if spec.mcp.is_some() {
-        // A server must be approved before it loads, and the CLI can approve all or none. Only a
-        // run that has zerohead's tools asks for it.
-        args.push("--approve-mcps".to_owned());
-    }
+    // No `--approve-mcps`: that would start every MCP server there is, the project's included.
+    // zerohead's own server is approved before the run with `mcp enable` (see `approve`).
     if let Some(model) = &config.model {
         args.extend(["--model".to_owned(), model.clone()]);
     }
@@ -243,7 +334,6 @@ mod tests {
                 "stream-json",
                 "--force",
                 "--trust",
-                "--approve-mcps",
                 "--model",
                 "gpt-5",
                 "--resume",

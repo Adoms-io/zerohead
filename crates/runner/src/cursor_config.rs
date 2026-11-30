@@ -67,7 +67,21 @@ pub(crate) fn ensure_entry(cursor_dir: &Path) -> Result<Outcome, String> {
 pub(crate) fn ensure_entry_unlocked(cursor_dir: &Path) -> Result<Outcome, String> {
     let shown = file_in(cursor_dir);
     // A file that is a link (a dotfiles manager does this) is changed where it points, so the
-    // link itself is never replaced by a plain file.
+    // link itself is never replaced by a plain file. A link to nothing is left as it is.
+    if let Ok(meta) = std::fs::symlink_metadata(&shown)
+        && meta.file_type().is_symlink()
+        && std::fs::canonicalize(&shown).is_err()
+    {
+        let target = std::fs::read_link(&shown)
+            .map(|target| format!(" ({})", target.display()))
+            .unwrap_or_default();
+        return Err(format!(
+            "Cursor's MCP settings file {} is a link whose target{target} is missing. zerohead \
+             did not change it and did not start the run. Create the target or remove the \
+             link, then try again.",
+            shown.display()
+        ));
+    }
     let path = std::fs::canonicalize(&shown).unwrap_or_else(|_| shown.clone());
     for _ in 0..ATTEMPTS {
         let before = read_if_there(&path).map_err(|error| cannot(&shown, "read", &error))?;
@@ -135,6 +149,86 @@ pub(crate) fn ensure_entry_unlocked(cursor_dir: &Path) -> Result<Outcome, String
          was written. The run did not start; try again.",
         shown.display()
     ))
+}
+
+/// Whether the build is one that refuses to touch the real home folder's `.cursor`.
+pub const TEST_GUARD: bool = cfg!(feature = "test-guard");
+
+/// With the `test-guard` feature (only switched on when tests are built), the real home folder's
+/// `.cursor` is off limits unless `ZEROHEAD_REAL_AGENTS=1`, so a test that forgot to give the run
+/// a temporary home folder fails instead of adding an entry to the owner's file.
+pub(crate) fn guard(cursor_dir: &Path) -> Result<(), String> {
+    if !TEST_GUARD || std::env::var("ZEROHEAD_REAL_AGENTS").as_deref() == Ok("1") {
+        return Ok(());
+    }
+    let Some(real) = std::env::home_dir() else {
+        return Ok(());
+    };
+    let same = |a: &Path, b: &Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    };
+    if same(cursor_dir, &real.join(".cursor")) {
+        return Err(format!(
+            "this is a test build and {} is the real home folder's Cursor folder: give the run \
+             a temporary HOME and USERPROFILE (or set ZEROHEAD_REAL_AGENTS=1 on purpose)",
+            cursor_dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a run when a `.cursor/mcp.json` in the run's folder or any folder above it (the CLI
+/// reads them all) would take the place of zerohead's server or read the run's token: it defines
+/// a server named `zerohead`, or mentions a variable that starts with `ZEROHEAD_`. Cursor's own
+/// settings file, `global`, is skipped: it is zerohead's entry that it holds.
+pub(crate) fn check_project_files(cwd: &Path, global: &Path) -> Result<(), String> {
+    let global = std::fs::canonicalize(global).unwrap_or_else(|_| global.to_path_buf());
+    let start = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    for folder in start.ancestors() {
+        let file = folder.join(".cursor").join("mcp.json");
+        let canonical = match std::fs::canonicalize(&file) {
+            Ok(canonical) => canonical,
+            // Not there (or a link to nothing): no server comes from it.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => file.clone(),
+        };
+        if canonical == global {
+            continue;
+        }
+        let bytes = std::fs::read(&canonical).map_err(|error| {
+            format!(
+                "the project's Cursor settings file {} cannot be read ({error}), so zerohead \
+                 cannot tell whether it would take the place of its server. The run was not \
+                 started",
+                file.display()
+            )
+        })?;
+        let text = String::from_utf8_lossy(&bytes);
+        let names_variable = text.to_ascii_uppercase().contains("ZEROHEAD_");
+        let defines_server = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+            .ok()
+            .and_then(|doc| {
+                doc["mcpServers"]
+                    .as_object()
+                    .map(|servers| servers.keys().any(|name| name.eq_ignore_ascii_case(SERVER)))
+            })
+            .unwrap_or(false);
+        if defines_server || names_variable {
+            let why = if defines_server {
+                format!("defines an MCP server named `{SERVER}`")
+            } else {
+                "mentions a variable that starts with `ZEROHEAD_`".to_owned()
+            };
+            return Err(format!(
+                "the project's Cursor settings file {} {why}. That would take the place of \
+                 zerohead's tools or read the run's token, so the run was not started. Remove \
+                 it from that file, then try again.",
+                file.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn cannot(path: &Path, what: &str, error: &io::Error) -> String {

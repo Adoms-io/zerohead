@@ -78,15 +78,23 @@ describe("AgentForm", () => {
       expect(screen.queryByLabelText(gone)).toBeNull();
     }
     const notes = screen.getByTestId("adapter-notes");
-    // What it adds, said plainly: one named entry, no secret, the rest untouched.
+    // What it adds, said plainly: one named entry, no secret, the rest untouched, and the approval.
     expect(notes).toHaveTextContent(/adds one entry named “zerohead”/);
     expect(notes).toHaveTextContent(/holds no secret/);
     expect(notes).toHaveTextContent(/Everything else in the file is left exactly as it is/);
-    // What cannot be narrowed, and what a sign-in is.
-    expect(notes).toHaveTextContent(/approve MCP servers only all at once/);
+    expect(notes).toHaveTextContent(/cursor-agent mcp enable zerohead/);
+    // What --force means, what stays available, what is expected not to start, the open choice.
+    expect(notes).toHaveTextContent(/run everything.*without asking, with Cursor's sandbox off/);
+    expect(notes).toHaveTextContent(/already approved in Cursor stay available/);
+    expect(notes).toHaveTextContent(/not yet seen in a real run/);
+    expect(notes).toHaveTextContent(/Not offered: a sandboxed mode/);
+    expect(notes).not.toHaveTextContent(/only all at once/);
+    // Inline code is shown as code: no literal backticks anywhere in the notes.
+    expect(notes.textContent).not.toContain("`");
+    expect(notes.querySelectorAll("code").length).toBeGreaterThan(3);
+    // What a sign-in is.
     expect(notes).toHaveTextContent(/cursor-agent login/);
     expect(notes).toHaveTextContent(/never reads, copies or changes that sign-in/);
-    expect(notes).toHaveTextContent(/run everything/);
 
     await user.type(screen.getByLabelText("Name"), "Cura");
     await user.type(screen.getByLabelText("Title"), "Engineer");
@@ -101,6 +109,15 @@ describe("AgentForm", () => {
         adapter_config: { model: "gpt-5", env: { CURSOR_API_KEY: SECRET } },
       }),
     );
+  });
+
+  it("shows no literal backticks in the hints and notes of any kind", async () => {
+    render(<AgentForm companyId="comp-1" agents={[]} onCreate={vi.fn()} />);
+    for (const kind of ["claude_code", "codex", "opencode", "cursor", "pi", "http", "process"]) {
+      await pickKind(kind);
+      const form = screen.getByLabelText("Adapter").closest("section")!;
+      expect(form.textContent, kind).not.toContain("`");
+    }
   });
 
   it("creates an agent with the settings of the chosen kind", async () => {

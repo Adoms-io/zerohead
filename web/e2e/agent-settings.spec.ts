@@ -157,7 +157,9 @@ for (const vp of VIEWPORTS) {
           const notes = dialog.getByTestId("adapter-notes");
           await expect(notes).toContainText("adds one entry named “zerohead”");
           await expect(notes).toContainText("holds no secret");
-          await expect(notes).toContainText("approve MCP servers only all at once");
+          await expect(notes).toContainText("cursor-agent mcp enable zerohead");
+          await expect(notes).toContainText("Not yet run with the real Cursor tool");
+          expect(await notes.textContent()).not.toContain("`");
           await expect(dialog.getByLabel("Command", { exact: true })).toHaveAttribute("placeholder", "cursor-agent");
         }
         if (kind === "pi") {

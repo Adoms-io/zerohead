@@ -100,9 +100,14 @@ screens), and Connect's service, client and device library, wired into the serve
 - **Agents:** Claude Code, Codex, OpenCode, Cursor (`cursor-agent`), Pi (CLIs), HTTP and process
   adapters. Cursor is driven through its own command-line agent, which the owner installs and
   signs in to; nothing of Cursor's is shipped, and there is no SDK sidecar. Its adapter adds one
-  static `zerohead` entry (no secret) to the owner's `~/.cursor/mcp.json` and nothing else outside
-  its own run (`plan/05` §5, `crates/runner/ADAPTER-NOTES.md`). Any test that starts it with an MCP
-  endpoint must give the run a temporary `HOME` and `USERPROFILE`, or it writes to the real one.
+  static `zerohead` entry (no secret) to the owner's `~/.cursor/mcp.json` and approves only that
+  server before each run with `cursor-agent mcp enable zerohead` (never `--approve-mcps`); it
+  refuses a run when a project's `.cursor/mcp.json` (the run's folder or above) defines a
+  `zerohead` server or mentions `ZEROHEAD_` (`plan/05` §5, `crates/runner/ADAPTER-NOTES.md`). The
+  runner's `test-guard` feature (on only when tests are built) refuses the real home's `.cursor`
+  unless `ZEROHEAD_REAL_AGENTS=1`; a test that starts it with an endpoint still gives the run a
+  temporary `HOME` and `USERPROFILE`. A CLI result line with no usage reports no usage, so the
+  engine charges its estimate (never a made-up zero).
 - **Connectors:** a generic MCP gateway (Streamable HTTP, static credentials sealed in the company database under `<data dir>/connector.key`) with GitHub, Slack and Google Workspace as presets. Slack and Google wait on OAuth sign-in, which does not exist yet. Agents see a connector's tools as `x_<slug>_<tool>`, only where the owner granted them; a tool can need the owner's approval per call (`external_action` approvals, one call each; the agent runs an approved call by its ID with the tool `approval_run`, since every run starts a fresh session).
 - **API types:** Rust types are the source of truth; the web app's TypeScript
   types are generated from them with ts-rs.

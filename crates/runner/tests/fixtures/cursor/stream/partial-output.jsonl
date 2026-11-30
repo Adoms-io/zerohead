@@ -1,6 +1,0 @@
-{"type":"system","subtype":"init","apiKeySource":"login","cwd":"/work/project","session_id":"s-partial","model":"Auto","permissionMode":"default"}
-{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hel"}]},"session_id":"s-partial","timestamp_ms":1700000000001}
-{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"lo"}]},"session_id":"s-partial","timestamp_ms":1700000000002}
-{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hello"}]},"session_id":"s-partial","timestamp_ms":1700000000003,"model_call_id":"mc-1"}
-{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Hello"}]},"session_id":"s-partial"}
-{"type":"result","subtype":"success","duration_ms":5,"duration_api_ms":5,"is_error":false,"result":"Hello","session_id":"s-partial"}

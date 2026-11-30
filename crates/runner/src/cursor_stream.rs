@@ -26,7 +26,9 @@ const SIGN_IN_WORDS: &[&str] = &[
     "unauthenticated",
     "login required",
     "agent login",
-    "api key",
+    "invalid api key",
+    "missing api key",
+    "no api key",
 ];
 
 #[derive(Debug, Default)]
@@ -77,10 +79,8 @@ impl Parser {
         let Some(parts) = message["message"]["content"].as_array() else {
             return false;
         };
-        // With partial output on, a line that carries `model_call_id` repeats text already sent.
-        if message.get("model_call_id").is_some() {
-            return true;
-        }
+        // Partial output (`--stream-partial-output`) is never asked for, so every `assistant`
+        // line is a whole message and none is a duplicate.
         let said: String = parts
             .iter()
             .filter(|part| part["type"].as_str().is_none_or(|kind| kind == "text"))
@@ -129,18 +129,23 @@ impl Parser {
 
     fn result(&mut self, message: &Value, events: &mut Vec<RunEvent>) -> bool {
         let usage = &message["usage"];
-        let count = |names: [&str; 2]| {
-            names
-                .iter()
-                .find_map(|name| usage[*name].as_u64())
-                .unwrap_or(0)
-        };
-        // The CLI reports no price. Tokens only where it says them: unpriced is `None`, never $0.
-        events.push(RunEvent::Usage {
-            input_tokens: count(["inputTokens", "input_tokens"]),
-            output_tokens: count(["outputTokens", "output_tokens"]),
-            cost_e7: None,
-        });
+        // The documented `result` line carries no usage. With no usage object nothing is
+        // reported, so the engine charges its estimate (`plan/05` section 7): a made-up zero
+        // report would count every run as $0 against a budget. A usage object, if it ever
+        // comes, is tokens only: the CLI reports no price, so the cost stays unknown.
+        if usage.is_object() {
+            let count = |names: [&str; 2]| {
+                names
+                    .iter()
+                    .find_map(|name| usage[*name].as_u64())
+                    .unwrap_or(0)
+            };
+            events.push(RunEvent::Usage {
+                input_tokens: count(["inputTokens", "input_tokens"]),
+                output_tokens: count(["outputTokens", "output_tokens"]),
+                cost_e7: None,
+            });
+        }
         let said = message["result"].as_str().filter(|text| !text.is_empty());
         let failed = message["is_error"].as_bool() == Some(true)
             || message["subtype"]
@@ -317,7 +322,7 @@ mod tests {
         assert_eq!(
             kinds,
             [
-                "session", "text", "call", "result", "text", "call", "result", "text", "usage"
+                "session", "text", "call", "result", "text", "call", "result", "text"
             ]
         );
         assert_eq!(
@@ -332,13 +337,11 @@ mod tests {
         };
         assert_eq!((name.as_str(), *ok), ("read", true));
         assert!(summary.starts_with("# Project"), "{summary}");
-        assert_eq!(
-            events[8],
-            RunEvent::Usage {
-                input_tokens: 0,
-                output_tokens: 0,
-                cost_e7: None
-            }
+        // The documented `result` has no usage: none is reported, so the engine estimates.
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RunEvent::Usage { .. }))
         );
         assert!(parser.zero_exit_succeeds());
         assert!(parser.failure_message().is_none());
@@ -367,19 +370,6 @@ mod tests {
             event,
             RunEvent::ToolCall { name, summary } if name == "lookup" && summary == "{\"q\":1}"
         )));
-    }
-
-    #[test]
-    fn partial_output_duplicates_are_skipped() {
-        let (_, events) = run(&read("partial-output.jsonl"));
-        let said: Vec<&str> = events
-            .iter()
-            .filter_map(|event| match event {
-                RunEvent::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(said, ["Hel", "lo", "Hello"]);
     }
 
     #[test]
@@ -420,9 +410,10 @@ mod tests {
             parser.result_text().is_none() || parser.result_text().as_deref() == Some("Starting")
         );
         assert!(
-            events
+            !events
                 .iter()
-                .any(|event| matches!(event, RunEvent::Usage { .. }))
+                .any(|event| matches!(event, RunEvent::Usage { .. })),
+            "no usage object, no usage report"
         );
     }
 
@@ -452,6 +443,36 @@ mod tests {
         assert_eq!(
             parser.explain("exited with code 1: boom".into()),
             "exited with code 1: boom"
+        );
+        // A key that is named in some other failure is not a sign-in problem.
+        for other in [
+            "exited with code 1: rate limit reached for your OpenAI API key",
+            "the API key budget of the provider is used up",
+        ] {
+            assert_eq!(parser.explain(other.into()), other);
+        }
+        let bad = parser.explain("Invalid API key".into());
+        assert!(bad.contains("cursor-agent login"), "{bad}");
+    }
+
+    #[test]
+    fn a_result_with_no_usage_object_reports_no_usage() {
+        let mut parser = Parser::default();
+        for line in [
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"ok"}"#,
+            r#"{"type":"result","subtype":"success","usage":null}"#,
+            r#"{"type":"result","subtype":"error","is_error":true,"result":"bad"}"#,
+        ] {
+            assert_eq!(parser.line(line), Vec::<RunEvent>::new(), "{line}");
+        }
+        // An empty object is still a usage report: tokens unknown (0), price unknown.
+        assert_eq!(
+            parser.line(r#"{"type":"result","subtype":"success","usage":{}}"#),
+            [RunEvent::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_e7: None
+            }]
         );
     }
 

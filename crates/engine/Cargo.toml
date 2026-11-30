@@ -22,6 +22,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 zerohead-fake-agent.workspace = true
+zerohead-runner = { workspace = true, features = ["test-guard"] }
 async-trait.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true

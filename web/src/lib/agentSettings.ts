@@ -181,9 +181,11 @@ export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
     list: ENV_LIST,
     notes: [
       "Cursor signs in on this computer: run `cursor-agent login` once, as the same user that runs zerohead, or put CURSOR_API_KEY in the environment list above. zerohead never reads, copies or changes that sign-in.",
-      "To give each run zerohead's tools, zerohead adds one entry named “zerohead” to Cursor's own settings file, `.cursor/mcp.json` in your home folder. The entry holds no secret: it only names two environment variables that each run sets for itself. Everything else in the file is left exactly as it is, and the entry is added once. Cursor's own app will list it as a server that is not connected.",
-      "Cursor can approve MCP servers only all at once, so each run approves every MCP server in your Cursor settings and in the project's `.cursor/mcp.json`, not only zerohead's. Remove the ones you do not want an agent to use.",
-      "The agent runs with Cursor's “run everything” option, so nothing waits for an answer: it can edit files and run commands without asking, and Cursor's sandbox is off in that mode.",
+      "To give each run zerohead's tools, zerohead adds one entry named “zerohead” to Cursor's own settings file, `.cursor/mcp.json` in your home folder. The entry holds no secret: it only names two environment variables that each run sets for itself. Everything else in the file is left exactly as it is, and the entry is added once. Cursor's own app will list it as a server that is not connected. Before each run zerohead also asks Cursor to approve that one server (`cursor-agent mcp enable zerohead`), which Cursor records in its own folder.",
+      "The agent runs with Cursor's “run everything” option (`--force`): it can edit files and run commands and tools without asking, with Cursor's sandbox off, just as Claude Code agents here run without permission prompts.",
+      "MCP servers you have already approved in Cursor stay available to the agent. Servers nobody approved, including a project's own, are expected not to start (from Cursor's documentation; not yet seen in a real run). A run is refused when a `.cursor/mcp.json` in the project folder or above it defines a server named zerohead or mentions a `ZEROHEAD_` variable.",
+      "Not offered: a sandboxed mode. It would need a second entry in your Cursor settings (an allow rule for zerohead's tools in `.cursor/cli-config.json`) and would reject commands the sandbox cannot run. It is your choice to add later.",
+      "Not yet run with the real Cursor tool: the first real run may need adjusting.",
     ],
   },
   pi: {

@@ -261,15 +261,14 @@ fn prepare_in(
             ));
         }
     }
-    // The model is passed to the program as a separate argument: one that starts with `-`
-    // would be read as a flag.
+    // The runner's own check, so a name it would refuse at every run cannot be saved.
     if kind == AdapterKind::Cursor
-        && out
+        && let Some(problem) = out
             .get("model")
             .and_then(Value::as_str)
-            .is_some_and(|model| model.starts_with('-'))
+            .and_then(zerohead_runner::cursor_model_problem)
     {
-        return Err("adapter_config.model: must be a model name, not starting with `-`".to_owned());
+        return Err(format!("adapter_config.model: {problem}"));
     }
     if kind == AdapterKind::Pi && out.contains_key("provider") && !out.contains_key("model") {
         return Err("adapter_config.provider: needs `model` as well for a pi agent".to_owned());
@@ -1055,6 +1054,8 @@ mod tests {
             (json!({"force": true}), "force"),
             (json!({"secrets": ["abcdefghij"]}), "secrets"),
             (json!({"model": "--force"}), "model"),
+            (json!({"model": "a\nb"}), "model"),
+            (json!({"model": "a\u{7}b"}), "model"),
             (json!({"model": ""}), "model"),
             (json!({"model": 5}), "model"),
             (json!({"headers": {"A": "b"}}), "headers"),

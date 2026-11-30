@@ -4132,6 +4132,7 @@ dependencies = [
  "which",
  "zerohead-core",
  "zerohead-fake-agent",
+ "zerohead-runner",
 ]
 
 [[package]]

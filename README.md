@@ -23,6 +23,7 @@ Agents work as employees in an org tree. Each one has a role, a manager and inst
 | Claude Code | its command-line tool, with your sign-in | One real run |
 | Codex | its command-line tool, with your sign-in | Not yet |
 | OpenCode | its command-line tool | Not yet |
+| Cursor | its command-line tool, with your sign-in | Not yet |
 | Pi | its command-line tool, with API keys | Not yet |
 | Any script or program | started as a process; the prompt arrives on its input | Test agent only |
 | Any HTTP service | called at an address you give | Test server only |
