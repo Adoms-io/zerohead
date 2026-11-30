@@ -24,6 +24,13 @@ sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 tempfile.workspace = true
 which = "8"
 
+[features]
+# Switched on only when tests are built (the dev-dependencies below, resolver 3): the Cursor
+# adapter then refuses to touch the real home folder's `.cursor` unless ZEROHEAD_REAL_AGENTS=1.
+test-guard = []
+
 [dev-dependencies]
+# The runner's own integration tests get the guard through this.
+zerohead-runner = { path = ".", features = ["test-guard"] }
 axum.workspace = true
 zerohead-fake-agent.workspace = true

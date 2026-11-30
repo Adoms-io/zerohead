@@ -40,7 +40,7 @@ url.workspace = true
 zerohead-link = { workspace = true, features = ["test-support"] }
 tracing-subscriber.workspace = true
 zerohead-fake-agent.workspace = true
-zerohead-runner.workspace = true
+zerohead-runner = { workspace = true, features = ["test-guard"] }
 async-trait.workspace = true
 futures-util.workspace = true
 http-body.workspace = true

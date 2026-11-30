@@ -55,6 +55,11 @@ impl Parser {
     fn turn_completed(&mut self, message: &Value) -> Vec<RunEvent> {
         self.saw_turn_completed = true;
         let usage = &message["usage"];
+        // No usage object, no usage report: a made-up zero report would stop the engine charging
+        // its estimate for a run that reported nothing.
+        if !usage.is_object() {
+            return Vec::new();
+        }
         vec![RunEvent::Usage {
             input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
             output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
@@ -213,10 +218,16 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_without_usage_still_reports_usage() {
-        let events = Parser::default().line(r#"{"type":"turn.completed"}"#);
+    fn a_turn_without_usage_reports_no_usage() {
+        let mut parser = Parser::default();
         assert_eq!(
-            events,
+            parser.line(r#"{"type":"turn.completed"}"#),
+            Vec::<RunEvent>::new()
+        );
+        assert!(parser.zero_exit_succeeds(), "the turn still ended normally");
+        // Usage with no price stays unpriced.
+        assert_eq!(
+            parser.line(r#"{"type":"turn.completed","usage":{}}"#),
             vec![RunEvent::Usage {
                 input_tokens: 0,
                 output_tokens: 0,

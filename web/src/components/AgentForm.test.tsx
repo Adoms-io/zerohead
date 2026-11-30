@@ -2,6 +2,7 @@ import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { Agent } from "../api/types";
+import { withoutAdapter } from "../test/noAdapter";
 import { AgentForm } from "./AgentForm";
 
 const BOSS: Agent = {
@@ -61,7 +62,62 @@ describe("AgentForm", () => {
     const options = Array.from(
       screen.getByLabelText("Adapter").querySelectorAll("option"),
     ).map((option) => option.value);
-    expect(options).toEqual(["claude_code", "codex", "opencode", "pi", "http", "process"]);
+    expect(options).toEqual(["claude_code", "codex", "opencode", "cursor", "pi", "http", "process"]);
+  });
+
+  it("offers Cursor with its settings, what it adds to the owner's Cursor settings, and no free-form arguments", async () => {
+    const user = userEvent.setup();
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    render(<AgentForm companyId="comp-1" agents={[]} onCreate={onCreate} />);
+    await pickKind("cursor");
+    expect(screen.getByText(/Runs Cursor's command-line agent/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Command")).toHaveAttribute("placeholder", "cursor-agent");
+    expect(screen.getByLabelText("Model")).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Environment" })).toBeInTheDocument();
+    for (const gone of ["Permission mode", "Sandbox", "Address", "Maximum turns"]) {
+      expect(screen.queryByLabelText(gone)).toBeNull();
+    }
+    const notes = screen.getByTestId("adapter-notes");
+    // What it adds, said plainly: one named entry, no secret, the rest untouched, and the approval.
+    expect(notes).toHaveTextContent(/adds one entry named “zerohead”/);
+    expect(notes).toHaveTextContent(/holds no secret/);
+    expect(notes).toHaveTextContent(/Everything else in the file is left exactly as it is/);
+    expect(notes).toHaveTextContent(/cursor-agent mcp enable zerohead/);
+    // What --force means, what stays available, what is expected not to start, the open choice.
+    expect(notes).toHaveTextContent(/run everything.*without asking, with Cursor's sandbox off/);
+    expect(notes).toHaveTextContent(/already approved in Cursor stay available/);
+    expect(notes).toHaveTextContent(/not yet seen in a real run/);
+    expect(notes).toHaveTextContent(/Not offered: a sandboxed mode/);
+    expect(notes).not.toHaveTextContent(/only all at once/);
+    // Inline code is shown as code: no literal backticks anywhere in the notes.
+    expect(notes.textContent).not.toContain("`");
+    expect(notes.querySelectorAll("code").length).toBeGreaterThan(3);
+    // What a sign-in is.
+    expect(notes).toHaveTextContent(/cursor-agent login/);
+    expect(notes).toHaveTextContent(/never reads, copies or changes that sign-in/);
+
+    await user.type(screen.getByLabelText("Name"), "Cura");
+    await user.type(screen.getByLabelText("Title"), "Engineer");
+    await user.type(screen.getByLabelText("Model"), "gpt-5");
+    await user.click(screen.getByRole("button", { name: "Add variable" }));
+    await user.type(screen.getByLabelText("Variable name 1"), "CURSOR_API_KEY");
+    await user.type(screen.getByLabelText("Value 1"), SECRET);
+    await user.click(screen.getByRole("button", { name: "Create agent" }));
+    expect(onCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        adapter: "cursor",
+        adapter_config: { model: "gpt-5", env: { CURSOR_API_KEY: SECRET } },
+      }),
+    );
+  });
+
+  it("shows no literal backticks in the hints and notes of any kind", async () => {
+    render(<AgentForm companyId="comp-1" agents={[]} onCreate={vi.fn()} />);
+    for (const kind of ["claude_code", "codex", "opencode", "cursor", "pi", "http", "process"]) {
+      await pickKind(kind);
+      const form = screen.getByLabelText("Adapter").closest("section")!;
+      expect(form.textContent, kind).not.toContain("`");
+    }
   });
 
   it("creates an agent with the settings of the chosen kind", async () => {
@@ -312,37 +368,65 @@ describe("AgentForm", () => {
     expect(screen.getByText("TOKEN")).toBeInTheDocument();
   });
 
-  it("shows an agent of a kind with no adapter as it is and leaves its settings alone", async () => {
-    const user = userEvent.setup();
-    const onUpdate = vi.fn().mockResolvedValue(undefined);
-    const old: Agent = { ...WORKER, adapter: "cursor", adapter_config: { command: "cursor-agent" } };
-    render(<AgentForm companyId="comp-1" agents={[]} agent={old} onUpdate={onUpdate} />);
-    expect(screen.getByLabelText("Adapter")).toHaveValue("cursor");
-    expect(screen.getByText("Cursor (not available yet)")).toBeInTheDocument();
-    expect(screen.getByText(/Cursor is not available yet, so this agent cannot run/)).toBeInTheDocument();
-    expect(screen.queryByLabelText("Command")).toBeNull();
+  describe("a kind that has no adapter yet", () => {
+    // Every kind has an adapter today: Cursor stands in for the next one.
+    withoutAdapter("cursor");
 
-    await user.clear(screen.getByLabelText("Title"));
-    await user.type(screen.getByLabelText("Title"), "Lead");
-    await user.click(screen.getByRole("button", { name: "Save changes" }));
-    const sent = onUpdate.mock.calls[0]![0];
-    expect(sent.title).toBe("Lead");
-    expect("adapter" in sent).toBe(false);
-    expect("adapter_config" in sent).toBe(false);
+    it("is not offered, and an agent saved with it is shown as it is", () => {
+      const old: Agent = { ...WORKER, adapter: "cursor", adapter_config: { command: "cursor-agent" } };
+      render(<AgentForm companyId="comp-1" agents={[]} agent={old} onUpdate={vi.fn()} />);
+      const options = Array.from(
+        screen.getByLabelText("Adapter").querySelectorAll("option:not([disabled])"),
+      ).map((option) => (option as HTMLOptionElement).value);
+      expect(options).toEqual(["claude_code", "codex", "opencode", "pi", "http", "process"]);
+    });
 
-    // It can still be moved to a kind that exists.
-    await pickKind("codex");
-    await user.click(
-      within(await screen.findByRole("dialog", { name: "Change the adapter?" })).getByRole(
-        "button",
-        { name: "Change adapter" },
-      ),
-    );
-    await user.click(screen.getByRole("button", { name: "Save changes" }));
-    expect(onUpdate.mock.calls[1]![0]).toEqual(
-      expect.objectContaining({ adapter: "codex", adapter_config: {} }),
-    );
+    it("shows an agent of a kind with no adapter as it is and leaves its settings alone", async () => {
+      const user = userEvent.setup();
+      const onUpdate = vi.fn().mockResolvedValue(undefined);
+      const old: Agent = { ...WORKER, adapter: "cursor", adapter_config: { command: "cursor-agent" } };
+      render(<AgentForm companyId="comp-1" agents={[]} agent={old} onUpdate={onUpdate} />);
+      expect(screen.getByLabelText("Adapter")).toHaveValue("cursor");
+      expect(screen.getByText("Cursor (not available yet)")).toBeInTheDocument();
+      expect(screen.getByText(/Cursor is not available yet, so this agent cannot run/)).toBeInTheDocument();
+      expect(screen.queryByLabelText("Command")).toBeNull();
+
+      await user.clear(screen.getByLabelText("Title"));
+      await user.type(screen.getByLabelText("Title"), "Lead");
+      await user.click(screen.getByRole("button", { name: "Save changes" }));
+      const sent = onUpdate.mock.calls[0]![0];
+      expect(sent.title).toBe("Lead");
+      expect("adapter" in sent).toBe(false);
+      expect("adapter_config" in sent).toBe(false);
+
+      // It can still be moved to a kind that exists.
+      await pickKind("codex");
+      await user.click(
+        within(await screen.findByRole("dialog", { name: "Change the adapter?" })).getByRole(
+          "button",
+          { name: "Change adapter" },
+        ),
+      );
+      await user.click(screen.getByRole("button", { name: "Save changes" }));
+      expect(onUpdate.mock.calls[1]![0]).toEqual(
+        expect.objectContaining({ adapter: "codex", adapter_config: {} }),
+      );
+    });
+
+    it("shows the saved command and model of an agent whose kind has no adapter, read-only", () => {
+      const old: Agent = {
+        ...WORKER,
+        adapter: "cursor",
+        adapter_config: { command: "cursor-agent", model: "some-model" },
+      };
+      render(<AgentForm companyId="comp-1" agents={[]} agent={old} onUpdate={vi.fn()} />);
+      const saved = screen.getByTestId("unavailable-settings");
+      expect(saved).toHaveTextContent("cursor-agent");
+      expect(saved).toHaveTextContent("some-model");
+      expect(within(saved).queryAllByRole("textbox")).toHaveLength(0);
+    });
   });
+
 
   it("prevents selecting self or descendants as manager, and a save that leaves the settings alone does not send them", async () => {
     const user = userEvent.setup();
@@ -486,18 +570,6 @@ describe("AgentForm", () => {
     void user;
   });
 
-  it("shows the saved command and model of an agent whose kind has no adapter, read-only", () => {
-    const old: Agent = {
-      ...WORKER,
-      adapter: "cursor",
-      adapter_config: { command: "cursor-agent", model: "some-model" },
-    };
-    render(<AgentForm companyId="comp-1" agents={[]} agent={old} onUpdate={vi.fn()} />);
-    const saved = screen.getByTestId("unavailable-settings");
-    expect(saved).toHaveTextContent("cursor-agent");
-    expect(saved).toHaveTextContent("some-model");
-    expect(within(saved).queryAllByRole("textbox")).toHaveLength(0);
-  });
 
   it("rows named like parts of an object are ordinary rows, and two headers that differ only by case are refused", async () => {
     const user = userEvent.setup();

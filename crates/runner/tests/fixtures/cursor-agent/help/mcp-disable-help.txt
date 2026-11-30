@@ -1,0 +1,6 @@
+Usage: agent mcp disable [options] <identifier>
+
+Disable an MCP server (it will not be loaded or prompted for approval)
+
+Options:
+  -h, --help  Display help for command

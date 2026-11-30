@@ -9,10 +9,11 @@ use serde_json::{Value, json};
 use zerohead_runner::{AdapterKind, McpEndpoint, RunEvent, RunSpec, adapter};
 
 const CHILD: &str = "ZEROHEAD_NO_PROXY_TEST_CHILD";
-const ADAPTERS: [AdapterKind; 5] = [
+const ADAPTERS: [AdapterKind; 6] = [
     AdapterKind::ClaudeCode,
     AdapterKind::Codex,
     AdapterKind::Opencode,
+    AdapterKind::Cursor,
     AdapterKind::Pi,
     AdapterKind::Process,
 ];
@@ -79,9 +80,13 @@ async fn run_and_report(kind: AdapterKind, owner_env: Value) -> Value {
     let report =
         std::env::temp_dir().join(format!("zerohead-noproxy-{}-{kind:?}", std::process::id()));
     let _ = std::fs::remove_file(&report);
+    // The Cursor adapter adds its entry to the settings under the home folder: never the real one.
+    let home = tempfile::tempdir().unwrap();
     let mut env = json!({
         "ZEROHEAD_FAKE_SCENARIO": "text_only",
         "ZEROHEAD_FAKE_REPORT": report,
+        "HOME": home.path(),
+        "USERPROFILE": home.path(),
     });
     for (name, value) in owner_env.as_object().unwrap() {
         env[name] = value.clone();

@@ -6,6 +6,9 @@ mod claude_code;
 pub mod claude_stream;
 mod codex;
 mod codex_stream;
+mod cursor;
+mod cursor_config;
+pub mod cursor_stream;
 pub mod http;
 mod mcp_file;
 mod opencode;
@@ -27,6 +30,8 @@ use tokio_util::sync::CancellationToken;
 
 pub use claude_code::ClaudeCode;
 pub use codex::Codex;
+pub use cursor::{Cursor, model_problem as cursor_model_problem};
+pub use cursor_config::TEST_GUARD;
 pub use http::Http;
 pub use opencode::Opencode;
 pub use pi::Pi;
@@ -66,6 +71,10 @@ pub enum RunnerError {
     Unsupported(AdapterKind),
     #[error("invalid adapter config: {0}")]
     InvalidConfig(String),
+    /// The run was not started, for a reason the message says in full (what the adapter found in
+    /// the owner's settings or in the project, or what the program said).
+    #[error("{0}")]
+    Refused(String),
     /// The adapter cannot pass this prompt to its program safely.
     #[error("the prompt cannot be sent: {0}")]
     InvalidPrompt(String),
@@ -116,17 +125,24 @@ impl CancelHandle {
     }
 }
 
-/// The adapter for a kind of agent, or `Unsupported` for the kinds that are not built yet.
+/// The adapter for a kind of agent, or `Unsupported` for a kind that exists before its adapter.
 pub fn adapter(kind: AdapterKind) -> Result<Arc<dyn AgentAdapter>, RunnerError> {
-    match kind {
-        AdapterKind::ClaudeCode => Ok(Arc::new(ClaudeCode)),
-        AdapterKind::Codex => Ok(Arc::new(Codex)),
-        AdapterKind::Opencode => Ok(Arc::new(Opencode)),
-        AdapterKind::Pi => Ok(Arc::new(Pi)),
-        AdapterKind::Http => Ok(Arc::new(Http)),
-        AdapterKind::Process => Ok(Arc::new(Process)),
-        other => Err(RunnerError::Unsupported(other)),
-    }
+    built(kind).ok_or(RunnerError::Unsupported(kind))
+}
+
+/// `None` for a kind that has no adapter yet. Every kind is listed, so a new `AdapterKind` does
+/// not compile until it is decided here, and the refusal of a kind with no adapter (here, in
+/// the engine and in the app) is what keeps it from being saved in the meantime.
+fn built(kind: AdapterKind) -> Option<Arc<dyn AgentAdapter>> {
+    Some(match kind {
+        AdapterKind::ClaudeCode => Arc::new(ClaudeCode),
+        AdapterKind::Codex => Arc::new(Codex),
+        AdapterKind::Opencode => Arc::new(Opencode),
+        AdapterKind::Cursor => Arc::new(Cursor),
+        AdapterKind::Pi => Arc::new(Pi),
+        AdapterKind::Http => Arc::new(Http),
+        AdapterKind::Process => Arc::new(Process),
+    })
 }
 
 #[cfg(test)]
@@ -134,21 +150,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn supported_and_unsupported_adapters() {
+    fn every_kind_has_an_adapter_of_its_own_kind() {
         for kind in [
             AdapterKind::ClaudeCode,
             AdapterKind::Codex,
             AdapterKind::Opencode,
+            AdapterKind::Cursor,
             AdapterKind::Pi,
             AdapterKind::Http,
             AdapterKind::Process,
         ] {
             assert_eq!(adapter(kind).unwrap().kind(), kind);
         }
-        let error = adapter(AdapterKind::Cursor)
-            .err()
-            .expect("unsupported")
-            .to_string();
+    }
+
+    #[test]
+    fn a_kind_with_no_adapter_is_refused_by_name() {
+        // No kind lacks an adapter today; this is the error the next one gets.
+        let error = RunnerError::Unsupported(AdapterKind::Cursor).to_string();
         assert!(error.contains("not supported yet"), "{error}");
         assert!(error.contains("cursor"), "{error}");
     }

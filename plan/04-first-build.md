@@ -12,7 +12,7 @@ The core (companies, agents in a strict org tree, tasks and heartbeats), plus:
 | Company memory | The memory MVP: Markdown in git, agent writes with a change feed and undo, summaries plus tools (below) |
 | Budgets and approvals | Dollar budgets and subscription usage windows with hard stops, plus approval gates for risky actions |
 | Phone access | zerohead Connect: accounts, the relay and the hosted app (`plan/03`) |
-| Agents | Claude Code, Codex, OpenCode, Cursor (through its SDK), Pi (through its SDK), and HTTP/script agents |
+| Agents | Claude Code, Codex, OpenCode, Cursor (through its command-line agent), Pi, and HTTP/script agents |
 | Connectors | GitHub, a generic MCP gateway, Slack, Google Workspace |
 
 ## Build order (Proposed)
@@ -60,7 +60,7 @@ Each milestone ends with something usable. CI runs on Windows, macOS and Linux f
 
 Tracked separately, because users pay for agents in two ways:
 
-- **API keys**, including the Cursor SDK's token-based pricing: dollar budgets with hard caps, start reservations and warnings, as in `plan/01` Phase 1. Unknown prices count as unpriced, never as $0.
+- **API keys**, including token-based pricing: dollar budgets with hard caps, start reservations and warnings, as in `plan/01` Phase 1. Unknown prices count as unpriced, never as $0.
 - **Subscriptions** used through the CLIs, such as Claude Max or ChatGPT Pro: usage-window limits like "5h window, 78% used", which pause or queue work when a window runs out.
 
 ## Agents
@@ -70,13 +70,13 @@ Tracked separately, because users pay for agents in two ways:
 | Claude Code | Its CLI |
 | Codex | Its CLI |
 | OpenCode | Its CLI |
-| Cursor | The Cursor SDK (`@cursor/sdk`, TypeScript), which needs a Cursor API key |
+| Cursor | Its command-line agent, `cursor-agent` (`-p --output-format stream-json`), signed in on the computer or with `CURSOR_API_KEY` |
 | Pi | Pi's SDK (`@earendil-works/pi-coding-agent`, TypeScript), or its RPC mode (`pi --mode rpc`, JSON lines over stdin and stdout) |
 | HTTP / script | Any agent reachable over HTTP or run as a process |
 
-**SDK sidecar (Proposed):** the Rust runner can't load TypeScript SDKs directly, so the Cursor SDK runs in a small TypeScript sidecar that the runner starts and talks to over JSON lines. Ship the sidecar as a single executable (e.g. built with `bun build --compile`), so users don't need Node installed. Pi can use its RPC mode and skip the sidecar.
+**Cursor without the SDK:** the first plan was Cursor's TypeScript SDK in a sidecar. It is dropped: the SDK is proprietary and would have to be shipped. The owner installs and signs in to Cursor's own command-line agent, as for Claude Code and Codex, and nothing of Cursor's is shipped with zerohead. How the CLI is given zerohead's tools, and what that costs, is in `plan/05` §5 and `crates/runner/ADAPTER-NOTES.md`. Pi can use its RPC mode.
 
 ## Sources
 
-- Cursor SDK announcement: https://cursor.com/blog/typescript-sdk
+- Cursor's command-line agent, headless mode and output format: https://cursor.com/docs/cli/headless and https://cursor.com/docs/cli/reference/output-format
 - Pi SDK docs, which point to RPC mode for non-Node integrations: https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/sdk.md

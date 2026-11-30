@@ -1916,3 +1916,85 @@ async fn lowering_a_budget_below_spend_sends_incident_event_and_push_at_once() {
     assert_eq!(incidents["incidents"][0]["kind"], "stop");
     rig.server.stop().await;
 }
+
+/// A CLI whose last line reports no usage at all must not be counted as $0: the engine charges
+/// its estimate (the budget's reservation), as for a run that ended with no usage report.
+/// Claude Code and Codex used to be given a made-up zero report; Cursor never reports any.
+#[tokio::test]
+async fn a_run_whose_result_line_has_no_usage_is_charged_the_estimate() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    // Cursor's adapter adds an entry under the home folder: a temporary one.
+    let home = tempfile::tempdir().unwrap();
+    let company_id = client.ok("companies.create", json!({"name": "Acme"})).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    client
+        .ok("events.subscribe", json!({"company_id": company_id}))
+        .await;
+    client
+        .ok(
+            "budgets.set",
+            json!({"company_id": company_id, "scope": "company", "limit_e7": 1_000_000_000,
+                   "reservation_e7": 4_000_000}),
+        )
+        .await;
+    for adapter in ["claude_code", "codex", "cursor"] {
+        let mut config = fake_agent("no_usage");
+        config["env"]["HOME"] = json!(home.path());
+        config["env"]["USERPROFILE"] = json!(home.path());
+        let agent = client
+            .ok(
+                "agents.create",
+                json!({
+                    "company_id": company_id,
+                    "name": adapter,
+                    "title": "Engineer",
+                    "adapter": adapter,
+                    "adapter_config": config,
+                }),
+            )
+            .await["agent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        client
+            .ok(
+                "tasks.create",
+                json!({"company_id": company_id, "title": format!("Run {adapter}"),
+                       "assignee_agent_id": agent}),
+            )
+            .await;
+        let run = wait_finished(&mut client, &agent).await;
+        assert_eq!(run["status"], "succeeded", "{adapter}: {run}");
+        let runs = client
+            .ok(
+                "runs.list",
+                json!({"company_id": company_id, "agent_id": agent}),
+            )
+            .await;
+        let run = runs["runs"][0].clone();
+        assert_eq!(run["cost_e7"], Value::Null, "{adapter}: {run}");
+        assert_eq!(
+            run["estimated_cost_e7"], 4_000_000,
+            "{adapter}: charged the estimate: {run}"
+        );
+        let summary = client
+            .ok(
+                "costs.summary",
+                json!({"company_id": company_id, "group_by": "agent"}),
+            )
+            .await;
+        let row = summary["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["key"] == agent || row["agent_id"] == agent)
+            .cloned()
+            .unwrap_or_else(|| panic!("{adapter}: no row in {summary}"));
+        assert_eq!(row["estimated_cost_e7"], 4_000_000, "{adapter}: {row}");
+        assert_eq!(row["cost_e7"], 0, "{adapter}: {row}");
+    }
+    server.stop().await;
+}

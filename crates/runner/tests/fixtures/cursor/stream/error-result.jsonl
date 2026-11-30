@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init","apiKeySource":"login","cwd":"/work/project","session_id":"s-err","model":"Auto","permissionMode":"default"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Starting"}]},"session_id":"s-err"}
+{"type":"result","subtype":"error","duration_ms":3,"duration_api_ms":3,"is_error":true,"result":"The model is overloaded","session_id":"s-err"}

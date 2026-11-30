@@ -16,13 +16,14 @@ import {
 } from "./helpers";
 
 // The settings of each kind of agent in a real browser, against the real server and the fake
-// agent: a `process` agent with an environment value and an `http` agent with a header, both
-// run to success, and afterwards no secret anywhere the browser has been: not in the page, not
+// agent: a `process` agent with an environment value, a `cursor` agent (the Cursor adapter, which
+// runs the fake agent) with an API key and an `http` agent with a header, all run to success, and afterwards no secret anywhere the browser has been: not in the page, not
 // in a field, not in storage, and not in any message the server sent.
 
 const ENV_SECRET = "e2e-env-secret-value-8842";
 const HEADER_SECRET = "Bearer e2e-header-secret-7731";
 const ENV_REPLACEMENT = "e2e-replaced-env-value-5519";
+const CURSOR_SECRET = "e2e-cursor-api-key-3306";
 
 
 /** A small agent on loopback: records what it was sent and answers like an HTTP agent. */
@@ -141,12 +142,21 @@ for (const vp of VIEWPORTS) {
         .getByLabel("Adapter", { exact: true })
         .locator("option")
         .evaluateAll((options) => options.map((o) => (o as HTMLOptionElement).value));
-      expect(kinds).toEqual(["claude_code", "codex", "opencode", "pi", "http", "process"]);
+      expect(kinds).toEqual(["claude_code", "codex", "opencode", "cursor", "pi", "http", "process"]);
       for (const kind of kinds) {
         await dialog.getByLabel("Adapter", { exact: true }).selectOption(kind);
         await expect(dialog.getByRole("group", { name: kind === "http" ? "Headers" : "Environment" })).toBeVisible();
         if (kind === "claude_code") {
           await expect(dialog.getByLabel("Load my personal Claude Code settings")).not.toBeChecked();
+        }
+        if (kind === "cursor") {
+          const notes = dialog.getByTestId("adapter-notes");
+          await expect(notes).toContainText("adds one entry named “zerohead”");
+          await expect(notes).toContainText("holds no secret");
+          await expect(notes).toContainText("cursor-agent mcp enable zerohead");
+          await expect(notes).toContainText("Not yet run with the real Cursor tool");
+          expect(await notes.textContent()).not.toContain("`");
+          await expect(dialog.getByLabel("Command", { exact: true })).toHaveAttribute("placeholder", "cursor-agent");
         }
         if (kind === "pi") {
           await expect(dialog.getByTestId("adapter-notes")).toContainText("signs in only through API keys");
@@ -170,6 +180,24 @@ for (const vp of VIEWPORTS) {
       await dialog.getByRole("button", { name: "Create agent" }).click();
       await expect(dialog).toBeHidden();
       await expect(page.getByRole("main").getByRole("link", { name: /Proc/ })).toBeVisible();
+
+      // 2b. A Cursor agent that runs the fake agent in Cursor's format, with an API key.
+      await page.getByRole("button", { name: "New agent" }).first().click();
+      await dialog.getByLabel("Name", { exact: true }).fill("Cura");
+      await dialog.getByLabel("Title").fill("Cursor engineer");
+      await dialog.getByLabel("Adapter", { exact: true }).selectOption("cursor");
+      await dialog.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
+      await dialog.getByLabel("Model", { exact: true }).fill("auto");
+      await dialog.getByRole("button", { name: "Add variable" }).click();
+      await dialog.getByLabel("Variable name 1", { exact: true }).fill("CURSOR_API_KEY");
+      await dialog.getByLabel("Value 1", { exact: true }).fill(CURSOR_SECRET);
+      await expect(dialog.getByLabel("Value 1", { exact: true })).toHaveAttribute("type", "password");
+      await assertScreenLayout(page, `${vp.name}-agent-form-cursor-filled`, vp);
+      await sheetShot(page, vp, `${vp.name}-agent-form-cursor-filled-light.png`);
+      await sheetShot(page, vp, `${vp.name}-agent-form-cursor-dark.png`, true);
+      await dialog.getByRole("button", { name: "Create agent" }).click();
+      await expect(dialog).toBeHidden();
+      await expect(page.getByRole("main").getByRole("link", { name: /Cura/ })).toBeVisible();
 
       // 3. An http agent against the loopback server, with one header.
       await page.getByRole("button", { name: "New agent" }).first().click();
@@ -196,9 +224,10 @@ for (const vp of VIEWPORTS) {
       await expect(dialog).toBeHidden();
       await expect(page.getByRole("main").getByRole("link", { name: /Web/ })).toBeVisible();
 
-      // 4. Both agents run their task to success.
+      // 4. Every agent runs its task to success.
       for (const [agent, title] of [
         ["Proc — Script runner", "Run the script"],
+        ["Cura — Cursor engineer", "Run the Cursor agent"],
         ["Web — Remote agent", "Ask the web agent"],
       ] as const) {
         await openSection(page, vp.isPhone, "Tasks");
@@ -212,17 +241,26 @@ for (const vp of VIEWPORTS) {
       }
       await openSection(page, vp.isPhone, "Runs");
       await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
-      await expect(page.getByText("Succeeded")).toHaveCount(2, { timeout: 30_000 });
+      await expect(page.getByText("Succeeded")).toHaveCount(3, { timeout: 30_000 });
       expect(httpAgent.requests).toHaveLength(1);
       expect(httpAgent.requests[0]!.authorization).toBe(HEADER_SECRET);
       // The fake agent's task completes through zerohead's own tools; the HTTP agent only
       // answered, so its run succeeded without finishing the task.
 
+      // The Cursor agent's run added its one entry to the settings in the (temporary) home folder
+      // and left the project folder alone; the entry holds no secret.
+      const cursorSettings = fs.readFileSync(path.join(server.userHomeDir, ".cursor", "mcp.json"), "utf8");
+      expect(JSON.parse(cursorSettings).mcpServers.zerohead.headers.Authorization).toBe(
+        "Bearer ${env:ZEROHEAD_MCP_TOKEN}",
+      );
+      expect(cursorSettings).not.toContain(CURSOR_SECRET);
+      expect(fs.readdirSync(server.projectDir)).toEqual([]);
+
       // Everything the server has sent so far (the creation answers and events, the runs) holds
       // no secret. Nothing is thrown away: what arrives after the reload is added to it.
       expect(received.length).toBeGreaterThan(0);
       const beforeReload = received.join("\n");
-      for (const secret of [ENV_SECRET, HEADER_SECRET, "pw-e2e-url-1234"]) {
+      for (const secret of [ENV_SECRET, HEADER_SECRET, CURSOR_SECRET, "pw-e2e-url-1234"]) {
         expect(beforeReload, "secret in a message before the reload").not.toContain(secret);
       }
       expect(beforeReload).toContain("agent.created");
@@ -231,6 +269,13 @@ for (const vp of VIEWPORTS) {
       // 5. Reload so nothing typed is still in the page, then open each agent: its settings
       //    say "set" and no secret is anywhere.
       await page.reload();
+      await openSection(page, vp.isPhone, "Agents");
+      await page.getByRole("main").getByRole("link", { name: /Cura/ }).click();
+      const cursorView = page.getByTestId("agent-settings");
+      await expect(cursorView.getByText("CURSOR_API_KEY")).toBeVisible();
+      await expect(cursorView.getByText("set", { exact: true })).toBeVisible();
+      await assertScreenLayout(page, `${vp.name}-agent-detail-cursor`, vp);
+      await saveScreenshot(page, `${vp.name}-agent-detail-cursor-light.png`);
       await openSection(page, vp.isPhone, "Agents");
       await page.getByRole("main").getByRole("link", { name: /Proc/ }).click();
       const settings = page.getByTestId("agent-settings");
@@ -298,31 +343,10 @@ for (const vp of VIEWPORTS) {
       await page.getByRole("button", { name: "Cancel" }).click();
       await expect(page.getByRole("dialog")).toBeHidden();
 
-      // 6. An agent of a kind that has no adapter is shown as it is.
-      runCompanySql(
-        server.homeDir,
-        `INSERT INTO agents (id, name, title, adapter, adapter_config, trust, instructions, created_at, updated_at)
-         VALUES ('agent-old', 'Oldie', 'Legacy', 'cursor', '{"command":"cursor-agent"}', 'trusted', '', 1, 1)`,
-      );
-      await page.reload();
-      await openSection(page, vp.isPhone, "Agents");
-      await page.getByRole("main").getByRole("link", { name: /Oldie/ }).click();
-      await expect(page.getByText("Cursor is not available yet, so this agent cannot run.")).toBeVisible();
-      await expect(page.getByTestId("unavailable-settings")).toContainText("cursor-agent");
-      await assertScreenLayout(page, `${vp.name}-agent-detail-unavailable`, vp);
-      await saveScreenshot(page, `${vp.name}-agent-detail-unavailable-light.png`);
-      await page.getByRole("button", { name: "Edit" }).click();
-      await expect(page.getByLabel("Adapter", { exact: true })).toHaveValue("cursor");
-      await expect(page.getByRole("dialog").getByText(/is not available yet, so this agent cannot run and its settings cannot be edited here/)).toBeVisible();
-      await expect(page.getByRole("dialog").getByTestId("unavailable-settings")).toContainText("cursor-agent");
-      await assertScreenLayout(page, `${vp.name}-agent-form-unavailable`, vp);
-      await sheetShot(page, vp, `${vp.name}-agent-form-unavailable-light.png`);
-      await page.getByRole("button", { name: "Cancel" }).click();
-
-      // 7. No secret reached the browser at any point: not in any message the server sent
+      // 6. No secret reached the browser at any point: not in any message the server sent
       //    (before or after the reload), and not anywhere in the page.
       const everything = received.join("\n");
-      for (const secret of [ENV_SECRET, HEADER_SECRET, ENV_REPLACEMENT]) {
+      for (const secret of [ENV_SECRET, HEADER_SECRET, ENV_REPLACEMENT, CURSOR_SECRET]) {
         expect(everything, "secret in a message from the server").not.toContain(secret);
         expect(await pageText(page), "secret in the page").not.toContain(secret);
       }

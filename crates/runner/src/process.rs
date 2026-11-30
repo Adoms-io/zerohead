@@ -40,6 +40,11 @@ pub(crate) trait StreamParser: Send + 'static {
     fn failure_message(&self) -> Option<String>;
     /// An exit code of 0 is success only when the stream reached a normal end.
     fn zero_exit_succeeds(&self) -> bool;
+    /// The failure text with what to do about it, when the adapter knows. Applied to every
+    /// failure message, including the exit code and the last stderr lines.
+    fn explain(&self, message: String) -> String {
+        message
+    }
 }
 
 enum Ended {
@@ -203,6 +208,14 @@ async fn write_prompt(stdin: Option<ChildStdin>, prompt: String) {
 }
 
 fn failure_text(
+    parser: &impl StreamParser,
+    status: &ExitStatus,
+    stderr_tail: Option<String>,
+) -> String {
+    parser.explain(failure_cause(parser, status, stderr_tail))
+}
+
+fn failure_cause(
     parser: &impl StreamParser,
     status: &ExitStatus,
     stderr_tail: Option<String>,

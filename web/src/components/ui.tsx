@@ -72,6 +72,28 @@ export function Textarea({
   return <textarea className={`${controlBase} ${className}`} {...props} />;
 }
 
+/**
+ * Text with `inline code` in backticks: the code is shown in a monospace span and the backticks
+ * are not shown. An unmatched backtick stays as typed.
+ */
+export function Ticked({ text }: { text: string }) {
+  const parts = text.split("`");
+  if (parts.length % 2 === 0) return <>{text}</>;
+  return (
+    <>
+      {parts.map((part, i) =>
+        i % 2 === 1 ? (
+          <code key={i} className="rounded bg-[var(--surface-hover)] px-1 font-mono text-[0.95em]">
+            {part}
+          </code>
+        ) : (
+          part
+        ),
+      )}
+    </>
+  );
+}
+
 export function Field({
   label,
   htmlFor,
@@ -95,7 +117,9 @@ export function Field({
       </label>
       {children}
       {hint && !error ? (
-        <p className="text-xs text-[var(--text-muted)]">{hint}</p>
+        <p className="text-xs text-[var(--text-muted)]">
+          <Ticked text={hint} />
+        </p>
       ) : null}
       {error ? (
         <p role="alert" className="text-xs text-[var(--danger)]">

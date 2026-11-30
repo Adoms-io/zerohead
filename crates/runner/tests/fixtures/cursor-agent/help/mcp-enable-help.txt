@@ -1,0 +1,6 @@
+Usage: agent mcp enable [options] <identifier>
+
+Add an MCP server to the local approved list
+
+Options:
+  -h, --help  Display help for command

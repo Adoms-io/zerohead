@@ -28,7 +28,7 @@ import { UnavailableSettings } from "./agent/AgentSettingsView";
 import { SecretListEditor } from "./agent/SecretListEditor";
 import { ConfirmDialog } from "./memory/ConfirmDialog";
 import { useUnsavedGuard } from "./UnsavedGuard";
-import { Button, Field, InlineAlert, Input, Select, Textarea } from "./ui";
+import { Button, Field, InlineAlert, Input, Select, Textarea, Ticked } from "./ui";
 
 /** What the owner has typed for each setting of the chosen kind, by key. */
 type Values = Record<string, string | boolean>;
@@ -81,7 +81,9 @@ function SettingInput({
           />
           <span>{field.label}</span>
         </label>
-        <p className="-mt-2 pl-[26px] text-xs text-[var(--text-muted)]">{field.hint}</p>
+        <p className="-mt-2 pl-[26px] text-xs text-[var(--text-muted)]">
+          <Ticked text={field.hint} />
+        </p>
       </div>
     );
   }
@@ -456,7 +458,9 @@ export function AgentForm({
                 data-testid="adapter-notes"
               >
                 {spec.notes.map((note) => (
-                  <p key={note}>{note}</p>
+                  <p key={note}>
+                    <Ticked text={note} />
+                  </p>
                 ))}
               </div>
             ) : null}

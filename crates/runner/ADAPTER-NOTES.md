@@ -16,7 +16,7 @@ Captured on this machine for parser authors. Versions below are the installed CL
 
 ## Proxy settings of the child
 
-Every child process an adapter starts (Claude Code, Codex, OpenCode, Pi and `process`) inherits the server's environment, including `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, so the agent's own traffic to its model provider still uses the owner's proxy. Because the agent calls zerohead's `/mcp` on loopback with the per-run token, `platform::command` sets `NO_PROXY` and `no_proxy` to whatever the server's `NO_PROXY` and `no_proxy` list plus `127.0.0.1`, `localhost` and `::1` (each once), so that request is never proxied. The agent's `env` setting is applied after this, so an owner can replace `NO_PROXY` on purpose. Proven with the fake agent for all five adapters; whether each real CLI honours `NO_PROXY` is its own behaviour and is unverified.
+Every child process an adapter starts (Claude Code, Codex, OpenCode, Cursor, Pi and `process`) inherits the server's environment, including `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, so the agent's own traffic to its model provider still uses the owner's proxy. Because the agent calls zerohead's `/mcp` on loopback with the per-run token, `platform::command` sets `NO_PROXY` and `no_proxy` to whatever the server's `NO_PROXY` and `no_proxy` list plus `127.0.0.1`, `localhost` and `::1` (each once), so that request is never proxied. The agent's `env` setting is applied after this, so an owner can replace `NO_PROXY` on purpose. Proven with the fake agent for all six adapters that start a program; whether each real CLI honours `NO_PROXY` is its own behaviour and is unverified.
 
 ## Claude Code 2.1.332
 
@@ -458,7 +458,111 @@ Not performed. **Proven by help text** (`help.txt` lines 136–187 and `auth-hel
 
 ## Cursor
 
-`cursor` 3.32.4 is installed. Help and version only: `tests/fixtures/cursor/help/`. `cursor --help` is the editor launcher (diff, goto, extensions, tunnel). It has no headless prompt and no JSON stdout mode. No live run.
+Cursor is driven through its command-line agent, `cursor-agent` (also installed as `agent`). The TypeScript SDK in a sidecar was the first plan and is dropped: the SDK is proprietary and would have to be shipped.
+
+**What was observed on this machine:** only `cursor-agent --help` and `cursor-agent <command> --help` (version `2026.11.22-e9042b2`, from the install folder's name), saved in `tests/fixtures/cursor-agent/help/`. **No Cursor run was ever started**, no `login`, `status`, `models`, `about`, `update` or `mcp enable`, and the owner's `~/.cursor` was not changed. A real run spends the owner's subscription and the owner has not asked for one. (`tests/fixtures/cursor/help/` is the editor launcher `cursor`, 3.32.4, which has no headless mode; it is not the agent.)
+
+**Everything else below comes from Cursor's documentation, read on 2026-11-30, and has not been observed:**
+
+- Headless mode, print mode, `--force`, file and shell rules: https://cursor.com/docs/cli/headless
+- The streaming format (`system` `init`, `user`, `assistant`, `tool_call` `started` / `completed`, `result`; `--stream-partial-output` with `timestamp_ms` and `model_call_id`): https://cursor.com/docs/cli/reference/output-format
+- `mcp.json` locations, `${env:NAME}` in `command`, `args`, `env`, `url` and `headers`, remote servers with `url` and `headers`: https://cursor.com/docs/mcp
+- The CLI's MCP commands and `--approve-mcps`: https://cursor.com/docs/cli/mcp
+- `cli-config.json`, `CURSOR_CONFIG_DIR`, `approvalMode`, `sandbox.*`: https://cursor.com/docs/cli/reference/configuration
+- Permission tokens such as `Mcp(server:tool)`: https://cursor.com/docs/cli/reference/permissions
+- Run modes: "Run Everything" runs every tool call, MCP included, with no prompt, and sandboxing is **off** in it: https://cursor.com/docs/agent/security/run-modes
+- Sign-in (`agent login`, `CURSOR_API_KEY`, `--api-key`): https://cursor.com/docs/cli/reference/authentication
+- A forum thread shows that MCP approvals are kept per workspace, in `~/.cursor/projects/<workspace>/mcp-approvals.json`, keyed by a value derived from the server's name, definition and the working folder: https://forum.cursor.com/t/mcp-servers-are-not-recognized-with-cursor-cli-in-a-ci-environment/138036 (community post, not Cursor documentation).
+
+### Flags used (from the help text)
+
+`-p/--print`, `--output-format text|json|stream-json`, `--stream-partial-output`, `--force` (`--yolo`), `--trust`, `--approve-mcps`, `--model <model>`, `--resume [chatId]`, `--continue`, `--workspace <path>`, `--add-dir`, `--sandbox enabled|disabled`, `--auto-review`, `--mode plan|ask`, `--api-key <key>`, `--worktree`. The prompt is a positional argument in the help text.
+
+### Command line
+
+The approval, before each run that has zerohead's tool endpoint (in the run's folder, with the run's environment, stdin closed, 20 s limit):
+
+```
+cursor-agent mcp enable zerohead
+```
+
+The approval is started as the root of its own process tree (as a run is). At the limit, and after it exits, everything it started is killed. **A cancel of the run cannot reach this step**, because the run has not started: a cancel waits for the approval to end, for at most 20 s.
+
+The run:
+
+```
+cursor-agent -p \
+  --output-format stream-json \
+  --force \
+  --trust \
+  [--model <model>] \
+  [--resume <session id>]
+```
+
+`--approve-mcps` is **never** passed: it starts every MCP server there is, a project's included.
+
+The prompt (with `system_append` prepended, there is no system-prompt flag) is written to **stdin**, which is then closed. It is not an argument, so it cannot start a flag and is not in the process list.
+
+**The prompt on stdin is an assumption that every run depends on.** No Cursor page says script mode reads its prompt from stdin: the help text shows a positional `[prompt...]`, and the output-format page only says print mode is *inferred* from "piped stdin". Indirect evidence: the reference system's spec (`docs/05`) lists the Cursor command as taking its prompt on stdin. If it is wrong, every run ends with Cursor's own error and nothing hangs, because stdin is closed. **The adapter must not be counted as working until the owner has run `real_cursor` once.** The fallback, not built: the prompt as the last argument after `--` (the help is Commander's, and Commander stops reading options at `--`, so a prompt starting with `-` could not become a flag). It was not chosen as the first choice because on Windows the CLI is probably started through a `.cmd` or PowerShell shim, which limits an argument's length (8191 characters through `cmd.exe`), and because the prompt would then be in the process list.
+
+The working folder is the process's current directory (`--workspace` defaults to it). `--api-key` is never passed: a key is the agent's `CURSOR_API_KEY` environment setting, kept in the child's environment and out of every command line. `--stream-partial-output` is not passed (one `assistant` line per message).
+
+`config` keys: `command` (default `cursor-agent`), `model`, `env`, `secrets`. There is no `args` key and no `sandbox` key. `model` must be on one line and must not start with `-` (`runner::cursor_model_problem`; the engine uses the same check when an agent is saved); a saved session id must be 1 to 128 of letters, digits, `-`, `_`, `.`, `:` and not start with `-`, else the run is refused.
+
+### Permissions, trust and MCP approval
+
+An unattended run cannot answer a prompt, so each is answered up front (decision 15 of the build log):
+
+- **Permissions:** `--force`. Per the headless page, without it anything that needs approval is rejected; with it, every action runs except what the owner's `permissions.deny` and team policy block. **`--force` is Cursor's "Run Everything" mode: the agent runs commands and tools without asking, and Cursor's sandbox is off in that mode** (run-modes page), as Claude Code agents here run without permission prompts. A team policy that disables "Run Everything" makes the CLI exit with an error, which ends the run as failed.
+- **Workspace trust:** `--trust`.
+- **MCP approval: zerohead's server only, with the CLI's own command**, `cursor-agent mcp enable zerohead` ("Add an MCP server to the local approved list", help text). Cursor records the approval under the owner's `~/.cursor` (documented only as "the local approved list"; a community post shows per-workspace files `~/.cursor/projects/<workspace>/mcp-approvals.json`). If the command fails, the run does not start and the error says why (output redacted). **Not observed:** whether `mcp enable` contacts Cursor's service, whether it needs the server's environment variables, and whether the approval holds for the next run's different address and token (it is made before every run, so it does not have to).
+- **What stays available to the agent:** MCP servers the owner has already approved in Cursor stay available, and under `--force` their tools run without asking. Servers nobody approved, including a project's own `.cursor/mcp.json`, are **expected not to start**: this is an inference from the documentation (approval is a separate step, `mcp enable`, and `--approve-mcps` is the flag that skips it), **not yet observed**.
+- **A project cannot take zerohead's place or read its token.** Before anything is written or approved, the adapter reads `.cursor/mcp.json` in the run's folder and in every folder above it (the CLI also reads parent folders, per its MCP page); Cursor's own settings file is skipped. **A file that is not strict JSON stops the run** (the error names the file and says zerohead cannot tell what it defines): the documentation does not say whether Cursor accepts comments or trailing commas, and if it does, such a file could define `zerohead` where this check cannot see it. A file with nothing in it but whitespace defines nothing. For a file that parses, the decoded names and string values are walked, so a `\u` escape hides nothing: a server named `zerohead` (any case) under `mcpServers`, or any name or value that contains `ZEROHEAD_` (any case), stops the run. A file that cannot be read, or is not UTF-8, also stops it. Nested folders below the run's folder are not read.
+- **Open choice for the owner, not built:** a sandboxed mode (no `--force`, `--sandbox enabled`) would need a second entry in the owner's Cursor settings, an allow rule `Mcp(zerohead:*)` in `~/.cursor/cli-config.json` (documented: print mode runs what `permissions.allow` covers and rejects the rest), and would reject commands the sandbox cannot run. Whether `--force --sandbox enabled` keeps the sandbox is not documented.
+- **Anything else that could wait:** a `mcp login` OAuth flow is not triggered, because the entry uses a static bearer header. Not observed: whether a first-run update check, a telemetry notice or another prompt exists. Stdin is closed after the prompt, and the run's timeout and cancel kill the CLI and everything it started.
+
+### How the run gets zerohead's tools
+
+The CLI has no flag for an MCP file; it reads `~/.cursor/mcp.json` and the project's `.cursor/mcp.json`. The chosen mechanism is option 2 of the brief: **one static entry in the owner's `~/.cursor/mcp.json`** that names two environment variables, with each run supplying its own:
+
+```json
+{"mcpServers": {"zerohead": {
+  "url": "${env:ZEROHEAD_MCP_URL}",
+  "headers": {"Authorization": "Bearer ${env:ZEROHEAD_MCP_TOKEN}"}}}}
+```
+
+The run's child process gets `ZEROHEAD_MCP_URL` and `ZEROHEAD_MCP_TOKEN` in its environment (not an argument, not a file); for a run with no endpoint both are removed, and nothing is approved. The entry holds no secret and is the same for every run. **Assumed, not observed:** that the CLI expands `${env:NAME}` in `url` and `headers` of a remote server (the MCP page lists those fields) and accepts a remote server with no `type`.
+
+**What the adapter does to the owner's Cursor configuration** (`runner::cursor_config`): the one `zerohead` entry in `~/.cursor/mcp.json`, and the approval that `mcp enable` records. Nothing else.
+
+- The file is `<home>/.cursor/mcp.json`, where home is the `HOME` (`USERPROFILE` on Windows) of the run's own environment (`env` setting, then the server's), the same folder the CLI itself will read. `CURSOR_CONFIG_DIR` is documented only for `cli-config.json`; it is not followed.
+- It is read first. A file that is not UTF-8 or not JSON (a comment makes it invalid), is not an object, has `mcpServers` twice or not as an object, or already has a `zerohead` entry that differs from the above is **left untouched, the run does not start**, and the error says what to do. An empty file is treated as nothing. A byte-order mark is kept. A link to a missing file is refused, saying that the target is missing.
+- If the entry is already there, nothing is written (the entry is added once).
+- Otherwise the entry is **inserted as text**, after the last entry of `mcpServers` (or the section is added, or the file is created with the folder if missing): the new file is the old one with one piece put in, so every other byte is as it was, in the file's own line-ending and indent style. The test checks this byte for byte.
+- It is written as a temporary file in the same folder, flushed, given the mode of the old file, and renamed over it, so a crash leaves the old file or the new one, never half. A symbolic link is followed, so the link itself stays. The file is re-read just before the rename: if someone else changed it in between, the work starts again from what is there now (eight attempts).
+- Runs in one server are serialised with a lock. Two zerohead servers, or the owner's editor, writing in the same instant are only covered by the re-read: a change made in the few microseconds between the re-read and the rename can still be lost. That window is the known limit.
+- The reads, the lock and the fsync run on a blocking thread, not on an executor thread.
+- Nothing else is written: no file in the project, no temporary file left behind, no change to the sign-in or the rest of `~/.cursor`. The CLI itself writes its own session and approval records under `~/.cursor` (chats, `projects/`); that is Cursor's own bookkeeping.
+- **Tests cannot touch the real file by accident:** the runner has a feature `test-guard`, switched on only through the dev-dependencies of `runner`, `engine` and `server` (resolver 3: dev-dependency features apply only when tests are built). With it on, the adapter refuses `~/.cursor` of the real home folder unless `ZEROHEAD_REAL_AGENTS=1`.
+- Visible side effect: Cursor's own editor and `agent mcp list` will show a `zerohead` server that is not connected outside a zerohead run (its variables are unset). The agent form says so.
+
+Why not the others: (1) a private location the CLI honours: the only candidate is `CURSOR_CONFIG_DIR`, documented for `cli-config.json` and, by the same logic, for the sign-in, so moving it would sign the run out; the documentation does not say `mcp.json` moves with it. (3) a private workspace folder holding the config with the project as `--add-dir`: the agent would work in the wrong folder (relative paths, git), and the owner's global `~/.cursor/mcp.json` would load anyway.
+
+### Output (stream-json)
+
+`runner::cursor_stream`, tests in `tests/fixtures/cursor/stream/` (written from the documentation; `docs-example.jsonl` is the output-format page's own example, the others are built from the same shapes). The first `session_id` becomes `Session`. `assistant` text parts become `Text` (`--stream-partial-output` is never passed, so every line is a whole message; no duplicate handling). `tool_call` `started` / `completed` become `ToolCall` / `ToolResult`, correlated by `call_id`: the call is named by its key without the `ToolCall` suffix (`readToolCall` is `read`), or by `function.name`, or, **assumed**, for an MCP tool `mcpToolCall` with `args.providerIdentifier` and `args.toolName`, `mcp__<server>__<tool>`. A result with `error`, `rejected` or `failure` is not ok. `result` emits `Usage` **only when the line has a `usage` object** (`inputTokens` / `outputTokens`, or snake case; **assumed**), with `cost_e7: None`. The documented result has no usage and no price, so normally nothing is reported and the engine charges its estimate (`plan/05` section 7): a made-up zero report would count every run as $0 against a budget. A price is never invented. A `result` with `is_error: true` or a subtype other than `success` fails the run with its text. A line that is not JSON, not an object, or an event or shape the parser does not know is kept as `Text` and never fails the run. A run succeeds only when a `result` line says `success` and the exit code is 0; a run that exits 0 with no such line fails with "the agent exited before it finished" (the documentation says a successful stream always ends in `result`; this is as Codex does with `turn.completed`, not as Claude Code does).
+
+### Errors
+
+A missing program is `could not find \`cursor-agent\`` with how to install it or set `command`. Not being signed in: the exact message is not documented; the documentation only says "Not authenticated" errors mean to run `agent login` or set the key. Any failure text that contains one of a few phrases (`not authenticated`, `not logged in`, `authentication required`, `login required`, `agent login`, `invalid api key`, ...; a bare mention of an API key does not count) gets ". Sign in to Cursor by running `cursor-agent login` ... or set CURSOR_API_KEY in this agent's environment settings" added. The phrases are guesses; a message in other words still shows as it is, with the exit code.
+
+### Resume
+
+`--resume <session id>`, the `session_id` of the earlier run. Matches the other adapters; not observed.
+
+### Not verified (all of it needs a real run, which the owner has not asked for)
+
+The streaming format as a whole; that the prompt is read from stdin; that `${env:NAME}` is expanded in `url` and `headers`; that a remote entry without `type` works; that `mcp enable zerohead` approves the entry for the run (and does not contact Cursor's service), that servers nobody approved do not start; that the MCP tool call shape and usage object are as assumed; whether `--force` lets an approved server's tools run with no further prompt; the not-signed-in message; that `NO_PROXY` is honoured (the CLI is a Node program, and Node only reads proxy variables with `NODE_USE_ENV_PROXY=1`, so loopback is probably never proxied anyway). `real_cursor` in `crates/server/tests/real_agents.rs` is the smoke test; it is ignored, and has never been run.
 
 ## Unattended Codex MCP tools
 
@@ -511,7 +615,7 @@ claude -p \
 
 Working directory is the process cwd. There is no cwd flag. Free-form arguments are not a config key, so there is no way to pass `--mcp-config`, `--permission-mode`, `--max-budget-usd`, or any other flag the adapter did not build itself.
 
-A `result` line always emits `Usage`. Missing token counts are zero. A `result` line's `total_cost_usd` is converted to e7 from the raw JSON decimal text (half away from zero), not via `f64`. Absent or null is `cost_e7: None`. `rate_limit_event` `utilization` is a 0–1 fraction; `used_pct` is that fraction in percent, rounded to one decimal (`((utilization * 1000).round() / 10)`). `resetsAt` is unix seconds and is stored as milliseconds. When `unifiedWindows` is present, the top-level `rateLimitType` window is not also emitted. Windows are `five_hour` then `seven_day`.
+A `result` line emits `Usage` only when it has a `usage` object or a price (missing token counts are then zero). A line with neither reports nothing, so the engine charges its estimate (`plan/05` section 7); a made-up zero report would count the run as $0 against a budget. A `result` line's `total_cost_usd` is converted to e7 from the raw JSON decimal text (half away from zero), not via `f64`. Absent or null is `cost_e7: None`. `rate_limit_event` `utilization` is a 0–1 fraction; `used_pct` is that fraction in percent, rounded to one decimal (`((utilization * 1000).round() / 10)`). `resetsAt` is unix seconds and is stored as milliseconds. When `unifiedWindows` is present, the top-level `rateLimitType` window is not also emitted. Windows are `five_hour` then `seven_day`.
 
 Exit 0 with no `result` line is still success. A non-`success` subtype (`error_max_turns`) is a failure even when `is_error` is false. Non-zero exit with no result uses the stderr tail: `exited with code N: <tail>`.
 
@@ -572,7 +676,7 @@ The bearer token is the environment variable `ZEROHEAD_MCP_TOKEN`, set on the ch
 
 `config` keys: `command` (default `codex`), `model`, `sandbox` (default `workspace-write`), `bypass_approvals_and_sandbox` (default false), `env`, `secrets`. There is no `args` key. A config that sets `args` is rejected with `invalid adapter config: free-form arguments are not supported; the config keys are command, model, sandbox, bypass_approvals_and_sandbox, env, secrets`. That includes spellings that used to slip past a flag block-list (`-sdanger-full-access`, `-C/tmp`, a glued `-c`, `--ephemeral`).
 
-`turn.completed` always becomes `Usage`. Missing token counts are zero, and `cost_e7` is `None` (Codex reports no price). Success requires exit 0, a `turn.completed`, and no error event. Exit 0 without `turn.completed` is a failure: `the agent exited before it finished`. `type: error` and types ending in `.failed` supply the failure message and emit no event of their own. `result_text` is the last `agent_message`.
+`turn.completed` becomes `Usage` only when it has a `usage` object (missing counts are then zero), with `cost_e7: None` (Codex reports no price). With no `usage` object nothing is reported, so the engine charges its estimate. Success requires exit 0, a `turn.completed`, and no error event. Exit 0 without `turn.completed` is a failure: `the agent exited before it finished`. `type: error` and types ending in `.failed` supply the failure message and emit no event of their own. `result_text` is the last `agent_message`.
 
 ### Process
 
@@ -707,6 +811,18 @@ Pi 1.7.0 has no per-run `--mcp-config` flag; `--agent-dir` isolates `mcp.json` c
 `config` keys: `command` (default `pi`), `provider`, `model`, `thinking`, `tools`, `exclude_tools`, `session_dir`, `env`, `secrets`. Setting `args` is rejected.
 
 The stream parser (`runner::pi_stream`) parses the documented v1.7.0 events (`session`, `message_start`, `message_update`, `message_end`, `tool_execution_start`, `tool_execution_end`, `turn_end`, `auto_retry_end`, `agent_end`, `agent_settled`, `extension_error`). Because Pi's JSON mode can exit 0 on a failed or aborted response, success requires exit 0, `agent_settled` with `aborted: false`, no unresolved `auto_retry_end` / `assistantMessageEvent` error, and a final `stopReason` other than `error`, `aborted`, or `length`. A stream ending without `agent_settled` fails with `the agent exited before it finished`. **Unverified against a real Pi 1.7.0 run:** `--agent-dir` with `${ZEROHEAD_MCP_TOKEN}` expansion, whether Pi starts and reports a clear error with an empty agent directory and no provider key, whether API keys from `env` are enough to sign in, closed stdin behavior in JSON mode, and whether real v1.7.0 streams match the documented fixtures verbatim.
+
+### Cursor
+
+See the Cursor section above for the reasons. The argv order is locked by `cursor::tests::command_lines_golden`.
+
+```
+cursor-agent mcp enable zerohead          # before the run, only when it has an endpoint
+cursor-agent -p --output-format stream-json --force --trust \
+  [--model <model>] [--resume <session id>]
+```
+
+The prompt is on stdin. The environment has `ZEROHEAD_MCP_URL` and `ZEROHEAD_MCP_TOKEN` (removed when the run has no endpoint), after `config.env` and the run's `env`, so zerohead's values win. `<home>/.cursor/mcp.json` holds the one static `zerohead` entry. Exit 0 with no `result` line, and any `result` that is not a success, is a failure.
 
 ### Shared
 
