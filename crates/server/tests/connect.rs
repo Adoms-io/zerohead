@@ -945,34 +945,59 @@ async fn losing_and_regaining_the_relay_does_not_start_stop_or_repeat_a_run() {
     drop(service);
 }
 
-/// Spends the link's outbound budget on `remote`: far more events than the relay may take in
-/// one window, one at a time so that each goes in a frame of its own (events that wait together
-/// would go as one batch), so the rest wait in the queues. Returns once nothing more arrives for
-/// a while.
-async fn spend_the_budget(server: &TestServer, client: &mut common::Client, remote: &mut Remote) {
+/// Spends the link's outbound budget while `remote` is watching: a steady stream of events to
+/// it and to eight sessions of another device. One session sends at most 20 frames a second (its
+/// writer gathers for 50 ms), so it takes several to spend the shared 500. Returns once the
+/// budget is spent and nothing more reaches `remote`, with its later events held back.
+async fn spend_the_budget(
+    service: &FakeService,
+    server: &TestServer,
+    client: &mut common::Client,
+    remote: &mut Remote,
+) {
+    let filler = service.add_device("filler");
+    let mut fillers = Vec::new();
+    for _ in 0..8 {
+        fillers.push(open_remote(service, &filler).await);
+    }
     let company: zerohead_core::Company = serde_json::from_value(
         client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone(),
     )
     .unwrap();
-    for n in 0..700 {
+    let before = service.computer_frame_count();
+    let mut spent_at = None;
+    for n in 0..2_000 {
         let mut renamed = company.clone();
         renamed.name = format!("Acme {n}");
         server.server.engine().publish(
             &company.id,
             zerohead_core::Event::CompanyUpdated { company: renamed },
         );
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if spent_at.is_none() && service.computer_frame_count() - before >= 480 {
+            spent_at = Some(n);
+        }
+        // A little more after that, so `remote` has events waiting that are not sent.
+        if spent_at.is_some_and(|at| n >= at + 40) {
+            break;
         }
     }
-    let mut received = 0;
-    while let Ok(_frame) = remote.channel.recv(Duration::from_millis(400)).await {
-        received += 1;
-    }
+    // What the computer could still send in this window is gone; the rest is held.
+    while remote
+        .channel
+        .recv(Duration::from_millis(400))
+        .await
+        .is_ok()
+    {}
+    let written = service.computer_frame_count() - before;
     assert!(
-        (400..700).contains(&received),
-        "the budget is spent with frames still held: {received}"
+        written >= 450,
+        "the budget is spent: {written} frames written"
     );
+    // The fillers have done their part; their places are given back.
+    for filler in fillers {
+        filler.channel.close();
+    }
 }
 
 /// After `act`, the device's very next event is its session closing with `code`, within
@@ -1014,7 +1039,7 @@ async fn a_refusal_closes_the_session_at_once_even_when_the_outbound_budget_is_s
     let (service, server, mut client) = linked_server().await;
     let phone = service.add_device("phone");
     let mut remote = open_remote(&service, &phone).await;
-    spend_the_budget(&server, &mut client, &mut remote).await;
+    spend_the_budget(&service, &server, &mut client, &mut remote).await;
     let started = std::time::Instant::now();
     client
         .ok("connect.refuse", json!({"connect_device_id": phone.id}))
@@ -1042,7 +1067,7 @@ async fn revoking_a_connect_device_closes_it_at_once_under_load() {
         .find(|d| d["connect_device_id"] == phone.id.as_str())
         .cloned()
         .unwrap();
-    spend_the_budget(&server, &mut client, &mut remote).await;
+    spend_the_budget(&service, &server, &mut client, &mut remote).await;
     let started = std::time::Instant::now();
     client
         .ok("devices.revoke", json!({"device_id": entry["id"]}))
@@ -1066,7 +1091,7 @@ async fn a_cli_refusal_or_unlinking_closes_the_session_at_once_once_the_server_s
     let (service, server, mut client) = linked_server().await;
     let phone = service.add_device("phone");
     let mut remote = open_remote(&service, &phone).await;
-    spend_the_budget(&server, &mut client, &mut remote).await;
+    spend_the_budget(&service, &server, &mut client, &mut remote).await;
     let started = std::time::Instant::now();
     server
         .server
@@ -1081,7 +1106,7 @@ async fn a_cli_refusal_or_unlinking_closes_the_session_at_once_once_the_server_s
     let mut again = open_remote(&service, &phone).await;
     // Let the link's 16-second window pass so this spends a fresh budget.
     tokio::time::sleep(Duration::from_secs(16)).await;
-    spend_the_budget(&server, &mut client, &mut again).await;
+    spend_the_budget(&service, &server, &mut client, &mut again).await;
     let started = std::time::Instant::now();
     connect_link::remove(&home(&server)).unwrap();
     closes_at_once(&mut again, 4002, bound, started).await;
@@ -1579,5 +1604,96 @@ async fn a_relay_session_may_have_four_connection_tests_running_and_is_served_me
         assert_eq!(answer["ok"], true, "{answer}");
         assert_eq!(answer["result"]["ok"], false, "{answer}");
     }
+    server.stop().await;
+}
+
+// On several threads, as `zerohead serve` runs, so the timing is the relay's and not one thread's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_steady_stream_reaches_a_relay_session_on_time_and_in_few_frames() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+    let company: zerohead_core::Company = serde_json::from_value(
+        client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone(),
+    )
+    .unwrap();
+    remote.event_named("company.created").await;
+
+    // 100 events a second for 13 seconds, each stamped with when it was published.
+    const COUNT: usize = 1_300;
+    let sent: Arc<Mutex<Vec<Option<std::time::Instant>>>> = Arc::new(Mutex::new(vec![None; COUNT]));
+    let engine = server.server.engine().clone();
+    let stamps = sent.clone();
+    let before = service.computer_frame_count();
+    let started = tokio::time::Instant::now();
+    let publisher = tokio::spawn(async move {
+        for n in 0..COUNT {
+            tokio::time::sleep_until(started + Duration::from_millis(10 * n as u64)).await;
+            let mut renamed = company.clone();
+            renamed.name = format!("steady {n}");
+            stamps.lock().unwrap()[n] = Some(std::time::Instant::now());
+            engine.publish(
+                &company.id,
+                zerohead_core::Event::CompanyUpdated { company: renamed },
+            );
+        }
+    });
+
+    let mut next = 0usize;
+    let mut worst = Duration::ZERO;
+    let mut late = 0usize;
+    let mut asked: Option<std::time::Instant> = None;
+    let mut answered: Option<Duration> = None;
+    while next < COUNT {
+        let frame = remote
+            .frame()
+            .await
+            .unwrap_or_else(|end| panic!("the session was closed: {end:?}"));
+        let now = std::time::Instant::now();
+        if frame["id"] == "middle" {
+            answered = asked.map(|at| now - at);
+            continue;
+        }
+        if frame["event"] != "company.updated" {
+            continue;
+        }
+        let name = frame["data"]["company"]["name"].as_str().unwrap();
+        let n: usize = name.strip_prefix("steady ").unwrap().parse().unwrap();
+        assert_eq!(n, next, "every event once and in order");
+        let delay = now - sent.lock().unwrap()[n].expect("published before it arrived");
+        worst = worst.max(delay);
+        if delay > Duration::from_millis(250) {
+            late += 1;
+        }
+        next += 1;
+        // A request in the middle of the stream.
+        if n == COUNT / 2 {
+            asked = Some(std::time::Instant::now());
+            remote.send_text(r#"{"id":"middle","method":"companies.list"}"#);
+        }
+    }
+    publisher.await.unwrap();
+    while answered.is_none() {
+        let frame = remote.frame().await.expect("the session stays open");
+        if frame["id"] == "middle" {
+            answered = asked.map(|at| at.elapsed());
+        }
+    }
+    let frames = service.computer_frame_count() - before;
+    let answer = answered.unwrap();
+    eprintln!(
+        "steady stream: {COUNT} events at 100 a second in {frames} frames; worst delay {worst:?}, {late} over 250 ms; answer in the middle after {answer:?}"
+    );
+    assert!(
+        worst < Duration::from_secs(1),
+        "an event was {worst:?} late"
+    );
+    assert!(
+        answer < Duration::from_secs(1),
+        "the answer took {answer:?}"
+    );
+    // At most 20 frames a second for one session: about 260 in 13 s, far below the 500 a
+    // 16-second window allows.
+    assert!(frames < 320, "{frames} frames for {COUNT} events");
     server.stop().await;
 }

@@ -114,9 +114,16 @@ function requireSameOrigin(c: Context<{ Bindings: Env }>): string {
   return expectedOrigin;
 }
 
-/** A browser says where a request comes from; the computer and scripts say nothing. */
+/**
+ * A request that may come from a page: it says where it comes from (a browser does; the computer
+ * and scripts say nothing), or it carries the session cookie, which only a browser keeps. The
+ * cookie alone counts, so a browser without Fetch Metadata, which sends neither header on a
+ * same-origin `GET`, does not get the token either.
+ */
 function fromBrowser(request: Request): boolean {
-  return request.headers.has("origin") || request.headers.has("sec-fetch-site");
+  if (request.headers.has("origin") || request.headers.has("sec-fetch-site")) return true;
+  const cookie = request.headers.get("cookie") ?? "";
+  return cookie.split(";").some((part) => part.split("=")[0]!.trim().endsWith("session_token"));
 }
 
 /** The session token as a field of a JSON answer, at any depth. */
@@ -135,7 +142,7 @@ function dropTokens(value: unknown): unknown {
 /**
  * The session token is a bearer credential that works from anywhere, so a page's script must
  * not be able to read it: with it, `HttpOnly` on the cookie would protect nothing. For a request
- * that comes from a browser, the token is taken out of the answers that carry it (sign-up,
+ * that may come from a page (see `fromBrowser`), the token is taken out of the answers that carry it (sign-up,
  * sign-in, the session lookup) and the header that carries it is dropped. The page needs only the
  * cookie, which the browser sends by itself. The command-line sign-in gets its token from the
  * device-code route and says nothing of a browser, so it is not affected.

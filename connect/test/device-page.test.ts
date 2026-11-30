@@ -105,6 +105,23 @@ describe("the session token", () => {
     }
   });
 
+  it("is not in an answer to a request that carries the session cookie, whatever its other headers", async () => {
+    const response = await signUp(browser);
+    const cookie = extractSessionCookie(response.headers);
+    // A browser without Fetch Metadata sends neither Origin nor Sec-Fetch-Site on a same-origin
+    // GET, only the cookie.
+    const lookup = await apiFetch("/api/auth/get-session", { headers: { cookie } });
+    expect(lookup.status).toBe(200);
+    expect(lookup.headers.get("set-auth-token")).toBeNull();
+    const body = (await lookup.json()) as { session?: Record<string, unknown>; user?: unknown };
+    expect(body.user).toBeTruthy();
+    expect(body.session).not.toHaveProperty("token");
+    // A bearer token alongside the cookie does not bring it back.
+    const both = await apiFetch("/api/auth/get-session", { headers: { cookie, authorization: "Bearer x" } });
+    const answer = (await both.json()) as { session?: Record<string, unknown> } | null;
+    expect(answer?.session ?? {}).not.toHaveProperty("token");
+  });
+
   it("still goes to a client that is not a browser: sign-up, sign-in, and the command line's device-code sign-in", async () => {
     const response = await signUp({ "content-type": "application/json" });
     expect(response.headers.get("set-auth-token")).toBeTruthy();

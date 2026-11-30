@@ -68,15 +68,24 @@ impl RemoteTransport {
     }
 }
 
-/// Sends the session's messages in order: each one as soon as the link's queue has room, and
-/// those that arrived while it waited, joined into one batch. Ends when the transport is dropped
-/// and everything queued is sent, or when the link's side is gone.
+/// How long after a session's last frame the writer gathers before it sends the next one. The
+/// wire additions allow a message to be held this long to wait for others; it makes a steady
+/// stream go as at most 20 frames a second per session, whatever its rate.
+pub(crate) const HOLD: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Sends the session's messages in order. A message with no frame of this session in the last
+/// [`HOLD`] goes at once; one that comes sooner waits until [`HOLD`] after that frame, and what
+/// arrives meanwhile, or while the link's queue has no room, joins it in one batch. So no message
+/// waits more than [`HOLD`] for others (an answer included), and only the link's room can make it
+/// wait longer. Ends when the transport is dropped and everything queued is sent, or when the
+/// link's side is gone.
 async fn write_batches(
     mut queue: tokio::sync::mpsc::UnboundedReceiver<Queued>,
     outgoing: tokio::sync::mpsc::Sender<Vec<u8>>,
 ) {
     // Each message's share of the queue is given back as soon as the writer has taken it.
     let mut carried: Option<String> = None;
+    let mut last_frame: Option<tokio::time::Instant> = None;
     loop {
         let first = match carried.take() {
             Some(first) => first,
@@ -85,6 +94,10 @@ async fn write_batches(
                 None => return,
             },
         };
+        // Soon after the last frame: gather until HOLD has passed since it.
+        if let Some(last) = last_frame {
+            tokio::time::sleep_until(last + HOLD).await;
+        }
         // Wait for room; what arrives meanwhile goes into the same batch.
         let Ok(permit) = outgoing.reserve().await else {
             return;
@@ -118,6 +131,7 @@ async fn write_batches(
                 return;
             }
         }
+        last_frame = Some(tokio::time::Instant::now());
     }
 }
 
@@ -279,16 +293,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn messages_that_wait_for_room_go_as_one_batch_and_nothing_waits_otherwise() {
-        // The link's queue has room for one message, and nobody takes it yet.
-        let (mut t, _tx, mut rx) = transport_with(1);
+    async fn a_message_goes_at_once_and_those_soon_after_a_frame_are_gathered() {
+        let (mut t, _tx, mut rx) = transport();
+        // Nothing sent for a while: it goes at once, alone.
+        let started = tokio::time::Instant::now();
         t.send_text(r#"{"id":"1"}"#.into()).await.unwrap();
-        // Alone: nothing else was waiting, so it went at once.
         assert_eq!(rx.recv().await.unwrap(), b"\x00{\"id\":\"1\"}".to_vec());
-        // The room is taken (by a message nobody has read); these three wait together and go
-        // as one batch, in order, when there is room.
-        t.send_text(r#"{"id":"0"}"#.into()).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(started.elapsed() < HOLD);
+        // Within HOLD of that frame: these wait until HOLD after it, and go as one batch, in order.
         t.send_text(r#"{"id":"2"}"#.into()).await.unwrap();
         t.send_text(r#"{"event":"a","seq":1}"#.into())
             .await
@@ -296,10 +308,44 @@ mod tests {
         t.send_text(r#"{"event":"b","seq":2}"#.into())
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let batch = rx.recv().await.unwrap();
+        let waited = started.elapsed();
+        assert!(
+            waited >= HOLD - std::time::Duration::from_millis(5),
+            "{waited:?}"
+        );
+        assert!(waited < HOLD * 4, "never much more than HOLD: {waited:?}");
+        assert_eq!(batch[0], LAST);
+        let parsed: serde_json::Value = serde_json::from_slice(&batch[1..]).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([{"id": "2"}, {"event": "a", "seq": 1}, {"event": "b", "seq": 2}])
+        );
+        // Quiet for longer than HOLD: the next one goes at once again.
+        tokio::time::sleep(HOLD * 2).await;
+        let quiet = tokio::time::Instant::now();
+        t.send_text(r#"{"id":"3"}"#.into()).await.unwrap();
+        rx.recv().await.unwrap();
+        assert!(quiet.elapsed() < HOLD, "{:?}", quiet.elapsed());
+    }
+
+    #[tokio::test]
+    async fn messages_that_wait_for_room_go_as_one_batch() {
+        // The link's queue has room for one message, and nobody takes it yet.
+        let (mut t, _tx, mut rx) = transport_with(1);
+        t.send_text(r#"{"id":"0"}"#.into()).await.unwrap();
+        tokio::time::sleep(HOLD * 2).await;
+        t.send_text(r#"{"id":"2"}"#.into()).await.unwrap();
+        tokio::time::sleep(HOLD * 2).await;
+        t.send_text(r#"{"event":"a","seq":1}"#.into())
+            .await
+            .unwrap();
+        t.send_text(r#"{"event":"b","seq":2}"#.into())
+            .await
+            .unwrap();
+        tokio::time::sleep(HOLD * 2).await;
         assert_eq!(rx.recv().await.unwrap(), b"\x00{\"id\":\"0\"}".to_vec());
         let batch = rx.recv().await.unwrap();
-        assert_eq!(batch[0], LAST);
         let parsed: serde_json::Value = serde_json::from_slice(&batch[1..]).unwrap();
         assert_eq!(
             parsed,
