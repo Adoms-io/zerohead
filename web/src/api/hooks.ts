@@ -9,6 +9,7 @@ import { mergeRunLogEntries, queryKeys } from "./events";
 import { fetchHealth } from "./http";
 import { useApi } from "./provider";
 import { hasSeenMark } from "./serverInfo";
+import { isApiError } from "./types";
 import type {
   Agent,
   AgentId,
@@ -515,20 +516,23 @@ export function useMarkRunSeen() {
 /**
  * Marks each failed run in `runs` that has not been seen: the owner opened it, or the task it
  * belongs to. It changes nothing else and wakes nothing (plan/07 §2). At most one call is in
- * flight per run, and a run marked here is never asked again. A call that fails is tried again
+ * flight per run. A run that was marked, or that the computer refused to mark (any answer but
+ * `internal`), is never asked again. A call that got no answer, or `internal`, is tried again
  * only when the connection comes back or the page is looked at again (focus or visibility):
- * never on a timer, and never because the page drew itself again. A computer below SEEN_MARK_API_LEVEL has no
- * seen mark, so nothing is sent to it.
+ * never on a timer, and never because the page drew itself again. A computer below
+ * SEEN_MARK_API_LEVEL has no seen mark, so nothing is sent to it.
  */
 export function useMarkFailedRunsSeen(
   companyId: CompanyId | null,
   runs: readonly Run[] | undefined,
 ) {
   const { connection } = useApi();
-  const { mutate } = useMarkRunSeen();
+  const { mutateAsync } = useMarkRunSeen();
   const inFlight = useRef(new Set<string>());
-  const marked = useRef(new Set<string>());
-  const refused = useRef(new Set<string>());
+  /** Marked, or refused by the computer: never asked again. */
+  const settled = useRef(new Set<string>());
+  /** The call failed without a refusal: it waits for the connection or a new look. */
+  const failed = useRef(new Set<string>());
   const [lookedAgain, setLookedAgain] = useState(0);
   const connected = connection.state === "connected";
   const seenMark = hasSeenMark(connection.server);
@@ -547,27 +551,27 @@ export function useMarkFailedRunsSeen(
 
   // Back online, or looked at again: the runs whose call failed may be tried once more.
   useEffect(() => {
-    refused.current.clear();
+    failed.current.clear();
   }, [connected, lookedAgain]);
 
   useEffect(() => {
     if (!companyId || !runs || !connected || !seenMark) return;
     for (const run of runs) {
       if (run.status !== "failed" || run.seen_at != null) continue;
-      if (inFlight.current.has(run.id) || marked.current.has(run.id) || refused.current.has(run.id)) {
-        continue;
-      }
-      inFlight.current.add(run.id);
-      mutate(
-        { company_id: companyId, run_id: run.id },
-        {
-          onSuccess: () => marked.current.add(run.id),
-          onError: () => refused.current.add(run.id),
-          onSettled: () => inFlight.current.delete(run.id),
-        },
-      );
+      const id = run.id;
+      if (inFlight.current.has(id) || settled.current.has(id) || failed.current.has(id)) continue;
+      inFlight.current.add(id);
+      // One promise per call: callbacks handed to `mutate` run only for the last of several calls
+      // made in a row, which would leave the other runs in flight for ever.
+      void mutateAsync({ company_id: companyId, run_id: id })
+        .then(
+          () => settled.current.add(id),
+          (error: unknown) =>
+            (isApiError(error) && error.code !== "internal" ? settled : failed).current.add(id),
+        )
+        .finally(() => inFlight.current.delete(id));
     }
-  }, [companyId, runs, connected, seenMark, mutate, lookedAgain]);
+  }, [companyId, runs, connected, seenMark, mutateAsync, lookedAgain]);
 }
 
 export function useCancelRun() {

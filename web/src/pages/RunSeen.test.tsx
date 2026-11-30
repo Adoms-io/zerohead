@@ -144,6 +144,66 @@ describe("the seen mark", () => {
       expect(calls.filter((c) => c.method === "runs.mark_seen").map((c) => c.params.run_id)).toEqual(["r2"]),
     );
   });
+
+  it("is tried again for every failed run of a task, not only the one asked last", async () => {
+    let fail = true;
+    const seen = new Set<string>();
+    const { calls } = await renderInShell({
+      entry: "/tasks/task-1",
+      routes: [{ path: "tasks/:taskId", element: <TaskDetailPage /> }],
+      handlers: {
+        "tasks.get": () => ({ task: TASK }),
+        "tasks.comments": () => ({ comments: [] }),
+        "agents.list": () => ({ agents: [ADA] }),
+        "runs.list": (p) =>
+          p.task_id
+            ? { runs: ["r3", "r2"].map((id) => run(id, "failed", seen.has(id) ? { seen_at: 3 } : {})) }
+            : { runs: [] },
+        "runs.mark_seen": (p) => {
+          if (fail) throw new RpcFailure("internal", "not now");
+          seen.add(p.run_id as string);
+          return { run: run(p.run_id as string, "failed", { seen_at: 3 }) };
+        },
+      },
+    });
+    const asked = () => calls.filter((c) => c.method === "runs.mark_seen").map((c) => c.params.run_id);
+    await waitFor(() => expect(asked()).toEqual(["r3", "r2"]));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(asked()).toHaveLength(2);
+    fail = false;
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(asked()).toEqual(["r3", "r2", "r3", "r2"]));
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(asked()).toHaveLength(4);
+  });
+
+  it("is not asked again once the computer has said no", async () => {
+    const failed = run("run-f", "failed");
+    const { calls } = await renderInShell({
+      entry: "/runs/run-f",
+      routes: [{ path: "runs/:runId", element: <RunDetailPage /> }],
+      handlers: {
+        "runs.get": () => ({ run: failed }),
+        "runs.log": () => ({ entries: [] }),
+        "runs.mark_seen": () => {
+          throw new RpcFailure("not_found", "no such run");
+        },
+      },
+    });
+    const marks = () => calls.filter((c) => c.method === "runs.mark_seen").length;
+    await waitFor(() => expect(marks()).toBe(1));
+    await new Promise((r) => setTimeout(r, 50));
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(marks()).toBe(1);
+  });
 });
 
 describe("the latest step of a run", () => {
