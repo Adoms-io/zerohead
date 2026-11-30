@@ -19,6 +19,7 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "tasks.update",
   "tasks.comment",
   "runs.cancel",
+  "runs.mark_seen",
   "memory.write",
   "memory.delete",
   "memory.undo",

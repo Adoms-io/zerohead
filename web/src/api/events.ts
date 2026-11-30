@@ -182,6 +182,25 @@ function updateLoadedRunLists(
   }
 }
 
+/** Replaces `run` in every loaded list that already holds it, and never adds it: a change to
+ *  an old run must not put it at the top of a list it is not part of. */
+function replaceInLoadedRunLists(
+  queryClient: QueryClient,
+  companyId: CompanyId,
+  run: Run,
+): void {
+  const cached = queryClient.getQueriesData<Run[]>({
+    queryKey: queryKeys.runsAll(companyId),
+  });
+  for (const [key, prev] of cached) {
+    if (!prev || !prev.some((existing) => existing.id === run.id)) continue;
+    queryClient.setQueryData<Run[]>(
+      key,
+      prev.map((existing) => (existing.id === run.id ? run : existing)),
+    );
+  }
+}
+
 export function applyEventToQueryCache(
   queryClient: QueryClient,
   frame: EventFrame,
@@ -243,9 +262,23 @@ export function applyEventToQueryCache(
       return;
     }
 
+    case "run.updated": {
+      const run: Run = frame.data.run;
+      queryClient.setQueryData<Run>(queryKeys.run(companyId, run.id), run);
+      replaceInLoadedRunLists(queryClient, companyId, run);
+      return;
+    }
+
     case "run.started":
     case "run.finished": {
-      const run: Run = frame.data.run;
+      const incoming: Run = frame.data.run;
+      // The end of a run is announced with the run as it was read at that moment, so a seen
+      // mark made just after can arrive first. A run never becomes unseen: keep the mark.
+      const known = queryClient.getQueryData<Run>(queryKeys.run(companyId, incoming.id));
+      const run: Run =
+        incoming.seen_at == null && known?.seen_at != null
+          ? { ...incoming, seen_at: known.seen_at }
+          : incoming;
       queryClient.setQueryData<Run>(queryKeys.run(companyId, run.id), run);
       updateLoadedRunLists(queryClient, companyId, run);
       void queryClient.invalidateQueries({ queryKey: queryKeys.runsAll(companyId) });

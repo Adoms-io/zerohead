@@ -493,6 +493,22 @@ export function useRunLog(companyId: CompanyId | null, runId: RunId | null) {
   });
 }
 
+/** Records that the owner opened a finished run. No screen calls it yet. */
+export function useMarkRunSeen() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: { company_id: CompanyId; run_id: RunId }) =>
+      (await client.rpc("runs.mark_seen", params)).run,
+    onSuccess: (run, params) => {
+      queryClient.setQueryData<Run>(queryKeys.run(params.company_id, run.id), run);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.runsAll(params.company_id),
+      });
+    },
+  });
+}
+
 export function useCancelRun() {
   const { client } = useApi();
   const queryClient = useQueryClient();

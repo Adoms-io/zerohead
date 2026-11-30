@@ -145,6 +145,20 @@ impl CompanyDb {
         Ok(runs.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Records that the owner opened a finished run: sets `seen_at` once and never changes it
+    /// again. Returns the run and whether this call changed it. A run that has not finished is
+    /// left alone (it can still fail, and then it must need the owner). Touches nothing else:
+    /// not `updated_at`, no wakeup, no checkout.
+    pub fn mark_run_seen(&self, id: &RunId) -> Result<(Run, bool)> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE runs SET seen_at = ?2
+             WHERE id = ?1 AND seen_at IS NULL AND status NOT IN ('queued', 'running')",
+            params![id.as_str(), now_ms()],
+        )? == 1;
+        Ok((get_run(&conn, id)?, changed))
+    }
+
     /// Runs that were claimed and have not finished, oldest first.
     pub fn unfinished_runs(&self) -> Result<Vec<Run>> {
         let conn = self.conn();
@@ -427,6 +441,7 @@ fn run_from_row(row: &Row<'_>) -> rusqlite::Result<Run> {
         output_tokens: row.get("output_tokens")?,
         cost_e7: row.get("cost_e7")?,
         estimated_cost_e7: row.get("estimated_cost_e7")?,
+        seen_at: row.get("seen_at")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -706,5 +721,40 @@ mod tests {
         let wakeup = db.pending_wakeups().unwrap().remove(0);
         db.drop_wakeup(&wakeup.id).unwrap();
         assert!(db.pending_wakeups().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_finished_run_is_marked_seen_once_and_a_running_one_is_left_alone() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        db.add_wakeup(&agent.id, None, WakeReason::Manual).unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        assert_eq!(run.seen_at, None, "a new run is unseen");
+
+        let (still, changed) = db.mark_run_seen(&run.id).unwrap();
+        assert!(
+            (still.seen_at, changed) == (None, false),
+            "queued: left alone"
+        );
+        db.mark_run_running(&run.id).unwrap();
+        assert!(!db.mark_run_seen(&run.id).unwrap().1, "running: left alone");
+
+        let failed = db.finish_run(&run.id, finish(RunStatus::Failed)).unwrap();
+        assert_eq!(failed.seen_at, None, "a failed run is unseen");
+
+        let (seen, changed) = db.mark_run_seen(&run.id).unwrap();
+        let first = seen.seen_at.expect("set now");
+        assert!(changed);
+        assert_eq!(seen.updated_at, failed.updated_at, "nothing else changes");
+        let (again, changed) = db.mark_run_seen(&run.id).unwrap();
+        assert!(!changed, "a second call changes nothing");
+        assert_eq!(again.seen_at, Some(first));
+        assert!(db.pending_wakeups().unwrap().is_empty(), "wakes nothing");
+
+        assert!(matches!(
+            db.mark_run_seen(&RunId::from("nope".to_owned())),
+            Err(StoreError::NotFound(_))
+        ));
     }
 }
