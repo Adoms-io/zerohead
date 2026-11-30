@@ -48,8 +48,9 @@ plus a Remote access screen in Settings, and both sides agree on versions, the r
 The redesign in `plan/07` is under way: step 1, the shared `design/` package (tokens, fonts, checks) with the
 web app switched to it in both themes, and the theme choice in Settings; step 2, the app shell (sidebar with the
 agents and the running line, More, the phone's strip and bottom bar), the agents' state with its page tint, and
-the new Home (the default screen). Next: step 3 (Tasks and one task), and everything not yet verified live
-(`plan/06-build-log.md`).
+the new Home (the default screen); and step 6, the website with its docs (`site/`, Nuxt), built as static files
+and deployed at `https://zerohead.app` with the words for a private source (2026-11-30). Next: step 3 (Tasks and
+one task), and everything not yet verified live (`plan/06-build-log.md`).
 
 ## Repo layout
 
@@ -73,6 +74,7 @@ the new Home (the default screen). Next: step 3 (Tasks and one task), and everyt
 | `connect/` | The hosted Connect service (TypeScript, Cloudflare Workers): accounts, relay, access passes, push relay. `connect/PROTOCOL.md` is the wire contract; `connect/README.md` |
 | `connect/device/` | The device library a browser uses to reach a computer through the relay. `connect/device/README.md` |
 | `design/` | `@zerohead/design`: `DESIGN.md` as CSS, no build step. `tokens.css` (colours of both themes and the four agents' states, fonts, corners, spacing; also the names the app used before), `fonts.css` with `fonts/` (Newsreader, Figtree, IBM Plex Mono as `woff2`, licences in `fonts/LICENSES/`), `tailwind.css` (an `@theme inline` map), `scripts/check.mjs` (values against `DESIGN.md`, what the app's old names point at, and contrast on every surface of every state, plain and under the current-item fill). `web/` links it (`link:../design`) |
+| `site/` | The public website and its docs: Nuxt 4 with Nuxt UI and Nuxt Content, generated as static files (`site/.output/public`). `site/content/home.yml` holds the home page's shared words and `site/content/source/` the words that depend on whether the source is public (`private.yml` or `public.yml`, only one loaded per build), `site/content/docs/` the docs (each folder a group, titled in `.navigation.yml`). Links `design/` (`link:../design`). `site/wrangler.jsonc` is its Cloudflare Workers static-assets deployment. `site/README.md` |
 | `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand. `web/public/push-sw.js` is the Web Push and notification-tap code, imported by the generated service worker (`importScripts` in `web/vite.config.ts`) |
 | `web/src/components/AppShell.tsx`, `web/src/pages/HomePage.tsx` | The shell (sidebar, running line, agent faces, More menu, setup steps, phone strip and bottom bar) and Home. Their CSS is `web/src/styles/shell.css`, plain classes after `plan/07-mockups/app.html`, tokens only |
 | `web/src/lib/agentsState.ts`, `web/src/lib/useAgentsState.ts` | The agents' state (`plan/07` §2): pure rules (state, what needs the owner in order, Home's sentence, each agent's line, setup steps) and the hook that feeds them from the app's queries and sets `data-agents-state` on `<html>` |
@@ -82,7 +84,8 @@ the new Home (the default screen). Next: step 3 (Tasks and one task), and everyt
 | `crates/runner/ADAPTER-NOTES.md` | Real CLI flags, documented formats, and adapter command lines (`claude_code`, `codex`, `opencode`, `pi`, `http`, `process`) |
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
-| `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux; the web app's checks and both of its builds; the design package's check; the Connect service's checks. Changes that only touch Markdown files don't run it, except `DESIGN.md` |
+| `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux; the web app's checks and both of its builds; the design package's check; the Connect service's checks. Changes that only touch Markdown files or `site/` don't run it, except `DESIGN.md` |
+| `.github/workflows/site.yml` | CI for the website: install, typecheck, static build and link check. Runs for changes under `site/` (Markdown included), `design/` and the file itself |
 | `scripts/` | Developer scripts. `cross-lint.sh` lints the workspace for macOS and Windows from Linux |
 
 ## Stack
@@ -90,8 +93,8 @@ the new Home (the default screen). Next: step 3 (Tasks and one task), and everyt
 Built so far: the Rust server (`crates/`, including company memory, connectors and the
 `claude_code`, `codex`, `opencode`, `pi`, `http`, and `process` adapters), the
 web app (`web/`, including the company memory, approvals, spending, notification and connector
-screens), and Connect's service, client and device library, wired into the server and CLI.
-Cursor (sidecar) is planned.
+screens), Connect's service, client and device library, wired into the server and CLI, and the
+website with its docs (`site/`). Cursor (sidecar) is planned.
 
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,
   running as a per-user background service. No WSL requirement.
@@ -109,6 +112,15 @@ Cursor (sidecar) is planned.
   Home is the index route (`/`); pairing and unknown paths land there. Team is the Agents screen
   (route `/agents`). Runs, Projects, Spending, Connectors, Activity, Approvals and Settings are
   under More.
+- **Website:** Nuxt 4 + Nuxt UI + Nuxt Content in `site/`, generated as static files and hosted on
+  Cloudflare Workers static assets. Colours, fonts and corners only from `design/`, bridged to Nuxt UI's
+  `--ui-*` variables in `site/app/assets/css/main.css`; dark by default, light when the system asks (no
+  switch). Icons from the installed Lucide set (`@iconify-json/lucide`), never the Iconify service. The page
+  loads nothing from another address. The editor is Nuxt Studio, loaded only by `pnpm --dir site dev` (or a
+  build with `STUDIO=1`); online editing is not set up (`site/README.md`). Two build-time settings:
+  `NUXT_PUBLIC_SITE_URL` (default `https://zerohead.app`) and `NUXT_PUBLIC_REPO_URL` (empty, the default: the
+  "not public yet" words of `site/content/source/private.yml`, a notice on every docs page, no GitHub links and
+  no "Edit this page"; set: the public words, the links and a `git clone` line).
 - **Connect service:** hosted accounts (Better Auth) and our own relay, in
   TypeScript. Each computer keeps one outbound WebSocket to the relay, and
   traffic is end-to-end encrypted. No Cloudflare Tunnels. Runs on Cloudflare
@@ -124,7 +136,8 @@ Cursor (sidecar) is planned.
 - **Connectors:** a generic MCP gateway (Streamable HTTP, static credentials sealed in the company database under `<data dir>/connector.key`) with GitHub, Slack and Google Workspace as presets. Slack and Google wait on OAuth sign-in, which does not exist yet. Agents see a connector's tools as `x_<slug>_<tool>`, only where the owner granted them; a tool can need the owner's approval per call (`external_action` approvals, one call each; the agent runs an approved call by its ID with the tool `approval_run`, since every run starts a fresh session).
 - **API types:** Rust types are the source of truth; the web app's TypeScript
   types are generated from them with ts-rs.
-- **Still open:** paid tiers and domain names. See `plan/03`.
+- **Domain:** `zerohead.app` is the website (the owner also holds `zerohead.dev`, which serves nothing yet).
+- **Still open:** paid tiers, and the Connect service's address. See `plan/03`.
 
 ## Commands
 
@@ -149,13 +162,24 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Web check & test | `pnpm --dir web typecheck && pnpm --dir web test` |
 | Design check | `pnpm --dir design check` (no install needed): every colour, corner and spacing value of `DESIGN.md` against `design/tokens.css`, the old names' targets, and contrast in both themes and all four agents' states; it prints the lowest ratios (`DESIGN.md`'s "Measured contrast"). Change both files together |
 | Web build | `pnpm --dir web build` (outputs `web/dist`); `pnpm --dir web build:hosted` builds the hosted app (outputs `web/dist-hosted`, which the Connect worker serves) |
+| Website: develop | `pnpm --dir site install --frozen-lockfile`, then `pnpm --dir site dev` (http://localhost:3000; Nuxt Studio's **Edit this page** writes to `site/content/`) |
+| Website: check | `pnpm --dir site typecheck`, then `pnpm --dir site generate && pnpm --dir site links` (every internal link of the build) |
+| Website: preview | `pnpm --dir site preview` after `generate` (wrangler dev, local only) |
+| Website: browser checks | `pnpm --dir site check [screenshot folder]` after `generate` (Playwright's Chromium): no request to another address, no console error, tokens only, keyboard, search, 404, 360 px. Not part of CI |
 | Web browser test | `pnpm --dir web e2e` (Playwright). Not part of CI. Build first: `pnpm --dir web build` and `cargo build -p zerohead -p zerohead-fake-agent` (the specs only build the binaries when they are missing, so a stale server would be used). `connectors.spec.ts` starts the stand-in MCP server (builds the `standin` example); `home.spec.ts` walks Home through its four states with the fake agent and saves the screenshots. Open screens with `openSection` (`e2e/helpers.ts`): Home, Tasks, Team and Memory are links, the rest are under More |
 | Real-agent smoke | `ZEROHEAD_REAL_AGENTS=1 cargo test -p zerohead-server --test real_agents -- --ignored --nocapture real_claude` (and `real_codex`). Ignored unless that variable is set. Each run spends the subscription. Never run these in CI, and never run them unless the owner asks |
 
 - The end-to-end gate is `crates/server/tests/e2e.rs`. Every change must keep it green.
 - Connect tests in Rust use `zerohead_link::testing` (feature `test-support`): a stand-in service on
-  loopback that issues real access passes. Nothing contacts a real service; never `wrangler login`
-  or deploy from an agent session.
+  loopback that issues real access passes. Nothing contacts a real service.
+- **Deploying:** the Connect service is never deployed from an agent session. The **website** (`site/`
+  only) may be deployed by an agent when the owner asks for that deploy; a later deploy needs a new ask,
+  unless the owner has said to keep the site in step with `main`. The agent uses the access the owner has
+  set up and never runs `wrangler login`. Deploy with `NUXT_PUBLIC_REPO_URL` set only when that repository
+  is public. `site/wrangler.jsonc` may name the site's own domain once the owner has named it; it never
+  holds an account id or a secret. The agent changes nothing else in the owner's Cloudflare account.
+- Colours in `site/` come only from the tokens, as in `web/`; `pnpm --dir site check` fails on any other
+  colour on screen. Words on the site say only what the code backs (`PRODUCT.md`, "Evidence on Hand").
 - Tests use `zerohead-fake-agent` (`crates/fake-agent`), found through
   `zerohead_fake_agent::binary_path()`. The real-agent smokes above are the only
   exception, and only when the owner asks.

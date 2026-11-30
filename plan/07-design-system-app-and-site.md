@@ -1,6 +1,6 @@
 # 07: Design system, app redesign and website
 
-This is the design for zerohead's new look, the app screens built on it, and the website with its docs. The owner chose the direction on 2026-11-30 after five rounds of mockups. Steps 1 (the `design/` package) and 2 (the app shell, the agents' state and Home) of §7 are built; the rest is not.
+This is the design for zerohead's new look, the app screens built on it, and the website with its docs. The owner chose the direction on 2026-11-30 after five rounds of mockups. Built so far: step 1 (the `design/` package), step 2 (the app shell, the agents' state and Home) and step 6 (`site/`, deployed at `https://zerohead.app`) of §7; the rest is not built yet.
 
 Three files work together:
 
@@ -104,17 +104,20 @@ Every existing feature keeps working. The redesign changes how screens look and 
 
 Approved picture: `plan/07-mockups/site.html`.
 
-- **Home**, top to bottom: top bar (mark, Docs, GitHub, docs search, Get started); the headline "Run a company of AI agents on your own computer.", one paragraph, Get started and Read the docs, and a status line ("Early. Free and open source under MIT. You build it from source; there is no installer yet."); a real screenshot of the app; three sections as two-column rows ("Agents work as employees.", "Built so it cannot run away with your money.", "Yours, on your computer."); "Start it." with the real commands; a footer. The running line runs down the left of the page.
+- **Home**, top to bottom: top bar (mark, Docs, GitHub, docs search, Get started); the headline "Run a company of AI agents on your own computer.", one paragraph, Get started and Read the docs, and a status line ("Early. Free and open source under MIT. You build it from source; there is no installer yet."); a picture of the app, today the designed Home (`home-needs.png`) with the caption "The new Home, as designed. It is being built now." until the built app can be shown; three sections as two-column rows ("Agents work as employees.", "Built so it cannot run away with your money.", "Yours, on your computer."); "Start it." with the real commands; a footer. The running line runs down the left of the page.
 - No pricing, waitlist, testimonials, logos or numbers: there are none (`PRODUCT.md`, Evidence on Hand). Phone access is labelled as in development.
-- **Docs:** a tree on the left, the page, "On this page" on the right, search, and "Edit this page". First tree: Get started (Quickstart, Build from source, Pair a browser); Using zerohead (Companies and agents, Tasks and runs, Company memory, Budgets and approvals, Connectors); Agents (Claude Code, Codex, OpenCode, Cursor, Pi, Scripts and HTTP); Reference (Settings, Command line). The pages are written from `README.md`, `AGENTS.md` and `plan/05`, and say only what is true.
+- Two sentences of the approved mockup changed when the site was built, because the code does not back them yet: the agents line drops Cursor ("Claude Code, Codex, OpenCode, Pi, or any script or HTTP service."; there is no Cursor adapter in this branch), and "Hand them tasks" says "You can watch each run live in its log, and cancel it." instead of "in plain sentences, with the raw log one click away" (the plain-sentence history is §3's "What happened", not built yet). Put both back when they become true. The words live in `site/content/home.yml`.
+- After review, two more: the agents line adds "So far only Claude Code has been run for real.", and "You approve what matters" says "An agent can stop and ask you before a risky step, and you can make an outside tool wait for your approval on every call." (the mockup's "Risky steps and outside tools wait for your decision, one call at a time." says more than the code: an agent asks only if it chooses to, and an outside tool waits only when the owner set it to).
+- **While the repository is private** (`NUXT_PUBLIC_REPO_URL` empty, the default) the site does not claim a public source: the page description ends "The source will be published under MIT.", the status line is "Early. The source is not public yet. It will be published under MIT. There is no installer.", "Start it." gets "Once the source is published, this is all it takes:", every docs page carries a notice, and there are no GitHub or edit links. With the address set, the words above, the links, and a `git clone` line on the Quickstart and Build from source pages. The social image says nothing about the source. The two sets of words are two files, `site/content/source/private.yml` and `public.yml`; a build loads only the one its setting picks, so the other set's words are in no file of the build (`pnpm --dir site check` searches every file). `site/content/home.yml` holds the words both share.
+- **Docs:** a tree on the left, the page, "On this page" on the right, previous and next, search (Ctrl K, from a static `search.json`, no server), code blocks with a copy button, and "Edit this page" (shown only when `NUXT_PUBLIC_REPO_URL` is set; the repository is private today). The tree as built: Get started (Quickstart, Build from source, Pair a browser); Using zerohead (Companies and agents, Tasks and runs, Company memory, Budgets and approvals, Connectors, Remote access); Agents (Claude Code, Codex, OpenCode, Pi, Scripts and HTTP; Cursor gets a page when its adapter lands); Reference (Settings, Command line). `/docs` opens the Quickstart. The pages are written from `README.md`, `AGENTS.md` and `plan/05`, and say only what is true.
 
 ### Stack, CMS and hosting
 
 - **Nuxt 4** with **Nuxt UI** and **Nuxt Content**. Pages and docs are Markdown in `site/content/`, kept in git.
 - **The CMS is Nuxt Studio** (free, MIT, self-hosted): it edits `site/content/` and commits to the repository. It needs a server route for sign-in, so it runs on a separate editing deployment; the public site is generated as static files. If Studio does not work on Cloudflare Workers (untested), the second choice is Decap CMS.
 - **Hosting:** Cloudflare Workers static assets. The owner sets up the domain and the Cloudflare account; after that, an agent may deploy the website when the owner asks, with the access the owner set up (the owner's answer, 2026-11-30). This applies to `site/` only: Connect is still never deployed from an agent session, and agents never run `wrangler login`.
-- Fonts, icons and images are files on the same address, like the app. Icons come from the Lucide collection installed locally (`@iconify-json/lucide`), so Nuxt UI never calls the Iconify service. There is no colour-mode switch (one theme).
-- The site loads nothing from another address. Its exact Content-Security-Policy is set in phase 6, after measuring what Nuxt generates: Nuxt writes inline scripts into static pages, so the site's policy may not match the hosted app's.
+- Fonts, icons and images are files on the same address, like the app. Icons come from the Lucide collection installed locally (`@iconify-json/lucide`), rendered as inline SVG, so Nuxt UI never calls the Iconify service. Dark by default, light when the visitor's system asks for it, from the package's two token sets with no script; there is no theme switch on the site.
+- The site loads nothing from another address (checked in a browser by `pnpm --dir site check`). **Content-Security-Policy, decided in step 6:** the site sends none for now. Each generated page carries two small inline scripts (an import map and `window.__NUXT__` with the public settings, both different on every build because they hold the build id) and one inline `<style>` with Nuxt UI's unused colour scales, so a strict policy would need per-build hashes. The site has no sign-in, no form and nothing from another address, so the cost is not worth it yet; revisit if the site ever gets either.
 - Avoid Nitro v3, Nuxt 5 and the CSS `light-dark()` function until they are stable.
 
 ## 6. Code layout
@@ -156,13 +159,27 @@ Answered by the owner on 2026-11-30:
 
 1. **Light theme:** build it now (§4).
 2. **Failed runs:** count as "needs you" until opened (§2).
-3. **Domain:** the owner sets it up with the Cloudflare account; then the website is deployed from here (§5).
+3. **Domain:** the owner sets it up with the Cloudflare account; then the website is deployed from here (§5). Done on 2026-11-30: the website is at `https://zerohead.app`, deployed from the commit of fix round 2 with `NUXT_PUBLIC_REPO_URL` empty (the source is private). `www.zerohead.app` and `zerohead.dev` serve nothing yet.
 4. **The Claude Design canvas:** kept up to date with the approved screens, beside `plan/07-mockups/`.
 
 None open.
 
-## 10. Not verified
+## 10. Later: Assistants
+
+The owner asked on 2026-11-30 to note this for later. It is not designed and not part of the order of work in §7.
+
+zerohead is built around a hierarchy: agents report to a manager in an org tree. The owner also wants a second section, called **Assistants** (or "Personal assistants"), where **each agent reports directly to the owner**: no manager above it and no coordinating agent in between.
+
+What this will need when it is designed:
+
+- A place in the sidebar beside Home, Tasks, Team and Memory.
+- A decision on where assistants live: inside a company with no manager, or outside any company, with their own memory and budget.
+- How the owner talks to one: most likely a conversation per assistant, not tasks handed down a tree.
+- The same safety rules as every agent: runs that end, budgets, approvals, and nothing that wakes an agent except the owner's decision.
+
+## 11. Not verified
 
 - The mockups are HTML drawings, not the app. The phone layout was only checked for overflow, and the animations only in still pictures.
-- Nuxt Studio on Cloudflare Workers, and Nuxt with a linked CSS package, are untested.
+- On the live site (`zerohead.app`), Cloudflare adds its own analytics script to every page (the zone's Web Analytics setting, seen on 2026-11-30). The build itself loads nothing from another address; the live site does until the owner turns that setting off (`site/README.md`, "Deploying").
+- Nuxt Studio on Cloudflare Workers is untested, and so is online editing (it needs a GitHub OAuth app and a server deployment, `site/README.md`). Studio in `pnpm --dir site dev` works: an edit in its Markdown editor was written to the file and changed only that line; an edit in the home page's form saved the right words but rewrote all of `home.yml`. Nuxt with the linked design package works.
 - Team, Memory and the screens under More are not drawn.
