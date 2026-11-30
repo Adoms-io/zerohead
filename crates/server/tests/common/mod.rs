@@ -204,14 +204,28 @@ impl Client {
         }
     }
 
-    /// Whether any event is waiting right now.
+    /// Whether no event arrives within `wait`. A frame that does arrive is kept for the next
+    /// `event()`, not dropped: a loop of `while !no_event_within(..) { event() }` would otherwise
+    /// eat two events a turn and wait forever when an odd number was left. A closed connection
+    /// counts as something happening, as before.
     pub async fn no_event_within(&mut self, wait: Duration) -> bool {
         if !self.events.is_empty() {
             return false;
         }
-        tokio::time::timeout(wait, self.socket.next())
-            .await
-            .is_err()
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            match tokio::time::timeout_at(deadline, self.socket.next()).await {
+                Err(_) => return true,
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    self.events
+                        .push_back(serde_json::from_str(text.as_str()).unwrap());
+                    return false;
+                }
+                // Pings and other control frames are not events.
+                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_)))) => {}
+                Ok(_) => return false,
+            }
+        }
     }
 }
 
