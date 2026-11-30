@@ -326,8 +326,9 @@ async fn settings_are_checked_against_their_adapter() {
         ("opencode", json!({"auto_approve": "yes"}), "auto_approve"),
         ("pi", json!({"provider": "openai"}), "provider"),
         ("pi", json!({"thinking": "deep"}), "thinking"),
-        ("cursor", json!({}), "cursor"),
-        ("cursor", json!({"command": "cursor"}), "cursor"),
+        ("cursor", json!({"sandbox": "enabled"}), "sandbox"),
+        ("cursor", json!({"model": "--force"}), "model"),
+        ("cursor", json!({"args": ["--api-key", "x"]}), "args"),
     ];
     for (adapter, config, named) in cases {
         let params = create_params(&company_id, "X", adapter, config.clone());
@@ -343,18 +344,6 @@ async fn settings_are_checked_against_their_adapter() {
             error.message
         );
     }
-    let error = client
-        .call(
-            "agents.create",
-            create_params(&company_id, "X", "cursor", json!({})),
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        error.message.contains("not available yet"),
-        "{}",
-        error.message
-    );
     assert!(
         client
             .ok("agents.list", json!({"company_id": company_id}))
@@ -381,6 +370,10 @@ async fn settings_are_checked_against_their_adapter() {
             "http",
             json!({"url": "http://127.0.0.1:9/run", "headers": {"X-Key": "abc"}}),
         ),
+        (
+            "cursor",
+            json!({"model": "gpt-5", "env": {"CURSOR_API_KEY": "key-1234567890"}}),
+        ),
         ("process", json!({"command": "run.sh"})),
     ] {
         let agent = client
@@ -393,8 +386,8 @@ async fn settings_are_checked_against_their_adapter() {
         assert_eq!(agent["adapter"], adapter);
     }
 
-    // An agent of a kind with no adapter that was stored earlier is shown as it is, can still be
-    // renamed, and cannot be given settings or moved to that kind.
+    // An agent saved earlier with settings the adapter does not have (a key typed in the wrong
+    // place) is shown with only the settings it has, and can still be renamed.
     let legacy = {
         let id: zerohead_core::CompanyId = company_id.as_str().into();
         let db = server.server.store().company(&id).unwrap();
@@ -425,14 +418,12 @@ async fn settings_are_checked_against_their_adapter() {
             json!({"company_id": company_id, "agent_id": legacy.id, "name": "Older"}),
         )
         .await;
-    let settings = json!({"company_id": company_id, "agent_id": legacy.id, "adapter": "cursor",
-        "adapter_config": {"command": "x"}});
-    assert_eq!(client.fails("agents.update", settings).await, "invalid");
-    let moved = json!({"company_id": company_id, "agent_id": got["id"], "adapter": "http"});
-    assert_eq!(client.fails("agents.update", moved).await, "invalid");
-    let to_cursor = json!({"company_id": company_id, "agent_id": got["id"], "adapter": "cursor",
-        "adapter_config": {}});
-    assert_eq!(client.fails("agents.update", to_cursor).await, "invalid");
+    // New settings go through the same checks as for a new agent.
+    let wrong = json!({"company_id": company_id, "agent_id": legacy.id,
+        "adapter_config": {"api_key": "sk-typed-in-a-wrong-key"}});
+    assert_eq!(client.fails("agents.update", wrong).await, "invalid");
+    // The refusal of a kind that has no adapter yet is tested where it can be: with the answer
+    // given (`engine::agent_config`), the engine's own run test, and the app's form tests.
     server.stop().await;
 }
 

@@ -1,4 +1,5 @@
-//! End-to-end tests through the server for the `process`, `http`, `opencode`, and `pi` adapters.
+//! End-to-end tests through the server for the `process`, `http`, `opencode`, `pi` and `cursor`
+//! adapters.
 //!
 //! Each test mirrors the gate in `e2e.rs`: start a real server, pair a device, create a company,
 //! an agent of that adapter kind, and a task, let the scheduler run it through `/mcp`, verify the
@@ -59,6 +60,14 @@ async fn assert_one_run_per_task(
 async fn run_fake_cli_adapter_e2e(adapter_name: &str, expect_session: bool, expect_usage: bool) {
     let server = TestServer::start().await;
     let mut client = server.client().await;
+    // The Cursor adapter adds one entry to the settings under the home folder: a temporary one,
+    // never the real one.
+    let home = tempfile::tempdir().unwrap();
+    let mut config = fake_agent("complete_task");
+    if adapter_name == "cursor" {
+        config["env"]["HOME"] = json!(home.path());
+        config["env"]["USERPROFILE"] = json!(home.path());
+    }
 
     let company = client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone();
     let company_id = company["id"].as_str().unwrap().to_owned();
@@ -74,7 +83,7 @@ async fn run_fake_cli_adapter_e2e(adapter_name: &str, expect_session: bool, expe
                 "name": "Ada",
                 "title": "Engineer",
                 "adapter": adapter_name,
-                "adapter_config": fake_agent("complete_task"),
+                "adapter_config": config,
             }),
         )
         .await["agent"]
@@ -137,6 +146,17 @@ async fn run_fake_cli_adapter_e2e(adapter_name: &str, expect_session: bool, expe
         assert_eq!(finished["cost_e7"], 123_000, "{adapter_name}: {finished}");
     }
 
+    if adapter_name == "cursor" {
+        // The CLI reports no price: the run is unpriced, never $0.
+        assert_eq!(finished["cost_e7"], Value::Null, "{finished}");
+        let settings = std::fs::read_to_string(home.path().join(".cursor/mcp.json")).unwrap();
+        let settings: Value = serde_json::from_str(&settings).unwrap();
+        assert_eq!(
+            settings["mcpServers"]["zerohead"]["headers"]["Authorization"],
+            "Bearer ${env:ZEROHEAD_MCP_TOKEN}"
+        );
+    }
+
     let params = json!({"company_id": company_id, "task_id": task["id"]});
     let done = client.ok("tasks.get", params.clone()).await["task"].clone();
     assert_eq!(done["status"], "done", "{adapter_name}");
@@ -160,6 +180,11 @@ async fn e2e_process_adapter_completes_a_task_in_one_run() {
 #[tokio::test]
 async fn e2e_opencode_adapter_completes_a_task_in_one_run() {
     run_fake_cli_adapter_e2e("opencode", true, true).await;
+}
+
+#[tokio::test]
+async fn e2e_cursor_adapter_completes_a_task_in_one_run() {
+    run_fake_cli_adapter_e2e("cursor", true, false).await;
 }
 
 #[tokio::test]

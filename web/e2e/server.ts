@@ -46,6 +46,8 @@ export interface RunningServer {
   baseUrl: string;
   pairingCode: string;
   homeDir: string;
+  /** The user's home folder as the agents the server starts see it (`HOME`, `USERPROFILE`). */
+  userHomeDir: string;
   projectDir: string;
   webDir: string;
   stop: () => Promise<void>;
@@ -65,9 +67,13 @@ export async function startZeroheadServer(
 
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "zerohead-web-e2e-"));
   const homeDir = path.join(tempRoot, "home");
+  // The agents the server starts get a home folder of their own, never the real one: the Cursor
+  // adapter adds an entry to `.cursor/mcp.json` there.
+  const userHomeDir = path.join(tempRoot, "user-home");
   const projectDir = path.join(tempRoot, "repo");
   const webDir = path.join(tempRoot, "web");
   fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(userHomeDir, { recursive: true });
   fs.mkdirSync(projectDir, { recursive: true });
   fs.cpSync(WEB_DIST_DIR, webDir, { recursive: true });
 
@@ -90,6 +96,8 @@ export async function startZeroheadServer(
       cwd: REPO_ROOT,
       env: {
         ...process.env,
+        HOME: userHomeDir,
+        USERPROFILE: userHomeDir,
         ...options.env,
         ZEROHEAD_FAKE_SCENARIO: options.fakeScenario ?? "complete_task",
       },
@@ -202,7 +210,7 @@ export async function startZeroheadServer(
       throw new Error(`Health check failed with ${healthRes.status}`);
     }
 
-    return { baseUrl, pairingCode, homeDir, projectDir, webDir, stop, cleanup };
+    return { baseUrl, pairingCode, homeDir, userHomeDir, projectDir, webDir, stop, cleanup };
   } catch (err) {
     await stop();
     cleanup();

@@ -1,7 +1,9 @@
-//! A stand-in for the Claude Code and Codex CLIs, for tests only.
+//! A stand-in for the Claude Code, Codex, OpenCode, Pi and Cursor CLIs, for tests only.
 //!
 //! Which stream it speaks comes from the arguments, the same ones the adapters pass: `exec` as the
-//! first argument is Codex, anything else is Claude Code. `ZEROHEAD_FAKE_SCENARIO` picks what it
+//! first argument is Codex, `run` OpenCode, `--mode json` Pi, `--trust` Cursor (whose agent reads
+//! zerohead's server from the `zerohead` entry of `<home>/.cursor/mcp.json`, expands `${env:NAME}`
+//! in it, and only loads it when `--approve-mcps` is there), anything else is Claude Code. `ZEROHEAD_FAKE_SCENARIO` picks what it
 //! does:
 //!
 //! - `text_only`: print a reply and succeed (the default).
@@ -46,6 +48,10 @@
 //! - `pi_no_key`: what Pi does with no provider API key: a message on stderr (naming
 //!   `ZEROHEAD_FAKE_EXTRA` when it is set), no stream, exit 1.
 //! - `pi_no_key_exit_zero`: the same, but the exit code is 0.
+//! - `cursor_not_signed_in`: what Cursor's CLI says with no sign-in (assumed text): a message on
+//!   stderr, no stream, exit 1.
+//! - `cursor_unknown`: unknown and malformed lines among the known ones, then a normal end.
+//! - `cursor_zero_exit_error`: a `result` line with `is_error: true`, then exit 0.
 //!
 //! `ZEROHEAD_FAKE_REPORT`, when set, is a path. At startup the process writes a JSON object
 //! there describing its arguments and the MCP config file. The token itself is never written.
@@ -69,6 +75,7 @@ enum Format {
     Codex,
     Opencode,
     Pi,
+    Cursor,
     Plain,
 }
 
@@ -86,6 +93,8 @@ fn main() -> ExitCode {
         Format::Opencode
     } else if args.windows(2).any(|pair| pair == ["--mode", "json"]) {
         Format::Pi
+    } else if args.iter().any(|arg| arg == "--trust") {
+        Format::Cursor
     } else {
         Format::Claude
     };
@@ -123,6 +132,9 @@ fn main() -> ExitCode {
         "pi_no_key_exit_zero" => pi_no_key(ExitCode::SUCCESS),
         "pi_zero_exit_error" => pi_zero_exit_error(),
         "pi_zero_exit_aborted" => pi_zero_exit_aborted(),
+        "cursor_not_signed_in" => cursor_not_signed_in(),
+        "cursor_unknown" => cursor_unknown(),
+        "cursor_zero_exit_error" => cursor_zero_exit_error(),
         other => {
             eprintln!("zerohead-fake-agent: unknown scenario `{other}`");
             ExitCode::from(2)
@@ -165,6 +177,11 @@ fn text_only(format: Format, prompt: &str) -> ExitCode {
             pi_text(&reply, true);
             pi_settle(false);
         }
+        Format::Cursor => {
+            cursor_init();
+            cursor_say(&reply);
+            cursor_result(false, &reply);
+        }
         Format::Plain => {
             for line in reply.lines() {
                 raw_line(line);
@@ -185,6 +202,7 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
             turn_started();
         }
         Format::Pi => pi_start(),
+        Format::Cursor => cursor_init(),
         Format::Opencode | Format::Plain => {}
     }
     match try_complete_task(format, args, prompt) {
@@ -203,6 +221,7 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     pi_text("Task completed.", true);
                     pi_settle(false);
                 }
+                Format::Cursor => cursor_result(false, "Task completed."),
                 Format::Plain => raw_line("Task completed."),
             }
             ExitCode::SUCCESS
@@ -218,6 +237,7 @@ fn complete_task(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     pi_error_end(&error);
                     pi_settle(false);
                 }
+                Format::Cursor => cursor_result(true, &error),
                 Format::Plain => eprintln!("{error}"),
             }
             ExitCode::FAILURE
@@ -239,6 +259,7 @@ fn try_complete_task(format: Format, args: &[String], prompt: &str) -> Result<()
         Format::Codex => Mcp::from_codex_args(args)?,
         Format::Opencode => Mcp::from_opencode_env()?,
         Format::Pi => Mcp::from_pi_args(args)?,
+        Format::Cursor => Mcp::from_cursor(args)?,
         Format::Plain => Mcp::from_process_env()?,
     };
 
@@ -276,6 +297,7 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
             turn_started();
         }
         Format::Pi => pi_start(),
+        Format::Cursor => cursor_init(),
         Format::Opencode | Format::Plain => {}
     }
     match try_write_memory(format, args, prompt) {
@@ -294,6 +316,7 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     pi_text("Memory updated and task completed.", true);
                     pi_settle(false);
                 }
+                Format::Cursor => cursor_result(false, "Memory updated and task completed."),
                 Format::Plain => raw_line("Memory updated and task completed."),
             }
             ExitCode::SUCCESS
@@ -309,6 +332,7 @@ fn write_memory(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     pi_error_end(&error);
                     pi_settle(false);
                 }
+                Format::Cursor => cursor_result(true, &error),
                 Format::Plain => eprintln!("{error}"),
             }
             ExitCode::FAILURE
@@ -330,6 +354,7 @@ fn try_write_memory(format: Format, args: &[String], prompt: &str) -> Result<(),
         Format::Codex => Mcp::from_codex_args(args)?,
         Format::Opencode => Mcp::from_opencode_env()?,
         Format::Pi => Mcp::from_pi_args(args)?,
+        Format::Cursor => Mcp::from_cursor(args)?,
         Format::Plain => Mcp::from_process_env()?,
     };
 
@@ -392,6 +417,15 @@ fn spend(format: Format) -> ExitCode {
             agent_message("Reporting spend.");
             turn_completed();
         }
+        Format::Cursor => {
+            cursor_init();
+            cursor_say("Reporting spend.");
+            // Cursor's stream carries no price: tokens only, if that.
+            emit(json!({
+                "type": "result", "subtype": "success", "is_error": false, "result": "spent",
+                "usage": {"inputTokens": 10, "outputTokens": 5}
+            }));
+        }
         Format::Opencode | Format::Pi | Format::Plain => {}
     }
     ExitCode::SUCCESS
@@ -407,6 +441,7 @@ fn ask_approval(format: Format, args: &[String], prompt: &str) -> ExitCode {
             thread_started();
             turn_started();
         }
+        Format::Cursor => cursor_init(),
         Format::Opencode | Format::Pi | Format::Plain => {}
     }
     match try_ask_approval(format, args, prompt) {
@@ -417,6 +452,7 @@ fn ask_approval(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     agent_message("Approval requested.");
                     turn_completed();
                 }
+                Format::Cursor => cursor_result(false, "Approval requested."),
                 Format::Opencode | Format::Pi | Format::Plain => {}
             }
             ExitCode::SUCCESS
@@ -425,6 +461,7 @@ fn ask_approval(format: Format, args: &[String], prompt: &str) -> ExitCode {
             match format {
                 Format::Claude => result(true, &error),
                 Format::Codex => emit(json!({"type": "error", "message": error})),
+                Format::Cursor => cursor_result(true, &error),
                 Format::Opencode | Format::Pi | Format::Plain => {}
             }
             ExitCode::FAILURE
@@ -476,6 +513,7 @@ fn use_connector(format: Format, args: &[String], prompt: &str) -> ExitCode {
             turn_started();
         }
         Format::Pi => pi_start(),
+        Format::Cursor => cursor_init(),
         Format::Opencode | Format::Plain => {}
     }
     let said = match try_use_connector(format, args, prompt) {
@@ -489,6 +527,7 @@ fn use_connector(format: Format, args: &[String], prompt: &str) -> ExitCode {
                     pi_error_end(&error);
                     pi_settle(false);
                 }
+                Format::Cursor => cursor_result(true, &error),
                 Format::Plain => eprintln!("{error}"),
             }
             return ExitCode::FAILURE;
@@ -508,6 +547,7 @@ fn use_connector(format: Format, args: &[String], prompt: &str) -> ExitCode {
             pi_text(&said, true);
             pi_settle(false);
         }
+        Format::Cursor => cursor_result(false, &said),
         Format::Plain => raw_line(&said),
     }
     ExitCode::SUCCESS
@@ -522,6 +562,7 @@ fn try_use_connector(format: Format, args: &[String], prompt: &str) -> Result<St
         Format::Codex => Mcp::from_codex_args(args)?,
         Format::Opencode => Mcp::from_opencode_env()?,
         Format::Pi => Mcp::from_pi_args(args)?,
+        Format::Cursor => Mcp::from_cursor(args)?,
         Format::Plain => Mcp::from_process_env()?,
     };
     mcp.request(
@@ -620,8 +661,9 @@ fn mcp_from(format: Format, args: &[String]) -> Result<Mcp, String> {
             Mcp::from_config(value_of(args, "--mcp-config").ok_or("no --mcp-config argument")?)
         }
         Format::Codex => Mcp::from_codex_args(args),
+        Format::Cursor => Mcp::from_cursor(args),
         Format::Opencode | Format::Pi | Format::Plain => {
-            Err("this scenario supports only the Claude and Codex formats".into())
+            Err("this scenario supports only the Claude, Codex and Cursor formats".into())
         }
     }
 }
@@ -641,6 +683,7 @@ fn fail(format: Format) -> ExitCode {
             pi_error_end("zerohead-fake-agent: failing on purpose");
             pi_settle(false);
         }
+        Format::Cursor => cursor_init(),
         Format::Opencode | Format::Plain => {}
     }
     eprintln!("zerohead-fake-agent: failing on purpose");
@@ -686,6 +729,7 @@ fn hang(format: Format) -> ExitCode {
         }
         Format::Codex => thread_started(),
         Format::Pi => pi_start(),
+        Format::Cursor => cursor_init(),
         Format::Opencode | Format::Plain => {}
     }
     let leaf = std::env::current_exe().and_then(|exe| {
@@ -716,6 +760,7 @@ fn no_turn(format: Format) -> ExitCode {
         Format::Claude => init(),
         Format::Codex => thread_started(),
         Format::Pi => pi_start(),
+        Format::Cursor => cursor_init(),
         Format::Opencode | Format::Plain => {}
     }
     ExitCode::SUCCESS
@@ -778,6 +823,12 @@ fn leak(format: Format, args: &[String], fail: bool) -> ExitCode {
                 pi_error_end(&blob);
             }
             pi_settle(false);
+        }
+        Format::Cursor => {
+            cursor_init();
+            cursor_say(&blob);
+            cursor_tool(&blob);
+            cursor_result(fail, &blob);
         }
         Format::Plain => {
             raw_line(&blob);
@@ -873,6 +924,9 @@ fn partial(format: Format) -> ExitCode {
             r#"{"type":"text","sessionID":"fake-session","part":{"text":"partial-ok"}}"#
         }
         Format::Pi => r#"{"type":"agent_settled","aborted":false}"#,
+        Format::Cursor => {
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"partial-ok","session_id":"fake-session"}"#
+        }
         Format::Plain => "partial-ok",
     };
     let mut stdout = std::io::stdout();
@@ -937,7 +991,7 @@ fn codex_tool(summary: &str) {
 
 fn discover_token(format: Format, args: &[String]) -> String {
     match format {
-        Format::Codex | Format::Opencode | Format::Pi => {
+        Format::Codex | Format::Opencode | Format::Pi | Format::Cursor => {
             std::env::var("ZEROHEAD_MCP_TOKEN").unwrap_or_default()
         }
         Format::Claude => {
@@ -988,6 +1042,11 @@ fn write_report(args: &[String], format: Format) {
             let p = d.as_ref().map(|root| root.join("mcp.json"));
             (p, d)
         }
+        Format::Cursor => {
+            let d = cursor_dir();
+            let p = d.as_ref().map(|root| root.join("mcp.json"));
+            (p, d)
+        }
         _ => {
             let p = value_of(args, "--mcp-config")
                 .filter(|value| !value.trim_start().starts_with('{'))
@@ -1020,6 +1079,9 @@ fn write_report(args: &[String], format: Format) {
         "dir_mode": dir.as_deref().and_then(file_mode),
         "token_in_file": token_in_file,
         "token_in_env": !token.is_empty() && std::env::var("ZEROHEAD_MCP_TOKEN").ok().as_deref() == Some(token.as_str()),
+        "args": args,
+        "cwd": std::env::current_dir().ok(),
+        "cursor_api_key": std::env::var("CURSOR_API_KEY").ok(),
         "run_id": std::env::var("ZEROHEAD_RUN_ID").ok(),
         "agent_id": std::env::var("ZEROHEAD_AGENT_ID").ok(),
         "task_id": std::env::var("ZEROHEAD_TASK_ID").ok(),
@@ -1064,6 +1126,7 @@ fn speak(format: Format, text: &str) {
         Format::Codex => agent_message(text),
         Format::Opencode => opencode_text(text),
         Format::Pi => pi_text(text, false),
+        Format::Cursor => cursor_say(text),
         Format::Plain => raw_line(text),
     }
 }
@@ -1202,6 +1265,27 @@ fn pi_no_key(exit: ExitCode) -> ExitCode {
     exit
 }
 
+fn cursor_not_signed_in() -> ExitCode {
+    eprintln!("Authentication required. Please run 'agent login' first, or set CURSOR_API_KEY.");
+    ExitCode::FAILURE
+}
+
+fn cursor_unknown() -> ExitCode {
+    cursor_init();
+    emit(json!({"type": "future_v9_event", "payload": {"count": 3}}));
+    raw_line("not-json malformed {line");
+    cursor_say("Recognized line.");
+    cursor_result(false, "Recognized line.");
+    ExitCode::SUCCESS
+}
+
+fn cursor_zero_exit_error() -> ExitCode {
+    cursor_init();
+    cursor_say("Started.");
+    cursor_result(true, "cursor reported an error despite exit 0");
+    ExitCode::SUCCESS
+}
+
 // Output.
 
 fn emit(line: Value) {
@@ -1214,6 +1298,56 @@ fn raw_line(line: &str) {
     let mut stdout = std::io::stdout().lock();
     let _ = writeln!(stdout, "{line}");
     let _ = stdout.flush();
+}
+
+fn cursor_init() {
+    emit(json!({
+        "type": "system", "subtype": "init", "apiKeySource": "env", "cwd": ".",
+        "session_id": "fake-session", "model": "Fake", "permissionMode": "default"
+    }));
+}
+
+fn cursor_say(text: &str) {
+    emit(json!({
+        "type": "assistant",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": text}]},
+        "session_id": "fake-session"
+    }));
+}
+
+fn cursor_result(is_error: bool, text: &str) {
+    emit(json!({
+        "type": "result",
+        "subtype": if is_error { "error" } else { "success" },
+        "is_error": is_error,
+        "duration_ms": 1,
+        "duration_api_ms": 1,
+        "result": text,
+        "session_id": "fake-session"
+    }));
+}
+
+/// A tool call whose text holds `summary`, as Cursor shows a shell tool.
+fn cursor_tool(summary: &str) {
+    let call = json!({"args": {"command": summary}});
+    emit(json!({
+        "type": "tool_call", "subtype": "started", "call_id": "call_leak",
+        "tool_call": {"shellToolCall": call}, "session_id": "fake-session"
+    }));
+    emit(json!({
+        "type": "tool_call", "subtype": "completed", "call_id": "call_leak",
+        "tool_call": {"shellToolCall": {
+            "args": {"command": summary},
+            "result": {"success": {"stdout": summary}}
+        }},
+        "session_id": "fake-session"
+    }));
+}
+
+/// The folder the Cursor CLI reads its settings from: `<home>/.cursor`.
+fn cursor_dir() -> Option<std::path::PathBuf> {
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(name).map(|home| std::path::PathBuf::from(home).join(".cursor"))
 }
 
 fn claude_noise() {
@@ -1393,6 +1527,31 @@ impl Mcp {
         Ok(Self { url, authorization })
     }
 
+    /// Reads the `zerohead` server the way Cursor's CLI does: from `<home>/.cursor/mcp.json`,
+    /// with `${env:NAME}` expanded, and only when `--approve-mcps` was given.
+    fn from_cursor(args: &[String]) -> Result<Self, String> {
+        if !args.iter().any(|arg| arg == "--approve-mcps") {
+            return Err("the MCP server `zerohead` is not approved (no --approve-mcps)".into());
+        }
+        let path = cursor_dir().ok_or("no home folder")?.join("mcp.json");
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("bad cursor mcp.json: {error}"))?;
+        let config: Value =
+            serde_json::from_str(&text).map_err(|error| format!("bad cursor mcp.json: {error}"))?;
+        let server = &config["mcpServers"]["zerohead"];
+        let url = expand_cursor_env(
+            server["url"]
+                .as_str()
+                .ok_or("cursor mcp.json has no mcpServers.zerohead.url")?,
+        )?;
+        let authorization = expand_cursor_env(
+            server["headers"]["Authorization"]
+                .as_str()
+                .ok_or("cursor mcp.json has no Authorization header")?,
+        )?;
+        Ok(Self { url, authorization })
+    }
+
     /// Reads the URL and private token file path from the `process` adapter's environment.
     fn from_process_env() -> Result<Self, String> {
         let url = std::env::var("ZEROHEAD_MCP_URL").map_err(|_| "ZEROHEAD_MCP_URL is not set")?;
@@ -1540,6 +1699,32 @@ impl Mcp {
                     "isError": is_error
                 }));
             }
+            Format::Cursor => {
+                let id = format!("call_{name}");
+                let call = json!({
+                    "args": {
+                        "name": format!("zerohead-{name}"),
+                        "args": arguments,
+                        "toolCallId": id,
+                        "providerIdentifier": "zerohead",
+                        "toolName": name
+                    }
+                });
+                emit(json!({
+                    "type": "tool_call", "subtype": "started", "call_id": id,
+                    "tool_call": {"mcpToolCall": call}, "session_id": "fake-session"
+                }));
+                let mut done = call;
+                done["result"] = if is_error {
+                    json!({"error": {"message": text}})
+                } else {
+                    json!({"success": {"content": [{"text": {"text": text}}], "isError": false}})
+                };
+                emit(json!({
+                    "type": "tool_call", "subtype": "completed", "call_id": id,
+                    "tool_call": {"mcpToolCall": done}, "session_id": "fake-session"
+                }));
+            }
             Format::Plain => {
                 raw_line(&format!("tool {name}: {text}"));
             }
@@ -1599,6 +1784,25 @@ fn expand_pi_env(input: &str) -> Result<String, String> {
         let after = &rest[start + 2..];
         let Some(end) = after.find('}') else {
             return Err("unterminated ${...} placeholder".to_owned());
+        };
+        let var = &after[..end];
+        let value = std::env::var(var).map_err(|_| format!("{var} is not set"))?;
+        out.push_str(&value);
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Expands `${env:NAME}` placeholders in Cursor `mcp.json` strings.
+fn expand_cursor_env(input: &str) -> Result<String, String> {
+    let mut out = String::new();
+    let mut rest = input;
+    while let Some(start) = rest.find("${env:") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 6..];
+        let Some(end) = after.find('}') else {
+            return Err("unterminated ${env:...} placeholder".to_owned());
         };
         let var = &after[..end];
         let value = std::env::var(var).map_err(|_| format!("{var} is not set"))?;

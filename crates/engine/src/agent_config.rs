@@ -96,8 +96,7 @@ const PI: &[Setting] = &[
 ];
 const HTTP: &[Setting] = &[req("url", Ty::Url)];
 const PROCESS: &[Setting] = &[req("command", Ty::Text)];
-/// What an unavailable kind (`cursor`) may still show, so an old agent is displayed as it is.
-const UNAVAILABLE: &[Setting] = &[opt("command", Ty::Text), opt("model", Ty::Text)];
+const CURSOR: &[Setting] = &[opt("command", Ty::Text), opt("model", Ty::Text)];
 
 fn settings(kind: AdapterKind) -> &'static [Setting] {
     match kind {
@@ -107,7 +106,7 @@ fn settings(kind: AdapterKind) -> &'static [Setting] {
         AdapterKind::Pi => PI,
         AdapterKind::Http => HTTP,
         AdapterKind::Process => PROCESS,
-        AdapterKind::Cursor => UNAVAILABLE,
+        AdapterKind::Cursor => CURSOR,
     }
 }
 
@@ -204,8 +203,19 @@ pub fn mask_event(event: Event) -> Event {
 /// name, and a name that is not sent is removed. A marker with nothing saved under that name is
 /// refused. The marker object is never stored. Errors name the setting and never contain a value.
 pub fn prepare(kind: AdapterKind, stored: Option<&Value>, sent: &Value) -> Result<Value, String> {
+    prepare_in(kind, stored, sent, &is_available)
+}
+
+/// [`prepare`] with the answer to "has this kind an adapter" given, so the refusal of a kind that
+/// has none can be tested while every kind has one.
+fn prepare_in(
+    kind: AdapterKind,
+    stored: Option<&Value>,
+    sent: &Value,
+    available: &dyn Fn(AdapterKind) -> bool,
+) -> Result<Value, String> {
     let name = enum_str(&kind);
-    if !is_available(kind) {
+    if !available(kind) {
         return Err(format!(
             "adapter: {name} is not available yet; there is no {name} adapter to run it"
         ));
@@ -251,6 +261,16 @@ pub fn prepare(kind: AdapterKind, stored: Option<&Value>, sent: &Value) -> Resul
             ));
         }
     }
+    // The model is passed to the program as a separate argument: one that starts with `-`
+    // would be read as a flag.
+    if kind == AdapterKind::Cursor
+        && out
+            .get("model")
+            .and_then(Value::as_str)
+            .is_some_and(|model| model.starts_with('-'))
+    {
+        return Err("adapter_config.model: must be a model name, not starting with `-`".to_owned());
+    }
     if kind == AdapterKind::Pi && out.contains_key("provider") && !out.contains_key("model") {
         return Err("adapter_config.provider: needs `model` as well for a pi agent".to_owned());
     }
@@ -279,6 +299,16 @@ pub fn for_update(
     new_kind: Option<AdapterKind>,
     sent: Option<&Value>,
 ) -> Result<Option<Value>, String> {
+    for_update_in(current_kind, stored, new_kind, sent, &is_available)
+}
+
+fn for_update_in(
+    current_kind: AdapterKind,
+    stored: &Value,
+    new_kind: Option<AdapterKind>,
+    sent: Option<&Value>,
+    available: &dyn Fn(AdapterKind) -> bool,
+) -> Result<Option<Value>, String> {
     let kind = new_kind.unwrap_or(current_kind);
     let kind_changed = kind != current_kind;
     if sent.is_none() && !kind_changed {
@@ -286,7 +316,7 @@ pub fn for_update(
     }
     let stored = (!kind_changed).then_some(stored);
     let empty = json!({});
-    prepare(kind, stored, sent.unwrap_or(&empty)).map(Some)
+    prepare_in(kind, stored, sent.unwrap_or(&empty), available).map(Some)
 }
 
 fn check_setting(adapter: &str, setting: &Setting, value: &Value) -> Result<Value, String> {
@@ -749,11 +779,6 @@ mod tests {
             assert!(message.starts_with("adapter_config"), "{config}: {message}");
             assert!(message.contains(named), "{config}: {message}");
         }
-        let message = err(AdapterKind::Cursor, None, json!({}));
-        assert!(
-            message.contains("cursor") && message.contains("not available yet"),
-            "{message}"
-        );
         assert_eq!(
             err(AdapterKind::Codex, None, json!("x")),
             "adapter_config must be an object"
@@ -866,6 +891,7 @@ mod tests {
             AdapterKind::ClaudeCode,
             AdapterKind::Codex,
             AdapterKind::Opencode,
+            AdapterKind::Cursor,
             AdapterKind::Pi,
             AdapterKind::Http,
             AdapterKind::Process,
@@ -947,6 +973,10 @@ mod tests {
                 json!({"agent": "build", "auto_approve": false, "model": "a/b"}),
             ),
             (
+                AdapterKind::Cursor,
+                json!({"command": "cursor-agent", "model": "gpt-5", "env": {"CURSOR_API_KEY": "key-1234567890"}}),
+            ),
+            (
                 AdapterKind::Pi,
                 json!({"provider": "openai", "model": "gpt", "thinking": "high", "tools": "a,b", "exclude_tools": "c", "session_dir": "d", "env": {"OPENAI_API_KEY": "sk-1234567890"}}),
             ),
@@ -961,6 +991,77 @@ mod tests {
         ];
         for (kind, config) in cases {
             assert_eq!(ok(kind, None, config.clone()), config, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_kind_with_no_adapter_is_refused_by_name_and_its_settings_are_not_replaced() {
+        // Every kind has an adapter today, so the answer is given: this is what the next kind that
+        // arrives before its adapter gets.
+        let none = |_: AdapterKind| false;
+        let message = prepare_in(AdapterKind::Cursor, None, &json!({}), &none).unwrap_err();
+        assert!(
+            message.contains("cursor") && message.contains("not available yet"),
+            "{message}"
+        );
+        let stored = json!({"command": "cursor-agent"});
+        // A rename sends nothing about the settings, so nothing is checked and nothing changes.
+        assert_eq!(
+            for_update_in(AdapterKind::Cursor, &stored, None, None, &none),
+            Ok(None)
+        );
+        for (new_kind, sent) in [
+            (Some(AdapterKind::Cursor), Some(json!({"command": "x"}))),
+            (None, Some(json!({"command": "x"}))),
+        ] {
+            let message =
+                for_update_in(AdapterKind::Cursor, &stored, new_kind, sent.as_ref(), &none)
+                    .unwrap_err();
+            assert!(message.contains("not available yet"), "{message}");
+        }
+        for sent in [Some(json!({})), None] {
+            let message = for_update_in(
+                AdapterKind::Process,
+                &json!({"command": "x"}),
+                Some(AdapterKind::Cursor),
+                sent.as_ref(),
+                &|kind| kind != AdapterKind::Cursor,
+            )
+            .unwrap_err();
+            assert!(message.contains("not available yet"), "{message}");
+        }
+        // What was stored for a kind is still shown, and only the settings it has.
+        let shown = mask(
+            AdapterKind::Cursor,
+            &json!({"command": "cursor-agent", "api_key": "sk-typed-in-a-wrong-key"}),
+        );
+        assert_eq!(shown, json!({"command": "cursor-agent"}));
+        assert!(is_available(AdapterKind::Cursor));
+    }
+
+    #[test]
+    fn a_cursor_agent_takes_a_command_a_model_and_an_environment_and_nothing_else() {
+        let good = json!({"command": "agent", "model": "sonnet-4-thinking",
+            "env": {"CURSOR_API_KEY": "key-1234567890"}});
+        assert_eq!(
+            ok(AdapterKind::Cursor, None, good.clone())["model"],
+            "sonnet-4-thinking"
+        );
+        let masked = mask(AdapterKind::Cursor, &good);
+        assert_eq!(masked["env"], json!({"CURSOR_API_KEY": {"set": true}}));
+        for (config, named) in [
+            (json!({"args": ["--api-key", "x"]}), "args"),
+            (json!({"sandbox": "enabled"}), "sandbox"),
+            (json!({"force": true}), "force"),
+            (json!({"secrets": ["abcdefghij"]}), "secrets"),
+            (json!({"model": "--force"}), "model"),
+            (json!({"model": ""}), "model"),
+            (json!({"model": 5}), "model"),
+            (json!({"headers": {"A": "b"}}), "headers"),
+        ] {
+            let message = err(AdapterKind::Cursor, None, config.clone());
+            assert!(message.starts_with("adapter_config"), "{config}: {message}");
+            assert!(message.contains(named), "{config}: {message}");
         }
     }
 

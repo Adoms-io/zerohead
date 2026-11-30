@@ -29,7 +29,7 @@ day one, and its main edge is living company memory (see `plan/02` §4).
 
 ## Status
 
-**Phase 1: the first build (`plan/04`) is merged into `main`. The core loop, company memory (server and web), six agent adapters, connectors (GitHub-style outside MCP servers) and zerohead Connect are in place:**
+**Phase 1: the first build (`plan/04`) is merged into `main`. The core loop, company memory (server and web), seven agent adapters, connectors (GitHub-style outside MCP servers) and zerohead Connect are in place:**
 the Rust workspace (including `memory` wired into prompts, `/mcp` tools, automatic
 handoffs and `/ws` API), the Claude Code, Codex, OpenCode, Pi, HTTP and process
 adapters, and the web app (including the memory screens). The server also has cost records, monthly dollar
@@ -68,7 +68,7 @@ listed in `plan/06-build-log.md`.
 | `web/src/hosted/` | Only the hosted build (`--mode hosted`, flag `__ZEROHEAD_HOSTED__`): the relay socket and its framing, sign in, this device, computers, the connection-problem screen, the account calls. `web/src/api/problems.ts` maps every close code to a state. The one API client (`web/src/api/ws.ts`) connects either way. Output: `web/dist-hosted` |
 | `connect/src/hosted-app.ts` | How the Connect worker serves `web/dist-hosted`: the headers and the policy of every response that carries the app (`plan/05` §9, "The hosted app") |
 | `crates/connectors/DESIGN.md` | Connectors: the design, the decisions made wiring them in, and every limit. `src/presets.json` is GitHub, Slack and Google Workspace as data. `tests/standin` is the stand-in MCP server the server's tests and the browser test use (`cargo run -p zerohead-connectors --example standin`) |
-| `crates/runner/ADAPTER-NOTES.md` | Real CLI flags, documented formats, and adapter command lines (`claude_code`, `codex`, `opencode`, `pi`, `http`, `process`) |
+| `crates/runner/ADAPTER-NOTES.md` | Real CLI flags, documented formats, and adapter command lines (`claude_code`, `codex`, `opencode`, `cursor`, `pi`, `http`, `process`) |
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
 | `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux; the web app's checks and both of its builds; the Connect service's checks. Changes that only touch Markdown files don't run it |
@@ -77,10 +77,9 @@ listed in `plan/06-build-log.md`.
 ## Stack
 
 Built so far: the Rust server (`crates/`, including company memory, connectors and the
-`claude_code`, `codex`, `opencode`, `pi`, `http`, and `process` adapters), the
+`claude_code`, `codex`, `opencode`, `cursor`, `pi`, `http`, and `process` adapters), the
 web app (`web/`, including the company memory, approvals, spending, notification and connector
 screens), and Connect's service, client and device library, wired into the server and CLI.
-Cursor (sidecar) is planned.
 
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,
   running as a per-user background service. No WSL requirement.
@@ -96,8 +95,12 @@ Cursor (sidecar) is planned.
 - **Push notifications:** Web Push straight from the server (VAPID, `sad-web-push`, a
   maintained pure-Rust fork of `web-push`); the sender is a trait, so tests inject a fake and
   no test contacts a push service.
-- **First agents:** Claude Code, Codex, OpenCode, Pi (CLIs), HTTP and process
-  adapters (built); Cursor (TypeScript SDK in a sidecar, planned).
+- **Agents:** Claude Code, Codex, OpenCode, Cursor (`cursor-agent`), Pi (CLIs), HTTP and process
+  adapters. Cursor is driven through its own command-line agent, which the owner installs and
+  signs in to; nothing of Cursor's is shipped, and there is no SDK sidecar. Its adapter adds one
+  static `zerohead` entry (no secret) to the owner's `~/.cursor/mcp.json` and nothing else outside
+  its own run (`plan/05` §5, `crates/runner/ADAPTER-NOTES.md`). Any test that starts it with an MCP
+  endpoint must give the run a temporary `HOME` and `USERPROFILE`, or it writes to the real one.
 - **Connectors:** a generic MCP gateway (Streamable HTTP, static credentials sealed in the company database under `<data dir>/connector.key`) with GitHub, Slack and Google Workspace as presets. Slack and Google wait on OAuth sign-in, which does not exist yet. Agents see a connector's tools as `x_<slug>_<tool>`, only where the owner granted them; a tool can need the owner's approval per call (`external_action` approvals, one call each; the agent runs an approved call by its ID with the tool `approval_run`, since every run starts a fresh session).
 - **API types:** Rust types are the source of truth; the web app's TypeScript
   types are generated from them with ts-rs.
@@ -126,7 +129,7 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Web check & test | `pnpm --dir web typecheck && pnpm --dir web test` |
 | Web build | `pnpm --dir web build` (outputs `web/dist`); `pnpm --dir web build:hosted` builds the hosted app (outputs `web/dist-hosted`, which the Connect worker serves) |
 | Web browser test | `pnpm --dir web e2e` (Playwright). Not part of CI. `connectors.spec.ts` starts the stand-in MCP server (builds the `standin` example) |
-| Real-agent smoke | `ZEROHEAD_REAL_AGENTS=1 cargo test -p zerohead-server --test real_agents -- --ignored --nocapture real_claude` (and `real_codex`). Ignored unless that variable is set. Each run spends the subscription. Never run these in CI, and never run them unless the owner asks |
+| Real-agent smoke | `ZEROHEAD_REAL_AGENTS=1 cargo test -p zerohead-server --test real_agents -- --ignored --nocapture real_claude` (and `real_codex`, `real_cursor`; the last adds the `zerohead` entry to the real `~/.cursor/mcp.json`). Ignored unless that variable is set. Each run spends the subscription. Never run these in CI, and never run them unless the owner asks |
 
 - The end-to-end gate is `crates/server/tests/e2e.rs`. Every change must keep it green.
 - Connect tests in Rust use `zerohead_link::testing` (feature `test-support`): a stand-in service on

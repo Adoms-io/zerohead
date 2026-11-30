@@ -1028,7 +1028,9 @@ async fn a_run_can_be_cancelled_and_its_token_dies_with_it() {
 #[tokio::test]
 async fn an_unsupported_adapter_fails_the_run_with_a_clear_error() {
     let h = harness_with(Mode::Succeed, |config| {
-        config.adapters = Arc::new(zerohead_runner::adapter);
+        // Every kind has an adapter today: this is the engine's answer to the next one that has
+        // none.
+        config.adapters = Arc::new(|kind| Err(zerohead_runner::RunnerError::Unsupported(kind)));
     });
     let agent = h.agent_with("Cody", |new| new.adapter = AdapterKind::Cursor);
     let task = h.task("Ship it", Some(&agent));

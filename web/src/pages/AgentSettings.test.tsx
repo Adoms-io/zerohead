@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { Agent } from "../api/types";
 import { ADA, RpcFailure, renderInShell } from "../test/harness";
+import { withoutAdapter } from "../test/noAdapter";
 import { AgentDetailPage } from "./AgentDetailPage";
 import { AgentsPage } from "./AgentsPage";
 
@@ -49,15 +50,20 @@ describe("agent settings screens", () => {
     expect(settings.textContent).not.toMatch(/true/);
   });
 
-  it("the agent screen says an agent of a kind with no adapter cannot run", async () => {
-    const old: Agent = { ...ADA, id: "agent-old", name: "Oldie", adapter: "cursor", adapter_config: { command: "cursor-agent" } };
-    await renderInShell({
-      entry: "/agents/agent-old",
-      routes: ROUTES,
-      handlers: handlers([old]),
+  describe("a kind that has no adapter yet", () => {
+    // Every kind has an adapter today: Cursor stands in for the next one.
+    withoutAdapter("cursor");
+
+    it("the agent screen says an agent of a kind with no adapter cannot run", async () => {
+      const old: Agent = { ...ADA, id: "agent-old", name: "Oldie", adapter: "cursor", adapter_config: { command: "cursor-agent" } };
+      await renderInShell({
+        entry: "/agents/agent-old",
+        routes: ROUTES,
+        handlers: handlers([old]),
+      });
+      expect(await screen.findByText(/Cursor is not available yet, so this agent cannot run\./)).toBeInTheDocument();
+      expect(screen.getByTestId("unavailable-settings")).toHaveTextContent("cursor-agent");
     });
-    expect(await screen.findByText(/Cursor is not available yet, so this agent cannot run\./)).toBeInTheDocument();
-    expect(screen.getByTestId("unavailable-settings")).toHaveTextContent("cursor-agent");
   });
 
   it("leaving a new agent form with typed text asks first, and keeping it keeps everything", async () => {

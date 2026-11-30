@@ -1,6 +1,6 @@
 //! Smoke tests against the real agent CLIs.
 //!
-//! Each one starts a real `claude` or `codex` process, which spends the owner's subscription,
+//! Each one starts a real `claude`, `codex` or `cursor-agent` process, which spends the owner's subscription,
 //! so they are ignored by default, need `ZEROHEAD_REAL_AGENTS=1` as well, and never run in CI.
 //! Run one by hand, and watch it:
 //!
@@ -177,4 +177,12 @@ async fn real_claude_code_finishes_a_task() {
 #[ignore = "starts a real codex process; run by hand with ZEROHEAD_REAL_AGENTS=1"]
 async fn real_codex_finishes_a_task() {
     a_real_agent_finishes_a_task("codex").await;
+}
+
+/// Uses the owner's real Cursor folder on purpose (that is where the sign-in is), so it adds the
+/// one `zerohead` entry to the real `~/.cursor/mcp.json`. It has never been run.
+#[tokio::test]
+#[ignore = "starts a real cursor-agent process; run by hand with ZEROHEAD_REAL_AGENTS=1"]
+async fn real_cursor_finishes_a_task() {
+    a_real_agent_finishes_a_task("cursor").await;
 }

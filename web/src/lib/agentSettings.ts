@@ -29,11 +29,16 @@ export interface KindSpec {
   notes: string[];
 }
 
-/** The kinds an agent can be given today: the ones that have an adapter behind them. */
+/**
+ * The kinds an agent can be given today: the ones that have an adapter behind them. A kind that
+ * exists before its adapter is left out: the form does not offer it, and an agent saved with it
+ * is shown as it is (see `specFor`).
+ */
 export const AVAILABLE_KINDS: readonly AdapterKind[] = [
   "claude_code",
   "codex",
   "opencode",
+  "cursor",
   "pi",
   "http",
   "process",
@@ -76,10 +81,7 @@ function model(placeholder: string, hint = "Optional. The model to use. Leave bl
   return { key: "model", label: "Model", hint, input: "text", placeholder };
 }
 
-export const KIND_SPECS: Record<
-  Exclude<AdapterKind, "cursor">,
-  KindSpec
-> = {
+export const KIND_SPECS: Record<AdapterKind, KindSpec> = {
   claude_code: {
     summary: "Runs the Claude Code command-line tool once per run.",
     fields: [
@@ -170,6 +172,20 @@ export const KIND_SPECS: Record<
     list: ENV_LIST,
     notes: [],
   },
+  cursor: {
+    summary: "Runs Cursor's command-line agent (`cursor-agent`) once per run.",
+    fields: [
+      command("cursor-agent"),
+      model("auto", "Optional. The model to use, for example `auto` or `gpt-5`. Leave blank for the model set in Cursor."),
+    ],
+    list: ENV_LIST,
+    notes: [
+      "Cursor signs in on this computer: run `cursor-agent login` once, as the same user that runs zerohead, or put CURSOR_API_KEY in the environment list above. zerohead never reads, copies or changes that sign-in.",
+      "To give each run zerohead's tools, zerohead adds one entry named “zerohead” to Cursor's own settings file, `.cursor/mcp.json` in your home folder. The entry holds no secret: it only names two environment variables that each run sets for itself. Everything else in the file is left exactly as it is, and the entry is added once. Cursor's own app will list it as a server that is not connected.",
+      "Cursor can approve MCP servers only all at once, so each run approves every MCP server in your Cursor settings and in the project's `.cursor/mcp.json`, not only zerohead's. Remove the ones you do not want an agent to use.",
+      "The agent runs with Cursor's “run everything” option, so nothing waits for an answer: it can edit files and run commands without asking, and Cursor's sandbox is off in that mode.",
+    ],
+  },
   pi: {
     summary: "Runs the Pi command-line tool once per run.",
     fields: [
@@ -255,7 +271,7 @@ export const KIND_SPECS: Record<
 };
 
 export function specFor(kind: AdapterKind): KindSpec | null {
-  return isAvailableKind(kind) ? KIND_SPECS[kind as keyof typeof KIND_SPECS] : null;
+  return isAvailableKind(kind) ? KIND_SPECS[kind] : null;
 }
 
 /** One row of a secret list as the form edits it. */

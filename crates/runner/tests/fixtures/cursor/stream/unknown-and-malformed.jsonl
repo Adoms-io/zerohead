@@ -1,0 +1,8 @@
+{"type":"system","subtype":"init","apiKeySource":"login","cwd":"/work/project","session_id":"s-odd","model":"Auto","permissionMode":"default"}
+{"type":"future_v9_event","payload":{"count":3}}
+not json at all {
+{"type":"tool_call","subtype":"started","call_id":"c1"}
+{"type":"tool_call","subtype":"weird","call_id":"c2","tool_call":{"readToolCall":{"args":{}}}}
+[1,2,3]
+
+{"type":"result","subtype":"success","duration_ms":1,"duration_api_ms":1,"is_error":false,"session_id":"s-odd"}

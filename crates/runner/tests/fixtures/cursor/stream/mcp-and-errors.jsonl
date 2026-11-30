@@ -1,0 +1,10 @@
+{"type":"system","subtype":"init","apiKeySource":"env","cwd":"/work/project","session_id":"s-mcp","model":"Auto","permissionMode":"default"}
+{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"mcpToolCall":{"args":{"name":"zerohead-task_comment","args":{"body":"Done","task_id":"t1"},"toolCallId":"c1","providerIdentifier":"zerohead","toolName":"task_comment"}}},"session_id":"s-mcp"}
+{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"mcpToolCall":{"args":{"name":"zerohead-task_comment","args":{"body":"Done","task_id":"t1"},"toolCallId":"c1","providerIdentifier":"zerohead","toolName":"task_comment"},"result":{"success":{"content":[{"text":{"text":"comment saved"}}],"isError":false}}}},"session_id":"s-mcp"}
+{"type":"tool_call","subtype":"started","call_id":"c2","tool_call":{"shellToolCall":{"args":{"command":"rm -rf /"}}},"session_id":"s-mcp"}
+{"type":"tool_call","subtype":"completed","call_id":"c2","tool_call":{"shellToolCall":{"args":{"command":"rm -rf /"},"result":{"rejected":{"reason":"not allowed"}}}},"session_id":"s-mcp"}
+{"type":"tool_call","subtype":"started","call_id":"c3","tool_call":{"writeToolCall":{"args":{"path":"/etc/x","fileText":"x"}}},"session_id":"s-mcp"}
+{"type":"tool_call","subtype":"completed","call_id":"c3","tool_call":{"writeToolCall":{"args":{"path":"/etc/x","fileText":"x"},"result":{"error":{"message":"denied"}}}},"session_id":"s-mcp"}
+{"type":"tool_call","subtype":"started","call_id":"c4","tool_call":{"function":{"name":"lookup","arguments":"{\"q\":1}"}},"session_id":"s-mcp"}
+{"type":"tool_call","subtype":"completed","call_id":"c4","tool_call":{"function":{"name":"lookup","arguments":"{\"q\":1}","result":{"success":{"content":"found"}}}},"session_id":"s-mcp"}
+{"type":"result","subtype":"success","duration_ms":10,"duration_api_ms":10,"is_error":false,"result":"done","session_id":"s-mcp"}

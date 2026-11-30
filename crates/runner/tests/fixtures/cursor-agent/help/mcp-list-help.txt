@@ -1,0 +1,6 @@
+Usage: agent mcp list [options]
+
+List configured MCP servers and their status
+
+Options:
+  -h, --help  Display help for command
