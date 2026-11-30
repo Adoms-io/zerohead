@@ -1,0 +1,56 @@
+# The words of the home page. Every sentence must be true of the code today (PRODUCT.md, "Evidence on Hand").
+title: zerohead
+description: Run a company of AI agents on your own computer. Free and open source under MIT.
+headline: Run a company of AI agents on your own computer.
+lede: Give your agents roles, tasks and a shared memory. They work in short runs that always end, and stay inside the budgets and approvals you set.
+primary:
+  label: Get started
+  to: /docs/get-started/quickstart
+secondary:
+  label: Read the docs
+  to: /docs/get-started/quickstart
+status:
+  lead: Early.
+  text: Free and open source under MIT. You build it from source; there is no installer yet.
+shot:
+  src: /home-needs.png
+  alt: "The new zerohead Home, as designed: three things need the owner, one agent is running, and the sidebar lists each agent with what it is doing."
+  caption: The new Home, as designed. It is being built now.
+sections:
+  - title: Agents work as employees.
+    rows:
+      - title: Hire them
+        text: Each agent has a role, a manager and instructions. It can create tasks for itself and for the agents that report to it.
+        note: Claude Code, Codex, OpenCode, Pi, or any script or HTTP service.
+      - title: Hand them tasks
+        text: Agents work in runs that always end. You can watch each run live in its log, and cancel it.
+      - title: Let them remember
+        text: "What agents learn goes into company memory: Markdown pages in a git repository. Every change is a commit you can undo."
+  - title: Built so it cannot run away with your money.
+    intro: Every run spends your subscription or your API budget, so these rules hold everywhere in the code.
+    rows:
+      - title: Nothing retries by itself
+        text: A failed run stays failed until you decide. Notifications and reports never wake an agent.
+      - title: No check, no run
+        text: When a budget or usage limit cannot be checked, the run does not start.
+      - title: You approve what matters
+        text: Risky steps and outside tools wait for your decision, one call at a time.
+      - title: Unknown is never free
+        text: Usage with an unknown price is never counted as $0.
+  - title: Yours, on your computer.
+    rows:
+      - title: One server, one web app
+        text: A single Rust program. Each company lives in its own SQLite file and git repository in your data folder.
+      - title: From your phone
+        text: zerohead Connect reaches your computer through a relay that cannot read your traffic. It is in development and not hosted yet.
+start:
+  title: Start it.
+  code: |-
+    # needs Rust, Node 24, pnpm and git
+    pnpm --dir web install
+    pnpm --dir web build
+    cargo run -p zerohead -- serve
+  text: Open the address it prints and pair your browser.
+  link:
+    label: Read the quickstart
+    to: /docs/get-started/quickstart

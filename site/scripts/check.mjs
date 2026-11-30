@@ -1,0 +1,253 @@
+// Browser checks of the generated site, run locally after `pnpm generate` (not in CI: it needs
+// Playwright's Chromium, `pnpm exec playwright install chromium`).
+//
+//   node scripts/check.mjs [screenshot folder]
+//
+// Serves .output/public as the Cloudflare deployment would (scripts/serve.mjs) and, in dark and light:
+// - opens the home page and two docs pages, follows a link, opens search (Ctrl K), types, follows a
+//   result, closes it with Escape, presses a copy button and opens the phone menu; fails on any
+//   request to another address, any same-origin request that fails, and any console error;
+// - checks the three fonts loaded from the site itself;
+// - checks every colour on screen (search open too) is one of the design tokens;
+// - tabs through the home page and a docs page: every link and button is reached, with a ring;
+// - checks the running line stands still under reduced motion, an unknown address answers 404,
+//   /docs opens the Quickstart, and nothing scrolls sideways at 360 px;
+// - with a folder given, saves screenshots of the home page (full) and the Quickstart at
+//   1440x900 and 360x780.
+import { mkdir } from 'node:fs/promises'
+import { chromium } from 'playwright'
+import { serve } from './serve.mjs'
+
+const shots = process.argv[2]
+if (shots) await mkdir(shots, { recursive: true })
+const { server, url } = await serve('.output/public')
+const origin = new URL(url).origin
+const browser = await chromium.launch()
+const failures = []
+const fail = msg => failures.push(msg)
+const QUICKSTART = '/docs/get-started/quickstart'
+
+async function open(scheme, viewport = { width: 1440, height: 900 }, extra = {}) {
+  const context = await browser.newContext({ colorScheme: scheme, viewport, ...extra })
+  const page = await context.newPage()
+  const label = `${scheme} ${viewport.width}`
+  page.on('console', m => m.type() === 'error' && !page.url().includes('/no-such-page') && fail(`[${label}] console error on ${page.url()}: ${m.text()}`))
+  page.on('pageerror', e => fail(`[${label}] page error on ${page.url()}: ${e.message}`))
+  page.on('request', r => {
+    const u = new URL(r.url())
+    if (!['data:', 'blob:'].includes(u.protocol) && u.origin !== origin) fail(`[${label}] request to another address: ${r.url()}`)
+    if (/sql_dump|\.wasm/.test(u.pathname)) fail(`[${label}] the browser loaded the content database: ${u.pathname}`)
+  })
+  page.on('response', r => {
+    if (r.status() >= 400 && !r.url().includes('/no-such-page')) fail(`[${label}] ${r.status()} for ${r.url()}`)
+  })
+  // A prefetch the browser drops when the page changes is not a failure.
+  page.on('requestfailed', r => r.failure()?.errorText !== 'net::ERR_ABORTED' && fail(`[${label}] request failed: ${r.url()} (${r.failure()?.errorText})`))
+  return { context, page }
+}
+
+// Every colour on screen must be a token value (or transparent).
+async function colours(page, where) {
+  const bad = await page.evaluate(() => {
+    const probe = document.createElement('i')
+    document.body.append(probe)
+    const norm = (v) => {
+      probe.style.color = ''
+      probe.style.color = v
+      return getComputedStyle(probe).color
+    }
+    const names = [...document.styleSheets].flatMap((s) => {
+      try {
+        return [...s.cssRules]
+      } catch {
+        return []
+      }
+    })
+    // Token names: every custom property declared on :root by the design package.
+    const tokens = new Set()
+    const root = getComputedStyle(document.documentElement)
+    for (const rule of names) {
+      const text = rule.cssText ?? ''
+      for (const m of text.matchAll(/(--[\w-]+)\s*:/g)) {
+        const v = root.getPropertyValue(m[1]).trim()
+        if (v && /^(#|rgb)/.test(v)) tokens.add(norm(v))
+      }
+    }
+    const allowed = new Set([...tokens, 'rgba(0, 0, 0, 0)'])
+    const out = new Set()
+    for (const el of document.querySelectorAll('body *')) {
+      if (el === probe) continue
+      const cs = getComputedStyle(el)
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue
+      const r = el.getBoundingClientRect()
+      if (!r.width || !r.height) continue
+      const check = (prop, value) => {
+        if (value && value !== 'none' && !allowed.has(value) && !value.startsWith('url(')) {
+          out.add(`${prop} ${value} on <${el.tagName.toLowerCase()} class="${el.getAttribute('class') ?? ''}">`)
+        }
+      }
+      if ([...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())) check('color', cs.color)
+      check('background-color', cs.backgroundColor)
+      for (const side of ['Top', 'Right', 'Bottom', 'Left']) {
+        if (parseFloat(cs[`border${side}Width`]) > 0 && cs[`border${side}Style`] !== 'none') check('border-color', cs[`border${side}Color`])
+      }
+      if (cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) > 0) check('outline-color', cs.outlineColor)
+      if (el instanceof SVGElement) {
+        if (cs.fill !== 'none' && !cs.fill.startsWith('url')) check('fill', cs.fill)
+        if (cs.stroke !== 'none') check('stroke', cs.stroke)
+      }
+      if (cs.boxShadow !== 'none') {
+        for (const c of cs.boxShadow.match(/rgba?\([^)]*\)|oklab\([^)]*\)|#\w+/g) ?? []) check('box-shadow', c)
+      }
+    }
+    probe.remove()
+    return [...out].slice(0, 15)
+  })
+  for (const b of bad) fail(`${where}: not a token: ${b}`)
+}
+
+async function fonts(page, where) {
+  const ok = await page.evaluate(async () => {
+    await document.fonts.ready
+    const loaded = [...document.fonts].filter(f => f.status === 'loaded').map(f => f.family.replaceAll('"', ''))
+    return ['Figtree', 'Newsreader', 'IBM Plex Mono'].filter(f => !loaded.includes(f))
+  })
+  if (ok.length) fail(`${where}: fonts not loaded: ${ok.join(', ')}`)
+}
+
+// Tab through the page: every visible link and button gets focus, with a visible ring.
+async function keyboard(page, where) {
+  const targets = await page.evaluate(() => [...document.querySelectorAll('a[href], button')]
+    .filter((el) => {
+      const r = el.getBoundingClientRect()
+      return r.width && r.height && getComputedStyle(el).visibility !== 'hidden' && !el.closest('[aria-hidden="true"]')
+    }).length)
+  const reached = new Set()
+  for (let i = 0; i < targets + 10; i++) {
+    await page.keyboard.press('Tab')
+    const info = await page.evaluate(() => {
+      const el = document.activeElement
+      if (!el || el === document.body) return null
+      const cs = getComputedStyle(el)
+      const ring = (cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) >= 2) || cs.boxShadow !== 'none'
+      if (!el.dataset.tabbed) el.dataset.tabbed = String(Math.random())
+      return { id: el.dataset.tabbed, ring, text: (el.textContent || el.getAttribute('aria-label') || '').trim().slice(0, 40) }
+    })
+    if (!info) continue
+    if (!info.ring) fail(`${where}: no visible focus ring on "${info.text}"`)
+    reached.add(info.id)
+  }
+  const missed = await page.evaluate(() => [...document.querySelectorAll('a[href], button')]
+    .filter((el) => {
+      const r = el.getBoundingClientRect()
+      return r.width && r.height && getComputedStyle(el).visibility !== 'hidden' && !el.dataset.tabbed
+    }).map(el => (el.textContent || el.getAttribute('aria-label') || '').trim().slice(0, 40)))
+  if (missed.length) fail(`${where}: Tab never reached: ${missed.join(' | ')}`)
+}
+
+async function noSideScroll(page, where) {
+  const over = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+  if (over > 0) fail(`${where}: the page scrolls sideways by ${over}px`)
+}
+
+try {
+for (const scheme of ['dark', 'light']) {
+  // Computer width.
+  {
+    const { context, page } = await open(scheme, { width: 1440, height: 900 }, { permissions: ['clipboard-read', 'clipboard-write'] })
+    await page.goto(url + '/', { waitUntil: 'networkidle' })
+    await fonts(page, `${scheme} home`)
+    await colours(page, `${scheme} home`)
+    if (shots) await page.screenshot({ path: `${shots}/home-1440-${scheme}.png`, fullPage: true })
+    await keyboard(page, `${scheme} home`)
+
+    // Follow "Get started" (client-side navigation).
+    await page.getByRole('link', { name: 'Get started' }).first().click()
+    await page.waitForURL(url + QUICKSTART)
+    await page.getByRole('heading', { level: 1, name: 'Quickstart' }).waitFor()
+    await page.goto(url + QUICKSTART, { waitUntil: 'networkidle' })
+    await fonts(page, `${scheme} quickstart`)
+    await colours(page, `${scheme} quickstart`)
+    if (shots) await page.screenshot({ path: `${shots}/quickstart-1440-${scheme}.png`, fullPage: true })
+    await keyboard(page, `${scheme} quickstart`)
+
+    // Copy button.
+    await page.locator('.code-block .copy').first().click()
+    const copied = await page.evaluate(() => navigator.clipboard.readText())
+    if (!copied.includes('cargo run -p zerohead -- serve')) fail(`${scheme}: the copy button copied ${JSON.stringify(copied)}`)
+
+    // Search: Ctrl K opens it, typing finds pages, Enter follows a result, Escape closes it.
+    await page.keyboard.press('Control+k')
+    const input = page.getByPlaceholder('Search the docs')
+    await input.waitFor()
+    await input.fill('budget')
+    const result = page.locator('[role="option"]', { hasText: /^Budgets and approvals/ }).first()
+    await result.waitFor()
+    await page.waitForTimeout(600) // let the list settle (it re-sorts as results come in) and the box finish opening
+    await colours(page, `${scheme} search open`)
+    if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/search-1440-${scheme}.png` })
+    await result.click()
+    await page.waitForFunction(() => location.pathname === '/docs/using-zerohead/budgets-and-approvals')
+    await page.keyboard.press('Control+k')
+    await input.waitFor()
+    await page.keyboard.press('Escape')
+    await input.waitFor({ state: 'hidden' })
+
+    // A second docs page through the tree.
+    await page.goto(url + '/docs/using-zerohead/connectors', { waitUntil: 'networkidle' })
+    await page.locator('.tree a', { hasText: 'Codex' }).click()
+    await page.waitForURL(url + '/docs/agents/codex')
+    await page.getByRole('heading', { level: 1, name: 'Codex' }).waitFor()
+    await colours(page, `${scheme} codex`)
+
+    // /docs opens the Quickstart; an unknown address answers 404 with the 404 page.
+    await page.goto(url + '/docs', { waitUntil: 'networkidle' })
+    if (new URL(page.url()).pathname !== QUICKSTART) fail(`${scheme}: /docs went to ${page.url()}`)
+    const res = await page.goto(url + '/no-such-page', { waitUntil: 'networkidle' })
+    if (res.status() !== 404) fail(`${scheme}: unknown address answered ${res.status()}`)
+    if (!(await page.getByText('There is no page here.').isVisible())) fail(`${scheme}: the 404 page is missing its words`)
+    await context.close()
+  }
+
+  // Phone width.
+  {
+    const { context, page } = await open(scheme, { width: 360, height: 780 }, { hasTouch: true, isMobile: true })
+    await page.goto(url + '/', { waitUntil: 'networkidle' })
+    await noSideScroll(page, `${scheme} 360 home`)
+    if (shots) await page.screenshot({ path: `${shots}/home-360-${scheme}.png`, fullPage: true })
+    await page.goto(url + QUICKSTART, { waitUntil: 'networkidle' })
+    await noSideScroll(page, `${scheme} 360 quickstart`)
+    if (shots) await page.screenshot({ path: `${shots}/quickstart-360-${scheme}.png`, fullPage: true })
+    await page.getByRole('button', { name: 'Menu' }).click()
+    await page.locator('#site-menu .tree a', { hasText: 'Pair a browser' }).click()
+    await page.waitForURL(url + '/docs/get-started/pair-a-browser')
+    await page.locator('#site-menu').waitFor({ state: 'hidden', timeout: 3000 }).catch(() => fail(`${scheme} 360: the menu stayed open after a link`))
+    await noSideScroll(page, `${scheme} 360 pair`)
+    await context.close()
+  }
+}
+
+// Reduced motion: the running line's segment does not move.
+{
+  const { context, page } = await open('dark', { width: 1440, height: 900 }, { reducedMotion: 'reduce' })
+  await page.goto(url + '/', { waitUntil: 'networkidle' })
+  const moving = await page.evaluate(() => {
+    const cs = getComputedStyle(document.querySelector('.runline'), '::after')
+    return cs.animationName !== 'none' && parseFloat(cs.animationDuration) > 0 && cs.opacity !== '0'
+  })
+  if (moving) fail('reduced motion: the running line still moves')
+  await context.close()
+}
+
+} catch (e) {
+  fail(`stopped: ${e.message.split('\n')[0]} at ${e.stack.split('\n').find(l => l.includes('check.mjs'))?.trim()}`)
+}
+
+await browser.close()
+server.close()
+if (failures.length) {
+  console.error([...new Set(failures)].join('\n'))
+  console.error(`\n${new Set(failures).size} failure(s).`)
+  process.exit(1)
+}
+console.log('Browser checks passed: no other address, no console errors, tokens only, keyboard, search, 404, phone.')

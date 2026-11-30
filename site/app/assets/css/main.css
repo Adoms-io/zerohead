@@ -1,0 +1,817 @@
+/*
+ * The site's styles. Colours, fonts and corners come only from @zerohead/design (DESIGN.md);
+ * no colour value is typed here. Sizes and gaps follow plan/07-mockups/site.html.
+ */
+@import "tailwindcss";
+@import "@nuxt/ui";
+@import "@zerohead/design/fonts.css";
+@import "@zerohead/design/tokens.css";
+@import "@zerohead/design/tailwind.css";
+
+/* ---------- The bridge: design tokens into Nuxt UI's theme variables ----------
+ * Unlayered, so these win over Nuxt UI's own (layered) values in both themes. The tokens
+ * switch between dark and light by themselves, so Nuxt UI's .dark class is never needed. */
+:root {
+  --ui-bg: var(--page);
+  --ui-bg-muted: var(--side);
+  --ui-bg-elevated: var(--raised);
+  --ui-bg-accented: var(--current);
+  --ui-bg-inverted: var(--action);
+  --ui-text: var(--text-secondary);
+  --ui-text-dimmed: var(--text-muted);
+  --ui-text-muted: var(--text-muted);
+  --ui-text-toned: var(--text-secondary);
+  --ui-text-highlighted: var(--text);
+  --ui-text-inverted: var(--action-text);
+  --ui-border: var(--line);
+  --ui-border-muted: var(--line);
+  --ui-border-accented: var(--field-line);
+  --ui-border-inverted: var(--action);
+
+  /* Nuxt UI's semantic colours. No red, no green; amber only means "needs the owner". */
+  --ui-primary: var(--text);
+  --ui-secondary: var(--text-secondary);
+  --ui-neutral: var(--text-secondary);
+  --ui-info: var(--text-secondary);
+  --ui-success: var(--text-secondary);
+  --ui-error: var(--text);
+  --ui-warning: var(--light);
+
+  --ui-radius: var(--rounded-control);
+  --ui-container: 1120px;
+  --ui-header-height: 60px;
+
+  /* The site's layout values (the mockup's). */
+  --col: 1120px;
+  --gut: clamp(20px, 5vw, 56px);
+}
+
+/* ---------- Base ---------- */
+html {
+  background: var(--page);
+}
+body {
+  margin: 0;
+  background: var(--page);
+  color: var(--text);
+  font-family: var(--font-body);
+  font-size: 16px;
+  line-height: 1.55;
+  -webkit-font-smoothing: antialiased;
+}
+::selection {
+  background: var(--current);
+  color: var(--text);
+}
+a {
+  color: inherit;
+  text-decoration: none;
+}
+:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 3px;
+  border-radius: var(--rounded-control);
+}
+svg.i,
+.i {
+  width: 17px;
+  height: 17px;
+  flex: none;
+}
+/* Lucide icons are strokes in the text colour; their root carries no fill. */
+svg.iconify,
+svg.i {
+  fill: none;
+}
+.skip {
+  position: absolute;
+  left: 12px;
+  top: -60px;
+  z-index: 50;
+  padding: 8px 12px;
+  border-radius: var(--rounded-control);
+  background: var(--action);
+  color: var(--action-text);
+  font-size: 14px;
+}
+.skip:focus {
+  top: 12px;
+}
+
+.site {
+  position: relative;
+  min-height: 100vh;
+  overflow-x: clip;
+}
+.inner {
+  max-width: var(--col);
+  margin: 0 auto;
+  padding: 0 var(--gut);
+}
+
+/* ---------- Top bar ---------- */
+.bar {
+  border-bottom: 1px solid var(--line);
+}
+.bar .inner {
+  display: flex;
+  align-items: center;
+  gap: 28px;
+  height: 60px;
+}
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-title);
+  font-size: 20px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+.mark {
+  width: 21px;
+  height: 21px;
+  flex: none;
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.mark .life {
+  stroke: none;
+  fill: var(--water);
+}
+.links {
+  display: flex;
+  gap: 22px;
+  font-size: 14.5px;
+  color: var(--text-secondary);
+}
+.links a:hover,
+.links a[aria-current] {
+  color: var(--text);
+}
+.bar-end {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  width: 240px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-control);
+  background: var(--side);
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 13.5px;
+  cursor: pointer;
+}
+.search:hover {
+  color: var(--text-secondary);
+}
+.search kbd {
+  margin-left: auto;
+  font: 12px var(--font-body);
+  color: var(--text-muted);
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-control);
+  padding: 1px 5px;
+}
+.menu-btn {
+  display: none;
+}
+
+/* ---------- Buttons ---------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 42px;
+  padding: 0 18px;
+  border-radius: var(--rounded-control);
+  font: inherit;
+  font-size: 15px;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  color: var(--text);
+  white-space: nowrap;
+  cursor: pointer;
+  background: transparent;
+}
+.btn:hover {
+  background: var(--hover);
+}
+.btn.main {
+  background: var(--action);
+  border-color: var(--action);
+  color: var(--action-text);
+}
+.btn.main:hover {
+  background: var(--action-hover);
+}
+.btn.small {
+  height: 34px;
+  padding: 0 14px;
+  font-size: 14px;
+}
+
+/* ---------- The running line: the app sidebar's edge, down the left of the page ---------- */
+.runline {
+  position: absolute;
+  top: 60px;
+  bottom: 0;
+  left: max(calc(var(--gut) / 2), calc(50% - var(--col) / 2 + var(--gut) / 2 - 1px));
+  width: 1px;
+  background: var(--line);
+  pointer-events: none;
+  overflow: hidden;
+}
+.runline::after {
+  content: "";
+  position: absolute;
+  left: -0.5px;
+  width: 2px;
+  height: 120px;
+  top: -120px;
+  background: var(--water);
+  animation: run 9s linear infinite;
+}
+@keyframes run {
+  from {
+    top: -120px;
+  }
+  to {
+    top: 100%;
+  }
+}
+
+/* ---------- Home ---------- */
+.hero {
+  padding: 96px 0 56px;
+}
+.hero h1 {
+  margin: 0;
+  max-width: 13em;
+  font-family: var(--font-title);
+  font-weight: 400;
+  font-size: clamp(40px, 6vw, 66px);
+  line-height: 1.04;
+  letter-spacing: -0.022em;
+  text-wrap: balance;
+}
+.lede {
+  margin: 22px 0 0;
+  max-width: 34em;
+  font-size: 19px;
+  line-height: 1.55;
+  color: var(--text-secondary);
+  text-wrap: pretty;
+}
+.acts {
+  margin-top: 32px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.status {
+  margin: 22px 0 0;
+  font-size: 14px;
+  color: var(--text-muted);
+}
+.status b {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.shot {
+  margin: 8px 0 0;
+}
+.shot img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: var(--rounded-site-shot);
+  border: 1px solid var(--line);
+}
+.shot figcaption {
+  margin-top: 12px;
+  font-size: 14px;
+  color: var(--text-muted);
+}
+.band {
+  padding: 88px 0 0;
+}
+.band h2 {
+  margin: 0;
+  font-family: var(--font-title);
+  font-weight: 400;
+  font-size: clamp(28px, 3.4vw, 38px);
+  line-height: 1.12;
+  letter-spacing: -0.016em;
+  max-width: 18em;
+  text-wrap: balance;
+}
+.band .intro {
+  margin: 14px 0 0;
+  max-width: 36em;
+  font-size: 17px;
+  color: var(--text-secondary);
+}
+.rows {
+  margin: 34px 0 0;
+  border-top: 1px solid var(--line);
+}
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr);
+  gap: 12px 40px;
+  padding: 22px 0;
+  border-bottom: 1px solid var(--line);
+}
+.row dt {
+  font-size: 17px;
+  font-weight: 600;
+}
+.row dd {
+  margin: 0;
+  font-size: 16px;
+  color: var(--text-secondary);
+  max-width: 40em;
+}
+.agents-line {
+  margin: 10px 0 0;
+  font-size: 14px;
+  color: var(--text-muted);
+}
+.code {
+  margin: 28px 0 0;
+  max-width: 640px;
+  padding: 18px 20px;
+  border-radius: var(--rounded-card);
+  background: var(--side);
+  border: 1px solid var(--line);
+  font: 14px/1.75 var(--font-code);
+  color: var(--text-secondary);
+  white-space: pre;
+  overflow-x: auto;
+}
+.code .dim {
+  color: var(--text-muted);
+}
+.more {
+  margin: 16px 0 0;
+  font-size: 15px;
+  color: var(--text-secondary);
+}
+.more a,
+.prose-link {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 0.22em;
+  text-decoration-color: var(--text-muted);
+}
+
+/* ---------- Footer ---------- */
+.foot {
+  margin-top: 104px;
+  border-top: 1px solid var(--line);
+}
+.foot .inner {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 26px;
+  align-items: center;
+  padding-top: 26px;
+  padding-bottom: 32px;
+  font-size: 14px;
+  color: var(--text-muted);
+}
+.foot a:hover {
+  color: var(--text-secondary);
+}
+.foot .brand {
+  font-size: 17px;
+  color: var(--text-secondary);
+}
+
+/* ---------- Docs ---------- */
+.docs {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr) 190px;
+  gap: 48px;
+  padding-top: 36px;
+  padding-bottom: 64px;
+}
+.tree {
+  font-size: 14px;
+}
+.tree h3 {
+  margin: 20px 0 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.tree h3:first-child {
+  margin-top: 0;
+}
+.tree a {
+  display: block;
+  padding: 5px 10px;
+  margin-left: -10px;
+  border-radius: var(--rounded-control);
+  color: var(--text-secondary);
+}
+.tree a:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.tree a[aria-current] {
+  background: var(--hover);
+  color: var(--text);
+  font-weight: 600;
+}
+.tree-wrap {
+  position: sticky;
+  top: 24px;
+  align-self: start;
+}
+.article {
+  max-width: 68ch;
+  min-width: 0;
+}
+.crumb {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--text-muted);
+}
+.article h1 {
+  margin: 6px 0 0;
+  font-family: var(--font-title);
+  font-weight: 400;
+  font-size: 44px;
+  line-height: 1.08;
+  letter-spacing: -0.018em;
+}
+.article .lede {
+  font-size: 18px;
+  margin-top: 14px;
+}
+.pager {
+  margin-top: 48px;
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+  color: var(--text-muted);
+}
+.pager a {
+  display: grid;
+  gap: 2px;
+}
+.pager a.next {
+  text-align: right;
+  margin-left: auto;
+}
+.pager a b {
+  font-size: 15.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.pager a:hover b {
+  text-decoration: underline;
+  text-underline-offset: 0.22em;
+  text-decoration-color: var(--text-muted);
+}
+.edit {
+  margin: 14px 0 0;
+  font-size: 13.5px;
+  color: var(--text-muted);
+}
+.edit a:hover {
+  color: var(--text-secondary);
+}
+.toc {
+  font-size: 13.5px;
+  position: sticky;
+  top: 24px;
+  align-self: start;
+}
+.toc p {
+  margin: 0 0 8px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.toc a {
+  display: block;
+  padding: 4px 0;
+  color: var(--text-muted);
+}
+.toc a:hover,
+.toc a[aria-current] {
+  color: var(--text);
+}
+
+/* The page body (Markdown), as the mockup's article. */
+.prose h2 {
+  margin: 40px 0 0;
+  font-size: 21px;
+  font-weight: 650;
+  letter-spacing: -0.005em;
+  color: var(--text);
+  scroll-margin-top: 24px;
+}
+.prose h3 {
+  margin: 28px 0 0;
+  font-size: 17px;
+  font-weight: 650;
+  color: var(--text);
+  scroll-margin-top: 24px;
+}
+.prose h2 a,
+.prose h3 a {
+  color: inherit;
+  text-decoration: none;
+}
+.prose p,
+.prose li,
+.prose td {
+  color: var(--text-secondary);
+}
+.prose p {
+  margin: 12px 0 0;
+}
+.prose strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.prose a:not(h2 a, h3 a) {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 0.22em;
+  text-decoration-color: var(--text-muted);
+}
+.prose ul,
+.prose ol {
+  margin: 12px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.prose ul {
+  list-style: none;
+}
+.prose ul > li {
+  padding-left: 18px;
+  position: relative;
+}
+.prose ul > li::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 0.72em;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+.prose ol {
+  padding-left: 22px;
+  list-style: decimal;
+}
+.prose ol > li::marker {
+  color: var(--text-muted);
+}
+.prose :not(pre) > code {
+  font: 14px var(--font-code);
+  color: var(--text);
+  background: var(--raised);
+  padding: 1px 5px;
+  border-radius: var(--rounded-control);
+  overflow-wrap: anywhere;
+}
+.prose table {
+  margin: 16px 0 0;
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 15px;
+  display: block;
+  overflow-x: auto;
+}
+.prose th {
+  text-align: left;
+  font-weight: 600;
+  color: var(--text);
+}
+.prose th,
+.prose td {
+  padding: 8px 12px 8px 0;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+.prose blockquote {
+  margin: 16px 0 0;
+  padding-left: 16px;
+  border-left: 1px solid var(--line);
+}
+
+/* Code blocks: the mockup's .code, with Nuxt UI's copy button. */
+.prose .code-block {
+  position: relative;
+  margin: 16px 0 0;
+}
+.prose .code-block pre {
+  margin: 0;
+  padding: 18px 52px 18px 20px;
+  border-radius: var(--rounded-card);
+  background: var(--side);
+  border: 1px solid var(--line);
+  font: 14px/1.75 var(--font-code);
+  color: var(--text-secondary);
+  white-space: pre;
+  overflow-x: auto;
+}
+.prose .code-block pre code {
+  font: inherit;
+  background: none;
+  padding: 0;
+  color: inherit;
+}
+.copy {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-control);
+  background: var(--side);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.copy:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+/* Callouts (::note): the mockup's note, raised, no border, no colour. */
+.prose .note {
+  margin: 22px 0 0;
+  padding: 14px 16px;
+  border-radius: var(--rounded-card);
+  background: var(--raised);
+  font-size: 15px;
+  color: var(--text-secondary);
+}
+.prose .note > :first-child {
+  margin-top: 0;
+}
+
+/* ---------- Phone menu ---------- */
+.sheet {
+  border-bottom: 1px solid var(--line);
+  padding: 8px 0 20px;
+}
+.sheet .inner {
+  display: grid;
+  gap: 4px;
+}
+.sheet a,
+.sheet button.row-link {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 10px;
+  margin: 0 -10px;
+  border-radius: var(--rounded-control);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 16px;
+  background: none;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
+}
+.sheet a:hover,
+.sheet button.row-link:hover,
+.sheet a[aria-current] {
+  background: var(--hover);
+  color: var(--text);
+}
+.sheet .tree {
+  margin-top: 12px;
+  font-size: 16px;
+}
+.sheet .tree a {
+  margin: 0 0 0 -10px;
+}
+
+/* ---------- 404 ---------- */
+.lost {
+  padding: 96px 0 0;
+}
+.lost h1 {
+  margin: 0;
+  font-family: var(--font-title);
+  font-weight: 400;
+  font-size: clamp(36px, 5vw, 52px);
+  line-height: 1.08;
+  letter-spacing: -0.018em;
+}
+
+/* ---------- Narrow screens (the mockup's breakpoints) ---------- */
+@media (max-width: 1000px) {
+  .docs {
+    grid-template-columns: 200px minmax(0, 1fr);
+    gap: 36px;
+  }
+  .toc {
+    display: none;
+  }
+  .search {
+    width: 180px;
+  }
+}
+@media (max-width: 700px) {
+  .links,
+  .bar-end .search,
+  .bar-end .btn {
+    display: none;
+  }
+  .menu-btn {
+    display: grid;
+    place-items: center;
+    width: 44px;
+    height: 44px;
+    border: 0;
+    border-radius: var(--rounded-control);
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  .hero {
+    padding: 56px 0 40px;
+  }
+  .lede {
+    font-size: 17px;
+  }
+  .row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+  .band {
+    padding-top: 64px;
+  }
+  .docs {
+    grid-template-columns: minmax(0, 1fr);
+    padding-top: 24px;
+  }
+  .docs > .tree-wrap {
+    display: none;
+  }
+  .article h1 {
+    font-size: 34px;
+  }
+  .runline {
+    display: none;
+  }
+  .btn {
+    height: 44px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .runline::after {
+    animation: none;
+    opacity: 0;
+  }
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0s !important;
+    animation-duration: 0s !important;
+  }
+}
+
+/* ---------- Search (Nuxt UI's command palette), kept to the tokens ----------
+ * Unlayered, so these win over Nuxt UI's utility classes (which mix colours with transparency). */
+[role="option"] mark {
+  background: var(--current);
+  color: var(--text);
+}
+[role="option"][data-highlighted]::before {
+  background: var(--hover);
+}
+/* The search field is the box's only field and holds the caret; the box itself shows where focus is. */
+[role="dialog"] input:focus-visible {
+  outline: none;
+}
