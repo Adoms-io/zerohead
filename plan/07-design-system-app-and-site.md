@@ -30,7 +30,7 @@ The whole app reflects one state for the selected company. When several apply, t
 | State | When (from the engine's own facts, `plan/05` §7) | What changes |
 |---|---|---|
 | **Stopped** | The company has a spend fault (`budgets.list` answers a `fault`, and every agent carries `AgentHold::SpendFault`), or every agent is held by the company budget (`AgentHold::BudgetReached` whose `scope` is the company) | Title "Everything is stopped." with the reason; the running line is amber and still; every agent shows "Held"; one card with the way out as its main button. A spend fault: **Acknowledge**, which opens a confirmation saying spend could not be recorded, with a link to Activity (raising a budget does not clear a fault). The company budget: **Raise budget**, which opens the budget form |
-| **Needs you** | Any pending approval of the company (`approvals.list`, every kind, including `external_action`), any memory proposal waiting for review (`memory.proposals`), or any agent of the company held by its own budget (`AgentHold::BudgetReached` whose `scope` is the agent) | Title "N things need you."; cards for each, at most three then "Show all N"; the running line is amber, and its water segment still travels while an agent runs |
+| **Needs you** | Any pending approval of the company (`approvals.list`, every kind, including `external_action`), any memory proposal waiting for review (`memory.proposals`), any agent of the company held by its own budget (`AgentHold::BudgetReached` whose `scope` is the agent), or any failed run not yet seen | Title "N things need you."; cards for each, at most three then "Show all N"; the running line is amber, and its water segment still travels while an agent runs |
 | **Working** | At least one run of the company is running (`runs.list` and the run events the app already receives) | Title "N agents are at work."; the water segment travels down the running line; working agents' faces pulse |
 | **Quiet** | None of the above | Title "All quiet."; everything still |
 
@@ -40,7 +40,7 @@ The whole app reflects one state for the selected company. When several apply, t
 - The page tint changes with the state, as set in `DESIGN.md`, and stays subtle.
 - Everything that changes is also said in words, and every animation stops under `prefers-reduced-motion`.
 - The state comes from data the app already receives: agents with their `holds`, runs, approvals, and the budget fault from `budgets.list`. The first build adds no server method for it. If the app turns out to need several requests per screen to compute it, a server-side summary is a later change.
-- **Failed runs** say "Failed" in plain text with an alert icon, in run lists and on the task. They are not amber and do not count toward "needs you" in the first build, because the server has no mark for a failure the owner has already seen. Whether to add one is question 2 in §9.
+- **Failed runs** count as "needs you" until the owner has opened them (the owner's answer, 2026-11-30). The server adds a seen mark: runs carry `seen_at`, and `runs.mark_seen {company_id, run_id}` sets it; opening a failed run, or the task it belongs to, marks it seen. A failed run that has not been seen is amber with the word "Failed"; once seen it is plain text with an alert icon. Marking a run seen changes nothing else and never wakes an agent. Runs that failed before the change count as seen, so an upgrade does not flood Home.
 
 ## 3. The app
 
@@ -94,7 +94,7 @@ Every existing feature keeps working. The redesign changes how screens look and 
 - **Components are not shared.** The app builds its own in React; the website uses Nuxt UI themed through the tokens. Both follow `DESIGN.md`'s Components section.
 - `web/` and `site/` depend on it with `"@zerohead/design": "link:../design"`. No root workspace for now.
 - The tokens the app uses today map like this: `--accent`, `--accent-solid` and `--accent-text` become the main button (the text colour, filled) and links (the text colour, underlined); `--accent-soft` becomes `stone-current`; `--warning*` becomes amber, used only where something needs the owner; `--danger*` and `--success*` become plain text with an icon, and destructive actions become outline buttons with a confirmation.
-- One theme, dark: the light block and the `prefers-color-scheme` switch are removed (question 1 in §9 asks about a light theme later).
+- Two themes, dark and light, built now (the owner's answer, 2026-11-30). `tokens.css` holds both; the theme follows the system unless the owner picks Dark or Light in Settings, which is kept in this browser. The bundled script sets the theme before the first paint; there is no inline script, so the hosted app's policy holds.
 
 ## 5. The website
 
@@ -108,7 +108,7 @@ Approved picture: `plan/07-mockups/site.html`.
 
 - **Nuxt 4** with **Nuxt UI** and **Nuxt Content**. Pages and docs are Markdown in `site/content/`, kept in git.
 - **The CMS is Nuxt Studio** (free, MIT, self-hosted): it edits `site/content/` and commits to the repository. It needs a server route for sign-in, so it runs on a separate editing deployment; the public site is generated as static files. If Studio does not work on Cloudflare Workers (untested), the second choice is Decap CMS.
-- **Hosting:** Cloudflare Workers static assets. Deploying is set up by the owner; agents never log in to Cloudflare or deploy.
+- **Hosting:** Cloudflare Workers static assets. The owner sets up the domain and the Cloudflare account; after that, an agent may deploy the website when the owner asks, with the access the owner set up (the owner's answer, 2026-11-30). This applies to `site/` only: Connect is still never deployed from an agent session, and agents never run `wrangler login`.
 - Fonts, icons and images are files on the same address, like the app. Icons come from the Lucide collection installed locally (`@iconify-json/lucide`), so Nuxt UI never calls the Iconify service. There is no colour-mode switch (one theme).
 - The site loads nothing from another address. Its exact Content-Security-Policy is set in phase 6, after measuring what Nuxt generates: Nuxt writes inline scripts into static pages, so the site's policy may not match the hosted app's.
 - Avoid Nitro v3, Nuxt 5 and the CSS `light-dark()` function until they are stable.
@@ -134,7 +134,7 @@ Each step is its own branch and pull request, and each keeps the end-to-end test
 5. **The other screens** (Runs, Projects, Spending, Connectors, Activity, Settings) and the phone layout, checked at 360 px.
 6. **`site/`.** Home page, docs with the first pages, then a trial of Nuxt Studio on its own deployment.
 
-A step-by-step build plan is written after the owner approves this document.
+The owner said to build on 2026-11-30. The server's seen mark for failed runs (§2) is built beside step 1 and used by step 2.
 
 ## 8. How each step is checked
 
@@ -146,10 +146,14 @@ A step-by-step build plan is written after the owner approves this document.
 
 ## 9. Questions for the owner
 
-1. **Light theme.** The first build has one dark theme. Should the app also have a light one later?
-2. **Failed runs.** Should a failed run count as "needs you" until the owner has opened it? It needs a small server change (a "seen" mark).
-3. **Domain** for the website (already open in `plan/03`).
-4. **The Claude Design canvas** made during the mockups: keep it up to date, or let `plan/07-mockups/` be the only reference?
+Answered by the owner on 2026-11-30:
+
+1. **Light theme:** build it now (§4).
+2. **Failed runs:** count as "needs you" until opened (§2).
+3. **Domain:** the owner sets it up with the Cloudflare account; then the website is deployed from here (§5).
+4. **The Claude Design canvas:** kept up to date with the approved screens, beside `plan/07-mockups/`.
+
+None open.
 
 ## 10. Not verified
 

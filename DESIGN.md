@@ -26,6 +26,31 @@ colors:
   action-text: "#191917"
   action-hover: "#fbf7ee"
   field-line: "#6e6a62"
+  # Light theme: the same roles, the same names with a light- prefix.
+  light-working-page: "#f3f1ec"
+  light-working-side: "#e9e6df"
+  light-working-raised: "#fcfbf8"
+  light-quiet-page: "#f1f2f3"
+  light-quiet-side: "#e7e8ea"
+  light-quiet-raised: "#fbfbfc"
+  light-needs-page: "#f4f1ea"
+  light-needs-side: "#eae6dd"
+  light-needs-raised: "#fdfbf7"
+  light-stopped-page: "#eceeef"
+  light-stopped-side: "#e2e4e6"
+  light-stopped-raised: "#f7f8f9"
+  light-hover: "rgb(29 28 25 / .05)"
+  light-current: "rgb(29 28 25 / .08)"
+  light-line: "rgb(29 28 25 / .12)"
+  light-text: "#1d1c19"
+  light-text-secondary: "#4a463f"
+  light-text-muted: "#655f55"
+  light-water: "#3c7f74"
+  light-light: "#8c5208"
+  light-action: "#1d1c19"
+  light-action-text: "#f3f1ec"
+  light-action-hover: "#33312c"
+  light-field-line: "#7f7a70"
 typography:
   title:
     fontFamily: "Newsreader, Georgia, serif"
@@ -125,7 +150,7 @@ It is an app, not a website: a sidebar with the sections and the agents, and a w
 
 The whole page follows the agents. One state wins, in this order: **stopped**, **needs you**, **working**, **quiet**. The state sets the page tint (a few shades apart, never more), the sentence that titles Home, and the sidebar's running line.
 
-There is one theme, dark. The approved pictures are in `plan/07-mockups/` (`app.html` and `site.html` are clickable).
+There are two themes. **Dark** is the default and the one the pictures show; **light** keeps the same roles in light stone (warm off-white, a darker sidebar, near-white cards, near-black text, a darker water and amber so they stay readable). Settings offers System, Dark and Light. The approved pictures are in `plan/07-mockups/` (`app.html` and `site.html` are clickable).
 
 ## Colors
 
@@ -151,6 +176,8 @@ There is one theme, dark. The approved pictures are in `plan/07-mockups/` (`app.
 **Water moves, stone never does.** Only things tied to a running agent move. Every animation stops under reduced motion, and the state is still said in words.
 
 **No red and no green.** A failed run says "Failed" in plain text with an alert icon; it is not amber in the first build, because nothing yet marks a failure as seen (`plan/07` §9). Finished things are plain text. A destructive action is an outline button with a confirmation, not a red one.
+
+**Both themes, one meaning.** Every rule here holds in light too: the light theme has its own values (the `light-` tokens) and each must pass the same contrast checks.
 
 **Tints stay subtle.** The page tints of the four states sit within a few shades of each other. The owner asked twice for less: never raise them.
 
