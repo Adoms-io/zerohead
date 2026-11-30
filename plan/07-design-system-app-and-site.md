@@ -172,5 +172,5 @@ What this will need when it is designed:
 ## 11. Not verified
 
 - The mockups are HTML drawings, not the app. The phone layout was only checked for overflow, and the animations only in still pictures.
-- Nuxt Studio on Cloudflare Workers is untested, and so is online editing (it needs a GitHub OAuth app and a server deployment, `site/README.md`). Studio in `pnpm --dir site dev` works: an edit made in its editor was written to the file. Nuxt with the linked design package works.
+- Nuxt Studio on Cloudflare Workers is untested, and so is online editing (it needs a GitHub OAuth app and a server deployment, `site/README.md`). Studio in `pnpm --dir site dev` works: an edit in its Markdown editor was written to the file and changed only that line; an edit in the home page's form saved the right words but rewrote all of `home.yml`. Nuxt with the linked design package works.
 - Team, Memory and the screens under More are not drawn.

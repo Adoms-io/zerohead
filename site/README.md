@@ -58,7 +58,9 @@ pull request. CI builds the site and checks its links.
 `pnpm --dir site dev` loads Nuxt Studio. Open any page at http://localhost:3000 and select
 **Edit this page** at the bottom left. Studio edits the page (a visual editor for Markdown, a form
 for `home.yml`) and writes each change straight to the file under `content/`. Commit the files as
-usual. Studio's own screens fetch their icons from the Iconify service; this happens only in
+usual. Both were tried: an edit in the Markdown editor changed only the edited line; an edit in the
+home page's form saved the right words but rewrote the whole of `home.yml` (keys reordered, quotes
+changed, comments dropped), so keep comments out of that file and expect a larger diff. Studio's own screens fetch their icons from the Iconify service; this happens only in
 `pnpm dev`, never on the built site.
 
 ### In the browser, online (not set up, not tested)

@@ -15,6 +15,8 @@ export default defineContentConfig({
       source: 'docs/**'
     }),
     // The words of the home page. Edit content/home.yml; the page's layout is in app/pages/index.vue.
+    // Every sentence must be true of the code today (PRODUCT.md, "Evidence on Hand"). The file holds
+    // no comments, because saving it from Nuxt Studio's form rewrites it and would drop them.
     home: defineCollection({
       type: 'data',
       source: 'home.yml',

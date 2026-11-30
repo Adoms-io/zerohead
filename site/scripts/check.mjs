@@ -14,10 +14,13 @@
 //   /docs opens the Quickstart, and nothing scrolls sideways at 360 px;
 // - with a folder given, saves screenshots of the home page (full) and the Quickstart at
 //   1440x900 and 360x780.
-import { mkdir } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
 import { chromium } from 'playwright'
 import { serve } from './serve.mjs'
 
+// The only colours allowed on screen: the values of the custom properties design/tokens.css declares.
+const tokenNames = [...new Set([...(await readFile('node_modules/@zerohead/design/tokens.css', 'utf8'))
+  .matchAll(/(--[\w-]+)\s*:/g)].map(m => m[1]))]
 const shots = process.argv[2]
 if (shots) await mkdir(shots, { recursive: true })
 const { server, url } = await serve('.output/public')
@@ -48,7 +51,7 @@ async function open(scheme, viewport = { width: 1440, height: 900 }, extra = {})
 
 // Every colour on screen must be a token value (or transparent).
 async function colours(page, where) {
-  const bad = await page.evaluate(() => {
+  const bad = await page.evaluate((tokenNames) => {
     const probe = document.createElement('i')
     document.body.append(probe)
     const norm = (v) => {
@@ -56,22 +59,11 @@ async function colours(page, where) {
       probe.style.color = v
       return getComputedStyle(probe).color
     }
-    const names = [...document.styleSheets].flatMap((s) => {
-      try {
-        return [...s.cssRules]
-      } catch {
-        return []
-      }
-    })
-    // Token names: every custom property declared on :root by the design package.
-    const tokens = new Set()
     const root = getComputedStyle(document.documentElement)
-    for (const rule of names) {
-      const text = rule.cssText ?? ''
-      for (const m of text.matchAll(/(--[\w-]+)\s*:/g)) {
-        const v = root.getPropertyValue(m[1]).trim()
-        if (v && /^(#|rgb)/.test(v)) tokens.add(norm(v))
-      }
+    const tokens = new Set()
+    for (const name of tokenNames) {
+      const v = root.getPropertyValue(name).trim()
+      if (v && /^(#|rgb)/.test(v)) tokens.add(norm(v))
     }
     const allowed = new Set([...tokens, 'rgba(0, 0, 0, 0)'])
     const out = new Set()
@@ -96,13 +88,19 @@ async function colours(page, where) {
         if (cs.fill !== 'none' && !cs.fill.startsWith('url')) check('fill', cs.fill)
         if (cs.stroke !== 'none') check('stroke', cs.stroke)
       }
+      for (const pseudo of ['::before', '::after']) {
+        const ps = getComputedStyle(el, pseudo)
+        if (ps.content === 'none' || ps.display === 'none') continue
+        check(`${pseudo} background-color`, ps.backgroundColor)
+        if (parseFloat(ps.borderTopWidth) > 0) check(`${pseudo} border-color`, ps.borderTopColor)
+      }
       if (cs.boxShadow !== 'none') {
         for (const c of cs.boxShadow.match(/rgba?\([^)]*\)|oklab\([^)]*\)|#\w+/g) ?? []) check('box-shadow', c)
       }
     }
     probe.remove()
     return [...out].slice(0, 15)
-  })
+  }, tokenNames)
   for (const b of bad) fail(`${where}: not a token: ${b}`)
 }
 
