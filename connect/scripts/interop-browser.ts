@@ -148,13 +148,17 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
 
   const zhHome = path.join(tmp, "zerohead-home");
   const zhPort = await freePort();
-  // Every run in this stage is the fake agent printing a long log (the busy-run check starts the only one).
-  const BUSY_LINES = 10_000;
+  // Every run in this stage is the fake agent printing a long log (the busy-run check starts the
+  // only one): a steady stream of 100 lines a second for 13 seconds, a rate the link could send
+  // one by one, so only the computer's 50 ms gathering keeps it within the budget.
+  const BUSY_LINES = 1_300;
+  const BUSY_RATE = 100;
   const zhEnv: NodeJS.ProcessEnv = {
     ...process.env,
     ZEROHEAD_COMPUTER_NAME: "Studio Mac",
     ZEROHEAD_FAKE_SCENARIO: "busy_log",
     ZEROHEAD_FAKE_LINES: String(BUSY_LINES),
+    ZEROHEAD_FAKE_LINES_PER_SECOND: String(BUSY_RATE),
   };
   const zhArgs = (...rest: string[]) => ["--home", zhHome, "--port", String(zhPort), ...rest];
   const zerohead = (...rest: string[]) => run(zhBin, zhArgs(...rest), { cwd: tmp, env: zhEnv });
@@ -639,8 +643,9 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
 
     // ---- Remote access -----------------------------------------------------------------
     await check(`${viewport.name}: a phone watching a busy run: the session stays open, and the whole log arrives`, async () => {
-      // The fake agent prints BUSY_LINES lines of a chatty agent as fast as it can. The run is
-      // opened in the app while it prints.
+      // The fake agent prints BUSY_LINES lines at BUSY_RATE a second. The run is opened in the
+      // app while it prints; the page must show its end soon after the computer's own client saw
+      // it, and the frames must stay well below the budget.
       const local = await localClient();
       try {
         const companies = (await local.call("companies.list"))["companies"] as Json[];
@@ -670,8 +675,19 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
         const openedWhileRunning = await page.getByText("Running", { exact: true }).first().isVisible().catch(() => false);
         assert(openedWhileRunning, "the run had already finished when the page was opened: it did not watch it print");
         await shot("07g-busy-run-while-printing");
+        // When the computer's own /ws client saw the run end, and when the page through the
+        // relay showed it: the difference is how late the last line reached the phone.
+        let ended = 0;
+        const watchEnd = (async () => {
+          while (!local.events.some((e) => e["event"] === "run.finished" && ((e["data"] as Json)["run"] as Json)["id"] === runId)) {
+            await sleep(20);
+          }
+          ended = Date.now();
+        })();
         await page.getByText("Succeeded", { exact: true }).first().waitFor({ timeout: 120_000 });
         const finished = Date.now();
+        await within(watchEnd, 30_000, "the /ws client to see the run end");
+        const lateBy = finished - ended;
         // Every event of the run, as the computer's own /ws client saw them.
         await until("the /ws client to have seen the whole log", 30_000, () =>
           local.events.some((e) => e["event"] === "run.finished") || local.events.filter((e) => e["event"] === "run.event").length > BUSY_LINES,
@@ -689,7 +705,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
         assert(seqs.every((seq, i) => i === 0 || seq === seqs[i - 1]! + 1), "the events were not in order");
         for (let more = page.getByRole("button", { name: /earlier/ }); (await more.count()) > 0; ) await more.first().click();
         const lines = [...((await page.getByRole("log").innerText()).matchAll(/busy line (\d+)/g))].map((m) => Number(m[1]));
-        assert(lines.length >= 1_900, `only ${lines.length} log lines are on the page`);
+        assert(lines.length >= Math.min(BUSY_LINES, 1_900), `only ${lines.length} log lines are on the page`);
         assert(lines.every((n, i) => i === 0 || n === lines[i - 1]! + 1), "a line is missing inside what the page holds");
         assert(lines.at(-1) === BUSY_LINES - 1, `the last line on the page is ${lines.at(-1)}, not ${BUSY_LINES - 1}`);
         // The session was neither closed nor made again.
@@ -699,8 +715,14 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
         assert((await page.getByTestId("connection-problem").count()) === 0, "the connection problem screen was shown");
         const frames = proxy.frames.slice(framesBefore).filter((f) => f.socket === "device" && f.direction === "from-service");
         const bytes = frames.reduce((sum, f) => sum + f.data.length, 0);
-        console.log(`      busy run (${viewport.name}): ${total} events, ${frames.length} relay frames from the computer to this device (${Math.round(bytes / 1024)} KiB), ${Math.round((Date.now() - finished) / 1000)} s after the run ended it was complete`);
-        assert(frames.length < total / 2, `${frames.length} frames for ${total} events: they were not batched`);
+        console.log(`      busy run (${viewport.name}): ${total} events at ${BUSY_RATE} a second, ${frames.length} relay frames from the computer to this device (${Math.round(bytes / 1024)} KiB); the page showed the end ${lateBy} ms after the computer's own client saw it`);
+        // The page shows the end within 2 s of the computer's own client (each event at most
+        // about 50 ms late, plus the page's own rendering), and the stream took at most about
+        // 20 frames a second: far below the 500 a 16-second window allows.
+        assert(lateBy < 2_000, `the page showed the end of the run ${lateBy} ms late`);
+        const seconds = BUSY_LINES / BUSY_RATE;
+        assert(frames.length < seconds * 25 + 60, `${frames.length} frames for ${total} events in ${seconds} s: not gathered`);
+        assert(frames.length < 400, `${frames.length} frames: too close to the budget of 500`);
         const reported = await violations();
         assert(reported.length === 0, `the policy blocked: ${reported.join("; ")}`);
         await shot("07h-busy-run-done");

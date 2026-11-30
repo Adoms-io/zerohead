@@ -26,7 +26,8 @@
 //!   listed it says so on the task and ends.
 //! - `busy_log`: print a busy log: `ZEROHEAD_FAKE_LINES` lines of text (default 2,500), quickly
 //!   (a pause of 1 ms every 10 lines, so hundreds of lines a second, as a chatty agent), then
-//!   succeed. Claude Code's stream only.
+//!   succeed. With `ZEROHEAD_FAKE_LINES_PER_SECOND` set, a steady stream at that rate instead.
+//!   Claude Code's stream only.
 //! - `fail`: exit with code 1.
 //! - `hang`: start a child process and run until killed. The child holds a TCP port open, so a
 //!   test can see whether the whole process tree died.
@@ -651,11 +652,26 @@ fn busy_log() -> ExitCode {
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(2_500);
+    let per_second = std::env::var("ZEROHEAD_FAKE_LINES_PER_SECOND")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|rate| *rate > 0);
     init();
+    let started = std::time::Instant::now();
     for n in 0..lines {
         say(&format!("busy line {n}"));
-        if n % 10 == 9 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+        match per_second {
+            // Line n+1 is due at (n+1)/rate seconds after the start: a steady rate, whatever
+            // the clock's granularity.
+            Some(rate) => {
+                let due =
+                    started + std::time::Duration::from_micros((n as u64 + 1) * 1_000_000 / rate);
+                if let Some(wait) = due.checked_duration_since(std::time::Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+            }
+            None if n % 10 == 9 => std::thread::sleep(std::time::Duration::from_millis(1)),
+            None => {}
         }
     }
     result(false, "done");

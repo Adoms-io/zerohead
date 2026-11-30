@@ -830,6 +830,7 @@ The pin detects a later substitution, not a wrong key on first use: the first co
 - The largest plaintext in either direction is `1,048,552` bytes. The device refuses to send a larger one without ending the channel.
 - Sequence numbers never wrap (§7.6). The device accepts computer frames up to the one numbered `2^64 - 1` and none after it. It seals device frames up to the one numbered `2^53 - 1`: the device library's HPKE implementation counts in a JavaScript number, and that is far inside the protocol's limit. Past either point the device ends the channel with `4400`; a new channel starts both counters again.
 - If the socket refuses a frame the device has already sealed, the device ends the channel (`1006`, reason `send_failed`). That frame's sequence number is spent, so no later frame may follow it on that channel.
+- What the messages mean is the application's. zerohead's own (its framing in pieces, and batches) is in `plan/05-technical-design.md` §9: towards the device a message is one envelope or a batch, and the computer may hold a session's messages for up to 50 ms to gather a batch. Measured there: a steady stream of 100 events a second for 13 s took 254 frames, at most 53 ms late, where one frame per event took 597 frames and fell 11 s behind once the computer's budget (§6.5) was spent.
 
 ### 9.5 What a device refuses
 
