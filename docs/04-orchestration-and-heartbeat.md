@@ -1,6 +1,6 @@
 # 04 — Orchestration & Heartbeat Execution Engine
 
-Paperclip does **not** keep agent processes running in infinite background loops. Instead, agents execute in **finite, auditable heartbeat runs** coordinated by durable database state. This document details the complete scheduling, queuing, fairness, throttling, recovery, and watchdog architecture.
+The reference system does **not** keep agent processes running in infinite background loops. Instead, agents execute in **finite, auditable heartbeat runs** coordinated by durable database state. This document details the complete scheduling, queuing, fairness, throttling, recovery, and watchdog architecture.
 
 ---
 
@@ -73,7 +73,7 @@ Within any tier, ordering is: **Readiness (`in_progress` first) -> Task Priority
 2. **Recovery Share**: Every **4th** (`RECOVERY_DISPATCH_SHARE`) start from lower-tier work is reserved for Recovery (held only while a direct person-asked run is ready, never blocked forever by a deep tree).
 3. **Tenant Isolation**: Queues are strictly per-agent (and agents belong to one company), so priority trees never starve another agent or company.
 
-> **Upstream Lesson to Improve in Your Clone**: Upstream Paperclip (`#17955`) evaluates queued-run staleness relationally (task closed/reassigned/blocked) without a maximum queue age bound or claim-attempt ceiling. Add a configurable `maxQueueAgeMs` and `maxClaimDeferrals` in your clean-room design so broken deferrable runs surface cleanly instead of lingering indefinitely.
+> **Upstream Lesson to Improve in Your Clone**: The upstream reference system (`#17955`) evaluates queued-run staleness relationally (task closed/reassigned/blocked) without a maximum queue age bound or claim-attempt ceiling. Add a configurable `maxQueueAgeMs` and `maxClaimDeferrals` in your clean-room design so broken deferrable runs surface cleanly instead of lingering indefinitely.
 
 ---
 
@@ -144,13 +144,13 @@ Prevents infinite token-burning loops when an agent keeps succeeding without mov
 
 ### 5.3 Missing-Disposition Handoff & Comment-Required Backstop
 - **Comment-Required Backstop**: Every issue-bound agent run must leave a comment. If it finishes without one, `issueCommentStatus` moves to `retry_queued` and wakes the agent once with `missing_issue_comment` (if still missing -> `retry_exhausted`).
-- **Missing-Disposition Handoff**: Every successful legacy/direct run must leave a concrete outcome (`done`/`cancelled`, `in_review` with a valid reviewer path, `blocked` with blockers/unblock owner, or explicit continuation). If not, Paperclip queues **exactly one** corrective wake (`finish_successful_run_handoff`). If that also fails to settle, the task moves to `blocked` with a board-owned recovery action (`Missing disposition recovery blocked`).
+- **Missing-Disposition Handoff**: Every successful legacy/direct run must leave a concrete outcome (`done`/`cancelled`, `in_review` with a valid reviewer path, `blocked` with blockers/unblock owner, or explicit continuation). If not, the reference system queues **exactly one** corrective wake (`finish_successful_run_handoff`). If that also fails to settle, the task moves to `blocked` with a board-owned recovery action (`Missing disposition recovery blocked`).
 
 ---
 
 ## 6. Watchdogs: Silent Active Runs vs. Scoped Task Watchdogs
 
-Paperclip separates two completely distinct watchdog systems:
+The reference system separates two completely distinct watchdog systems:
 
 ### 6.1 Silent Active-Run Watchdog (Automatic, Platform-Owned)
 Monitors running processes for stalled stdout/activity:

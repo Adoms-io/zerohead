@@ -11,10 +11,10 @@ Enabled via `Settings -> Experimental -> Enable Environments` (management restri
 ### 1.1 Environment Drivers
 | Driver | How It Runs | Key Capabilities & Constraints |
 |---|---|---|
-| **`local`** | Direct on the Paperclip server host (default) | Zero setup; cannot be deleted on hosted instances; cannot run `low_trust_review` managed tasks. |
-| **`ssh`** | Remote host over SSH (`host`, `user`, `key`, `remotePath`) | Supports classic adapters (`claude_local`, `codex_local`, `opencode_local`, etc.), Linux preinstalled provider packs (`/opt/paperclip-runner/provider-pack`), AND **Linux controller -> Apple Silicon macOS SSH native OpenCode** (`darwin-arm64` runtime bundle with verified Mach-O Node + OpenCode 1.18.34 staged privately under the remote user's home). |
+| **`local`** | Direct on the reference-system server host (default) | Zero setup; cannot be deleted on hosted instances; cannot run `low_trust_review` managed tasks. |
+| **`ssh`** | Remote host over SSH (`host`, `user`, `key`, `remotePath`) | Supports classic adapters (`claude_local`, `codex_local`, `opencode_local`, etc.), Linux preinstalled provider packs (`/opt/refsys-runner/provider-pack`), AND **Linux controller -> Apple Silicon macOS SSH native OpenCode** (`darwin-arm64` runtime bundle with verified Mach-O Node + OpenCode 1.18.34 staged privately under the remote user's home). |
 | **`sandbox`** | Managed VM/container via an installed `sandbox_provider` plugin | Full isolation, reusable leases, custom sandbox images, login PTYs, required for low-trust review & unlinked channel guests. |
-| **`plugin`** | Custom environment driver plugin that **hosts Paperclip Runner itself** (`supportsTasks: true`) | Forces Runner-only (no legacy adapters), requires a managed AI connection, plugin owns working directory and optional warm task reuse. |
+| **`plugin`** | Custom environment driver plugin that **hosts reference-system Runner itself** (`supportsTasks: true`) | Forces Runner-only (no legacy adapters), requires a managed AI connection, plugin owns working directory and optional warm task reuse. |
 
 ### 1.2 Environment Selection Precedence
 For any run, the intended execution environment resolves in strict order:
@@ -24,7 +24,7 @@ For any run, the intended execution environment resolves in strict order:
 4. Instance default environment.
 5. `local` fallback.
 
-If a task tries to reuse an existing workspace created on a **different** environment, Paperclip surfaces an explicit conflict rather than silently switching environments.
+If a task tries to reuse an existing workspace created on a **different** environment, the reference system surfaces an explicit conflict rather than silently switching environments.
 
 ### 1.3 Custom Sandbox Images & Interactive Setup Sessions
 For sandbox providers advertising `interactive template setup` + `image capture` (exemplar: Daytona):
@@ -41,20 +41,20 @@ Sandbox providers ship as standalone npm plugin packages (`packages/plugins/sand
 
 | Provider Key | Package | Isolation Substrate | Lease Reuse (`reuseLease`) | Notable Configuration & Security Details |
 |---|---|---|---|---|
-| **`boxd`** | `@paperclipai/plugin-boxd` | Isolated microVM (`*.boxd.sh`) | **Suspend / Resume** with disk, RAM, and live processes intact | `vcpu` 1/2/4/8 (4–32 GB RAM) XOR `snapshot`; Ubuntu 24.04 + Node 24/git/Docker/Claude/Codex/OpenCode; `timeoutMs=3600000`; suspend failure deletes VM; mid-run cancel stops VM. |
-| **`daytona`** | `@paperclipai/plugin-daytona` | Daytona sandbox (image XOR snapshot) | **Stop / Start** gated by fingerprint sentinel `.paperclip-runtime/reusable-sandbox-lease.json` | Quota-safe defaults: `autoStopInterval=15m` (always `>= 5m` past warm idle window), `autoArchive=60m`, `autoDelete=7d`; `cpu=4`, `memory=4GiB`, `disk=10GiB`, `gpu`; `runnerLifecycleMode` + `runnerIdleTimeoutMs=300000`; supports **interactive login PTY** (`supportsLoginPty`). |
-| **`cloudflare`** | `@paperclipai/plugin-cloudflare-sandbox` | Cloudflare Sandbox container behind HTTPS Bridge Worker | Requires `keepAlive: true` + `sessionStrategy: "named"` | `bridgeBaseUrl` (HTTPS) + `bridgeAuthToken`; `standard-2` container; 15 s SSE keepalives; non-streaming bridge commands prevent dropped trailing chunks. |
-| **`kubernetes`** | `@paperclipai/plugin-kubernetes` | Per-company K8s namespace (`paperclip-<slug>`) + hardened pods / Kata Firecracker microVMs | Release deletes Sandbox CR / Job | Two backends: `sandbox-cr` (`kubernetes-sigs/agent-sandbox` v1alpha1, multi-exec, tar-over-exec sync `<= 8 GiB` with `realpath` + `/proc/self/fd` confinement) or `job` (`batch/v1` one-shot). Pod Security Standard `restricted`, non-root `uid 1000`, drop ALL caps, `readOnlyRootFilesystem`, `seccomp RuntimeDefault`, `kata-fc` optional. **Deny-all NetworkPolicy** + **task-scoped egress grants** (`executionWorkspaceSettings.networkEgress {allowFqdns, allowCidrs}` -> per-run `pc-<ulid>-egress`, Cilium for true FQDN enforcement). |
-| **`e2b`** | `@paperclipai/plugin-e2b-sandbox` | E2B Firecracker sandbox | Fresh / template-based | `template`, `apiKey` (`E2B_API_KEY`), `timeoutMs`. |
-| **`modal`** | `@paperclipai/plugin-modal` | Modal container sandbox | No native pause (`reuseLease` bills until `sandboxTimeoutMs` / `idleTimeoutMs`) | `appName`, `image`, `tokenId`/`tokenSecret`, `sandboxTimeoutMs` (`<= 24 h`). |
-| **`createos`** | `@paperclipai/plugin-createos` | CreateOS sandbox | **Pause / Resume** | `apiUrl`, `shape` (`s-1vcpu-1gb`, `s-2vcpu-4gb`), `rootfs`, `region`, live `incrementalSessionOutput`, per-command `timeoutMs=300000`. |
-| **`exe-dev`** | `@paperclipai/plugin-exe-dev` | exe.dev VM (HTTPS API + direct SSH to `*.exe.xyz`) | Fresh VM per run (or `exe.dev cp` from `sourceVm`) | API token + SSH private key secret; 30 s `/exec` cap; requires Node `>= 24.11`. |
-| **`novita`** | `@paperclipai/plugin-novita-sandbox` | Novita Agent Sandbox | **Pause / Resume** + `autoPause` | `domain`, `template`, `secure=true`, `requestedCwd=/home/user/paperclip-workspace`. |
-| **`fake-plugin`** | `@paperclipai/plugin-fake-sandbox` | Local temp directory | Test double | Private integration/acceptance testing fixture. |
+| **`boxd`** | `@refsys/plugin-boxd` | Isolated microVM (`*.boxd.sh`) | **Suspend / Resume** with disk, RAM, and live processes intact | `vcpu` 1/2/4/8 (4–32 GB RAM) XOR `snapshot`; Ubuntu 24.04 + Node 24/git/Docker/Claude/Codex/OpenCode; `timeoutMs=3600000`; suspend failure deletes VM; mid-run cancel stops VM. |
+| **`daytona`** | `@refsys/plugin-daytona` | Daytona sandbox (image XOR snapshot) | **Stop / Start** gated by fingerprint sentinel `.refsys-runtime/reusable-sandbox-lease.json` | Quota-safe defaults: `autoStopInterval=15m` (always `>= 5m` past warm idle window), `autoArchive=60m`, `autoDelete=7d`; `cpu=4`, `memory=4GiB`, `disk=10GiB`, `gpu`; `runnerLifecycleMode` + `runnerIdleTimeoutMs=300000`; supports **interactive login PTY** (`supportsLoginPty`). |
+| **`cloudflare`** | `@refsys/plugin-cloudflare-sandbox` | Cloudflare Sandbox container behind HTTPS Bridge Worker | Requires `keepAlive: true` + `sessionStrategy: "named"` | `bridgeBaseUrl` (HTTPS) + `bridgeAuthToken`; `standard-2` container; 15 s SSE keepalives; non-streaming bridge commands prevent dropped trailing chunks. |
+| **`kubernetes`** | `@refsys/plugin-kubernetes` | Per-company K8s namespace (`refsys-<slug>`) + hardened pods / Kata Firecracker microVMs | Release deletes Sandbox CR / Job | Two backends: `sandbox-cr` (`kubernetes-sigs/agent-sandbox` v1alpha1, multi-exec, tar-over-exec sync `<= 8 GiB` with `realpath` + `/proc/self/fd` confinement) or `job` (`batch/v1` one-shot). Pod Security Standard `restricted`, non-root `uid 1000`, drop ALL caps, `readOnlyRootFilesystem`, `seccomp RuntimeDefault`, `kata-fc` optional. **Deny-all NetworkPolicy** + **task-scoped egress grants** (`executionWorkspaceSettings.networkEgress {allowFqdns, allowCidrs}` -> per-run `pc-<ulid>-egress`, Cilium for true FQDN enforcement). |
+| **`e2b`** | `@refsys/plugin-e2b-sandbox` | E2B Firecracker sandbox | Fresh / template-based | `template`, `apiKey` (`E2B_API_KEY`), `timeoutMs`. |
+| **`modal`** | `@refsys/plugin-modal` | Modal container sandbox | No native pause (`reuseLease` bills until `sandboxTimeoutMs` / `idleTimeoutMs`) | `appName`, `image`, `tokenId`/`tokenSecret`, `sandboxTimeoutMs` (`<= 24 h`). |
+| **`createos`** | `@refsys/plugin-createos` | CreateOS sandbox | **Pause / Resume** | `apiUrl`, `shape` (`s-1vcpu-1gb`, `s-2vcpu-4gb`), `rootfs`, `region`, live `incrementalSessionOutput`, per-command `timeoutMs=300000`. |
+| **`exe-dev`** | `@refsys/plugin-exe-dev` | exe.dev VM (HTTPS API + direct SSH to `*.exe.xyz`) | Fresh VM per run (or `exe.dev cp` from `sourceVm`) | API token + SSH private key secret; 30 s `/exec` cap; requires Node `>= 24.11`. |
+| **`novita`** | `@refsys/plugin-novita-sandbox` | Novita Agent Sandbox | **Pause / Resume** + `autoPause` | `domain`, `template`, `secure=true`, `requestedCwd=/home/user/refsys-workspace`. |
+| **`fake-plugin`** | `@refsys/plugin-fake-sandbox` | Local temp directory | Test double | Private integration/acceptance testing fixture. |
 
 ### Crash-Safe Sandbox Lease Ownership
-1. **Pre-Create Intent Ledger (`sandbox_creation_operations`)**: Paperclip records ownership metadata and creation intent *before* asking the cloud provider to spin up a VM — so a server crash mid-API-call can never leave an untracked, forever-billing orphan sandbox.
-2. **Creation Cleanup Errors**: Drivers throw `PluginEnvironmentCreationCleanupError` carrying `accountFingerprint` and `paperclip-*` labels (`<= 16` labels) so startup sweeps cleanly destroy leaked allocations.
+1. **Pre-Create Intent Ledger (`sandbox_creation_operations`)**: the reference system records ownership metadata and creation intent *before* asking the cloud provider to spin up a VM — so a server crash mid-API-call can never leave an untracked, forever-billing orphan sandbox.
+2. **Creation Cleanup Errors**: Drivers throw `PluginEnvironmentCreationCleanupError` carrying `accountFingerprint` and `refsys-*` labels (`<= 16` labels) so startup sweeps cleanly destroy leaked allocations.
 3. **Export-Fenced Teardown**: A sandbox holding a prepared/unsynced workspace cannot be destroyed until workspace export/snapshot completes or fails into explicit retention (`stop_and_retain` preserves files for operator recovery).
 
 ---
@@ -63,8 +63,8 @@ Sandbox providers ship as standalone npm plugin packages (`packages/plugins/sand
 
 ### 3.1 Workspace Hierarchy & Modes
 - **Project Workspace (`project_workspaces`)**: Baseline repository URL, local folder, or workspace-storage plugin location, base ref (`origin/main`), default runtime services, and provision/teardown commands.
-  - Projects with **multiple repositories** materialize secondary repos under `.paperclip-repositories/<name>` as **Git worktrees of one shared clone per project+repo** (saving massive disk & clone time).
-  - @-mentioned projects attach read/write copies under `.paperclip-repositories/<repo>-<hash>` (max 10 per run).
+  - Projects with **multiple repositories** materialize secondary repos under `.refsys-repositories/<name>` as **Git worktrees of one shared clone per project+repo** (saving massive disk & clone time).
+  - @-mentioned projects attach read/write copies under `.refsys-repositories/<repo>-<hash>` (max 10 per run).
 - **Execution Workspace (`execution_workspaces`)**: Durable per-task working copy provisioned automatically on first pickup and kept across heartbeats until closed/reaped:
 
 | Mode | Behavior |
@@ -82,7 +82,7 @@ Sandbox providers ship as standalone npm plugin packages (`packages/plugins/sand
 ### 3.3 Workspace Realization & Confinement
 Environment drivers declare one of two realization modes:
 - **`copy` mode**: Control plane syncs isolated workspace into sandbox -> agent edits -> control plane copies changes back (or captures S3 snapshot). **Fail-loud write guard** (Linux): any writable sandbox path outside the synced tree without an outbound restore mapping blocks launch so work is never silently discarded.
-- **`in_place` mode**: Environment holds the authoritative files (`PAPERCLIP_WORKSPACE_AUTHORITATIVE_ROOT`); no copy-back step.
+- **`in_place` mode**: Environment holds the authoritative files (`REF_WORKSPACE_AUTHORITATIVE_ROOT`); no copy-back step.
 - **OS-Backed SQLite Merge Locks (`v2026.1012.0+`)**: Restore and agent-file collection locks use kernel-released SQLite locks under `<instance>/locks/directory-merge/*.lock.sqlite`, preventing stale lock directories after crashes.
 
 ---
@@ -91,7 +91,7 @@ Environment drivers declare one of two realization modes:
 
 Enables **stateless / volume-free web servers** (Docker, Kubernetes, Fly.io) where a server container can be destroyed and replaced without losing task files:
 
-- **Auto-Enrollment Prerequisites**: External `DATABASE_URL` + `storage.provider = s3` + stable `PAPERCLIP_SECRETS_MASTER_KEY` + native Runner on sandbox + empty folder or remote-only Git repo (no workspace-storage plugin). `PAPERCLIP_EPHEMERAL_SERVER=true` enforces this globally.
+- **Auto-Enrollment Prerequisites**: External `DATABASE_URL` + `storage.provider = s3` + stable `REF_SECRETS_MASTER_KEY` + native Runner on sandbox + empty folder or remote-only Git repo (no workspace-storage plugin). `REF_EPHEMERAL_SERVER=true` enforces this globally.
 - **Snapshot Pipeline**:
   1. Workspace files + Git checkout/index/unpushed commits (linked worktrees normalized into standalone Git storage; excluding runtime transport files, untracked `node_modules`, and Python `pyvenv.cfg` venvs) are archived.
   2. Encrypted via **worker-thread authenticated streaming crypto** (`file-crypto-pool.ts`, `<= 2` jobs, 1 MiB buffers).
@@ -123,7 +123,7 @@ flowchart LR
 
 ### Key Safety Proofs Before Destructive Cleanup
 - **Delivery Proof**: Before removing a branch/worktree, the reaper verifies via GitHub (using the project's explicit background GitHub authorization, never borrowing a task's identity) that the exact recorded `HEAD` is either an ancestor of the destination branch OR matches a merged PR's final `HEAD` (handling squash merges accurately!).
-- **Encrypted Restore Points (`PAPERCLIP_GIT_RESTORE_POINTS_ENABLED=true`)**: Encrypts staged/unstaged/untracked changes + unpushed commits + nested repo states with a per-point key wrapped by `PAPERCLIP_SECRETS_MASTER_KEY` (90-day retention). Explicitly skips `.env`/`.env.*`, submodules, LFS, unresolved conflicts, or trees exceeding limits (`20k` files / `64 MiB` single file / `256 MiB` total).
+- **Encrypted Restore Points (`REF_GIT_RESTORE_POINTS_ENABLED=true`)**: Encrypts staged/unstaged/untracked changes + unpushed commits + nested repo states with a per-point key wrapped by `REF_SECRETS_MASTER_KEY` (90-day retention). Explicitly skips `.env`/`.env.*`, submodules, LFS, unresolved conflicts, or trees exceeding limits (`20k` files / `64 MiB` single file / `256 MiB` total).
 
 ---
 
