@@ -4,10 +4,11 @@ if (!home.value) throw createError({ statusCode: 500, statusMessage: 'content/ho
 
 const lines = computed(() => home.value!.start.code.split('\n'))
 
-// While the repository address is empty the source is not public, and the words say so.
-const { repoUrl } = useRuntimeConfig().public
-const description = computed(() => (repoUrl ? home.value!.description : home.value!.private.description))
-const status = computed(() => (repoUrl ? home.value!.status : home.value!.private.status))
+// The words that depend on whether the source is public (content/source/, one file per build).
+const { data: words } = await useAsyncData('source', () => queryCollection('source').first())
+if (!words.value) throw createError({ statusCode: 500, statusMessage: 'content/source/ is missing', fatal: true })
+const description = computed(() => words.value!.description)
+const status = computed(() => words.value!.status)
 
 useSeoMeta({
   title: () => home.value!.title,
@@ -52,7 +53,7 @@ useSeoMeta({
 
       <section class="band">
         <h2>{{ home.start.title }}</h2>
-        <p v-if="!repoUrl" class="intro">{{ home.private.start }}</p>
+        <p v-if="words?.start" class="intro">{{ words.start }}</p>
         <pre class="code"><template v-for="(line, i) in lines" :key="i"><span v-if="line.startsWith('#')" class="dim">{{ line }}</span><template v-else>{{ line }}</template>{{ i < lines.length - 1 ? '\n' : '' }}</template></pre>
         <p class="more">{{ home.start.text }} <NuxtLink :to="home.start.link.to">{{ home.start.link.label }}</NuxtLink></p>
       </section>

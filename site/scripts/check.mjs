@@ -13,14 +13,16 @@
 // - checks the running line stands still under reduced motion, an unknown address answers 404,
 //   /docs opens the Quickstart, and nothing scrolls sideways at 360 px;
 // - checks every corner on screen is a corner token;
-// - checks the words follow NUXT_PUBLIC_REPO_URL, read from the build: empty, the source is "not
-//   public yet" (no "Free and open source", no GitHub link, a notice on every docs page); set, the
-//   reverse, with the clone command on the Quickstart and Build from source;
+// - checks the words follow NUXT_PUBLIC_REPO_URL, read from the build: no file of the build (pages,
+//   payloads, content dumps, scripts) holds the sentences of the words file not in use; empty, a
+//   notice on every docs page and no clone command or GitHub link; set, the GitHub links and the
+//   clone command on the Quickstart and Build from source;
 // - on the phone, Escape and a search opened from the menu return focus to the menu button;
 // - with a folder given, saves screenshots of the home page (full) and the Quickstart at
 //   1440x900 and 360x780, and of the top of both, dark, ending -private or -public.
 import { mkdir, readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
+import { gunzipSync } from 'node:zlib'
 import { chromium } from 'playwright'
 import { serve } from './serve.mjs'
 
@@ -41,29 +43,47 @@ const indexHtml = await readFile('.output/public/index.html', 'utf8')
 const repoUrl = (indexHtml.match(/repoUrl:"([^"]*)"/) ?? [, ''])[1]
 const caseName = repoUrl ? 'public' : 'private'
 {
-  const pages = []
+  // Every file of the build, not only the pages: the payloads and content dumps the browser downloads
+  // would carry the words of the case not in use if they ever reached the build.
+  const files = []
   const walk = async (dir) => {
     for (const e of await readdir(dir, { withFileTypes: true })) {
       const p = join(dir, e.name)
       if (e.isDirectory()) await walk(p)
-      else if (e.name.endsWith('.html') && e.name !== '200.html') pages.push(p)
+      else files.push(p)
     }
   }
   await walk('.output/public')
+  // The sentences of the words file this build must not contain: every value of the other file
+  // (content/source/), plus the clone command and a link to a repository in a private build.
+  const unused = await readFile(`content/source/${repoUrl ? 'private' : 'public'}.yml`, 'utf8')
+  const banned = [...unused.matchAll(/^\s*\w+:\s*(.+)$/gm)]
+    .map(m => m[1].trim().replace(/^["']|["']$/g, ''))
+    .filter(v => v.length > 20)
+  if (!repoUrl) banned.push('Free and open source', 'git clone', 'https://github.com/')
+  else banned.push('not public yet')
+  // Skipped: the SQLite WASM helper Nuxt Content ships (_nuxt/sqlite3-opfs-async-proxy.*.js) is
+  // third-party code that names its own project's address on GitHub; it holds none of our words.
+  const thirdParty = name => /^_nuxt\/sqlite3-opfs-async-proxy\.[\w-]+\.js$/.test(name)
+  for (const p of files) {
+    const name = p.replace('.output/public/', '')
+    let text = await readFile(p, 'latin1')
+    // Nuxt Content's dumps (__nuxt_content/<collection>/sql_dump.txt) are gzip in base64: search
+    // what they hold, not their encoding.
+    if (text.startsWith('H4sI')) text = gunzipSync(Buffer.from(text.trim(), 'base64')).toString('utf8')
+    for (const phrase of banned) {
+      if (phrase === 'https://github.com/' && thirdParty(name)) continue
+      if (text.includes(phrase)) fail(`${caseName}: ${name} contains "${phrase}"`)
+    }
+  }
+
+  // What each case must show.
   const NOTICE = 'The source is not public yet. These pages describe'
-  for (const p of pages) {
+  for (const p of files.filter(f => f.endsWith('.html') && f.startsWith('.output/public/docs/'))) {
     const html = await readFile(p, 'utf8')
     const name = p.replace('.output/public/', '')
-    const docs = name.startsWith('docs/')
-    if (!repoUrl) {
-      if (html.includes('Free and open source')) fail(`private: ${name} says "Free and open source"`)
-      if (/href="https:\/\/github\.com/.test(html)) fail(`private: ${name} links to GitHub`)
-      if (docs && !html.includes(NOTICE)) fail(`private: ${name} has no notice`)
-      if (html.includes('git clone')) fail(`private: ${name} shows a clone command`)
-    } else {
-      if (html.includes('not public yet')) fail(`public: ${name} says the source is not public`)
-      if (docs && !html.includes(`href="${repoUrl}"`)) fail(`public: ${name} has no GitHub link`)
-    }
+    if (!repoUrl && !html.includes(NOTICE)) fail(`private: ${name} has no notice`)
+    if (repoUrl && !html.includes(`href="${repoUrl}"`)) fail(`public: ${name} has no GitHub link`)
   }
   if (!repoUrl && !indexHtml.includes('The source is not public yet. It will be published under MIT.')) fail('private: the home page has no "not public yet" status')
   if (!repoUrl && !indexHtml.includes('Once the source is published, this is all it takes:')) fail('private: "Start it." has no line above the commands')

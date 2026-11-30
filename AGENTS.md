@@ -72,7 +72,7 @@ and everything not yet verified live (`plan/06-build-log.md`).
 | `connect/` | The hosted Connect service (TypeScript, Cloudflare Workers): accounts, relay, access passes, push relay. `connect/PROTOCOL.md` is the wire contract; `connect/README.md` |
 | `connect/device/` | The device library a browser uses to reach a computer through the relay. `connect/device/README.md` |
 | `design/` | `@zerohead/design`: `DESIGN.md` as CSS, no build step. `tokens.css` (colours of both themes and the four agents' states, fonts, corners, spacing; also the names the app used before), `fonts.css` with `fonts/` (Newsreader, Figtree, IBM Plex Mono as `woff2`, licences in `fonts/LICENSES/`), `tailwind.css` (an `@theme inline` map), `scripts/check.mjs` (values against `DESIGN.md`, what the app's old names point at, and contrast on every surface of every state, plain and under the current-item fill). `web/` links it (`link:../design`) |
-| `site/` | The public website and its docs: Nuxt 4 with Nuxt UI and Nuxt Content, generated as static files (`site/.output/public`). `site/content/home.yml` holds the home page's words, `site/content/docs/` the docs (each folder a group, titled in `.navigation.yml`). Links `design/` (`link:../design`). `site/wrangler.jsonc` is its Cloudflare Workers static-assets deployment. `site/README.md` |
+| `site/` | The public website and its docs: Nuxt 4 with Nuxt UI and Nuxt Content, generated as static files (`site/.output/public`). `site/content/home.yml` holds the home page's shared words and `site/content/source/` the words that depend on whether the source is public (`private.yml` or `public.yml`, only one loaded per build), `site/content/docs/` the docs (each folder a group, titled in `.navigation.yml`). Links `design/` (`link:../design`). `site/wrangler.jsonc` is its Cloudflare Workers static-assets deployment. `site/README.md` |
 | `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand. `web/public/push-sw.js` is the Web Push and notification-tap code, imported by the generated service worker (`importScripts` in `web/vite.config.ts`) |
 | `web/src/hosted/` | Only the hosted build (`--mode hosted`, flag `__ZEROHEAD_HOSTED__`): the relay socket and its framing, sign in, this device, computers, the connection-problem screen, the account calls. `web/src/api/problems.ts` maps every close code to a state. The one API client (`web/src/api/ws.ts`) connects either way. Output: `web/dist-hosted` |
 | `connect/src/hosted-app.ts` | How the Connect worker serves `web/dist-hosted`: the headers and the policy of every response that carries the app (`plan/05` §9, "The hosted app") |
@@ -80,7 +80,7 @@ and everything not yet verified live (`plan/06-build-log.md`).
 | `crates/runner/ADAPTER-NOTES.md` | Real CLI flags, documented formats, and adapter command lines (`claude_code`, `codex`, `opencode`, `pi`, `http`, `process`) |
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
-| `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux; the web app's checks and both of its builds; the design package's check; the Connect service's checks. Changes that only touch Markdown files don't run it, except `DESIGN.md` |
+| `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux; the web app's checks and both of its builds; the design package's check; the Connect service's checks. Changes that only touch Markdown files or `site/` don't run it, except `DESIGN.md` |
 | `.github/workflows/site.yml` | CI for the website: install, typecheck, static build and link check. Runs for changes under `site/` (Markdown included), `design/` and the file itself |
 | `scripts/` | Developer scripts. `cross-lint.sh` lints the workspace for macOS and Windows from Linux |
 
@@ -110,7 +110,9 @@ website with its docs (`site/`). Cursor (sidecar) is planned.
   switch). Icons from the installed Lucide set (`@iconify-json/lucide`), never the Iconify service. The page
   loads nothing from another address. The editor is Nuxt Studio, loaded only by `pnpm --dir site dev` (or a
   build with `STUDIO=1`); online editing is not set up (`site/README.md`). Two build-time settings:
-  `NUXT_PUBLIC_SITE_URL` (default `https://zerohead.app`) and `NUXT_PUBLIC_REPO_URL` (empty: no GitHub links).
+  `NUXT_PUBLIC_SITE_URL` (default `https://zerohead.app`) and `NUXT_PUBLIC_REPO_URL` (empty, the default: the
+  "not public yet" words of `site/content/source/private.yml`, a notice on every docs page, no GitHub links and
+  no "Edit this page"; set: the public words, the links and a `git clone` line).
 - **Connect service:** hosted accounts (Better Auth) and our own relay, in
   TypeScript. Each computer keeps one outbound WebSocket to the relay, and
   traffic is end-to-end encrypted. No Cloudflare Tunnels. Runs on Cloudflare

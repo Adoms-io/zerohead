@@ -2,19 +2,22 @@ name: CI
 
 # Changes that only touch Markdown files don't run CI, except DESIGN.md: the design check
 # compares its values with design/tokens.css. The web job runs on every change, design/ included.
-# The website has its own workflow (site.yml).
+# The website has its own workflow (site.yml): nothing under site/ runs this one. A change under
+# design/ runs both.
 on:
   pull_request:
     paths:
       - "**"
       - "!**.md"
       - "DESIGN.md"
+      - "!site/**"
   push:
     branches: [main]
     paths:
       - "**"
       - "!**.md"
       - "DESIGN.md"
+      - "!site/**"
 
 # A newer push to the same branch or pull request replaces the run in progress.
 concurrency:

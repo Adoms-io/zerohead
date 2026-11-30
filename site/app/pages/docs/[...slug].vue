@@ -8,9 +8,9 @@ const groups = inject<Ref<ContentNavigationItem[]>>('docs-groups', ref([]))
 const { data: page } = await useAsyncData(`docs:${route.path}`, () => queryCollection('docs').path(route.path).first())
 if (!page.value) throw createError({ statusCode: 404, statusMessage: 'Page not found', fatal: true })
 
-// While the source is not public, every docs page says so at the top (words in content/home.yml).
-const { data: home } = await useAsyncData('home', () => queryCollection('home').first())
-const notice = computed(() => (repoUrl ? '' : home.value?.private.docsNotice ?? ''))
+// While the source is not public, every docs page says so at the top (content/source/private.yml).
+const { data: words } = await useAsyncData('source', () => queryCollection('source').first())
+const notice = computed(() => words.value?.docsNotice ?? '')
 
 const { data: surround } = await useAsyncData(`docs-surround:${route.path}`, () =>
   queryCollectionItemSurroundings('docs', route.path, { fields: ['title'] })

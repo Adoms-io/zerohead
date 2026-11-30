@@ -1,5 +1,4 @@
 title: zerohead
-description: Run a company of AI agents on your own computer. Free and open source under MIT.
 headline: Run a company of AI agents on your own computer.
 lede: Give your agents roles, tasks and a shared memory. They work in short runs that always end, and stay inside the budgets and approvals you set.
 primary:
@@ -8,9 +7,6 @@ primary:
 secondary:
   label: Read the docs
   to: /docs/get-started/quickstart
-status:
-  lead: Early.
-  text: Free and open source under MIT. You build it from source; there is no installer yet.
 shot:
   src: /home-needs.png
   alt: "The new zerohead Home, as designed: three things need the owner, one agent is running, and the sidebar lists each agent with what it is doing."
@@ -53,10 +49,3 @@ start:
   link:
     label: Read the quickstart
     to: /docs/get-started/quickstart
-private:
-  description: Run a company of AI agents on your own computer. The source will be published under MIT.
-  status:
-    lead: Early.
-    text: The source is not public yet. It will be published under MIT. There is no installer.
-  start: "Once the source is published, this is all it takes:"
-  docsNotice: The source is not public yet. These pages describe how zerohead works and how you will run it once it is published.

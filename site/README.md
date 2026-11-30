@@ -28,7 +28,8 @@ Escape, an unknown address that does not answer 404, and sideways scrolling at 3
 
 | Path | What |
 |---|---|
-| `content/home.yml` | Every word of the home page |
+| `content/home.yml` | The words of the home page that do not depend on whether the source is public |
+| `content/source/private.yml`, `content/source/public.yml` | The words that do: the description, the status line, the line above "Start it." and the docs notice (private), the clone command (public). A build loads only one, picked by `NUXT_PUBLIC_REPO_URL`, so the other's words are in no file it writes |
 | `content/docs/` | The docs. Each folder is a group in the tree (its title in `.navigation.yml`); the number before a file name sets the order and is not part of the address |
 | `content.config.ts` | The two collections (`docs`, `home`) and the home page's fields |
 | `app/pages/index.vue`, `app/pages/docs/[...slug].vue` | The home page and a docs page |
@@ -46,7 +47,7 @@ Both are read when the site is built (`pnpm generate`), from the environment.
 | Variable | Default | What it does |
 |---|---|---|
 | `NUXT_PUBLIC_SITE_URL` | `https://zerohead.app` | The site's own address, used in canonical links, the sitemap, `robots.txt` and the social tags |
-| `NUXT_PUBLIC_REPO_URL` | empty | The GitHub repository, as `https://github.com/<owner>/<repo>`. Set it only when that repository is public. Empty: the site says the source is not public yet (the `private` words in `content/home.yml`: description, status line, a line above "Start it.", a notice on every docs page), with no GitHub links and no "Edit this page". Set: "Free and open source under MIT", the GitHub links, "Edit this page" (the page's file on `main` in GitHub's editor), and `git clone` lines on the Quickstart and Build from source pages (`::clone-command`) |
+| `NUXT_PUBLIC_REPO_URL` | empty | The GitHub repository, as `https://github.com/<owner>/<repo>`. Set it only when that repository is public. Empty: the site says the source is not public yet (the words in `content/source/private.yml`: description, status line, a line above "Start it.", a notice on every docs page), with no GitHub links and no "Edit this page". Set: the words in `content/source/public.yml` ("Free and open source under MIT"), the GitHub links, "Edit this page" (the page's file on `main` in GitHub's editor), and `git clone` lines on the Quickstart and Build from source pages (`::clone-command`) |
 
 ## Editing the content
 
