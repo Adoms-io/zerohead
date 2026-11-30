@@ -137,7 +137,7 @@ The web app is served from `ZEROHEAD_WEB_DIR` when that folder has an `index.htm
 | Projects | `projects.list`, `projects.create`, `projects.update` |
 | Agents | `agents.list`, `agents.get`, `agents.create`, `agents.update`, `agents.run_now` |
 | Tasks | `tasks.list`, `tasks.get`, `tasks.create`, `tasks.update`, `tasks.comment`, `tasks.comments` |
-| Runs | `runs.list`, `runs.get`, `runs.log`, `runs.cancel` |
+| Runs | `runs.list`, `runs.get`, `runs.log`, `runs.cancel`, `runs.mark_seen` |
 | Activity | `activity.list` |
 | Memory | `memory.list`, `memory.read`, `memory.write`, `memory.delete`, `memory.search`, `memory.changes`, `memory.change_diff`, `memory.undo`, `memory.proposals`, `memory.approve`, `memory.reject` |
 | Costs and budgets | `costs.summary`, `budgets.list`, `budgets.set`, `budgets.delete`, `budgets.incidents`, `budgets.acknowledge_fault` |
@@ -146,6 +146,8 @@ The web app is served from `ZEROHEAD_WEB_DIR` when that folder has an `index.htm
 | Push | `push.public_key`, `push.subscribe`, `push.unsubscribe`, `push.test` |
 | Connectors | `connectors.presets`, `connectors.list`, `connectors.create`, `connectors.update`, `connectors.set_credential`, `connectors.delete`, `connectors.test`, `connectors.set_tool_approval`, `connectors.grant`, `connectors.revoke`, `connectors.grants`, `connectors.calls` |
 | Connect | `connect.status`, `connect.refuse`, `connect.allow` (section 9) |
+
+Seen mark: `runs.mark_seen {company_id, run_id}` answers `{run}` and records that the owner opened a finished run (`runs.seen_at`, Unix ms). A failed run needs the owner until it is set (`plan/07` §2). The first call on a finished run sets `seen_at` to now, answers the run and sends `run.updated {run}` to the company's subscribers; every later call succeeds, changes nothing and sends nothing. A run that has not finished (`queued`, `running`) is answered unchanged and stays unseen, because it can still fail. An unknown run, or one of another company, is `not_found`. It changes no other field (not `updated_at`), starts no run, wakes no agent, sends no push and writes no activity entry. Migration 8 sets `seen_at` on every run that had finished before the column existed (to its `finished_at`, else `updated_at`), so upgrading raises no old failure. `run.updated` is for a finished run that changed without running again; it is not `run.finished`, which also sends a push.
 
 Governance methods (section 7 has the rules):
 
@@ -165,7 +167,7 @@ Connector methods (`crates/connectors/DESIGN.md` has the reasoning; the shapes a
 - `connectors.grant {company_id, connector_id, agent_id, scope}` sets or replaces one agent's grant; `scope` is `{type: "connector"}` or `{type: "tools", tools: [...]}` (not empty). `connectors.revoke {…, agent_id}` (`not_found` when there is none). `connectors.grants {company_id, connector_id?, agent_id?}` answers `{grants}`. `connectors.calls {company_id, connector_id?, agent_id?, limit?, before?}` lists the record of calls newest first, paged like `budgets.incidents` (`{calls, next_before?}`).
 - Every owner's change is on the activity log (`connector.created`, `connector.updated`, `connector.credential_replaced`, `connector.deleted`, `connector.granted`, `connector.revoked`), without a credential.
 
-Events: `connect.changed {status}` (an install event, no `company_id`), `company.created`, `company.updated`, `project.created`, `project.updated`, `agent.created`, `agent.updated`, `task.created`, `task.updated`, `comment.created`, `run.started`, `run.event`, `run.finished`, `memory.changed`, `memory.proposal_created`, `memory.proposal_resolved`, `budget.incident`, `budget.fault_raised {fault}`, `budget.fault_cleared {}`, `usage.limited`, `usage.cleared`, `approval.requested`, `approval.decided`, `connector.created {connector}`, `connector.updated {connector}`, `connector.deleted {connector_id}`, `connector.granted {grant}`, `connector.revoked {connector_id, agent_id}`, `connector.call {call}`.
+Events: `connect.changed {status}` (an install event, no `company_id`), `company.created`, `company.updated`, `project.created`, `project.updated`, `agent.created`, `agent.updated`, `task.created`, `task.updated`, `comment.created`, `run.started`, `run.updated {run}`, `run.event`, `run.finished`, `memory.changed`, `memory.proposal_created`, `memory.proposal_resolved`, `budget.incident`, `budget.fault_raised {fault}`, `budget.fault_cleared {}`, `usage.limited`, `usage.cleared`, `approval.requested`, `approval.decided`, `connector.created {connector}`, `connector.updated {connector}`, `connector.deleted {connector_id}`, `connector.granted {grant}`, `connector.revoked {connector_id, agent_id}`, `connector.call {call}`.
 
 ## 4. Domain model
 
@@ -206,7 +208,7 @@ Company database (`company.sqlite`), one per company, so no table has a company 
 | `task_blockers` | `task_id`, `blocked_by_task_id` |
 | `task_comments` | `id`, `task_id`, `author` (actor), `body` |
 | `wakeups` | `id`, `agent_id`, `task_id` (or null), `reason`, `status` (`pending`, `claimed`, `done`), `run_id` |
-| `runs` | `id`, `agent_id`, `task_id` (or null), `status`, `started_at`, `finished_at`, `exit_code`, `error`, `session_id`, `result_text`, `input_tokens`, `output_tokens`, `cost_e7` (the run's priced totals), `estimated_cost_e7` (estimate charged when the run ended without reporting usage; omitted from the API when null), `pid`, `process_started_at` (decimal text). `pid` and `process_started_at` are not fields of the API `Run`. |
+| `runs` | `id`, `agent_id`, `task_id` (or null), `status`, `started_at`, `finished_at`, `exit_code`, `error`, `session_id`, `result_text`, `input_tokens`, `output_tokens`, `cost_e7` (the run's priced totals), `estimated_cost_e7` (estimate charged when the run ended without reporting usage; omitted from the API when null), `seen_at` (when the owner first opened the finished run; null until then; omitted from the API when null), `pid`, `process_started_at` (decimal text). `pid` and `process_started_at` are not fields of the API `Run`. |
 | `activity` | `id`, `actor`, `action`, `entity_type`, `entity_id`, `details` (JSON) |
 | `costs` | `id`, `run_id`, `agent_id`, `adapter`, `model` (from the agent's config, when set), `input_tokens`, `output_tokens`, `cost_e7` (null is unpriced, never 0; never negative), `estimate` (1 for a charge zerohead made for a run that ended without any usage report). One row per `Usage` event, plus at most one estimate row for a run with no usage report. Amounts, token counts, limits and reservations are never negative and `warn_percent` is 1 to 100; the schema refuses anything else. |
 | `budgets` | `id`, `scope` (`company` or `agent`), `agent_id`, `limit_e7`, `warn_percent`, `hard_stop`, `reservation_e7`. One per company and one per agent. |
