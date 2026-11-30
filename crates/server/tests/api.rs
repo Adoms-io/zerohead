@@ -318,6 +318,38 @@ async fn a_built_web_app_is_served_with_its_own_routes() {
     server.stop().await;
 }
 
+/// With the `embedded-web` feature (CI builds it with ZEROHEAD_EMBED_WEB_DIR set to
+/// tests/web-fixture), the app inside the program answers through the router.
+#[cfg(feature = "embedded-web")]
+#[tokio::test]
+async fn embedded_web_app_is_served_through_the_router() {
+    let server = TestServer::start_with(|config| config.web_dir = None).await;
+    let (status, index) = get(&server.url("/")).await;
+    assert_eq!(status, 200);
+    assert!(
+        !index.contains("zerohead is running"),
+        "not the placeholder: {index}"
+    );
+    assert_eq!(
+        get(&server.url("/pair")).await,
+        (200, index.clone()),
+        "app routes get index.html"
+    );
+    let asset = index
+        .split('"')
+        .find(|part| part.starts_with("/assets/") && part.ends_with(".js"))
+        .expect("index.html names a script under /assets/");
+    let (status, body) = get(&server.url(asset)).await;
+    assert_eq!(status, 200, "{asset}");
+    assert_ne!(body, index, "{asset} is the file, not index.html");
+    assert_eq!(
+        get(&server.url("/api/health")).await.0,
+        200,
+        "the API still answers"
+    );
+    server.stop().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn static_files_cannot_escape_the_web_root_through_symlinks() {

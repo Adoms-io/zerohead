@@ -5,8 +5,8 @@
 //   releases/<version>/<file>   never changes, cached for a year
 //   latest/<platform>           names the latest release, cached for 5 minutes
 //
-// Every other address is a static file, served without running this: wrangler.jsonc lists only
-// /download/* in assets.run_worker_first. Only GET and HEAD; a single range is honoured.
+// Only /download/* is routed to this Worker (assets.run_worker_first in wrangler.jsonc); anything
+// else that reaches it is passed to the static files. Only GET and HEAD; a single range is honoured.
 
 const YEAR = 'public, max-age=31536000, immutable'
 const SHORT = 'public, max-age=300'
@@ -33,8 +33,9 @@ export default {
         ? await env.DOWNLOADS.head(key)
         : await env.DOWNLOADS.get(key, ranged ? { range: request.headers } : {})
     } catch {
-      // R2 refuses a range it cannot satisfy.
-      return text(416, 'That range is not in the file.\n')
+      // A range R2 refuses; any other failure of the bucket is not the visitor's.
+      if (ranged) return text(416, 'That range is not in the file.\n')
+      return text(502, 'The downloads cannot be read right now. Try again later.\n')
     }
     if (!object) return notFound()
 
@@ -48,8 +49,10 @@ export default {
     })
     let status = 200
     let length = object.size
-    if (ranged && object.range) {
-      const [start, count] = span(object.range, object.size)
+    // R2 answers a range it cannot use (two ranges, past the end, another unit) with the whole
+    // file: that is a plain 200.
+    const [start, count] = ranged && object.range ? span(object.range, object.size) : [0, object.size]
+    if (start !== 0 || count !== object.size) {
       status = 206
       length = count
       headers.set('content-range', `bytes ${start}-${start + count - 1}/${object.size}`)

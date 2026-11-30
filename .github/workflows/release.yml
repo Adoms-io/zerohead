@@ -16,6 +16,15 @@
 # Make the token in the Cloudflare dashboard (R2, Manage API tokens, Create API token) with the
 # permission "Object Read & Write", applied to the bucket zerohead-downloads only. Nothing else.
 #
+# A re-run never replaces a published file. When releases/<version>/ is already in the bucket (a
+# run that stopped between the two uploads, or a tag pushed again), it uploads nothing there: if
+# latest/linux-x86_64 does not name that version (or a later one) yet, it writes that small file
+# from the checksum published in the bucket and uploads only it; otherwise it stops and says the
+# version is published.
+#
+# The actions are pinned to commits (their tag in a comment), because this workflow holds the
+# upload credentials.
+#
 # It never runs on pull requests: only a pushed tag starts it.
 name: Release
 
@@ -39,7 +48,7 @@ jobs:
     name: Linux x86_64
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: The tag is the version in Cargo.toml
         run: |
@@ -50,7 +59,7 @@ jobs:
           fi
 
       # The same Rust as ci.yml and rust-toolchain.toml.
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-30
         with:
           toolchain: 1.98.1
           targets: x86_64-unknown-linux-musl
@@ -59,11 +68,11 @@ jobs:
       - name: musl tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 12
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
           cache: pnpm
@@ -72,7 +81,7 @@ jobs:
       - name: Build the release
         run: scripts/release-linux.sh dist
 
-      # The runner has no user service manager, so this checks the "start it yourself" path.
+      # Without a user service manager on the runner, this checks the "start it yourself" path.
       - name: Install test
         run: scripts/test-install.sh dist
 
@@ -94,14 +103,32 @@ jobs:
           bucket=s3://zerohead-downloads
           version="${GITHUB_REF_NAME#v}"
           file="$(sed -n 's/^file=//p' dist/latest/linux-x86_64)"
-          # A version that was published once is never replaced.
+          s3() { aws s3 --endpoint-url "$endpoint" "$@"; }
           if aws s3api head-object --endpoint-url "$endpoint" --bucket zerohead-downloads \
               --key "releases/$version/$file" >/dev/null 2>&1; then
-            echo "::error::releases/$version is already in the bucket"
-            exit 1
+            # Published before: never replace it. Finish a run that stopped before latest/, unless
+            # latest/ already names this version or a later one.
+            current="$(s3 cp "$bucket/latest/linux-x86_64" - 2>/dev/null | sed -n 's/^version=//p')"
+            if [ "$current" = "$version" ]; then
+              echo "::error::$version is already published (releases/$version and latest/linux-x86_64)"
+              exit 1
+            fi
+            if [ -n "$current" ] && [ "$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n 1)" = "$current" ]; then
+              echo "::error::latest/linux-x86_64 names $current, later than $version; nothing uploaded"
+              exit 1
+            fi
+            sum="$(s3 cp "$bucket/releases/$version/$file.sha256" - | cut -d' ' -f1)"
+            case "$sum" in
+              "" | *[!0-9a-f]*) echo "::error::releases/$version has no readable checksum"; exit 1 ;;
+            esac
+            printf 'version=%s\nfile=%s\nsha256=%s\n' "$version" "$file" "$sum" >latest-from-bucket
+            s3 cp latest-from-bucket "$bucket/latest/linux-x86_64" \
+              --cache-control "public, max-age=300" --content-type "text/plain; charset=utf-8"
+            echo "releases/$version was already uploaded; latest/linux-x86_64 now names it"
+            exit 0
           fi
-          aws s3 cp --endpoint-url "$endpoint" --recursive "dist/releases/$version/" "$bucket/releases/$version/" \
+          s3 cp --recursive "dist/releases/$version/" "$bucket/releases/$version/" \
             --cache-control "public, max-age=31536000, immutable"
           # Last, so latest/ never names a file that is not there yet.
-          aws s3 cp --endpoint-url "$endpoint" dist/latest/linux-x86_64 "$bucket/latest/linux-x86_64" \
+          s3 cp dist/latest/linux-x86_64 "$bucket/latest/linux-x86_64" \
             --cache-control "public, max-age=300" --content-type "text/plain; charset=utf-8"

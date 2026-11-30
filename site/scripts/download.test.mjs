@@ -12,22 +12,30 @@ const files = {
   'releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz.sha256': '00  zerohead-0.1.0-linux-x86_64.tar.gz\n'
 }
 
-// The parts of R2's API the Worker uses: head(), and get() with a Range header.
+// The parts of R2's API the Worker uses: head(), and get() with a Range header. Like the local R2
+// of wrangler dev, a range it cannot use (two ranges, past the end, another unit) comes back as the
+// whole file. `broken` makes every call throw, as a fault of the bucket would.
 const bucket = {
   calls: [],
+  broken: false,
   async head(key) {
     this.calls.push(['head', key])
+    if (this.broken) throw new Error('bucket fault')
     return key in files ? meta(key) : null
   },
   async get(key, options = {}) {
     this.calls.push(['get', key])
+    if (this.broken) throw new Error('bucket fault')
     if (!(key in files)) return null
     const bytes = new TextEncoder().encode(files[key])
+    const whole = { ...meta(key), range: { offset: 0, length: bytes.length }, body: new Response(bytes).body }
     const header = options.range?.get('range')
     if (!header) return { ...meta(key), body: new Response(bytes).body }
-    const [, a, b] = header.match(/^bytes=(\d*)-(\d*)$/)
+    const m = header.match(/^bytes=(\d*)-(\d*)$/)
+    if (!m) return whole
+    const [, a, b] = m
     const range = a === '' ? { suffix: Number(b) } : { offset: Number(a), length: (b === '' ? bytes.length - 1 : Number(b)) - Number(a) + 1 }
-    if (range.offset >= bytes.length) throw new Error('range not satisfiable')
+    if (range.offset >= bytes.length) return whole
     const start = range.suffix ? bytes.length - range.suffix : range.offset
     const end = range.suffix ? bytes.length : start + range.length
     return { ...meta(key), range, body: new Response(bytes.slice(start, end)).body }
@@ -76,8 +84,25 @@ test('a range: 206 with Content-Range', async () => {
   res = await get(path, { headers: { range: 'bytes=-3' } })
   assert.equal(res.headers.get('content-range'), 'bytes 7-9/10')
   assert.equal(await res.text(), '789')
-  res = await get(path, { headers: { range: 'bytes=50-' } })
-  assert.equal(res.status, 416)
+  // What the local R2 does with a range it cannot use: the whole file, so a plain 200.
+  for (const range of ['bytes=50-', 'bytes=0-1,4-5', 'lines=1-2']) {
+    res = await get(path, { headers: { range } })
+    assert.equal(res.status, 200, range)
+    assert.equal(res.headers.get('content-range'), null, range)
+    assert.equal(await res.text(), '0123456789', range)
+  }
+})
+
+test('a fault of the bucket: 416 for a range, 502 for anything else', async () => {
+  bucket.broken = true
+  try {
+    const path = '/download/releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz'
+    assert.equal((await get(path, { headers: { range: 'bytes=2-5' } })).status, 416)
+    assert.equal((await get(path)).status, 502)
+    assert.equal((await get(path, { method: 'HEAD' })).status, 502)
+  } finally {
+    bucket.broken = false
+  }
 })
 
 test('missing files and odd keys: 404', async () => {

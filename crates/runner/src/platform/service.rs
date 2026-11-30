@@ -100,6 +100,37 @@ impl Service {
         #[cfg(not(target_os = "linux"))]
         Err(unsupported())
     }
+
+    /// The arguments the installed unit passes to the program (after the program itself), read
+    /// back from the unit file this code wrote. `None` when no unit is installed.
+    pub fn installed_args(&self) -> io::Result<Option<Vec<String>>> {
+        #[cfg(target_os = "linux")]
+        return systemd::installed_args(self);
+        #[cfg(not(target_os = "linux"))]
+        Ok(None)
+    }
+
+    /// Whether the service's own main process holds a listening TCP socket on `port`. It tells
+    /// this service's server apart from any other program that answers on the port, without
+    /// asking the server anything.
+    pub fn listens_on(&self, port: u16) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        return systemd::listens_on(self, port);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = port;
+            Ok(false)
+        }
+    }
+
+    /// Whether this user's services keep running after their last session ends (systemd's
+    /// "linger"). `None` when it cannot be told. Only read, never changed.
+    pub fn lingers() -> Option<bool> {
+        #[cfg(target_os = "linux")]
+        return systemd::lingers();
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -130,12 +161,20 @@ mod systemd {
         let partial = dir.join(format!(".{}.service.partial", service.name));
         std::fs::write(&partial, text)?;
         std::fs::rename(&partial, &unit)?;
-        systemctl(service, &["daemon-reload"])?;
-        systemctl(
-            service,
-            &[enable_or_disable(service, "enable"), &file(service)],
-        )?;
-        systemctl(service, &["restart", &file(service)])?;
+        let started = systemctl(service, &["daemon-reload"])
+            .and_then(|()| {
+                systemctl(
+                    service,
+                    &[enable_or_disable(service, "enable"), &file(service)],
+                )
+            })
+            .and_then(|()| systemctl(service, &["restart", &file(service)]));
+        if let Err(error) = started {
+            return Err(io::Error::other(format!(
+                "the service file {} is written, but the service did not start: {error}. Running `zerohead service install` again repairs it",
+                unit.display()
+            )));
+        }
         Ok(Installed::Started { unit })
     }
 
@@ -182,6 +221,130 @@ mod systemd {
             active: query(service, "is-active"),
             enabled: query(service, "is-enabled"),
         })
+    }
+
+    pub(super) fn installed_args(service: &Service) -> io::Result<Option<Vec<String>>> {
+        let unit = unit_path(service)?;
+        let text = match std::fs::read_to_string(&unit) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix("ExecStart="))
+            .ok_or_else(|| io::Error::other(format!("{} has no ExecStart line", unit.display())))?;
+        let mut words = unquote_words(line)?;
+        if words.is_empty() {
+            return Err(io::Error::other(format!(
+                "{} has an empty ExecStart line",
+                unit.display()
+            )));
+        }
+        words.remove(0);
+        Ok(Some(words))
+    }
+
+    /// The words of an `ExecStart=` line as [`quote`] wrote them: each in double quotes, with
+    /// `\\`, `\"`, `%%` and `$$` undone.
+    pub(super) fn unquote_words(line: &str) -> io::Result<Vec<String>> {
+        let bad = || io::Error::other(format!("an ExecStart line zerohead did not write: {line}"));
+        let mut words = Vec::new();
+        let mut chars = line.trim().chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                ' ' => continue,
+                '"' => {}
+                _ => return Err(bad()),
+            }
+            let mut word = String::new();
+            loop {
+                match chars.next().ok_or_else(bad)? {
+                    '"' => break,
+                    '\\' => word.push(chars.next().ok_or_else(bad)?),
+                    '%' if chars.peek() == Some(&'%') => {
+                        chars.next();
+                        word.push('%');
+                    }
+                    '$' if chars.peek() == Some(&'$') => {
+                        chars.next();
+                        word.push('$');
+                    }
+                    c => word.push(c),
+                }
+            }
+            words.push(word);
+        }
+        Ok(words)
+    }
+
+    pub(super) fn listens_on(service: &Service, port: u16) -> io::Result<bool> {
+        let output = Command::new("systemctl")
+            .args(["--user", "show", "-p", "MainPID", "--value", &file(service)])
+            .output()?;
+        let pid: u32 = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if pid == 0 {
+            return Ok(false);
+        }
+        // The sockets the process holds open, by inode.
+        let mut inodes = std::collections::HashSet::new();
+        for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
+            if let Ok(target) = std::fs::read_link(entry?.path()) {
+                let target = target.to_string_lossy();
+                if let Some(inode) = target
+                    .strip_prefix("socket:[")
+                    .and_then(|t| t.strip_suffix(']'))
+                {
+                    inodes.insert(inode.to_owned());
+                }
+            }
+        }
+        // The listening TCP sockets on the port, from the process's own view of the network.
+        for table in ["tcp", "tcp6"] {
+            let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/net/{table}")) else {
+                continue;
+            };
+            if listening_inodes(&text, port)
+                .iter()
+                .any(|inode| inodes.contains(inode))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The inodes of the sockets in a `/proc/net/tcp` table that listen on `port`.
+    pub(super) fn listening_inodes(table: &str, port: u16) -> Vec<String> {
+        table
+            .lines()
+            .skip(1)
+            .filter_map(|line| {
+                let fields: Vec<&str> = line.split_whitespace().collect();
+                let local_port = fields.get(1)?.rsplit(':').next()?;
+                let listening = *fields.get(3)? == "0A";
+                (listening && u16::from_str_radix(local_port, 16).ok()? == port)
+                    .then(|| fields.get(9).map(|inode| (*inode).to_owned()))
+                    .flatten()
+            })
+            .collect()
+    }
+
+    pub(super) fn lingers() -> Option<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let uid = std::fs::metadata("/proc/self").ok()?.uid();
+        let output = Command::new("loginctl")
+            .args(["show-user", &uid.to_string(), "-p", "Linger", "--value"])
+            .output()
+            .ok()?;
+        match String::from_utf8_lossy(&output.stdout).trim() {
+            "yes" => Some(true),
+            "no" => Some(false),
+            _ => None,
+        }
     }
 
     fn file(service: &Service) -> String {
@@ -363,6 +526,52 @@ mod tests {
         );
         assert!(text.contains("Restart=on-failure\n"), "{text}");
         assert!(text.contains("WantedBy=default.target\n"), "{text}");
+    }
+
+    #[test]
+    fn the_unit_reads_back_its_own_arguments() {
+        let args = [
+            "--home",
+            "/data/100%/$x \"q\" back\\slash",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            "5000",
+            "serve",
+            "--no-pairing-code",
+        ];
+        let text = systemd::unit_text(&ServiceCommand {
+            program: PathBuf::from("/home/a b/.local/bin/zerohead"),
+            args: args.map(OsString::from).to_vec(),
+            path: Some(OsString::from("/usr/bin")),
+        })
+        .unwrap();
+        let line = text
+            .lines()
+            .find_map(|line| line.strip_prefix("ExecStart="))
+            .unwrap();
+        let words = systemd::unquote_words(line).unwrap();
+        assert_eq!(words[0], "/home/a b/.local/bin/zerohead");
+        assert_eq!(&words[1..], &args.map(String::from));
+        assert!(
+            systemd::unquote_words("/bin/zerohead serve").is_err(),
+            "not ours"
+        );
+        assert!(
+            systemd::unquote_words("\"/bin/zerohead").is_err(),
+            "cut short"
+        );
+    }
+
+    #[test]
+    fn a_listening_socket_is_found_by_port() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1388 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4242 1 0000000000000000 100 0 0 10 0
+   1: 0100007F:1388 0100007F:9C40 01 00000000:00000000 00:00000000 00000000  1000        0 4343 1 0000000000000000 20 4 30 10 -1
+   2: 0100007F:1389 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 4444 1 0000000000000000 100 0 0 10 0
+";
+        assert_eq!(systemd::listening_inodes(table, 5000), vec!["4242"]);
+        assert!(systemd::listening_inodes(table, 4747).is_empty());
     }
 
     #[test]

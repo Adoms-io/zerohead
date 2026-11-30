@@ -84,9 +84,10 @@ and everything not yet verified live (`plan/06-build-log.md`).
 | `crates/runner/ADAPTER-NOTES.md` | Real CLI flags, documented formats, and adapter command lines (`claude_code`, `codex`, `opencode`, `pi`, `http`, `process`) |
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
-| `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux; the web app's checks and both of its builds; the design package's check; the Connect service's checks. Changes that only touch Markdown files or `site/` don't run it, except `DESIGN.md` |
+| `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux; the `embedded-web` feature (clippy and a router test, with `crates/server/tests/web-fixture`) on Linux; the web app's checks and both of its builds; the design package's check; the Connect service's checks. Changes that only touch Markdown files or `site/` don't run it, except `DESIGN.md` |
 | `.github/workflows/site.yml` | CI for the website: install, typecheck, static build, link check, the download Worker's test and `sh -n` of `install.sh`. Runs for changes under `site/` (Markdown included), `design/` and the file itself |
-| `.github/workflows/release.yml` | On a `v<version>` tag only (never a pull request): builds the Linux release, runs the install test, uploads to the R2 bucket. Needs the secrets `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (top of the file) |
+| `.github/workflows/release.yml` | On a `v<version>` tag only (never a pull request): builds the Linux release, runs the install test, uploads to the R2 bucket; a re-run never replaces a published file. Actions pinned to commits. Needs the secrets `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (top of the file) |
+| `.github/workflows/install-test.yml` | On pull requests that touch the installer, the service code, the release scripts or these workflows: a debug build and `scripts/test-install.sh --program` (a few minutes) |
 | `scripts/` | Developer scripts. `cross-lint.sh` lints the workspace for macOS and Windows from Linux; `release-linux.sh` builds the Linux release into a folder; `test-install.sh` runs `install.sh` against it |
 
 ## Stack
@@ -167,7 +168,7 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Website: preview | `pnpm --dir site preview` after `generate` (wrangler dev, local only) |
 | Website: browser checks | `pnpm --dir site check [screenshot folder]` after `generate` (Playwright's Chromium): no request to another address, no console error, tokens only, keyboard, search, 404, 360 px. Not part of CI |
 | Linux release (uploads nothing) | `scripts/release-linux.sh <folder>`: the web app, then `cargo build --release -p zerohead --features embedded-web --target x86_64-unknown-linux-musl`, packed as in the bucket. Needs `rustup target add x86_64-unknown-linux-musl` and `musl-gcc` (`musl-tools`) or `CC_x86_64_unknown_linux_musl` |
-| Install test | `scripts/test-install.sh <folder>`: `install.sh` end to end in a temporary home, a free port and a test unit in runtime mode; cleans up and checks it did. Never point it at your own install |
+| Install test | `scripts/test-install.sh <folder>`, or `--program target/debug/zerohead` (packs that program itself): `install.sh` end to end in a temporary home, a free port and a test unit in runtime mode; cleans up and checks it did. About a minute. Never point it at your own install |
 | Website: download Worker test | `pnpm --dir site test` (no browser; `check` runs it too) |
 | Web browser test | `pnpm --dir web e2e` (Playwright). Not part of CI. `connectors.spec.ts` starts the stand-in MCP server (builds the `standin` example) |
 | Real-agent smoke | `ZEROHEAD_REAL_AGENTS=1 cargo test -p zerohead-server --test real_agents -- --ignored --nocapture real_claude` (and `real_codex`). Ignored unless that variable is set. Each run spends the subscription. Never run these in CI, and never run them unless the owner asks |

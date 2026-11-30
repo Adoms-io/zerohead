@@ -80,8 +80,12 @@ Install page say "The installer for Linux is coming" with no command, and the bu
 | `latest/linux-x86_64` | `version=`, `file=` and `sha256=` lines, read by `install.sh` | 5 minutes |
 
 The Worker answers `GET` and `HEAD` only (405 otherwise), with the content type, `Content-Length`,
-`ETag`, a single range (206), and 404 for anything missing. Every other address of the site is a
-static file and never runs it. Nothing on a page loads from another address.
+`ETag`, a single range (206), and 404 for anything missing. A range R2 cannot use (past the end, two
+ranges, another unit) comes back from R2 as the whole file, which the Worker answers with a plain
+200; 416 only when R2 refuses a range, and 502 for any other fault of the bucket. Only `/download/*`
+is routed to the Worker (`assets.run_worker_first`); it passes anything else that reaches it to the
+static files. In `wrangler dev --local` no other address runs it; that is not yet seen on Cloudflare
+itself. Nothing on a page loads from another address.
 
 To try it locally with a stand-in bucket (never the real one: `--local` writes only to the folder
 given):

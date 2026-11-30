@@ -11,9 +11,9 @@
   "assets": {
     "directory": "./.output/public",
     "binding": "ASSETS",
-    // Only these addresses run the Worker; every other one is a static file, served without it.
+    // Only these addresses are routed to the Worker; every other one is served as a static file.
     "run_worker_first": ["/download/*"],
-    // /docs/quickstart serves docs/quickstart.html; /docs/quickstart/ redirects to it.
+    // /docs/get-started/install serves docs/get-started/install.html; with a trailing slash it redirects there.
     "html_handling": "drop-trailing-slash",
     // An unknown address gets 404.html with status 404.
     "not_found_handling": "404-page"

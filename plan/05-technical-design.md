@@ -66,13 +66,13 @@ Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `r
 | Runs per agent per hour | `ZEROHEAD_RUNS_PER_HOUR` | `12`. `0` starts no runs. |
 | Run timeout | `ZEROHEAD_RUN_TIMEOUT_S` | `1800` |
 | Built web app | `ZEROHEAD_WEB_DIR` | The app inside the program in a release build (feature `embedded-web`); otherwise `web/dist` under the working directory. A folder given here always wins |
-| Service name (`service`) | `ZEROHEAD_SERVICE_NAME` | `zerohead`. Tests use another; `ZEROHEAD_SERVICE_RUNTIME=1` (hidden flag `--runtime`) installs into `$XDG_RUNTIME_DIR/systemd/user` until the next restart, for tests only |
+| Service name (`service`) | `ZEROHEAD_SERVICE_NAME` | `zerohead`. Tests use another; `ZEROHEAD_SERVICE_RUNTIME=1` (hidden flag `--runtime`) installs into `$XDG_RUNTIME_DIR/systemd/user` until the next restart, for tests only. `service install` keeps the installed unit's `--home`, `--bind` and `--port` unless one is given (a flag or its variable; clap's value source tells) |
 
 Each setting is also a flag of `zerohead` (`--home`, `--bind`, `--port`, and for `serve` `--allowed-hosts`, `--tick-ms`, `--max-runs`, `--runs-per-hour`, `--run-timeout-s`, `--web-dir`; for `service` `--name`).
 
 **The web app inside the program.** With the cargo feature `embedded-web` (of `zerohead`, forwarding to `zerohead-server`), `crates/server/build.rs` writes every file of `web/dist` (or `ZEROHEAD_EMBED_WEB_DIR`) into a sorted table of `include_bytes!`, and `Config::web_dir: None` serves it with the same content types, lengths, `index.html` fallback and refusals as a folder (a test compares both answer by answer). Only release builds turn it on; `cargo test` and `cargo run` need no built app. Changed in this commit from `web_dir: PathBuf` to `Option<PathBuf>` (`plan/06`, decision 63).
 
-**Release and install (Linux).** `scripts/release-linux.sh <folder>` builds a static `x86_64-unknown-linux-musl` program with the app inside and writes the bucket's layout: `releases/<version>/zerohead-<version>-linux-x86_64.tar.gz` (program, `LICENSE`, `README`) and its `.sha256`, and `latest/linux-x86_64` (`version=`, `file=`, `sha256=` lines). `scripts/test-install.sh <folder>` runs `site/public/install.sh` against it in a temporary home. The service is in `runner::platform::service` (`plan/03`, "The server").
+**Release and install (Linux).** `scripts/release-linux.sh <folder>` builds a static `x86_64-unknown-linux-musl` program with the app inside and writes the bucket's layout: `releases/<version>/zerohead-<version>-linux-x86_64.tar.gz` (program, `LICENSE`, `README`) and its `.sha256`, and `latest/linux-x86_64` (`version=`, `file=`, `sha256=` lines). `scripts/test-install.sh <folder>` (or `--program <binary>`, which packs one itself; CI's `install-test.yml` does that with a debug build) runs `site/public/install.sh` against it in a temporary home. `serve --no-pairing-code` (hidden) is what the unit runs: no code at start, so none reaches the journal. The service is in `runner::platform::service` (`plan/03`, "The server").
 
 Data directory layout:
 
