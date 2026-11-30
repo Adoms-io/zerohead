@@ -187,7 +187,8 @@ describe("Connectors screens", () => {
       calls: [],
     };
     await renderInShell({ entry: "/connectors", routes: ROUTES, handlers: handlers(store) });
-    const items = await screen.findAllByRole("listitem");
+    // The sidebar lists the agents too: look only at the screen.
+    const items = await within(screen.getByRole("main")).findAllByRole("listitem");
     const stand = items.find((li) => li.textContent?.includes("Stand-in"))!;
     expect(stand).toHaveTextContent("x_stand_");
     expect(stand).toHaveTextContent("http://127.0.0.1:9/mcp");

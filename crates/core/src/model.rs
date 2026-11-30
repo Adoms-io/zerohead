@@ -310,6 +310,10 @@ pub struct Run {
     /// kept apart from `cost_e7`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_cost_e7: Option<i64>,
+    /// When the owner first opened this run after it finished (`runs.mark_seen`). A failed run
+    /// needs the owner until this is set. Omitted from the API while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }

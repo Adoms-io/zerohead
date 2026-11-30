@@ -34,6 +34,10 @@ pub enum Event {
     CommentCreated { comment: TaskComment },
     #[serde(rename = "run.started")]
     RunStarted { run: Run },
+    /// A finished run changed without running again, such as the owner opening it
+    /// (`runs.mark_seen`). Never sent for a run's own start or end, and never sends a push.
+    #[serde(rename = "run.updated")]
+    RunUpdated { run: Run },
     #[serde(rename = "run.event")]
     RunEvent { run_id: RunId, entry: RunLogEntry },
     #[serde(rename = "run.finished")]

@@ -171,7 +171,7 @@ export function AgentsPage() {
   return (
     <div>
       <PageHeader
-        title="Agents"
+        title="Team"
         subtitle={
           agentsQuery.data
             ? `${agents.length} agent${agents.length === 1 ? "" : "s"} in the org tree`

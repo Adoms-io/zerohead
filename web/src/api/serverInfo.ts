@@ -8,6 +8,16 @@
 export const APP_LEVEL = 1;
 /** The lowest `api_level` the computer must have for this app to work with it. */
 export const MIN_SERVER_API_LEVEL = 1;
+/**
+ * From this level the computer has the seen mark on runs and `runs.list {unseen_failed}`. Below
+ * it, failed runs are left out of what needs the owner and are never marked seen (`plan/05` §9).
+ */
+export const SEEN_MARK_API_LEVEL = 2;
+
+/** Whether the computer has the seen mark on runs. */
+export function hasSeenMark(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= SEEN_MARK_API_LEVEL;
+}
 
 export interface ServerInfo {
   version: string | null;

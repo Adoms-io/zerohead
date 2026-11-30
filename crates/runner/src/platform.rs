@@ -12,6 +12,7 @@ pub mod service;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::process::ExitStatus;
+use std::time::{Duration, Instant};
 
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -276,26 +277,67 @@ fn send_kill(pid: u32, started: u128) -> io::Result<bool> {
         return Ok(false);
     };
     before_signal(pid);
-    if process.kill() {
+    if signal(process, pid) {
         return Ok(true);
     }
-    // `kill` is false both when the process disappears between the refresh and the signal
+    // The signal is false both when the process disappears between the refresh and the signal
     // and when the signal is refused. A process that is gone, or a different one in its
     // place, is not an error and must not stop the rest of the tree.
-    match process_start_time(pid) {
-        Err(error)
-            if error.kind() == io::ErrorKind::NotFound
-                || error.kind() == io::ErrorKind::InvalidData =>
-        {
-            Ok(false)
-        }
-        Ok(actual) if actual.0 != started => Ok(false),
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("could not kill process {pid}"),
-        )),
-        Err(error) => Err(error),
+    if !same_process(pid, started)? {
+        return Ok(false);
     }
+    // Refused, and still there. On Windows the signal is a separate program (`taskkill`), and
+    // it can report failure for a process that is gone a moment later. So ask once more, and
+    // give a process that is on its way out a moment to go, before calling the kill a failure.
+    if signal(process, pid) {
+        return Ok(true);
+    }
+    let deadline = Instant::now() + REFUSED_KILL_GRACE;
+    while Instant::now() < deadline {
+        if !same_process(pid, started)? {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("could not kill process {pid}"),
+    ))
+}
+
+/// How long a process that refused the signal twice may take to go before that is an error.
+const REFUSED_KILL_GRACE: Duration = Duration::from_secs(1);
+
+#[cfg(test)]
+thread_local! {
+    static REFUSE: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Sends the kill and says whether it was taken. Test hook: each time `pid` is listed in
+/// `REFUSE`, one signal is refused without being sent, which stands in for a kill that fails.
+/// Production builds only send the signal.
+fn signal(process: &sysinfo::Process, pid: u32) -> bool {
+    #[cfg(test)]
+    {
+        let refuse = REFUSE.with(|cell| {
+            let mut pids = cell.borrow_mut();
+            match pids.iter().position(|listed| *listed == pid) {
+                Some(index) => {
+                    pids.remove(index);
+                    true
+                }
+                None => false,
+            }
+        });
+        if refuse {
+            return false;
+        }
+    }
+    #[cfg(not(test))]
+    {
+        let _ = pid;
+    }
+    process.kill()
 }
 
 /// A start time of 0 is what the OS reports when it does not know. It never identifies a process.
@@ -341,7 +383,6 @@ fn before_signal(pid: u32) {
 
 #[cfg(test)]
 fn force_exit(pid: u32) {
-    use std::time::{Duration, Instant};
     let mut command = if cfg!(windows) {
         let mut command = std::process::Command::new("taskkill");
         command.args(["/F", "/PID", &pid.to_string()]);
@@ -786,6 +827,88 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Empties the list of signals to refuse when a test ends, however it ends.
+    struct ClearRefuse;
+    impl Drop for ClearRefuse {
+        fn drop(&mut self) {
+            REFUSE.with(|cell| cell.borrow_mut().clear());
+        }
+    }
+
+    fn refuse(pid: u32, times: usize) {
+        REFUSE.with(|cell| {
+            let mut pids = cell.borrow_mut();
+            pids.clear();
+            pids.extend(std::iter::repeat_n(pid, times));
+        });
+    }
+
+    #[test]
+    fn a_refused_kill_is_asked_once_more() {
+        let _clear = ClearRefuse;
+        let mut child = sleeper();
+        let pid = child.id();
+        let started = process_start_time(pid).unwrap();
+        refuse(pid, 1);
+
+        let result = kill_process_tree(pid, started);
+
+        assert!(
+            result.as_ref().is_ok_and(|killed| *killed),
+            "the second signal kills it: {result:?}"
+        );
+        let _ = child.wait();
+        assert!(process_start_time(pid).is_err());
+    }
+
+    #[test]
+    fn a_process_that_goes_after_refusing_the_kill_is_not_a_failure() {
+        let _clear = ClearRefuse;
+        let mut child = sleeper();
+        let pid = child.id();
+        let started = process_start_time(pid).unwrap();
+        refuse(pid, 2);
+        // It refuses both signals, and is on its way out all the same.
+        let leaving = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+
+        let result = kill_process_tree(pid, started);
+
+        assert!(
+            result.as_ref().is_ok_and(|killed| !*killed),
+            "gone within the grace is not an error, and not our kill: {result:?}"
+        );
+        leaving.join().unwrap();
+    }
+
+    #[test]
+    fn a_kill_refused_for_good_is_an_error() {
+        let _clear = ClearRefuse;
+        let mut child = sleeper();
+        let pid = child.id();
+        let started = process_start_time(pid).unwrap();
+        refuse(pid, 2);
+        let before = Instant::now();
+
+        let error = kill_process_tree(pid, started).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), format!("could not kill process {pid}"));
+        assert!(
+            before.elapsed() >= REFUSED_KILL_GRACE,
+            "it was given the whole grace first"
+        );
+        assert!(
+            process_start_time(pid).is_ok(),
+            "the process is still alive"
+        );
+        assert!(kill_process_tree(pid, started).unwrap());
+        let _ = child.wait();
     }
 
     #[test]

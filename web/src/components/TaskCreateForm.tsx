@@ -30,6 +30,8 @@ export interface TaskCreateFormProps {
   tasks: Task[];
   defaultParentTaskId?: TaskId;
   defaultAssigneeId?: AgentId;
+  /** A title the owner already typed (Home's write box). */
+  defaultTitle?: string;
   submitting?: boolean;
   onSubmit: (params: TasksCreateParams) => Promise<void> | void;
   onCancel?: () => void;
@@ -42,11 +44,12 @@ export function TaskCreateForm({
   tasks,
   defaultParentTaskId,
   defaultAssigneeId,
+  defaultTitle,
   submitting = false,
   onSubmit,
   onCancel,
 }: TaskCreateFormProps) {
-  const [title, setTitle] = useState("");
+  const [title, setTitle] = useState(defaultTitle ?? "");
   const [description, setDescription] = useState("");
   const [status, setStatus] = useState<TaskStatus>("todo");
   const [priority, setPriority] = useState<TaskPriority>("medium");
