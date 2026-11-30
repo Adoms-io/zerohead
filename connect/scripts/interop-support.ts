@@ -193,3 +193,14 @@ export async function startService(
   }
   return { origin, proxy, servicePort, log: () => serviceLog };
 }
+
+/**
+ * The session token of a sign-in a browser would make. The service does not hand the token to a
+ * request that says it comes from a browser (an `Origin` header), so the run takes it from the
+ * session cookie, whose value is the same credential.
+ */
+export function bearerFromCookie(response: Response): string {
+  const found = /session_token=([^;]+)/.exec(response.headers.getSetCookie().join("|"));
+  assert(found, "the answer set no session cookie");
+  return decodeURIComponent(found[1]!);
+}

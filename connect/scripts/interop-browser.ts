@@ -23,6 +23,7 @@ import { WebSocket } from "ws";
 import { base64UrlEncode } from "../device/bytes.js";
 import {
   assert,
+  bearerFromCookie,
   connectDir,
   exited,
   freePort,
@@ -366,7 +367,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
         body: JSON.stringify({ email: account.email, password: account.password }),
       });
       assert(response.ok, `sign-in answered ${response.status}`);
-      return String(((await response.json()) as Json)["token"]);
+      return bearerFromCookie(response);
     };
     const accountApi = async (method: string, route: string, body?: unknown): Promise<Json> => {
       const response = await fetch(`${origin}${route}`, {

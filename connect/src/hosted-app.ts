@@ -8,6 +8,9 @@ import { ConnectError, errorResponse } from "./errors.js";
  * keys of their device, so every response that carries it says what the page may do.
  */
 
+/** Sent when the service runs on https: the browser keeps using https for it for a year. */
+export const HSTS = "max-age=31536000";
+
 /** Paths the service answers itself. Nothing below them is ever the app. */
 const SERVICE_PREFIXES = ["/v1/", "/api/", "/.well-known/"];
 
@@ -63,6 +66,7 @@ export function appHeaders(
     "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Resource-Policy": "same-origin",
+    ...(origin.startsWith("https:") ? { "Strict-Transport-Security": HSTS } : {}),
     // The page, the manifest and the service worker are always fetched fresh, so the hosted app
     // is always the latest. Only a hashed file that was really found is kept: a missing chunk
     // during a rollout (a 404, or the app's page standing in for it) must not stick for a year.
@@ -96,15 +100,21 @@ export async function serveApp(request: Request, env: Env): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return errorResponse(new ConnectError(405, "method_not_allowed", "Method not allowed"));
   }
-  let response = await env.ASSETS.fetch(request);
+  // Never a `304`: a page carries a nonce that is new each time, so it is always sent whole.
+  const plain = new Request(request);
+  plain.headers.delete("if-none-match");
+  plain.headers.delete("if-modified-since");
+  let response = await env.ASSETS.fetch(plain);
   if (response.status === 404 && isPageNavigation(request)) {
     // An address inside the app (the app's own router knows it): the app's page.
-    response = await env.ASSETS.fetch(new Request(`${url.origin}/`, request));
+    response = await env.ASSETS.fetch(new Request(`${url.origin}/`, plain));
   }
   const headers = new Headers(response.headers);
   // The page carries a fresh nonce, in its policy and in a <meta> element the app reads once.
   const isPage = (headers.get("content-type") ?? "").includes("text/html");
   const nonce = isPage ? randomNonce() : undefined;
+  // The asset's ETag is for the file as stored, not for a page with its own nonce.
+  if (isPage) headers.delete("etag");
   const immutable = response.status === 200 && !isPage && isHashed(url.pathname);
   for (const [name, value] of Object.entries(appHeaders(new URL(getIssuer(env)).origin, { nonce, immutable }))) {
     headers.set(name, value);

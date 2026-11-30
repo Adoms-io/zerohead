@@ -26,7 +26,7 @@ import type { Env } from "./env.js";
 import { getIssuer } from "./env.js";
 import { ConnectError, errorResponse } from "./errors.js";
 import { serveApp } from "./hosted-app.js";
-import { renderDeviceApprovalPage } from "./pages/device.js";
+import { devicePageHeaders, renderDeviceApprovalPage } from "./pages/device.js";
 import { allowPushLoopback } from "./push/endpoint.js";
 import { sendPushNotification } from "./push/relay.js";
 import type { PushFetch } from "./push/relay.js";
@@ -114,6 +114,56 @@ function requireSameOrigin(c: Context<{ Bindings: Env }>): string {
   return expectedOrigin;
 }
 
+/** A browser says where a request comes from; the computer and scripts say nothing. */
+function fromBrowser(request: Request): boolean {
+  return request.headers.has("origin") || request.headers.has("sec-fetch-site");
+}
+
+/** The session token as a field of a JSON answer, at any depth. */
+function dropTokens(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(dropTokens);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .filter(([key]) => key !== "token")
+        .map(([key, entry]) => [key, dropTokens(entry)]),
+    );
+  }
+  return value;
+}
+
+/**
+ * The session token is a bearer credential that works from anywhere, so a page's script must
+ * not be able to read it: with it, `HttpOnly` on the cookie would protect nothing. For a request
+ * that comes from a browser, the token is taken out of the answers that carry it (sign-up,
+ * sign-in, the session lookup) and the header that carries it is dropped. The page needs only the
+ * cookie, which the browser sends by itself. The command-line sign-in gets its token from the
+ * device-code route and says nothing of a browser, so it is not affected.
+ */
+async function withoutSessionToken(answer: Response): Promise<Response> {
+  const headers = new Headers(answer.headers);
+  headers.delete("set-auth-token");
+  const exposed = headers.get("access-control-expose-headers");
+  if (exposed) {
+    headers.set(
+      "access-control-expose-headers",
+      exposed.split(",").map((name) => name.trim()).filter((name) => name.toLowerCase() !== "set-auth-token").join(", "),
+    );
+  }
+  if (!(headers.get("content-type") ?? "").includes("application/json")) {
+    return new Response(answer.body, { status: answer.status, statusText: answer.statusText, headers });
+  }
+  const text = await answer.text();
+  let body = text;
+  try {
+    body = JSON.stringify(dropTokens(JSON.parse(text)));
+  } catch {
+    // Not JSON after all: passed on as it is.
+  }
+  headers.delete("content-length");
+  return new Response(body, { status: answer.status, statusText: answer.statusText, headers });
+}
+
 function forwardSessionHeaders(req: Request): Headers {
   const headers = new Headers();
   const cookie = req.headers.get("cookie");
@@ -173,7 +223,9 @@ async function handleDeviceDecision(
 }
 
 export function createApp(options: AppOptions = {}) {
-  const app = new Hono<{ Bindings: Env }>();
+  // Not strict about a trailing slash: `/device/` and `/health/` are the service's routes too, and
+  // must never fall through to the app's page.
+  const app = new Hono<{ Bindings: Env }>({ strict: false });
 
   app.onError((err, _c) => {
     if (err instanceof ConnectError) {
@@ -228,11 +280,13 @@ export function createApp(options: AppOptions = {}) {
 
   // --- Minimal browser approval page for RFC 8628 device-code flow ---
 
-  app.get("/device", (c) => {
+  app.get("/device", async (c) => {
     const userCode = c.req.query("user_code") ?? "";
-    return c.html(renderDeviceApprovalPage(userCode), 200, {
-      "Cache-Control": "no-store",
-    });
+    return c.html(
+      renderDeviceApprovalPage(userCode),
+      200,
+      await devicePageHeaders(new URL(getIssuer(c.env)).origin),
+    );
   });
 
   // --- Device-code CSRF protection & read-only/POST handlers ---
@@ -304,13 +358,14 @@ export function createApp(options: AppOptions = {}) {
 
   // --- Better Auth routes ---
 
-  app.all("/api/auth/*", (c) => {
+  app.all("/api/auth/*", async (c) => {
     const normalizedPath = new URL(c.req.url).pathname.replace(/\/+$/, "");
     if (normalizedPath === "/api/auth/device") {
       return rejectDirectDeviceEndpoint();
     }
     const auth = createAuth(c.env);
-    return auth.handler(c.req.raw);
+    const answer = await auth.handler(c.req.raw);
+    return fromBrowser(c.req.raw) ? withoutSessionToken(answer) : answer;
   });
 
   // --- Account & plan info ---

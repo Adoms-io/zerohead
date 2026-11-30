@@ -1,31 +1,11 @@
-function escapeHtml(input: string): string {
-  return input
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
+import { HSTS } from "../hosted-app.js";
 
 /**
- * Minimal browser verification & approval page for RFC 8628 device authorization.
- * Served at GET /device (supports optional ?user_code=...).
- *
- * Security invariants:
- * - Loading this page NEVER mutates server state (never claims or approves a code).
- * - Inspecting code details uses read-only same-origin POST /api/auth/device/verify.
- * - Claim + approve and claim + deny occur only on explicit user button clicks via
- *   same-origin POST /api/auth/device/approve and POST /api/auth/device/deny.
+ * The page's own style and script, as constants. The policy the page is served with names their
+ * hashes, computed from these same constants (`devicePageHeaders`), so the page and the policy
+ * cannot drift apart. Only the escaped code is filled in, in the body, never in either of them.
  */
-export function renderDeviceApprovalPage(initialUserCode = ""): string {
-  const safeCode = escapeHtml(initialUserCode);
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>zerohead Connect — Approve Computer</title>
-  <style>
+export const DEVICE_PAGE_STYLE = `
     :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }
     body { margin: 0; padding: 2rem 1rem; display: flex; justify-content: center; }
     main { width: 100%; max-width: 440px; border: 1px solid #8884; border-radius: 12px; padding: 1.5rem; }
@@ -48,56 +28,9 @@ export function renderDeviceApprovalPage(initialUserCode = ""): string {
     .error { color: #c62828; }
     .ok { color: #2e7d32; }
     .hidden { display: none; }
-  </style>
-</head>
-<body>
-  <main>
-    <h1>zerohead Connect</h1>
-    <p>Confirm a computer sign-in request for your zerohead account.</p>
+  `;
 
-    <div class="warning" role="alert">
-      <strong>Check before you approve</strong>
-      Confirm that the code below matches the code shown on your computer.
-      Approve only a sign-in you started yourself on your own computer; never approve a code someone sent you.
-    </div>
-
-    <section id="auth-section" class="hidden">
-      <p>Sign in first to review and approve or deny this computer.</p>
-      <form id="signin-form">
-        <label for="email">Email</label>
-        <input id="email" name="email" type="email" required autocomplete="email" />
-        <label for="password">Password</label>
-        <input id="password" name="password" type="password" required autocomplete="current-password" />
-        <div class="row">
-          <button type="submit" class="primary">Sign in</button>
-        </div>
-      </form>
-    </section>
-
-    <section id="verify-section" class="hidden">
-      <p id="signed-in-as"></p>
-      <form id="lookup-form">
-        <label for="user-code">Code shown on your computer</label>
-        <input id="user-code" class="code-input" name="user_code" value="${safeCode}" placeholder="ABCD1234" required />
-        <div class="row">
-          <button type="submit">Check code details</button>
-        </div>
-      </form>
-
-      <div id="decision-box" class="box ${safeCode ? "" : "hidden"}">
-        <div id="code-preview" class="code-display">${safeCode}</div>
-        <div id="review-details">Confirm this exact code appears on your computer before choosing Approve or Deny.</div>
-        <div class="row">
-          <button type="button" id="approve-btn" class="primary">Approve</button>
-          <button type="button" id="deny-btn">Deny</button>
-        </div>
-      </div>
-    </section>
-
-    <div id="status" class="box hidden" role="status"></div>
-  </main>
-
-  <script>
+export const DEVICE_PAGE_SCRIPT = `
     (function () {
       const authSection = document.getElementById("auth-section");
       const verifySection = document.getElementById("verify-section");
@@ -234,7 +167,120 @@ export function renderDeviceApprovalPage(initialUserCode = ""): string {
 
       checkSession();
     })();
-  </script>
+  `;
+
+async function sha256Source(text: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return `'sha256-${btoa(String.fromCharCode(...new Uint8Array(digest)))}'`;
+}
+
+let hashes: Promise<{ style: string; script: string }> | null = null;
+
+/**
+ * The headers of the approval page. It lives on the same address as the hosted app, so it gets
+ * the same defences: only its own script and style (by hash), no other address but its own for
+ * requests, no framing, no forms posted anywhere (its forms are handled by its script).
+ */
+export async function devicePageHeaders(origin: string): Promise<Record<string, string>> {
+  hashes ??= Promise.all([sha256Source(DEVICE_PAGE_STYLE), sha256Source(DEVICE_PAGE_SCRIPT)]).then(
+    ([style, script]) => ({ style, script }),
+  );
+  const { style, script } = await hashes;
+  return {
+    "Content-Security-Policy": [
+      "default-src 'none'",
+      `script-src ${script}`,
+      `style-src ${style}`,
+      "connect-src 'self'",
+      "base-uri 'none'",
+      "form-action 'none'",
+      "frame-ancestors 'none'",
+    ].join("; "),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    ...(origin.startsWith("https:") ? { "Strict-Transport-Security": HSTS } : {}),
+  };
+}
+
+function escapeHtml(input: string): string {
+  return input
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/**
+ * Minimal browser verification & approval page for RFC 8628 device authorization.
+ * Served at GET /device (supports optional ?user_code=...).
+ *
+ * Security invariants:
+ * - Loading this page NEVER mutates server state (never claims or approves a code).
+ * - Inspecting code details uses read-only same-origin POST /api/auth/device/verify.
+ * - Claim + approve and claim + deny occur only on explicit user button clicks via
+ *   same-origin POST /api/auth/device/approve and POST /api/auth/device/deny.
+ */
+export function renderDeviceApprovalPage(initialUserCode = ""): string {
+  const safeCode = escapeHtml(initialUserCode);
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>zerohead Connect — Approve Computer</title>
+  <style>${DEVICE_PAGE_STYLE}</style>
+</head>
+<body>
+  <main>
+    <h1>zerohead Connect</h1>
+    <p>Confirm a computer sign-in request for your zerohead account.</p>
+
+    <div class="warning" role="alert">
+      <strong>Check before you approve</strong>
+      Confirm that the code below matches the code shown on your computer.
+      Approve only a sign-in you started yourself on your own computer; never approve a code someone sent you.
+    </div>
+
+    <section id="auth-section" class="hidden">
+      <p>Sign in first to review and approve or deny this computer.</p>
+      <form id="signin-form">
+        <label for="email">Email</label>
+        <input id="email" name="email" type="email" required autocomplete="email" />
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" required autocomplete="current-password" />
+        <div class="row">
+          <button type="submit" class="primary">Sign in</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="verify-section" class="hidden">
+      <p id="signed-in-as"></p>
+      <form id="lookup-form">
+        <label for="user-code">Code shown on your computer</label>
+        <input id="user-code" class="code-input" name="user_code" value="${safeCode}" placeholder="ABCD1234" required />
+        <div class="row">
+          <button type="submit">Check code details</button>
+        </div>
+      </form>
+
+      <div id="decision-box" class="box ${safeCode ? "" : "hidden"}">
+        <div id="code-preview" class="code-display">${safeCode}</div>
+        <div id="review-details">Confirm this exact code appears on your computer before choosing Approve or Deny.</div>
+        <div class="row">
+          <button type="button" id="approve-btn" class="primary">Approve</button>
+          <button type="button" id="deny-btn">Deny</button>
+        </div>
+      </div>
+    </section>
+
+    <div id="status" class="box hidden" role="status"></div>
+  </main>
+
+  <script>${DEVICE_PAGE_SCRIPT}</script>
 </body>
 </html>`;
 }

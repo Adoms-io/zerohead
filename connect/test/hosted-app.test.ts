@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { appHeaders, contentSecurityPolicy } from "../src/hosted-app.js";
 import { BASE_URL } from "./helpers.js";
-import { exports } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
 
 const navigate = { "Sec-Fetch-Mode": "navigate", Accept: "text/html" };
 
@@ -149,5 +149,38 @@ describe("the hosted app", () => {
     expect(((await foreign.json()) as { error: { code: string } }).error.code).toBe("invalid_origin");
     const sameOriginPage = await get("/v1/computers", { Origin: BASE_URL, "Sec-Fetch-Site": "same-origin" });
     expect(sameOriginPage.status).toBe(401);
+  });
+});
+
+describe("the edges of serving the app", () => {
+  it("keeps the service's routes with a trailing slash", async () => {
+    const device = await get("/device/?user_code=ABCD1234", navigate);
+    expect(await device.text()).toContain("Approve Computer");
+    const health = await get("/health/", navigate);
+    expect(await health.json()).toEqual({ ok: true, service: "zerohead-connect" });
+    const jwks = await get("/.well-known/jwks.json/", navigate);
+    expect(((await jwks.json()) as { keys: unknown[] }).keys.length).toBeGreaterThan(0);
+  });
+
+  it("sends a page without the asset's ETag, and never answers a conditional request with a 304", async () => {
+    const stored = await env.ASSETS.fetch(new Request(`${BASE_URL}/`));
+    const etag = stored.headers.get("etag");
+    expect(etag).toBeTruthy();
+    const page = await get("/", navigate);
+    expect(page.headers.get("etag")).toBeNull();
+    for (const conditional of [{ "If-None-Match": etag! }, { "If-None-Match": "*" }, { "If-Modified-Since": new Date(Date.now() + 1e9).toUTCString() }] as Array<Record<string, string>>) {
+      const again = await get("/", { ...navigate, ...conditional });
+      expect(again.status).toBe(200);
+      expect(await again.text()).toContain('<div id="root">');
+    }
+    const deep = await get("/tasks", { ...navigate, "If-None-Match": etag! });
+    expect(deep.status).toBe(200);
+  });
+
+  it("asks browsers to keep using https, when the service runs on https", async () => {
+    expect((await get("/", navigate)).headers.get("strict-transport-security")).toBe("max-age=31536000");
+    expect((await get("/assets/index-Abc123xyz.js")).headers.get("strict-transport-security")).toBe("max-age=31536000");
+    expect(appHeaders("https://connect.example")["Strict-Transport-Security"]).toBe("max-age=31536000");
+    expect(appHeaders("http://127.0.0.1:8787")["Strict-Transport-Security"]).toBeUndefined();
   });
 });

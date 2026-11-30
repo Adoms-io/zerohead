@@ -149,7 +149,7 @@ async function api(
   method: string,
   route: string,
   options: { token?: string; body?: unknown; headers?: Record<string, string> } = {},
-): Promise<{ status: number; body: Json }> {
+): Promise<{ status: number; body: Json; cookieToken: string | null }> {
   const response = await harnessFetch(`${origin}${route}`, {
     method,
     headers: {
@@ -166,7 +166,8 @@ async function api(
   } catch {
     body = { raw: text };
   }
-  return { status: response.status, body };
+  const cookie = /session_token=([^;]+)/.exec(response.headers.getSetCookie().join("|"));
+  return { status: response.status, body, cookieToken: cookie ? decodeURIComponent(cookie[1]!) : null };
 }
 
 function errorOf(body: Json): { code?: string; details?: Json } {
@@ -472,7 +473,9 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     assert(foreign.status === 403, `sign-up from a foreign Origin answered ${foreign.status}`);
     const signUp = await api(origin, "POST", "/api/auth/sign-up/email", { body: account, headers: { origin } });
     assert(signUp.status === 200, `sign-up answered ${signUp.status} ${JSON.stringify(signUp.body)}`);
-    token = String(signUp.body["token"] ?? "");
+    // The service keeps the token out of an answer to a browser (it has an Origin): the cookie's value is the same credential.
+    assert(!("token" in signUp.body), "the sign-up answer carries the session token to a browser");
+    token = signUp.cookieToken ?? "";
     userId = String((signUp.body["user"] as Json | undefined)?.["id"] ?? "");
     assert(token && userId, "sign-up returned no token or user id");
     const me = await api(origin, "GET", "/v1/me", { token });
