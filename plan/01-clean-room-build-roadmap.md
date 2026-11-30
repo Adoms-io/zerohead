@@ -2,7 +2,7 @@
 
 > **zerohead note (2026-11-28):** where this roadmap conflicts with `plan/03` (stack, database, packaging, layout), `plan/04` (first-build scope, order, agents and connectors) or zerohead's answers in `plan/02` §4, those win. In particular: a Rust server instead of the TypeScript monorepo below, and SQLite instead of Postgres.
 
-This roadmap turns the full Paperclip architecture specification (`docs/01`–`docs/11`) into a pragmatic, **6-phase clean-room implementation plan**. It preserves every core invariant that makes Paperclip reliable while avoiding upstream legacy bloat and real production defects discovered in Paperclip's issue history.
+This roadmap turns the full reference-system architecture specification (`docs/01`–`docs/11`) into a pragmatic, **6-phase clean-room implementation plan**. It preserves every core invariant that makes the reference system reliable while avoiding upstream legacy bloat and real production defects discovered in the reference system's issue history.
 
 ---
 
@@ -51,7 +51,7 @@ flowchart LR
 | Workstream | Concrete Deliverables |
 |---|---|
 | **Data Model (`~15` tables)** | `companies`, `users`, `agents`, `goals`, `projects`, `issues`, `issue_comments`, `issue_dependencies`, `agent_wakeup_requests`, `heartbeat_runs`, `agent_task_sessions`, `cost_events`, `budget_policies`, `budget_incidents`, `activity_log`. |
-| **Auth & Security Baseline** | `local_trusted` loopback boundary + per-run HS256 Agent JWT (`sub`, `company_id`, `run_id`, `exp`) + `X-Paperclip-Run-Id` audit binding + **Aho-Corasick streaming secret redactor** wired into every log writer from day one. |
+| **Auth & Security Baseline** | `local_trusted` loopback boundary + per-run HS256 Agent JWT (`sub`, `company_id`, `run_id`, `exp`) + `X-Ref-Run-Id` audit binding + **Aho-Corasick streaming secret redactor** wired into every log writer from day one. |
 | **Orchestration Kernel** | Atomic issue checkout (`POST /issues/:id/checkout` with stale-lock adoption), wake coalescing, 4-tier fair dispatch queue (`Person > Work > Recovery > Old Recovery`) with 60-min aging and concurrency cap, 30 s scheduler tick, and crash recovery on boot. |
 | **Minimal Adapters (3)** | `claude_local`, `codex_local`, and `http` (with anti-SSRF private IP blocklist + DNS pinning). Structured NDJSON run log storage (local disk). |
 | **Exact Cost & Budget MVP** | `numeric(24,7)` cost events with idempotency keys, `unpriced != $0`, monthly company/agent caps with 80% warn + 100% hard-stop pause + **start reservations**. |
@@ -121,7 +121,7 @@ flowchart LR
 |---|---|
 | **Connections & 4-Gate Tool Gateway** | OAuth/API-key connector catalog, 4-gate enforcement (`Connection -> Grant -> Agent Access -> Action Permission: Allowed / Ask first / Off`), **Delegated Agent Setup** (agent opens `connection_intent` -> human approves OAuth), and **Named MCP Gateways** aggregating external MCP tools behind unified policy + audit trails. |
 | **Prompt Injection Defense** | Built-in tool-result scanning + optional classifier check on untrusted external tool outputs before returning them to the agent context. |
-| **Public Assistant MCP Server** | Expose your control plane itself as an OAuth/device-code authenticated MCP server (`/mcp/paperclip`) + `mcp proxy` CLI so external tools (Claude Desktop, Cursor, ChatGPT) can interact with your company under scoped human permissions. |
+| **Public Assistant MCP Server** | Expose your control plane itself as an OAuth/device-code authenticated MCP server (`/mcp/refsys`) + `mcp proxy` CLI so external tools (Claude Desktop, Cursor, ChatGPT) can interact with your company under scoped human permissions. |
 | **Company Skills & Skill Studio** | Versioned skill bundles (`SKILL.md` + assets in S3/disk), 5-minute GitHub source sync, **Skill Studio** (browser editor + isolated test runs), and open-by-default Skill Policies. |
 | **Routines & Standing Checks** | Cron, webhook (HMAC-signed), and API-triggered routines with concurrency policies (`skip / coalesce / always`), catch-up windows, activity gates, versioned revisions, and offline emergency kill switch (`routines disable-all`). |
 
@@ -145,7 +145,7 @@ flowchart LR
 
 ## 3. Twelve Real Upstream Pitfalls & Defects to Avoid from Day One
 
-Studying Paperclip's real GitHub issues, release notes, and architecture docs surfaced **12 high-cost mistakes** that took Paperclip months and hundreds of migrations to retrofit. Bake these into Phase 1–3 from the start:
+Studying the reference system's real GitHub issues, release notes, and architecture docs surfaced **12 high-cost mistakes** that took the reference system months and hundreds of migrations to retrofit. Bake these into Phase 1–3 from the start:
 
 | # | Upstream Defect / Pain Point | Clean-Room Prevention Rule |
 |---|---|---|
@@ -154,7 +154,7 @@ Studying Paperclip's real GitHub issues, release notes, and architecture docs su
 | 3 | **DOT-2 Infinite Continuation Loop** *(agents finishing without changing state re-woke infinitely)* | Enforce **bounded continuation budgets**, exponential rewake throttling (`2m -> 30m`), and deterministic **Status Arbitration** that converts repeated no-op exits into `missing_disposition` human cards. |
 | 4 | **Missing `queued`-Run Age Bound (`#17955`)** *(runs stuck in `queued` indefinitely without watchdog timeout)* | Apply hard TTL / staleness sweepers to **every** non-terminal run state (`queued`, `starting`, `running`, `finishing`), not just `running`. |
 | 5 | **Startup Orphan-Reap vs. Timer Coalescing Race (`#1731`)** *(boot recovery raced with the first scheduler tick)* | Run startup orphan reconciliation **to completion before** opening `/api/ready` or starting the heartbeat scheduler loop. |
-| 6 | **Shared Checkout Collisions on Parallel Subtasks** *(early Paperclip ran sibling subtasks in one directory)* | Default to **per-task and per-subtask isolated Git worktrees** from Phase 2; never let two concurrent runs share one mutable working tree unless explicitly opted into `Allow`. |
+| 6 | **Shared Checkout Collisions on Parallel Subtasks** *(early the reference system ran sibling subtasks in one directory)* | Default to **per-task and per-subtask isolated Git worktrees** from Phase 2; never let two concurrent runs share one mutable working tree unless explicitly opted into `Allow`. |
 | 7 | **Integer-Cent Cost Truncation & `$0` Unknown Pricing** *(early integer cents lost micro-token accuracy and hid unpriced spend)* | Store all money as **`numeric(24, 7)` cents** with exact string twins from Migration 001; treat unknown pricing as explicit **`unpriced`** (blocking hard-stop scopes conservatively), never `$0.00`. |
 | 8 | **Unbounded Cross-Issue Agent Blast Radius** *(runaway agents mass-editing dozens of tickets)* | Enforce the **Responsible User Ceiling** + a per-run **cross-issue write cap** (e.g. `20`) + max agent subtask depth (`2`) from the first version of the Issues API. |
 | 9 | **Stale Directory Lock Folders (`v2026.1012.0` migration pain)** *(crashed processes left `<hash>.lock/` dirs behind)* | Use **OS-backed kernel file locks** (`flock` / SQLite lock files) or PostgreSQL session advisory locks from day one so crashes automatically release locks. |
