@@ -243,6 +243,13 @@ export function applyEventToQueryCache(
       return;
     }
 
+    case "run.updated": {
+      const run: Run = frame.data.run;
+      queryClient.setQueryData<Run>(queryKeys.run(companyId, run.id), run);
+      updateLoadedRunLists(queryClient, companyId, run);
+      return;
+    }
+
     case "run.started":
     case "run.finished": {
       const run: Run = frame.data.run;

@@ -35,6 +35,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0005_agent_trust.sql"),
     include_str!("../../migrations/company/0006_budgets_approvals.sql"),
     include_str!("../../migrations/company/0007_connectors.sql"),
+    include_str!("../../migrations/company/0008_run_seen.sql"),
 ];
 
 pub struct CompanyDb {
@@ -353,6 +354,36 @@ pub(crate) mod tests {
             heartbeat_interval_s: None,
             instructions: String::new(),
         }
+    }
+
+    #[test]
+    fn upgrading_marks_finished_runs_seen_and_leaves_running_ones_unseen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("company.sqlite");
+        // A database as the build before `seen_at` left it.
+        let conn = db::open(&path, &MIGRATIONS[..7]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO agents (id, name, title, adapter, created_at, updated_at)
+                 VALUES ('a', 'A', 'Engineer', 'claude_code', 1, 1);
+             INSERT INTO runs (id, agent_id, status, finished_at, created_at, updated_at) VALUES
+                 ('failed', 'a', 'failed', 500, 100, 600),
+                 ('no_finish_time', 'a', 'cancelled', NULL, 100, 700),
+                 ('running', 'a', 'running', NULL, 100, 800),
+                 ('queued', 'a', 'queued', NULL, 100, 900);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = CompanyDb::open(dir.path()).unwrap();
+        let seen = |id: &str| {
+            db.get_run(&zerohead_core::RunId::from(id.to_owned()))
+                .unwrap()
+                .seen_at
+        };
+        assert_eq!(seen("failed"), Some(500), "its finish time");
+        assert_eq!(seen("no_finish_time"), Some(700), "else its last update");
+        assert_eq!(seen("running"), None);
+        assert_eq!(seen("queued"), None);
     }
 
     #[test]

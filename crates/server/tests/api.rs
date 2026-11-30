@@ -566,7 +566,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 69);
+    assert_eq!(METHODS.len(), 70);
     server.stop().await;
 }
 
@@ -1272,6 +1272,77 @@ async fn runs_can_be_listed_read_followed_and_cancelled() {
         client.fails("agents.run_now", wrong_task).await,
         "not_found"
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_finished_run_is_marked_seen_once_and_nothing_else_happens() {
+    let mut specs = None;
+    let server =
+        TestServer::start_with(|config| specs = Some(HoldingAdapter::install(config))).await;
+    let mut specs = specs.unwrap();
+    let (mut client, company_id) = company(&server).await;
+    let ada = agent(&mut client, &company_id, "Ada", None).await;
+    client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company_id, "title": "Hold on", "assignee_agent_id": ada["id"]}),
+        )
+        .await;
+    let spec = next_run(&mut specs).await;
+    let started = client.event_named("run.started").await["data"]["run"].clone();
+    let by_id = json!({"company_id": company_id, "run_id": started["id"]});
+    assert_eq!(started["id"], spec.run_id.as_str());
+
+    // Still running: nothing is recorded, and nobody is told.
+    let run = client.ok("runs.mark_seen", by_id.clone()).await["run"].clone();
+    assert_eq!(run["status"], "running");
+    assert!(run.get("seen_at").is_none());
+
+    client.ok("runs.cancel", by_id.clone()).await;
+    let finished = client.event_named("run.finished").await["data"]["run"].clone();
+    assert!(finished.get("seen_at").is_none(), "unseen until opened");
+    let unseen = client.ok("runs.get", by_id.clone()).await["run"].clone();
+    assert!(unseen.get("seen_at").is_none());
+
+    // The first call sets it and announces it; the second changes and announces nothing.
+    let seen = client.ok("runs.mark_seen", by_id.clone()).await["run"].clone();
+    let seen_at = seen["seen_at"].as_i64().expect("set now");
+    assert_eq!(seen["status"], "cancelled");
+    let updated = client.event_named("run.updated").await["data"]["run"].clone();
+    assert_eq!(updated, seen);
+    let again = client.ok("runs.mark_seen", by_id.clone()).await["run"].clone();
+    assert_eq!(again["seen_at"], seen_at);
+    assert_eq!(
+        client.ok("runs.get", by_id.clone()).await["run"]["seen_at"],
+        seen_at
+    );
+
+    // Unknown runs, and runs of another company, are not found.
+    let other = client
+        .ok("companies.create", json!({"name": "Other"}))
+        .await["company"]["id"]
+        .clone();
+    let elsewhere = json!({"company_id": other, "run_id": started["id"]});
+    let nowhere = json!({"company_id": company_id, "run_id": "nope"});
+    assert_eq!(client.fails("runs.mark_seen", elsewhere).await, "not_found");
+    assert_eq!(client.fails("runs.mark_seen", nowhere).await, "not_found");
+
+    // It started no run and woke no agent.
+    while !client.no_event_within(Duration::from_millis(300)).await {
+        let event = client.event().await;
+        let name = event["event"].as_str().unwrap().to_owned();
+        assert!(
+            !["run.started", "run.updated", "run.finished"].contains(&name.as_str()),
+            "unexpected {name}"
+        );
+    }
+    assert!(specs.try_recv().is_err(), "no second run was started");
+    let runs = client
+        .ok("runs.list", json!({"company_id": company_id}))
+        .await["runs"]
+        .clone();
+    assert_eq!(runs.as_array().unwrap().len(), 1);
     server.stop().await;
 }
 
