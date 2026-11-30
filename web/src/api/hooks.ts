@@ -1,0 +1,1180 @@
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
+import { mergeRunLogEntries, queryKeys } from "./events";
+import { fetchHealth } from "./http";
+import { useApi } from "./provider";
+import type {
+  Agent,
+  AgentId,
+  AgentsCreateParams,
+  AgentsRunNowParams,
+  AgentsUpdateParams,
+  Approval,
+  ApprovalsDecideParams,
+  BudgetsAcknowledgeFaultParams,
+  BudgetsDeleteParams,
+  BudgetsIncidentsResult,
+  BudgetsListResult,
+  BudgetsSetParams,
+  CompaniesCreateParams,
+  CompaniesUpdateParams,
+  Company,
+  CompanyId,
+  ConnectStatus,
+  Connector,
+  ConnectorCall,
+  ConnectorGrant,
+  ConnectorId,
+  ConnectorPreset,
+  ConnectorsCallsResult,
+  ConnectorsCreateParams,
+  ConnectorsDeleteParams,
+  ConnectorsGrantParams,
+  ConnectorsRevokeParams,
+  ConnectorsSetCredentialParams,
+  ConnectorsSetToolApprovalParams,
+  ConnectorsTestParams,
+  ConnectorsUpdateParams,
+  ConnectorTestResult,
+  CostGroup,
+  CostSummaryRow,
+  DeviceId,
+  MemoryApproveParams,
+  MemoryChangeDiffResult,
+  MemoryChangesResult,
+  MemoryDeleteParams,
+  MemoryPage,
+  MemoryPageInfo,
+  MemoryProposal,
+  MemoryRejectParams,
+  MemorySearchHit,
+  MemoryUndoParams,
+  MemoryWriteParams,
+  Project,
+  ProjectId,
+  ProjectsCreateParams,
+  ProjectsUpdateParams,
+  Run,
+  RunId,
+  RunLogEntry,
+  Task,
+  TaskComment,
+  TaskId,
+  TaskStatus,
+  TasksCommentParams,
+  TasksCreateParams,
+  TasksUpdateParams,
+  UsageClearParams,
+  UsageWindow,
+} from "./types";
+
+function useIsConnected(): boolean {
+  const { connection } = useApi();
+  return connection.state === "connected";
+}
+
+export function useHealth() {
+  const { hosted } = useApi();
+  return useQuery({
+    queryKey: queryKeys.health(),
+    queryFn: fetchHealth,
+    retry: 1,
+    staleTime: 30_000,
+    // `/api/health` is plain HTTP, which does not cross the relay.
+    enabled: !hosted,
+  });
+}
+
+/** How this computer is linked to Connect. Stays current through the `connect.changed` event. */
+export function useConnectStatus() {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery({
+    queryKey: queryKeys.connectStatus(),
+    queryFn: async () => (await client.rpc("connect.status")).status,
+    enabled: connected,
+    staleTime: Infinity,
+  });
+}
+
+/** Refuse (`false`) or allow (`true`) a device that reaches this computer through Connect. */
+export function useSetConnectDeviceAllowed() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ connectDeviceId, allowed }: { connectDeviceId: string; allowed: boolean }) =>
+      (
+        await client.rpc(allowed ? "connect.allow" : "connect.refuse", {
+          connect_device_id: connectDeviceId,
+        })
+      ).status,
+    onSuccess: (status: ConnectStatus) => {
+      queryClient.setQueryData(queryKeys.connectStatus(), status);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.devices() });
+    },
+  });
+}
+
+export function useDevices() {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery({
+    queryKey: queryKeys.devices(),
+    queryFn: async () => (await client.rpc("devices.list")).devices,
+    enabled: connected,
+  });
+}
+
+export function useRevokeDevice() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (deviceId: DeviceId) =>
+      client.rpc("devices.revoke", { device_id: deviceId }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.devices() });
+    },
+  });
+}
+
+export function useCompanies() {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery({
+    queryKey: queryKeys.companies(),
+    queryFn: async () => (await client.rpc("companies.list")).companies,
+    enabled: connected,
+  });
+}
+
+export function useCreateCompany() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: CompaniesCreateParams) =>
+      (await client.rpc("companies.create", params)).company,
+    onSuccess: (company) => {
+      queryClient.setQueryData(queryKeys.company(company.id), company);
+      queryClient.setQueryData<Company[]>(queryKeys.companies(), (prev) => {
+        if (!prev) return prev;
+        return prev.some((c) => c.id === company.id) ? prev : [...prev, company];
+      });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.companies() });
+    },
+  });
+}
+
+export function useUpdateCompany() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: CompaniesUpdateParams) =>
+      (await client.rpc("companies.update", params)).company,
+    onSuccess: (company) => {
+      queryClient.setQueryData(queryKeys.company(company.id), company);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.companies() });
+    },
+  });
+}
+
+export function useProjects(companyId: CompanyId | null) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Project[]>({
+    queryKey: companyId ? queryKeys.projects(companyId) : ["projects", "none"],
+    queryFn: async () =>
+      (await client.rpc("projects.list", { company_id: companyId! })).projects,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useCreateProject() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ProjectsCreateParams) =>
+      (await client.rpc("projects.create", params)).project,
+    onSuccess: (_project, params) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.projects(params.company_id),
+      });
+    },
+  });
+}
+
+export function useUpdateProject() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ProjectsUpdateParams) =>
+      (await client.rpc("projects.update", params)).project,
+    onSuccess: (_project, params) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.projects(params.company_id),
+      });
+    },
+  });
+}
+
+export function useAgents(companyId: CompanyId | null) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Agent[]>({
+    queryKey: companyId ? queryKeys.agents(companyId) : ["agents", "none"],
+    queryFn: async () =>
+      (await client.rpc("agents.list", { company_id: companyId! })).agents,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useAgent(companyId: CompanyId | null, agentId: AgentId | null) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Agent>({
+    queryKey:
+      companyId && agentId ? queryKeys.agent(companyId, agentId) : ["agent", "none"],
+    queryFn: async () =>
+      (await client.rpc("agents.get", { company_id: companyId!, agent_id: agentId! }))
+        .agent,
+    enabled: connected && Boolean(companyId) && Boolean(agentId),
+  });
+}
+
+export function useCreateAgent() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: AgentsCreateParams) =>
+      (await client.rpc("agents.create", params)).agent,
+    onSuccess: (agent, params) => {
+      queryClient.setQueryData(queryKeys.agent(params.company_id, agent.id), agent);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.agents(params.company_id),
+      });
+    },
+  });
+}
+
+export function useUpdateAgent() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: AgentsUpdateParams) =>
+      (await client.rpc("agents.update", params)).agent,
+    onSuccess: (agent, params) => {
+      queryClient.setQueryData(queryKeys.agent(params.company_id, agent.id), agent);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.agents(params.company_id),
+      });
+    },
+  });
+}
+
+export function useRunAgentNow() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: AgentsRunNowParams) =>
+      client.rpc("agents.run_now", params),
+    onSuccess: (_res, params) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.runsAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useTasks(
+  companyId: CompanyId | null,
+  filter?: {
+    status?: TaskStatus;
+    assignee_agent_id?: AgentId;
+    project_id?: ProjectId;
+  },
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  const cleanFilter = {
+    ...(filter?.status ? { status: filter.status } : {}),
+    ...(filter?.assignee_agent_id
+      ? { assignee_agent_id: filter.assignee_agent_id }
+      : {}),
+    ...(filter?.project_id ? { project_id: filter.project_id } : {}),
+  };
+
+  return useQuery<Task[]>({
+    queryKey: companyId ? queryKeys.tasks(companyId, cleanFilter) : ["tasks", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("tasks.list", {
+          company_id: companyId!,
+          ...cleanFilter,
+        })
+      ).tasks,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useTask(companyId: CompanyId | null, taskId: TaskId | null) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Task>({
+    queryKey:
+      companyId && taskId ? queryKeys.task(companyId, taskId) : ["task", "none"],
+    queryFn: async () =>
+      (await client.rpc("tasks.get", { company_id: companyId!, task_id: taskId! })).task,
+    enabled: connected && Boolean(companyId) && Boolean(taskId),
+  });
+}
+
+export function useCreateTask() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: TasksCreateParams) =>
+      (await client.rpc("tasks.create", params)).task,
+    onSuccess: (task, params) => {
+      queryClient.setQueryData(queryKeys.task(params.company_id, task.id), task);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.tasksAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useUpdateTask() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: TasksUpdateParams) =>
+      (await client.rpc("tasks.update", params)).task,
+    onSuccess: (task, params) => {
+      queryClient.setQueryData(queryKeys.task(params.company_id, task.id), task);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.tasksAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useTaskComments(companyId: CompanyId | null, taskId: TaskId | null) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<TaskComment[]>({
+    queryKey:
+      companyId && taskId
+        ? queryKeys.taskComments(companyId, taskId)
+        : ["task-comments", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("tasks.comments", {
+          company_id: companyId!,
+          task_id: taskId!,
+        })
+      ).comments,
+    enabled: connected && Boolean(companyId) && Boolean(taskId),
+  });
+}
+
+export function useAddTaskComment() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: TasksCommentParams) =>
+      (await client.rpc("tasks.comment", params)).comment,
+    onSuccess: (comment, params) => {
+      const key = queryKeys.taskComments(params.company_id, params.task_id);
+      const existing = queryClient.getQueryData<TaskComment[]>(key);
+      if (existing) {
+        queryClient.setQueryData<TaskComment[]>(key, (prev) => {
+          if (!prev) return prev;
+          if (prev.some((c) => c.id === comment.id)) return prev;
+          return [...prev, comment];
+        });
+      } else {
+        void queryClient.invalidateQueries({ queryKey: key });
+      }
+    },
+  });
+}
+
+export function useRuns(
+  companyId: CompanyId | null,
+  filter?: { agent_id?: AgentId; task_id?: TaskId; limit?: number },
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  const cleanFilter = {
+    ...(filter?.agent_id ? { agent_id: filter.agent_id } : {}),
+    ...(filter?.task_id ? { task_id: filter.task_id } : {}),
+    ...(filter?.limit ? { limit: filter.limit } : {}),
+  };
+
+  return useQuery<Run[]>({
+    queryKey: companyId ? queryKeys.runs(companyId, cleanFilter) : ["runs", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("runs.list", {
+          company_id: companyId!,
+          ...cleanFilter,
+        })
+      ).runs,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useRun(companyId: CompanyId | null, runId: RunId | null) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Run>({
+    queryKey: companyId && runId ? queryKeys.run(companyId, runId) : ["run", "none"],
+    queryFn: async () =>
+      (await client.rpc("runs.get", { company_id: companyId!, run_id: runId! })).run,
+    enabled: connected && Boolean(companyId) && Boolean(runId),
+  });
+}
+
+function isContiguousLog(entries: RunLogEntry[]): boolean {
+  for (let i = 1; i < entries.length; i += 1) {
+    if (entries[i]!.seq !== entries[i - 1]!.seq + 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function useRunLog(companyId: CompanyId | null, runId: RunId | null) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  const connected = useIsConnected();
+  return useQuery<RunLogEntry[]>({
+    queryKey:
+      companyId && runId ? queryKeys.runLog(companyId, runId) : ["run-log", "none"],
+    queryFn: async () => {
+      const key = queryKeys.runLog(companyId!, runId!);
+      const before = queryClient.getQueryData<RunLogEntry[]>(key);
+      const afterSeq =
+        before && before.length > 0 && isContiguousLog(before)
+          ? before[before.length - 1]!.seq
+          : undefined;
+
+      // Buffer any live run.event frames that arrive while runs.log is in flight
+      const buffered: RunLogEntry[] = [];
+      const offEvent = client.onEvent((frame) => {
+        if (
+          frame.event === "run.event" &&
+          frame.company_id === companyId &&
+          frame.data.run_id === runId
+        ) {
+          buffered.push(frame.data.entry);
+        }
+      });
+
+      try {
+        const result = await client.rpc("runs.log", {
+          company_id: companyId!,
+          run_id: runId!,
+          ...(afterSeq !== undefined ? { after_seq: afterSeq } : {}),
+        });
+        const current = queryClient.getQueryData<RunLogEntry[]>(key);
+        return mergeRunLogEntries(current ?? before, [
+          ...result.entries,
+          ...buffered,
+        ]);
+      } finally {
+        offEvent();
+      }
+    },
+    enabled: connected && Boolean(companyId) && Boolean(runId),
+  });
+}
+
+export function useCancelRun() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: { company_id: CompanyId; run_id: RunId }) =>
+      client.rpc("runs.cancel", params),
+    onSuccess: (_res, params) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.run(params.company_id, params.run_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.runsAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useActivity(companyId: CompanyId | null, limit = 50) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery({
+    queryKey: companyId
+      ? queryKeys.activity(companyId, limit)
+      : ["activity", "none"],
+    queryFn: async () =>
+      (await client.rpc("activity.list", { company_id: companyId!, limit })).activity,
+    placeholderData: (previousData, previousQuery) => {
+      if (!companyId || !previousQuery) return undefined;
+      return previousQuery.queryKey[0] === "activity" &&
+        previousQuery.queryKey[1] === companyId
+        ? previousData
+        : undefined;
+    },
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+// Memory
+
+export function useMemoryPages(companyId: CompanyId | null, folder?: string) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<MemoryPageInfo[]>({
+    queryKey: companyId
+      ? queryKeys.memoryPages(companyId, folder)
+      : ["memory-pages", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("memory.list", {
+          company_id: companyId!,
+          ...(folder ? { folder } : {}),
+        })
+      ).pages,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useMemoryPage(companyId: CompanyId | null, path: string | null) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<MemoryPage>({
+    queryKey:
+      companyId && path
+        ? queryKeys.memoryPage(companyId, path)
+        : ["memory-page", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("memory.read", {
+          company_id: companyId!,
+          path: path!,
+        })
+      ).page,
+    enabled: connected && Boolean(companyId) && Boolean(path),
+  });
+}
+
+export function useMemorySearch(
+  companyId: CompanyId | null,
+  query: string,
+  limit = 50,
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  const trimmed = query.trim();
+  return useQuery<MemorySearchHit[]>({
+    queryKey:
+      companyId && trimmed
+        ? queryKeys.memorySearch(companyId, trimmed)
+        : ["memory-search", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("memory.search", {
+          company_id: companyId!,
+          query: trimmed,
+          limit,
+        })
+      ).hits,
+    enabled: connected && Boolean(companyId) && trimmed.length > 0,
+  });
+}
+
+export function useMemoryChanges(
+  companyId: CompanyId | null,
+  options?: number | { limit?: number; path?: string | null },
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  const limit =
+    typeof options === "number" ? options : (options?.limit ?? 50);
+  const path =
+    typeof options === "object" && options !== null
+      ? (options.path?.trim() || null)
+      : null;
+
+  return useInfiniteQuery<MemoryChangesResult>({
+    queryKey: companyId
+      ? queryKeys.memoryChanges(companyId, limit, path)
+      : ["memory-changes", "none"],
+    initialPageParam: undefined as string | undefined,
+    queryFn: async ({ pageParam }) =>
+      client.rpc("memory.changes", {
+        company_id: companyId!,
+        limit,
+        ...(path ? { path } : {}),
+        ...(typeof pageParam === "string" ? { before: pageParam } : {}),
+      }),
+    getNextPageParam: (lastPage) => lastPage.next_before ?? undefined,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useMemoryChangeDiff(
+  companyId: CompanyId | null,
+  changeId: string | null,
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<MemoryChangeDiffResult>({
+    queryKey:
+      companyId && changeId
+        ? queryKeys.memoryChangeDiff(companyId, changeId)
+        : ["memory-change-diff", "none"],
+    queryFn: async () =>
+      client.rpc("memory.change_diff", {
+        company_id: companyId!,
+        change_id: changeId!,
+      }),
+    enabled: connected && Boolean(companyId) && Boolean(changeId),
+  });
+}
+
+export function useMemoryProposals(companyId: CompanyId | null) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<MemoryProposal[]>({
+    queryKey: companyId
+      ? queryKeys.memoryProposals(companyId)
+      : ["memory-proposals", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("memory.proposals", {
+          company_id: companyId!,
+        })
+      ).proposals,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useWriteMemoryPage() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: MemoryWriteParams) =>
+      client.rpc("memory.write", params),
+    onSuccess: (result, params) => {
+      const heading = params.content
+        .split(/\r?\n/)
+        .find((line) => line.startsWith("# ") && line.slice(2).trim().length > 0);
+      const fallbackTitle =
+        params.path
+          .split("/")
+          .pop()
+          ?.replace(/\.md$/i, "") || params.path;
+      const derivedTitle = heading ? heading.slice(2).trim() : fallbackTitle;
+      const pageKey = queryKeys.memoryPage(params.company_id, params.path);
+      queryClient.setQueryData<MemoryPage>(pageKey, (prev) => ({
+        path: params.path,
+        title: derivedTitle,
+        content: params.content,
+        revision: result.revision,
+        changed_at: result.change.changed
+          ? result.change.changed_at
+          : (prev?.changed_at ?? result.change.changed_at),
+        changed_by: result.change.changed
+          ? {
+              id: result.change.author_id,
+              name: result.change.author_name,
+            }
+          : (prev?.changed_by ?? {
+              id: result.change.author_id,
+              name: result.change.author_name,
+            }),
+      }));
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPagesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: pageKey,
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryChangesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memorySearchAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useDeleteMemoryPage() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: MemoryDeleteParams) =>
+      (await client.rpc("memory.delete", params)).change,
+    onSuccess: (_change, params) => {
+      queryClient.removeQueries({
+        queryKey: queryKeys.memoryPage(params.company_id, params.path),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPagesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryChangesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memorySearchAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useUndoMemoryChange() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: MemoryUndoParams) =>
+      (await client.rpc("memory.undo", params)).change,
+    onSuccess: (_change, params) => {
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPagesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPageAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryChangesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memorySearchAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useApproveMemoryProposal() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: MemoryApproveParams) =>
+      (await client.rpc("memory.approve", params)).change,
+    onSuccess: (_change, params) => {
+      const proposalsKey = queryKeys.memoryProposals(params.company_id);
+      queryClient.setQueryData<MemoryProposal[]>(proposalsKey, (prev) =>
+        prev ? prev.filter((p) => p.id !== params.proposal_id) : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: proposalsKey });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPagesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPageAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryChangesAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memorySearchAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useRejectMemoryProposal() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: MemoryRejectParams) =>
+      client.rpc("memory.reject", params),
+    onSuccess: (_res, params) => {
+      const proposalsKey = queryKeys.memoryProposals(params.company_id);
+      queryClient.setQueryData<MemoryProposal[]>(proposalsKey, (prev) =>
+        prev ? prev.filter((p) => p.id !== params.proposal_id) : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: proposalsKey });
+    },
+  });
+}
+
+// Approvals
+
+/**
+ * `pending` is the owner's inbox. `all` is every approval, newest first (the decided history
+ * is the part of it that is not pending). Both are live lists, see `applyApprovalToLists`.
+ */
+export function useApprovals(
+  companyId: CompanyId | null,
+  status: "pending" | "all",
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Approval[]>({
+    queryKey: companyId
+      ? queryKeys.approvals(companyId, status)
+      : ["approvals", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("approvals.list", {
+          company_id: companyId!,
+          ...(status === "pending" ? { status: "pending" as const } : {}),
+          limit: status === "pending" ? 500 : 200,
+        })
+      ).approvals,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useApproval(
+  companyId: CompanyId | null,
+  approvalId: string | null,
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Approval>({
+    queryKey:
+      companyId && approvalId
+        ? queryKeys.approval(companyId, approvalId)
+        : ["approval", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("approvals.get", {
+          company_id: companyId!,
+          approval_id: approvalId!,
+        })
+      ).approval,
+    enabled: connected && Boolean(companyId) && Boolean(approvalId),
+  });
+}
+
+export function useDecideApproval() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ApprovalsDecideParams) =>
+      (await client.rpc("approvals.decide", params)).approval,
+    onSuccess: (approval, params) => {
+      queryClient.setQueryData(
+        queryKeys.approval(params.company_id, approval.id),
+        approval,
+      );
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.approvalsAll(params.company_id),
+      });
+    },
+    onError: (_error, params) => {
+      // "Already decided" and "not found" mean this screen is out of date.
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.approvalsAll(params.company_id),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.approval(params.company_id, params.approval_id),
+      });
+    },
+  });
+}
+
+// Budgets, costs and subscription usage
+
+export function useBudgets(companyId: CompanyId | null) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<BudgetsListResult>({
+    queryKey: companyId ? queryKeys.budgets(companyId) : ["budgets", "none"],
+    queryFn: async () =>
+      client.rpc("budgets.list", { company_id: companyId! }),
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+function invalidateAfterBudgetChange(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: CompanyId,
+) {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.budgets(companyId) });
+  void queryClient.invalidateQueries({
+    queryKey: queryKeys.budgetIncidents(companyId),
+  });
+  // A changed budget releases or holds agents.
+  void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+}
+
+export function useSetBudget() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: BudgetsSetParams) =>
+      (await client.rpc("budgets.set", params)).budget,
+    onSuccess: (_budget, params) =>
+      invalidateAfterBudgetChange(queryClient, params.company_id),
+  });
+}
+
+export function useDeleteBudget() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: BudgetsDeleteParams) =>
+      client.rpc("budgets.delete", params),
+    onSuccess: (_res, params) =>
+      invalidateAfterBudgetChange(queryClient, params.company_id),
+  });
+}
+
+export function useAcknowledgeSpendFault() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: BudgetsAcknowledgeFaultParams) =>
+      client.rpc("budgets.acknowledge_fault", params),
+    onSuccess: (_res, params) => {
+      queryClient.setQueryData<BudgetsListResult>(
+        queryKeys.budgets(params.company_id),
+        (prev) => (prev ? { budgets: prev.budgets } : prev),
+      );
+      invalidateAfterBudgetChange(queryClient, params.company_id);
+    },
+    onError: (_err, params) => {
+      // Conflict means another device already cleared it: refresh to match the server.
+      invalidateAfterBudgetChange(queryClient, params.company_id);
+    },
+  });
+}
+
+export function useBudgetIncidents(
+  companyId: CompanyId | null,
+  pageSize = 25,
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useInfiniteQuery<BudgetsIncidentsResult>({
+    queryKey: companyId
+      ? queryKeys.budgetIncidents(companyId)
+      : ["budget-incidents", "none"],
+    initialPageParam: undefined as string | undefined,
+    queryFn: async ({ pageParam }) =>
+      client.rpc("budgets.incidents", {
+        company_id: companyId!,
+        limit: pageSize,
+        ...(typeof pageParam === "string" ? { before: pageParam } : {}),
+      }),
+    getNextPageParam: (lastPage) => lastPage.next_before ?? undefined,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useCostsSummary(
+  companyId: CompanyId | null,
+  range: { from: number; to: number },
+  groupBy: CostGroup,
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<CostSummaryRow[]>({
+    queryKey: companyId
+      ? queryKeys.costs(companyId, range.from, range.to, groupBy)
+      : ["costs", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("costs.summary", {
+          company_id: companyId!,
+          from: range.from,
+          to: range.to,
+          group_by: groupBy,
+        })
+      ).rows,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useUsageWindows() {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<UsageWindow[]>({
+    queryKey: queryKeys.usageWindows(),
+    queryFn: async () => (await client.rpc("usage.windows")).windows,
+    enabled: connected,
+  });
+}
+
+export function useClearUsageWindow() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: UsageClearParams) =>
+      (await client.rpc("usage.clear", params)).windows,
+    onSuccess: (windows) => {
+      queryClient.setQueryData<UsageWindow[]>(queryKeys.usageWindows(), windows);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.usageWindows() });
+      // Usage is install-wide, so agents in any company may be released.
+      void queryClient.invalidateQueries({ queryKey: ["agents"] });
+      void queryClient.invalidateQueries({ queryKey: ["agent"] });
+    },
+    onError: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.usageWindows() });
+    },
+  });
+}
+
+// Connectors
+
+export function useConnectorPresets() {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<ConnectorPreset[]>({
+    queryKey: queryKeys.connectorPresets(),
+    queryFn: async () => (await client.rpc("connectors.presets")).presets,
+    enabled: connected,
+    staleTime: 5 * 60_000,
+  });
+}
+
+export function useConnectors(companyId: CompanyId | null) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Connector[]>({
+    queryKey: companyId ? queryKeys.connectors(companyId) : ["connectors", "none"],
+    queryFn: async () =>
+      (await client.rpc("connectors.list", { company_id: companyId! })).connectors,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export interface ConnectorFilter {
+  connector_id?: ConnectorId;
+  agent_id?: AgentId;
+}
+
+export function useConnectorGrants(
+  companyId: CompanyId | null,
+  filter: ConnectorFilter = {},
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<ConnectorGrant[]>({
+    queryKey: companyId
+      ? queryKeys.connectorGrants(companyId, filter)
+      : ["connector-grants", "none"],
+    queryFn: async () =>
+      (await client.rpc("connectors.grants", { company_id: companyId!, ...filter })).grants,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useConnectorCalls(
+  companyId: CompanyId | null,
+  filter: ConnectorFilter = {},
+  pageSize = 20,
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useInfiniteQuery<ConnectorsCallsResult>({
+    queryKey: companyId
+      ? queryKeys.connectorCalls(companyId, filter)
+      : ["connector-calls", "none"],
+    initialPageParam: undefined as string | undefined,
+    queryFn: async ({ pageParam }) =>
+      client.rpc("connectors.calls", {
+        company_id: companyId!,
+        limit: pageSize,
+        ...filter,
+        ...(typeof pageParam === "string" ? { before: pageParam } : {}),
+      }),
+    getNextPageParam: (lastPage) => lastPage.next_before ?? undefined,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export type { ConnectorCall };
+
+function invalidateConnectors(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: CompanyId,
+) {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.connectors(companyId) });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.connectorGrantsAll(companyId) });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.approvalsAll(companyId) });
+}
+
+export function useCreateConnector() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ConnectorsCreateParams) =>
+      (await client.rpc("connectors.create", params)).connector,
+    onSuccess: (_connector, params) => invalidateConnectors(queryClient, params.company_id),
+  });
+}
+
+export function useUpdateConnector() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ConnectorsUpdateParams) =>
+      (await client.rpc("connectors.update", params)).connector,
+    onSuccess: (_connector, params) => invalidateConnectors(queryClient, params.company_id),
+  });
+}
+
+export function useSetConnectorCredential() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ConnectorsSetCredentialParams) =>
+      (await client.rpc("connectors.set_credential", params)).connector,
+    onSuccess: (_connector, params) => invalidateConnectors(queryClient, params.company_id),
+  });
+}
+
+export function useSetToolApproval() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ConnectorsSetToolApprovalParams) =>
+      (await client.rpc("connectors.set_tool_approval", params)).connector,
+    onSuccess: (_connector, params) => invalidateConnectors(queryClient, params.company_id),
+  });
+}
+
+export function useDeleteConnector() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ConnectorsDeleteParams) =>
+      client.rpc("connectors.delete", params),
+    onSuccess: (_res, params) => invalidateConnectors(queryClient, params.company_id),
+  });
+}
+
+export function useTestConnector() {
+  const { client } = useApi();
+  return useMutation<ConnectorTestResult, unknown, ConnectorsTestParams>({
+    mutationFn: async (params) => client.rpc("connectors.test", params),
+  });
+}
+
+export function useGrantConnector() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ConnectorsGrantParams) =>
+      (await client.rpc("connectors.grant", params)).grant,
+    onSuccess: (_grant, params) => invalidateConnectors(queryClient, params.company_id),
+  });
+}
+
+export function useRevokeConnector() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ConnectorsRevokeParams) =>
+      client.rpc("connectors.revoke", params),
+    onSuccess: (_res, params) => invalidateConnectors(queryClient, params.company_id),
+  });
+}

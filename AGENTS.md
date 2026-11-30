@@ -29,8 +29,23 @@ day one, and its main edge is living company memory (see `plan/02` §4).
 
 ## Status
 
-**Phase 0: planning.** No code yet. The repo holds only specs and plans.
-Next: Phase 1 control-plane MVP from `plan/01-clean-room-build-roadmap.md`.
+**Phase 1: building. The core loop, company memory (server and web), six agent adapters and connectors (GitHub-style outside MCP servers) are in place:**
+the Rust workspace (including `memory` wired into prompts, `/mcp` tools, automatic
+handoffs and `/ws` API), the Claude Code, Codex, OpenCode, Pi, HTTP and process
+adapters, and the web app (including the memory screens). The server also has cost records, monthly dollar
+budgets, subscription usage windows, approvals and Web Push (`plan/05` §3, §7); the web
+app has their screens too (approvals, spending, usage, held agents, notifications).
+Connectors (`crates/connectors`, wired into the server and the app) let agents use outside MCP
+servers under the owner's grants and approvals; nothing has been run against a real service.
+zerohead Connect exists on the computer's side: the service (`connect/`), the computer's
+client (`crates/link`) and the device library (`connect/device/`), with `zerohead connect`
+/ `disconnect` linking the install and `zerohead serve` serving verified device sessions
+through the relay with the `/ws` code (`plan/05` §9). The hosted web app uses it: the same `web/`
+app built in hosted mode (sign in, register this browser, pick the computer, then the same screens
+through the encrypted relay), served by the Connect worker under a strict Content-Security-Policy,
+plus a Remote access screen in Settings, and both sides agree on versions, the reason of a refusal and batches (`connect/PROTOCOL.md`, `plan/05` §9). It has run against the real server and a real browser on this machine; nothing is deployed.
+Next: the rest of `plan/04-first-build.md`; `plan/06-build-log.md` tracks each
+layer.
 
 ## Repo layout
 
@@ -38,11 +53,34 @@ Next: Phase 1 control-plane MVP from `plan/01-clean-room-build-roadmap.md`.
 |---|---|
 | `README.md` | Architecture blueprint of the reference system and index of the docs |
 | `docs/01`–`docs/11` | Feature-by-feature specs (architecture, data model, orchestration, runner, sandboxes, MCP, skills, security, API) |
-| `plan/01-clean-room-build-roadmap.md` | 6-phase build roadmap with milestones and exit criteria; `plan/03` and `plan/02` §4 win where they conflict |
+| `plan/01-clean-room-build-roadmap.md` | 6-phase build roadmap with milestones and exit criteria; `plan/02` §4, `plan/03` and `plan/04` win where they conflict |
 | `plan/02-twist-and-differentiation-guide.md` | What to simplify or skip, where zerohead can differ, and zerohead's worksheet answers (§4) |
 | `plan/03-delivery-architecture.md` | How zerohead is installed, run and reached; wins over `plan/01` on stack, packaging and layout |
+| `plan/04-first-build.md` | Scope and order of the first build, per-company storage, company memory, budgets, and how each agent is driven |
+| `plan/05-technical-design.md` | The contract code is built against: layout, conventions, client protocol, schema, adapter interface, engine rules |
+| `plan/06-build-log.md` | Status of each layer, decisions made during the build, and what isn't verified live |
+| `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `memory`, `connectors`, `engine`, `server`, `link` (the Connect client), `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
+| `crates/link/` | The computer's Connect client: device-code sign-in, relay socket, HPKE sessions, access-pass checks, push. Feature `test-support` has a stand-in service and a test device for other crates' tests. `crates/link/README.md` |
+| `crates/server/src/connect/` | Connect inside the server: the private link file (`connect-link.json`), the supervisor that keeps the link in step with it, remote sessions (served by `ws::serve`), refusals, status, pushes through the service |
+| `connect/` | The hosted Connect service (TypeScript, Cloudflare Workers): accounts, relay, access passes, push relay. `connect/PROTOCOL.md` is the wire contract; `connect/README.md` |
+| `connect/device/` | The device library a browser uses to reach a computer through the relay. `connect/device/README.md` |
+| `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand. `web/public/push-sw.js` is the Web Push and notification-tap code, imported by the generated service worker (`importScripts` in `web/vite.config.ts`) |
+| `web/src/hosted/` | Only the hosted build (`--mode hosted`, flag `__ZEROHEAD_HOSTED__`): the relay socket and its framing, sign in, this device, computers, the connection-problem screen, the account calls. `web/src/api/problems.ts` maps every close code to a state. The one API client (`web/src/api/ws.ts`) connects either way. Output: `web/dist-hosted` |
+| `connect/src/hosted-app.ts` | How the Connect worker serves `web/dist-hosted`: the headers and the policy of every response that carries the app (`plan/05` §9, "The hosted app") |
+| `crates/connectors/DESIGN.md` | Connectors: the design, the decisions made wiring them in, and every limit. `src/presets.json` is GitHub, Slack and Google Workspace as data. `tests/standin` is the stand-in MCP server the server's tests and the browser test use (`cargo run -p zerohead-connectors --example standin`) |
+| `crates/runner/ADAPTER-NOTES.md` | Real CLI flags, documented formats, and adapter command lines (`claude_code`, `codex`, `opencode`, `pi`, `http`, `process`) |
+| `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
+| `.cargo/config.toml` | Where and how the TypeScript types are generated |
+| `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux |
+| `scripts/` | Developer scripts. `cross-lint.sh` lints the workspace for macOS and Windows from Linux |
 
-## Planned stack (not yet built)
+## Stack
+
+Built so far: the Rust server (`crates/`, including company memory, connectors and the
+`claude_code`, `codex`, `opencode`, `pi`, `http`, and `process` adapters), the
+web app (`web/`, including the company memory, approvals, spending, notification and connector
+screens), and Connect's service, client and device library, wired into the server and CLI.
+Cursor (sidecar) is planned.
 
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,
   running as a per-user background service. No WSL requirement.
@@ -52,14 +90,54 @@ Next: Phase 1 control-plane MVP from `plan/01-clean-room-build-roadmap.md`.
   TypeScript. Each computer keeps one outbound WebSocket to the relay, and
   traffic is end-to-end encrypted. No Cloudflare Tunnels. Runs on Cloudflare
   Workers (D1 for accounts, Durable Objects for the relay).
-- **Database:** SQLite everywhere; the cloud runs one server per customer.
-- **First agents:** Claude Code, Codex, OpenCode, and HTTP/script agents.
-- **First connectors:** GitHub, a generic MCP gateway, Slack, Google Workspace.
+- **Database:** SQLite everywhere: one file per company plus one for the
+  install. The cloud runs one server per customer.
+- **Company memory:** Markdown pages in a git repo per company.
+- **Push notifications:** Web Push straight from the server (VAPID, `sad-web-push`, a
+  maintained pure-Rust fork of `web-push`); the sender is a trait, so tests inject a fake and
+  no test contacts a push service.
+- **First agents:** Claude Code, Codex, OpenCode, Pi (CLIs), HTTP and process
+  adapters (built); Cursor (TypeScript SDK in a sidecar, planned).
+- **Connectors:** a generic MCP gateway (Streamable HTTP, static credentials sealed in the company database under `<data dir>/connector.key`) with GitHub, Slack and Google Workspace as presets. Slack and Google wait on OAuth sign-in, which does not exist yet. Agents see a connector's tools as `x_<slug>_<tool>`, only where the owner granted them; a tool can need the owner's approval per call (`external_action` approvals, one call each; the agent runs an approved call by its ID with the tool `approval_run`, since every run starts a fresh session).
 - **API types:** Rust types are the source of truth; the web app's TypeScript
-  types are generated from them (e.g. ts-rs or specta).
+  types are generated from them with ts-rs.
 - **Still open:** paid tiers and domain names. See `plan/03`.
 
-Replace this section with real commands once code lands.
+## Commands
+
+Needs stable Rust 1.89 or newer. Run from the repo root.
+
+| Do | Command |
+|---|---|
+| Build | `cargo build --workspace` |
+| Test | `cargo test --workspace` (one crate: `cargo test -p zerohead-server`) |
+| Lint | `cargo clippy --workspace --all-targets -- -D warnings` |
+| Lint for macOS and Windows, from Linux | `scripts/cross-lint.sh` (once: `rustup target add aarch64-apple-darwin x86_64-pc-windows-msvc`). Run it before pushing; it catches code that is only used on one system |
+| Format | `cargo fmt --all` (CI runs `cargo fmt --all --check`) |
+| Regenerate TypeScript types | `cargo test -p zerohead-core`, then commit `web/src/api/generated/` |
+| Run the server | `cargo run -p zerohead -- serve` (settings: `plan/05` §2) |
+| Pair a device | `cargo run -p zerohead -- pair` |
+| Is it running? | `cargo run -p zerohead -- status` |
+| Link to Connect | `cargo run -p zerohead -- connect --url <https service>` (`--relink` to replace a link); `connect status`, `connect refuse <id>`, `connect allow <id>`, `disconnect`. Plain http only for a loopback address |
+| Connect service check & test | `pnpm --dir connect install --frozen-lockfile`, then `pnpm --dir connect typecheck && pnpm --dir connect test` |
+| Connect end-to-end run | `pnpm --dir connect interop` (local only, ~10 minutes): the real service in local workerd, the link example, the device library, a stage that drives the real `zerohead serve`, and a browser stage (`connect/scripts/interop-browser.ts`) in which Playwright's Chromium drives the hosted app at 360×740 and 1280×800. Needs `pnpm --dir web install` and Playwright's Chromium (`pnpm --dir web exec playwright install chromium`); builds the hosted app itself. Screenshots go to `connect/interop-screenshots/` (and `ZEROHEAD_E2E_SCREENSHOT_COPY_DIR` if set). Not part of CI. Deploys nothing |
+| Run the hosted app locally | `pnpm --dir web build:hosted`, then `pnpm --dir connect db:migrate:local` and `pnpm --dir connect dev` (needs `connect/.dev.vars`, see `connect/README.md`): the service and the app at `http://127.0.0.1:8787`. Link a computer with `cargo run -p zerohead -- connect --url http://127.0.0.1:8787`. The app is only served from the service's own address |
+| Web dev server | `pnpm --dir web dev` (proxies `/ws` and `/api` to the server) |
+| Web check & test | `pnpm --dir web typecheck && pnpm --dir web test` |
+| Web build | `pnpm --dir web build` (outputs `web/dist`); `pnpm --dir web build:hosted` builds the hosted app (outputs `web/dist-hosted`, which the Connect worker serves) |
+| Web browser test | `pnpm --dir web e2e` (Playwright). Not part of CI. `connectors.spec.ts` starts the stand-in MCP server (builds the `standin` example) |
+| Real-agent smoke | `ZEROHEAD_REAL_AGENTS=1 cargo test -p zerohead-server --test real_agents -- --ignored --nocapture real_claude` (and `real_codex`). Ignored unless that variable is set. Each run spends the subscription. Never run these in CI, and never run them unless the owner asks |
+
+- The end-to-end gate is `crates/server/tests/e2e.rs`. Every change must keep it green.
+- Connect tests in Rust use `zerohead_link::testing` (feature `test-support`): a stand-in service on
+  loopback that issues real access passes. Nothing contacts a real service; never `wrangler login`
+  or deploy from an agent session.
+- Tests use `zerohead-fake-agent` (`crates/fake-agent`), found through
+  `zerohead_fake_agent::binary_path()`. The real-agent smokes above are the only
+  exception, and only when the owner asks.
+- The hosted app runs under a Content-Security-Policy with no inline script or style, no `eval`, no `data:` image and nothing from another address (`connect/src/hosted-app.ts`). Keep every change to `web/` inside it: styles in the stylesheet, no `<style>` injected at run time, no font or script from a CDN. `pnpm --dir connect interop` fails on a violation. In the hosted build, nothing about the computer may be asked over plain HTTP (`/api/health`, `/api/pair`): it all goes through the channel.
+- Changing a type in `crates/core` changes the generated TypeScript. CI fails if
+  the committed files are stale.
 
 ## Rules
 
@@ -71,6 +149,15 @@ Replace this section with real commands once code lands.
 - **License:** MIT (`LICENSE`). The GitHub repo is private for now but is
   meant to be cloned and forked later, so don't commit secrets, personal data,
   or anything that can't be released under MIT.
+- **Spending safety:** a bug must never make agents run in a loop, because each run
+  spends the owner's subscription. When a budget or usage check cannot be made, the
+  run does not start. Nothing that only reports (incidents, events, pushes, decision
+  pages) may wake an agent; only an approval decision does, once. Unpriced usage
+  (`cost_e7` null) is never $0 and never counts toward a dollar budget. Runs still
+  going keep their reservation, a run that ends with no usage report is charged an
+  estimate, and spend that cannot be recorded stops that company until the owner
+  acknowledges it (`plan/05` §7).
+- **Secrets stay on the server:** an agent's `env` and `headers` values are never sent to any client (answers, events, activity log, errors, run log); a client sees `{"set": true}` and sends it back to keep a value. Rules are in `plan/05` §5 ("Agent settings and secrets"); the settings of each adapter are listed in `engine::agent_config` and mirrored in `web/src/lib/agentSettings.ts`. Keep both in step with the adapters in `crates/runner`.
 - **Cross-platform from day one:** CI runs on Windows, macOS and Linux. Keep
   OS-specific code in the runner's platform module (see `plan/03`).
 - **Git workflow:** every change, docs included, goes on its own branch with a

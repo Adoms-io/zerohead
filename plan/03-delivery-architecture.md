@@ -11,8 +11,8 @@ How zerohead is installed, run and reached on every desktop OS, on phones, and i
 |---|---|
 | Server | One Rust binary, built natively for Windows, macOS and Linux. Headless: its only UI is the web app it serves. |
 | How it runs | A per-user background service that starts at login. No admin rights, no reboot. |
-| Database | SQLite everywhere. The cloud runs one server per customer, each with its own SQLite file, so there is one engine to build and test. |
-| Clients | The web app, installable as a PWA. The server serves it on localhost; a hosted copy at `app.<domain>` is used for remote access. No desktop app for now. |
+| Database | SQLite everywhere: one file per company plus one for the install (`plan/04`). The cloud runs one server per customer, so there is one engine to build and test. |
+| Clients | The web app, installable as a PWA. The server serves it on localhost; a hosted copy, served by the Connect service from its own address, is used for remote access. No desktop app for now. |
 | Remote access | zerohead Connect: sign in with a zerohead account on the computer and on the phone, with nothing else to set up. Free tier: 1 computer and 1 other device per account. |
 | Connect transport | Our own relay. Each computer keeps one outbound WebSocket to it, and all traffic is end-to-end encrypted between the phone and the computer. No Cloudflare Tunnels. |
 | Connect hosting | Cloudflare Workers: D1 for the Better Auth accounts, Durable Objects for the relay. |
@@ -46,7 +46,7 @@ WSL stays useful as a place for agents to run (see below), not as the server's h
 - **Per-user service.** It starts at login for the current user on Windows, as a LaunchAgent on macOS, and as a `systemd --user` service on Linux. Agents run as that user, so they use the user's own git config, SSH keys and CLI logins.
 - **Listens on `127.0.0.1` by default.** Remote access goes through Connect, Tailscale or an explicit LAN bind, never by default.
 - **Serves the web app** at `/`, so the local UI always matches the server version.
-- **Stores everything in SQLite** (WAL mode), owned by the one server process. Postgres-specific patterns in `plan/01` translate: transactions plus in-process locks instead of row locks and `SKIP LOCKED`, and money as integer units of $0.0000001 instead of `numeric(24,7)`.
+- **Stores everything in SQLite** (WAL mode): one file per company plus one for the install, all owned by the one server process. Postgres-specific patterns in `plan/01` translate: transactions plus in-process locks instead of row locks and `SKIP LOCKED`, and money as integer units of $0.0000001 instead of `numeric(24,7)`.
 - **Updates itself** with backup and rollback, like the reference system's managed installs (`docs/11`).
 
 ## Installers
@@ -62,7 +62,7 @@ Every installer ends the same way: it starts the server and opens `http://localh
 ## Clients
 
 - **Desktop:** the browser at `http://localhost:<port>`. Chrome and Edge can install the PWA with its own window, taskbar icon and notifications.
-- **Phone:** the hosted app at `app.<domain>` (Connect), or the server's own address over LAN or Tailscale. On iOS the user installs it with Share → Add to Home Screen; Android shows an install prompt.
+- **Phone:** the hosted app at the Connect service's own address (the service and the app share one address, because the service refuses browser requests from any other origin), or the server's own address over LAN or Tailscale. On iOS the user installs it with Share → Add to Home Screen; Android shows an install prompt.
 - **Desktop app: deferred.** Revisit it (with Tauri) only for things a browser can't do: tray icon, auto-start, switching between servers, opening local editors.
 - **Native mobile apps: deferred.** Their push notifications need APNs/FCM credentials that belong to us as the publisher, so they must go through a relay we run. Connect already runs one, so this only affects people who use Connect anyway. Tauri v2 targets iOS and Android, but we found no first-party remote-push support, only community plugins.
 
@@ -77,7 +77,7 @@ Every installer ends the same way: it starts the server and opens `http://localh
 
 When the user allows notifications, the browser gives the PWA a push subscription URL on its vendor's push service (Apple's on iOS, Google's for Chrome on Android). The sender later posts an encrypted message to that URL, signed with VAPID keys, and the phone shows the notification even when the PWA is closed. No Apple developer account or Firebase project is involved.
 
-- **Connect:** the app runs on one origin (`app.<domain>`), and a PWA on one origin holds one push subscription per device. So the relay sends the pushes. The computer encrypts each message with the device's subscription keys; the relay adds the VAPID signature and delivers it, without being able to read it.
+- **Connect:** the app runs on one origin (the Connect service's address), and a PWA on one origin holds one push subscription per device. So the relay sends the pushes. The computer encrypts each message with the device's subscription keys; the relay adds the VAPID signature and delivers it, without being able to read it.
 - **LAN and Tailscale:** the server sends pushes itself, with VAPID keys it generates for itself.
 
 Platform limits that shape the design:
@@ -124,7 +124,7 @@ Modelled on T3 Code's T3 Connect (MIT; see Sources), with a smaller free tier, a
 ### What the user does
 
 1. **On the computer:** Settings → Remote access → Sign in. A headless machine runs `zerohead connect`, which prints a link and a short code to approve on any device.
-2. **On the phone:** open `app.<domain>`, sign in to the same account, and tap the computer. Add it to the Home Screen once and allow notifications.
+2. **On the phone:** open the Connect service's address, sign in to the same account, and tap the computer. Add it to the Home Screen once and allow notifications.
 
 No names to pick, no QR codes, no VPN app, no domain.
 
@@ -134,7 +134,7 @@ No names to pick, no QR codes, no VPN app, no domain.
 |---|---|
 | Account service | Better Auth: sign-up and sign-in, device-code sign-in for headless machines, linking the account's computer and phone, enforcing the free-tier limit |
 | Relay | Carries all traffic between the phone and the computer, forwards inbound webhooks, and sends push notifications |
-| Hosted app | The same web app the server serves, deployed at `app.<domain>` |
+| Hosted app | The same web app the server serves, built in hosted mode and served by the Connect service from its own address (one address for both) |
 | On the computer | Signs in, keeps one outbound WebSocket to the relay, issues device logins |
 
 ### Sign-in and device login
@@ -162,7 +162,7 @@ T3 gives each computer its own Cloudflare Tunnel, and its relay only handles log
 | | Cloudflare Tunnel per computer (T3) | Our own relay (chosen) |
 |---|---|---|
 | Path | Phone → Cloudflare → `cloudflared` on the computer | Phone → relay ← one outbound WebSocket from the computer |
-| What we build | Tunnel lifecycle through Cloudflare's API (create, DNS record, delete when idle, reconcile); ship and supervise `cloudflared` on three OSes; CORS between `app.<domain>` and each computer's hostname | The relay pipe: authenticate both sides, route by computer ID, reconnect, backpressure |
+| What we build | Tunnel lifecycle through Cloudflare's API (create, DNS record, delete when idle, reconcile); ship and supervise `cloudflared` on three OSes; CORS between the app's address and each computer's hostname | The relay pipe: authenticate both sides, route by computer ID, reconnect, backpressure |
 | Traffic cost to us | None; Cloudflare carries it | Grows with traffic; small for chat, task updates, logs and diffs |
 | Limits | 1,000 free tunnels per account (counting only online computers if idle tunnels are deleted), then $4.50 per tunnel per month. DNS: 200 records on a new free zone, 3,500 on Pro/Business | None of these |
 | Who can read traffic | Cloudflare, because TLS ends at its edge | Only the phone and the computer |
@@ -196,7 +196,7 @@ connect/    Connect service: Better Auth accounts and the relay (TypeScript on C
 ## Open questions
 
 - **Paid tiers:** prices and limits, once the free tier is in use.
-- **Domains:** none bought yet, so the docs use `<domain>` placeholders. Needed: the product domain, `app.<domain>`, and the relay's address.
+- **Domains:** none bought yet, so the docs use `<domain>` placeholders. Needed: the product domain and the Connect service's address (the relay and the hosted app share it).
 
 ## Sources
 

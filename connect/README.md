@@ -1,0 +1,199 @@
+# zerohead Connect (`connect/`)
+
+The hosted **zerohead Connect** service: accounts (Better Auth on Cloudflare D1), offline-verifiable ES256 access passes (JWKS), an end-to-end encrypted WebSocket relay (Cloudflare Durable Objects with WebSocket hibernation), and an RFC 8291/8292 Web Push relay.
+
+See [PROTOCOL.md](./PROTOCOL.md) for the full wire specification (HTTP routes, RFC 8628 device-code flow, WebSocket binary framing, access-pass verification, HPKE E2EE, and Web Push).
+
+---
+
+## Requirements
+
+- Node.js 22+ (tested on Node 24)
+- `pnpm` 10+
+
+---
+
+## Local Development
+
+1. **Install dependencies:**
+   ```bash
+   cd connect
+   pnpm install
+   ```
+
+2. **Generate local secrets (`.dev.vars`, git-ignored):**
+   ```bash
+   pnpm run generate:dev-vars
+   ```
+   Or copy `.dev.vars.example` to `.dev.vars` and fill in your own local values. Never commit `.dev.vars`.
+
+3. **Apply D1 migrations locally:**
+   ```bash
+   pnpm run db:migrate:local
+   ```
+
+4. **Build the hosted web app** (the Worker serves it from `../web/dist-hosted`, and `wrangler dev` refuses to start without that folder):
+   ```bash
+   pnpm --dir ../web install --frozen-lockfile
+   pnpm --dir ../web build:hosted
+   ```
+
+5. **Start the local Worker + D1 + Durable Objects server:**
+   ```bash
+   pnpm run dev
+   ```
+   The service listens on `http://127.0.0.1:8787`. Open it for the app, or visit `/health`, `/.well-known/jwks.json`, `/v1/push/vapid-public-key`, or `/device`.
+
+---
+
+## The hosted web app
+
+The Worker serves the hosted build of `web/` (`pnpm --dir web build:hosted` → `web/dist-hosted`) from its own address, with `assets` in `wrangler.jsonc` and `src/hosted-app.ts`. The Worker runs first for every request, so the service's own routes (`/v1/*`, `/api/auth/*`, the relay socket, `/device`, `/health`, `/.well-known/*`) can never be shadowed by a file or by the app's page; an unknown address under `/v1/`, `/api/` or `/.well-known/` is the service's JSON `404`. Every response that carries the app has a strict Content-Security-Policy (nothing but the service's own address, no inline script or style, no `eval`, no framing), `nosniff`, `Referrer-Policy: no-referrer` and `X-Frame-Options: DENY`; the page, the manifest and the service worker are `no-store`, and files with a hash in their name are cached for a year. The exact policy and the reasons are in `plan/05` §9 ("The hosted app"). The page for approving a computer's code (`/device`) is on the same address and has its own policy, with hashes of its script and style computed from the same constants the page is built from. For a request that comes from a browser, the session token is taken out of the answers that carry it (sign-up, sign-in, the session lookup), so a script cannot read a bearer credential. On `https` every response also carries `Strict-Transport-Security`. **Deploy it on one custom domain**: the platform's default host name (`*.workers.dev`) must not serve the app, because the service refuses browser sign-in from any origin other than its own `BETTER_AUTH_URL`; disable the default host name in the Worker's settings. The tests (`test/hosted-app.test.ts`, `test/device-page.test.ts`) serve a small fixture (`test/app-fixture/`), so they do not need the web build.
+
+---
+
+## Running Tests and Checks
+
+The service's tests run locally inside the Cloudflare Workers runtime (`workerd` via `@cloudflare/vitest-plugin`), and the device library's tests (`test/device/`) run in Node. Nothing leaves the machine; ephemeral keys are generated at test startup and push delivery uses an injectable `fetch`.
+
+```bash
+cd connect
+pnpm run typecheck
+pnpm test
+```
+
+### Regenerating HPKE Test Vectors
+
+Committed vectors live in `protocol/vectors/`:
+- `protocol/vectors/key-generation.json`
+- `protocol/vectors/session-roundtrip.json`
+- `protocol/vectors/device-session.json`, produced by the device library with a recorded ephemeral seed, so the library reproduces it byte for byte and the Rust client checks it
+
+To regenerate them (not normally needed unless changing the E2EE spec):
+```bash
+pnpm run generate:vectors          # the first two
+pnpm run generate:device-vector    # the third
+```
+
+---
+
+## End-to-end check
+
+```bash
+pnpm --dir connect interop
+```
+
+One command, on this machine only, not part of CI. It needs the Rust toolchain (it builds `crates/link` and `zerohead`) and takes about four minutes, one of which is spent waiting for a 60-second pass to expire.
+
+It runs the three real parts against each other over loopback:
+
+- **the service**: this Worker in the local Workers runtime (`wrangler dev`), with a fresh database (migrations applied), fresh relay state and fresh keys, all in a temporary folder;
+- **the computer**: the Rust client `zerohead-link`, as the example program `crates/link/examples/interop_computer.rs`, linked through the real device-code flow;
+- **the device**: the library in [`device/`](./device/README.md);
+- **zerohead itself**: the `zerohead` binary (`serve`, `connect`, `disconnect`), in the last stage.
+- **a browser** (the browser stage, below): Playwright's Chromium drives the hosted web app, served by this Worker, against the real `zerohead serve`.
+
+Both clients reach the service through a recording proxy (`scripts/interop-proxy.ts`). The proxy sees every HTTP body and every WebSocket frame that enters or leaves the service, tells the computer's requests from the run's own, and can alter a frame in transit the way a hostile relay could. A small local listener stands in for the browser push service.
+
+### What it checks
+
+| Check | How |
+|---|---|
+| Sign-up, linking, registering | An account is made through the real sign-up route; the Rust client links itself with a device code the run approves; the device library registers a device and lists the computer as online. |
+| Where a request comes from | A sign-up with no `Origin` or a foreign one is refused, and so is a `/v1` request with a foreign `Origin` (PROTOCOL.md §3.1). The Rust client's requests reach the service with no `Origin`, no Fetch Metadata and no cookie, and work. |
+| A session works | The device sends a request and gets the computer's answer, receives a message the computer sends on its own, and a message of the largest allowed size (1,048,552 bytes) crosses in both directions. |
+| The relay only handles ciphertext | No frame and no HTTP body that passed through the service contains the text of any request, answer, notice or push. The proxy first shows it is on the wire: each device frame reaches the computer byte for byte, and a value that is sent in the clear is found by the same search. |
+| Tampering | One bit flipped in a device frame, in a computer frame, and in the handshake. The receiving end rejects it and the session closes with `4400`. |
+| Replay | The recorded first handshake message, sent again while its pass is still valid, is refused with `4401`. |
+| Access passes | A pass that was already used, one issued for another computer (by the real service to a second account, and one differing only in the computer id), one with a forged signature, one with an unknown key id, and an expired one are each refused with `4401`, and the computer makes no request to the service while refusing them. The one exception is the unknown key id, where PROTOCOL.md §5.2 rule 5 allows the computer to re-read the public key list once; a second unknown key id causes no request. |
+| Removed device | Its open session closes with `4004`; it gets no pass (`404 device_not_found`) and the relay refuses its socket (`403 device_not_registered`) even with a pass obtained earlier; its push subscription is gone. |
+| Free plan | A second computer (asked directly, and by a second Rust client) and a second device are refused with `plan_limit_exceeded`. |
+| Replacement | A second relay connection for the same computer closes the first with `4001`; the replaced client stops and does not connect again; the device's session closes with `4005`; the new connection serves devices. |
+| Offline and unlinked | A device connecting to a computer that is not connected gets `4002`. Unlinking the computer closes the device's session and the computer's connection with `4003`, and the client stops for good. |
+| Pacing against the relay | The computer sends three windows of data at its full budget (1,500 messages) while the proxy holds its frames back by up to 5 seconds: one window's frames held 5 seconds and the next window's let straight through (the worst case for that spread), then a bunch every 5 seconds. The relay keeps the computer connected, every message arrives, and the relay receives at most 590 frames in any 10 seconds (PROTOCOL.md §6.5 closes a computer past 600). |
+| Push | The computer encrypts a notification for the device's push subscription and asks the service to deliver it. The stand-in receives it with a VAPID signature that verifies against the service's published key, and it decrypts with the subscription's keys. The service only ever held the ciphertext and the endpoint URL. |
+| The real zerohead server | `zerohead serve` with a fresh data directory starts unlinked (that it contacts no service holds by construction: it starts a link only from its link file). `zerohead connect` refuses a plain `http` address, then links the running server through the device-code flow (and says so instead of linking twice). The device library calls zerohead's API through the relay (`companies.list`, `companies.create`, `events.subscribe`, `projects.create`, `connect.status`, `devices.list`) and receives its events; none of that text reaches the service. `push.test` arrives at the stand-in push service through the service, and decrypts. `zerohead connect refuse` closes the device's session with `4401` and turns its next one away until `zerohead connect allow`. After `zerohead disconnect` the session closes with `4003`, the server does not connect again, and the service no longer lists the computer or issues passes for it. The server stops cleanly. |
+| Cleanup | Every process the run started has exited and nothing answers on the service's port. This also happens when a check fails. |
+
+### The browser stage
+
+`scripts/interop-browser.ts` runs after the stages above, once everything has stopped, with its own service, proxy, computer and browser. The run builds the hosted app (`pnpm --dir web build:hosted`) before its first stage, because the service will not start without it; this stage starts the Worker serving it, links a fresh `zerohead serve`, and drives the app in Chromium (the new headless mode of the full browser, which is what lets a notification permission be granted) at 360×740 and 1280×800: a pass for each size, each with its own account.
+
+| Check | How |
+|---|---|
+| The app and its headers | The page, a deep link and the service's own pages (`/device`, `/health`) are served as they should be; every response that carries the app has the policy, `nosniff`, no referrer, no framing, and the page is `no-store`. |
+| Account, device, computer | An account is created in the app; this browser is registered once (its key is checked to be non-extractable and no session is in `localStorage`, `sessionStorage` or a script-readable cookie); `zerohead connect` links the computer, and the app opens it without a tap. |
+| Through the channel | A company is created and shown; a task created by another client on `/ws` appears live. Their text never appears in any frame or body the service handled. |
+| A message larger than one frame | A 1.3 MB comment leaves the app in two channel messages and comes back, in the answer and in the event, in two each; the page shows all of it, and the text is not in anything the service handled. |
+| The service's own approval page | The computer's code is approved on `/device` in the browser (signed in already in the phone pass; signing in through the page's own form in the desktop pass), with its policy (hashes of its script and style) and no framing, and no violation. |
+| The session token | A script on the page can read the session lookup, and it carries no token; the cookie still works. `/health/` and `/device/` with a trailing slash are the service's. |
+| A busy run | The fake agent's `busy_log` scenario prints 10,000 lines as fast as it can. The run is opened in the app while it prints: the session is not closed and not made again, the page ends up holding the newest 2,000 events (its own limit) with no line missing inside them, ending at the last line, and the computer sent them in batches (far fewer relay frames than events; the stage prints both numbers). No violation. |
+| A pass the computer will not take | The access-pass answer of the open connection is played back for the next attempt (the computer has used that pass, so it closes with `4401 unauthorized`, not `device_refused`): the app asks for a fresh pass and gets in, with exactly two attempts and no problem screen. No check of the service, the computer or the library is weakened. |
+| Remote access | Linked, online, with this device listed and marked. |
+| Notifications | Turned on (the service's key, the endpoint at the service, the keys at the computer); a test arrives at the stand-in push service through the service, is decrypted with the subscription's keys, and is shown by the app's service worker. A tap's message opens the right screen, and so does a cold start at that path. Turned off removes both. Headless Chromium cannot subscribe (that needs Google's push service), so the page gets a `PushManager` that hands out a subscription whose endpoint is the stand-in on loopback; everything after that is the real code. |
+| States | The computer stopped: the app says it is offline and retries slowly (at most 4 attempts in 12 s) and comes back by itself. The device refused on the computer: the app says so, makes at most one more attempt in 10 s, and returns once allowed and the owner presses Try again. A second device on the free plan: the limit is explained; removing the other device shows "removed from your account" on the first browser and lets it register again. |
+| Sign out | The account session ends at the service; the device and its key stay. |
+| Menus and dialogs | A company is created through the app's menu and dialog (the part of the app that adds a `<style>` element, which the policy allows only with the page's nonce). Every other screen is visited too (a rendered Markdown memory page, the sheets for a new agent and a new project, runs, activity, spending), with the policy still unviolated. |
+| Revoking itself | Revoking this device from its own Settings ends the session with the refused screen (never the pairing page); the computer's `connect allow` and Try again bring it back. |
+| Forget this device | Signing in again reuses the device (no second registration); forgetting it removes the registration and the key; registering again makes a new key that matches the registration, and a reload still finds it (no plan limit against the browser's own orphan). |
+| Layout | Every screen only the hosted app has has nothing wider than the screen, fields at 16 px and, on a phone, buttons, tabs and fields at least 44 px tall. |
+| Connectors | The connectors screens and their sheet for adding one run under the policy too. |
+| Throughout | Violations are collected in the test process (they survive page loads, on every page, `/device` included); no console error or warning in any page or in the service worker, no Content-Security-Policy violation, no request to any address but the service's, every app response with the policy and headers, and the right cache header. |
+
+Screenshots of every screen and state are written to `connect/interop-screenshots/` (git-ignored) and, if `ZEROHEAD_E2E_SCREENSHOT_COPY_DIR` is set, to that folder too. `ZEROHEAD_INTEROP_PASS=phone` (or `desktop`) runs one size; run the stage alone with `node node_modules/tsx/dist/cli.mjs scripts/interop-browser.ts` from `connect/`.
+
+### What it does not prove
+
+Nothing is deployed. No Cloudflare account, no real email and no real push service are involved, and the run contacts nothing outside this machine. So it says nothing about the deployed platform: its WebSocket size limits, hibernation in production, real push services, or TLS. The device library runs in Node in the stages above, and in Chromium in the browser stage; no Safari, Firefox or phone is involved. The end-to-end encryption design itself has not had a security review (PROTOCOL.md §7).
+
+### What the run changes
+
+`PUSH_ALLOW_LOOPBACK=1` is set for this run only, so the stand-in push service can be an `http://127.0.0.1` address (PROTOCOL.md §8.1). Never set it on a deployed service.
+
+The run does not read or write `connect/.dev.vars`: its keys are generated for the run and kept in the temporary folder, which is deleted at the end. Wrangler's own files for the run are kept there too.
+
+## Deploying to Cloudflare (Owner Steps)
+
+Do not run these steps during automated/local test runs. When ready to deploy to production:
+
+1. **Authenticate Wrangler:**
+   ```bash
+   pnpm exec wrangler login
+   ```
+
+2. **Create the production D1 database:**
+   ```bash
+   pnpm exec wrangler d1 create zerohead-connect
+   ```
+   Copy the returned `database_id` into `connect/wrangler.jsonc` under `d1_databases[0].database_id`.
+
+3. **Apply D1 migrations remotely:**
+   ```bash
+   pnpm exec wrangler d1 migrations apply zerohead-connect --remote
+   ```
+
+4. **Pick your domain and configure `BETTER_AUTH_URL` and `VAPID_SUBJECT`:**
+   - Update `vars.BETTER_AUTH_URL` in `wrangler.jsonc` to your production HTTPS origin (e.g., `https://connect.<your-domain>`), with no trailing slash.
+   - Update `vars.VAPID_SUBJECT` to your contact URI (e.g., `mailto:ops@<your-domain>`).
+   - Add a `routes` entry (custom domain) in `wrangler.jsonc` or bind the custom domain in the Cloudflare dashboard.
+
+5. **Build the hosted web app** the Worker serves: `pnpm --dir ../web install --frozen-lockfile && pnpm --dir ../web build:hosted`.
+
+6. **Generate and upload production secrets:**
+   Generate strong production values locally (e.g. using `pnpm run generate:dev-vars` into a temporary file, or `openssl` / WebCrypto) and upload each secret via Wrangler (never commit them):
+   ```bash
+   pnpm exec wrangler secret put BETTER_AUTH_SECRET
+   pnpm exec wrangler secret put ACCESS_PASS_PRIVATE_KEY_JWK
+   pnpm exec wrangler secret put VAPID_PRIVATE_KEY_JWK
+   ```
+   - To rotate the access-pass signing key without invalidating existing passes, set `ACCESS_PASS_EXTRA_PUBLIC_JWKS` to a JSON array containing the previous public JWK(s) before rotating `ACCESS_PASS_PRIVATE_KEY_JWK`.
+
+7. **Deploy the Worker:**
+   ```bash
+   pnpm exec wrangler deploy
+   ```
+
+8. **Verify post-deploy:**
+   - `GET https://connect.<your-domain>/health` -> `{"ok":true,"service":"zerohead-connect"}`
+   - `GET https://connect.<your-domain>/.well-known/jwks.json` -> verify public key only (no `"d"` field)
+   - `GET https://connect.<your-domain>/v1/push/vapid-public-key` -> verify 87-char base64url VAPID public key

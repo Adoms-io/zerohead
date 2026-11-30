@@ -1,0 +1,129 @@
+name: CI
+
+# Changes that only touch Markdown files don't run CI.
+on:
+  pull_request:
+    paths-ignore:
+      - "**.md"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**.md"
+
+# A newer push to the same branch or pull request replaces the run in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      # The version is pinned (here and in rust-toolchain.toml) so a new Rust release cannot
+      # break CI overnight with a new lint or deprecation. Bump both together, on purpose.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      # Every test runs even after one fails, so one run shows every failure on a system.
+      - name: Test
+        run: cargo test --workspace --no-fail-fast
+
+      # The core tests write the TypeScript types. Regenerating them from nothing must give
+      # exactly what is committed: no changed, missing or left-over file.
+      - name: Generated TypeScript types are up to date
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          rm -rf web/src/api/generated
+          cargo test -p zerohead-core
+          if [ -n "$(git status --porcelain -- web/src/api/generated)" ]; then
+            git status --short -- web/src/api/generated
+            git diff -- web/src/api/generated
+            echo "::error::web/src/api/generated is stale. Run 'cargo test -p zerohead-core' and commit the result."
+            exit 1
+          fi
+
+  web:
+    name: Web
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Test
+        run: pnpm test
+
+      - name: Build
+        run: pnpm build
+
+      - name: Build the hosted app
+        run: pnpm build:hosted
+
+  connect:
+    name: Connect service
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: connect
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: connect/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Test
+        run: pnpm test

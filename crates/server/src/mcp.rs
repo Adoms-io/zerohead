@@ -1,0 +1,828 @@
+//! The agent tool endpoint (design section 6): MCP over HTTP, as JSON-RPC 2.0 by POST.
+//!
+//! Hand-written rather than built on `rmcp`: the endpoint keeps no session, answers every
+//! request with one JSON body and needs each request's bearer token inside the tool handlers,
+//! which is a few lines here.
+//!
+//! A request carries the bearer token minted for one run. It only works while that run is
+//! active, and everything a tool does is done as that run's agent.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::header::{AUTHORIZATION, WWW_AUTHENTICATE};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use zerohead_core::{
+    Actor, AgentId, AgentTrust, Event, RpcError, Task, TaskId, TaskKind, TaskPriority, TaskStatus,
+    enum_str, parse_enum,
+};
+use zerohead_engine::memory::{
+    author_for_agent, to_core_change, to_core_page, to_core_page_info, to_core_proposal,
+    to_core_search_hit,
+};
+use zerohead_engine::{EngineError, RunContext, tree};
+use zerohead_memory::MemoryRepo;
+use zerohead_store::{CompanyDb, NewTask, TaskFilter, TaskPatch};
+
+use crate::AppState;
+
+/// The protocol revisions this endpoint speaks, newest first.
+const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+const PARSE_ERROR: i64 = -32700;
+const INVALID_REQUEST: i64 = -32600;
+const METHOD_NOT_FOUND: i64 = -32601;
+const INVALID_PARAMS: i64 = -32602;
+
+pub(crate) async fn handle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let context = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(|token| state.engine.run_for_token(token));
+    let Some(context) = context else {
+        let message = "this endpoint needs the bearer token of a run that is still active";
+        let mut response = crate::http::error(RpcError::unauthenticated(message));
+        response.headers_mut().insert(
+            WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static("Bearer"),
+        );
+        return response;
+    };
+
+    let Ok(message) = serde_json::from_slice::<Value>(&body) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            failure(Value::Null, PARSE_ERROR, "not JSON"),
+        )
+            .into_response();
+    };
+    let Some(method) = message["method"].as_str().map(str::to_owned) else {
+        let id = message["id"].clone();
+        return (
+            StatusCode::BAD_REQUEST,
+            failure(id, INVALID_REQUEST, "no method"),
+        )
+            .into_response();
+    };
+    // A message without an ID is a notification: nothing to answer.
+    let Some(id) = message.get("id").filter(|id| !id.is_null()).cloned() else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let params = message["params"].clone();
+
+    match method.as_str() {
+        "initialize" => success(id, initialize(&params)).into_response(),
+        "ping" => success(id, json!({})).into_response(),
+        "tools/list" => {
+            // zerohead's own tools first, then what the agent was granted on connectors.
+            let mut tools = tool_list();
+            tools.extend(crate::connectors::agent_tools(&state, &context).await);
+            success(id, json!({"tools": tools})).into_response()
+        }
+        "tools/call" => {
+            let Some(name) = params["name"].as_str().map(str::to_owned) else {
+                return failure(id, INVALID_PARAMS, "no tool name").into_response();
+            };
+            // The reserved space `x_` is the connectors'. Whatever happens to such a call, the
+            // agent gets a tool result, never a protocol error that tells it what exists.
+            if zerohead_connectors::is_connector_tool(&name) {
+                let arguments = params["arguments"].clone();
+                let outcome = crate::connectors::agent_call(state, context, name, arguments).await;
+                return success(id, tool_result(outcome)).into_response();
+            }
+            if name == "approval_run" {
+                // Like a connector call it reaches an outside server, so it is not run on a
+                // blocking thread, and it too always answers with a tool result.
+                let Some(approval_id) = params["arguments"]["approval_id"].as_str() else {
+                    let outcome = Err("bad arguments: approval_id is required".to_owned());
+                    return success(id, tool_result(outcome)).into_response();
+                };
+                let approval_id = zerohead_core::ApprovalId::from(approval_id);
+                let outcome =
+                    crate::connectors::agent_run_approval(state, context, approval_id).await;
+                return success(id, tool_result(outcome)).into_response();
+            }
+            if !TOOLS.iter().any(|tool| tool.name == name) {
+                let message = format!("unknown tool `{name}`");
+                return failure(id, INVALID_PARAMS, &message).into_response();
+            }
+            let arguments = params["arguments"].clone();
+            let called =
+                tokio::task::spawn_blocking(move || call_tool(&state, &context, &name, arguments));
+            match called.await {
+                Ok(result) => success(id, result).into_response(),
+                Err(error) => {
+                    tracing::error!(%error, "a tool call panicked");
+                    success(id, tool_result(Err("internal error".into()))).into_response()
+                }
+            }
+        }
+        _ => failure(id, METHOD_NOT_FOUND, &format!("unknown method `{method}`")).into_response(),
+    }
+}
+
+fn success(id: Value, result: Value) -> Json<Value> {
+    Json(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+}
+
+fn failure(id: Value, code: i64, message: &str) -> Json<Value> {
+    Json(json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}))
+}
+
+fn initialize(params: &Value) -> Value {
+    // Answer with the client's revision when we speak it, otherwise with our newest.
+    let version = params["protocolVersion"]
+        .as_str()
+        .and_then(|asked| PROTOCOL_VERSIONS.iter().find(|known| **known == asked))
+        .unwrap_or(&PROTOCOL_VERSIONS[0]);
+    json!({
+        "protocolVersion": version,
+        "capabilities": {"tools": {}},
+        "serverInfo": {"name": "zerohead", "version": env!("CARGO_PKG_VERSION")},
+    })
+}
+
+struct Tool {
+    name: &'static str,
+    description: &'static str,
+    /// JSON Schema properties of the arguments, as JSON text.
+    properties: &'static str,
+    required: &'static [&'static str],
+}
+
+const TOOLS: [Tool; 11] = [
+    Tool {
+        name: "task_get",
+        description: "Read a task with its comments and blockers. Only tasks assigned to you \
+                      or to agents below you.",
+        properties: r#"{"task_id": {"type": "string"}}"#,
+        required: &["task_id"],
+    },
+    Tool {
+        name: "task_list_mine",
+        description: "List the tasks assigned to you. Without a status, the ones that are not \
+                      done or cancelled.",
+        properties: r#"{"status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}}"#,
+        required: &[],
+    },
+    Tool {
+        name: "task_comment",
+        description: "Comment on a task: report progress, ask a question, or hand over results.",
+        properties: r#"{"task_id": {"type": "string"}, "body": {"type": "string"}}"#,
+        required: &["task_id", "body"],
+    },
+    Tool {
+        name: "task_set_status",
+        description: "Change a task's status. A task with open blockers cannot be set to done.",
+        properties: r#"{"task_id": {"type": "string"}, "status": {"type": "string", "enum": ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"]}}"#,
+        required: &["task_id", "status"],
+    },
+    Tool {
+        name: "task_create",
+        description: "Create a task for yourself (the default) or for an agent who reports \
+                      directly to you.",
+        properties: r#"{"title": {"type": "string"}, "description": {"type": "string"}, "assignee_agent_id": {"type": "string"}, "parent_task_id": {"type": "string"}, "priority": {"type": "string", "enum": ["low", "medium", "high", "urgent"]}}"#,
+        required: &["title"],
+    },
+    Tool {
+        name: "memory_search",
+        description: "Search company memory pages by full-text query.",
+        properties: r#"{"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}"#,
+        required: &["query"],
+    },
+    Tool {
+        name: "memory_list",
+        description: "List company memory pages, optionally restricted to one folder.",
+        properties: r#"{"folder": {"type": "string", "enum": ["decisions", "skills", "knowledge", "handoffs"]}}"#,
+        required: &[],
+    },
+    Tool {
+        name: "memory_read",
+        description: "Read a company memory page by its path.",
+        properties: r#"{"path": {"type": "string"}}"#,
+        required: &["path"],
+    },
+    Tool {
+        name: "memory_write",
+        description: "Create or update a company memory page under decisions/, skills/ or \
+                      knowledge/. Agents cannot write under handoffs/.",
+        properties: r#"{"path": {"type": "string"}, "content": {"type": "string"}, "message": {"type": "string"}}"#,
+        required: &["path", "content", "message"],
+    },
+    Tool {
+        name: "approval_request",
+        description: "Ask the owner to approve something, then stop and wait. When you are \
+                      working on a task, that task is blocked until they decide. Pass your own \
+                      task as task_id, or leave it out.",
+        properties: r#"{"title": {"type": "string"}, "details": {"type": "string"}, "kind": {"type": "string"}, "task_id": {"type": "string"}}"#,
+        required: &["title", "details"],
+    },
+    Tool {
+        name: "approval_run",
+        description: "Run a connector call that the owner approved, once. Pass the approval's id \
+                      from your instructions. It uses the arguments stored when you asked; \
+                      you cannot change them.",
+        properties: r#"{"approval_id": {"type": "string"}}"#,
+        required: &["approval_id"],
+    },
+];
+
+fn tool_list() -> Vec<Value> {
+    TOOLS
+        .iter()
+        .map(|tool| {
+            let properties: Value = serde_json::from_str(tool.properties).unwrap_or_default();
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": {"type": "object", "properties": properties, "required": tool.required},
+            })
+        })
+        .collect()
+}
+
+/// A tool's answer: text for the agent, or why the call was refused.
+type ToolOutcome = Result<String, String>;
+
+fn tool_result(outcome: ToolOutcome) -> Value {
+    let (text, is_error) = match outcome {
+        Ok(text) => (text, false),
+        Err(text) => (text, true),
+    };
+    json!({"content": [{"type": "text", "text": text}], "isError": is_error})
+}
+
+/// Runs one tool as the run's agent and records the call in the activity log.
+fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Value) -> Value {
+    let db = match state.store.company(&context.company_id) {
+        Ok(db) => db,
+        Err(error) => return tool_result(Err(error.to_string())),
+    };
+    let caller = Caller {
+        state,
+        context,
+        db: &db,
+    };
+    let task_id = arguments["task_id"].as_str().map(str::to_owned);
+    let memory_path = arguments["path"].as_str().map(str::to_owned);
+    let outcome = match name {
+        "task_get" => parse(arguments).and_then(|args| caller.task_get(args)),
+        "task_list_mine" => parse(arguments).and_then(|args| caller.task_list_mine(args)),
+        "task_comment" => parse(arguments).and_then(|args| caller.task_comment(args)),
+        "task_set_status" => parse(arguments).and_then(|args| caller.task_set_status(args)),
+        "task_create" => parse(arguments).and_then(|args| caller.task_create(args)),
+        "memory_search" => parse(arguments).and_then(|args| caller.memory_search(args)),
+        "memory_list" => parse(arguments).and_then(|args| caller.memory_list(args)),
+        "memory_read" => parse(arguments).and_then(|args| caller.memory_read(args)),
+        "memory_write" => parse(arguments).and_then(|args| caller.memory_write(args)),
+        "approval_request" => parse(arguments).and_then(|args| caller.approval_request(args)),
+        _ => Err(format!("unknown tool `{name}`")),
+    };
+
+    // Model output is an untrusted claim, so every call is on the record, refused ones too.
+    let (entity_type, entity_id) = match (&task_id, &memory_path) {
+        (Some(task_id), _) => ("task", task_id.as_str()),
+        (None, Some(path)) => ("memory", path.as_str()),
+        (None, None) => ("agent", context.agent_id.as_str()),
+    };
+    let details = json!({
+        "run_id": context.run_id,
+        "ok": outcome.is_ok(),
+        "error": outcome.as_ref().err(),
+    });
+    let actor = Actor::Agent(context.agent_id.clone());
+    let committed_with_mutation = outcome.is_ok()
+        && matches!(
+            name,
+            "task_comment" | "task_set_status" | "task_create" | "approval_request"
+        );
+    if !committed_with_mutation
+        && let Err(error) = db.add_activity(
+            &actor,
+            &format!("tool.{name}"),
+            entity_type,
+            entity_id,
+            details,
+        )
+    {
+        tracing::error!(%error, "could not record a tool call");
+        return tool_result(Err("internal error".into()));
+    }
+    tool_result(outcome)
+}
+
+fn parse<A: for<'de> Deserialize<'de>>(arguments: Value) -> Result<A, String> {
+    let arguments = if arguments.is_null() {
+        json!({})
+    } else {
+        arguments
+    };
+    serde_json::from_value(arguments).map_err(|error| format!("bad arguments: {error}"))
+}
+
+#[derive(Deserialize)]
+struct TaskGet {
+    task_id: TaskId,
+}
+
+#[derive(Deserialize)]
+struct TaskListMine {
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TaskComment {
+    task_id: TaskId,
+    body: String,
+}
+
+#[derive(Deserialize)]
+struct TaskSetStatus {
+    task_id: TaskId,
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct TaskCreate {
+    title: String,
+    description: Option<String>,
+    assignee_agent_id: Option<AgentId>,
+    parent_task_id: Option<TaskId>,
+    priority: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MemorySearch {
+    query: String,
+    limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct MemoryList {
+    folder: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MemoryRead {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct MemoryWrite {
+    path: String,
+    content: String,
+    message: String,
+}
+
+#[derive(Deserialize)]
+struct ApprovalRequestArgs {
+    title: String,
+    details: String,
+    kind: Option<String>,
+    task_id: Option<TaskId>,
+}
+
+/// The agent behind a tool call.
+struct Caller<'a> {
+    state: &'a AppState,
+    context: &'a RunContext,
+    db: &'a CompanyDb,
+}
+
+impl Caller<'_> {
+    fn actor(&self) -> Actor {
+        Actor::Agent(self.context.agent_id.clone())
+    }
+
+    /// Asks the owner to decide, and tells this run to stop. The activity row is written
+    /// with the approval, in the same transaction.
+    fn approval_request(&self, args: ApprovalRequestArgs) -> ToolOutcome {
+        if let Some(task_id) = &args.task_id
+            && self.context.task_id.as_ref() != Some(task_id)
+        {
+            return Err("you can only ask for approval on the task this run is about".into());
+        }
+        let approval = self
+            .state
+            .engine
+            .request_approval(
+                &self.context.company_id,
+                zerohead_engine::ApprovalAsk {
+                    agent_id: self.context.agent_id.clone(),
+                    run_id: self.context.run_id.clone(),
+                    task_id: self.context.task_id.clone(),
+                    title: args.title,
+                    details: args.details,
+                    kind: args.kind,
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(zerohead_engine::Engine::approval_wait_message(&approval))
+    }
+
+    /// The caller and every agent below it in the tree.
+    fn scope(&self) -> Result<HashSet<AgentId>, String> {
+        let agents = self.db.list_agents().map_err(|error| error.to_string())?;
+        Ok(tree::subtree(&agents, &self.context.agent_id))
+    }
+
+    /// A task the caller may read and change: one assigned to it or to an agent below it.
+    fn task_in_scope(&self, task_id: &TaskId) -> Result<Task, String> {
+        let task = self
+            .db
+            .get_task(task_id)
+            .map_err(|error| error.to_string())?;
+        let allowed = match &task.assignee_agent_id {
+            Some(assignee) => self.scope()?.contains(assignee),
+            None => false,
+        };
+        if !allowed {
+            return Err(format!(
+                "task {task_id} is not assigned to you or to an agent below you"
+            ));
+        }
+        Ok(task)
+    }
+
+    fn task_get(&self, args: TaskGet) -> ToolOutcome {
+        let task = self.task_in_scope(&args.task_id)?;
+        let comments = self
+            .db
+            .list_comments(&task.id)
+            .map_err(|error| error.to_string())?;
+        let blockers = self
+            .db
+            .blockers_of(&task.id)
+            .map_err(|error| error.to_string())?;
+        let blockers: Vec<Value> = blockers.iter().map(summary).collect();
+        Ok(json!({"task": task, "blocked_by": blockers, "comments": comments}).to_string())
+    }
+
+    fn task_list_mine(&self, args: TaskListMine) -> ToolOutcome {
+        let status = args.status.as_deref().map(parse_status).transpose()?;
+        let filter = TaskFilter {
+            status,
+            assignee_agent_id: Some(self.context.agent_id.clone()),
+            project_id: None,
+        };
+        let tasks = self
+            .db
+            .list_tasks(&filter)
+            .map_err(|error| error.to_string())?;
+        let tasks: Vec<Value> = tasks
+            .iter()
+            .filter(|task| status.is_some() || !task.status.is_closed())
+            .map(summary)
+            .collect();
+        Ok(Value::from(tasks).to_string())
+    }
+
+    fn task_comment(&self, args: TaskComment) -> ToolOutcome {
+        self.task_in_scope(&args.task_id)?;
+        let engine = &self.state.engine;
+        engine
+            .add_comment_for_tool(
+                &self.context.company_id,
+                &self.actor(),
+                &args.task_id,
+                &args.body,
+                &self.context.run_id,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok("Comment added.".into())
+    }
+
+    fn task_set_status(&self, args: TaskSetStatus) -> ToolOutcome {
+        let status = parse_status(&args.status)?;
+        let task = self.task_in_scope(&args.task_id)?;
+        if status == TaskStatus::Done {
+            let blockers = self
+                .db
+                .blockers_of(&task.id)
+                .map_err(|error| error.to_string())?;
+            let open: Vec<String> = blockers
+                .iter()
+                .filter(|blocker| !blocker.status.is_closed())
+                .map(|blocker| format!("#{} {}", blocker.number, blocker.title))
+                .collect();
+            if !open.is_empty() {
+                return Err(format!(
+                    "task #{} cannot be done while it has open blockers: {}",
+                    task.number,
+                    open.join(", ")
+                ));
+            }
+        }
+        let patch = TaskPatch {
+            status: Some(status),
+            ..TaskPatch::default()
+        };
+        let engine = &self.state.engine;
+        engine
+            .update_task_for_tool(
+                &self.context.company_id,
+                &self.actor(),
+                &task.id,
+                patch,
+                &self.context.run_id,
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(format!(
+            "Task #{} is now {}.",
+            task.number,
+            enum_str(&status)
+        ))
+    }
+
+    fn task_create(&self, args: TaskCreate) -> ToolOutcome {
+        let me = &self.context.agent_id;
+        let assignee = args.assignee_agent_id.unwrap_or_else(|| me.clone());
+        if assignee != *me {
+            let reports_to_me = self
+                .db
+                .get_agent(&assignee)
+                .map(|agent| agent.reports_to.as_ref() == Some(me))
+                .map_err(|error| error.to_string())?;
+            if !reports_to_me {
+                return Err(
+                    "you can only assign tasks to yourself or to your direct reports".into(),
+                );
+            }
+        }
+        if let Some(parent) = &args.parent_task_id {
+            self.task_in_scope(parent)?;
+        }
+        let priority = match args.priority.as_deref() {
+            Some(name) => parse_enum(name).ok_or(format!("unknown priority `{name}`"))?,
+            None => TaskPriority::Medium,
+        };
+        let new = NewTask {
+            title: args.title.trim().to_owned(),
+            description: args.description.unwrap_or_default(),
+            status: TaskStatus::Todo,
+            kind: TaskKind::Work,
+            priority,
+            project_id: None,
+            assignee_agent_id: Some(assignee),
+            parent_task_id: args.parent_task_id,
+            created_by: self.actor(),
+            blocked_by: Vec::new(),
+        };
+        let engine = &self.state.engine;
+        let task = engine
+            .create_task_for_tool(&self.context.company_id, new, &self.context.run_id)
+            .map_err(|error| error.to_string())?;
+        Ok(summary(&task).to_string())
+    }
+
+    fn memory(&self) -> Result<Arc<MemoryRepo>, String> {
+        let repo_path = self
+            .state
+            .store
+            .company_dir(&self.context.company_id)
+            .join("memory");
+        self.state
+            .engine
+            .memory(&self.context.company_id)
+            .map_err(|error| match error {
+                EngineError::Memory(error) => {
+                    crate::rpc::map_memory_error(error, Some(&repo_path)).message
+                }
+                other => {
+                    tracing::error!(%other, repo = %repo_path.display(), "memory open failed");
+                    "company memory is unavailable right now".into()
+                }
+            })
+    }
+
+    fn memory_search(&self, args: MemorySearch) -> ToolOutcome {
+        let limit = args.limit.unwrap_or(20).clamp(1, 100) as usize;
+        let repo = self.memory()?;
+        let hits: Vec<_> = repo
+            .search(&args.query, limit)
+            .map_err(|error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message)?
+            .into_iter()
+            .map(to_core_search_hit)
+            .collect();
+        Ok(json!({"hits": hits}).to_string())
+    }
+
+    fn memory_list(&self, args: MemoryList) -> ToolOutcome {
+        let repo = self.memory()?;
+        let pages: Vec<_> = repo
+            .list(args.folder.as_deref())
+            .map_err(|error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message)?
+            .into_iter()
+            .map(to_core_page_info)
+            .collect();
+        Ok(json!({"pages": pages}).to_string())
+    }
+
+    fn memory_read(&self, args: MemoryRead) -> ToolOutcome {
+        let repo = self.memory()?;
+        let page = to_core_page(repo.read(&args.path).map_err(|error| {
+            crate::rpc::map_memory_error(error, Some(repo.repo_path())).message
+        })?);
+        Ok(json!({"page": page}).to_string())
+    }
+
+    fn memory_write(&self, args: MemoryWrite) -> ToolOutcome {
+        let path = zerohead_memory::validate_path(&args.path)
+            .map_err(|error| crate::rpc::map_memory_error(error, None).message)?;
+        if is_handoffs_path(&path) {
+            return Err(
+                "agents cannot write under handoffs/; zerohead writes handoffs automatically"
+                    .into(),
+            );
+        }
+        if is_decision_page_path(&path) {
+            return Err(
+                "agents cannot write decisions/approval-* pages; zerohead writes the owner's \
+                 decisions itself"
+                    .into(),
+            );
+        }
+        let message = args.message.trim();
+        if message.is_empty() {
+            return Err("message must not be empty".into());
+        }
+        let agent = self
+            .db
+            .get_agent(&self.context.agent_id)
+            .map_err(|error| error.to_string())?;
+        let author = author_for_agent(&agent);
+        let repo = self.memory()?;
+        match agent.trust {
+            AgentTrust::Trusted => {
+                let change =
+                    to_core_change(repo.write(&path, &args.content, &author, message).map_err(
+                        |error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message,
+                    )?);
+                if change.changed {
+                    self.state.engine.publish(
+                        &self.context.company_id,
+                        Event::MemoryChanged {
+                            change: change.clone(),
+                        },
+                    );
+                }
+                Ok(json!({"status": "committed", "change": change}).to_string())
+            }
+            AgentTrust::Low => {
+                let proposal = to_core_proposal(
+                    repo.propose(&path, &args.content, &author, message)
+                        .map_err(|error| {
+                            crate::rpc::map_memory_error(error, Some(repo.repo_path())).message
+                        })?,
+                );
+                self.state.engine.publish(
+                    &self.context.company_id,
+                    Event::MemoryProposalCreated {
+                        proposal: proposal.clone(),
+                    },
+                );
+                Ok(json!({
+                    "status": "pending_approval",
+                    "message": "Proposed memory change saved and is waiting for the owner's approval.",
+                    "proposal_id": proposal.id,
+                    "path": proposal.path,
+                })
+                .to_string())
+            }
+        }
+    }
+}
+
+/// Checks whether a validated memory path targets the engine-owned `handoffs/` folder,
+/// comparing the top-level folder name without regard to case.
+fn is_handoffs_path(validated_path: &str) -> bool {
+    validated_path
+        .split('/')
+        .next()
+        .is_some_and(|folder| folder.eq_ignore_ascii_case("handoffs"))
+}
+
+/// Whether a validated memory path is a page only the server writes: anything named
+/// `approval-...` directly under `decisions/`, in any letter case.
+fn is_decision_page_path(validated_path: &str) -> bool {
+    let mut parts = validated_path.split('/');
+    let in_decisions = parts
+        .next()
+        .is_some_and(|folder| folder.eq_ignore_ascii_case("decisions"));
+    in_decisions
+        && parts
+            .next()
+            .is_some_and(|name| name.to_ascii_lowercase().starts_with("approval-"))
+}
+
+fn parse_status(name: &str) -> Result<TaskStatus, String> {
+    parse_enum(name).ok_or(format!("unknown status `{name}`"))
+}
+
+/// The few fields of a task an agent needs in a list.
+fn summary(task: &Task) -> Value {
+    json!({
+        "id": task.id,
+        "number": task.number,
+        "title": task.title,
+        "status": task.status,
+        "priority": task.priority,
+        "assignee_agent_id": task.assignee_agent_id,
+        "blocked_by": task.blocked_by,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initialize_answers_with_a_revision_it_speaks() {
+        let asked = initialize(&json!({"protocolVersion": "2025-03-26"}));
+        assert_eq!(asked["protocolVersion"], "2025-03-26");
+        let unknown = initialize(&json!({"protocolVersion": "2099-01-01"}));
+        assert_eq!(unknown["protocolVersion"], PROTOCOL_VERSIONS[0]);
+        assert_eq!(initialize(&json!({}))["serverInfo"]["name"], "zerohead");
+    }
+
+    #[test]
+    fn none_of_zeroheads_own_tools_is_in_the_connectors_name_space() {
+        for tool in &TOOLS {
+            assert!(
+                !zerohead_connectors::is_connector_tool(tool.name),
+                "{} would collide with a connector's tool",
+                tool.name
+            );
+        }
+    }
+
+    #[test]
+    fn every_tool_has_a_valid_schema() {
+        let tools = tool_list();
+        let names: Vec<_> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "task_get",
+                "task_list_mine",
+                "task_comment",
+                "task_set_status",
+                "task_create",
+                "memory_search",
+                "memory_list",
+                "memory_read",
+                "memory_write",
+                "approval_request",
+                "approval_run",
+            ]
+        );
+        for tool in &tools {
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object");
+            let properties = schema["properties"]
+                .as_object()
+                .expect("properties parse as JSON");
+            for required in schema["required"].as_array().unwrap() {
+                assert!(
+                    properties.contains_key(required.as_str().unwrap()),
+                    "{tool}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn decision_pages_are_the_servers_whatever_the_letter_case() {
+        assert!(is_decision_page_path("decisions/approval-abc.md"));
+        assert!(is_decision_page_path("Decisions/Approval-abc.md"));
+        assert!(is_decision_page_path("DECISIONS/APPROVAL-abc-2.md"));
+        assert!(is_decision_page_path("decisions/approval-abc/notes.md"));
+        assert!(!is_decision_page_path("decisions/approvals.md"));
+        assert!(!is_decision_page_path("decisions/my-approval-1.md"));
+        assert!(!is_decision_page_path("knowledge/approval-1.md"));
+        assert!(!is_decision_page_path("decisions/sub/approval-1.md"));
+    }
+
+    #[test]
+    fn handoffs_guard_checks_folder_case_insensitively() {
+        assert!(is_handoffs_path("handoffs/task-1.md"));
+        assert!(is_handoffs_path("Handoffs/task-1.md"));
+        assert!(is_handoffs_path("HANDOFFS/sub/task-1.md"));
+        assert!(!is_handoffs_path("decisions/handoffs.md"));
+        assert!(!is_handoffs_path("knowledge/handoffs/note.md"));
+    }
+}

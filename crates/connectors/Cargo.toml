@@ -1,0 +1,38 @@
+[package]
+name = "zerohead-connectors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Outside MCP servers re-exposed to a company's agents under zerohead's rules"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.23"
+chacha20poly1305 = "0.11"
+futures-util.workspace = true
+http = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rmcp = { version = "3.12", default-features = false, features = [
+    "client",
+    "transport-streamable-http-client-reqwest",
+    "reqwest-tls-no-provider",
+] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+zeroize = "1"
+
+[dev-dependencies]
+axum.workspace = true
+log = "0.4"
+tracing-subscriber.workspace = true

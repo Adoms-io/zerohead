@@ -1,0 +1,430 @@
+//! The zerohead server: the client protocol over a WebSocket at `/ws`, pairing and health over
+//! plain HTTP, the agent tool endpoint at `/mcp`, and the web app at everything else.
+
+mod connect;
+mod connectors;
+mod governance;
+mod http;
+mod mcp;
+mod push;
+mod rpc;
+mod ws;
+
+pub use connect::STATUS_SETTING as CONNECT_STATUS_SETTING;
+pub use connect::stored as connect_link;
+pub use push::{PushMessage, PushTransport};
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::Request;
+use axum::http::header::HOST;
+use axum::http::uri::Authority;
+use axum::middleware::{self, Next};
+use axum::routing::{any, get, post};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+use zerohead_core::DeviceId;
+use zerohead_core::RpcError;
+use zerohead_engine::{Engine, EngineConfig, EngineError};
+use zerohead_store::{Store, StoreError};
+
+/// How long a pairing code works.
+pub const PAIRING_CODE_LIFETIME: Duration = Duration::from_secs(10 * 60);
+
+pub struct Config {
+    /// The data directory.
+    pub home: PathBuf,
+    pub bind: IpAddr,
+    /// 0 picks a free port.
+    pub port: u16,
+    /// The built web app. A placeholder page is served when the folder does not exist.
+    pub web_dir: PathBuf,
+    /// Additional host names accepted by the HTTP and WebSocket endpoints.
+    pub allowed_hosts: Vec<String>,
+    /// Scheduler settings. `mcp_url` is filled in by the server.
+    pub engine: EngineConfig,
+    /// Where push messages go. `None` uses the built-in HTTPS sender, which runs only when a
+    /// subscription exists.
+    pub push: Option<Arc<dyn PushTransport>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ServerError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Engine(#[from] EngineError),
+    #[error("the client for outside servers could not be set up: {0}")]
+    Connectors(String),
+    #[error("could not listen on {address}: {source}")]
+    Bind {
+        address: SocketAddr,
+        source: std::io::Error,
+    },
+}
+
+/// What every request handler can reach.
+#[derive(Clone)]
+pub(crate) struct AppState {
+    pub store: Arc<Store>,
+    pub engine: Engine,
+    /// Devices that were just revoked, so their open connections close.
+    pub revoked: broadcast::Sender<DeviceId>,
+    pub shutdown: CancellationToken,
+    pub allowed_hosts: Arc<std::collections::HashSet<String>>,
+    pub port: u16,
+    pub unauthenticated_sockets: Arc<AtomicUsize>,
+    pub pairing_failures: Arc<Mutex<PairingFailures>>,
+    pub push: Arc<dyn PushTransport>,
+    /// Outside servers (connectors) and the key that seals their credentials.
+    pub connectors: Arc<connectors::ConnectorRuntime>,
+    /// Last usage-limit push per adapter, so one transition notifies once.
+    pub usage_notices: Arc<StdMutex<HashMap<String, String>>>,
+    /// When each agent's last run-failure push went out, and how many failures it swallowed.
+    pub run_failures: Arc<StdMutex<push::FailureLimiter>>,
+    /// zerohead Connect: the link, its sessions and its devices.
+    pub connect: Arc<connect::Connect>,
+}
+
+pub(crate) struct PairingFailures {
+    attempts: std::collections::VecDeque<std::time::Instant>,
+    blocked_until: Option<std::time::Instant>,
+}
+
+impl PairingFailures {
+    fn new() -> Self {
+        Self {
+            attempts: std::collections::VecDeque::new(),
+            blocked_until: None,
+        }
+    }
+
+    /// Records a failed redemption; `true` means the caller must return 429.
+    pub(crate) fn failed(&mut self, now: std::time::Instant) -> bool {
+        self.attempts
+            .retain(|attempt| now.duration_since(*attempt) < Duration::from_secs(60));
+        if self.blocked_until.is_some_and(|until| now < until) {
+            return true;
+        }
+        self.blocked_until = None;
+        if self.attempts.len() >= 10 {
+            self.blocked_until = Some(now + Duration::from_secs(60));
+            return true;
+        }
+        self.attempts.push_back(now);
+        false
+    }
+
+    pub(crate) fn succeeded(&mut self) {
+        self.attempts.clear();
+        self.blocked_until = None;
+    }
+}
+
+/// A running server.
+pub struct Server {
+    address: SocketAddr,
+    state: AppState,
+    serving: JoinHandle<()>,
+    connect: JoinHandle<()>,
+}
+
+impl Server {
+    /// Opens the data directory, recovers from an unclean stop, starts the scheduler and starts
+    /// listening.
+    pub async fn start(config: Config) -> Result<Self, ServerError> {
+        Self::start_with_limits(config, zerohead_connectors::Limits::default()).await
+    }
+
+    /// Like [`Server::start`], with the time and size limits for calls to outside servers.
+    /// Tests shorten them.
+    pub async fn start_with_limits(
+        config: Config,
+        connector_limits: zerohead_connectors::Limits,
+    ) -> Result<Self, ServerError> {
+        let connectors = Arc::new(
+            connectors::ConnectorRuntime::new(&config.home, connector_limits)
+                .map_err(ServerError::Connectors)?,
+        );
+        let store = Arc::new(Store::open(&config.home)?);
+        let requested = SocketAddr::new(config.bind, config.port);
+        let bind_error = |source| ServerError::Bind {
+            address: requested,
+            source,
+        };
+        let listener = TcpListener::bind(requested).await.map_err(bind_error)?;
+        let address = listener.local_addr().map_err(bind_error)?;
+
+        let engine_config = EngineConfig {
+            mcp_url: Some(format!("http://{}/mcp", local_address(address))),
+            ..config.engine
+        };
+        let engine = Engine::new(store.clone(), engine_config);
+        engine.recover()?;
+        let events = engine.subscribe();
+        engine.start();
+        let push = config
+            .push
+            .clone()
+            .unwrap_or_else(|| Arc::new(push::UreqPush) as Arc<dyn PushTransport>);
+
+        let connect_store = store.clone();
+        let state = AppState {
+            store,
+            engine,
+            revoked: broadcast::channel(16).0,
+            shutdown: CancellationToken::new(),
+            push,
+            connectors,
+            usage_notices: Arc::new(StdMutex::new(HashMap::new())),
+            run_failures: Arc::new(StdMutex::new(push::FailureLimiter::default())),
+            allowed_hosts: Arc::new(
+                config
+                    .allowed_hosts
+                    .iter()
+                    .map(|host| host.trim().trim_matches(['[', ']']).to_ascii_lowercase())
+                    .filter(|host| !host.is_empty())
+                    .collect(),
+            ),
+            port: address.port(),
+            unauthenticated_sockets: Arc::new(AtomicUsize::new(0)),
+            pairing_failures: Arc::new(Mutex::new(PairingFailures::new())),
+            connect: Arc::new(connect::Connect::new(config.home.clone(), connect_store)),
+        };
+        let push_state = state.clone();
+        tokio::spawn(async move { push::listen(push_state, events).await });
+        let connect = tokio::spawn(connect::supervise(state.clone()));
+        let app = router(state.clone(), &config.web_dir);
+        let stop = state.shutdown.clone();
+        let serving = tokio::spawn(async move {
+            let serve = axum::serve(listener, app).with_graceful_shutdown(stop.cancelled_owned());
+            if let Err(error) = serve.await {
+                tracing::error!(%error, "the server stopped");
+            }
+        });
+        Ok(Self {
+            address,
+            state,
+            serving,
+            connect,
+        })
+    }
+
+    /// The address the server listens on.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// The address a program on this machine reaches the server at.
+    pub fn local_address(&self) -> SocketAddr {
+        local_address(self.address)
+    }
+
+    pub fn store(&self) -> &Arc<Store> {
+        &self.state.store
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.state.engine
+    }
+
+    /// Sends `count` `connect.changed` events at once, more than a connection can hold, to test
+    /// that falling behind them does not close it.
+    #[doc(hidden)]
+    pub fn flood_connect_status_for_tests(&self, count: usize) {
+        self.state.connect.flood_status_for_tests(count);
+    }
+
+    /// How often the server has read the Connect refusals (for tests: none while not linked).
+    #[doc(hidden)]
+    pub fn connect_refusal_reads(&self) -> usize {
+        self.state
+            .connect
+            .refusal_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Stops listening, closes client connections, cancels every run and waits for all of it.
+    pub async fn shutdown(self) {
+        self.state.shutdown.cancel();
+        let _ = self.serving.await;
+        // Closes the relay connection and every Connect session.
+        let _ = self.connect.await;
+        self.state.engine.shutdown().await;
+    }
+}
+
+/// This server's version and levels, as `auth.login` and `connect.status` report them. The
+/// levels are `zerohead_core::API_LEVEL` and `MIN_APP_LEVEL`; their comments say when each goes up.
+pub(crate) fn server_info() -> zerohead_core::ServerInfo {
+    zerohead_core::ServerInfo::current(env!("CARGO_PKG_VERSION"))
+}
+
+/// A server bound to every interface is reached through loopback.
+fn local_address(address: SocketAddr) -> SocketAddr {
+    let ip = match address.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ip => ip,
+    };
+    SocketAddr::new(ip, address.port())
+}
+
+fn router(state: AppState, web_dir: &std::path::Path) -> Router {
+    let api = Router::new()
+        .route("/api/health", get(http::health))
+        .route("/api/pair", post(http::pair))
+        .route("/api/{*rest}", any(http::not_found))
+        .route("/ws", get(ws::upgrade))
+        .route("/mcp", post(mcp::handle))
+        .with_state(state.clone());
+    http::with_web_app(api, web_dir).layer(middleware::from_fn_with_state(state, check_host_origin))
+}
+
+async fn check_host_origin(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: Request,
+    next: Next,
+) -> axum::response::Response {
+    let host_count = request.headers().get_all(HOST).iter().count();
+    if host_count > 1 {
+        return http::error(RpcError::invalid(
+            "a request must have exactly one Host header",
+        ));
+    }
+    let host_ok = request
+        .headers()
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|host| authority_allowed(host, state.port, &state.allowed_hosts, true));
+    let origin_ok = request
+        .headers()
+        .get(axum::http::header::ORIGIN)
+        .is_none_or(|origin| {
+            let Ok(origin) = origin.to_str() else {
+                return false;
+            };
+            let Some((scheme, authority)) = origin.split_once("://") else {
+                return false;
+            };
+            matches!(scheme, "http" | "https")
+                && authority_allowed(
+                    authority.trim_end_matches('/'),
+                    state.port,
+                    &state.allowed_hosts,
+                    false,
+                )
+        });
+    if !host_ok || !origin_ok {
+        return http::error(RpcError::forbidden("host or origin is not allowed"));
+    }
+    next.run(request).await
+}
+
+/// Whether `value` is an allowed `Host` or `Origin` authority.
+///
+/// A `Host` with no port is accepted only when the server listens on 80 or 443. Browsers omit
+/// the port on those two defaults and send it for every other port.
+fn authority_allowed(
+    value: &str,
+    server_port: u16,
+    allowed_hosts: &std::collections::HashSet<String>,
+    require_server_port: bool,
+) -> bool {
+    let Ok(authority) = value.parse::<Authority>() else {
+        return false;
+    };
+    if require_server_port && !host_port_matches(&authority, server_port) {
+        return false;
+    }
+    let host = authority
+        .host()
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    host == "localhost" || host == "127.0.0.1" || host == "::1" || allowed_hosts.contains(&host)
+}
+
+fn host_port_matches(authority: &Authority, server_port: u16) -> bool {
+    match authority.port_u16() {
+        Some(port) => port == server_port,
+        None => server_port == 80 || server_port == 443,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_failures_lock_out_then_clear_after_a_minute_or_success() {
+        let start = std::time::Instant::now();
+        let mut failures = PairingFailures::new();
+        for n in 0..10 {
+            assert!(!failures.failed(start + Duration::from_secs(n)));
+        }
+        assert!(failures.failed(start + Duration::from_secs(10)));
+        assert!(failures.failed(start + Duration::from_secs(20)));
+        assert!(!failures.failed(start + Duration::from_secs(70)));
+
+        failures.succeeded();
+        assert!(!failures.failed(start + Duration::from_secs(71)));
+    }
+
+    #[test]
+    fn an_omitted_host_port_is_allowed_only_on_80_and_443() {
+        let allowed = std::collections::HashSet::from(["desk.example".to_owned()]);
+        let cases = [
+            ("localhost", 80, true),
+            ("localhost", 443, true),
+            ("localhost", 4747, false),
+            ("localhost:4747", 4747, true),
+            ("localhost:80", 4747, false),
+            ("localhost:80", 80, true),
+            ("[::1]", 443, true),
+            ("[::1]", 4747, false),
+            ("[::1]:4747", 4747, true),
+            ("127.0.0.1", 80, true),
+            ("127.0.0.1:4747", 4747, true),
+            ("desk.example:4747", 4747, true),
+            ("evil.example:4747", 4747, false),
+            ("localhost.", 80, false),
+            ("127.1:80", 80, false),
+        ];
+        for (host, port, expect) in cases {
+            assert_eq!(
+                authority_allowed(host, port, &allowed, true),
+                expect,
+                "{host} on {port}"
+            );
+        }
+        assert!(
+            !authority_allowed("https://localhost", 4747, &allowed, true),
+            "a scheme is not a host"
+        );
+        assert!(authority_allowed("desk.example", 9, &allowed, false));
+    }
+
+    #[test]
+    fn a_wildcard_bind_is_reached_through_loopback() {
+        let cases = [
+            ("0.0.0.0:4747", "127.0.0.1:4747"),
+            ("[::]:4747", "[::1]:4747"),
+            ("127.0.0.1:80", "127.0.0.1:80"),
+            ("192.168.1.5:4747", "192.168.1.5:4747"),
+        ];
+        for (bound, reached) in cases {
+            let bound: SocketAddr = bound.parse().unwrap();
+            assert_eq!(local_address(bound).to_string(), reached);
+        }
+    }
+}

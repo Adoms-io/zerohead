@@ -1,0 +1,516 @@
+import type { InfiniteData, QueryClient } from "@tanstack/react-query";
+import type {
+  Agent,
+  AgentId,
+  Approval,
+  BudgetsListResult,
+  Company,
+  CompanyId,
+  Connector,
+  EventFrame,
+  MemoryChange,
+  MemoryChangesResult,
+  MemoryPageInfo,
+  MemoryProposal,
+  Project,
+  Run,
+  RunId,
+  RunLogEntry,
+  Task,
+  TaskComment,
+  TaskId,
+  TaskStatus,
+} from "./types";
+
+export interface RunsFilter {
+  agent_id?: AgentId;
+  task_id?: TaskId;
+  limit?: number;
+}
+
+export const queryKeys = {
+  health: () => ["health"] as const,
+  connectStatus: () => ["connect-status"] as const,
+  devices: () => ["devices"] as const,
+  companies: () => ["companies"] as const,
+  company: (companyId: CompanyId) => ["company", companyId] as const,
+  projects: (companyId: CompanyId) => ["projects", companyId] as const,
+  agents: (companyId: CompanyId) => ["agents", companyId] as const,
+  agent: (companyId: CompanyId, agentId: AgentId) =>
+    ["agent", companyId, agentId] as const,
+  tasksAll: (companyId: CompanyId) => ["tasks", companyId] as const,
+  tasks: (
+    companyId: CompanyId,
+    filter?: {
+      status?: TaskStatus;
+      assignee_agent_id?: AgentId;
+      project_id?: string;
+    },
+  ) => ["tasks", companyId, filter ?? {}] as const,
+  task: (companyId: CompanyId, taskId: TaskId) =>
+    ["task", companyId, taskId] as const,
+  taskComments: (companyId: CompanyId, taskId: TaskId) =>
+    ["task-comments", companyId, taskId] as const,
+  runsAll: (companyId: CompanyId) => ["runs", companyId] as const,
+  runs: (companyId: CompanyId, filter?: RunsFilter) =>
+    ["runs", companyId, filter ?? {}] as const,
+  run: (companyId: CompanyId, runId: RunId) => ["run", companyId, runId] as const,
+  runLog: (companyId: CompanyId, runId: RunId) =>
+    ["run-log", companyId, runId] as const,
+  activityAll: (companyId: CompanyId) => ["activity", companyId] as const,
+  activity: (companyId: CompanyId, limit?: number) =>
+    ["activity", companyId, limit ?? 50] as const,
+  memoryPagesAll: (companyId: CompanyId) => ["memory-pages", companyId] as const,
+  memoryPages: (companyId: CompanyId, folder?: string) =>
+    ["memory-pages", companyId, folder ?? "all"] as const,
+  memoryPageAll: (companyId: CompanyId) => ["memory-page", companyId] as const,
+  memoryPage: (companyId: CompanyId, path: string) =>
+    ["memory-page", companyId, path] as const,
+  memorySearchAll: (companyId: CompanyId) => ["memory-search", companyId] as const,
+  memorySearch: (companyId: CompanyId, query: string) =>
+    ["memory-search", companyId, query] as const,
+  memoryChangesAll: (companyId: CompanyId) => ["memory-changes", companyId] as const,
+  memoryChanges: (companyId: CompanyId, limit?: number, path?: string | null) =>
+    ["memory-changes", companyId, limit ?? 50, path ?? null] as const,
+  memoryChangeDiff: (companyId: CompanyId, changeId: string) =>
+    ["memory-change-diff", companyId, changeId] as const,
+  memoryProposals: (companyId: CompanyId) =>
+    ["memory-proposals", companyId] as const,
+  approvalsAll: (companyId: CompanyId) => ["approvals", companyId] as const,
+  /** `status` is "pending" or "all" (every status, newest first). */
+  approvals: (companyId: CompanyId, status: "pending" | "all") =>
+    ["approvals", companyId, status] as const,
+  approval: (companyId: CompanyId, approvalId: string) =>
+    ["approval", companyId, approvalId] as const,
+  budgets: (companyId: CompanyId) => ["budgets", companyId] as const,
+  budgetIncidents: (companyId: CompanyId) =>
+    ["budget-incidents", companyId] as const,
+  costsAll: (companyId: CompanyId) => ["costs", companyId] as const,
+  costs: (
+    companyId: CompanyId,
+    from: number,
+    to: number,
+    groupBy: "agent" | "day",
+  ) => ["costs", companyId, from, to, groupBy] as const,
+  usageWindows: () => ["usage-windows"] as const,
+  connectorPresets: () => ["connector-presets"] as const,
+  connectors: (companyId: CompanyId) => ["connectors", companyId] as const,
+  connectorGrantsAll: (companyId: CompanyId) =>
+    ["connector-grants", companyId] as const,
+  connectorGrants: (
+    companyId: CompanyId,
+    filter?: { connector_id?: string; agent_id?: string },
+  ) => ["connector-grants", companyId, filter ?? {}] as const,
+  connectorCallsAll: (companyId: CompanyId) =>
+    ["connector-calls", companyId] as const,
+  connectorCalls: (
+    companyId: CompanyId,
+    filter?: { connector_id?: string; agent_id?: string },
+  ) => ["connector-calls", companyId, filter ?? {}] as const,
+};
+
+/**
+ * Upserts an item into an already-loaded list cache.
+ * Returns `undefined` when `list` has not been loaded yet so live events
+ * never create partial list caches that suppress the initial fetch.
+ */
+function upsertIfLoaded<T extends { id: string }>(
+  list: T[] | undefined,
+  item: T,
+  prepend = false,
+): T[] | undefined {
+  if (!list) return undefined;
+  const idx = list.findIndex((existing) => existing.id === item.id);
+  if (idx !== -1) {
+    const next = list.slice();
+    next[idx] = item;
+    return next;
+  }
+  return prepend ? [item, ...list] : [...list, item];
+}
+
+export const MAX_RETAINED_RUN_LOG_ENTRIES = 2_000;
+
+export function mergeRunLogEntries(
+  existing: RunLogEntry[] | undefined,
+  incoming: RunLogEntry[],
+): RunLogEntry[] {
+  const bySeq = new Map<number, RunLogEntry>();
+  if (existing && existing.length > 0) {
+    for (const entry of existing) {
+      bySeq.set(entry.seq, entry);
+    }
+  }
+  for (const entry of incoming) {
+    bySeq.set(entry.seq, entry);
+  }
+  const sorted = Array.from(bySeq.values()).sort((a, b) => a.seq - b.seq);
+  return sorted.length > MAX_RETAINED_RUN_LOG_ENTRIES
+    ? sorted.slice(-MAX_RETAINED_RUN_LOG_ENTRIES)
+    : sorted;
+}
+
+export function invalidateCompanyQueries(
+  queryClient: QueryClient,
+  companyId: CompanyId,
+): Promise<void> {
+  return queryClient.invalidateQueries({
+    predicate: (query) => query.queryKey[1] === companyId,
+  });
+}
+
+function updateLoadedRunLists(
+  queryClient: QueryClient,
+  companyId: CompanyId,
+  run: Run,
+): void {
+  const cached = queryClient.getQueriesData<Run[]>({
+    queryKey: queryKeys.runsAll(companyId),
+  });
+  for (const [key, prev] of cached) {
+    if (!prev) continue;
+    const filter = (key[2] as RunsFilter | undefined) ?? {};
+    if (filter.agent_id && filter.agent_id !== run.agent_id) continue;
+    if (filter.task_id && filter.task_id !== run.task_id) continue;
+    const updated = upsertIfLoaded(prev, run, true);
+    if (!updated) continue;
+    const capped =
+      typeof filter.limit === "number" && updated.length > filter.limit
+        ? updated.slice(0, filter.limit)
+        : updated;
+    queryClient.setQueryData<Run[]>(key, capped);
+  }
+}
+
+export function applyEventToQueryCache(
+  queryClient: QueryClient,
+  frame: EventFrame,
+): void {
+  const companyId = frame.company_id;
+
+  switch (frame.event) {
+    case "company.created":
+    case "company.updated": {
+      const company: Company = frame.data.company;
+      queryClient.setQueryData<Company[]>(queryKeys.companies(), (prev) =>
+        upsertIfLoaded(prev, company),
+      );
+      queryClient.setQueryData<Company>(queryKeys.company(company.id), company);
+      return;
+    }
+
+    case "project.created":
+    case "project.updated": {
+      const project: Project = frame.data.project;
+      queryClient.setQueryData<Project[]>(queryKeys.projects(companyId), (prev) =>
+        upsertIfLoaded(prev, project),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "agent.created":
+    case "agent.updated": {
+      const agent: Agent = frame.data.agent;
+      queryClient.setQueryData<Agent[]>(queryKeys.agents(companyId), (prev) =>
+        upsertIfLoaded(prev, agent),
+      );
+      queryClient.setQueryData<Agent>(queryKeys.agent(companyId, agent.id), agent);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "task.created":
+    case "task.updated": {
+      const task: Task = frame.data.task;
+      queryClient.setQueryData<Task>(queryKeys.task(companyId, task.id), task);
+      // Update loaded unfiltered task list immediately and invalidate all task lists
+      queryClient.setQueryData<Task[]>(queryKeys.tasks(companyId, {}), (prev) =>
+        upsertIfLoaded(prev, task),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.tasksAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "comment.created": {
+      const comment: TaskComment = frame.data.comment;
+      queryClient.setQueryData<TaskComment[]>(
+        queryKeys.taskComments(companyId, comment.task_id),
+        (prev) => upsertIfLoaded(prev, comment),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "run.started":
+    case "run.finished": {
+      const run: Run = frame.data.run;
+      queryClient.setQueryData<Run>(queryKeys.run(companyId, run.id), run);
+      updateLoadedRunLists(queryClient, companyId, run);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.runsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.costsAll(companyId) });
+      return;
+    }
+
+    case "run.event": {
+      const { run_id, entry } = frame.data;
+      queryClient.setQueryData<RunLogEntry[]>(
+        queryKeys.runLog(companyId, run_id),
+        (prev) => (prev ? mergeRunLogEntries(prev, [entry]) : prev),
+      );
+      if (entry.event.type === "usage_window") {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.usageWindows() });
+      }
+      if (entry.event.type === "usage") {
+        const usage = entry.event;
+        void queryClient.invalidateQueries({ queryKey: queryKeys.costsAll(companyId) });
+        queryClient.setQueryData<Run>(queryKeys.run(companyId, run_id), (prev) =>
+          prev
+            ? {
+                ...prev,
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cost_e7: usage.cost_e7 ?? prev.cost_e7,
+              }
+            : prev,
+        );
+      }
+      if (entry.event.type === "tool_result") {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      }
+      return;
+    }
+
+    case "memory.changed": {
+      const change: MemoryChange = frame.data.change;
+      const cachedFeeds = queryClient.getQueriesData<
+        InfiniteData<MemoryChangesResult, string | undefined>
+      >({
+        queryKey: queryKeys.memoryChangesAll(companyId),
+      });
+      let hadLoadedFeed = false;
+      for (const [key, prev] of cachedFeeds) {
+        if (!prev || prev.pages.length === 0) continue;
+        hadLoadedFeed = true;
+        const filterPath = key[3] as string | null | undefined;
+        if (filterPath && !change.paths.some((p) => p.path === filterPath)) {
+          continue;
+        }
+        const alreadyPresent = prev.pages.some((page) =>
+          page.changes.some((existing) => existing.id === change.id),
+        );
+        if (!alreadyPresent) {
+          const firstPage = prev.pages[0]!;
+          const nextPages = [
+            { ...firstPage, changes: [change, ...firstPage.changes] },
+            ...prev.pages.slice(1),
+          ];
+          queryClient.setQueryData(key, { ...prev, pages: nextPages });
+        }
+      }
+      if (!hadLoadedFeed) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.memoryChangesAll(companyId),
+        });
+      }
+
+      const deletedPaths = new Set(
+        change.paths.filter((p) => p.action === "deleted").map((p) => p.path),
+      );
+      if (deletedPaths.size > 0) {
+        const cachedLists = queryClient.getQueriesData<MemoryPageInfo[]>({
+          queryKey: queryKeys.memoryPagesAll(companyId),
+        });
+        for (const [key, prev] of cachedLists) {
+          if (!prev) continue;
+          queryClient.setQueryData<MemoryPageInfo[]>(
+            key,
+            prev.filter((page) => !deletedPaths.has(page.path)),
+          );
+        }
+      }
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPagesAll(companyId),
+      });
+
+      for (const touched of change.paths) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.memoryPage(companyId, touched.path),
+        });
+      }
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memorySearchAll(companyId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryProposals(companyId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.activityAll(companyId),
+      });
+      return;
+    }
+
+    case "memory.proposal_created": {
+      const proposal: MemoryProposal = frame.data.proposal;
+      const key = queryKeys.memoryProposals(companyId);
+      const existing = queryClient.getQueryData<MemoryProposal[]>(key);
+      if (existing) {
+        queryClient.setQueryData<MemoryProposal[]>(key, (prev) =>
+          upsertIfLoaded(prev, proposal, false),
+        );
+      } else {
+        void queryClient.invalidateQueries({ queryKey: key });
+      }
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.activityAll(companyId),
+      });
+      return;
+    }
+
+    case "memory.proposal_resolved": {
+      const { proposal_id } = frame.data;
+      const key = queryKeys.memoryProposals(companyId);
+      const existing = queryClient.getQueryData<MemoryProposal[]>(key);
+      if (existing) {
+        queryClient.setQueryData<MemoryProposal[]>(key, (prev) =>
+          prev ? prev.filter((p) => p.id !== proposal_id) : prev,
+        );
+      } else {
+        void queryClient.invalidateQueries({ queryKey: key });
+      }
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.activityAll(companyId),
+      });
+      return;
+    }
+
+    case "approval.requested":
+    case "approval.decided": {
+      const approval: Approval = frame.data.approval;
+      applyApprovalToLists(queryClient, companyId, approval);
+      queryClient.setQueryData<Approval>(
+        queryKeys.approval(companyId, approval.id),
+        approval,
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      if (frame.event === "approval.decided") {
+        // Deciding unblocks the task, wakes the agent and writes a memory page.
+        void queryClient.invalidateQueries({ queryKey: queryKeys.tasksAll(companyId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.memoryPagesAll(companyId) });
+      }
+      return;
+    }
+
+    case "connector.created":
+    case "connector.updated": {
+      const connector: Connector = frame.data.connector;
+      queryClient.setQueryData<Connector[]>(queryKeys.connectors(companyId), (prev) =>
+        upsertIfLoaded(prev, connector),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      // A changed address or credential retires approvals.
+      void queryClient.invalidateQueries({ queryKey: queryKeys.approvalsAll(companyId) });
+      return;
+    }
+
+    case "connector.deleted": {
+      const id = frame.data.connector_id;
+      queryClient.setQueryData<Connector[]>(queryKeys.connectors(companyId), (prev) =>
+        prev ? prev.filter((connector) => connector.id !== id) : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.connectorGrantsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.approvalsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "connector.granted":
+    case "connector.revoked": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.connectorGrantsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "connector.call": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.connectorCallsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "budget.incident": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.budgets(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.budgetIncidents(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.costsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
+      return;
+    }
+
+    case "budget.fault_raised": {
+      queryClient.setQueryData<BudgetsListResult>(
+        queryKeys.budgets(companyId),
+        (prev) => (prev ? { ...prev, fault: frame.data.fault } : prev),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.budgets(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "budget.fault_cleared": {
+      queryClient.setQueryData<BudgetsListResult>(
+        queryKeys.budgets(companyId),
+        (prev) => (prev ? { budgets: prev.budgets } : prev),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.budgets(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "usage.limited":
+    case "usage.cleared": {
+      // Usage windows belong to the whole install, not to one company.
+      void queryClient.invalidateQueries({ queryKey: queryKeys.usageWindows() });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents(companyId) });
+      return;
+    }
+  }
+}
+
+/**
+ * Applies an approval to every approvals list that is already loaded: it joins the lists it
+ * belongs to (pending, or all) and leaves the ones it no longer fits. A list that is not
+ * loaded is only invalidated, so a live event never makes a partial list.
+ */
+function applyApprovalToLists(
+  queryClient: QueryClient,
+  companyId: CompanyId,
+  approval: Approval,
+): void {
+  const cached = queryClient.getQueriesData<Approval[]>({
+    queryKey: queryKeys.approvalsAll(companyId),
+  });
+  if (cached.length === 0) return;
+  for (const [key, prev] of cached) {
+    if (!prev) {
+      void queryClient.invalidateQueries({ queryKey: key, exact: true });
+      continue;
+    }
+    const wanted = key[2] === "pending" ? approval.status === "pending" : true;
+    if (!wanted) {
+      queryClient.setQueryData<Approval[]>(
+        key,
+        prev.filter((a) => a.id !== approval.id),
+      );
+      continue;
+    }
+    const next = upsertIfLoaded(prev, approval, true) ?? prev;
+    queryClient.setQueryData<Approval[]>(
+      key,
+      [...next].sort((a, b) => b.created_at - a.created_at),
+    );
+  }
+}

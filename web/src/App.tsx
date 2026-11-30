@@ -1,0 +1,440 @@
+import { lazy, Suspense, useEffect } from "react";
+import { Navigate, type RouteObject } from "react-router";
+import { useCompanies } from "./api/hooks";
+import { useApi } from "./api/provider";
+import { AppShell } from "./components/AppShell";
+import { Button, ErrorState, LoadingState } from "./components/ui";
+import { formatErrorMessage } from "./lib/errors";
+import { FirstCompanyPage } from "./pages/FirstCompanyPage";
+import { PairPage } from "./pages/PairPage";
+
+// The hosted app's own screen. In the build served by the computer this is `null`, and the code
+// is not part of the bundle.
+const HostedProblemScreen = __ZEROHEAD_HOSTED__
+  ? lazy(() => import("./hosted/ProblemScreen"))
+  : null;
+
+const TasksPage = lazy(() =>
+  import("./pages/TasksPage").then((m) => ({ default: m.TasksPage })),
+);
+const TaskDetailPage = lazy(() =>
+  import("./pages/TaskDetailPage").then((m) => ({ default: m.TaskDetailPage })),
+);
+const AgentsPage = lazy(() =>
+  import("./pages/AgentsPage").then((m) => ({ default: m.AgentsPage })),
+);
+const AgentDetailPage = lazy(() =>
+  import("./pages/AgentDetailPage").then((m) => ({ default: m.AgentDetailPage })),
+);
+const RunsPage = lazy(() =>
+  import("./pages/RunsPage").then((m) => ({ default: m.RunsPage })),
+);
+const RunDetailPage = lazy(() =>
+  import("./pages/RunDetailPage").then((m) => ({ default: m.RunDetailPage })),
+);
+const ProjectsPage = lazy(() =>
+  import("./pages/ProjectsPage").then((m) => ({ default: m.ProjectsPage })),
+);
+const ActivityPage = lazy(() =>
+  import("./pages/ActivityPage").then((m) => ({ default: m.ActivityPage })),
+);
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
+const MemoryLayout = lazy(() =>
+  import("./components/memory/MemoryLayout").then((m) => ({
+    default: m.MemoryLayout,
+  })),
+);
+const MemoryPagesPage = lazy(() =>
+  import("./pages/MemoryPagesPage").then((m) => ({ default: m.MemoryPagesPage })),
+);
+const MemoryNewPage = lazy(() =>
+  import("./pages/MemoryNewPage").then((m) => ({ default: m.MemoryNewPage })),
+);
+const MemoryPageViewPage = lazy(() =>
+  import("./pages/MemoryPageViewPage").then((m) => ({
+    default: m.MemoryPageViewPage,
+  })),
+);
+const MemorySearchPage = lazy(() =>
+  import("./pages/MemorySearchPage").then((m) => ({ default: m.MemorySearchPage })),
+);
+const MemoryChangesPage = lazy(() =>
+  import("./pages/MemoryChangesPage").then((m) => ({
+    default: m.MemoryChangesPage,
+  })),
+);
+const MemoryProposalsPage = lazy(() =>
+  import("./pages/MemoryProposalsPage").then((m) => ({
+    default: m.MemoryProposalsPage,
+  })),
+);
+
+const ApprovalsPage = lazy(() =>
+  import("./pages/ApprovalsPage").then((m) => ({ default: m.ApprovalsPage })),
+);
+const ApprovalDetailPage = lazy(() =>
+  import("./pages/ApprovalDetailPage").then((m) => ({
+    default: m.ApprovalDetailPage,
+  })),
+);
+const ConnectorsPage = lazy(() =>
+  import("./pages/ConnectorsPage").then((m) => ({ default: m.ConnectorsPage })),
+);
+const ConnectorDetailPage = lazy(() =>
+  import("./pages/ConnectorDetailPage").then((m) => ({
+    default: m.ConnectorDetailPage,
+  })),
+);
+const SpendLayout = lazy(() =>
+  import("./components/spending/SpendLayout").then((m) => ({
+    default: m.SpendLayout,
+  })),
+);
+const BudgetsPage = lazy(() =>
+  import("./pages/BudgetsPage").then((m) => ({ default: m.BudgetsPage })),
+);
+const CostsPage = lazy(() =>
+  import("./pages/CostsPage").then((m) => ({ default: m.CostsPage })),
+);
+const UsagePage = lazy(() =>
+  import("./pages/UsagePage").then((m) => ({ default: m.UsagePage })),
+);
+
+function RouteFallback() {
+  return <LoadingState label="Loading screen…" />;
+}
+
+function AuthenticatedShell() {
+  const {
+    connection,
+    activeCompanyId,
+    setActiveCompanyId,
+    reconnectNow,
+    unpairLocal,
+    hosted,
+  } = useApi();
+  const companiesQuery = useCompanies();
+  const companies = companiesQuery.data;
+
+  // Ensure an active company is selected whenever companies are available
+  useEffect(() => {
+    if (!companies || companies.length === 0) return;
+    if (!activeCompanyId || !companies.some((c) => c.id === activeCompanyId)) {
+      const first = companies[0];
+      if (first) {
+        setActiveCompanyId(first.id);
+      }
+    }
+  }, [companies, activeCompanyId, setActiveCompanyId]);
+
+  // Through Connect, until the computer answers: say what is happening, and why when it fails.
+  // A stop (refused, unlinked, ...) always gets the whole screen, with what to do about it.
+  if (
+    HostedProblemScreen &&
+    hosted &&
+    (connection.state === "blocked" || (!companies && connection.state !== "connected"))
+  ) {
+    return (
+      <Suspense fallback={<RouteFallback />}>
+        <HostedProblemScreen />
+      </Suspense>
+    );
+  }
+
+  // Only show full-screen loading on first connect before companies are loaded;
+  // subsequent reconnects keep the shell and active screen mounted.
+  if (
+    !companies &&
+    (connection.state === "connecting" || connection.state === "authenticating")
+  ) {
+    return (
+      <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] px-4">
+        <LoadingState
+          label={
+            connection.state === "authenticating"
+              ? "Signing in…"
+              : "Connecting to zerohead…"
+          }
+        />
+      </div>
+    );
+  }
+
+  if (
+    (connection.state === "reconnecting" ||
+      connection.state === "disconnected") &&
+    !companies
+  ) {
+    return (
+      <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] px-4">
+        <div className="w-full max-w-md space-y-3">
+          <ErrorState
+            title="Cannot reach the zerohead server"
+            message={
+              connection.state === "reconnecting"
+                ? `Reconnecting (attempt ${connection.reconnectAttempt})… Make sure zerohead serve is running.`
+                : "The server is currently unreachable."
+            }
+            onRetry={reconnectNow}
+          />
+          <div className="flex justify-center">
+            <Button variant="ghost" size="sm" onClick={unpairLocal}>
+              Use a different pairing code
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (companiesQuery.isLoading && !companies) {
+    return (
+      <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] px-4">
+        <LoadingState label="Loading companies…" />
+      </div>
+    );
+  }
+
+  if (companiesQuery.isError && !companies) {
+    return (
+      <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] px-4">
+        <div className="w-full max-w-md">
+          <ErrorState
+            title="Could not load companies"
+            message={formatErrorMessage(
+              companiesQuery.error,
+              "Unexpected error while loading companies.",
+            )}
+            onRetry={() => void companiesQuery.refetch()}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  if (companies && companies.length === 0) {
+    return <FirstCompanyPage />;
+  }
+
+  return <AppShell companies={companies ?? []} />;
+}
+
+function AuthGate() {
+  const { paired, connection } = useApi();
+  if (!paired || connection.state === "revoked") {
+    return <PairPage />;
+  }
+  return <AuthenticatedShell />;
+}
+
+export const appRoutes: RouteObject[] = [
+  {
+    path: "/pair",
+    element: __ZEROHEAD_HOSTED__ ? <Navigate to="/" replace /> : <PairPage />,
+  },
+  {
+    path: "/",
+    element: <AuthGate />,
+    children: [
+      { index: true, element: <Navigate to="/tasks" replace /> },
+      {
+        path: "tasks",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <TasksPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "tasks/:taskId",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <TaskDetailPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "agents",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <AgentsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "agents/:agentId",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <AgentDetailPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "runs",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <RunsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "runs/:runId",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <RunDetailPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "projects",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <ProjectsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "activity",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <ActivityPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "settings",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <SettingsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "memory",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <MemoryLayout />
+          </Suspense>
+        ),
+        children: [
+          {
+            index: true,
+            element: (
+              <Suspense fallback={<RouteFallback />}>
+                <MemoryPagesPage />
+              </Suspense>
+            ),
+          },
+          {
+            path: "new",
+            element: (
+              <Suspense fallback={<RouteFallback />}>
+                <MemoryNewPage />
+              </Suspense>
+            ),
+          },
+          {
+            path: "page/*",
+            element: (
+              <Suspense fallback={<RouteFallback />}>
+                <MemoryPageViewPage />
+              </Suspense>
+            ),
+          },
+          {
+            path: "search",
+            element: (
+              <Suspense fallback={<RouteFallback />}>
+                <MemorySearchPage />
+              </Suspense>
+            ),
+          },
+          {
+            path: "changes",
+            element: (
+              <Suspense fallback={<RouteFallback />}>
+                <MemoryChangesPage />
+              </Suspense>
+            ),
+          },
+          {
+            path: "proposals",
+            element: (
+              <Suspense fallback={<RouteFallback />}>
+                <MemoryProposalsPage />
+              </Suspense>
+            ),
+          },
+        ],
+      },
+      {
+        path: "approvals",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <ApprovalsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "approvals/:approvalId",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <ApprovalDetailPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "connectors",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <ConnectorsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "connectors/:connectorId",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <ConnectorDetailPage />
+          </Suspense>
+        ),
+      },
+      {
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <SpendLayout />
+          </Suspense>
+        ),
+        children: [
+          {
+            path: "budgets",
+            element: (
+              <Suspense fallback={<RouteFallback />}>
+                <BudgetsPage />
+              </Suspense>
+            ),
+          },
+          {
+            path: "budgets/costs",
+            element: (
+              <Suspense fallback={<RouteFallback />}>
+                <CostsPage />
+              </Suspense>
+            ),
+          },
+          {
+            path: "usage",
+            element: (
+              <Suspense fallback={<RouteFallback />}>
+                <UsagePage />
+              </Suspense>
+            ),
+          },
+        ],
+      },
+      { path: "*", element: <Navigate to="/tasks" replace /> },
+    ],
+  },
+];

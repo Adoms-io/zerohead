@@ -1,0 +1,815 @@
+//! Tasks, their blockers and their comments.
+
+use std::collections::HashMap;
+
+use rusqlite::{Connection, Row, ToSql, Transaction, TransactionBehavior, params};
+use serde_json::json;
+use zerohead_core::{
+    ActivityId, Actor, AgentId, CommentId, ProjectId, RunId, Task, TaskComment, TaskId, TaskKind,
+    TaskPriority, TaskStatus, WakeReason, WakeupId, enum_str, now_ms,
+};
+
+use super::{CompanyDb, get_actor};
+use crate::db::{get_enum, get_id, get_opt_id};
+use crate::{Result, StoreError};
+
+/// What `create_task` needs.
+#[derive(Debug, Clone)]
+pub struct NewTask {
+    pub title: String,
+    pub description: String,
+    pub status: TaskStatus,
+    pub kind: TaskKind,
+    pub priority: TaskPriority,
+    pub project_id: Option<ProjectId>,
+    pub assignee_agent_id: Option<AgentId>,
+    pub parent_task_id: Option<TaskId>,
+    pub created_by: Actor,
+    pub blocked_by: Vec<TaskId>,
+}
+
+/// Changes to a task. `None` leaves a field alone; for the fields that can be cleared,
+/// `Some(None)` clears them.
+#[derive(Debug, Clone, Default)]
+pub struct TaskPatch {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub status: Option<TaskStatus>,
+    pub priority: Option<TaskPriority>,
+    pub project_id: Option<Option<ProjectId>>,
+    pub assignee_agent_id: Option<Option<AgentId>>,
+    pub parent_task_id: Option<Option<TaskId>>,
+    /// Replaces the whole list of blockers.
+    pub blocked_by: Option<Vec<TaskId>>,
+}
+
+/// Which tasks `list_tasks` returns. Empty means all of them.
+#[derive(Debug, Clone, Default)]
+pub struct TaskFilter {
+    pub status: Option<TaskStatus>,
+    pub assignee_agent_id: Option<AgentId>,
+    pub project_id: Option<ProjectId>,
+}
+
+impl CompanyDb {
+    /// Creates a task and records its activity and assignment wakeup atomically.
+    pub fn create_task_with_side_effects(&self, new: NewTask) -> Result<Task> {
+        self.create_task_bundle(new, None)
+    }
+
+    pub fn create_task_with_tool_activity(&self, new: NewTask, run_id: &RunId) -> Result<Task> {
+        self.create_task_bundle(new, Some(run_id))
+    }
+
+    fn create_task_bundle(&self, new: NewTask, tool_run: Option<&RunId>) -> Result<Task> {
+        let id = TaskId::new();
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO tasks (id, number, title, description, status, kind, priority,
+                 project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at)
+             VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
+                 ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                id.as_str(),
+                new.title,
+                new.description,
+                enum_str(&new.status),
+                enum_str(&new.kind),
+                enum_str(&new.priority),
+                new.project_id.as_ref().map(ProjectId::as_str),
+                new.assignee_agent_id.as_ref().map(AgentId::as_str),
+                new.parent_task_id.as_ref().map(TaskId::as_str),
+                new.created_by.to_string(),
+                now,
+            ],
+        )?;
+        set_blockers(&tx, &id, &new.blocked_by, now)?;
+        insert_activity(
+            &tx,
+            &new.created_by,
+            "task.created",
+            "task",
+            id.as_str(),
+            json!({"title": new.title, "assignee_agent_id": new.assignee_agent_id}),
+            now,
+        )?;
+        if let Some(run_id) = tool_run
+            && let Some(agent_id) = new.created_by.agent_id()
+        {
+            insert_activity(
+                &tx,
+                &new.created_by,
+                "tool.task_create",
+                "agent",
+                agent_id.as_str(),
+                json!({"run_id": run_id, "ok": true, "error": null}),
+                now,
+            )?;
+        }
+        if let Some(agent) = &new.assignee_agent_id
+            && new.created_by.agent_id() != Some(agent)
+        {
+            insert_wakeup(&tx, agent, Some(&id), WakeReason::Assignment, now)?;
+        }
+        let task = get_task(&tx, &id)?;
+        tx.commit()?;
+        Ok(task)
+    }
+
+    /// Creates the task with the company's next number.
+    pub fn create_task(&self, new: NewTask) -> Result<Task> {
+        let id = TaskId::new();
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO tasks (id, number, title, description, status, kind, priority,
+                 project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at)
+             VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
+                 ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                id.as_str(),
+                new.title,
+                new.description,
+                enum_str(&new.status),
+                enum_str(&new.kind),
+                enum_str(&new.priority),
+                new.project_id.as_ref().map(ProjectId::as_str),
+                new.assignee_agent_id.as_ref().map(AgentId::as_str),
+                new.parent_task_id.as_ref().map(TaskId::as_str),
+                new.created_by.to_string(),
+                now,
+            ],
+        )?;
+        set_blockers(&tx, &id, &new.blocked_by, now)?;
+        tx.commit()?;
+        get_task(&conn, &id)
+    }
+
+    pub fn get_task(&self, id: &TaskId) -> Result<Task> {
+        get_task(&self.conn(), id)
+    }
+
+    /// Tasks in number order.
+    pub fn list_tasks(&self, filter: &TaskFilter) -> Result<Vec<Task>> {
+        let status = filter.status.as_ref().map(enum_str);
+        let assignee = filter.assignee_agent_id.as_ref().map(AgentId::as_str);
+        let project = filter.project_id.as_ref().map(ProjectId::as_str);
+        select_tasks(
+            &self.conn(),
+            "WHERE (?1 IS NULL OR status = ?1)
+               AND (?2 IS NULL OR assignee_agent_id = ?2)
+               AND (?3 IS NULL OR project_id = ?3)
+             ORDER BY number",
+            params![status, assignee, project],
+        )
+    }
+
+    /// The tasks that block `id`, closed ones included.
+    pub fn blockers_of(&self, id: &TaskId) -> Result<Vec<Task>> {
+        select_tasks(
+            &self.conn(),
+            "WHERE id IN (SELECT blocked_by_task_id FROM task_blockers WHERE task_id = ?1)
+             ORDER BY number",
+            params![id.as_str()],
+        )
+    }
+
+    /// Applies the patch in one transaction and returns the task before and after.
+    /// `status_version` goes up when the status changes.
+    pub fn update_task(&self, id: &TaskId, patch: TaskPatch) -> Result<(Task, Task)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let result = update_task_inner(&tx, id, patch)?;
+        tx.commit()?;
+        Ok(result)
+    }
+
+    /// Updates a task and atomically records its activity and assignment wakeup.
+    pub fn update_task_with_side_effects(
+        &self,
+        id: &TaskId,
+        patch: TaskPatch,
+        actor: &Actor,
+    ) -> Result<(Task, Task)> {
+        self.update_task_bundle(id, patch, actor, None)
+    }
+
+    pub fn update_task_with_tool_activity(
+        &self,
+        id: &TaskId,
+        patch: TaskPatch,
+        actor: &Actor,
+        run_id: &RunId,
+    ) -> Result<(Task, Task)> {
+        self.update_task_bundle(id, patch, actor, Some(run_id))
+    }
+
+    fn update_task_bundle(
+        &self,
+        id: &TaskId,
+        patch: TaskPatch,
+        actor: &Actor,
+        tool_run: Option<&RunId>,
+    ) -> Result<(Task, Task)> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (before, after) = update_task_inner(&tx, id, patch)?;
+        let mut changes = serde_json::Map::new();
+        if before.status != after.status {
+            changes.insert(
+                "status".into(),
+                json!({"from": before.status, "to": after.status}),
+            );
+        }
+        if before.assignee_agent_id != after.assignee_agent_id {
+            changes.insert(
+                "assignee_agent_id".into(),
+                json!({"from": before.assignee_agent_id, "to": after.assignee_agent_id}),
+            );
+        }
+        let now = now_ms();
+        insert_activity(
+            &tx,
+            actor,
+            "task.updated",
+            "task",
+            id.as_str(),
+            changes.into(),
+            now,
+        )?;
+        if let Some(run_id) = tool_run {
+            insert_activity(
+                &tx,
+                actor,
+                "tool.task_set_status",
+                "task",
+                id.as_str(),
+                json!({"run_id": run_id, "ok": true, "error": null}),
+                now,
+            )?;
+        }
+        if before.assignee_agent_id != after.assignee_agent_id
+            && let Some(agent) = &after.assignee_agent_id
+            && actor.agent_id() != Some(agent)
+        {
+            insert_wakeup(&tx, agent, Some(id), WakeReason::Assignment, now)?;
+        }
+        if actor == &Actor::User
+            && before.status.is_closed()
+            && !after.status.is_closed()
+            && let Some(agent) = &after.assignee_agent_id
+        {
+            insert_wakeup(&tx, agent, Some(id), WakeReason::Reopened, now)?;
+        }
+        tx.commit()?;
+        Ok((before, after))
+    }
+
+    /// Adds a comment and atomically records its activity and eligible wakeup.
+    pub fn add_comment_with_side_effects(
+        &self,
+        task_id: &TaskId,
+        actor: &Actor,
+        body: &str,
+    ) -> Result<TaskComment> {
+        self.add_comment_bundle(task_id, actor, body, None)
+    }
+
+    pub fn add_comment_with_tool_activity(
+        &self,
+        task_id: &TaskId,
+        actor: &Actor,
+        body: &str,
+        run_id: &RunId,
+    ) -> Result<TaskComment> {
+        self.add_comment_bundle(task_id, actor, body, Some(run_id))
+    }
+
+    fn add_comment_bundle(
+        &self,
+        task_id: &TaskId,
+        actor: &Actor,
+        body: &str,
+        tool_run: Option<&RunId>,
+    ) -> Result<TaskComment> {
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let task = get_task(&tx, task_id)?;
+        let comment = TaskComment {
+            id: CommentId::new(),
+            task_id: task_id.clone(),
+            author: actor.clone(),
+            body: body.to_owned(),
+            created_at: now_ms(),
+        };
+        tx.execute(
+            "INSERT INTO task_comments (id, task_id, author, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![comment.id.as_str(), task_id.as_str(), actor.to_string(), body, comment.created_at],
+        )?;
+        insert_activity(
+            &tx,
+            actor,
+            "comment.created",
+            "task",
+            task_id.as_str(),
+            json!({"comment_id": comment.id}),
+            comment.created_at,
+        )?;
+        if let Some(run_id) = tool_run {
+            insert_activity(
+                &tx,
+                actor,
+                "tool.task_comment",
+                "task",
+                task_id.as_str(),
+                json!({"run_id": run_id, "ok": true, "error": null}),
+                comment.created_at,
+            )?;
+        }
+        if !matches!(task.status, TaskStatus::Done | TaskStatus::Cancelled)
+            && actor != &Actor::System
+            && let Some(agent) = &task.assignee_agent_id
+            && actor.agent_id() != Some(agent)
+        {
+            insert_wakeup(
+                &tx,
+                agent,
+                Some(task_id),
+                WakeReason::Comment,
+                comment.created_at,
+            )?;
+        }
+        tx.commit()?;
+        Ok(comment)
+    }
+    /// Checks the task out for a run. One atomic update that only succeeds while nobody else has
+    /// it, so `false` means another run holds the task.
+    pub fn checkout_task(&self, id: &TaskId, run_id: &RunId) -> Result<bool> {
+        Ok(checkout(&self.conn(), id, run_id)?)
+    }
+
+    /// Releases whatever the run had checked out.
+    pub fn release_checkout(&self, run_id: &RunId) -> Result<()> {
+        self.conn().execute(
+            "UPDATE tasks SET checkout_run_id = NULL, updated_at = ?2 WHERE checkout_run_id = ?1",
+            params![run_id.as_str(), now_ms()],
+        )?;
+        Ok(())
+    }
+
+    // Comments
+
+    pub fn add_comment(&self, task_id: &TaskId, author: &Actor, body: &str) -> Result<TaskComment> {
+        let comment = TaskComment {
+            id: CommentId::new(),
+            task_id: task_id.clone(),
+            author: author.clone(),
+            body: body.to_owned(),
+            created_at: now_ms(),
+        };
+        self.conn().execute(
+            "INSERT INTO task_comments (id, task_id, author, body, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                comment.id.as_str(),
+                comment.task_id.as_str(),
+                comment.author.to_string(),
+                comment.body,
+                comment.created_at,
+            ],
+        )?;
+        Ok(comment)
+    }
+
+    /// A task's comments, oldest first.
+    pub fn list_comments(&self, task_id: &TaskId) -> Result<Vec<TaskComment>> {
+        let conn = self.conn();
+        let mut statement =
+            conn.prepare("SELECT * FROM task_comments WHERE task_id = ?1 ORDER BY id")?;
+        let comments = statement.query_map([task_id.as_str()], comment_from_row)?;
+        Ok(comments.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+fn update_task_inner(tx: &Transaction<'_>, id: &TaskId, patch: TaskPatch) -> Result<(Task, Task)> {
+    let now = now_ms();
+    let before = get_task(tx, id)?;
+    let mut after = before.clone();
+    if let Some(title) = patch.title {
+        after.title = title;
+    }
+    if let Some(description) = patch.description {
+        after.description = description;
+    }
+    if let Some(status) = patch.status {
+        after.status = status;
+    }
+    if let Some(priority) = patch.priority {
+        after.priority = priority;
+    }
+    if let Some(project_id) = patch.project_id {
+        after.project_id = project_id;
+    }
+    if let Some(assignee) = patch.assignee_agent_id {
+        after.assignee_agent_id = assignee;
+    }
+    if let Some(parent) = patch.parent_task_id {
+        after.parent_task_id = parent;
+    }
+    tx.execute(
+        "UPDATE tasks SET title = ?2, description = ?3, status = ?4, priority = ?5,
+             project_id = ?6, assignee_agent_id = ?7, parent_task_id = ?8,
+             status_version = status_version + (status <> ?4), updated_at = ?9 WHERE id = ?1",
+        params![
+            id.as_str(),
+            after.title,
+            after.description,
+            enum_str(&after.status),
+            enum_str(&after.priority),
+            after.project_id.as_ref().map(ProjectId::as_str),
+            after.assignee_agent_id.as_ref().map(AgentId::as_str),
+            after.parent_task_id.as_ref().map(TaskId::as_str),
+            now,
+        ],
+    )?;
+    if let Some(blocked_by) = &patch.blocked_by {
+        set_blockers(tx, id, blocked_by, now)?;
+    }
+    let after = get_task(tx, id)?;
+    Ok((before, after))
+}
+
+fn insert_activity(
+    conn: &Connection,
+    actor: &Actor,
+    action: &str,
+    entity_type: &str,
+    entity_id: &str,
+    details: serde_json::Value,
+    now: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO activity (id, actor, action, entity_type, entity_id, details, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            ActivityId::new().as_str(),
+            actor.to_string(),
+            action,
+            entity_type,
+            entity_id,
+            details.to_string(),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_wakeup(
+    conn: &Connection,
+    agent_id: &AgentId,
+    task_id: Option<&TaskId>,
+    reason: WakeReason,
+    now: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO wakeups (id, agent_id, task_id, reason, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5) ON CONFLICT DO NOTHING",
+        params![
+            WakeupId::new().as_str(),
+            agent_id.as_str(),
+            task_id.map(TaskId::as_str),
+            enum_str(&reason),
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn checkout(conn: &Connection, id: &TaskId, run_id: &RunId) -> rusqlite::Result<bool> {
+    let updated = conn.execute(
+        "UPDATE tasks SET checkout_run_id = ?2, updated_at = ?3
+         WHERE id = ?1 AND checkout_run_id IS NULL",
+        params![id.as_str(), run_id.as_str(), now_ms()],
+    )?;
+    Ok(updated == 1)
+}
+
+fn get_task(conn: &Connection, id: &TaskId) -> Result<Task> {
+    select_tasks(conn, "WHERE id = ?1", params![id.as_str()])?
+        .pop()
+        .ok_or_else(|| StoreError::NotFound(format!("task {id}")))
+}
+
+/// Runs `SELECT * FROM tasks <tail>` and fills in each task's blockers.
+fn select_tasks(conn: &Connection, tail: &str, params: &[&dyn ToSql]) -> Result<Vec<Task>> {
+    let mut statement = conn.prepare(&format!("SELECT * FROM tasks {tail}"))?;
+    let mut tasks = statement
+        .query_map(params, task_from_row)?
+        .collect::<rusqlite::Result<Vec<Task>>>()?;
+
+    // ponytail: reads every blocker row of the company; filter by task when companies get big.
+    let mut statement =
+        conn.prepare("SELECT task_id, blocked_by_task_id FROM task_blockers ORDER BY rowid")?;
+    let mut blockers: HashMap<TaskId, Vec<TaskId>> = HashMap::new();
+    let rows = statement.query_map([], |row| {
+        Ok((get_id(row, "task_id")?, get_id(row, "blocked_by_task_id")?))
+    })?;
+    for row in rows {
+        let (task_id, blocked_by) = row?;
+        blockers.entry(task_id).or_default().push(blocked_by);
+    }
+    for task in &mut tasks {
+        task.blocked_by = blockers.remove(&task.id).unwrap_or_default();
+    }
+    Ok(tasks)
+}
+
+fn set_blockers(
+    conn: &Connection,
+    id: &TaskId,
+    blocked_by: &[TaskId],
+    now: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM task_blockers WHERE task_id = ?1",
+        [id.as_str()],
+    )?;
+    for blocker in blocked_by {
+        conn.execute(
+            "INSERT INTO task_blockers (task_id, blocked_by_task_id, created_at)
+             VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING",
+            params![id.as_str(), blocker.as_str(), now],
+        )?;
+    }
+    Ok(())
+}
+
+fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
+    Ok(Task {
+        id: get_id(row, "id")?,
+        number: row.get("number")?,
+        title: row.get("title")?,
+        description: row.get("description")?,
+        status: get_enum(row, "status")?,
+        kind: get_enum(row, "kind")?,
+        priority: get_enum(row, "priority")?,
+        project_id: get_opt_id(row, "project_id")?,
+        assignee_agent_id: get_opt_id(row, "assignee_agent_id")?,
+        parent_task_id: get_opt_id(row, "parent_task_id")?,
+        created_by: get_actor(row, "created_by")?,
+        checkout_run_id: get_opt_id(row, "checkout_run_id")?,
+        status_version: row.get("status_version")?,
+        blocked_by: Vec::new(),
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn comment_from_row(row: &Row<'_>) -> rusqlite::Result<TaskComment> {
+    Ok(TaskComment {
+        id: get_id(row, "id")?,
+        task_id: get_id(row, "task_id")?,
+        author: get_actor(row, "author")?,
+        body: row.get("body")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::company::tests::{company_db, new_agent};
+
+    pub(crate) fn new_task(title: &str, assignee: Option<&AgentId>) -> NewTask {
+        NewTask {
+            title: title.to_owned(),
+            description: String::new(),
+            status: TaskStatus::Todo,
+            kind: TaskKind::Work,
+            priority: TaskPriority::Medium,
+            project_id: None,
+            assignee_agent_id: assignee.cloned(),
+            parent_task_id: None,
+            created_by: Actor::User,
+            blocked_by: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn tasks_are_numbered_from_one() {
+        let (_dir, db) = company_db();
+        let numbers: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|title| db.create_task(new_task(title, None)).unwrap().number)
+            .collect();
+        assert_eq!(numbers, [1, 2, 3]);
+    }
+
+    #[test]
+    fn list_tasks_filters_by_status_assignee_and_project() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let project = db.create_project("P", "p").unwrap();
+        db.create_task(new_task("mine", Some(&agent.id))).unwrap();
+        let mut in_project = new_task("in project", None);
+        in_project.project_id = Some(project.id.clone());
+        in_project.status = TaskStatus::Backlog;
+        db.create_task(in_project).unwrap();
+
+        let titles = |filter: TaskFilter| -> Vec<String> {
+            let tasks = db.list_tasks(&filter).unwrap();
+            tasks.into_iter().map(|task| task.title).collect()
+        };
+        assert_eq!(titles(TaskFilter::default()), ["mine", "in project"]);
+        let by_assignee = TaskFilter {
+            assignee_agent_id: Some(agent.id.clone()),
+            ..Default::default()
+        };
+        assert_eq!(titles(by_assignee), ["mine"]);
+        let by_project = TaskFilter {
+            project_id: Some(project.id.clone()),
+            ..Default::default()
+        };
+        assert_eq!(titles(by_project), ["in project"]);
+        let by_status = TaskFilter {
+            status: Some(TaskStatus::Backlog),
+            ..Default::default()
+        };
+        assert_eq!(titles(by_status), ["in project"]);
+    }
+
+    #[test]
+    fn update_task_patches_fields_and_counts_status_changes() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let task = db.create_task(new_task("t", Some(&agent.id))).unwrap();
+
+        let retitled = TaskPatch {
+            title: Some("renamed".into()),
+            ..Default::default()
+        };
+        let (before, after) = db.update_task(&task.id, retitled).unwrap();
+        assert_eq!(
+            (before.title.as_str(), after.title.as_str()),
+            ("t", "renamed")
+        );
+        assert_eq!(after.status_version, 0, "no status change, no new version");
+        assert_eq!(after.assignee_agent_id, Some(agent.id.clone()));
+
+        let done_and_unassigned = TaskPatch {
+            status: Some(TaskStatus::Done),
+            assignee_agent_id: Some(None),
+            ..Default::default()
+        };
+        let (_, after) = db.update_task(&task.id, done_and_unassigned).unwrap();
+        assert_eq!(after.status, TaskStatus::Done);
+        assert_eq!(after.status_version, 1);
+        assert_eq!(after.assignee_agent_id, None);
+
+        let missing = db.update_task(&TaskId::from("nope"), TaskPatch::default());
+        assert!(matches!(missing, Err(StoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn task_change_activity_and_wakeup_roll_back_as_one_transaction() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_activity BEFORE INSERT ON activity WHEN NEW.action LIKE 'tool.%'
+             BEGIN SELECT RAISE(FAIL, 'injected tool activity failure'); END;",
+            )
+            .unwrap();
+
+        assert!(
+            {
+                let mut new = new_task("new", Some(&agent.id));
+                new.created_by = Actor::Agent(agent.id.clone());
+                db.create_task_with_tool_activity(new, &RunId::new())
+            }
+            .is_err()
+        );
+        assert!(db.list_tasks(&TaskFilter::default()).unwrap().is_empty());
+        assert!(db.pending_wakeups().unwrap().is_empty());
+
+        db.conn()
+            .execute_batch("DROP TRIGGER fail_activity;")
+            .unwrap();
+        let task = db.create_task(new_task("existing", None)).unwrap();
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_activity BEFORE INSERT ON activity WHEN NEW.action LIKE 'tool.%'
+             BEGIN SELECT RAISE(FAIL, 'injected tool activity failure'); END;",
+            )
+            .unwrap();
+        assert!(
+            db.update_task_with_tool_activity(
+                &task.id,
+                TaskPatch {
+                    assignee_agent_id: Some(Some(agent.id.clone())),
+                    ..Default::default()
+                },
+                &Actor::User,
+                &RunId::new(),
+            )
+            .is_err()
+        );
+        assert_eq!(db.get_task(&task.id).unwrap().assignee_agent_id, None);
+        assert!(db.pending_wakeups().unwrap().is_empty());
+        assert!(
+            db.add_comment_with_tool_activity(
+                &task.id,
+                &Actor::Agent(agent.id.clone()),
+                "hello",
+                &RunId::new(),
+            )
+            .is_err()
+        );
+        assert!(db.list_comments(&task.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn blockers_are_stored_and_replaced() {
+        let (_dir, db) = company_db();
+        let first = db.create_task(new_task("first", None)).unwrap();
+        let second = db.create_task(new_task("second", None)).unwrap();
+        let mut blocked = new_task("blocked", None);
+        blocked.blocked_by = vec![first.id.clone()];
+        let blocked = db.create_task(blocked).unwrap();
+        assert_eq!(blocked.blocked_by, vec![first.id.clone()]);
+        assert_eq!(db.blockers_of(&blocked.id).unwrap()[0].id, first.id);
+
+        let replace = TaskPatch {
+            blocked_by: Some(vec![second.id.clone()]),
+            ..Default::default()
+        };
+        let (_, after) = db.update_task(&blocked.id, replace).unwrap();
+        assert_eq!(after.blocked_by, vec![second.id]);
+        assert_eq!(
+            db.list_tasks(&TaskFilter::default()).unwrap()[2].blocked_by,
+            after.blocked_by
+        );
+    }
+
+    #[test]
+    fn a_task_can_only_be_checked_out_by_one_run() {
+        let (_dir, db) = company_db();
+        let task = db.create_task(new_task("t", None)).unwrap();
+        let (first, second) = (RunId::new(), RunId::new());
+        assert!(db.checkout_task(&task.id, &first).unwrap());
+        assert!(!db.checkout_task(&task.id, &second).unwrap());
+        assert_eq!(
+            db.get_task(&task.id).unwrap().checkout_run_id,
+            Some(first.clone())
+        );
+
+        db.release_checkout(&second).unwrap();
+        assert!(
+            !db.checkout_task(&task.id, &second).unwrap(),
+            "only the holder can release"
+        );
+        db.release_checkout(&first).unwrap();
+        assert!(db.checkout_task(&task.id, &second).unwrap());
+    }
+
+    #[test]
+    fn racing_checkouts_have_exactly_one_winner() {
+        let (_dir, db) = company_db();
+        let db = Arc::new(db);
+        let task = db.create_task(new_task("t", None)).unwrap();
+        let racers: Vec<_> = (0..16)
+            .map(|_| {
+                let (db, task_id) = (db.clone(), task.id.clone());
+                std::thread::spawn(move || db.checkout_task(&task_id, &RunId::new()).unwrap())
+            })
+            .collect();
+        let winners = racers
+            .into_iter()
+            .map(|racer| racer.join().unwrap())
+            .filter(|won| *won)
+            .count();
+        assert_eq!(winners, 1);
+    }
+
+    #[test]
+    fn comments_list_oldest_first() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let task = db.create_task(new_task("t", None)).unwrap();
+        db.add_comment(&task.id, &Actor::User, "hello").unwrap();
+        db.add_comment(&task.id, &Actor::Agent(agent.id.clone()), "on it")
+            .unwrap();
+        let comments = db.list_comments(&task.id).unwrap();
+        let bodies: Vec<_> = comments
+            .iter()
+            .map(|comment| comment.body.as_str())
+            .collect();
+        assert_eq!(bodies, ["hello", "on it"]);
+        assert_eq!(comments[1].author, Actor::Agent(agent.id));
+    }
+}

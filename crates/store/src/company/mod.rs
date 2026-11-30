@@ -1,0 +1,483 @@
+//! One company's database (`company.sqlite`): projects, agents and the activity log here; tasks
+//! and runs in the submodules.
+
+mod approvals;
+mod budgets;
+mod connectors;
+mod costs;
+mod faults;
+mod runs;
+mod tasks;
+
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use zerohead_core::{
+    Activity, ActivityId, Actor, AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, Project,
+    ProjectId, enum_str, now_ms,
+};
+
+use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
+use crate::{Result, StoreError};
+
+pub use approvals::{ApprovalRequest, ExternalRequest};
+pub use connectors::{ConnectorPatch, NewConnector, NewConnectorCall, StoredConnector};
+pub use costs::{BudgetPosition, NewCost, NewEstimate};
+pub use runs::{RecordedProcess, RunFilter, RunFinish};
+pub use tasks::{NewTask, TaskFilter, TaskPatch};
+
+const MIGRATIONS: &[&str] = &[
+    include_str!("../../migrations/company/0001_init.sql"),
+    include_str!("../../migrations/company/0002_pending_wakeups_index.sql"),
+    include_str!("../../migrations/company/0003_agent_limits_and_heartbeat.sql"),
+    include_str!("../../migrations/company/0004_run_process.sql"),
+    include_str!("../../migrations/company/0005_agent_trust.sql"),
+    include_str!("../../migrations/company/0006_budgets_approvals.sql"),
+    include_str!("../../migrations/company/0007_connectors.sql"),
+];
+
+pub struct CompanyDb {
+    conn: Mutex<Connection>,
+}
+
+/// What `create_agent` needs.
+#[derive(Debug, Clone)]
+pub struct NewAgent {
+    pub name: String,
+    pub title: String,
+    pub reports_to: Option<AgentId>,
+    pub adapter: AdapterKind,
+    pub adapter_config: serde_json::Value,
+    pub trust: AgentTrust,
+    pub heartbeat_interval_s: Option<i64>,
+    pub instructions: String,
+}
+
+impl CompanyDb {
+    pub(crate) fn open(dir: &Path) -> Result<Self> {
+        let conn = db::open(&dir.join("company.sqlite"), MIGRATIONS)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // Projects
+
+    pub fn create_project(&self, name: &str, path: &str) -> Result<Project> {
+        let id = ProjectId::new();
+        self.conn().execute(
+            "INSERT INTO projects (id, name, path, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![id.as_str(), name, path, now_ms()],
+        )?;
+        self.get_project(&id)
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<Project>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare("SELECT * FROM projects ORDER BY id")?;
+        let projects = statement.query_map([], project_from_row)?;
+        Ok(projects.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get_project(&self, id: &ProjectId) -> Result<Project> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM projects WHERE id = ?1",
+                [id.as_str()],
+                project_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("project {id}")))
+    }
+
+    /// Changes the fields that are given and leaves the others alone.
+    pub fn update_project(
+        &self,
+        id: &ProjectId,
+        name: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<Project> {
+        self.conn().execute(
+            "UPDATE projects SET name = COALESCE(?2, name), path = COALESCE(?3, path),
+                 updated_at = ?4
+             WHERE id = ?1",
+            params![id.as_str(), name, path, now_ms()],
+        )?;
+        self.get_project(id)
+    }
+
+    // Agents
+
+    pub fn create_agent(&self, new: NewAgent) -> Result<Agent> {
+        let id = AgentId::new();
+        let now = now_ms();
+        self.conn().execute(
+            "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
+                 heartbeat_interval_s, instructions, created_at, updated_at, heartbeat_set_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10)",
+            params![
+                id.as_str(),
+                new.name,
+                new.title,
+                new.reports_to.as_ref().map(AgentId::as_str),
+                enum_str(&new.adapter),
+                new.adapter_config.to_string(),
+                enum_str(&new.trust),
+                new.heartbeat_interval_s,
+                new.instructions,
+                now,
+            ],
+        )?;
+        self.get_agent(&id)
+    }
+
+    pub fn list_agents(&self) -> Result<Vec<Agent>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare("SELECT * FROM agents ORDER BY id")?;
+        let agents = statement.query_map([], agent_from_row)?;
+        Ok(agents.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn get_agent(&self, id: &AgentId) -> Result<Agent> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM agents WHERE id = ?1",
+                [id.as_str()],
+                agent_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("agent {id}")))
+    }
+
+    /// Writes every editable field of the agent. Read it, change it, save it.
+    pub fn save_agent(&self, agent: &Agent) -> Result<Agent> {
+        self.conn().execute(
+            "UPDATE agents SET name = ?2, title = ?3, reports_to = ?4, adapter = ?5,
+                 adapter_config = ?6, status = ?7, trust = ?8, heartbeat_interval_s = ?9,
+                 instructions = ?10, updated_at = ?11,
+                 heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?9 THEN ?11 ELSE heartbeat_set_at END
+             WHERE id = ?1",
+            params![
+                agent.id.as_str(),
+                agent.name,
+                agent.title,
+                agent.reports_to.as_ref().map(AgentId::as_str),
+                enum_str(&agent.adapter),
+                agent.adapter_config.to_string(),
+                enum_str(&agent.status),
+                enum_str(&agent.trust),
+                agent.heartbeat_interval_s,
+                agent.instructions,
+                now_ms(),
+            ],
+        )?;
+        self.get_agent(&agent.id)
+    }
+
+    pub fn set_agent_status(&self, id: &AgentId, status: AgentStatus) -> Result<Agent> {
+        self.conn().execute(
+            "UPDATE agents SET status = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id.as_str(), enum_str(&status), now_ms()],
+        )?;
+        self.get_agent(id)
+    }
+
+    pub fn set_agent_limited_until(&self, id: &AgentId, until: Option<i64>) -> Result<Agent> {
+        self.conn().execute(
+            "UPDATE agents SET limited_until = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id.as_str(), until, now_ms()],
+        )?;
+        self.get_agent(id)
+    }
+
+    /// Records that the agent is over its hourly run limit. `limited_until` and the
+    /// `agent.rate_limited` activity row commit together, or not at all.
+    pub fn record_rate_limit(&self, id: &AgentId, until: i64, runs_per_hour: i64) -> Result<Agent> {
+        let now = now_ms();
+        let details = serde_json::json!({"runs_per_hour": runs_per_hour, "limited_until": until});
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE agents SET limited_until = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id.as_str(), until, now],
+        )?;
+        if updated != 1 {
+            return Err(StoreError::NotFound(format!("agent {id}")));
+        }
+        tx.execute(
+            "INSERT INTO activity (id, actor, action, entity_type, entity_id, details, created_at)
+             VALUES (?1, ?2, 'agent.rate_limited', 'agent', ?3, ?4, ?5)",
+            params![
+                ActivityId::new().as_str(),
+                Actor::System.to_string(),
+                id.as_str(),
+                details.to_string(),
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.get_agent(id)
+    }
+
+    pub fn heartbeat_set_at(&self, id: &AgentId) -> Result<i64> {
+        Ok(self.conn().query_row(
+            "SELECT heartbeat_set_at FROM agents WHERE id = ?1",
+            [id.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+
+    // Activity
+
+    pub fn add_activity(
+        &self,
+        actor: &Actor,
+        action: &str,
+        entity_type: &str,
+        entity_id: &str,
+        details: serde_json::Value,
+    ) -> Result<Activity> {
+        let activity = Activity {
+            id: ActivityId::new(),
+            actor: actor.clone(),
+            action: action.to_owned(),
+            entity_type: entity_type.to_owned(),
+            entity_id: entity_id.to_owned(),
+            details,
+            created_at: now_ms(),
+        };
+        self.conn().execute(
+            "INSERT INTO activity (id, actor, action, entity_type, entity_id, details, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                activity.id.as_str(),
+                activity.actor.to_string(),
+                activity.action,
+                activity.entity_type,
+                activity.entity_id,
+                activity.details.to_string(),
+                activity.created_at,
+            ],
+        )?;
+        Ok(activity)
+    }
+
+    /// The newest `limit` entries, newest first.
+    pub fn list_activity(&self, limit: u32) -> Result<Vec<Activity>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare("SELECT * FROM activity ORDER BY id DESC LIMIT ?1")?;
+        let activity = statement.query_map([limit], activity_from_row)?;
+        Ok(activity.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+/// Reads an actor column such as `created_by`.
+fn get_actor(row: &Row<'_>, column: &str) -> rusqlite::Result<Actor> {
+    let text: String = row.get(column)?;
+    text.parse().map_err(|_| bad_value(column, &text))
+}
+
+fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: get_id(row, "id")?,
+        name: row.get("name")?,
+        path: row.get("path")?,
+        environment: row.get("environment")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
+    let holds_json: String = row.get("holds")?;
+    let holds = serde_json::from_str(&holds_json).map_err(|_| bad_value("holds", &holds_json))?;
+    Ok(Agent {
+        id: get_id(row, "id")?,
+        name: row.get("name")?,
+        title: row.get("title")?,
+        reports_to: get_opt_id(row, "reports_to")?,
+        adapter: get_enum(row, "adapter")?,
+        adapter_config: get_json(row, "adapter_config")?,
+        status: get_enum(row, "status")?,
+        trust: get_enum(row, "trust")?,
+        heartbeat_interval_s: row.get("heartbeat_interval_s")?,
+        limited_until: row.get("limited_until")?,
+        budget_blocked: row.get::<_, i64>("budget_blocked")? != 0,
+        usage_limited_until: row.get("usage_limited_until")?,
+        hold_reason: row.get("hold_reason")?,
+        holds,
+        instructions: row.get("instructions")?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn activity_from_row(row: &Row<'_>) -> rusqlite::Result<Activity> {
+    Ok(Activity {
+        id: get_id(row, "id")?,
+        actor: get_actor(row, "actor")?,
+        action: row.get("action")?,
+        entity_type: row.get("entity_type")?,
+        entity_id: row.get("entity_id")?,
+        details: get_json(row, "details")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use serde_json::json;
+
+    pub(crate) fn company_db() -> (tempfile::TempDir, CompanyDb) {
+        let dir = tempfile::tempdir().unwrap();
+        let company_db = CompanyDb::open(dir.path()).unwrap();
+        (dir, company_db)
+    }
+
+    pub(crate) fn new_agent(name: &str, reports_to: Option<&AgentId>) -> NewAgent {
+        NewAgent {
+            name: name.to_owned(),
+            title: "Engineer".to_owned(),
+            reports_to: reports_to.cloned(),
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: json!({}),
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+        }
+    }
+
+    #[test]
+    fn projects_can_be_created_listed_and_updated() {
+        let (_dir, db) = company_db();
+        let project = db.create_project("Site", "/work/site").unwrap();
+        assert_eq!(project.environment, "local");
+        let renamed = db
+            .update_project(&project.id, Some("Website"), None)
+            .unwrap();
+        assert_eq!(
+            (renamed.name.as_str(), renamed.path.as_str()),
+            ("Website", "/work/site")
+        );
+        assert_eq!(db.list_projects().unwrap(), vec![renamed]);
+        assert!(matches!(
+            db.get_project(&ProjectId::from("nope")),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn pending_wakeups_have_a_partial_scheduler_index() {
+        let (_dir, db) = company_db();
+        let sql: String = db
+            .conn()
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'wakeups_pending'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains("WHERE status = 'pending'"), "{sql}");
+    }
+
+    #[test]
+    fn the_rate_limit_and_its_activity_commit_or_roll_back_together() {
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let until = now_ms() + 3_600_000;
+        db.conn()
+            .execute_batch(
+                "CREATE TRIGGER fail_rate_limit BEFORE INSERT ON activity
+                 WHEN NEW.action = 'agent.rate_limited'
+                 BEGIN SELECT RAISE(FAIL, 'injected rate limit failure'); END;",
+            )
+            .unwrap();
+
+        assert!(db.record_rate_limit(&agent.id, until, 0).is_err());
+        assert_eq!(db.get_agent(&agent.id).unwrap().limited_until, None);
+        assert!(
+            db.list_activity(10).unwrap().is_empty(),
+            "a failed activity insert must not leave the limit behind"
+        );
+
+        db.conn()
+            .execute_batch("DROP TRIGGER fail_rate_limit;")
+            .unwrap();
+        let limited = db.record_rate_limit(&agent.id, until, 0).unwrap();
+        assert_eq!(limited.limited_until, Some(until));
+        let activity = db.list_activity(10).unwrap();
+        assert_eq!(activity.len(), 1);
+        assert_eq!(activity[0].action, "agent.rate_limited");
+        assert_eq!(activity[0].actor, Actor::System);
+        assert_eq!(
+            activity[0].details,
+            json!({"runs_per_hour": 0, "limited_until": until})
+        );
+    }
+
+    #[test]
+    fn an_agent_rate_limit_is_visible_after_reopening_the_company_database() {
+        let (dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let until = now_ms() + 3_600_000;
+        db.set_agent_limited_until(&agent.id, Some(until)).unwrap();
+        drop(db);
+        let reopened = CompanyDb::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.get_agent(&agent.id).unwrap().limited_until,
+            Some(until)
+        );
+    }
+
+    #[test]
+    fn agents_can_be_created_and_saved() {
+        let (_dir, db) = company_db();
+        let boss = db.create_agent(new_agent("Boss", None)).unwrap();
+        let mut worker = db
+            .create_agent(new_agent("Worker", Some(&boss.id)))
+            .unwrap();
+        assert_eq!(worker.status, AgentStatus::Active);
+        assert_eq!(worker.trust, AgentTrust::Trusted);
+        assert_eq!(worker.reports_to.as_ref(), Some(&boss.id));
+
+        worker.title = "Designer".into();
+        worker.adapter_config = json!({"command": "x"});
+        worker.trust = AgentTrust::Low;
+        worker.heartbeat_interval_s = Some(600);
+        worker.reports_to = None;
+        let saved = db.save_agent(&worker).unwrap();
+        assert_eq!(saved.title, "Designer");
+        assert_eq!(saved.adapter_config, json!({"command": "x"}));
+        assert_eq!(saved.trust, AgentTrust::Low);
+        assert_eq!(saved.heartbeat_interval_s, Some(600));
+        assert_eq!(saved.reports_to, None);
+
+        let paused = db.set_agent_status(&boss.id, AgentStatus::Paused).unwrap();
+        assert_eq!(paused.status, AgentStatus::Paused);
+        assert_eq!(db.list_agents().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn activity_lists_newest_first() {
+        let (_dir, db) = company_db();
+        for action in ["first", "second", "third"] {
+            db.add_activity(&Actor::User, action, "task", "t1", json!({"n": 1}))
+                .unwrap();
+        }
+        let actions: Vec<_> = db
+            .list_activity(2)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.action)
+            .collect();
+        assert_eq!(actions, ["third", "second"]);
+    }
+}

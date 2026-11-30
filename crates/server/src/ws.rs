@@ -1,0 +1,484 @@
+//! The client protocol socket (design section 3): requests and responses, plus events for the
+//! companies a connection subscribed to.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::Serialize;
+use serde_json::Value;
+use tokio::sync::broadcast::error::RecvError;
+use zerohead_core::rpc::{
+    AuthLoginParams, AuthLoginResult, Empty, EventsSubscribeParams, EventsUnsubscribeParams,
+};
+use zerohead_core::{
+    CompanyId, DeviceId, EventFrame, InstallEvent, InstallEventFrame, Request, RpcError,
+};
+use zerohead_engine::Published;
+
+use crate::AppState;
+use crate::rpc::{self, Failure, params};
+
+const MAX_UNAUTHENTICATED: usize = 64;
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) async fn upgrade(State(state): State<AppState>, upgrade: WebSocketUpgrade) -> Response {
+    // Reserve a slot unless the cap is reached. A plain compare-and-swap loop: it reads the
+    // same on every Rust version (`fetch_update` was renamed in newer ones).
+    let slots = &state.unauthenticated_sockets;
+    let mut count = slots.load(Ordering::Acquire);
+    loop {
+        if count >= MAX_UNAUTHENTICATED {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+        match slots.compare_exchange_weak(count, count + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(current) => count = current,
+        }
+    }
+    let guard = UnauthenticatedSocket {
+        state: state.clone(),
+        active: true,
+    };
+    upgrade
+        .max_message_size(2 * 1024 * 1024)
+        .max_frame_size(2 * 1024 * 1024)
+        .on_upgrade(move |socket| async move {
+            serve(
+                &mut WsTransport(socket),
+                &state,
+                Session::default(),
+                Some(guard),
+            )
+            .await;
+        })
+}
+
+/// What a connection carries the protocol over: a `/ws` socket here, or a Connect session
+/// (`connect::remote`). Both are served by [`serve`], so they get the same methods, checks and
+/// limits.
+pub(crate) trait Transport: Send {
+    /// The next message. `None` when the connection is gone or broke a transport limit.
+    fn recv(&mut self) -> impl Future<Output = Option<Incoming>> + Send;
+    /// Sends one text message. Waits while the peer is slow; `Err` when it is gone.
+    fn send_text(&mut self, text: String) -> impl Future<Output = Result<(), ()>> + Send;
+}
+
+pub(crate) enum Incoming {
+    Text(String),
+    /// Something that is not a text message, which the protocol ignores.
+    Ignored,
+}
+
+/// Why [`serve`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// The peer went away, or the transport refused a message.
+    Gone,
+    /// No `auth.login` in time.
+    LoginTimeout,
+    /// The connection fell too far behind the events.
+    Lagged,
+    /// The device was revoked or refused.
+    Revoked,
+    ServerStopping,
+}
+
+struct WsTransport(WebSocket);
+
+impl Transport for WsTransport {
+    async fn recv(&mut self) -> Option<Incoming> {
+        match self.0.recv().await {
+            Some(Ok(Message::Text(text))) => Some(Incoming::Text(text.as_str().to_owned())),
+            Some(Ok(_)) => Some(Incoming::Ignored),
+            _ => None,
+        }
+    }
+
+    async fn send_text(&mut self, text: String) -> Result<(), ()> {
+        self.0.send(Message::text(text)).await.map_err(drop)
+    }
+}
+
+pub(crate) struct UnauthenticatedSocket {
+    state: AppState,
+    active: bool,
+}
+
+impl UnauthenticatedSocket {
+    fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            self.state
+                .unauthenticated_sockets
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for UnauthenticatedSocket {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// One connection's state.
+#[derive(Default)]
+pub(crate) struct Session {
+    /// Set by a successful `auth.login`.
+    device: Option<DeviceId>,
+    subscriptions: HashSet<CompanyId>,
+    /// The `seq` of the last event sent.
+    seq: u64,
+}
+
+impl Session {
+    /// A connection that is signed in from the start: a verified Connect session.
+    pub(crate) fn signed_in(device: DeviceId) -> Self {
+        Self {
+            device: Some(device),
+            ..Self::default()
+        }
+    }
+
+    fn wants(&self, published: &Published) -> bool {
+        self.device.is_some()
+            && (published.event.is_company_level()
+                || self.subscriptions.contains(&published.company_id))
+    }
+}
+
+/// How many `connectors.test` requests one connection may have running at once.
+const MAX_CONCURRENT_TESTS: usize = 4;
+
+/// One of a connection's places for `connectors.test`. It is given back when it is dropped, so
+/// a task that panics cannot keep it.
+struct TestSlot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl TestSlot {
+    fn take(running: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Option<Self> {
+        if running.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_TESTS {
+            running.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(Self(running.clone()))
+    }
+}
+
+impl Drop for TestSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Serves one connection until it ends. `unauthenticated` is the `/ws` slot a connection holds
+/// until it logs in; a connection that starts signed in has none and no login deadline.
+pub(crate) async fn serve<T: Transport>(
+    transport: &mut T,
+    state: &AppState,
+    mut session: Session,
+    mut unauthenticated: Option<UnauthenticatedSocket>,
+) -> Ended {
+    // `connectors.test` waits on an outside server for as long as 30 seconds, so it runs on a
+    // task of its own and answers when it finishes; the connection serves everything else
+    // meanwhile. The tests end with the connection, `/ws` and relay sessions alike.
+    let tests_cancel = state.shutdown.child_token();
+    let _end_tests = tests_cancel.clone().drop_guard();
+    let (answers, mut answered) = tokio::sync::mpsc::unbounded_channel::<zerohead_core::Response>();
+    let tests_running = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // When the device was last found in the database, for the event branches.
+    let mut checked_at: Option<tokio::time::Instant> = None;
+    let mut events = state.engine.subscribe();
+    let mut install_events = state.connect.subscribe();
+    let mut revoked = state.revoked.subscribe();
+    let login_deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
+    let login_timeout = tokio::time::sleep_until(login_deadline);
+    tokio::pin!(login_timeout);
+    loop {
+        let waiting_for_login = unauthenticated.as_ref().is_some_and(|slot| slot.active);
+        tokio::select! {
+            () = &mut login_timeout, if waiting_for_login => return Ended::LoginTimeout,
+            message = transport.recv() => {
+                let Some(message) = message else { return Ended::Gone };
+                let Incoming::Text(text) = message else { continue };
+                if let Some(device) = &session.device
+                    && !device_exists(state, device).await
+                {
+                    return Ended::Revoked;
+                }
+                if let Some(device) = session.device.clone()
+                    && let Ok(request) = serde_json::from_str::<Request>(text.as_str())
+                    && request.method == "connectors.test"
+                {
+                    let Some(slot) = TestSlot::take(&tests_running) else {
+                        let busy = zerohead_core::Response::failure(
+                            request.id,
+                            RpcError::conflict("this device already has connection tests running; wait for one to finish"),
+                        );
+                        if send(transport, &busy).await.is_err() {
+                            return Ended::Gone;
+                        }
+                        continue;
+                    };
+                    let (state, answers) = (state.clone(), answers.clone());
+                    let cancel = tests_cancel.child_token();
+                    tokio::spawn(async move {
+                        // The slot is given back when this task ends, however it ends.
+                        let _slot = slot;
+                        let response = run_test(&state, &device, request, &cancel).await;
+                        let _ = answers.send(response);
+                    });
+                    continue;
+                }
+                let response = respond(state, &mut session, text.as_str()).await;
+                if session.device.is_some()
+                    && let Some(slot) = unauthenticated.as_mut()
+                {
+                    slot.release();
+                }
+                if let Some(device) = &session.device
+                    && !device_exists(state, device).await
+                {
+                    return Ended::Revoked;
+                }
+                if send(transport, &response).await.is_err() {
+                    return Ended::Gone;
+                }
+            }
+            Some(response) = answered.recv() => {
+                if send(transport, &response).await.is_err() {
+                    return Ended::Gone;
+                }
+            }
+            event = events.recv() => match event {
+                Ok(published) => {
+                    if !session.wants(&published) {
+                        continue;
+                    }
+                    if let Some(device) = &session.device
+                        && !still_there(state, device, &mut checked_at).await
+                    {
+                        return Ended::Revoked;
+                    }
+                    session.seq += 1;
+                    let frame = EventFrame {
+                        company_id: published.company_id,
+                        seq: session.seq,
+                        event: published.event,
+                    };
+                    if send(transport, &frame).await.is_err() {
+                        return Ended::Gone;
+                    }
+                }
+                // This connection fell too far behind and lost events. Closing makes the client
+                // reconnect and load fresh state.
+                Err(RecvError::Lagged(_)) | Err(RecvError::Closed) => return Ended::Lagged,
+            },
+            event = install_events.recv() => match event {
+                Ok(status) => {
+                    let Some(device) = &session.device else { continue };
+                    if !still_there(state, device, &mut checked_at).await {
+                        return Ended::Revoked;
+                    }
+                    session.seq += 1;
+                    let frame = InstallEventFrame {
+                        seq: session.seq,
+                        event: InstallEvent::ConnectChanged { status },
+                    };
+                    if send(transport, &frame).await.is_err() {
+                        return Ended::Gone;
+                    }
+                }
+                // The status is a snapshot: a connection that fell behind gets the latest one
+                // next, and is not closed for it.
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return Ended::ServerStopping,
+            },
+            device = revoked.recv() => match device {
+                Ok(device) if session.device.as_ref() == Some(&device) => return Ended::Revoked,
+                Ok(_) => {},
+                error if revoke_error_requires_close(&error) => return Ended::Revoked,
+                Err(_) => {},
+            },
+            () = state.shutdown.cancelled() => return Ended::ServerStopping,
+        }
+    }
+}
+
+fn revoke_error_requires_close(error: &Result<DeviceId, RecvError>) -> bool {
+    matches!(error, Err(RecvError::Lagged(_)) | Err(RecvError::Closed))
+}
+
+/// How long an event branch trusts the last "the device still exists". A request always looks
+/// again; a busy run makes thousands of events, and one database look per event leaves the
+/// connection behind. A revocation closes the connection at once anyway (`revoked`).
+const DEVICE_RECHECK: Duration = Duration::from_millis(100);
+
+/// [`device_exists`], at most once per [`DEVICE_RECHECK`] while the answer is yes.
+async fn still_there(
+    state: &AppState,
+    device: &DeviceId,
+    checked_at: &mut Option<tokio::time::Instant>,
+) -> bool {
+    let now = tokio::time::Instant::now();
+    if checked_at.is_some_and(|at| now.duration_since(at) < DEVICE_RECHECK) {
+        return true;
+    }
+    let exists = device_exists(state, device).await;
+    *checked_at = exists.then_some(now);
+    exists
+}
+
+async fn device_exists(state: &AppState, device: &DeviceId) -> bool {
+    let store = state.store.clone();
+    let device = device.clone();
+    matches!(
+        tokio::task::spawn_blocking(move || store.device_exists(&device)).await,
+        Ok(Ok(true))
+    )
+}
+
+async fn send(transport: &mut impl Transport, message: &impl Serialize) -> Result<(), ()> {
+    let text = serde_json::to_string(message).map_err(drop)?;
+    transport.send_text(text).await
+}
+
+/// One `connectors.test` request, answered when the outside server has or the limits are up.
+async fn run_test(
+    state: &AppState,
+    device: &DeviceId,
+    request: Request,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> zerohead_core::Response {
+    let id = request.id.clone();
+    let outcome = async {
+        let test_params: zerohead_core::ConnectorsTestParams = params(
+            request
+                .params
+                .unwrap_or_else(|| Value::Object(Default::default())),
+        )?;
+        let (checked, device) = (state.clone(), device.clone());
+        blocking(move || {
+            // A device revoked a moment ago may still have its connection open.
+            if !checked.store.device_exists(&device)? {
+                return Err(RpcError::unauthenticated("this device was revoked").into());
+            }
+            Ok(())
+        })
+        .await?;
+        rpc::result(crate::connectors::test(state, test_params, cancel).await?)
+    }
+    .await;
+    match outcome {
+        Ok(result) => zerohead_core::Response::success(id, result),
+        Err(Failure(error)) => zerohead_core::Response::failure(id, error),
+    }
+}
+
+/// Answers one request frame.
+async fn respond(state: &AppState, session: &mut Session, text: &str) -> zerohead_core::Response {
+    let request: Request = match serde_json::from_str(text) {
+        Ok(request) => request,
+        Err(error) => {
+            // Answer under the request's ID when there is one, so the client can match it.
+            let id = serde_json::from_str::<Value>(text)
+                .ok()
+                .and_then(|frame| frame["id"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            let error = RpcError::invalid(format!("not a request: {error}"));
+            return zerohead_core::Response::failure(id, error);
+        }
+    };
+    let id = request.id.clone();
+    match handle(state, session, request).await {
+        Ok(result) => zerohead_core::Response::success(id, result),
+        Err(Failure(error)) => zerohead_core::Response::failure(id, error),
+    }
+}
+
+async fn handle(
+    state: &AppState,
+    session: &mut Session,
+    request: Request,
+) -> Result<Value, Failure> {
+    let Request {
+        method,
+        params: raw,
+        ..
+    } = request;
+    let raw = raw.unwrap_or_else(|| Value::Object(Default::default()));
+    let state = state.clone();
+
+    // The first request must be auth.login.
+    let Some(device) = session.device.clone() else {
+        if method != "auth.login" {
+            return Err(RpcError::unauthenticated("log in first with auth.login").into());
+        }
+        let AuthLoginParams { token } = params(raw)?;
+        let device = blocking(move || Ok(state.store.device_for_token(&token)?)).await?;
+        let Some(device) = device else {
+            return Err(RpcError::unauthenticated("unknown or revoked device token").into());
+        };
+        session.device = Some(device.id.clone());
+        return rpc::result(AuthLoginResult {
+            device,
+            server: Some(crate::server_info()),
+        });
+    };
+
+    match method.as_str() {
+        "auth.login" => Err(RpcError::invalid("already logged in").into()),
+        "events.subscribe" => {
+            let EventsSubscribeParams { company_id } = params(raw)?;
+            let found = company_id.clone();
+            blocking(move || Ok(state.store.get_company(&found)?)).await?;
+            session.subscriptions.insert(company_id);
+            rpc::result(Empty {})
+        }
+        "events.unsubscribe" => {
+            let EventsUnsubscribeParams { company_id } = params(raw)?;
+            session.subscriptions.remove(&company_id);
+            rpc::result(Empty {})
+        }
+        _ => {
+            blocking(move || {
+                // A device revoked a moment ago may still have its socket open.
+                if !state.store.device_exists(&device)? {
+                    return Err(RpcError::unauthenticated("this device was revoked").into());
+                }
+                rpc::dispatch(&state, &device, &method, raw)
+            })
+            .await
+        }
+    }
+}
+
+/// Runs database work off the async threads.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::error!(%error, "a request handler panicked");
+            Err(RpcError::internal("internal error").into())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lagged_or_closed_revoke_notifications_close_the_socket() {
+        assert!(revoke_error_requires_close(&Err(RecvError::Lagged(1))));
+        assert!(revoke_error_requires_close(&Err(RecvError::Closed)));
+        assert!(!revoke_error_requires_close(&Ok(DeviceId::from("other"))));
+    }
+}

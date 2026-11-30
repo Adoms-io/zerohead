@@ -1,0 +1,39 @@
+/**
+ * What the computer says about itself in its first answer (`connect.status`, `auth.login`):
+ * `server: {version, api_level, min_app_level}`. The app has two numbers of its own, and judges
+ * by them. The server's version text is only for showing.
+ */
+
+/** This app's level. It goes up when the app starts to need a newer computer (below) or the app changes in a way an old computer cannot serve. */
+export const APP_LEVEL = 1;
+/** The lowest `api_level` the computer must have for this app to work with it. */
+export const MIN_SERVER_API_LEVEL = 1;
+
+export interface ServerInfo {
+  version: string | null;
+  apiLevel: number;
+  minAppLevel: number;
+}
+
+function level(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+}
+
+/** A missing `server` field, or a missing number in it, counts as level 0: a computer from before it existed. */
+export function readServerInfo(answer: unknown): ServerInfo {
+  const server =
+    answer && typeof answer === "object" ? (answer as { server?: unknown }).server : undefined;
+  const fields = server && typeof server === "object" ? (server as Record<string, unknown>) : {};
+  return {
+    version: typeof fields["version"] === "string" ? fields["version"] : null,
+    apiLevel: level(fields["api_level"]),
+    minAppLevel: level(fields["min_app_level"]),
+  };
+}
+
+/** Which side has to be updated, if either. The computer being too old comes first: reloading would not help. */
+export function versionProblem(info: ServerInfo): "server_outdated" | "app_outdated" | null {
+  if (info.apiLevel < MIN_SERVER_API_LEVEL) return "server_outdated";
+  if (APP_LEVEL < info.minAppLevel) return "app_outdated";
+  return null;
+}

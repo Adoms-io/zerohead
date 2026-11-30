@@ -1,0 +1,6 @@
+{"id":"req-1","type":"get_state"}
+{"id":"req-1","type":"response","command":"get_state","success":true,"data":{"...":"..."}}
+{"id":"req-2","type":"prompt","message":"Review this repository"}
+{"id":"req-2","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"id":"req-3","type":"response","command":"set_model","success":false,"error":"Model not found: invalid/model"}
+{"type":"response","command":"parse","success":false,"error":"Failed to parse command: Unexpected token..."}

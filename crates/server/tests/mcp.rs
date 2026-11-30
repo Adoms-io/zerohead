@@ -1,0 +1,977 @@
+//! The agent tool endpoint: who may call it and when, and the rules of design section 6.
+
+mod common;
+
+use common::{Client, HoldingAdapter, TestServer, next_run, post, post_text};
+use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedReceiver;
+use zerohead_runner::RunSpec;
+
+#[tokio::test]
+async fn missing_mcp_bearer_uses_the_http_error_envelope() {
+    let server = TestServer::start().await;
+    let (status, body) = post_text(&server.url("/mcp"), None, "{}".into()).await;
+    assert_eq!(status, 401);
+    let value: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["error"]["code"], "unauthenticated");
+    assert!(value["error"]["message"].as_str().is_some());
+    server.stop().await;
+}
+
+/// A company with this org tree, each agent in a held run with its own task:
+///
+/// ```text
+/// Boss ── Worker ── Junior        Peer
+/// ```
+struct Org {
+    server: TestServer,
+    client: Client,
+    specs: UnboundedReceiver<RunSpec>,
+    company_id: String,
+    agents: Vec<Member>,
+}
+
+struct Member {
+    name: &'static str,
+    id: Value,
+    /// The agent's own task.
+    task: Value,
+    /// The tool endpoint token of the agent's run.
+    token: String,
+}
+
+async fn org() -> Org {
+    let mut specs = None;
+    let server = TestServer::start_with(|config| {
+        specs = Some(HoldingAdapter::install(config));
+        config.engine.max_runs = 4;
+    })
+    .await;
+    let mut specs = specs.unwrap();
+    let mut client = server.client().await;
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await;
+    let company_id = company["company"]["id"].as_str().unwrap().to_owned();
+
+    let mut agents: Vec<Member> = Vec::new();
+    for (name, boss) in [
+        ("Boss", None),
+        ("Worker", Some(0)),
+        ("Junior", Some(1)),
+        ("Peer", None),
+    ] {
+        let reports_to = boss.map(|index: usize| agents[index].id.clone());
+        let agent = json!({
+            "company_id": company_id,
+            "name": name,
+            "title": "Engineer",
+            "adapter": "claude_code",
+            "reports_to": reports_to,
+        });
+        let id = client.ok("agents.create", agent).await["agent"]["id"].clone();
+        let task = json!({"company_id": company_id, "title": format!("{name}'s task"), "assignee_agent_id": id});
+        let task = client.ok("tasks.create", task).await["task"].clone();
+        let spec = next_run(&mut specs).await;
+        assert!(
+            spec.prompt.contains(&format!("You are {name},")),
+            "{}",
+            spec.prompt
+        );
+        agents.push(Member {
+            name,
+            id,
+            task,
+            token: spec.mcp.unwrap().token,
+        });
+    }
+    Org {
+        server,
+        client,
+        specs,
+        company_id,
+        agents,
+    }
+}
+
+impl Org {
+    fn member(&self, name: &str) -> &Member {
+        self.agents
+            .iter()
+            .find(|member| member.name == name)
+            .unwrap()
+    }
+
+    fn url(&self) -> String {
+        self.server.url("/mcp")
+    }
+
+    /// Calls a tool as the agent and returns `Ok(text)` or, when the tool refused, `Err(text)`.
+    async fn tool(&self, agent: &str, name: &str, arguments: Value) -> Result<String, String> {
+        let token = &self.member(agent).token;
+        let (status, body) = rpc(
+            &self.url(),
+            Some(token),
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+        .await;
+        assert_eq!(
+            status, 200,
+            "a refused tool call is still an answered request: {body}"
+        );
+        let result = &body["result"];
+        let text = result["content"][0]["text"].as_str().unwrap().to_owned();
+        if result["isError"] == true {
+            Err(text)
+        } else {
+            Ok(text)
+        }
+    }
+
+    async fn task(&mut self, task: &Value) -> Value {
+        let params = json!({"company_id": self.company_id, "task_id": task["id"]});
+        self.client.ok("tasks.get", params).await["task"].clone()
+    }
+
+    async fn comments(&mut self, task: &Value) -> Vec<Value> {
+        let params = json!({"company_id": self.company_id, "task_id": task["id"]});
+        self.client.ok("tasks.comments", params).await["comments"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+}
+
+/// One JSON-RPC request to the tool endpoint.
+async fn rpc(url: &str, token: Option<&str>, method: &str, params: Value) -> (u16, Value) {
+    post(
+        url,
+        token,
+        json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn the_endpoint_works_only_with_the_token_of_an_active_run() {
+    let mut org = org().await;
+    let url = org.url();
+    let boss_token = org.member("Boss").token.clone();
+    let boss_task = org.member("Boss").task.clone();
+
+    // No token, a made-up token, and a device token (agents never get one) are all refused.
+    let device_token = org.server.pair("Sneaky").await;
+    for token in [None, Some("made-up"), Some(device_token.as_str())] {
+        let (status, _) = rpc(&url, token, "tools/list", json!({})).await;
+        assert_eq!(status, 401, "{token:?}");
+    }
+
+    // With the run's token the MCP handshake and the tool list work.
+    let (status, hello) = rpc(&url, Some(&boss_token), "initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}})).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        (&hello["jsonrpc"], &hello["id"]),
+        (&json!("2.0"), &json!(1))
+    );
+    assert_eq!(hello["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(hello["result"]["serverInfo"]["name"], "zerohead");
+    assert!(hello["result"]["capabilities"]["tools"].is_object());
+    let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    assert_eq!(
+        post_text(&url, Some(&boss_token), notification.to_string()).await,
+        (202, String::new())
+    );
+    let (_, tools) = rpc(&url, Some(&boss_token), "tools/list", json!({})).await;
+    let tool_names: Vec<_> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        tool_names,
+        [
+            "task_get",
+            "task_list_mine",
+            "task_comment",
+            "task_set_status",
+            "task_create",
+            "memory_search",
+            "memory_list",
+            "memory_read",
+            "memory_write",
+            "approval_request",
+            "approval_run",
+        ]
+    );
+    assert_eq!(
+        rpc(&url, Some(&boss_token), "ping", json!({})).await.1["result"],
+        json!({})
+    );
+
+    // Protocol faults are JSON-RPC errors.
+    assert_eq!(
+        rpc(&url, Some(&boss_token), "resources/list", json!({}))
+            .await
+            .1["error"]["code"],
+        -32601
+    );
+    assert_eq!(
+        rpc(
+            &url,
+            Some(&boss_token),
+            "tools/call",
+            json!({"name": "rm_rf", "arguments": {}})
+        )
+        .await
+        .1["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        post_text(&url, Some(&boss_token), "not json".into())
+            .await
+            .0,
+        400
+    );
+
+    // The token dies with the run.
+    assert!(
+        org.tool("Boss", "task_get", json!({"task_id": boss_task["id"]}))
+            .await
+            .is_ok()
+    );
+    let run_id = org.task(&boss_task).await["checkout_run_id"].clone();
+    org.client
+        .ok("events.subscribe", json!({"company_id": org.company_id}))
+        .await;
+    org.client
+        .ok(
+            "runs.cancel",
+            json!({"company_id": org.company_id, "run_id": run_id}),
+        )
+        .await;
+    org.client.event_named("run.finished").await;
+    let (status, _) = rpc(&url, Some(&boss_token), "tools/list", json!({})).await;
+    assert_eq!(status, 401, "the run is over, so its token no longer works");
+    let (status, _) = rpc(
+        &url,
+        Some(&org.member("Worker").token),
+        "tools/list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "other runs are not affected");
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn an_agent_reaches_only_tasks_in_its_own_part_of_the_tree() {
+    let mut org = org().await;
+    let task_of = |org: &Org, name: &str| org.member(name).task.clone();
+    let unassigned = json!({"company_id": org.company_id, "title": "Nobody's"});
+    let unassigned = org.client.ok("tasks.create", unassigned).await["task"].clone();
+
+    // Reading: itself and everyone below, at any depth. Not peers, not bosses, not unassigned.
+    for (agent, owner, allowed) in [
+        ("Boss", "Boss", true),
+        ("Boss", "Worker", true),
+        ("Boss", "Junior", true),
+        ("Boss", "Peer", false),
+        ("Worker", "Junior", true),
+        ("Worker", "Boss", false),
+        ("Junior", "Worker", false),
+        ("Peer", "Boss", false),
+    ] {
+        let task = task_of(&org, owner);
+        let read = org
+            .tool(agent, "task_get", json!({"task_id": task["id"]}))
+            .await;
+        assert_eq!(
+            read.is_ok(),
+            allowed,
+            "{agent} reading {owner}'s task: {read:?}"
+        );
+        if let Ok(text) = read {
+            let read: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(read["task"]["id"], task["id"]);
+            assert!(read["comments"].is_array() && read["blocked_by"].is_array());
+        }
+    }
+    let read = org
+        .tool("Boss", "task_get", json!({"task_id": unassigned["id"]}))
+        .await;
+    assert!(read.unwrap_err().contains("not assigned to you"));
+    let read = org
+        .tool("Boss", "task_get", json!({"task_id": "no-such-task"}))
+        .await;
+    assert!(read.unwrap_err().contains("not found"));
+
+    // Changing follows the same line.
+    let peers = task_of(&org, "Peer");
+    let refused = org
+        .tool(
+            "Boss",
+            "task_comment",
+            json!({"task_id": peers["id"], "body": "hi"}),
+        )
+        .await;
+    assert!(refused.is_err());
+    let refused = org
+        .tool(
+            "Boss",
+            "task_set_status",
+            json!({"task_id": peers["id"], "status": "cancelled"}),
+        )
+        .await;
+    assert!(refused.is_err());
+    assert!(org.comments(&peers).await.is_empty());
+    assert_eq!(
+        org.task(&peers).await["status"],
+        "todo",
+        "the refused call changed nothing"
+    );
+
+    let workers = task_of(&org, "Worker");
+    org.tool(
+        "Boss",
+        "task_comment",
+        json!({"task_id": workers["id"], "body": "How is it going?"}),
+    )
+    .await
+    .unwrap();
+    org.tool(
+        "Boss",
+        "task_set_status",
+        json!({"task_id": workers["id"], "status": "in_review"}),
+    )
+    .await
+    .unwrap();
+    let comments = org.comments(&workers).await;
+    assert_eq!(
+        comments[0]["author"],
+        format!("agent:{}", org.member("Boss").id.as_str().unwrap())
+    );
+    assert_eq!(org.task(&workers).await["status"], "in_review");
+
+    // An agent's list is its own open tasks.
+    let mine = org
+        .tool("Worker", "task_list_mine", json!({}))
+        .await
+        .unwrap();
+    let mine: Value = serde_json::from_str(&mine).unwrap();
+    assert_eq!(mine.as_array().unwrap().len(), 1);
+    assert_eq!(mine[0]["id"], workers["id"]);
+    org.tool(
+        "Worker",
+        "task_set_status",
+        json!({"task_id": workers["id"], "status": "done"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        org.tool("Worker", "task_list_mine", json!({}))
+            .await
+            .unwrap(),
+        "[]",
+        "done tasks drop off"
+    );
+    let done = org
+        .tool("Worker", "task_list_mine", json!({"status": "done"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&done).unwrap()[0]["id"],
+        workers["id"]
+    );
+
+    // Bad arguments are refused calls, not crashes.
+    assert!(
+        org.tool("Worker", "task_get", json!({}))
+            .await
+            .unwrap_err()
+            .contains("bad arguments")
+    );
+    let bad_status = org
+        .tool(
+            "Worker",
+            "task_set_status",
+            json!({"task_id": workers["id"], "status": "finished"}),
+        )
+        .await;
+    assert!(bad_status.unwrap_err().contains("unknown status"));
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_task_with_open_blockers_cannot_be_set_to_done() {
+    let mut org = org().await;
+    let task = org.member("Worker").task.clone();
+    let blocker = json!({"company_id": org.company_id, "title": "Design first"});
+    let blocker = org.client.ok("tasks.create", blocker).await["task"].clone();
+    let block =
+        json!({"company_id": org.company_id, "task_id": task["id"], "blocked_by": [blocker["id"]]});
+    org.client.ok("tasks.update", block).await;
+
+    let done = json!({"task_id": task["id"], "status": "done"});
+    let refused = org
+        .tool("Worker", "task_set_status", done.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        refused.contains("open blockers") && refused.contains("Design first"),
+        "{refused}"
+    );
+    assert_eq!(org.task(&task).await["status"], "todo");
+
+    // Other statuses are fine while blocked.
+    org.tool(
+        "Worker",
+        "task_set_status",
+        json!({"task_id": task["id"], "status": "blocked"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(org.task(&task).await["status"], "blocked");
+
+    // Once the blocker closes, the task can be done.
+    let close =
+        json!({"company_id": org.company_id, "task_id": blocker["id"], "status": "cancelled"});
+    org.client.ok("tasks.update", close).await;
+    let answer = org.tool("Worker", "task_set_status", done).await.unwrap();
+    assert_eq!(answer, format!("Task #{} is now done.", task["number"]));
+    assert_eq!(org.task(&task).await["status"], "done");
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn task_create_assigns_only_to_the_agent_itself_or_a_direct_report() {
+    let mut org = org().await;
+    let id_of = |org: &Org, name: &str| org.member(name).id.clone();
+    let boss_task = org.member("Boss").task.clone();
+
+    // By default the new task is the agent's own.
+    let own = org.tool("Boss", "task_create", json!({"title": "Plan the week", "priority": "high", "parent_task_id": boss_task["id"]})).await.unwrap();
+    let own: Value = serde_json::from_str(&own).unwrap();
+    assert_eq!(own["assignee_agent_id"], id_of(&org, "Boss"));
+    let own = org.task(&own).await;
+    assert_eq!(
+        own["created_by"],
+        format!("agent:{}", id_of(&org, "Boss").as_str().unwrap())
+    );
+    assert_eq!(
+        (&own["priority"], &own["parent_task_id"]),
+        (&json!("high"), &boss_task["id"])
+    );
+
+    // A direct report can be given work.
+    let delegated = org
+        .tool(
+            "Boss",
+            "task_create",
+            json!({"title": "Write the report", "assignee_agent_id": id_of(&org, "Worker")}),
+        )
+        .await
+        .unwrap();
+    let delegated: Value = serde_json::from_str(&delegated).unwrap();
+    assert_eq!(delegated["assignee_agent_id"], id_of(&org, "Worker"));
+
+    // Nobody else can be.
+    for (agent, assignee) in [
+        ("Boss", "Junior"),
+        ("Boss", "Peer"),
+        ("Worker", "Boss"),
+        ("Junior", "Worker"),
+    ] {
+        let refused = org
+            .tool(
+                agent,
+                "task_create",
+                json!({"title": "Do my work", "assignee_agent_id": id_of(&org, assignee)}),
+            )
+            .await;
+        assert!(
+            refused.unwrap_err().contains("direct reports"),
+            "{agent} assigning to {assignee}"
+        );
+    }
+    let ghost = org
+        .tool(
+            "Boss",
+            "task_create",
+            json!({"title": "x", "assignee_agent_id": "nobody"}),
+        )
+        .await;
+    assert!(ghost.is_err());
+    let foreign_parent = org
+        .tool(
+            "Boss",
+            "task_create",
+            json!({"title": "x", "parent_task_id": org.member("Peer").task["id"]}),
+        )
+        .await;
+    assert!(
+        foreign_parent.is_err(),
+        "a parent outside the agent's part of the tree"
+    );
+    assert!(
+        org.tool("Boss", "task_create", json!({"title": "  "}))
+            .await
+            .is_err()
+    );
+
+    let all = org
+        .client
+        .ok("tasks.list", json!({"company_id": org.company_id}))
+        .await["tasks"]
+        .clone();
+    assert_eq!(
+        all.as_array().unwrap().len(),
+        6,
+        "four first tasks plus the two that were allowed"
+    );
+
+    // The report is woken for its new task once its current run ends (and that run's token is
+    // dead from then on, so this comes last).
+    let workers_run = org.task(&org.member("Worker").task.clone()).await["checkout_run_id"].clone();
+    org.client
+        .ok(
+            "runs.cancel",
+            json!({"company_id": org.company_id, "run_id": workers_run}),
+        )
+        .await;
+    let woken = next_run(&mut org.specs).await;
+    assert!(
+        woken.prompt.contains("Write the report"),
+        "{}",
+        woken.prompt
+    );
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn every_tool_call_is_recorded_with_its_run() {
+    let mut org = org().await;
+    let boss = org.member("Boss");
+    let (boss_id, boss_task) = (boss.id.clone(), boss.task.clone());
+    let peers_task = org.member("Peer").task.clone();
+    let run_id = org.task(&boss_task).await["checkout_run_id"].clone();
+
+    org.tool("Boss", "task_list_mine", json!({})).await.unwrap();
+    org.tool(
+        "Boss",
+        "task_comment",
+        json!({"task_id": boss_task["id"], "body": "Started."}),
+    )
+    .await
+    .unwrap();
+    org.tool("Boss", "task_get", json!({"task_id": peers_task["id"]}))
+        .await
+        .unwrap_err();
+
+    let params = json!({"company_id": org.company_id, "limit": 4});
+    let activity = org.client.ok("activity.list", params).await["activity"].clone();
+    let calls: Vec<&Value> = activity
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["action"].as_str().unwrap().starts_with("tool."))
+        .collect();
+    let actions: Vec<_> = calls
+        .iter()
+        .map(|entry| entry["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        actions,
+        ["tool.task_get", "tool.task_comment", "tool.task_list_mine"],
+        "newest first"
+    );
+    for call in &calls {
+        assert_eq!(
+            call["actor"],
+            format!("agent:{}", boss_id.as_str().unwrap())
+        );
+        assert_eq!(call["details"]["run_id"], run_id);
+    }
+    // the refused call is on the record as refused
+    assert_eq!(
+        (&calls[0]["details"]["ok"], &calls[0]["entity_id"]),
+        (&json!(false), &peers_task["id"])
+    );
+    assert!(
+        calls[0]["details"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("not assigned to you")
+    );
+    assert_eq!(
+        (&calls[1]["details"]["ok"], &calls[1]["entity_id"]),
+        (&json!(true), &boss_task["id"])
+    );
+    assert_eq!(
+        (&calls[2]["entity_type"], &calls[2]["entity_id"]),
+        (&json!("agent"), &boss_id)
+    );
+
+    // The agent's own comment did not wake it: its run is still the only one it has had.
+    let runs = org
+        .client
+        .ok(
+            "runs.list",
+            json!({"company_id": org.company_id, "agent_id": boss_id}),
+        )
+        .await["runs"]
+        .clone();
+    assert_eq!(runs.as_array().unwrap().len(), 1);
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn memory_tools_enforce_trust_paths_and_log_activity_without_waking() {
+    let mut org = org().await;
+    let company_id = org.company_id.clone();
+    org.client
+        .ok("events.subscribe", json!({"company_id": company_id}))
+        .await;
+
+    // Make Junior a low-trust agent; Boss stays trusted (default).
+    let junior_id = org.member("Junior").id.clone();
+    org.client
+        .ok(
+            "agents.update",
+            json!({"company_id": company_id, "agent_id": junior_id, "trust": "low"}),
+        )
+        .await;
+    org.client.event_named("agent.updated").await;
+
+    // Trusted agent writes directly, emits memory.changed, and can search/list/read it.
+    let boss_id = org.member("Boss").id.as_str().unwrap().to_owned();
+    let boss_run_id = org.task(&org.member("Boss").task.clone()).await["checkout_run_id"].clone();
+    let written = org
+        .tool(
+            "Boss",
+            "memory_write",
+            json!({
+                "path": "decisions/database.md",
+                "content": "# Database\n\nUse SQLite with WAL mode.\n",
+                "message": "Record database choice",
+            }),
+        )
+        .await
+        .unwrap();
+    let written: Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(written["status"], "committed");
+    assert_eq!(written["change"]["author_id"], format!("agent:{boss_id}"));
+    assert_eq!(written["change"]["author_name"], "Boss");
+
+    let changed_event = org.client.event_named("memory.changed").await;
+    assert_eq!(
+        changed_event["data"]["change"]["id"],
+        written["change"]["id"]
+    );
+
+    let listed = org
+        .tool("Boss", "memory_list", json!({"folder": "decisions"}))
+        .await
+        .unwrap();
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(listed["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["pages"][0]["path"], "decisions/database.md");
+
+    let read = org
+        .tool(
+            "Boss",
+            "memory_read",
+            json!({"path": "decisions/database.md"}),
+        )
+        .await
+        .unwrap();
+    let read: Value = serde_json::from_str(&read).unwrap();
+    assert_eq!(read["page"]["title"], "Database");
+    assert!(
+        read["page"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("WAL mode")
+    );
+
+    let found = org
+        .tool(
+            "Boss",
+            "memory_search",
+            json!({"query": "SQLite", "limit": 5}),
+        )
+        .await
+        .unwrap();
+    let found: Value = serde_json::from_str(&found).unwrap();
+    assert_eq!(found["hits"][0]["path"], "decisions/database.md");
+
+    // Low-trust agent writes become proposals and are NOT committed.
+    let proposed = org
+        .tool(
+            "Junior",
+            "memory_write",
+            json!({
+                "path": "skills/deploy.md",
+                "content": "# Deploy\n\nRun cargo test first.\n",
+                "message": "Propose deploy skill",
+            }),
+        )
+        .await
+        .unwrap();
+    let proposed: Value = serde_json::from_str(&proposed).unwrap();
+    assert_eq!(proposed["status"], "pending_approval");
+    assert!(
+        proposed["message"]
+            .as_str()
+            .unwrap()
+            .contains("waiting for the owner's approval"),
+        "{proposed}"
+    );
+    let proposal_event = org.client.event_named("memory.proposal_created").await;
+    assert_eq!(
+        proposal_event["data"]["proposal"]["id"],
+        proposed["proposal_id"]
+    );
+    assert_eq!(
+        proposal_event["data"]["proposal"]["path"],
+        "skills/deploy.md"
+    );
+    assert!(
+        org.tool("Boss", "memory_read", json!({"path": "skills/deploy.md"}))
+            .await
+            .is_err(),
+        "a proposal must not be committed before approval"
+    );
+    let proposal_search: Value = serde_json::from_str(
+        &org.tool("Boss", "memory_search", json!({"query": "deploy"}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        proposal_search["hits"],
+        json!([]),
+        "unapproved proposal must not appear in search"
+    );
+
+    // Agents cannot write under handoffs/ (trusted or low) and bad paths are rejected.
+    for (agent, path) in [
+        ("Boss", "handoffs/task-1.md"),
+        ("Junior", "handoffs/task-1.md"),
+        ("Boss", "handoffs/sub/x.md"),
+        ("Boss", "handoffs//x.md"),
+        ("Boss", r"handoffs\x.md"),
+        ("Boss", r"handoffs/x.md\"),
+        ("Boss", "/handoffs/x.md"),
+        ("Boss", "//handoffs/x.md"),
+        ("Boss", "handoffs/../handoffs/x.md"),
+        ("Boss", "handoffs/./x.md"),
+        ("Boss", "handoffs/x.md."),
+        ("Boss", "handoffs/x.md "),
+        ("Boss", "handoffs/x.md..."),
+        ("Boss", "handoffs/x.md\n"),
+        ("Boss", "handoffs/CON.md"),
+        ("Boss", "Handoffs/x.md"),
+        ("Boss", "HANDOFFS/x.md"),
+        ("Boss", "./handoffs/x.md"),
+        ("Boss", "decisions/../handoffs/x.md"),
+        ("Boss", "knowledge/../../handoffs/x.md"),
+        ("Boss", " handoffs/x.md"),
+        ("Boss", "handoffs /x.md"),
+        ("Boss", "h\u{0430}ndoffs/x.md"),
+        ("Boss", "../outside.md"),
+        ("Boss", "outside/page.md"),
+        ("Boss", "decisions/not-markdown.txt"),
+    ] {
+        let refused = org
+            .tool(
+                agent,
+                "memory_write",
+                json!({"path": path, "content": "nope", "message": "try"}),
+            )
+            .await
+            .unwrap_err();
+        if path == "handoffs/task-1.md" || path == "handoffs/sub/x.md" {
+            assert!(
+                refused.contains("handoffs/"),
+                "expected handoffs refusal for {agent} on {path:?}: {refused}"
+            );
+        }
+    }
+    let handoffs_after: Value = serde_json::from_str(
+        &org.tool("Boss", "memory_list", json!({"folder": "handoffs"}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        handoffs_after["pages"],
+        json!([]),
+        "no handoff variant may create a page under handoffs/"
+    );
+
+    // Agents cannot delete or undo: those tools are not exposed.
+    for forbidden in ["memory_delete", "memory_undo"] {
+        let (_, resp) = rpc(
+            &org.url(),
+            Some(&org.member("Boss").token),
+            "tools/call",
+            json!({"name": forbidden, "arguments": {}}),
+        )
+        .await;
+        assert_eq!(resp["error"]["code"], -32602, "{forbidden}: {resp}");
+    }
+
+    // Every memory tool call (succeeded and refused) is in the activity log.
+    let activity = org
+        .client
+        .ok(
+            "activity.list",
+            json!({"company_id": company_id, "limit": 200}),
+        )
+        .await["activity"]
+        .clone();
+    let entries = activity.as_array().unwrap();
+    for expected in [
+        "tool.memory_write",
+        "tool.memory_list",
+        "tool.memory_read",
+        "tool.memory_search",
+    ] {
+        assert!(
+            entries.iter().any(|entry| entry["action"] == expected),
+            "missing {expected} in activity"
+        );
+    }
+    let succeeded_write = entries
+        .iter()
+        .find(|entry| {
+            entry["action"] == "tool.memory_write"
+                && entry["entity_id"] == "decisions/database.md"
+                && entry["details"]["run_id"] == boss_run_id
+        })
+        .expect("successful memory_write is logged");
+    assert_eq!(succeeded_write["details"]["ok"], true);
+    assert_eq!(succeeded_write["details"]["error"], Value::Null);
+
+    let junior_actor = format!("agent:{}", junior_id.as_str().unwrap());
+    let proposed_write = entries
+        .iter()
+        .find(|entry| {
+            entry["action"] == "tool.memory_write"
+                && entry["entity_id"] == "skills/deploy.md"
+                && entry["actor"] == junior_actor
+        })
+        .expect("successful low-trust memory_write proposal is logged");
+    assert_eq!(proposed_write["details"]["ok"], true);
+
+    let refused_handoff = entries
+        .iter()
+        .find(|entry| {
+            entry["action"] == "tool.memory_write"
+                && entry["entity_id"] == "handoffs/task-1.md"
+                && entry["details"]["run_id"] == boss_run_id
+        })
+        .expect("refused handoffs write is logged");
+    assert_eq!(refused_handoff["details"]["ok"], false);
+
+    // Runaway check: memory writes did not create any extra wakeups or runs for Boss or Junior.
+    let boss_runs = org
+        .client
+        .ok(
+            "runs.list",
+            json!({"company_id": company_id, "agent_id": boss_id}),
+        )
+        .await["runs"]
+        .clone();
+    assert_eq!(boss_runs.as_array().unwrap().len(), 1);
+    let junior_runs = org
+        .client
+        .ok(
+            "runs.list",
+            json!({"company_id": company_id, "agent_id": junior_id}),
+        )
+        .await["runs"]
+        .clone();
+    assert_eq!(junior_runs.as_array().unwrap().len(), 1);
+
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn mcp_memory_git_failure_redacts_paths_and_internal_detail() {
+    let org = org().await;
+    let company_id = zerohead_core::CompanyId::from(org.company_id.as_str());
+    let repo = org.server.server.engine().memory(&company_id).unwrap();
+    let lock_file = repo.repo_path().join(".git/index.lock");
+    std::fs::write(&lock_file, "locked").unwrap();
+
+    let err = org
+        .tool(
+            "Boss",
+            "memory_write",
+            json!({
+                "path": "knowledge/blocked.md",
+                "content": "# Blocked\nbody\n",
+                "message": "try write during git failure",
+            }),
+        )
+        .await
+        .unwrap_err();
+    let _ = std::fs::remove_file(&lock_file);
+
+    assert_eq!(err, "company memory is unavailable right now");
+    let data_dir = org.server.dir.path().to_string_lossy();
+    assert!(
+        !err.contains(data_dir.as_ref()),
+        "MCP tool error leaked data dir path: {err}"
+    );
+    assert!(
+        !err.contains("index.lock"),
+        "MCP tool error leaked git internal detail: {err}"
+    );
+
+    org.server.stop().await;
+}
+
+#[tokio::test]
+async fn mcp_memory_tools_report_missing_git_clearly() {
+    let org = org().await;
+    let company_id = zerohead_core::CompanyId::from(org.company_id.as_str());
+    let missing_git = org.server.dir.path().join("definitely-missing-git");
+    org.server
+        .server
+        .engine()
+        .set_memory_git_for_test(&company_id, &missing_git);
+
+    let list_err = org
+        .tool("Boss", "memory_list", json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        list_err.to_lowercase().contains("git is required"),
+        "expected git-is-required message from memory_list: {list_err}"
+    );
+    assert!(
+        !list_err.contains(org.server.dir.path().to_string_lossy().as_ref()),
+        "error must not contain data directory path: {list_err}"
+    );
+
+    let write_err = org
+        .tool(
+            "Boss",
+            "memory_write",
+            json!({
+                "path": "knowledge/note.md",
+                "content": "# Note\nbody",
+                "message": "add note",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        write_err.to_lowercase().contains("git is required"),
+        "expected git-is-required message from memory_write: {write_err}"
+    );
+
+    org.server.stop().await;
+}

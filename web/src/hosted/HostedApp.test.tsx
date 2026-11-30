@@ -1,0 +1,320 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FakeChannel } from "../test/fakeChannel";
+import { DeviceClosed, DeviceRequestError } from "./device";
+import type { AccountInfo, ComputerRecord, DeviceRecord } from "./service";
+
+const ACCOUNT: AccountInfo = {
+  user: { id: "u1", email: "owner@example.com", name: "Owner" },
+  plan: { id: "free", max_computers: 1, max_devices: 1 },
+  usage: { computers: 1, devices: 1 },
+};
+const DEVICE: DeviceRecord = {
+  id: "dev-9",
+  user_id: "u1",
+  name: "Pixel 9",
+  public_key: "AQID",
+  public_key_hash: "h",
+  created_at: 1,
+  updated_at: 1,
+};
+const COMPUTER: ComputerRecord = {
+  id: "comp-1",
+  user_id: "u1",
+  name: "Studio Mac",
+  public_key: "pk",
+  created_at: 1,
+  updated_at: 1,
+  last_seen_at: null,
+  online: true,
+};
+
+// The build flag: this file tests the hosted build.
+vi.hoisted(() => {
+  (globalThis as { __ZEROHEAD_HOSTED__?: boolean }).__ZEROHEAD_HOSTED__ = true;
+});
+
+const world = vi.hoisted(() => ({
+  account: null as unknown,
+  devices: [] as unknown[],
+  forgot: [] as Array<string | null>,
+  signedOut: 0,
+  failAccount: false,
+  connect: vi.fn(),
+  listComputers: vi.fn(),
+  register: vi.fn(),
+  pushRemoved: [] as string[],
+  /** Every device client the app made: a new key needs a new one. */
+  clients: [] as unknown[],
+}));
+
+vi.mock("./service", async (original) => ({
+  ...(await original<typeof import("./service")>()),
+  createDeviceClient: () => {
+    const client = {
+      publicKey: async () => new Uint8Array([1, 2, 3]),
+      register: world.register,
+      listComputers: world.listComputers,
+      connect: world.connect,
+      setPushSubscription: async () => undefined,
+    };
+    world.clients.push(client);
+    return client;
+  },
+  getAccount: async () => {
+    if (world.failAccount) throw new TypeError("Failed to fetch");
+    return world.account;
+  },
+  listDevices: async () => world.devices,
+  signOut: async () => {
+    world.signedOut += 1;
+    world.account = null;
+  },
+  signIn: async () => {
+    world.account = ACCOUNT;
+  },
+  forgetDevice: async (id: string | null) => {
+    world.forgot.push(id);
+    world.devices = [];
+  },
+  removePushSubscription: async (id: string) => {
+    world.pushRemoved.push(id);
+  },
+  vapidPublicKey: async () => "key",
+}));
+
+import HostedApp from "./HostedApp";
+
+/** A computer behind the channel: it answers what the app asks, as zerohead would. */
+function computerBehind(channel: FakeChannel, answers: Record<string, unknown> = {}) {
+  const original = channel.send.bind(channel);
+  channel.send = async (message: Uint8Array) => {
+    await original(message);
+    const request = JSON.parse(new TextDecoder().decode(message.subarray(1))) as { id: string; method: string };
+    if (request.method in answers) {
+      channel.deliver(JSON.stringify({ id: request.id, ...(answers[request.method] as object) }));
+      return;
+    }
+    const results: Record<string, unknown> = {
+      "connect.status": { server: { version: "0.1.0", api_level: 1, min_app_level: 1 }, status: { linked: true, service_url: "https://connect.test", computer_id: "comp-1", account: null, relay: "online", detail: null, retry_at: null, devices: [] } },
+      "devices.list": { devices: [{ id: "local-1", name: "Pixel 9", created_at: 1, last_seen_at: 2, connect_device_id: "dev-9" }] },
+      "companies.list": { companies: [{ id: "c1", name: "Acme Robotics", created_at: 1, updated_at: 1 }] },
+    };
+    channel.deliver(JSON.stringify({ id: request.id, ok: true, result: results[request.method] ?? {} }));
+  };
+  return channel;
+}
+
+function mountApp() {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <HostedApp />
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  world.account = null;
+  world.devices = [];
+  world.forgot = [];
+  world.signedOut = 0;
+  world.failAccount = false;
+  world.clients.length = 0;
+  world.pushRemoved.length = 0;
+  world.connect.mockReset();
+  world.listComputers.mockReset().mockResolvedValue([COMPUTER]);
+  world.register.mockReset().mockResolvedValue(DEVICE);
+  window.localStorage.clear();
+  window.history.replaceState(null, "", "/");
+});
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("the hosted app", () => {
+  it("starts at sign in when there is no account session", async () => {
+    mountApp();
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();
+  });
+
+  it("says when the service cannot be reached, with a retry", async () => {
+    world.failAccount = true;
+    mountApp();
+    expect(await screen.findByText("Cannot reach the service")).toBeInTheDocument();
+    world.failAccount = false;
+    await userEvent.setup().click(screen.getByRole("button", { name: /Try again/ }));
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();
+  });
+
+  it("goes from sign in, to registering this device, to the computer, to the app, with one computer opened at once", async () => {
+    world.connect.mockImplementation(async () => computerBehind(new FakeChannel()));
+    mountApp();
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Email"), "owner@example.com");
+    await user.type(screen.getByLabelText("Password"), "correct horse battery");
+    await user.click(screen.getByRole("button", { name: "Sign in" }));
+
+    // This browser has no registration yet.
+    expect(await screen.findByRole("heading", { name: "This device" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Register this device/ }));
+    expect(world.register).toHaveBeenCalledTimes(1);
+
+    // The only computer, online: opened without asking.
+    await waitFor(() => expect(world.connect).toHaveBeenCalledWith({ computerId: "comp-1", deviceId: "dev-9" }));
+    await waitFor(() => expect(screen.getAllByText("Acme Robotics").length).toBeGreaterThan(0), { timeout: 5_000 });
+  });
+
+  it("reuses a device this browser already registered, and opens the app after a connection", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.connect.mockImplementation(async () => computerBehind(new FakeChannel()));
+    mountApp();
+    await waitFor(() => expect(world.connect).toHaveBeenCalledTimes(1));
+    expect(world.register).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getAllByText("Acme Robotics").length).toBeGreaterThan(0), { timeout: 5_000 });
+  });
+
+  it("when the computer turns this device away it says so, and does not connect again by itself", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      world.account = ACCOUNT;
+      world.devices = [{ ...DEVICE, public_key: "AQID" }];
+      world.connect.mockRejectedValue(new DeviceClosed(4401, "device_refused"));
+      mountApp();
+      expect(await screen.findByText(/refused by the computer/)).toBeInTheDocument();
+      expect(screen.getByLabelText("Allow command")).toHaveTextContent("zerohead connect allow dev-9");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5 * 60_000);
+      });
+      expect(world.connect).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("when the account session has ended, the connection says so and Sign in goes to the sign-in screen", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.connect.mockRejectedValue(new DeviceRequestError(401, "unauthenticated", "Valid account session required"));
+    mountApp();
+    expect(await screen.findByText("You are signed out")).toBeInTheDocument();
+    world.account = null;
+    await userEvent.setup().click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();
+  });
+
+  it("choosing another computer goes back to the list without opening the same one again", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.connect.mockRejectedValue(new DeviceClosed(4002, "computer_offline"));
+    mountApp();
+    const user = userEvent.setup();
+    expect(await screen.findByText("Your computer is offline")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Choose another computer/ }));
+    expect(await screen.findByRole("heading", { name: "Your computers" })).toBeInTheDocument();
+    await screen.findByText("Studio Mac");
+    expect(world.connect).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: "Open" }));
+    await waitFor(() => expect(world.connect.mock.calls.length).toBeGreaterThan(1));
+  });
+
+  it("a computer that says it no longer knows this device shows the refused screen, never the pairing page", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.connect.mockImplementation(async () =>
+      computerBehind(new FakeChannel(), {
+        "companies.list": { ok: false, error: { code: "unauthenticated", message: "this device was revoked" } },
+      }),
+    );
+    mountApp();
+    expect(await screen.findByText(/refused by the computer/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Allow command")).toHaveTextContent("zerohead connect allow dev-9");
+    expect(screen.queryByText(/Pair this device to connect/)).toBeNull();
+    expect(screen.queryByLabelText("Pairing code")).toBeNull();
+  });
+
+  it("signing out ends the session at the service and returns to sign in; the device stays registered", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.listComputers.mockResolvedValue([COMPUTER, { ...COMPUTER, id: "comp-2", name: "Linux box", online: false }]);
+    mountApp();
+    const user = userEvent.setup();
+    await screen.findByRole("heading", { name: "Your computers" });
+    await user.click(screen.getByRole("button", { name: /Sign out/ }));
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();
+    expect(world.signedOut).toBe(1);
+    expect(world.forgot).toEqual([]);
+  });
+
+  it("signing out forgets the active company and the last computer, and takes this browser's notification subscription away", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.listComputers.mockResolvedValue([COMPUTER, { ...COMPUTER, id: "comp-2", name: "Linux box", online: false }]);
+    const dropped = vi.fn(async () => true);
+    const registration = { pushManager: { getSubscription: async () => ({ unsubscribe: dropped }) } };
+    Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: { getRegistration: async () => registration } });
+    mountApp();
+    const user = userEvent.setup();
+    await screen.findByRole("heading", { name: "Your computers" });
+    window.localStorage.setItem("zerohead.active_company_id", "c1");
+    window.localStorage.setItem("zerohead.hosted.last_computer", "comp-1");
+    await user.click(screen.getByRole("button", { name: /Sign out/ }));
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();
+    expect(window.localStorage.getItem("zerohead.active_company_id")).toBeNull();
+    expect(window.localStorage.getItem("zerohead.hosted.last_computer")).toBeNull();
+    expect(world.pushRemoved).toEqual(["dev-9"]);
+    expect(dropped).toHaveBeenCalledTimes(1);
+    // The browser keeps nothing that names a company or a computer.
+    expect(Object.keys(window.localStorage)).toEqual([]);
+  });
+
+  it("signing out asks the service to drop a subscription only when this browser has one", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.listComputers.mockResolvedValue([COMPUTER, { ...COMPUTER, id: "comp-2", name: "Linux box", online: false }]);
+    const registration = { pushManager: { getSubscription: async () => null } };
+    Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: { getRegistration: async () => registration } });
+    mountApp();
+    await screen.findByRole("heading", { name: "Your computers" });
+    await userEvent.setup().click(screen.getByRole("button", { name: /Sign out/ }));
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();
+    expect(world.pushRemoved).toEqual([]);
+  });
+
+  it("forgetting the device forgets the active company too", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.listComputers.mockResolvedValue([COMPUTER, { ...COMPUTER, id: "comp-2", name: "Linux box", online: false }]);
+    mountApp();
+    const user = userEvent.setup();
+    await screen.findByRole("heading", { name: "Your computers" });
+    window.localStorage.setItem("zerohead.active_company_id", "c1");
+    window.localStorage.setItem("zerohead.hosted.last_computer", "comp-1");
+    await user.click(screen.getByRole("button", { name: /Forget this device/ }));
+    await user.click(screen.getByRole("button", { name: "Forget it" }));
+    await screen.findByRole("heading", { name: "This device" });
+    expect(window.localStorage.getItem("zerohead.active_company_id")).toBeNull();
+    expect(window.localStorage.getItem("zerohead.hosted.last_computer")).toBeNull();
+  });
+
+  it("forgetting the device removes it, and the next screen asks to register again", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.listComputers.mockResolvedValue([COMPUTER, { ...COMPUTER, id: "comp-2", name: "Linux box", online: false }]);
+    mountApp();
+    const user = userEvent.setup();
+    await screen.findByRole("heading", { name: "Your computers" });
+    await user.click(screen.getByRole("button", { name: /Forget this device/ }));
+    await user.click(screen.getByRole("button", { name: "Forget it" }));
+    expect(await screen.findByRole("heading", { name: "This device" })).toBeInTheDocument();
+    expect(world.forgot).toEqual(["dev-9"]);
+    // The old client still holds the old key in memory: registering and looking the device up
+    // again must use a new one, or the registration would be for a key that is no longer stored.
+    expect(world.clients.length).toBe(2);
+    await user.click(screen.getByRole("button", { name: /Register this device/ }));
+    expect(world.register).toHaveBeenCalledTimes(1);
+  });
+});

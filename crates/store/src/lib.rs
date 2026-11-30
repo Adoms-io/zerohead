@@ -1,0 +1,36 @@
+//! SQLite storage: `instance.sqlite` for the install and one `company.sqlite` per company under
+//! `companies/<company-id>/`.
+//!
+//! Every call is synchronous. Async callers run them on blocking threads.
+
+mod company;
+mod connect;
+mod db;
+mod instance;
+mod push;
+mod secret;
+mod usage;
+
+pub use company::{
+    ApprovalRequest, BudgetPosition, CompanyDb, ConnectorPatch, ExternalRequest, NewAgent,
+    NewConnector, NewConnectorCall, NewCost, NewEstimate, NewTask, RecordedProcess, RunFilter,
+    RunFinish, StoredConnector, TaskFilter, TaskPatch,
+};
+pub use connect::{StoredConnectDevice, UNNAMED_CONNECT_DEVICE};
+pub use instance::Store;
+pub use push::{StoredSubscription, VAPID_PRIVATE_SETTING};
+pub use secret::new_token;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("{0} not found")]
+    NotFound(String),
+    #[error("{0}")]
+    Conflict(String),
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("file error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;

@@ -1,0 +1,194 @@
+//! Plain HTTP: health, pairing and the web app.
+
+use std::path::Path;
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::extract::rejection::JsonRejection;
+use axum::http::StatusCode;
+use axum::http::{Uri, header};
+use axum::response::{Html, IntoResponse, Response};
+use axum::{Json, Router};
+use tokio_util::io::ReaderStream;
+use zerohead_core::rpc::{ErrorBody, Health, PairRequest, PairResponse};
+use zerohead_core::{ErrorCode, RpcError};
+
+use crate::AppState;
+
+const PLACEHOLDER: &str = include_str!("placeholder.html");
+
+pub(crate) async fn health() -> Json<Health> {
+    Json(Health {
+        ok: true,
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    })
+}
+
+/// Trades a one-time pairing code for a device token.
+pub(crate) async fn pair(
+    State(state): State<AppState>,
+    request: Result<Json<PairRequest>, JsonRejection>,
+) -> Response {
+    let Ok(Json(request)) = request else {
+        return error(RpcError::invalid(
+            "expected JSON like {\"code\":\"…\",\"device_name\":\"…\"}",
+        ));
+    };
+    let device_name = request.device_name.trim().to_owned();
+    if device_name.is_empty() || device_name.chars().count() > 100 {
+        return error(RpcError::invalid("device_name must be 1 to 100 characters"));
+    }
+    let store = state.store.clone();
+    let paired =
+        tokio::task::spawn_blocking(move || store.pair_device(&request.code, &device_name)).await;
+    match paired {
+        Ok(Ok(Some((device, token)))) => {
+            state.pairing_failures.lock().await.succeeded();
+            let device_id = device.id;
+            Json(PairResponse { token, device_id }).into_response()
+        }
+        Ok(Ok(None)) => {
+            let now = std::time::Instant::now();
+            let mut failures = state.pairing_failures.lock().await;
+            if failures.failed(now) {
+                let mut response = error(RpcError::invalid("too many failed pairing attempts"));
+                *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+                response
+                    .headers_mut()
+                    .insert("retry-after", axum::http::HeaderValue::from_static("60"));
+                response
+            } else {
+                error(RpcError::unauthenticated(
+                    "the pairing code is wrong, already used or expired",
+                ))
+            }
+        }
+        Ok(Err(failure)) => {
+            tracing::error!(error = %failure, "pairing failed");
+            error(RpcError::internal("pairing failed"))
+        }
+        Err(failure) => {
+            tracing::error!(error = %failure, "pairing failed");
+            error(RpcError::internal("pairing failed"))
+        }
+    }
+}
+
+pub(crate) async fn not_found() -> Response {
+    error(RpcError::not_found("no such API route"))
+}
+
+/// An error as an HTTP response with the matching status.
+pub(crate) fn error(error: RpcError) -> Response {
+    let status = match error.code {
+        ErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
+        ErrorCode::Forbidden => StatusCode::FORBIDDEN,
+        ErrorCode::NotFound => StatusCode::NOT_FOUND,
+        ErrorCode::Invalid => StatusCode::BAD_REQUEST,
+        ErrorCode::Conflict => StatusCode::CONFLICT,
+        ErrorCode::BudgetExceeded => StatusCode::PAYMENT_REQUIRED,
+        ErrorCode::BudgetFault => StatusCode::LOCKED,
+        ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(ErrorBody { error })).into_response()
+}
+
+/// Serves the built web app for every other path, with `index.html` for paths that are not
+/// files so the app's own routes (such as `/pair`) work. Without a built app, a placeholder.
+pub(crate) fn with_web_app(api: Router, web_dir: &Path) -> Router {
+    if web_dir.join("index.html").is_file() {
+        let web_dir = web_dir.to_path_buf();
+        api.fallback(axum::routing::any(move |uri: Uri| {
+            let web_dir = web_dir.clone();
+            async move { serve_web_file(&web_dir, uri).await }
+        }))
+    } else {
+        api.fallback(|| async { Html(PLACEHOLDER) })
+    }
+}
+
+async fn serve_web_file(web_dir: &Path, uri: Uri) -> Response {
+    let Ok(root) = tokio::fs::canonicalize(web_dir).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut relative = Path::new(uri.path().trim_start_matches('/')).to_path_buf();
+    if relative
+        .components()
+        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut target = web_dir.join(&relative);
+    let canonical = tokio::fs::canonicalize(&target).await;
+    let resolved = match canonical {
+        Ok(path) if path.starts_with(&root) && path.is_file() => path,
+        Ok(path) if !path.starts_with(&root) => return StatusCode::NOT_FOUND.into_response(),
+        Ok(_) => {
+            relative = Path::new("index.html").to_path_buf();
+            target = web_dir.join(relative);
+            match tokio::fs::canonicalize(target).await {
+                Ok(path) if path.starts_with(&root) && path.is_file() => path,
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        Err(_) => {
+            relative = Path::new("index.html").to_path_buf();
+            target = web_dir.join(relative);
+            match tokio::fs::canonicalize(target).await {
+                Ok(path) if path.starts_with(&root) && path.is_file() => path,
+                _ => return StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    };
+    let file = match tokio::fs::File::open(&resolved).await {
+        Ok(file) => file,
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    // The length is the header only. The body is the file, read as it is sent.
+    let content_length = match file.metadata().await {
+        Ok(metadata) => metadata.len(),
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let content_type = match resolved.extension().and_then(|ext| ext.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        _ => "application/octet-stream",
+    };
+    Response::builder()
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, content_length)
+        .body(Body::from_stream(ReaderStream::new(file)))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use http_body::Body as HttpBody;
+    use http_body_util::BodyExt;
+
+    /// `Body::from(bytes)` reports an exact length. A file stream does not, so this fails if the
+    /// handler reads the whole file into memory first.
+    #[tokio::test]
+    async fn a_static_file_is_streamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = vec![7_u8; 256 * 1024];
+        std::fs::write(dir.path().join("app.js"), &bytes).unwrap();
+
+        let response = super::serve_web_file(dir.path(), "/app.js".parse().unwrap()).await;
+
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = response.into_body();
+        assert_eq!(
+            HttpBody::size_hint(&body).exact(),
+            None,
+            "a streamed file has no exact size hint"
+        );
+        let collected = body.collect().await.unwrap().to_bytes();
+        assert_eq!(&collected[..], &bytes[..]);
+    }
+}
