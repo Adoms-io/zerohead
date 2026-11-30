@@ -25,7 +25,7 @@ colors:
   action: "#ece7dc"
   action-text: "#191917"
   action-hover: "#fbf7ee"
-  field-line: "#6e6a62"
+  field-line: "#7a756c"
   # Light theme: the same roles, the same names with a light- prefix.
   light-working-page: "#f3f1ec"
   light-working-side: "#e9e6df"
@@ -44,9 +44,9 @@ colors:
   light-line: "rgb(29 28 25 / .12)"
   light-text: "#1d1c19"
   light-text-secondary: "#4a463f"
-  light-text-muted: "#655f55"
+  light-text-muted: "#5f5a50"
   light-water: "#3c7f74"
-  light-light: "#8c5208"
+  light-light: "#824d06"
   light-action: "#1d1c19"
   light-action-text: "#f3f1ec"
   light-action-hover: "#33312c"
@@ -166,7 +166,7 @@ There are two themes. **Dark** is the default and the one the pictures show; **l
 
 - **Stone** surfaces: page `#191917`, sidebar `#141412` (one step darker), raised `#272623` for cards and the write box. These three are the working state; quiet, needs you and stopped have their own sets (see the frontmatter), only a few shades away. Hover, current and line are see-through and the same in every state.
 - **Text**: `#ece7dc` for what matters, `#c2bcaf` for supporting text, `#a8a295` for the quietest text.
-- **Measured contrast**, lowest across all twelve surfaces (the raised surface of "needs you" in every case): text 12.1:1, supporting 7.9:1, quietest 5.9:1, water 8.5:1, amber 7.0:1. The main button's label is 14.3:1. The write box's border (`#6e6a62`) is at least 3:1 against the page around it.
+- **Measured contrast**, the lowest across every surface of every state, plain and under the current-item fill. Dark: text 9.4:1, supporting 6.2:1, quietest 4.6:1, amber 5.5:1, water 6.7:1. Light: text 11.5:1, supporting 6.3:1, quietest 4.6:1, amber 4.7:1. Water in the light theme is 3.2:1 and is never text. The main button's label is at least 14:1, and 11.5:1 on its hover in the light theme. The field line is at least 3:1 against every surface in both themes.
 - **The main button** is the text colour filled (`#ece7dc` with dark text). It is not a colour.
 
 ### Named Rules

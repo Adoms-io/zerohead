@@ -70,7 +70,7 @@ and everything not yet verified live (`plan/06-build-log.md`).
 | `crates/server/src/connect/` | Connect inside the server: the private link file (`connect-link.json`), the supervisor that keeps the link in step with it, remote sessions (served by `ws::serve`), refusals, status, pushes through the service |
 | `connect/` | The hosted Connect service (TypeScript, Cloudflare Workers): accounts, relay, access passes, push relay. `connect/PROTOCOL.md` is the wire contract; `connect/README.md` |
 | `connect/device/` | The device library a browser uses to reach a computer through the relay. `connect/device/README.md` |
-| `design/` | `@zerohead/design`: `DESIGN.md` as CSS, no build step. `tokens.css` (colours of both themes and the four agents' states, fonts, corners, spacing; also the names the app used before), `fonts.css` with `fonts/` (Newsreader, Figtree, IBM Plex Mono as `woff2`, licences in `fonts/LICENSES/`), `tailwind.css` (an `@theme inline` map), `scripts/check.mjs` (values against `DESIGN.md`, and contrast). `web/` links it (`link:../design`) |
+| `design/` | `@zerohead/design`: `DESIGN.md` as CSS, no build step. `tokens.css` (colours of both themes and the four agents' states, fonts, corners, spacing; also the names the app used before), `fonts.css` with `fonts/` (Newsreader, Figtree, IBM Plex Mono as `woff2`, licences in `fonts/LICENSES/`), `tailwind.css` (an `@theme inline` map), `scripts/check.mjs` (values against `DESIGN.md`, what the app's old names point at, and contrast on every surface of every state, plain and under the current-item fill). `web/` links it (`link:../design`) |
 | `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand. `web/public/push-sw.js` is the Web Push and notification-tap code, imported by the generated service worker (`importScripts` in `web/vite.config.ts`) |
 | `web/src/hosted/` | Only the hosted build (`--mode hosted`, flag `__ZEROHEAD_HOSTED__`): the relay socket and its framing, sign in, this device, computers, the connection-problem screen, the account calls. `web/src/api/problems.ts` maps every close code to a state. The one API client (`web/src/api/ws.ts`) connects either way. Output: `web/dist-hosted` |
 | `connect/src/hosted-app.ts` | How the Connect worker serves `web/dist-hosted`: the headers and the policy of every response that carries the app (`plan/05` §9, "The hosted app") |
@@ -92,12 +92,15 @@ Cursor (sidecar) is planned.
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,
   running as a per-user background service. No WSL requirement.
 - **Web UI:** React 19 + Vite + Tailwind v4, served by the server and
-  installable as a PWA. No desktop app for now. Colours, fonts and corners come from
-  `design/` (`DESIGN.md`): a dark theme (default) and a light one, picked in Settings (System,
-  Dark, Light; kept in `localStorage` as `zerohead.theme`, applied as `data-theme` on `<html>`
-  by `web/src/lib/theme.ts` before the first render). The page tint follows
-  `data-agents-state` on `<html>`. Fonts are self-hosted files: Figtree (text), Newsreader
-  (titles), IBM Plex Mono (code).
+  installable as a PWA. No desktop app for now. Colours and fonts come from `design/`
+  (`DESIGN.md`): a dark theme (default) and a light one, picked in Settings (System, Dark,
+  Light; kept in `localStorage` as `zerohead.theme` and applied as `data-theme` on `<html>`,
+  before the first paint by `web/public/theme-boot.js`, a plain script file, and on a change
+  by `web/src/lib/theme.ts`; a unit test keeps the two in step). The page tint follows
+  `data-agents-state` on `<html>` (nothing sets it yet). Self-hosted font files: Figtree for
+  text and IBM Plex Mono for code are in use; Newsreader ships but titles move to it in step 2.
+  Corners and sizes are still Tailwind's (`rounded-lg`, …); `design/`'s radii and spacing are
+  defined but not used yet.
 - **Connect service:** hosted accounts (Better Auth) and our own relay, in
   TypeScript. Each computer keeps one outbound WebSocket to the relay, and
   traffic is end-to-end encrypted. No Cloudflare Tunnels. Runs on Cloudflare
@@ -136,7 +139,7 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Run the hosted app locally | `pnpm --dir web build:hosted`, then `pnpm --dir connect db:migrate:local` and `pnpm --dir connect dev` (needs `connect/.dev.vars`, see `connect/README.md`): the service and the app at `http://127.0.0.1:8787`. Link a computer with `cargo run -p zerohead -- connect --url http://127.0.0.1:8787`. The app is only served from the service's own address |
 | Web dev server | `pnpm --dir web dev` (proxies `/ws` and `/api` to the server) |
 | Web check & test | `pnpm --dir web typecheck && pnpm --dir web test` |
-| Design check | `pnpm --dir design check` (no install needed): every colour, corner and spacing value of `DESIGN.md` against `design/tokens.css`, and contrast in both themes and all four agents' states. Change both files together |
+| Design check | `pnpm --dir design check` (no install needed): every colour, corner and spacing value of `DESIGN.md` against `design/tokens.css`, the old names' targets, and contrast in both themes and all four agents' states; it prints the lowest ratios (`DESIGN.md`'s "Measured contrast"). Change both files together |
 | Web build | `pnpm --dir web build` (outputs `web/dist`); `pnpm --dir web build:hosted` builds the hosted app (outputs `web/dist-hosted`, which the Connect worker serves) |
 | Web browser test | `pnpm --dir web e2e` (Playwright). Not part of CI. `connectors.spec.ts` starts the stand-in MCP server (builds the `standin` example) |
 | Real-agent smoke | `ZEROHEAD_REAL_AGENTS=1 cargo test -p zerohead-server --test real_agents -- --ignored --nocapture real_claude` (and `real_codex`). Ignored unless that variable is set. Each run spends the subscription. Never run these in CI, and never run them unless the owner asks |
