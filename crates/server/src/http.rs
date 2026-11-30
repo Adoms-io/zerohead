@@ -93,18 +93,64 @@ pub(crate) fn error(error: RpcError) -> Response {
     (status, Json(ErrorBody { error })).into_response()
 }
 
+/// The built web app inside the program (the `embedded-web` feature), as sorted `(path, bytes)`.
+#[cfg(feature = "embedded-web")]
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/web_app.rs"));
+}
+#[cfg(feature = "embedded-web")]
+static EMBEDDED: Option<&[(&str, &[u8])]> = Some(embedded::FILES);
+#[cfg(not(feature = "embedded-web"))]
+static EMBEDDED: Option<&[(&str, &[u8])]> = None;
+
 /// Serves the built web app for every other path, with `index.html` for paths that are not
-/// files so the app's own routes (such as `/pair`) work. Without a built app, a placeholder.
-pub(crate) fn with_web_app(api: Router, web_dir: &Path) -> Router {
-    if web_dir.join("index.html").is_file() {
-        let web_dir = web_dir.to_path_buf();
-        api.fallback(axum::routing::any(move |uri: Uri| {
-            let web_dir = web_dir.clone();
-            async move { serve_web_file(&web_dir, uri).await }
-        }))
-    } else {
-        api.fallback(|| async { Html(PLACEHOLDER) })
+/// files so the app's own routes (such as `/pair`) work. `web_dir` is a folder that holds the
+/// app; `None` is the app inside the program. Without either, a placeholder.
+pub(crate) fn with_web_app(api: Router, web_dir: Option<&Path>) -> Router {
+    match (web_dir, EMBEDDED) {
+        (Some(web_dir), _) if web_dir.join("index.html").is_file() => {
+            let web_dir = web_dir.to_path_buf();
+            api.fallback(axum::routing::any(move |uri: Uri| {
+                let web_dir = web_dir.clone();
+                async move { serve_web_file(&web_dir, uri).await }
+            }))
+        }
+        (None, Some(files)) => api.fallback(axum::routing::any(move |uri: Uri| async move {
+            serve_embedded(files, &uri)
+        })),
+        _ => api.fallback(|| async { Html(PLACEHOLDER) }),
     }
+}
+
+/// The app inside the program, answered exactly as [`serve_web_file`] answers for a folder that
+/// holds the same files.
+fn serve_embedded(files: &'static [(&'static str, &'static [u8])], uri: &Uri) -> Response {
+    let mut parts = Vec::new();
+    for part in Path::new(uri.path().trim_start_matches('/')).components() {
+        match part {
+            std::path::Component::Normal(part) => match part.to_str() {
+                Some(part) => parts.push(part),
+                None => return StatusCode::NOT_FOUND.into_response(),
+            },
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+    let find = |name: &str| files.iter().find(|(path, _)| *path == name);
+    // A path ending in `/` is a folder, never a file, as for the folder.
+    let file = if uri.path().ends_with('/') {
+        None
+    } else {
+        find(&parts.join("/"))
+    };
+    let Some((name, bytes)) = file.or_else(|| find("index.html")) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let extension = Path::new(name).extension().and_then(|ext| ext.to_str());
+    Response::builder()
+        .header(header::CONTENT_TYPE, content_type(extension))
+        .header(header::CONTENT_LENGTH, bytes.len())
+        .body(Body::from(*bytes))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn serve_web_file(web_dir: &Path, uri: Uri) -> Response {
@@ -118,10 +164,14 @@ async fn serve_web_file(web_dir: &Path, uri: Uri) -> Response {
     {
         return StatusCode::NOT_FOUND.into_response();
     }
+    // A path ending in `/` names a folder, never a file. Linux and Windows refuse to resolve
+    // `file/` by themselves; macOS resolves it to the file, so say it here and every system
+    // answers alike (and as the app inside the program does).
+    let names_folder = uri.path().ends_with('/');
     let mut target = web_dir.join(&relative);
     let canonical = tokio::fs::canonicalize(&target).await;
     let resolved = match canonical {
-        Ok(path) if path.starts_with(&root) && path.is_file() => path,
+        Ok(path) if path.starts_with(&root) && path.is_file() && !names_folder => path,
         Ok(path) if !path.starts_with(&root) => return StatusCode::NOT_FOUND.into_response(),
         Ok(_) => {
             relative = Path::new("index.html").to_path_buf();
@@ -149,7 +199,16 @@ async fn serve_web_file(web_dir: &Path, uri: Uri) -> Response {
         Ok(metadata) => metadata.len(),
         Err(_) => return StatusCode::NOT_FOUND.into_response(),
     };
-    let content_type = match resolved.extension().and_then(|ext| ext.to_str()) {
+    let content_type = content_type(resolved.extension().and_then(|ext| ext.to_str()));
+    Response::builder()
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, content_length)
+        .body(Body::from_stream(ReaderStream::new(file)))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn content_type(extension: Option<&str>) -> &'static str {
+    match extension {
         Some("html") => "text/html; charset=utf-8",
         Some("js") => "text/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
@@ -159,12 +218,7 @@ async fn serve_web_file(web_dir: &Path, uri: Uri) -> Response {
         Some("ico") => "image/x-icon",
         Some("woff2") => "font/woff2",
         _ => "application/octet-stream",
-    };
-    Response::builder()
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CONTENT_LENGTH, content_length)
-        .body(Body::from_stream(ReaderStream::new(file)))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    }
 }
 
 #[cfg(test)]
@@ -191,6 +245,65 @@ mod tests {
         );
         let collected = body.collect().await.unwrap().to_bytes();
         assert_eq!(&collected[..], &bytes[..]);
+    }
+
+    /// The app inside the program answers every path as a folder holding the same files does.
+    #[tokio::test]
+    async fn the_embedded_app_answers_like_the_folder() {
+        static FILES: &[(&str, &[u8])] = &[
+            ("assets/index-B4x9qZ.js", b"console.log('app')"),
+            ("fonts/figtree.woff2", b"wOF2"),
+            ("index.html", b"<h1>the app</h1>"),
+            ("sw.js", b"self.addEventListener('fetch', () => {})"),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in FILES {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let paths = [
+            "/",
+            "/index.html",
+            "/assets/index-B4x9qZ.js",
+            "/assets/index-B4x9qZ.js/",
+            "/fonts/figtree.woff2",
+            "/sw.js",
+            "/pair",
+            "/companies/0190/tasks",
+            "/assets",
+            "/assets/missing-123.js",
+            "/../index.html",
+            "/assets/../sw.js",
+        ];
+        for path in paths {
+            let uri: axum::http::Uri = path.parse().unwrap();
+            let embedded = super::serve_embedded(FILES, &uri);
+            let folder = super::serve_web_file(dir.path(), uri).await;
+            assert_eq!(embedded.status(), folder.status(), "{path}");
+            for name in [
+                axum::http::header::CONTENT_TYPE,
+                axum::http::header::CONTENT_LENGTH,
+                axum::http::header::CACHE_CONTROL,
+            ] {
+                assert_eq!(
+                    embedded.headers().get(&name),
+                    folder.headers().get(&name),
+                    "{path}: {name}"
+                );
+            }
+            let embedded = embedded.into_body().collect().await.unwrap().to_bytes();
+            let folder = folder.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(embedded, folder, "{path}");
+        }
+        let font = super::serve_embedded(FILES, &"/fonts/figtree.woff2".parse().unwrap());
+        assert_eq!(
+            font.headers()[axum::http::header::CONTENT_TYPE],
+            "font/woff2"
+        );
+        let route = super::serve_embedded(FILES, &"/pair".parse().unwrap());
+        let route = route.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&route[..], b"<h1>the app</h1>", "app routes get index.html");
     }
 
     #[tokio::test]

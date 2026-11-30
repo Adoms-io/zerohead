@@ -1,0 +1,341 @@
+//! `zerohead service install | uninstall | status`: zerohead as a per-user background service
+//! (`zerohead_runner::platform::service`). Installing starts the server, waits until this
+//! service's own process answers, and prints the address and, while no browser is paired, a
+//! pairing link.
+//!
+//! An install keeps the data folder, the bind address and the port the installed unit already
+//! has, unless this command gives one (a flag or its variable), so an update never moves it.
+
+use std::ffi::OsString;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use zerohead_runner::platform::service::{Installed, Service, ServiceCommand, ServiceState};
+use zerohead_store::Store;
+
+/// How long `install` waits for the server to answer.
+const PATIENCE: Duration = Duration::from_secs(30);
+const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+const DEFAULT_PORT: u16 = 4747;
+
+/// The settings of this command. `home` is the default data folder when it was not given.
+pub struct Wanted {
+    pub home: PathBuf,
+    pub home_given: bool,
+    pub bind: IpAddr,
+    pub bind_given: bool,
+    pub port: u16,
+    pub port_given: bool,
+}
+
+/// The data folder, bind address and port an installed unit passes to `serve`.
+#[derive(Debug, Default, PartialEq)]
+struct UnitSettings {
+    home: Option<PathBuf>,
+    bind: Option<IpAddr>,
+    port: Option<u16>,
+}
+
+fn unit_settings(service: &Service) -> Result<Option<UnitSettings>> {
+    let Some(args) = service.installed_args()? else {
+        return Ok(None);
+    };
+    parse_settings(&args).map(Some)
+}
+
+fn parse_settings(args: &[String]) -> Result<UnitSettings> {
+    let value = |flag: &str| {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|at| args.get(at + 1))
+    };
+    Ok(UnitSettings {
+        home: value("--home").map(PathBuf::from),
+        bind: value("--bind")
+            .map(|bind| bind.parse())
+            .transpose()
+            .context("the installed service has an unreadable --bind")?,
+        port: value("--port")
+            .map(|port| port.parse())
+            .transpose()
+            .context("the installed service has an unreadable --port")?,
+    })
+}
+
+/// Picks each setting: given on this command, else the unit's, else the default. Returns the
+/// settings and the lines that say what was kept or changed.
+fn resolve(wanted: &Wanted, unit: &UnitSettings) -> (PathBuf, IpAddr, u16, Vec<String>) {
+    let mut kept = Vec::new();
+    let mut said = Vec::new();
+    let mut pick =
+        |name: &str, given: bool, mine: String, theirs: Option<String>, default: String| {
+            match theirs {
+                Some(theirs) if !given => {
+                    if theirs != default {
+                        kept.push(format!("{name} {theirs}"));
+                    }
+                    theirs
+                }
+                Some(theirs) if theirs != mine => {
+                    said.push(format!("The {name} changes from {theirs} to {mine}."));
+                    mine
+                }
+                _ => mine,
+            }
+        };
+    let home = pick(
+        "data folder",
+        wanted.home_given,
+        wanted.home.display().to_string(),
+        unit.home.as_ref().map(|home| home.display().to_string()),
+        wanted.home.display().to_string(),
+    );
+    let bind = pick(
+        "bind address",
+        wanted.bind_given,
+        wanted.bind.to_string(),
+        unit.bind.map(|bind| bind.to_string()),
+        DEFAULT_BIND.to_string(),
+    );
+    let port = pick(
+        "port",
+        wanted.port_given,
+        wanted.port.to_string(),
+        unit.port.map(|port| port.to_string()),
+        DEFAULT_PORT.to_string(),
+    );
+    if !kept.is_empty() {
+        said.insert(
+            0,
+            format!(
+                "Keeping what the installed service has: {}.",
+                kept.join(", ")
+            ),
+        );
+    }
+    (
+        PathBuf::from(home),
+        bind.parse().unwrap_or(DEFAULT_BIND),
+        port.parse().unwrap_or(DEFAULT_PORT),
+        said,
+    )
+}
+
+/// Whether this service's own process is running and listening on `port`.
+fn ours(service: &Service, port: u16) -> Result<bool> {
+    let active = matches!(service.state()?, ServiceState::Installed { ref active, .. } if active == "active");
+    Ok(active && service.listens_on(port)?)
+}
+
+pub fn install(service: &Service, wanted: &Wanted) -> Result<()> {
+    let unit = unit_settings(service)?.unwrap_or_default();
+    let (home, bind, port, said) = resolve(wanted, &unit);
+    let home = std::path::absolute(home)?;
+    let address = super::local_address(bind, port);
+    // Something else answering at the address would look like this server. Refuse before
+    // changing anything, unless it is this service's own process (an update on the same port).
+    if !ours(service, port)? && super::health(address).is_some() {
+        bail!(
+            "something already answers at http://{address}. Stop it first, or install on another port with --port"
+        );
+    }
+    for line in &said {
+        println!("{line}");
+    }
+    let program = std::env::current_exe().context("cannot find this program's own path")?;
+    let args = [
+        OsString::from("--home"),
+        home.clone().into_os_string(),
+        OsString::from("--bind"),
+        OsString::from(bind.to_string()),
+        OsString::from("--port"),
+        OsString::from(port.to_string()),
+        OsString::from("serve"),
+        // The service writes no pairing code to the journal; this command prints the link.
+        OsString::from("--no-pairing-code"),
+    ];
+    let command = ServiceCommand {
+        program: program.clone(),
+        args: args.to_vec(),
+        path: std::env::var_os("PATH"),
+    };
+    let unit = match service.install(&command)? {
+        Installed::NoManager { reason } => {
+            println!("zerohead cannot run as a background service here: {reason}.");
+            println!("Start it yourself whenever you want to use it, and keep that terminal open:");
+            println!();
+            println!("  {} serve", program.display());
+            println!();
+            println!("It prints its address and a link to pair your browser.");
+            return Ok(());
+        }
+        Installed::Started { unit } => unit,
+    };
+    // Only this service's own process counts as an answer.
+    let started = Instant::now();
+    while !(ours(service, port)? && super::health(address).is_some()) {
+        if started.elapsed() > PATIENCE {
+            bail!(
+                "the service {name} was started but does not answer at http://{address}. See `journalctl --user -u {name}`",
+                name = service.name
+            );
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let until = if service.runtime {
+        "until this computer restarts"
+    } else {
+        "and starts again when you log in"
+    };
+    println!(
+        "zerohead is running in the background as your user service {} ({until}).",
+        service.name
+    );
+    if Service::lingers() == Some(false) {
+        println!(
+            "It stops when you log out of your last session, which cancels runs that are still going. To keep it running, you can turn on `loginctl enable-linger` yourself."
+        );
+    }
+    println!("Service file: {}", unit.display());
+    println!("Data folder: {}", home.display());
+    println!("Address: http://localhost:{port}");
+    let store = Store::open(&home)?;
+    if store.list_devices()?.is_empty() {
+        println!();
+        println!("Pair this browser: open the link below. The code works once.");
+        super::pair(&store, port)?;
+    } else {
+        println!("To pair another browser: zerohead pair");
+    }
+    Ok(())
+}
+
+pub fn uninstall(service: &Service, home: &Path) -> Result<()> {
+    // The data folder the service really used, read before its file goes.
+    let used = unit_settings(service)
+        .ok()
+        .flatten()
+        .and_then(|unit| unit.home)
+        .unwrap_or_else(|| home.to_path_buf());
+    match service.uninstall()? {
+        Some(unit) => println!(
+            "Stopped and removed the user service {} ({}).",
+            service.name,
+            unit.display()
+        ),
+        None => println!("No user service called {} is installed.", service.name),
+    }
+    println!(
+        "Your data is kept in {}. Delete that folder yourself if you want it gone.",
+        used.display()
+    );
+    Ok(())
+}
+
+pub fn status(service: &Service) -> Result<()> {
+    match service.state()? {
+        ServiceState::NotInstalled => {
+            println!("No user service called {} is installed.", service.name)
+        }
+        ServiceState::Installed {
+            unit,
+            active,
+            enabled,
+        } => {
+            println!("Service: {} ({active}, {enabled})", service.name);
+            println!("Service file: {}", unit.display());
+        }
+        ServiceState::NoManager { unit, reason } => {
+            println!("Service file: {}", unit.display());
+            println!("But {reason}.");
+        }
+    }
+    if let Some(unit) = unit_settings(service)? {
+        if let Some(home) = unit.home {
+            println!("Data folder: {}", home.display());
+        }
+        let bind = unit.bind.unwrap_or(DEFAULT_BIND);
+        println!(
+            "Address: http://{}",
+            super::local_address(bind, unit.port.unwrap_or(DEFAULT_PORT))
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wanted(given: bool) -> Wanted {
+        Wanted {
+            home: PathBuf::from("/default/zerohead"),
+            home_given: given,
+            bind: DEFAULT_BIND,
+            bind_given: given,
+            port: DEFAULT_PORT,
+            port_given: given,
+        }
+    }
+
+    #[test]
+    fn an_update_keeps_the_settings_of_the_unit() {
+        let unit = parse_settings(
+            &[
+                "--home",
+                "/my data",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                "5000",
+                "serve",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        let (home, bind, port, said) = resolve(&wanted(false), &unit);
+        assert_eq!(
+            (home, bind, port),
+            (PathBuf::from("/my data"), DEFAULT_BIND, 5000)
+        );
+        assert_eq!(
+            said,
+            ["Keeping what the installed service has: data folder /my data, port 5000."]
+        );
+    }
+
+    #[test]
+    fn a_given_setting_wins_and_says_what_changed() {
+        let unit =
+            parse_settings(&["--home", "/my data", "--port", "5000"].map(String::from)).unwrap();
+        let mut given = wanted(false);
+        given.port = 6000;
+        given.port_given = true;
+        let (home, _, port, said) = resolve(&given, &unit);
+        assert_eq!((home, port), (PathBuf::from("/my data"), 6000));
+        assert_eq!(
+            said,
+            [
+                "Keeping what the installed service has: data folder /my data.",
+                "The port changes from 5000 to 6000."
+            ]
+        );
+    }
+
+    #[test]
+    fn without_a_unit_the_defaults_and_nothing_said() {
+        let (home, bind, port, said) = resolve(&wanted(false), &UnitSettings::default());
+        assert_eq!(
+            (home, bind, port),
+            (
+                PathBuf::from("/default/zerohead"),
+                DEFAULT_BIND,
+                DEFAULT_PORT
+            )
+        );
+        assert!(said.is_empty());
+        assert!(parse_settings(&["--port".into(), "x".into()]).is_err());
+    }
+}

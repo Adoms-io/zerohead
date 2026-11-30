@@ -27,30 +27,19 @@ Agents work as employees in an org tree. Each one has a role, a manager and inst
 | Any script or program | started as a process; the prompt arrives on its input | Test agent only |
 | Any HTTP service | called at an address you give | Test server only |
 
-## Quick start
+## Install
 
-You need:
-
-- [Rust](https://rustup.rs). The toolchain version the project pins installs itself.
-- Node 24 and [pnpm](https://pnpm.io), to build the web app.
-- git, which company memory uses.
-- At least one agent's command-line tool, installed and signed in. Claude Code is the best-tested.
+On Linux with an x86_64 processor:
 
 ```sh
-pnpm --dir web install
-pnpm --dir web build
-cargo run -p zerohead -- serve
+curl -fsSL https://zerohead.app/install.sh | sh
 ```
 
-The server prints its address, `http://127.0.0.1:4747` by default. On its first start it also prints a pairing link. Open that link in your browser to pair it. Then create a company, add an agent, create a task and assign it to the agent.
+It installs the `zerohead` program for your user in `~/.local/bin`, starts it in the background as your own service (`systemd --user`), and prints the address, `http://localhost:4747`, and a link to pair your browser. Open the link, then create a company, add an agent, create a task and assign it to the agent. Run the command again to update; add `-s -- --uninstall` after `sh` to remove it (your data is kept). macOS and Windows are coming.
 
-To pair another browser later:
+**Not published yet.** The installer, the release build and the download address are built and tested on one machine, but no release is in the download bucket yet, so the command above does not work today. The website shows it only once the switch in [`site/content/installer.yml`](site/content/installer.yml) is turned on, after the first release is uploaded.
 
-```sh
-cargo run -p zerohead -- pair
-```
-
-Settings are environment variables: `ZEROHEAD_HOME` (the data folder), `ZEROHEAD_BIND` and `ZEROHEAD_PORT`. The full list is in [`plan/05-technical-design.md`](plan/05-technical-design.md).
+You also need git, which company memory uses, and at least one agent's command-line tool, installed and signed in. Claude Code is the best-tested. The docs: [Install](https://zerohead.app/docs/get-started/install).
 
 ## How it guards your money
 
@@ -68,7 +57,7 @@ Every run spends your subscription or your API budget, so these rules hold every
 - **Real agents:** Claude Code has had one real run. Codex, OpenCode and Pi have not yet run for real.
 - **Connectors:** nothing has contacted GitHub or any other real outside service.
 - **Connect:** nothing is deployed. It has not run on a real phone, and its encryption has not had a security review by a person. Do not rely on it before it has one.
-- **No installer yet.** You build from source.
+- **Install:** the Linux installer has run end to end on one machine (Ubuntu under WSL 2), against a release built there and served locally. No release is published yet, and it has not run on other distributions, on ARM, or on a machine without systemd.
 
 The full account, with every decision made during the build and the questions still open, is in [`plan/06-build-log.md`](plan/06-build-log.md).
 
@@ -79,13 +68,23 @@ The full account, with every decision made during the build and the questions st
 | `crates/` | The Rust server: the API, the scheduler, the agent adapters, company memory, connectors, the Connect client, and the `zerohead` command |
 | `web/` | The web app (React) |
 | `design/` | The design tokens and fonts the web app and the website share |
-| `site/` | The website and its docs (Nuxt, static files; not deployed yet). See [`site/README.md`](site/README.md) |
+| `site/` | The website and its docs (Nuxt, static files, and the Worker that serves downloads), at https://zerohead.app. See [`site/README.md`](site/README.md) |
 | `connect/` | The hosted Connect service (TypeScript, for Cloudflare Workers) and the library a browser uses to reach a computer |
 | `plan/` | How zerohead is designed and built. Start with [`plan/04-first-build.md`](plan/04-first-build.md) and [`plan/05-technical-design.md`](plan/05-technical-design.md) |
 | `docs/` | Background specifications written before the build |
 | `scripts/` | Developer scripts |
 
 ## Development
+
+To work on zerohead itself, build it from source. You need [Rust](https://rustup.rs) (the toolchain version the project pins installs itself), Node 24 and [pnpm](https://pnpm.io), and git.
+
+```sh
+pnpm --dir web install
+pnpm --dir web build
+cargo run -p zerohead -- serve
+```
+
+The server prints its address and, on its first start, a pairing link. If an installed zerohead is running, give this one another `--port` and `--home`. `cargo run -p zerohead -- pair` prints a new pairing link. Settings are environment variables: `ZEROHEAD_HOME` (the data folder), `ZEROHEAD_BIND` and `ZEROHEAD_PORT`; the full list is in [`plan/05-technical-design.md`](plan/05-technical-design.md).
 
 Run these from the repository root.
 
@@ -99,6 +98,8 @@ Run these from the repository root.
 | Web app with live reload | `pnpm --dir web dev` |
 | Check and test the Connect service | `pnpm --dir connect install`, then `pnpm --dir connect typecheck && pnpm --dir connect test` |
 | Run Connect end to end on one machine | `pnpm --dir connect interop` |
+| Build a Linux release (uploads nothing) | `scripts/release-linux.sh <folder>` |
+| Test the installer against that release | `scripts/test-install.sh <folder>` |
 
 Tests never start a real agent. They use a test agent that ships in `crates/fake-agent`.
 

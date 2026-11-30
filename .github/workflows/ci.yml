@@ -57,6 +57,16 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # Release builds put the web app inside the program (feature embedded-web). Compile and lint
+      # that, and ask the router for the app, with a two-file stand-in for web/dist.
+      - name: The web app inside the program (embedded-web)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          ZEROHEAD_EMBED_WEB_DIR: ${{ github.workspace }}/crates/server/tests/web-fixture
+        run: |
+          cargo clippy -p zerohead --features embedded-web --all-targets -- -D warnings
+          cargo test -p zerohead-server --features embedded-web --test api embedded_web_app
+
       # Every test runs even after one fails, so one run shows every failure on a system.
       - name: Test
         run: cargo test --workspace --no-fail-fast

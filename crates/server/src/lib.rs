@@ -38,6 +38,10 @@ use zerohead_core::RpcError;
 use zerohead_engine::{Engine, EngineConfig, EngineError};
 use zerohead_store::{Store, StoreError};
 
+/// Whether this program carries the built web app inside it (the `embedded-web` feature, which
+/// only release builds turn on).
+pub const EMBEDDED_WEB_APP: bool = cfg!(feature = "embedded-web");
+
 /// How long a pairing code works.
 pub const PAIRING_CODE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
@@ -47,8 +51,10 @@ pub struct Config {
     pub bind: IpAddr,
     /// 0 picks a free port.
     pub port: u16,
-    /// The built web app. A placeholder page is served when the folder does not exist.
-    pub web_dir: PathBuf,
+    /// A folder that holds the built web app. `None` serves the app built into the program (the
+    /// `embedded-web` feature, [`EMBEDDED_WEB_APP`]). A placeholder page is served when the folder
+    /// has no `index.html`, or for `None` when no app is built in.
+    pub web_dir: Option<PathBuf>,
     /// Additional host names accepted by the HTTP and WebSocket endpoints.
     pub allowed_hosts: Vec<String>,
     /// Scheduler settings. `mcp_url` is filled in by the server.
@@ -204,7 +210,7 @@ impl Server {
         let push_state = state.clone();
         tokio::spawn(async move { push::listen(push_state, events).await });
         let connect = tokio::spawn(connect::supervise(state.clone()));
-        let app = router(state.clone(), &config.web_dir);
+        let app = router(state.clone(), config.web_dir.as_deref());
         let stop = state.shutdown.clone();
         let serving = tokio::spawn(async move {
             let serve = axum::serve(listener, app).with_graceful_shutdown(stop.cancelled_owned());
@@ -280,7 +286,7 @@ fn local_address(address: SocketAddr) -> SocketAddr {
     SocketAddr::new(ip, address.port())
 }
 
-fn router(state: AppState, web_dir: &std::path::Path) -> Router {
+fn router(state: AppState, web_dir: Option<&std::path::Path>) -> Router {
     let api = Router::new()
         .route("/api/health", get(http::health))
         .route("/api/pair", post(http::pair))

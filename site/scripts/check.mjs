@@ -7,18 +7,23 @@
 // - opens the home page and two docs pages, follows a link, opens search (Ctrl K), types, follows a
 //   result, closes it with Escape, presses a copy button and opens the phone menu; fails on any
 //   request to another address, any same-origin request that fails, and any console error;
-// - checks the three fonts loaded from the site itself;
+// - checks the three fonts loaded from the site itself (the code font where code is shown);
 // - checks every colour on screen (search open too) is one of the design tokens;
 // - tabs through the home page and a docs page: every link and button is reached, with a ring;
 // - checks the running line stands still under reduced motion, an unknown address answers 404,
-//   /docs opens the Quickstart, and nothing scrolls sideways at 360 px;
+//   /docs opens Install, and nothing scrolls sideways at 360 px;
 // - checks every corner on screen is a corner token;
 // - checks the words follow NUXT_PUBLIC_REPO_URL, read from the build: no file of the build (pages,
 //   payloads, content dumps, scripts) holds the sentences of the words file not in use; empty, a
 //   notice on every docs page and no clone command or GitHub link; set, the GitHub links and the
-//   clone command on the Quickstart and Build from source;
+//   clone command on Build from source;
+// - checks the words follow the installer switch (content/installer.yml), read from the build: off,
+//   no file of the build mentions /install.sh or curl -fsSL, or holds the words of content/install/ready.yml, and
+//   /install.sh is not served; on, the command is on the home page and the Install page, and
+//   /install.sh is served as public/install.sh; either way, no page outside Contributing shows a
+//   build command (cargo, pnpm, git clone);
 // - on the phone, Escape and a search opened from the menu return focus to the menu button;
-// - with a folder given, saves screenshots of the home page (full) and the Quickstart at
+// - with a folder given, saves screenshots of the home page (full) and Install at
 //   1440x900 and 360x780, and of the top of both, dark, ending -private or -public.
 import { mkdir, readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -36,7 +41,8 @@ const origin = new URL(url).origin
 const browser = await chromium.launch()
 const failures = []
 const fail = msg => failures.push(msg)
-const QUICKSTART = '/docs/get-started/quickstart'
+const INSTALL = '/docs/get-started/install'
+const COMMAND = 'curl -fsSL https://zerohead.app/install.sh | sh'
 
 // Which build this is: the public repository address as the pages carry it.
 const indexHtml = await readFile('.output/public/index.html', 'utf8')
@@ -78,7 +84,7 @@ const caseName = repoUrl ? 'public' : 'private'
   }
 
   // What each case must show.
-  const NOTICE = 'The source is not public yet. These pages describe'
+  const NOTICE = 'The source is not public yet. It will be published under MIT. The pages under Contributing'
   for (const p of files.filter(f => f.endsWith('.html') && f.startsWith('.output/public/docs/'))) {
     const html = await readFile(p, 'utf8')
     const name = p.replace('.output/public/', '')
@@ -86,12 +92,53 @@ const caseName = repoUrl ? 'public' : 'private'
     if (repoUrl && !html.includes(`href="${repoUrl}"`)) fail(`public: ${name} has no GitHub link`)
   }
   if (!repoUrl && !indexHtml.includes('The source is not public yet. It will be published under MIT.')) fail('private: the home page has no "not public yet" status')
-  if (!repoUrl && !indexHtml.includes('Once the source is published, this is all it takes:')) fail('private: "Start it." has no line above the commands')
   if (repoUrl && !indexHtml.includes('Free and open source under MIT.')) fail('public: the home page has no "Free and open source" status')
   if (repoUrl) {
-    for (const page of ['docs/get-started/quickstart.html', 'docs/get-started/build-from-source.html']) {
+    for (const page of ['docs/contributing/build-from-source.html']) {
       if (!(await readFile(`.output/public/${page}`, 'utf8')).includes(`git clone ${repoUrl.replace(/\/$/, '')}.git`)) fail(`public: ${page} has no clone command with the address`)
     }
+  }
+}
+
+// Which installer position this build is in: the command on the home page means on.
+const installer = indexHtml.includes(COMMAND) ? 'on' : 'off'
+{
+  const files = []
+  const walk = async (dir) => {
+    for (const e of await readdir(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name)
+      if (e.isDirectory()) await walk(p)
+      else files.push(p)
+    }
+  }
+  await walk('.output/public')
+  // The sentences of the install words not in use (not their link addresses, which both share).
+  const unused = await readFile(`content/install/${installer === 'on' ? 'coming' : 'ready'}.yml`, 'utf8')
+  const banned = [...unused.matchAll(/^\s*\w+:\s*(.+)$/gm)]
+    .map(m => m[1].trim().replace(/^["']|["']$/g, ''))
+    .filter(v => v.length > 20 && !v.startsWith('/'))
+  if (installer === 'off') banned.push('/install.sh', 'curl -fsSL')
+  for (const p of files) {
+    const name = p.replace('.output/public/', '')
+    let text = await readFile(p, 'latin1')
+    if (text.startsWith('H4sI')) text = gunzipSync(Buffer.from(text.trim(), 'base64')).toString('utf8')
+    for (const phrase of banned) {
+      if (text.includes(phrase)) fail(`installer ${installer}: ${name} contains "${phrase}"`)
+    }
+    // No build command on the user's path: every page outside Contributing.
+    if (name.endsWith('.html') && !name.startsWith('docs/contributing/')) {
+      const shown = text.replace(/<script[\s\S]*?<\/script>/g, '')
+      for (const command of ['cargo ', 'pnpm ', 'git clone', 'rustup ']) {
+        if (shown.includes(command)) fail(`installer ${installer}: ${name} shows a build command ("${command.trim()}")`)
+      }
+    }
+  }
+  const served = files.includes('.output/public/install.sh')
+  if (installer === 'off' && served) fail('installer off: the build serves /install.sh')
+  if (installer === 'on') {
+    if (!served) fail('installer on: the build does not serve /install.sh')
+    else if (await readFile('.output/public/install.sh', 'utf8') !== await readFile('public/install.sh', 'utf8')) fail('installer on: /install.sh is not public/install.sh')
+    if (!(await readFile('.output/public/docs/get-started/install.html', 'utf8')).includes(COMMAND)) fail('installer on: the Install page has no install command')
   }
 }
 
@@ -179,7 +226,9 @@ async function fonts(page, where) {
   const ok = await page.evaluate(async () => {
     await document.fonts.ready
     const loaded = [...document.fonts].filter(f => f.status === 'loaded').map(f => f.family.replaceAll('"', ''))
-    return ['Figtree', 'Newsreader', 'IBM Plex Mono'].filter(f => !loaded.includes(f))
+    // The code font loads only on a page that shows code.
+    const used = ['Figtree', 'Newsreader', ...(document.querySelector('pre, code') ? ['IBM Plex Mono'] : [])]
+    return used.filter(f => !loaded.includes(f))
   })
   if (ok.length) fail(`${where}: fonts not loaded: ${ok.join(', ')}`)
 }
@@ -228,24 +277,30 @@ for (const scheme of ['dark', 'light']) {
     await fonts(page, `${scheme} home`)
     await colours(page, `${scheme} home`)
     if (shots) await page.screenshot({ path: `${shots}/home-1440-${scheme}.png`, fullPage: true })
-    if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/home-top-1440-${caseName}.png` })
+    if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/home-top-1440-${caseName}-${installer}.png` })
     await keyboard(page, `${scheme} home`)
 
     // Follow "Get started" (client-side navigation).
     await page.getByRole('link', { name: 'Get started' }).first().click()
-    await page.waitForURL(url + QUICKSTART)
-    await page.getByRole('heading', { level: 1, name: 'Quickstart' }).waitFor()
-    await page.goto(url + QUICKSTART, { waitUntil: 'networkidle' })
-    await fonts(page, `${scheme} quickstart`)
-    await colours(page, `${scheme} quickstart`)
-    if (shots) await page.screenshot({ path: `${shots}/quickstart-1440-${scheme}.png`, fullPage: true })
-    if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/quickstart-top-1440-${caseName}.png` })
-    await keyboard(page, `${scheme} quickstart`)
+    await page.waitForURL(url + INSTALL)
+    await page.getByRole('heading', { level: 1, name: 'Install' }).waitFor()
+    await page.goto(url + INSTALL, { waitUntil: 'networkidle' })
+    await fonts(page, `${scheme} install`)
+    await colours(page, `${scheme} install`)
+    if (shots) await page.screenshot({ path: `${shots}/install-1440-${scheme}.png`, fullPage: true })
+    if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/install-top-1440-${caseName}-${installer}.png` })
+    await keyboard(page, `${scheme} install`)
 
-    // Copy button.
-    await page.locator('.code-block', { hasText: 'cargo run' }).first().locator('.copy').click()
+    // /install.sh is served once the installer is on, and is not before.
+    const script = await page.request.get(url + '/install.sh')
+    if (installer === 'on' && script.status() !== 200) fail(`${scheme}: /install.sh answered ${script.status()}`)
+    if (installer === 'off' && script.status() !== 404) fail(`${scheme}: /install.sh answered ${script.status()} with the installer off`)
+
+    // Copy button (a code block on Pair a browser, there in both positions).
+    await page.goto(url + '/docs/get-started/pair-a-browser', { waitUntil: 'networkidle' })
+    await page.locator('.code-block', { hasText: 'zerohead pair' }).first().locator('.copy').click()
     const copied = await page.evaluate(() => navigator.clipboard.readText())
-    if (!copied.includes('cargo run -p zerohead -- serve')) fail(`${scheme}: the copy button copied ${JSON.stringify(copied)}`)
+    if (!copied.includes('zerohead pair')) fail(`${scheme}: the copy button copied ${JSON.stringify(copied)}`)
 
     // Search: Ctrl K opens it, typing finds pages, Enter follows a result, Escape closes it.
     await page.keyboard.press('Control+k')
@@ -271,9 +326,9 @@ for (const scheme of ['dark', 'light']) {
     await page.getByRole('heading', { level: 1, name: 'Codex' }).waitFor()
     await colours(page, `${scheme} codex`)
 
-    // /docs opens the Quickstart; an unknown address answers 404 with the 404 page.
+    // /docs opens Install; an unknown address answers 404 with the 404 page.
     await page.goto(url + '/docs', { waitUntil: 'networkidle' })
-    if (new URL(page.url()).pathname !== QUICKSTART) fail(`${scheme}: /docs went to ${page.url()}`)
+    if (new URL(page.url()).pathname !== INSTALL) fail(`${scheme}: /docs went to ${page.url()}`)
     const res = await page.goto(url + '/no-such-page', { waitUntil: 'networkidle' })
     if (res.status() !== 404) fail(`${scheme}: unknown address answered ${res.status()}`)
     if (!(await page.getByText('There is no page here.').isVisible())) fail(`${scheme}: the 404 page is missing its words`)
@@ -286,11 +341,11 @@ for (const scheme of ['dark', 'light']) {
     await page.goto(url + '/', { waitUntil: 'networkidle' })
     await noSideScroll(page, `${scheme} 360 home`)
     if (shots) await page.screenshot({ path: `${shots}/home-360-${scheme}.png`, fullPage: true })
-    if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/home-top-360-${caseName}.png` })
-    await page.goto(url + QUICKSTART, { waitUntil: 'networkidle' })
-    await noSideScroll(page, `${scheme} 360 quickstart`)
-    if (shots) await page.screenshot({ path: `${shots}/quickstart-360-${scheme}.png`, fullPage: true })
-    if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/quickstart-top-360-${caseName}.png` })
+    if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/home-top-360-${caseName}-${installer}.png` })
+    await page.goto(url + INSTALL, { waitUntil: 'networkidle' })
+    await noSideScroll(page, `${scheme} 360 install`)
+    if (shots) await page.screenshot({ path: `${shots}/install-360-${scheme}.png`, fullPage: true })
+    if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/install-top-360-${caseName}-${installer}.png` })
 
     // Focus returns to the menu button: after Escape, and after a search opened from the menu.
     const menuButton = page.locator('.menu-btn')
@@ -339,4 +394,4 @@ if (failures.length) {
   console.error(`\n${new Set(failures).size} failure(s).`)
   process.exit(1)
 }
-console.log(`Browser checks passed (${caseName} build): no other address, no console errors, tokens only, keyboard, search, 404, phone, wording.`)
+console.log(`Browser checks passed (${caseName} build, installer ${installer}): no other address, no console errors, tokens only, keyboard, search, 404, phone, wording, install.sh.`)

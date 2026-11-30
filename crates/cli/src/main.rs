@@ -1,13 +1,15 @@
-//! The `zerohead` binary: `serve`, `pair`, `status`, `connect` and `disconnect`.
+//! The `zerohead` binary: `serve`, `pair`, `status`, `service`, `connect` and `disconnect`.
 
 mod connect;
+mod service;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use etcetera::base_strategy::{BaseStrategy, choose_native_strategy};
 use zerohead_engine::EngineConfig;
 use zerohead_server::{Config, PAIRING_CODE_LIFETIME, Server};
@@ -54,12 +56,17 @@ enum Command {
         /// Maximum duration of one agent run, in seconds.
         #[arg(long, env = "ZEROHEAD_RUN_TIMEOUT_S", default_value_t = 1800)]
         run_timeout_s: u64,
-        /// The built web app. A placeholder page is served when the folder is missing.
-        #[arg(long, env = "ZEROHEAD_WEB_DIR", default_value = "web/dist")]
-        web_dir: PathBuf,
+        /// A folder holding the built web app. Without it: the app inside the program in a
+        /// release build, `web/dist` otherwise. A placeholder page is served when there is none.
+        #[arg(long, env = "ZEROHEAD_WEB_DIR")]
+        web_dir: Option<PathBuf>,
         /// Additional Host and Origin names accepted by the server, comma-separated.
         #[arg(long, env = "ZEROHEAD_ALLOWED_HOSTS", value_delimiter = ',')]
         allowed_hosts: Vec<String>,
+        /// Do not print a pairing code at start (the service uses it, so no code reaches the
+        /// journal; `zerohead service install` and `zerohead pair` print one).
+        #[arg(long, hide = true)]
+        no_pairing_code: bool,
     },
     /// Print a one-time pairing code and the pairing URL.
     Pair,
@@ -82,6 +89,32 @@ enum Command {
     },
     /// Unlink this computer from Connect, whether or not the service can be reached.
     Disconnect,
+    /// Run zerohead as your own background service, which starts again when you log in.
+    Service {
+        /// The service's name.
+        #[arg(long, env = "ZEROHEAD_SERVICE_NAME", default_value = "zerohead")]
+        name: String,
+        /// Install only until the computer restarts, outside your own service folder (for tests).
+        #[arg(
+            long,
+            env = "ZEROHEAD_SERVICE_RUNTIME",
+            hide = true,
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        runtime: bool,
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Install the service and start it; run again to restart it after an update.
+    Install,
+    /// Stop the service and remove it. Your data is kept.
+    Uninstall,
+    /// Whether the service is installed and running.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -98,7 +131,16 @@ enum ConnectAction {
 }
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
+    // Whether a global setting was given on this command, as a flag or its variable.
+    let given = |id: &str| {
+        matches!(
+            matches.value_source(id),
+            Some(ValueSource::CommandLine | ValueSource::EnvVariable)
+        )
+    };
+    let home_given = cli.home.is_some();
     let home = match cli.home {
         Some(home) => home,
         None => default_data_parent(
@@ -120,12 +162,15 @@ fn main() -> Result<()> {
             run_timeout_s,
             web_dir,
             allowed_hosts,
+            no_pairing_code,
         } => {
             let config = Config {
                 home,
                 bind: cli.bind,
                 port: cli.port,
-                web_dir,
+                web_dir: web_dir.or_else(|| {
+                    (!zerohead_server::EMBEDDED_WEB_APP).then(|| PathBuf::from("web/dist"))
+                }),
                 allowed_hosts,
                 engine: EngineConfig {
                     tick: Duration::from_millis(tick_ms.max(1)),
@@ -136,7 +181,7 @@ fn main() -> Result<()> {
                 },
                 push: None,
             };
-            tokio::runtime::Runtime::new()?.block_on(serve(config))
+            tokio::runtime::Runtime::new()?.block_on(serve(config, !no_pairing_code))
         }
         Command::Pair => pair(&Store::open(&home)?, cli.port),
         Command::Status => status(&home, local_address(cli.bind, cli.port)),
@@ -158,10 +203,32 @@ fn main() -> Result<()> {
             }
         },
         Command::Disconnect => connect::disconnect(&home),
+        Command::Service {
+            name,
+            runtime,
+            action,
+        } => {
+            let service = zerohead_runner::platform::service::Service::new(&name, runtime)?;
+            match action {
+                ServiceAction::Install => service::install(
+                    &service,
+                    &service::Wanted {
+                        home,
+                        home_given,
+                        bind: cli.bind,
+                        bind_given: given("bind"),
+                        port: cli.port,
+                        port_given: given("port"),
+                    },
+                ),
+                ServiceAction::Uninstall => service::uninstall(&service, &home),
+                ServiceAction::Status => service::status(&service),
+            }
+        }
     }
 }
 
-async fn serve(config: Config) -> Result<()> {
+async fn serve(config: Config, print_pairing_code: bool) -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
@@ -177,7 +244,11 @@ async fn serve(config: Config) -> Result<()> {
     println!("Data directory: {}", home.display());
     if server.store().list_devices()?.is_empty() {
         println!("No device is paired yet.");
-        pair(server.store(), address.port())?;
+        if print_pairing_code {
+            pair(server.store(), address.port())?;
+        } else {
+            println!("`zerohead pair` prints a pairing link.");
+        }
     }
     zerohead_runner::platform::stop_signal().await;
     println!("Stopping: cancelling active runs.");
@@ -253,6 +324,27 @@ fn local_address(bind: IpAddr, port: u16) -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `service install` keeps the unit's settings unless one is given; a global flag given
+    /// after the subcommand counts as given.
+    #[test]
+    fn a_global_flag_after_the_subcommand_counts_as_given() {
+        for args in [
+            &["zerohead", "service", "install", "--port", "5000"][..],
+            &["zerohead", "--port", "5000", "service", "install"][..],
+        ] {
+            let matches = Cli::command().try_get_matches_from(args).unwrap();
+            assert_eq!(
+                matches.value_source("port"),
+                Some(ValueSource::CommandLine),
+                "{args:?}"
+            );
+        }
+        let matches = Cli::command()
+            .try_get_matches_from(["zerohead", "service", "install"])
+            .unwrap();
+        assert_ne!(matches.value_source("port"), Some(ValueSource::CommandLine));
+    }
 
     #[test]
     fn on_windows_the_data_folder_is_in_the_local_profile_folder() {

@@ -2,6 +2,11 @@
 //
 // Nuxt Studio (the in-browser editor) is loaded only by `nuxt dev`, or by a build with STUDIO=1
 // for an editing deployment (README.md). The public static build never contains it.
+
+import { rm } from 'node:fs/promises'
+import { join } from 'node:path'
+import { installerReady } from './installer'
+
 const studio = process.env.NODE_ENV === 'development' || process.env.STUDIO === '1'
 
 export default defineNuxtConfig({
@@ -70,7 +75,14 @@ export default defineNuxtConfig({
   },
 
   routeRules: {
-    '/docs': { redirect: '/docs/get-started/quickstart' }
+    '/docs': { redirect: '/docs/get-started/install' }
+  },
+
+  // public/install.sh is served only once the installer switch is on (installer.ts).
+  hooks: {
+    'nitro:build:public-assets': async (nitro) => {
+      if (!installerReady) await rm(join(nitro.options.output.publicDir, 'install.sh'), { force: true })
+    }
   },
 
   nitro: {

@@ -38,14 +38,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
     <div class="inner">
       <NuxtLink class="brand" to="/"><SiteMark />zerohead</NuxtLink>
       <nav class="links" aria-label="Site">
-        <NuxtLink to="/docs/get-started/quickstart" :aria-current="route.path.startsWith('/docs') ? 'page' : undefined">Docs</NuxtLink>
+        <NuxtLink to="/docs/get-started/install" :aria-current="route.path.startsWith('/docs') ? 'page' : undefined">Docs</NuxtLink>
         <a v-if="repoUrl" :href="repoUrl">GitHub</a>
       </nav>
       <div class="bar-end">
         <button class="search" type="button" @click="openSearch()">
           <UIcon name="i-lucide-search" class="i" />Search the docs<kbd>Ctrl K</kbd>
         </button>
-        <NuxtLink class="btn main small" to="/docs/get-started/quickstart">Get started</NuxtLink>
+        <NuxtLink class="btn main small" to="/docs/get-started/install">Get started</NuxtLink>
         <button
           ref="menuButton"
           class="menu-btn"
@@ -63,7 +63,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey))
   <div v-if="menuOpen" id="site-menu" class="sheet">
     <div class="inner">
       <button class="row-link" type="button" @click="openSearch(true)">Search the docs</button>
-      <NuxtLink to="/docs/get-started/quickstart">Get started</NuxtLink>
+      <NuxtLink to="/docs/get-started/install">Get started</NuxtLink>
       <a v-if="repoUrl" :href="repoUrl">GitHub</a>
       <DocsTree :groups="groups" id-prefix="menu" />
     </div>

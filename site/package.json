@@ -10,7 +10,8 @@
     "preview": "wrangler dev --local --port 8788",
     "typecheck": "nuxt typecheck",
     "links": "node scripts/links.mjs",
-    "check": "node scripts/check.mjs",
+    "check": "node --test scripts/download.test.mjs && node scripts/check.mjs",
+    "test": "node --test scripts/download.test.mjs",
     "assets": "node scripts/assets.mjs",
     "postinstall": "nuxt prepare"
   },

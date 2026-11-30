@@ -1,11 +1,13 @@
 //! The OS differences: starting a process as the root of its own tree and killing that tree
 //! (process groups on macOS and Linux, a Job Object on Windows, both through `process-wrap`),
-//! and the signals that ask zerohead itself to stop.
+//! the signals that ask zerohead itself to stop, and the per-user service ([`service`]).
 //!
 //! [`process_start_time`] and [`kill_process_tree`] identify a process by id and start time.
 //! The engine records [`ProcessStartedAt`] when a run starts and, after a crash, kills that
 //! process only if the same one is still there. The start time is not on `RunEvent`, because
 //! that type lives in `zerohead-core`.
+
+pub mod service;
 
 use std::collections::{HashMap, HashSet};
 use std::io;

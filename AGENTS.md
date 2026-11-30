@@ -49,8 +49,12 @@ The redesign in `plan/07` is under way: step 1, the shared `design/` package (to
 web app switched to it in both themes, and the theme choice in Settings; step 2, the app shell (sidebar with the
 agents and the running line, More, the phone's strip and bottom bar), the agents' state with its page tint, and
 the new Home (the default screen); and step 6, the website with its docs (`site/`, Nuxt), built as static files
-and deployed at `https://zerohead.app` with the words for a private source (2026-11-30). Next: step 3 (Tasks and
-one task), and everything not yet verified live (`plan/06-build-log.md`).
+and deployed at `https://zerohead.app` with the words for a private source (2026-11-30). zerohead installs on Linux
+(2026-11-30, built, not published): a static release build with the web app inside, `zerohead service install` (a
+`systemd --user` unit), `site/public/install.sh`, the release workflow and the site's `/download/*` Worker; the site
+offers the command only once `site/content/installer.yml` says `ready: true`, after the first release is uploaded.
+Users install; build steps are for contributors (the site's Contributing group). Next: step 3 (Tasks and one task),
+and everything not yet verified live (`plan/06-build-log.md`).
 
 ## Repo layout
 
@@ -74,7 +78,7 @@ one task), and everything not yet verified live (`plan/06-build-log.md`).
 | `connect/` | The hosted Connect service (TypeScript, Cloudflare Workers): accounts, relay, access passes, push relay. `connect/PROTOCOL.md` is the wire contract; `connect/README.md` |
 | `connect/device/` | The device library a browser uses to reach a computer through the relay. `connect/device/README.md` |
 | `design/` | `@zerohead/design`: `DESIGN.md` as CSS, no build step. `tokens.css` (colours of both themes and the four agents' states, fonts, corners, spacing; also the names the app used before), `fonts.css` with `fonts/` (Newsreader, Figtree, IBM Plex Mono as `woff2`, licences in `fonts/LICENSES/`), `tailwind.css` (an `@theme inline` map), `scripts/check.mjs` (values against `DESIGN.md`, what the app's old names point at, and contrast on every surface of every state, plain and under the current-item fill). `web/` links it (`link:../design`) |
-| `site/` | The public website and its docs: Nuxt 4 with Nuxt UI and Nuxt Content, generated as static files (`site/.output/public`). `site/content/home.yml` holds the home page's shared words and `site/content/source/` the words that depend on whether the source is public (`private.yml` or `public.yml`, only one loaded per build), `site/content/docs/` the docs (each folder a group, titled in `.navigation.yml`). Links `design/` (`link:../design`). `site/wrangler.jsonc` is its Cloudflare Workers static-assets deployment. `site/README.md` |
+| `site/` | The public website and its docs: Nuxt 4 with Nuxt UI and Nuxt Content, generated as static files (`site/.output/public`), plus `site/worker/download.js`, the only Worker code, which serves `/download/*` from the R2 bucket `zerohead-downloads`. `site/public/install.sh` is the Linux install command (served only with the installer switch on); `site/content/installer.yml` is that switch, `site/content/install/` its two sets of words. `site/content/home.yml` holds the home page's shared words and `site/content/source/` the words that depend on whether the source is public (`private.yml` or `public.yml`, only one loaded per build), `site/content/docs/` the docs (each folder a group, titled in `.navigation.yml`). Links `design/` (`link:../design`). `site/wrangler.jsonc` is its Cloudflare Workers static-assets deployment. `site/README.md` |
 | `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand. `web/public/push-sw.js` is the Web Push and notification-tap code, imported by the generated service worker (`importScripts` in `web/vite.config.ts`) |
 | `web/src/components/AppShell.tsx`, `web/src/pages/HomePage.tsx` | The shell (sidebar, running line, agent faces, More menu, setup steps, phone strip and bottom bar) and Home. Their CSS is `web/src/styles/shell.css`, plain classes after `plan/07-mockups/app.html`, tokens only |
 | `web/src/lib/agentsState.ts`, `web/src/lib/useAgentsState.ts` | The agents' state (`plan/07` §2): pure rules (state, what needs the owner in order, Home's sentence, each agent's line, setup steps) and the hook that feeds them from the app's queries and sets `data-agents-state` on `<html>` |
@@ -84,9 +88,11 @@ one task), and everything not yet verified live (`plan/06-build-log.md`).
 | `crates/runner/ADAPTER-NOTES.md` | Real CLI flags, documented formats, and adapter command lines (`claude_code`, `codex`, `opencode`, `pi`, `http`, `process`) |
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
-| `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux; the web app's checks and both of its builds; the design package's check; the Connect service's checks. Changes that only touch Markdown files or `site/` don't run it, except `DESIGN.md` |
-| `.github/workflows/site.yml` | CI for the website: install, typecheck, static build and link check. Runs for changes under `site/` (Markdown included), `design/` and the file itself |
-| `scripts/` | Developer scripts. `cross-lint.sh` lints the workspace for macOS and Windows from Linux |
+| `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux; the `embedded-web` feature (clippy and a router test, with `crates/server/tests/web-fixture`) on Linux; the web app's checks and both of its builds; the design package's check; the Connect service's checks. Changes that only touch Markdown files or `site/` don't run it, except `DESIGN.md` |
+| `.github/workflows/site.yml` | CI for the website: install, typecheck, static build, link check, the download Worker's test and `sh -n` of `install.sh`. Runs for changes under `site/` (Markdown included), `design/` and the file itself |
+| `.github/workflows/release.yml` | On a `v<version>` tag only (never a pull request): builds the Linux release, runs the install test, uploads to the R2 bucket; a re-run never replaces a published file. Actions pinned to commits. Needs the secrets `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (top of the file) |
+| `.github/workflows/install-test.yml` | On pull requests that touch the installer, the service code, the release scripts or these workflows: a debug build and `scripts/test-install.sh --program` (a few minutes) |
+| `scripts/` | Developer scripts. `cross-lint.sh` lints the workspace for macOS and Windows from Linux; `release-linux.sh` builds the Linux release into a folder; `test-install.sh` runs `install.sh` against it |
 
 ## Stack
 
@@ -97,7 +103,10 @@ screens), Connect's service, client and device library, wired into the server an
 website with its docs (`site/`). Cursor (sidecar) is planned.
 
 - **Server:** one Rust binary, built natively for Windows, macOS and Linux,
-  running as a per-user background service. No WSL requirement.
+  running as a per-user background service. No WSL requirement. On Linux, `zerohead service install` makes it a
+  `systemd --user` unit (`crates/runner/src/platform/service.rs`); macOS and Windows are not built yet. Release
+  builds turn on the `embedded-web` feature, which puts `web/dist` inside the program; without it the server serves
+  a folder as before. The Linux release is static (`x86_64-unknown-linux-musl`).
 - **Web UI:** React 19 + Vite + Tailwind v4, served by the server and
   installable as a PWA. No desktop app for now. Colours and fonts come from `design/`
   (`DESIGN.md`): a dark theme (default) and a light one, picked in Settings (System, Dark,
@@ -151,7 +160,7 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Lint for macOS and Windows, from Linux | `scripts/cross-lint.sh` (once: `rustup target add aarch64-apple-darwin x86_64-pc-windows-msvc`). Run it before pushing; it catches code that is only used on one system |
 | Format | `cargo fmt --all` (CI runs `cargo fmt --all --check`) |
 | Regenerate TypeScript types | `cargo test -p zerohead-core`, then commit `web/src/api/generated/` |
-| Run the server | `cargo run -p zerohead -- serve` (settings: `plan/05` §2) |
+| Run the server | `cargo run -p zerohead -- serve` (settings: `plan/05` §2). If an installed zerohead runs, add `--port` and `--home` |
 | Pair a device | `cargo run -p zerohead -- pair` |
 | Is it running? | `cargo run -p zerohead -- status` |
 | Link to Connect | `cargo run -p zerohead -- connect --url <https service>` (`--relink` to replace a link); `connect status`, `connect refuse <id>`, `connect allow <id>`, `disconnect`. Plain http only for a loopback address |
@@ -166,6 +175,9 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Website: check | `pnpm --dir site typecheck`, then `pnpm --dir site generate && pnpm --dir site links` (every internal link of the build) |
 | Website: preview | `pnpm --dir site preview` after `generate` (wrangler dev, local only) |
 | Website: browser checks | `pnpm --dir site check [screenshot folder]` after `generate` (Playwright's Chromium): no request to another address, no console error, tokens only, keyboard, search, 404, 360 px. Not part of CI |
+| Linux release (uploads nothing) | `scripts/release-linux.sh <folder>`: the web app, then `cargo build --release -p zerohead --features embedded-web --target x86_64-unknown-linux-musl`, packed as in the bucket. Needs `rustup target add x86_64-unknown-linux-musl` and `musl-gcc` (`musl-tools`) or `CC_x86_64_unknown_linux_musl` |
+| Install test | `scripts/test-install.sh <folder>`, or `--program target/debug/zerohead` (packs that program itself): `install.sh` end to end in a temporary home, a free port and a test unit in runtime mode; cleans up and checks it did. About a minute. Never point it at your own install |
+| Website: download Worker test | `pnpm --dir site test` (no browser; `check` runs it too) |
 | Web browser test | `pnpm --dir web e2e` (Playwright). Not part of CI. Build first: `pnpm --dir web build` and `cargo build -p zerohead -p zerohead-fake-agent` (the specs only build the binaries when they are missing, so a stale server would be used). `connectors.spec.ts` starts the stand-in MCP server (builds the `standin` example); `home.spec.ts` walks Home through its four states with the fake agent and saves the screenshots. Open screens with `openSection` (`e2e/helpers.ts`): Home, Tasks, Team and Memory are links, the rest are under More |
 | Real-agent smoke | `ZEROHEAD_REAL_AGENTS=1 cargo test -p zerohead-server --test real_agents -- --ignored --nocapture real_claude` (and `real_codex`). Ignored unless that variable is set. Each run spends the subscription. Never run these in CI, and never run them unless the owner asks |
 
@@ -178,6 +190,12 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
   set up and never runs `wrangler login`. Deploy with `NUXT_PUBLIC_REPO_URL` set only when that repository
   is public. `site/wrangler.jsonc` may name the site's own domain once the owner has named it; it never
   holds an account id or a secret. The agent changes nothing else in the owner's Cloudflare account.
+- **Releases:** only `.github/workflows/release.yml` uploads to the R2 bucket `zerohead-downloads`, on a version tag
+  the owner (or the lead, when asked) pushes. An agent never writes to the bucket (`wrangler r2 object put` only with
+  `--local`). The site's installer switch (`site/content/installer.yml`) is turned on only after the first release is
+  in the bucket, and then the site is deployed as above.
+- Agents never create, change, start or stop the owner's own `zerohead` service, never write to the real
+  `~/.local/bin` or `~/.config/systemd`, and never use port 4747 in tests: `scripts/test-install.sh` shows how.
 - Colours in `site/` come only from the tokens, as in `web/`; `pnpm --dir site check` fails on any other
   colour on screen. Words on the site say only what the code backs (`PRODUCT.md`, "Evidence on Hand").
 - Tests use `zerohead-fake-agent` (`crates/fake-agent`), found through

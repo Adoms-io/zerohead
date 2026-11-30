@@ -54,3 +54,11 @@ jobs:
 
       - name: Every internal link resolves
         run: pnpm links
+
+      # The download Worker (worker/download.js) against a stand-in bucket.
+      - name: Download Worker
+        run: pnpm test
+
+      # The install command is plain POSIX sh: it must at least parse.
+      - name: install.sh parses
+        run: sh -n public/install.sh
