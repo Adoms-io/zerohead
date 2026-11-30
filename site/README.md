@@ -104,6 +104,13 @@ It is live at `https://zerohead.app` (first deployed on 2026-11-30, with `NUXT_P
 site itself: browsers always use https for `.app` addresses, and "Always Use HTTPS" is a setting of
 the owner's Cloudflare zone.
 
+**One thing the live site loads that the build does not contain:** on `zerohead.app`, Cloudflare adds
+its own analytics script (`static.cloudflareinsights.com/beacon.min.js`) to every page it serves to a
+browser. That is the zone's Web Analytics setting in the owner's Cloudflare dashboard, not a file of
+this site, and `pnpm --dir site check` cannot see it because it tests the local build. Seen on
+2026-11-30. Until the owner turns that setting off, "the page loads nothing from another address" is
+true of the build and not of the live site.
+
 - The Connect service is never deployed from an agent session.
 - An agent may deploy the website (`site/` only) when the owner asks for that deploy. A later deploy
   needs a new ask, unless the owner has said to keep the site in step with `main`.

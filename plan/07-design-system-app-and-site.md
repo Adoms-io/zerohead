@@ -174,5 +174,6 @@ What this will need when it is designed:
 ## 11. Not verified
 
 - The mockups are HTML drawings, not the app. The phone layout was only checked for overflow, and the animations only in still pictures.
+- On the live site (`zerohead.app`), Cloudflare adds its own analytics script to every page (the zone's Web Analytics setting, seen on 2026-11-30). The build itself loads nothing from another address; the live site does until the owner turns that setting off (`site/README.md`, "Deploying").
 - Nuxt Studio on Cloudflare Workers is untested, and so is online editing (it needs a GitHub OAuth app and a server deployment, `site/README.md`). Studio in `pnpm --dir site dev` works: an edit in its Markdown editor was written to the file and changed only that line; an edit in the home page's form saved the right words but rewrote all of `home.yml`. Nuxt with the linked design package works.
 - Team, Memory and the screens under More are not drawn.
