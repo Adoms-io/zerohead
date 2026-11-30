@@ -1,21 +1,21 @@
 # 06 — Build Log
 
-Status of the first build, the decisions made while building it, and what has and hasn't been verified. Updated at every layer boundary. Last updated 2026-11-30, with zerohead Connect.
+Status of the first build, the decisions made while building it, and what has and hasn't been verified. Updated at every layer boundary. Last updated 2026-11-30, after the stack was merged.
 
 ## Status by layer
 
-Each layer is a branch with its own pull request, stacked on the one above it in this table. Review and merge them from the top of the table down. Nothing is merged; every pull request waits for the owner.
+Each layer was a branch with its own pull request, stacked on the one above it in this table. The owner had all of them merged into `main` on 2026-11-30.
 
 | Layer | Branch | Pull request | State | How it was checked |
 |---|---|---|---|---|
-| Plans | `docs/first-build-plan` | #2 | Open | Docs only |
-| Foundation | `build/01-foundation` | #3 | Open. CI green on Linux, Windows and macOS | Two independent reviews, a fix round, and a re-review that approved it |
-| Core loop | `build/02-core-loop` | #4 | Open. CI green on Linux, Windows and macOS | Adapters and web app each reviewed twice, with two fix rounds each. One real Claude Code run. The web app driven in a real headless browser at phone and desktop sizes |
-| Company memory | `build/03-memory` | #5 | Open. CI green on Linux, Windows and macOS | Storage reviewed and fixed over three rounds. Server wiring reviewed and fixed. Screens reviewed and fixed over two rounds. Then a final review of the whole layer and one last fix round. Screens driven in a real headless browser at phone and desktop sizes |
-| Budgets and approvals | `build/04-budgets-approvals` | #6 | Open. CI green on Linux, Windows and macOS | Server reviewed, fixed and re-checked. Screens reviewed and fixed. One round then finished both sides together, followed by a last re-check. Screens driven in a real headless browser at phone and desktop sizes |
-| More agents | `build/05-agents` | #7 | Open. CI green on Linux, Windows and macOS. Script, HTTP, OpenCode and Pi adapters, and settings for every kind of agent in the app | Adapters reviewed and fixed over two rounds. Agent settings reviewed, fixed and re-checked. Screens driven in a real headless browser at phone and desktop sizes. The Cursor sidecar is reviewed and approved, but stays on its own branch until question 3 is answered |
-| Connectors | `build/06-connectors` | #8 | Open. CI green on Linux, Windows and macOS. The gateway to outside MCP servers (`crates/connectors`), wired into the server, the agents' tools, the approval flow and the app. GitHub works as a preset; Slack and Google Workspace are defined and wait for OAuth sign-in | Gateway reviewed, fixed and approved. Wiring reviewed, fixed and re-checked. Screens driven in a real headless browser at phone and desktop sizes. Nothing contacted a real service |
-| zerohead Connect | `build/07-connect` | #9 | Open. The hosted service (`connect/`), the computer's client (`crates/link`), the device library (`connect/device/`), the server's side (`zerohead connect`, sessions through the relay), and the hosted app with a Remote access screen. A one-command run of all of them on one machine passes, with a real browser driving the hosted app | Each part reviewed by a different model. The end-to-end run, the server's side and the hosted app were each reviewed, fixed and re-checked, and a last re-check of both sides together approved them. Never deployed |
+| Plans | `docs/first-build-plan` | #2 | Merged | Docs only |
+| Foundation | `build/01-foundation` | #3 | Merged. CI green on Linux, Windows and macOS | Two independent reviews, a fix round, and a re-review that approved it |
+| Core loop | `build/02-core-loop` | #4 | Merged. CI green on Linux, Windows and macOS | Adapters and web app each reviewed twice, with two fix rounds each. One real Claude Code run. The web app driven in a real headless browser at phone and desktop sizes |
+| Company memory | `build/03-memory` | #5 | Merged. CI green on Linux, Windows and macOS | Storage reviewed and fixed over three rounds. Server wiring reviewed and fixed. Screens reviewed and fixed over two rounds. Then a final review of the whole layer and one last fix round. Screens driven in a real headless browser at phone and desktop sizes |
+| Budgets and approvals | `build/04-budgets-approvals` | #6 | Merged. CI green on Linux, Windows and macOS | Server reviewed, fixed and re-checked. Screens reviewed and fixed. One round then finished both sides together, followed by a last re-check. Screens driven in a real headless browser at phone and desktop sizes |
+| More agents | `build/05-agents` | #7 | Merged. CI green on Linux, Windows and macOS. Script, HTTP, OpenCode and Pi adapters, and settings for every kind of agent in the app | Adapters reviewed and fixed over two rounds. Agent settings reviewed, fixed and re-checked. Screens driven in a real headless browser at phone and desktop sizes. The Cursor sidecar is reviewed and approved, but stays on its own branch until question 3 is answered |
+| Connectors | `build/06-connectors` | #8 | Merged. CI green on Linux, Windows and macOS. The gateway to outside MCP servers (`crates/connectors`), wired into the server, the agents' tools, the approval flow and the app. GitHub works as a preset; Slack and Google Workspace are defined and wait for OAuth sign-in | Gateway reviewed, fixed and approved. Wiring reviewed, fixed and re-checked. Screens driven in a real headless browser at phone and desktop sizes. Nothing contacted a real service |
+| zerohead Connect | `build/07-connect` | #9 | Merged. CI green on Linux, Windows and macOS. The hosted service (`connect/`), the computer's client (`crates/link`), the device library (`connect/device/`), the server's side (`zerohead connect`, sessions through the relay), and the hosted app with a Remote access screen. A one-command run of all of them on one machine passes, with a real browser driving the hosted app | Each part reviewed by a different model. The end-to-end run, the server's side and the hosted app were each reviewed, fixed and re-checked, and a last re-check of both sides together approved them. Never deployed |
 
 How the work was done: each piece was written by one AI model and reviewed by a different one (Claude, GPT, Grok and Gemini were used; the later layers were built and reviewed by different Claude models), with the findings sent back for fixing and then re-checked. A piece got at most two fix rounds; after that the orchestrating agent checked the result itself instead of ordering a third review.
 
@@ -29,7 +29,7 @@ Made by the orchestrating agent while the owner was away (from the night of 2026
 
 | # | Decision | Why | Cost to reverse |
 |---|---|---|---|
-| 1 | Nothing is merged and `main` is untouched. All work is a stack of pull requests on top of #2. | `AGENTS.md` says the owner reviews and merges. | None |
+| 1 | Nothing was merged during the build. All work was a stack of pull requests on top of #2, which the owner had merged on 2026-11-30. | `AGENTS.md` says the owner reviews and merges. | None |
 | 2 | Agents reach zerohead through an MCP tool endpoint (`/mcp`) with a per-run token. | Claude Code, Codex, OpenCode and Pi all speak MCP, so one interface serves every agent. | Medium: the tools would need another transport |
 | 3 | SQLite through `rusqlite` with SQLite compiled in. | Nothing to install on any OS, and full-text search is built in. | Low |
 | 4 | Company memory calls the `git` command instead of linking a git library. | zerohead already needs git for coding work, and it avoids a C library on Windows. | Low |
@@ -86,7 +86,7 @@ Made by the orchestrating agent while the owner was away (from the night of 2026
 | 55 | On Windows the data folder is the local profile folder, not the roaming one. `zerohead connect` warns when the folder is outside the user's profile or under the roaming folder. No Windows permission code was written. | The folder holds this computer's Connect key. Permission code for Windows could not be run or tested during the build. See question 12 | Low. Nothing is released, so no existing install has to move |
 | 56 | The server reports its version and two compatibility levels, and the app compares them with its own. | The hosted app updates by itself and a computer does not, so a mismatch is the normal case after any release. | Low |
 | 57 | A device that is refused or revoked on the computer is closed with its own reason. Any other rejected connection is retried twice with a fresh pass, and then the app stops and points at a restart or the computer's clock. | Both cases used the same code, so a computer with a wrong clock showed "this device was refused" on every try. | Low |
-| 58 | Through the relay, the computer sends a device its answers and events in batches: at most one message every 50 milliseconds for each session. | The relay limits how many messages a computer may send. Without batches, a phone watching a busy run fell behind and was disconnected again and again. Measured on one machine: about 10,000 events in about 450 messages, with the session never closed. | Low |
+| 58 | Through the relay, the computer sends a device its answers and events in batches: at most one message every 50 milliseconds for each session. | The relay limits how many messages a computer may send. Without batches, a phone watching a busy run fell behind and was disconnected again and again. Measured on one machine, before the last change to batching: about 10,000 events in about 450 messages, with the session never closed. A test now holds a steady stream of 100 events a second to less than a second of delay. | Low |
 | 59 | The computer paces what it sends over a 16-second window: about 31 messages a second for all its devices together. | With messages held back for up to 5 seconds and released at once, an 11-second window reached nearly twice the relay's limit in the real relay code. Not measured against a deployed relay. | None |
 | 60 | Signing out of the hosted app removes that browser's notifications. The service never gives the account's session token to a browser. | A signed-out browser should show nothing from the computer. A script on the app's address must not be able to copy a credential that works from anywhere. See question 16 | Low |
 | 61 | Revoking a Connect device in the device list also refuses it, and only Allow on the Remote access screen brings it back. That screen lists the devices of the current link and every refused device. | A revoked device could otherwise come straight back through the relay. Refused devices must stay visible so the owner can allow them again. | Low |
@@ -106,6 +106,15 @@ Things built against mocks, captured output or documentation only, because they 
 - **OpenCode and Pi.** The adapters are written from documentation and captured help text. Neither CLI has ever been run. OpenCode's output format in particular is assumed, not observed.
 - **Script and HTTP agents.** Both have run only against the test agent and a test server on this machine.
 - **Connectors.** Nothing has contacted GitHub, Slack, Google or any real outside server. Every test uses a stand-in server on this machine. Only the test agent has called a connector's tool or run an approved call.
+
+## What the secret scanner flags
+
+GitGuardian reports findings on #7, #8 and #9: 40 places, 21 distinct lines. Each line was read, and none is a real credential.
+
+- **Made-up values in tests** that check that secrets do not leak: `crates/runner/tests/http_adapter.rs`, `crates/server/tests/agent_settings.rs`, `crates/server/tests/connectors.rs`, `web/src/pages/Connectors.test.tsx` and `web/e2e/connectors.spec.ts`.
+- **The Connect protocol's test vectors** (`connect/protocol/vectors/` and `connect/scripts/generate-vectors.ts`): two private keys derived from fixed input bytes that are written in the same files, and example access passes signed with a key that exists only in the vectors. These keys appear nowhere else in the code and protect nothing.
+
+The findings are closed in GitGuardian's dashboard, not in the code: mark these incidents as test credentials, and add `connect/protocol/vectors/` to its excluded paths.
 
 ## Known limits
 

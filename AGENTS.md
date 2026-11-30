@@ -29,7 +29,7 @@ day one, and its main edge is living company memory (see `plan/02` §4).
 
 ## Status
 
-**Phase 1: building. The core loop, company memory (server and web), six agent adapters and connectors (GitHub-style outside MCP servers) are in place:**
+**Phase 1: the first build (`plan/04`) is merged into `main`. The core loop, company memory (server and web), six agent adapters, connectors (GitHub-style outside MCP servers) and zerohead Connect are in place:**
 the Rust workspace (including `memory` wired into prompts, `/mcp` tools, automatic
 handoffs and `/ws` API), the Claude Code, Codex, OpenCode, Pi, HTTP and process
 adapters, and the web app (including the memory screens). The server also has cost records, monthly dollar
@@ -44,8 +44,8 @@ through the relay with the `/ws` code (`plan/05` §9). The hosted web app uses i
 app built in hosted mode (sign in, register this browser, pick the computer, then the same screens
 through the encrypted relay), served by the Connect worker under a strict Content-Security-Policy,
 plus a Remote access screen in Settings, and both sides agree on versions, the reason of a refusal and batches (`connect/PROTOCOL.md`, `plan/05` §9). It has run against the real server and a real browser on this machine; nothing is deployed.
-Next: the rest of `plan/04-first-build.md`; `plan/06-build-log.md` tracks each
-layer.
+Next: the owner's open questions and everything that is not yet verified live. Both are
+listed in `plan/06-build-log.md`.
 
 ## Repo layout
 
@@ -71,7 +71,7 @@ layer.
 | `crates/runner/ADAPTER-NOTES.md` | Real CLI flags, documented formats, and adapter command lines (`claude_code`, `codex`, `opencode`, `pi`, `http`, `process`) |
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
-| `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux |
+| `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux; the web app's checks and both of its builds; the Connect service's checks. Changes that only touch Markdown files don't run it |
 | `scripts/` | Developer scripts. `cross-lint.sh` lints the workspace for macOS and Windows from Linux |
 
 ## Stack
