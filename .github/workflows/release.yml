@@ -108,7 +108,8 @@ jobs:
               --key "releases/$version/$file" >/dev/null 2>&1; then
             # Published before: never replace it. Finish a run that stopped before latest/, unless
             # latest/ already names this version or a later one.
-            current="$(s3 cp "$bucket/latest/linux-x86_64" - 2>/dev/null | sed -n 's/^version=//p')"
+            # No latest/ yet is the case this is for: it must not end the step.
+            current="$(s3 cp "$bucket/latest/linux-x86_64" - 2>/dev/null | sed -n 's/^version=//p' || true)"
             if [ "$current" = "$version" ]; then
               echo "::error::$version is already published (releases/$version and latest/linux-x86_64)"
               exit 1

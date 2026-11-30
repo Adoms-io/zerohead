@@ -289,10 +289,14 @@ mod systemd {
         if pid == 0 {
             return Ok(false);
         }
-        // The sockets the process holds open, by inode.
+        // The sockets the process holds open, by inode. A process that ended since the manager
+        // named it holds none: that is "not listening", not an error.
         let mut inodes = std::collections::HashSet::new();
-        for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
-            if let Ok(target) = std::fs::read_link(entry?.path()) {
+        let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            return Ok(false);
+        };
+        for entry in entries.flatten() {
+            if let Ok(target) = std::fs::read_link(entry.path()) {
                 let target = target.to_string_lossy();
                 if let Some(inode) = target
                     .strip_prefix("socket:[")
