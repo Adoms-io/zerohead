@@ -45,9 +45,11 @@ through the relay with the `/ws` code (`plan/05` §9). The hosted web app uses i
 app built in hosted mode (sign in, register this browser, pick the computer, then the same screens
 through the encrypted relay), served by the Connect worker under a strict Content-Security-Policy,
 plus a Remote access screen in Settings, and both sides agree on versions, the reason of a refusal and batches (`connect/PROTOCOL.md`, `plan/05` §9). It has run against the real server and a real browser on this machine; nothing is deployed.
-The redesign in `plan/07` has begun: step 1, the shared `design/` package (tokens, fonts, checks) with the
-web app switched to it in both themes, and the theme choice in Settings. Next: step 2 (the app shell and Home),
-and everything not yet verified live (`plan/06-build-log.md`).
+The redesign in `plan/07` is under way: step 1, the shared `design/` package (tokens, fonts, checks) with the
+web app switched to it in both themes, and the theme choice in Settings; step 2, the app shell (sidebar with the
+agents and the running line, More, the phone's strip and bottom bar), the agents' state with its page tint, and
+the new Home (the default screen). Next: step 3 (Tasks and one task), and everything not yet verified live
+(`plan/06-build-log.md`).
 
 ## Repo layout
 
@@ -72,6 +74,8 @@ and everything not yet verified live (`plan/06-build-log.md`).
 | `connect/device/` | The device library a browser uses to reach a computer through the relay. `connect/device/README.md` |
 | `design/` | `@zerohead/design`: `DESIGN.md` as CSS, no build step. `tokens.css` (colours of both themes and the four agents' states, fonts, corners, spacing; also the names the app used before), `fonts.css` with `fonts/` (Newsreader, Figtree, IBM Plex Mono as `woff2`, licences in `fonts/LICENSES/`), `tailwind.css` (an `@theme inline` map), `scripts/check.mjs` (values against `DESIGN.md`, what the app's old names point at, and contrast on every surface of every state, plain and under the current-item fill). `web/` links it (`link:../design`) |
 | `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand. `web/public/push-sw.js` is the Web Push and notification-tap code, imported by the generated service worker (`importScripts` in `web/vite.config.ts`) |
+| `web/src/components/AppShell.tsx`, `web/src/pages/HomePage.tsx` | The shell (sidebar, running line, agent faces, More menu, setup steps, phone strip and bottom bar) and Home. Their CSS is `web/src/styles/shell.css`, plain classes after `plan/07-mockups/app.html`, tokens only |
+| `web/src/lib/agentsState.ts`, `web/src/lib/useAgentsState.ts` | The agents' state (`plan/07` §2): pure rules (state, what needs the owner in order, Home's sentence, each agent's line, setup steps) and the hook that feeds them from the app's queries and sets `data-agents-state` on `<html>` |
 | `web/src/hosted/` | Only the hosted build (`--mode hosted`, flag `__ZEROHEAD_HOSTED__`): the relay socket and its framing, sign in, this device, computers, the connection-problem screen, the account calls. `web/src/api/problems.ts` maps every close code to a state. The one API client (`web/src/api/ws.ts`) connects either way. Output: `web/dist-hosted` |
 | `connect/src/hosted-app.ts` | How the Connect worker serves `web/dist-hosted`: the headers and the policy of every response that carries the app (`plan/05` §9, "The hosted app") |
 | `crates/connectors/DESIGN.md` | Connectors: the design, the decisions made wiring them in, and every limit. `src/presets.json` is GitHub, Slack and Google Workspace as data. `tests/standin` is the stand-in MCP server the server's tests and the browser test use (`cargo run -p zerohead-connectors --example standin`) |
@@ -97,10 +101,14 @@ Cursor (sidecar) is planned.
   Light; kept in `localStorage` as `zerohead.theme` and applied as `data-theme` on `<html>`,
   before the first paint by `web/public/theme-boot.js`, a plain script file, and on a change
   by `web/src/lib/theme.ts`; a unit test keeps the two in step). The page tint follows
-  `data-agents-state` on `<html>` (nothing sets it yet). Self-hosted font files: Figtree for
-  text and IBM Plex Mono for code are in use; Newsreader ships but titles move to it in step 2.
-  Corners and sizes are still Tailwind's (`rounded-lg`, …); `design/`'s radii and spacing are
-  defined but not used yet.
+  `data-agents-state` on `<html>`, set by the shell from `useAgentsState` (quiet, working, needs,
+  stopped; removed while no company is selected or before the first answers). Self-hosted font
+  files: Figtree for text, IBM Plex Mono for code, Newsreader for Home's title (other screens'
+  titles move to it from step 3). The shell and Home use `design/`'s radii and sizes through
+  `shell.css`; the screens inside still use Tailwind's (`rounded-lg`, …) until they are redrawn.
+  Home is the index route (`/`); pairing and unknown paths land there. Team is the Agents screen
+  (route `/agents`). Runs, Projects, Spending, Connectors, Activity, Approvals and Settings are
+  under More.
 - **Connect service:** hosted accounts (Better Auth) and our own relay, in
   TypeScript. Each computer keeps one outbound WebSocket to the relay, and
   traffic is end-to-end encrypted. No Cloudflare Tunnels. Runs on Cloudflare
@@ -141,7 +149,7 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Web check & test | `pnpm --dir web typecheck && pnpm --dir web test` |
 | Design check | `pnpm --dir design check` (no install needed): every colour, corner and spacing value of `DESIGN.md` against `design/tokens.css`, the old names' targets, and contrast in both themes and all four agents' states; it prints the lowest ratios (`DESIGN.md`'s "Measured contrast"). Change both files together |
 | Web build | `pnpm --dir web build` (outputs `web/dist`); `pnpm --dir web build:hosted` builds the hosted app (outputs `web/dist-hosted`, which the Connect worker serves) |
-| Web browser test | `pnpm --dir web e2e` (Playwright). Not part of CI. `connectors.spec.ts` starts the stand-in MCP server (builds the `standin` example) |
+| Web browser test | `pnpm --dir web e2e` (Playwright). Not part of CI. Build first: `pnpm --dir web build` and `cargo build -p zerohead -p zerohead-fake-agent` (the specs only build the binaries when they are missing, so a stale server would be used). `connectors.spec.ts` starts the stand-in MCP server (builds the `standin` example); `home.spec.ts` walks Home through its four states with the fake agent and saves the screenshots. Open screens with `openSection` (`e2e/helpers.ts`): Home, Tasks, Team and Memory are links, the rest are under More |
 | Real-agent smoke | `ZEROHEAD_REAL_AGENTS=1 cargo test -p zerohead-server --test real_agents -- --ignored --nocapture real_claude` (and `real_codex`). Ignored unless that variable is set. Each run spends the subscription. Never run these in CI, and never run them unless the owner asks |
 
 - The end-to-end gate is `crates/server/tests/e2e.rs`. Every change must keep it green.
@@ -152,6 +160,7 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
   `zerohead_fake_agent::binary_path()`. The real-agent smokes above are the only
   exception, and only when the owner asks.
 - The hosted app runs under a Content-Security-Policy with no inline script or style, no `eval`, no `data:` image and nothing from another address (`connect/src/hosted-app.ts`). Keep every change to `web/` inside it: styles in the stylesheet, no `<style>` injected at run time, no font or script from a CDN. `pnpm --dir connect interop` fails on a violation. In the hosted build, nothing about the computer may be asked over plain HTTP (`/api/health`, `/api/pair`): it all goes through the channel.
+- Agent names and task titles also appear in the sidebar (and the phone's strip): in tests, look for a screen's own links and lists inside `main`. A failed run is marked seen (`runs.mark_seen`) only when the owner opens it or its task (`useMarkFailedRunsSeen`); nothing else may call it.
 - Colours in `web/src` come only from the tokens (`var(--…)`), never a hex value or a Tailwind colour such as `text-white`. Amber (`--warning`, `--light`) is only for what needs the owner (pending approvals, proposals to review, holds, a spend fault); water (`--water`) only for what is running, never as text; failures and successes are plain text with an icon or word.
 - Changing a type in `crates/core` changes the generated TypeScript. CI fails if
   the committed files are stale.

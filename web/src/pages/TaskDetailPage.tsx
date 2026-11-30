@@ -9,6 +9,7 @@ import {
   useMemoryPages,
   useProjects,
   useRunAgentNow,
+  useMarkFailedRunsSeen,
   useRuns,
   useTask,
   useTaskComments,
@@ -57,6 +58,8 @@ export function TaskDetailPage() {
     taskId ? { task_id: taskId } : undefined,
   );
   const handoffsQuery = useMemoryPages(activeCompanyId, "handoffs");
+  // Opening a task is opening its runs: a failed one no longer needs the owner.
+  useMarkFailedRunsSeen(activeCompanyId, runsQuery.data);
 
   const updateTask = useUpdateTask();
   const createTask = useCreateTask();

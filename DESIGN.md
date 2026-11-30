@@ -175,7 +175,7 @@ There are two themes. **Dark** is the default and the one the pictures show; **l
 
 **Water moves, stone never does.** Only things tied to a running agent move. Every animation stops under reduced motion, and the state is still said in words.
 
-**No red and no green.** A failed run says "Failed" in plain text with an alert icon; it is not amber in the first build, because nothing yet marks a failure as seen (`plan/07` §9). Finished things are plain text. A destructive action is an outline button with a confirmation, not a red one.
+**No red and no green.** A failed run the owner has not opened yet needs them, so it says "Failed" in amber; once opened (the run, or its task) it says "Failed" in plain text with an alert icon (`plan/07` §2). Finished things are plain text. A destructive action is an outline button with a confirmation, not a red one.
 
 **Both themes, one meaning.** Every rule here holds in light too: the light theme has its own values (the `light-` tokens) and each must pass the same contrast checks.
 
@@ -204,7 +204,7 @@ All three are SIL Open Font License fonts, self-hosted as `woff2` files.
 ## Layout
 
 - **App:** a sidebar of 232 px on the left; the working area holds a column of at most 760 px, centred, with 44 px side padding. The box to write a task or a message is docked at the bottom of the working area.
-- **Sidebar, top to bottom:** the mark and name, the company switcher, Home, Tasks, Team and Memory with icons and counts, the agents (a face and what each is doing now), then the month's spend, setup steps left and More at the bottom. More holds Runs, Projects, Spending, Connectors, Activity and Settings.
+- **Sidebar, top to bottom:** the mark and name, the company switcher, Home, Tasks, Team and Memory with icons and counts, the agents (a face and what each is doing now), then the month's spend, setup steps left and More at the bottom. More holds Runs, Projects, Spending, Connectors, Activity, Approvals and Settings (decided approvals stay reachable there; pending ones are on Home).
 - **Below 900 px** the sidebar narrows to 206 px. **Below 600 px** (phone) it becomes a strip of agent faces at the top, and a bottom bar holds Home, Tasks, Team, Memory and More.
 - **Rows over cards.** Lists are rows divided by hairlines. Cards are only for things that need the owner.
 - **Website:** a 1120 px column, top bar, then sections as two-column rows (a short title, then the text). The docs use a tree on the left, the page in a 68-character measure, and "On this page" on the right.

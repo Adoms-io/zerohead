@@ -1,0 +1,765 @@
+/*
+ * The app shell and Home, after plan/07-mockups/app.html (its sizes, gaps and corners).
+ * Colours, fonts and corners come only from @zerohead/design (tokens.css). The surfaces follow
+ * the agents' state through data-agents-state on <html>.
+ */
+
+.shell {
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  display: grid;
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  min-height: 100dvh;
+  background: var(--page);
+  color: var(--text);
+  font-size: 14.5px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 0.5s var(--ease);
+}
+
+.shell ::selection {
+  background: color-mix(in srgb, var(--light) 34%, transparent);
+  color: var(--text);
+}
+
+.skip-link {
+  position: absolute;
+  left: 8px;
+  top: -60px;
+  z-index: 60;
+  padding: 8px 12px;
+  border-radius: var(--rounded-control);
+  background: var(--action);
+  color: var(--action-text);
+  font-weight: 600;
+}
+.skip-link:focus {
+  top: 8px;
+}
+
+.icon {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  stroke-width: 1.75;
+}
+
+/* ---------- sidebar ---------- */
+.side {
+  position: sticky;
+  top: 0;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 14px 10px 12px;
+  background: var(--side);
+  transition: background-color 0.5s var(--ease);
+}
+
+/* The running line: the sidebar's edge. Still when quiet; a water segment travels down it while
+   any agent runs; amber when something needs the owner or the company is stopped. */
+.runline {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: 0;
+  width: 1px;
+  overflow: hidden;
+  background: var(--line);
+  transition: background-color 0.5s var(--ease);
+}
+.runline[data-tone="amber"] {
+  background: var(--light);
+}
+.runline::after {
+  content: "";
+  position: absolute;
+  left: -0.5px;
+  width: 2px;
+  height: 84px;
+  top: -84px;
+  border-radius: 1px;
+  background: var(--water);
+  opacity: 0;
+}
+.runline[data-running="true"]::after {
+  opacity: 1;
+  animation: zh-run 6.5s linear infinite;
+}
+@keyframes zh-run {
+  from {
+    top: -84px;
+  }
+  to {
+    top: 100%;
+  }
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: var(--rounded-control);
+  font-family: var(--font-title);
+  font-size: 20px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  color: var(--text);
+}
+.mark {
+  width: 21px;
+  height: 21px;
+  flex: none;
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.mark .life {
+  stroke: none;
+  fill: var(--text-muted);
+  transition: fill 0.5s var(--ease);
+}
+.mark[data-running="true"] .life {
+  fill: var(--water);
+}
+
+.company-btn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 36px;
+  margin-top: 4px;
+  padding: 0 8px;
+  border-radius: var(--rounded-control);
+  background: transparent;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+  text-align: left;
+  cursor: pointer;
+}
+.company-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.company-sq {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: var(--raised);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+.company-name {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.company-btn .icon {
+  width: 15px;
+  height: 15px;
+  color: var(--text-muted);
+}
+
+.nav {
+  margin-top: 14px;
+  display: grid;
+  gap: 2px;
+}
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 34px;
+  padding: 0 8px;
+  border-radius: var(--rounded-control);
+  background: transparent;
+  font-size: 14px;
+  color: var(--text-secondary);
+  text-align: left;
+  cursor: pointer;
+}
+.nav-item .icon {
+  color: var(--text-muted);
+}
+.nav-item:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.nav-item[aria-current="page"],
+.nav-item[data-current="true"] {
+  background: var(--current);
+  color: var(--text);
+  font-weight: 600;
+}
+.nav-item[aria-current="page"] .icon,
+.nav-item[data-current="true"] .icon {
+  color: var(--text);
+}
+.nav-count {
+  margin-left: auto;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.nav-count[data-you="true"] {
+  color: var(--light);
+  font-weight: 700;
+}
+
+.side-agents {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+.side-label {
+  margin: 22px 8px 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.agents {
+  min-height: 0;
+  overflow-y: auto;
+}
+.agent-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: var(--rounded-control);
+}
+.agent-row:hover {
+  background: var(--hover);
+}
+.agent-text {
+  min-width: 0;
+  display: grid;
+  line-height: 1.3;
+}
+.agent-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.doing {
+  font-size: 12.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.doing[data-you="true"] {
+  color: var(--light);
+}
+.side-empty {
+  padding: 2px 8px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+/* An agent's face carries its state: a pulsing water ring while it runs, an amber ring while it
+   waits on the owner or is held by a budget, no ring when paused or idle. */
+.face {
+  --ring-gap: var(--side);
+  position: relative;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--rounded-agent);
+  background: var(--raised);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  transition: background-color 0.5s var(--ease);
+}
+.face[data-ring="working"] {
+  color: var(--text);
+  box-shadow:
+    0 0 0 1.5px var(--ring-gap),
+    0 0 0 3px var(--water);
+}
+.face[data-ring="working"]::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: var(--rounded-agent);
+  border: 1px solid var(--water);
+  animation: zh-ring 2.4s var(--ease) infinite;
+}
+.face[data-ring="you"] {
+  color: var(--light);
+  box-shadow:
+    0 0 0 1.5px var(--ring-gap),
+    0 0 0 3px var(--light);
+}
+.main .face {
+  --ring-gap: var(--page);
+}
+@keyframes zh-ring {
+  from {
+    transform: scale(1);
+    opacity: 0.65;
+  }
+  to {
+    transform: scale(1.7);
+    opacity: 0;
+  }
+}
+
+.side-foot {
+  margin-top: auto;
+  padding-top: 16px;
+  display: grid;
+  gap: 2px;
+}
+.foot-link {
+  display: block;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 12.5px;
+  color: var(--text-muted);
+  text-align: left;
+  cursor: pointer;
+}
+.foot-link:hover {
+  color: var(--text-secondary);
+}
+
+/* ---------- working area ---------- */
+.main {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.main-area {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  outline: none;
+}
+.page-wrap {
+  width: 100%;
+  max-width: 64rem;
+  margin: 0 auto;
+  padding: 24px 24px 32px;
+}
+
+/* The More menu and its items (Radix places it). */
+.menu {
+  z-index: 50;
+  min-width: 200px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  background: var(--raised);
+}
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  padding: 0 8px;
+  border-radius: var(--rounded-control);
+  font-size: 14px;
+  color: var(--text-secondary);
+  outline: none;
+  cursor: pointer;
+}
+.menu-item .icon {
+  color: var(--text-muted);
+}
+.menu-item[data-highlighted],
+.menu-item:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.menu-item[data-current="true"] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.tabs {
+  display: none;
+}
+.strip-agents {
+  display: none;
+}
+
+/* ---------- Home ---------- */
+.home {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.home-body {
+  flex: 1;
+  padding: 26px 44px 18px;
+}
+.home-dock {
+  position: sticky;
+  bottom: 0;
+  padding: 0 44px 22px;
+  background: var(--page);
+  transition: background-color 0.5s var(--ease);
+}
+.col {
+  max-width: var(--column-width);
+  margin: 0 auto;
+}
+.say {
+  font-family: var(--font-title);
+  font-weight: 400;
+  font-size: 30px;
+  line-height: 1.12;
+  letter-spacing: -0.015em;
+  padding-top: 3px;
+  text-wrap: balance;
+}
+.say u {
+  text-decoration-line: underline;
+  text-decoration-color: var(--light);
+  text-decoration-thickness: 2px;
+  text-underline-offset: 0.17em;
+}
+.sub {
+  margin-top: 8px;
+  font-size: 15.5px;
+  color: var(--text-secondary);
+  text-wrap: pretty;
+}
+.slips {
+  margin-top: 24px;
+  display: grid;
+  gap: 8px;
+}
+.slip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  padding: 13px 14px 13px 16px;
+  background: var(--raised);
+  border-radius: var(--rounded-card);
+  transition: background-color 0.5s var(--ease);
+}
+.slip-body {
+  flex: 1 1 230px;
+  min-width: 0;
+}
+.slip-say {
+  font-size: 15px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.slip-say b,
+.run-title b {
+  font-weight: 650;
+}
+.slip-meta {
+  margin-top: 2px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.slip-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: var(--rounded-control);
+  cursor: pointer;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--text);
+  white-space: nowrap;
+}
+.btn:hover {
+  background: var(--hover);
+}
+.btn-main {
+  background: var(--action);
+  border-color: var(--action);
+  color: var(--action-text);
+}
+.btn-main:hover {
+  background: var(--action-hover);
+  border-color: var(--action-hover);
+}
+.btn-plain {
+  border-color: transparent;
+  font-weight: 500;
+  color: var(--text-secondary);
+  padding: 0 9px;
+}
+.btn-plain:hover {
+  color: var(--text);
+}
+.more-toggle {
+  justify-self: start;
+  margin-top: 2px;
+}
+
+.label {
+  margin: 26px 0 6px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.run-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 11px 2px;
+  border-top: 1px solid var(--line);
+}
+.run-body {
+  flex: 1;
+  min-width: 0;
+}
+.run-title {
+  font-size: 14.5px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.run-last {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.run-last[data-you="true"] {
+  color: var(--light);
+}
+.run-time {
+  flex: none;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.home-note {
+  padding: 11px 2px;
+  border-top: 1px solid var(--line);
+  font-size: 13.5px;
+  color: var(--text-muted);
+}
+
+.write {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 6px 3px 16px;
+  background: var(--raised);
+  border: 1px solid var(--field-line);
+  border-radius: var(--rounded-input);
+  transition: background-color 0.5s var(--ease);
+}
+.write:focus-within {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
+}
+.write input {
+  flex: 1;
+  min-width: 0;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  padding: 11px 0;
+  caret-color: var(--text);
+  outline: 0;
+}
+.write input:focus-visible {
+  outline: 0;
+}
+.write input::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+.icon-btn {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: var(--rounded-control);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.icon-btn:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+/* ---------- narrower windows ---------- */
+@media (max-width: 900px) {
+  .shell {
+    grid-template-columns: 206px minmax(0, 1fr);
+  }
+  .home-body {
+    padding: 22px 24px 16px;
+  }
+  .home-dock {
+    padding: 0 24px 18px;
+  }
+  .say {
+    font-size: 27px;
+  }
+}
+
+/* ---------- phone: the sidebar becomes a strip of agents, the sections a bar at the bottom ---------- */
+@media (max-width: 599.98px) {
+  .shell {
+    grid-template-columns: minmax(0, 1fr);
+    /* The strip keeps its own height; the working area takes the rest. */
+    grid-template-rows: auto minmax(0, 1fr);
+    padding-bottom: calc(54px + env(safe-area-inset-bottom));
+  }
+  .side {
+    position: relative;
+    height: auto;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    padding: 6px 12px 6px;
+  }
+  .brand {
+    min-height: 44px;
+  }
+  .company-btn {
+    width: auto;
+    max-width: 60%;
+    height: 44px;
+    margin: 0 0 0 auto;
+  }
+  .nav,
+  .side-agents,
+  .side-foot {
+    display: none;
+  }
+  .strip-agents {
+    display: flex;
+    flex: 0 0 100%;
+    gap: 4px;
+    overflow-x: auto;
+  }
+  .strip-agents .agent-row {
+    min-height: 44px;
+    padding: 6px 10px 6px 6px;
+    flex: none;
+  }
+  .runline {
+    top: auto;
+    left: 0;
+    width: auto;
+    height: 1px;
+  }
+  .runline::after {
+    display: none;
+  }
+  .page-wrap {
+    padding: 16px 12px 24px;
+  }
+  .home-body {
+    padding: 20px 16px 14px;
+  }
+  .home-dock {
+    bottom: calc(54px + env(safe-area-inset-bottom));
+    padding: 0 16px 16px;
+  }
+  .btn,
+  .icon-btn {
+    height: 44px;
+  }
+  .icon-btn {
+    width: 44px;
+  }
+  .tabs {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 30;
+    height: calc(54px + env(safe-area-inset-bottom));
+    padding: 0 4px env(safe-area-inset-bottom);
+    border-top: 1px solid var(--line);
+    background: var(--side);
+  }
+  .tab {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    height: 54px;
+    background: transparent;
+    font-size: 13.5px;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+  .tab .nav-count {
+    margin-left: 0;
+  }
+  .tab[aria-current="page"],
+  .tab[data-current="true"] {
+    color: var(--text);
+    font-weight: 600;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shell,
+  .side,
+  .runline,
+  .slip,
+  .write,
+  .face,
+  .home-dock {
+    transition: none;
+  }
+  .runline::after {
+    animation: none !important;
+    opacity: 0 !important;
+  }
+  .face[data-ring="working"]::after {
+    animation: none;
+    opacity: 0;
+  }
+}

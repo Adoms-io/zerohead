@@ -587,6 +587,7 @@ fn runs_list(state: &AppState, p: RunsListParams) -> Outcome<RunsListResult> {
     let filter = RunFilter {
         agent_id: p.agent_id,
         task_id: p.task_id,
+        unseen_failed: p.unseen_failed.unwrap_or(false),
     };
     Ok(RunsListResult {
         runs: state

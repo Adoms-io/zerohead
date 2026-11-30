@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { Building2, Check, ChevronsUpDown, Pencil, Plus } from "lucide-react";
+import { Check, ChevronsUpDown, Pencil, Plus } from "lucide-react";
 import { useLocation, useNavigate } from "react-router";
 import { useCreateCompany, useUpdateCompany } from "../api/hooks";
 import { useApi } from "../api/provider";
@@ -19,6 +19,13 @@ function listRouteForDetailPath(pathname: string): string | null {
     return "/memory";
   }
   return null;
+}
+
+/** "AR" for "Acme Robotics", "A" for "Acme". */
+export function companyInitials(name: string): string {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+  const letters = words.slice(0, 2).map((w) => Array.from(w)[0] ?? "");
+  return letters.join("").toUpperCase() || "?";
 }
 
 export function CompanySwitcher({ companies }: { companies: Company[] }) {
@@ -103,19 +110,15 @@ export function CompanySwitcher({ companies }: { companies: Company[] }) {
           <button
             type="button"
             aria-label="Switch company"
-            className="flex min-h-11 w-full max-w-[220px] items-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 py-1.5 text-left text-sm font-medium text-[var(--text)] hover:bg-[var(--surface-hover)] cursor-pointer sm:max-w-full"
+            className="company-btn"
           >
-            <Building2
-              className="h-4 w-4 shrink-0 text-[var(--accent)]"
-              aria-hidden="true"
-            />
-            <span className="min-w-0 flex-1 truncate">
+            <span className="company-sq" aria-hidden="true">
+              {active ? companyInitials(active.name) : "?"}
+            </span>
+            <span className="company-name">
               {active ? active.name : "Select company"}
             </span>
-            <ChevronsUpDown
-              className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
-              aria-hidden="true"
-            />
+            <ChevronsUpDown className="icon" aria-hidden="true" />
           </button>
         </DropdownMenu.Trigger>
 

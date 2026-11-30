@@ -1,6 +1,6 @@
 # 07: Design system, app redesign and website
 
-This is the design for zerohead's new look, the app screens built on it, and the website with its docs. The owner chose the direction on 2026-11-30 after five rounds of mockups. Nothing here is built yet.
+This is the design for zerohead's new look, the app screens built on it, and the website with its docs. The owner chose the direction on 2026-11-30 after five rounds of mockups. Steps 1 (the `design/` package) and 2 (the app shell, the agents' state and Home) of §7 are built; the rest is not.
 
 Three files work together:
 
@@ -40,13 +40,13 @@ The whole app reflects one state for the selected company. When several apply, t
 - The page tint changes with the state, as set in `DESIGN.md`, and stays subtle.
 - Everything that changes is also said in words, and every animation stops under `prefers-reduced-motion`.
 - The state comes from data the app already receives: agents with their `holds`, runs, approvals, and the budget fault from `budgets.list`. The first build adds no server method for it. If the app turns out to need several requests per screen to compute it, a server-side summary is a later change.
-- **Failed runs** count as "needs you" until the owner has opened them (the owner's answer, 2026-11-30). The server adds a seen mark: runs carry `seen_at`, and `runs.mark_seen {company_id, run_id}` sets it; opening a failed run, or the task it belongs to, marks it seen. A failed run that has not been seen is amber with the word "Failed"; once seen it is plain text with an alert icon. Marking a run seen changes nothing else and never wakes an agent. Runs that failed before the change count as seen, so an upgrade does not flood Home.
+- **Failed runs** (status `failed`; a timed-out run is not counted, a question left to the owner) count as "needs you" until the owner has opened them (the owner's answer, 2026-11-30). The server adds a seen mark: runs carry `seen_at`, and `runs.mark_seen {company_id, run_id}` sets it; opening a failed run, or the task it belongs to, marks it seen. A failed run that has not been seen is amber with the word "Failed"; once seen it is plain text with an alert icon. Marking a run seen changes nothing else and never wakes an agent. Runs that failed before the change count as seen, so an upgrade does not flood Home.
 
 ## 3. The app
 
 ### Shell
 
-As in `DESIGN.md`, Layout: a sidebar (mark and name, company switcher, Home, Tasks, Team, Memory, the agents, spend, setup steps left, More) and a working area with one title sentence and a docked box to write in. More holds Runs, Projects, Spending, Connectors, Activity and Settings. Search (Ctrl K) is a button at the top right of the working area. In the first build it filters the tasks and agents the app has already loaded and asks `memory.search` for pages; no new server method.
+As in `DESIGN.md`, Layout: a sidebar (mark and name, company switcher, Home, Tasks, Team, Memory, the agents, spend, setup steps left, More) and a working area with one title sentence and a docked box to write in. More holds Runs, Projects, Spending, Connectors, Activity, Approvals and Settings. Approvals was added in step 2: pending approvals are on Home, but decided ones must stay reachable, and the approvals screen is where they are. Search (Ctrl K) is a button at the top right of the working area. In the first build it filters the tasks and agents the app has already loaded and asks `memory.search` for pages; no new server method. It is built in a later step; until then no search button is shown, because a control must not do nothing.
 
 On a phone: a strip of agent faces at the top, the working area, and a bottom bar with Home, Tasks, Team, Memory and More.
 
@@ -81,7 +81,11 @@ Every existing feature keeps working. The redesign changes how screens look and 
   | Held by a spend fault | "Held until you acknowledge" (amber) |
   | Paused by a usage window | "Paused until 15:20, usage window full" |
   | Waiting for room in the budget | "Waiting for room in the budget" |
+  | Held by the hourly run limit (added in step 2) | "Paused until 15:20, hourly run limit" |
+  | Paused by the owner (added in step 2) | its role and "paused", as in "Designer, paused" |
   | Idle | its role and "idle", as in "Designer, idle" |
+
+  When several apply, the first row that is amber wins (spend fault, company budget, its own budget, waiting on you), then running, then the pauses that end by themselves, then idle. A held agent's run that is still finishing does not hide the hold. The time is this device's clock, with the day in front when it is not today.
 
 - "What happened" and the latest step on Home are built from the run's structured events, never from raw output: the owner's request, each tool call said in words ("Read the memory page Login flow", "Changed 2 files", "Ran the tests"), the agent's own message lines, and the live step last. Phase 3 writes the mapping for each adapter's events; anything it cannot say in words shows as "Working". The raw log stays behind "Show the raw log".
 - No event codes, JSON or diff headers on a main screen.
@@ -134,7 +138,9 @@ Each step is its own branch and pull request, and each keeps the end-to-end test
 5. **The other screens** (Runs, Projects, Spending, Connectors, Activity, Settings) and the phone layout, checked at 360 px.
 6. **`site/`.** Home page, docs with the first pages, then a trial of Nuxt Studio on its own deployment.
 
-The owner said to build on 2026-11-30. The server's seen mark for failed runs (§2) is built beside step 1 and used by step 2.
+The owner said to build on 2026-11-30. The server's seen mark for failed runs (§2) is built beside step 1 and used by step 2, which also added `runs.list {unseen_failed: true}` so the app can ask for the failed runs not yet seen.
+
+Step 2, as built: the state is computed in the app (`web/src/lib/agentsState.ts`, fed by `useAgentsState`) from `agents.list`, `approvals.list` (pending), `memory.proposals`, `budgets.list`, `runs.list` (the newest 100) and `runs.list {unseen_failed: true}`, all kept current by events. An approval card says "<Agent> asks: <its title>.", because an approval's title is the agent's own words and cannot be turned into a verb phrase safely. "Approve" on Home opens the approval's own confirmation (with the details and the optional reason) in a sheet; nothing is decided by the card. Opening a failed run, or its task, marks it seen. The latest step under "Running now" is the run log's own one-line summary of its latest text or tool line (pid, session, usage and stderr lines are skipped; nothing left reads "Working"), until phase 3 writes the mapping per adapter. "Finished today" uses this device's day. Setup steps live in the app: an agent, a task, a memory page, and notifications on in this browser (or "Not now", kept in this browser).
 
 ## 8. How each step is checked
 

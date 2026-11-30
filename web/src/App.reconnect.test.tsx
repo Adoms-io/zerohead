@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -36,6 +36,16 @@ const TASK_B: Task = {
   id: "task-b1",
   title: "Beta task",
 };
+
+/** Opens a screen from the shell: the four main ones are links, the rest sit under More. */
+async function go(user: ReturnType<typeof userEvent.setup>, name: string) {
+  if (["Home", "Tasks", "Team", "Memory"].includes(name)) {
+    await user.click(screen.getAllByRole("link", { name: new RegExp(`^${name}`) })[0]!);
+    return;
+  }
+  await user.click(screen.getAllByRole("button", { name: "More" })[0]!);
+  await user.click(await screen.findByRole("menuitem", { name }));
+}
 
 describe("App resilience: reconnects, company switch, resume, and revocation", () => {
   afterEach(() => {
@@ -444,28 +454,28 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
     // Load all 5 list screens for Alpha (Company A) while connected
     expect(await screen.findByText("Alpha task")).toBeInTheDocument();
 
-    await user.click(screen.getAllByRole("link", { name: "Agents" })[0]!);
-    expect(await screen.findByText("Alpha Agent")).toBeInTheDocument();
+    await go(user, "Team");
+    expect(await within(screen.getByRole("main")).findByText("Alpha Agent")).toBeInTheDocument();
 
-    await user.click(screen.getAllByRole("link", { name: "Runs" })[0]!);
+    await go(user, "Runs");
     expect(await screen.findByText("Alpha run output")).toBeInTheDocument();
 
-    await user.click(screen.getAllByRole("link", { name: "Projects" })[0]!);
+    await go(user, "Projects");
     expect(await screen.findByText("Alpha Repo")).toBeInTheDocument();
 
-    await user.click(screen.getAllByRole("link", { name: "Activity" })[0]!);
+    await go(user, "Activity");
     expect(await screen.findByText("alpha.audit.event")).toBeInTheDocument();
 
     // Also pre-load Gamma (Company C) on Activity & Tasks, then return to Alpha on Activity
     await user.click(screen.getAllByRole("button", { name: "Switch company" })[0]!);
     await user.click(await screen.findByRole("menuitem", { name: "Gamma" }));
     expect(await screen.findByText("gamma.cached.event")).toBeInTheDocument();
-    await user.click(screen.getAllByRole("link", { name: "Tasks" })[0]!);
+    await go(user, "Tasks");
     expect(await screen.findByText("Gamma cached task")).toBeInTheDocument();
 
     await user.click(screen.getAllByRole("button", { name: "Switch company" })[0]!);
     await user.click(await screen.findByRole("menuitem", { name: "Alpha" }));
-    await user.click(screen.getAllByRole("link", { name: "Activity" })[0]!);
+    await go(user, "Activity");
     expect(await screen.findByText("alpha.audit.event")).toBeInTheDocument();
 
     // Disconnect socket (no reconnect will fire within this test)
@@ -483,35 +493,35 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
     expect(screen.getByText(/Offline — cannot load activity/i)).toBeInTheDocument();
 
     // 2. Tasks screen: MUST NOT show Alpha's task; shows offline state
-    await user.click(screen.getAllByRole("link", { name: "Tasks" })[0]!);
+    await go(user, "Tasks");
     expect(await screen.findByText(/Offline — cannot load tasks/i)).toBeInTheDocument();
     expect(screen.queryByText("Alpha task")).not.toBeInTheDocument();
 
     // 3. Agents screen: MUST NOT show Alpha's agent; shows offline state
-    await user.click(screen.getAllByRole("link", { name: "Agents" })[0]!);
+    await go(user, "Team");
     expect(await screen.findByText(/Offline — cannot load agents/i)).toBeInTheDocument();
     expect(screen.queryByText("Alpha Agent")).not.toBeInTheDocument();
 
     // 4. Runs screen: MUST NOT show Alpha's run; shows offline state
-    await user.click(screen.getAllByRole("link", { name: "Runs" })[0]!);
+    await go(user, "Runs");
     expect(await screen.findByText(/Offline — cannot load runs/i)).toBeInTheDocument();
     expect(screen.queryByText("Alpha run output")).not.toBeInTheDocument();
 
     // 5. Projects screen: MUST NOT show Alpha's project; shows offline state
-    await user.click(screen.getAllByRole("link", { name: "Projects" })[0]!);
+    await go(user, "Projects");
     expect(await screen.findByText(/Offline — cannot load projects/i)).toBeInTheDocument();
     expect(screen.queryByText("Alpha Repo")).not.toBeInTheDocument();
 
     // Now switch Beta -> Gamma (cached) while still disconnected:
     // Gamma's cached data MUST be shown (nothing from Alpha) with the out-of-date banner
-    await user.click(screen.getAllByRole("link", { name: "Activity" })[0]!);
+    await go(user, "Activity");
     await user.click(screen.getAllByRole("button", { name: "Switch company" })[0]!);
     await user.click(await screen.findByRole("menuitem", { name: "Gamma" }));
     expect(await screen.findByText("gamma.cached.event")).toBeInTheDocument();
     expect(screen.queryByText("alpha.audit.event")).not.toBeInTheDocument();
     expect(screen.getByText(/Cached data may be out of date/i)).toBeInTheDocument();
 
-    await user.click(screen.getAllByRole("link", { name: "Tasks" })[0]!);
+    await go(user, "Tasks");
     expect(await screen.findByText("Gamma cached task")).toBeInTheDocument();
     expect(screen.queryByText("Alpha task")).not.toBeInTheDocument();
   });

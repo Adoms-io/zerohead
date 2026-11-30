@@ -45,7 +45,7 @@ describe("PairPage", () => {
             <LocationProbe />
             <Routes>
               <Route path="/pair" element={<PairPage />} />
-              <Route path="/tasks" element={<div>Tasks screen</div>} />
+              <Route path="/" element={<div>Home screen</div>} />
             </Routes>
           </MemoryRouter>
         </ApiProvider>
@@ -73,7 +73,7 @@ describe("PairPage", () => {
     await user.click(screen.getByRole("button", { name: "Pair device" }));
 
     await waitFor(() => {
-      expect(screen.getByText("Tasks screen")).toBeInTheDocument();
+      expect(screen.getByText("Home screen")).toBeInTheDocument();
     });
 
     expect(fetchSpy).toHaveBeenCalledWith(
@@ -116,7 +116,7 @@ describe("PairPage", () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText("Tasks screen")).toBeInTheDocument();
+      expect(screen.getByText("Home screen")).toBeInTheDocument();
     });
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     expect(window.localStorage.getItem("zerohead.device_token")).toBe("auto-tok");

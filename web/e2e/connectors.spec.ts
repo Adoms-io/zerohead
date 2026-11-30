@@ -16,6 +16,7 @@ import {
   saveScreenshot,
   watchPage,
   type Viewport,
+  openSection,
 } from "./helpers";
 
 // Connectors, against the real server, the fake agent and the connectors crate's stand-in MCP
@@ -83,34 +84,25 @@ async function startStandin(): Promise<Standin> {
   };
 }
 
-function navFor(page: Page, vp: Viewport) {
-  return vp.isPhone
-    ? page.locator('nav[aria-label="Primary navigation"]')
-    : page.locator('nav[aria-label="Main navigation"]');
-}
 
-/** Approvals and Connectors are in the header on a phone and in the sidebar on a desktop. */
-function chromeLinks(page: Page, vp: Viewport) {
-  return vp.isPhone ? page.locator("header") : page.locator('nav[aria-label="Main navigation"]');
-}
 
 async function pairAndCreateCompany(page: Page, server: RunningServer, name: string) {
   await page.goto(`${server.baseUrl}/pair#code=${server.pairingCode}`);
   await expect(page.getByText("Create your first company")).toBeVisible();
   await page.getByLabel("Company name").fill(name);
   await page.getByRole("button", { name: "Create company" }).click();
-  await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "All quiet." })).toBeVisible();
 }
 
 async function createProjectAndAgent(page: Page, vp: Viewport, server: RunningServer) {
-  await navFor(page, vp).getByRole("link", { name: "Projects" }).click();
+  await openSection(page, vp.isPhone, "Projects");
   await page.getByRole("button", { name: "New project" }).click();
   await page.getByLabel("Name").fill("Core Platform");
   await page.getByLabel("Working folder").fill(server.projectDir);
   await page.getByRole("button", { name: "Create project" }).click();
   await expect(page.getByText("Core Platform")).toBeVisible();
 
-  await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
+  await openSection(page, vp.isPhone, "Agents");
   await page.getByRole("button", { name: "New agent" }).click();
   await page.getByLabel("Name").fill("Ada");
   await page.getByLabel("Title").fill("Staff Engineer");
@@ -118,11 +110,11 @@ async function createProjectAndAgent(page: Page, vp: Viewport, server: RunningSe
   await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
   await page.getByLabel("Instructions").fill("Use the connected services carefully.");
   await page.getByRole("button", { name: "Create agent" }).click();
-  await expect(page.getByRole("link", { name: /Ada/ })).toBeVisible();
+  await expect(page.getByRole("main").getByRole("link", { name: /Ada/ })).toBeVisible();
 }
 
 async function createTaskForAda(page: Page, vp: Viewport, title: string) {
-  await navFor(page, vp).getByRole("link", { name: "Tasks" }).click();
+  await openSection(page, vp.isPhone, "Tasks");
   await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "New task" }).click();
   const dialog = page.getByRole("dialog");
@@ -135,7 +127,7 @@ async function createTaskForAda(page: Page, vp: Viewport, title: string) {
 }
 
 async function openConnectors(page: Page, vp: Viewport) {
-  await chromeLinks(page, vp).getByRole("link", { name: "Connectors", exact: true }).click();
+  await openSection(page, vp.isPhone, "Connectors");
   await expect(page.getByRole("heading", { name: "Connectors", exact: true })).toBeVisible();
 }
 
@@ -241,12 +233,12 @@ for (const vp of VIEWPORTS) {
       // 6. The agent's run: it calls the tool, which waits for the owner. Nothing was called.
       await createTaskForAda(page, vp, "Echo something");
       await expect(
-        page.getByTestId(vp.isPhone ? "approvals-badge-mobile" : "approvals-badge-desktop"),
+        page.getByTestId(vp.isPhone ? "needs-count-mobile" : "needs-count-desktop"),
       ).toHaveText("1", { timeout: 30_000 });
       expect(standin.calls).toEqual([]);
 
       // 7. The inbox says exactly what will run.
-      await chromeLinks(page, vp).getByRole("link", { name: /^Approvals/ }).click();
+      await openSection(page, vp.isPhone, "Approvals");
       await expect(page.getByTestId("external-line")).toContainText("Calls echo on Stand-in");
       await assertScreenLayout(page, `${vp.name}-approvals-external`, vp);
       await saveScreenshot(page, `${vp.name}-approvals-external-light.png`);
@@ -281,8 +273,8 @@ for (const vp of VIEWPORTS) {
       await assertScreenLayout(page, `${vp.name}-connector-calls`, vp);
       await saveScreenshot(page, `${vp.name}-connector-calls-light.png`);
 
-      await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
-      await page.getByRole("link", { name: /Ada/ }).first().click();
+      await openSection(page, vp.isPhone, "Agents");
+      await page.getByRole("main").getByRole("link", { name: /Ada/ }).first().click();
       const granted = page.getByRole("list", { name: "Granted connectors" });
       await expect(granted).toContainText("Stand-in");
       await expect(granted).toContainText("Only echo");
@@ -294,12 +286,12 @@ for (const vp of VIEWPORTS) {
       await page.waitForTimeout(1_500);
       expect(standin.calls.length).toBe(1);
       await expect(
-        page.getByTestId(vp.isPhone ? "approvals-badge-mobile" : "approvals-badge-desktop"),
+        page.getByTestId(vp.isPhone ? "needs-count-mobile" : "needs-count-desktop"),
       ).toHaveCount(0);
 
       // 10. The list, with its summary line, and the confirmation before removing.
       await openConnectors(page, vp);
-      await expect(page.getByRole("list").first()).toContainText("1 agent may use it");
+      await expect(page.getByRole("main").getByRole("list").first()).toContainText("1 agent may use it");
       await assertScreenLayout(page, `${vp.name}-connectors-list`, vp);
       await saveScreenshot(page, `${vp.name}-connectors-list-light.png`);
       await saveDarkScreenshot(page, `${vp.name}-connectors-list-dark.png`);

@@ -4,6 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
+import { useEffect, useRef } from "react";
 import { mergeRunLogEntries, queryKeys } from "./events";
 import { fetchHealth } from "./http";
 import { useApi } from "./provider";
@@ -404,13 +405,14 @@ export function useAddTaskComment() {
 
 export function useRuns(
   companyId: CompanyId | null,
-  filter?: { agent_id?: AgentId; task_id?: TaskId; limit?: number },
+  filter?: { agent_id?: AgentId; task_id?: TaskId; unseen_failed?: boolean; limit?: number },
 ) {
   const { client } = useApi();
   const connected = useIsConnected();
   const cleanFilter = {
     ...(filter?.agent_id ? { agent_id: filter.agent_id } : {}),
     ...(filter?.task_id ? { task_id: filter.task_id } : {}),
+    ...(filter?.unseen_failed ? { unseen_failed: true } : {}),
     ...(filter?.limit ? { limit: filter.limit } : {}),
   };
 
@@ -493,7 +495,7 @@ export function useRunLog(companyId: CompanyId | null, runId: RunId | null) {
   });
 }
 
-/** Records that the owner opened a finished run. No screen calls it yet. */
+/** Records that the owner opened a finished run (the run's page and its task's page call it). */
 export function useMarkRunSeen() {
   const { client } = useApi();
   const queryClient = useQueryClient();
@@ -507,6 +509,27 @@ export function useMarkRunSeen() {
       });
     },
   });
+}
+
+/**
+ * Marks each failed run in `runs` that has not been seen, once per run: the owner opened it, or
+ * the task it belongs to. It changes nothing else and wakes nothing (plan/07 §2).
+ */
+export function useMarkFailedRunsSeen(
+  companyId: CompanyId | null,
+  runs: readonly Run[] | undefined,
+) {
+  const { mutate } = useMarkRunSeen();
+  const asked = useRef(new Set<string>());
+  useEffect(() => {
+    if (!companyId || !runs) return;
+    for (const run of runs) {
+      if (run.status === "failed" && run.seen_at == null && !asked.current.has(run.id)) {
+        asked.current.add(run.id);
+        mutate({ company_id: companyId, run_id: run.id });
+      }
+    }
+  }, [companyId, runs, mutate]);
 }
 
 export function useCancelRun() {

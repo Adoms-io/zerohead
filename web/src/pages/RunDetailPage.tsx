@@ -4,6 +4,7 @@ import { ArrowLeft, Bot, CheckSquare, StopCircle } from "lucide-react";
 import {
   useAgent,
   useCancelRun,
+  useMarkFailedRunsSeen,
   useRun,
   useRunLog,
   useTask,
@@ -38,6 +39,7 @@ export function RunDetailPage() {
   const [cancelError, setCancelError] = useState<string | null>(null);
 
   const run = runQuery.data;
+  useMarkFailedRunsSeen(activeCompanyId, run ? [run] : undefined);
   const agentQuery = useAgent(activeCompanyId, run?.agent_id ?? null);
   const taskQuery = useTask(activeCompanyId, run?.task_id ?? null);
 

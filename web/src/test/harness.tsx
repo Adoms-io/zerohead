@@ -42,6 +42,7 @@ export type RpcHandlers = Record<string, (params: Record<string, unknown>) => un
 const DEFAULT_RESULTS: Record<string, unknown> = {
   "agents.list": { agents: [] },
   "tasks.list": { tasks: [] },
+  "runs.list": { runs: [] },
   "projects.list": { projects: [] },
   "memory.list": { pages: [] },
   "memory.proposals": { proposals: [] },

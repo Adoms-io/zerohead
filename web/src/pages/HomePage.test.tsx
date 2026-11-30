@@ -1,0 +1,307 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it } from "vitest";
+import type { Agent, AgentHold, Approval, Budget, Run, Task } from "../api/types";
+import { ADA, renderInShell, type RpcHandlers } from "../test/harness";
+import { HomePage } from "./HomePage";
+
+const ROUTES = [
+  { index: true, element: <HomePage /> },
+  { path: "approvals/:approvalId", element: <div>Approval page</div> },
+  { path: "runs/:runId", element: <div>Run page</div> },
+  { path: "memory/proposals", element: <div>Proposals page</div> },
+];
+
+const NOW = Date.now();
+const BO: Agent = { ...ADA, id: "agent-2", name: "Bo", title: "Designer" };
+
+const TASK: Task = {
+  id: "task-14",
+  number: 14,
+  title: "Fix the login redirect",
+  description: "",
+  status: "in_progress",
+  kind: "work",
+  priority: "medium",
+  project_id: null,
+  assignee_agent_id: ADA.id,
+  parent_task_id: null,
+  created_by: "user",
+  checkout_run_id: null,
+  blocked_by: [],
+  status_version: 1,
+  created_at: 1,
+  updated_at: 1,
+};
+
+function run(id: string, status: Run["status"], extra: Partial<Run> = {}): Run {
+  return {
+    id,
+    agent_id: ADA.id,
+    task_id: TASK.id,
+    status,
+    started_at: NOW - 180_000,
+    finished_at: status === "running" ? null : NOW - 60_000,
+    exit_code: null,
+    error: null,
+    session_id: null,
+    result_text: null,
+    input_tokens: null,
+    output_tokens: null,
+    cost_e7: null,
+    created_at: NOW - 180_000,
+    updated_at: NOW - 60_000,
+    ...extra,
+  };
+}
+
+function approval(id: string, createdAt: number, extra: Partial<Approval> = {}): Approval {
+  return {
+    id,
+    kind: "risky_step",
+    title: `Run step ${id}`,
+    details: "It changes the database.",
+    agent_id: ADA.id,
+    run_id: "run-0",
+    task_id: TASK.id,
+    blocked_task: false,
+    status: "pending",
+    decided_by: null,
+    decided_at: null,
+    reason: null,
+    created_at: createdAt,
+    updated_at: createdAt,
+    ...extra,
+  };
+}
+
+const COMPANY_BUDGET: Budget = {
+  id: "b-company",
+  scope: "company",
+  agent_id: null,
+  limit_e7: 2_000_000_000,
+  warn_percent: 80,
+  hard_stop: true,
+  reservation_e7: 5_000_000,
+  created_at: 1,
+  updated_at: 1,
+};
+
+async function home(handlers: RpcHandlers) {
+  return renderInShell({
+    entry: "/",
+    routes: ROUTES,
+    handlers: { "tasks.list": () => ({ tasks: [TASK] }), ...handlers },
+  });
+}
+
+const title = () => screen.getByRole("heading", { level: 1 });
+
+afterEach(() => {
+  window.localStorage.clear();
+  document.documentElement.removeAttribute("data-agents-state");
+});
+
+describe("Home", () => {
+  it("is quiet: one sentence, and what finished today with its cost", async () => {
+    const { calls } = await home({
+      "agents.list": () => ({ agents: [ADA] }),
+      "runs.list": (p) => ({
+        runs: p.unseen_failed ? [] : [run("done-1", "succeeded", { cost_e7: 4_200_000 }), run("done-2", "succeeded")],
+      }),
+    });
+    await waitFor(() => expect(title()).toHaveTextContent("All quiet."));
+    expect(screen.getByText("Nobody is working and nothing needs you.")).toBeInTheDocument();
+    const finished = screen.getByRole("region", { name: "Finished today" });
+    const rows = within(finished).getAllByRole("listitem");
+    expect(rows[0]).toHaveTextContent("Ada worked on Fix the login redirect");
+    expect(rows[0]).toHaveTextContent("Task 14. Cost $0.42.");
+    // An unknown price is never shown as $0.
+    expect(rows[1]).not.toHaveTextContent("$");
+    expect(within(rows[0]!).getByRole("link", { name: "Open Ada's run" })).toHaveAttribute("href", "/runs/done-1");
+    expect(title().querySelector("u")).toBeNull();
+    // The failed runs not yet seen are asked for with the new filter.
+    expect(calls.some((c) => c.method === "runs.list" && c.params.unseen_failed === true)).toBe(true);
+  });
+
+  it("says when there are no agents yet, and that nothing finished today", async () => {
+    await home({});
+    expect(await screen.findByText(/You have no agents yet/)).toBeInTheDocument();
+    expect(screen.getByText("Nothing has finished today.")).toBeInTheDocument();
+  });
+
+  it("is working: who works on what, the latest step in words, and Watch", async () => {
+    await home({
+      "agents.list": () => ({ agents: [ADA, BO] }),
+      "runs.list": (p) => ({ runs: p.unseen_failed ? [] : [run("run-1", "running")] }),
+      "runs.log": () => ({
+        entries: [
+          { seq: 1, at: 1, event: { type: "started", pid: 42 } },
+          { seq: 2, at: 2, event: { type: "text", text: "Reading the memory page\nLogin flow" } },
+          { seq: 3, at: 3, event: { type: "usage", input_tokens: 1, output_tokens: 1, cost_e7: null } },
+        ],
+      }),
+    });
+    await waitFor(() => expect(title()).toHaveTextContent("One agent is at work."));
+    expect(screen.getByText("Nothing needs you right now.")).toBeInTheDocument();
+    const running = screen.getByRole("region", { name: "Running now" });
+    expect(running).toHaveTextContent("Ada is working on Fix the login redirect");
+    // The latest step the agent took, in one line; pid and usage lines are never shown.
+    expect(await within(running).findByText("Reading the memory page Login flow")).toBeInTheDocument();
+    expect(running).toHaveTextContent("3 min");
+    expect(within(running).getByRole("link", { name: "Watch Ada's run" })).toHaveAttribute("href", "/runs/run-1");
+    expect(document.documentElement).toHaveAttribute("data-agents-state", "working");
+  });
+
+  it("needs you: at most three cards, the first with the one filled button, then Show all", async () => {
+    const user = userEvent.setup();
+    const external = approval("ap-x", 5, {
+      kind: "external_action",
+      title: "Run echo on Stand-in",
+      external: {
+        connector_id: "c1",
+        connector_name: "Stand-in",
+        tool: "echo",
+        exposed_name: "x_stand_echo",
+        arguments_summary: "{}",
+        arguments_digest: "d",
+      },
+    });
+    await home({
+      "agents.list": () => ({ agents: [ADA, BO] }),
+      "approvals.list": () => ({ approvals: [approval("ap-2", 20), approval("ap-1", 10), external] }),
+      "memory.proposals": () => ({
+        proposals: [
+          {
+            id: "m1",
+            path: "policies/refunds.md",
+            content: "# Refund policy\n",
+            author: { id: `agent:${BO.id}`, name: "Bo" },
+            message: "",
+            created_at: 1,
+          },
+        ],
+      }),
+      "runs.list": (p) => ({ runs: p.unseen_failed ? [run("failed-1", "failed")] : [run("run-9", "running", { agent_id: BO.id, task_id: null })] }),
+    });
+    await waitFor(() => expect(title()).toHaveTextContent("Five things need you."));
+    expect(title().querySelector("u")).toHaveTextContent("Five things");
+    expect(screen.getByText("Bo keeps working in the meantime.")).toBeInTheDocument();
+    const region = screen.getByRole("region", { name: "What needs you" });
+    let cards = region.querySelectorAll(".slip");
+    expect(cards).toHaveLength(3);
+    // Oldest approval first; an outside call names the connector and the tool.
+    expect(cards[0]).toHaveTextContent("Ada asks: Run echo on Stand-in.");
+    expect(cards[0]).toHaveTextContent("Calls echo on Stand-in.");
+    expect(cards[1]).toHaveTextContent("Ada asks: Run step ap-1.");
+    expect(cards[1]).toHaveTextContent("Task 14, Fix the login redirect.");
+    expect(region.querySelectorAll(".btn-main")).toHaveLength(1);
+    expect(cards[0]!.querySelector(".btn-main")).toHaveTextContent("Approve");
+    expect(screen.queryByRole("region", { name: "Finished today" })).toBeNull();
+
+    await user.click(within(region).getByRole("button", { name: "Show all 5" }));
+    cards = region.querySelectorAll(".slip");
+    expect(cards).toHaveLength(5);
+    expect(cards[3]).toHaveTextContent("Bo wrote a memory page, Refund policy.");
+    expect(within(cards[3] as HTMLElement).getByRole("link", { name: "Read it" })).toHaveAttribute("href", "/memory/proposals");
+    expect(cards[4]).toHaveTextContent("Ada's run on Fix the login redirect failed.");
+    expect(cards[4]).toHaveTextContent("Failed");
+    expect(within(cards[4] as HTMLElement).getByRole("link", { name: "Open" })).toHaveAttribute("href", "/runs/failed-1");
+    expect(region.querySelectorAll(".btn-main")).toHaveLength(1);
+    expect(within(cards[1] as HTMLElement).getByRole("link", { name: "Look first" })).toHaveAttribute("href", "/approvals/ap-1");
+  });
+
+  it("approves only through the app's confirmation, with the details and an optional reason", async () => {
+    const user = userEvent.setup();
+    const store = { approvals: [approval("ap-1", 10)] };
+    const { calls } = await home({
+      "agents.list": () => ({ agents: [ADA] }),
+      "approvals.list": () => ({ approvals: store.approvals }),
+      "approvals.decide": (p) => {
+        const decided = { ...store.approvals[0]!, status: "approved", decided_by: "user", decided_at: NOW, reason: (p.reason as string) ?? null };
+        store.approvals = [];
+        return { approval: decided };
+      },
+    });
+    await user.click(await screen.findByRole("button", { name: "Approve" }));
+    const dialog = await screen.findByRole("dialog", { name: "Approve this request?" });
+    expect(within(dialog).getByText("It changes the database.")).toBeInTheDocument();
+    expect(calls.some((c) => c.method === "approvals.decide")).toBe(false);
+    await user.type(within(dialog).getByLabelText("Reason (optional)"), "Backups are fine");
+    await user.click(within(dialog).getByRole("button", { name: "Confirm approval" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(calls.find((c) => c.method === "approvals.decide")!.params).toMatchObject({
+      approval_id: "ap-1",
+      decision: "approved",
+      reason: "Backups are fine",
+    });
+  });
+
+  it("raises an agent's own budget from its card", async () => {
+    const user = userEvent.setup();
+    const held: Agent = {
+      ...BO,
+      budget_blocked: true,
+      holds: [{ type: "budget_reached", budget_id: "b-bo", scope: "agent" }],
+    };
+    await home({
+      "agents.list": () => ({ agents: [ADA, held] }),
+      "budgets.list": () => ({
+        budgets: [{ ...COMPANY_BUDGET, id: "b-bo", scope: "agent", agent_id: BO.id, limit_e7: 200_000_000 }],
+      }),
+      "costs.summary": () => ({
+        rows: [{ agent_id: BO.id, cost_e7: 200_000_000, estimated_cost_e7: 0, unpriced_input_tokens: 0, unpriced_output_tokens: 0 }],
+      }),
+    });
+    await waitFor(() => expect(title()).toHaveTextContent("One thing needs you."));
+    const card = screen.getByText(/has used up its budget/).closest(".slip") as HTMLElement;
+    expect(card).toHaveTextContent("Bo has used up its budget and is held.");
+    expect(card).toHaveTextContent("$20.00 of $20.00 this month.");
+    await user.click(within(card).getByRole("button", { name: "Raise budget" }));
+    const dialog = await screen.findByRole("dialog", { name: "Raise Bo's budget" });
+    expect(within(dialog).getByLabelText("Monthly limit (dollars)")).toHaveValue("20");
+  });
+
+  it("is stopped by the company budget, with Raise budget as the way out", async () => {
+    const user = userEvent.setup();
+    const hold: AgentHold = { type: "budget_reached", budget_id: "b-company", scope: "company" };
+    await home({
+      "agents.list": () => ({ agents: [{ ...ADA, holds: [hold] }, { ...BO, holds: [hold] }] }),
+      "budgets.list": () => ({ budgets: [COMPANY_BUDGET] }),
+    });
+    await waitFor(() => expect(title()).toHaveTextContent("Everything is stopped."));
+    expect(title().querySelector("u")).toHaveTextContent("stopped");
+    expect(screen.getByText(/\$200\.00 budget is spent, so no agent will start a run\./)).toBeInTheDocument();
+    const region = screen.getByRole("region", { name: "What needs you" });
+    expect(region).toHaveTextContent("Raise the monthly budget to start again.");
+    await user.click(within(region).getByRole("button", { name: "Raise budget" }));
+    expect(await screen.findByRole("dialog", { name: "Raise the company budget" })).toBeInTheDocument();
+    expect(document.documentElement).toHaveAttribute("data-agents-state", "stopped");
+  });
+
+  it("is stopped by a spend fault, acknowledged only after a confirmation that links to Activity", async () => {
+    const user = userEvent.setup();
+    const { calls } = await home({
+      "agents.list": () => ({ agents: [{ ...ADA, holds: [{ type: "spend_fault" }] }] }),
+      "budgets.list": () => ({ budgets: [], fault: { raised_at: 1, detail: "disk full" } }),
+      "budgets.acknowledge_fault": () => ({}),
+    });
+    await waitFor(() => expect(title()).toHaveTextContent("Everything is stopped."));
+    await user.click(screen.getByRole("button", { name: "Acknowledge" }));
+    const dialog = await screen.findByRole("dialog", { name: "Acknowledge the spend fault?" });
+    expect(dialog).toHaveTextContent("Spend could not be recorded for this company");
+    expect(within(dialog).getByRole("link", { name: "See what happened in Activity" })).toHaveAttribute("href", "/activity");
+    expect(calls.some((c) => c.method === "budgets.acknowledge_fault")).toBe(false);
+    await user.click(within(dialog).getByRole("button", { name: "Confirm acknowledge" }));
+    await waitFor(() => expect(calls.some((c) => c.method === "budgets.acknowledge_fault")).toBe(true));
+  });
+
+  it("opens the new-task form with the typed title and creates nothing by itself", async () => {
+    const user = userEvent.setup();
+    const { calls } = await home({ "agents.list": () => ({ agents: [ADA] }) });
+    await user.type(await screen.findByLabelText("New task"), "Write the December changelog{Enter}");
+    const dialog = await screen.findByRole("dialog", { name: "New task" });
+    expect(within(dialog).getByLabelText("Title")).toHaveValue("Write the December changelog");
+    expect(calls.some((c) => c.method === "tasks.create")).toBe(false);
+  });
+});

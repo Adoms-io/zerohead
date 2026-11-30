@@ -17,6 +17,7 @@ import {
   saveScreenshot,
   watchPage,
   type Viewport,
+  openSection,
 } from "./helpers";
 
 // Screens added with budgets, approvals, usage windows and notifications, against the real
@@ -24,24 +25,15 @@ import {
 // scroll, no tap target under 44px on a phone, no console error, no failed request, and no
 // request to any host but the server's (which is how "never contacts a push service" is shown).
 
-function navFor(page: Page, vp: Viewport) {
-  return vp.isPhone
-    ? page.locator('nav[aria-label="Primary navigation"]')
-    : page.locator('nav[aria-label="Main navigation"]');
-}
 
-/** Approvals and Spending are in the header on a phone and in the sidebar on a desktop. */
-function chromeLinks(page: Page, vp: Viewport) {
-  return vp.isPhone ? page.locator("header") : page.locator('nav[aria-label="Main navigation"]');
-}
 
 async function openApprovals(page: Page, vp: Viewport) {
-  await chromeLinks(page, vp).getByRole("link", { name: /^Approvals/ }).click();
+  await openSection(page, vp.isPhone, "Approvals");
   await expect(page.getByRole("heading", { name: "Approvals", exact: true })).toBeVisible();
 }
 
 async function openSpending(page: Page, vp: Viewport) {
-  await chromeLinks(page, vp).getByRole("link", { name: "Spending", exact: true }).click();
+  await openSection(page, vp.isPhone, "Spending");
   await expect(page.getByRole("heading", { name: "Spending", exact: true })).toBeVisible();
 }
 
@@ -50,18 +42,18 @@ async function pairAndCreateCompany(page: Page, server: RunningServer, name: str
   await expect(page.getByText("Create your first company")).toBeVisible();
   await page.getByLabel("Company name").fill(name);
   await page.getByRole("button", { name: "Create company" }).click();
-  await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { level: 1, name: "All quiet." })).toBeVisible();
 }
 
 async function createProjectAndAgent(page: Page, vp: Viewport, server: RunningServer) {
-  await navFor(page, vp).getByRole("link", { name: "Projects" }).click();
+  await openSection(page, vp.isPhone, "Projects");
   await page.getByRole("button", { name: "New project" }).click();
   await page.getByLabel("Name").fill("Core Platform");
   await page.getByLabel("Working folder").fill(server.projectDir);
   await page.getByRole("button", { name: "Create project" }).click();
   await expect(page.getByText("Core Platform")).toBeVisible();
 
-  await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
+  await openSection(page, vp.isPhone, "Agents");
   await page.getByRole("button", { name: "New agent" }).click();
   await page.getByLabel("Name").fill("Ada");
   await page.getByLabel("Title").fill("Staff Engineer");
@@ -69,11 +61,11 @@ async function createProjectAndAgent(page: Page, vp: Viewport, server: RunningSe
   await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
   await page.getByLabel("Instructions").fill("Ship clean, well-tested changes.");
   await page.getByRole("button", { name: "Create agent" }).click();
-  await expect(page.getByRole("link", { name: /Ada/ })).toBeVisible();
+  await expect(page.getByRole("main").getByRole("link", { name: /Ada/ })).toBeVisible();
 }
 
 async function createTaskForAda(page: Page, vp: Viewport, title: string) {
-  await navFor(page, vp).getByRole("link", { name: "Tasks" }).click();
+  await openSection(page, vp.isPhone, "Tasks");
   await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "New task" }).click();
   const dialog = page.getByRole("dialog");
@@ -114,7 +106,7 @@ function runCompanySql(homeDir: string, sql: string): void {
 }
 
 async function runCount(page: Page, vp: Viewport): Promise<number> {
-  await navFor(page, vp).getByRole("link", { name: "Runs" }).click();
+  await openSection(page, vp.isPhone, "Runs");
   await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
   // Let the list settle before counting.
   await page.waitForTimeout(400);
@@ -148,7 +140,7 @@ for (const vp of VIEWPORTS) {
 
       // 1. A run with a priced usage shows its cost on the run.
       await createTaskForAda(page, vp, "First spending task");
-      await navFor(page, vp).getByRole("link", { name: "Runs" }).click();
+      await openSection(page, vp.isPhone, "Runs");
       await expect(page.getByText("Succeeded").first()).toBeVisible({ timeout: 30_000 });
       await page.locator('main a[href^="/runs/"]').first().click();
       await expect(page.getByRole("heading", { name: "Live log", exact: true })).toBeVisible();
@@ -214,7 +206,7 @@ for (const vp of VIEWPORTS) {
 
       // 5. The next task is held by the budget: no new run, and the agent says why.
       await createTaskForAda(page, vp, "Second spending task");
-      await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
+      await openSection(page, vp.isPhone, "Agents");
       const heldList = page.getByRole("list", { name: "Why this agent is not running" });
       await expect(heldList).toBeVisible({ timeout: 20_000 });
       await expect(heldList).toContainText("Held by the company monthly budget");
@@ -227,7 +219,7 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByRole("alert")).toContainText(/raise or remove the budget/);
 
       // Its own page says it too.
-      await page.getByRole("link", { name: /Ada/ }).first().click();
+      await page.getByRole("main").getByRole("link", { name: /Ada/ }).first().click();
       await expect(page.getByRole("heading", { name: "Ada", exact: true })).toBeVisible();
       await expect(page.getByRole("list", { name: "Why this agent is not running" })).toContainText("Held by the company monthly budget");
       await assertScreenLayout(page, `${vp.name}-agent-detail-held`, vp);
@@ -267,10 +259,10 @@ for (const vp of VIEWPORTS) {
       await expect(edit).toBeHidden();
       await expect(page.getByRole("progressbar", { name: /Company budget: .* of \$5\.00/ })).toBeVisible();
 
-      await navFor(page, vp).getByRole("link", { name: "Runs" }).click();
+      await openSection(page, vp.isPhone, "Runs");
       await expect(page.locator('main a[href^="/runs/"]')).toHaveCount(2, { timeout: 30_000 });
-      await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
-      await expect(page.getByRole("heading", { name: "Agents", exact: true })).toBeVisible();
+      await openSection(page, vp.isPhone, "Agents");
+      await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
       await expect(page.getByRole("list", { name: "Why this agent is not running" })).toBeHidden();
       await openSpending(page, vp);
       await expect(page.getByTestId("company-spent")).toContainText("$0.60", { timeout: 20_000 });
@@ -309,13 +301,13 @@ for (const vp of VIEWPORTS) {
       await createProjectAndAgent(page, vp, server);
 
       // No badge while nothing waits.
-      await navFor(page, vp).getByRole("link", { name: "Tasks" }).click();
-      await expect(page.getByTestId(vp.isPhone ? "approvals-badge-mobile" : "approvals-badge-desktop")).toHaveCount(0);
+      await openSection(page, vp.isPhone, "Tasks");
+      await expect(page.getByTestId(vp.isPhone ? "needs-count-mobile" : "needs-count-desktop")).toHaveCount(0);
 
       await createTaskForAda(page, vp, "Migrate the database");
 
       // The approval appears live, with the badge, while the owner is on another screen.
-      const badge = page.getByTestId(vp.isPhone ? "approvals-badge-mobile" : "approvals-badge-desktop");
+      const badge = page.getByTestId(vp.isPhone ? "needs-count-mobile" : "needs-count-desktop");
       await expect(badge).toHaveText("1", { timeout: 30_000 });
 
       await openApprovals(page, vp);
@@ -336,7 +328,7 @@ for (const vp of VIEWPORTS) {
       await reason.fill("Backups verified; go ahead.");
 
       // The reason is unsaved text: leaving asks first, and keeping it keeps it.
-      await navFor(page, vp).getByRole("link", { name: "Tasks" }).click();
+      await openSection(page, vp.isPhone, "Tasks");
       const guard = page.getByRole("dialog");
       await expect(guard.getByRole("heading", { name: "Discard unsaved changes?" })).toBeVisible();
       await guard.getByRole("button", { name: "Keep editing" }).click();
@@ -452,7 +444,7 @@ for (const vp of VIEWPORTS) {
       await pairAndCreateCompany(page, server, "Usage Co");
       await createProjectAndAgent(page, vp, server);
       await createTaskForAda(page, vp, "Report usage");
-      await navFor(page, vp).getByRole("link", { name: "Runs" }).click();
+      await openSection(page, vp.isPhone, "Runs");
       await expect(page.getByText("Succeeded").first()).toBeVisible({ timeout: 30_000 });
 
       // Subscription usage: how full each window is, when it resets, when it was observed.
@@ -488,7 +480,7 @@ for (const vp of VIEWPORTS) {
       exhaust = false;
 
       // Notifications on this device: a plain state, and no push service is ever contacted.
-      await chromeLinks(page, vp).getByRole("link", { name: vp.isPhone ? /Open settings/i : "Settings" }).click();
+      await openSection(page, vp.isPhone, "Settings");
       await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
       const state = page.getByTestId("notifications-state");
       await expect(state).toBeVisible();
@@ -562,7 +554,7 @@ for (const vp of VIEWPORTS) {
 
       // 1. Run without reported usage: estimate shows on the run detail page.
       await createTaskForAda(page, vp, "Unreported usage task");
-      await navFor(page, vp).getByRole("link", { name: "Runs" }).click();
+      await openSection(page, vp.isPhone, "Runs");
       await expect(page.getByText("Succeeded").first()).toBeVisible({ timeout: 30_000 });
       await page.locator('main a[href^="/runs/"]').first().click();
       await expect(page.getByRole("heading", { name: "Live log", exact: true })).toBeVisible();
@@ -614,7 +606,7 @@ for (const vp of VIEWPORTS) {
 
       // Held agent names the spend-recording fault (never mislabelled as a monthly budget),
       // and "Run now" refuses with the fault reason.
-      await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
+      await openSection(page, vp.isPhone, "Agents");
       const heldList = page.getByRole("list", { name: "Why this agent is not running" });
       await expect(heldList).toBeVisible({ timeout: 15_000 });
       await expect(heldList).toContainText("Held: spend could not be recorded for this company.");
@@ -634,8 +626,8 @@ for (const vp of VIEWPORTS) {
       await faultBanner.getByRole("button", { name: "Confirm acknowledge" }).click();
       await expect(faultBanner).toBeHidden({ timeout: 15_000 });
 
-      await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
-      await expect(page.getByRole("heading", { name: "Agents", exact: true })).toBeVisible();
+      await openSection(page, vp.isPhone, "Agents");
+      await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
       await expect(page.getByRole("list", { name: "Why this agent is not running" })).toBeHidden({
         timeout: 15_000,
       });

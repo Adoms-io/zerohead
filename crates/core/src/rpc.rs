@@ -595,6 +595,10 @@ pub struct RunsListParams {
     pub agent_id: Option<AgentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<TaskId>,
+    /// Only the failed runs the owner has not opened yet (`seen_at` unset): the failed runs
+    /// that need the owner (`plan/07` §2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unseen_failed: Option<bool>,
     /// Newest first. Defaults to 50, at most 500.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,

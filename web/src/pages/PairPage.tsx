@@ -72,7 +72,7 @@ export function PairPage() {
     })
       .then(() => {
         if (!mountedRef.current) return;
-        navigate("/tasks", { replace: true });
+        navigate("/", { replace: true });
       })
       .catch((err: unknown) => {
         if (!mountedRef.current) return;
@@ -105,7 +105,7 @@ export function PairPage() {
     try {
       await pairWithCode({ code: trimmedCode, device_name: trimmedName });
       setPendingConfirmCode(null);
-      navigate("/tasks", { replace: true });
+      navigate("/", { replace: true });
     } catch (err) {
       setError(
         formatErrorMessage(
@@ -167,7 +167,7 @@ export function PairPage() {
               <Button
                 size="sm"
                 variant="secondary"
-                onClick={() => navigate("/tasks", { replace: true })}
+                onClick={() => navigate("/", { replace: true })}
               >
                 Return to workspace
                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
