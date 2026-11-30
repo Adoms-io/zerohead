@@ -179,9 +179,9 @@ const RunLogRow = memo(function RunLogRow({ entry }: { entry: RunLogEntry }) {
 
     case "stderr":
       return (
-        <div className="flex items-start gap-2 rounded-lg border border-[var(--warning)]/30 bg-[var(--warning-soft)] px-3 py-1.5 font-mono text-xs text-[var(--text-secondary)]">
+        <div className="flex items-start gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-1.5 font-mono text-xs text-[var(--text-secondary)]">
           <Terminal
-            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--warning)]"
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]"
             aria-hidden="true"
           />
           <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
@@ -340,7 +340,7 @@ export function RunLogView({
         {isRunning ? (
           <div className="flex flex-wrap items-center justify-between gap-2 px-1 pt-1 text-xs text-[var(--accent-text)]">
             <span className="inline-flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-[var(--accent)] animate-pulse-dot" />
+              <span className="h-2 w-2 rounded-full bg-[var(--water)] animate-pulse-dot" />
               <span>Streaming live…</span>
             </span>
             {!followTail ? (

@@ -8,15 +8,16 @@ import {
 import { formatMoneyE7 } from "../../lib/money";
 
 const FILL: Record<BudgetLevel, string> = {
-  ok: "bg-[var(--accent-solid)]",
-  warning: "bg-[var(--warning)]",
-  over: "bg-[var(--danger)]",
+  ok: "bg-[var(--text-muted)]",
+  warning: "bg-[var(--text)]",
+  // Over the limit needs the owner: the only amber fill.
+  over: "bg-[var(--warning)]",
 };
 
 const TEXT: Record<BudgetLevel, string> = {
   ok: "text-[var(--text-secondary)]",
-  warning: "text-[var(--warning)]",
-  over: "text-[var(--danger)]",
+  warning: "text-[var(--text)]",
+  over: "text-[var(--warning)]",
 };
 
 function LevelIcon({ level }: { level: BudgetLevel }) {
@@ -55,7 +56,7 @@ export function BudgetBar({
         <div
           className={`h-full ${FILL[status.level]} ${
             status.level === "over"
-              ? "bg-[repeating-linear-gradient(135deg,transparent_0_5px,rgba(255,255,255,0.35)_5px_9px)]"
+              ? "bg-[repeating-linear-gradient(135deg,transparent_0_5px,color-mix(in_srgb,var(--bg)_45%,transparent)_5px_9px)]"
               : ""
           }`}
           style={{ width: `${fill}%` }}

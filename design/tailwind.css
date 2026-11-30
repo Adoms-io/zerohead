@@ -1,0 +1,31 @@
+/*
+ * The tokens as Tailwind v4 theme values: bg-page, text-text-secondary, border-line, bg-current-fill,
+ * font-serif, rounded-card and so on. Import after "tailwindcss" and tokens.css.
+ * `inline` makes utilities use var(--page) itself, so the theme and the agents' state apply.
+ */
+@theme inline {
+  --color-page: var(--page);
+  --color-side: var(--side);
+  --color-raised: var(--raised);
+  --color-hover: var(--hover);
+  --color-current-fill: var(--current);
+  --color-line: var(--line);
+  --color-text: var(--text);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+  --color-water: var(--water);
+  --color-light: var(--light);
+  --color-action: var(--action);
+  --color-action-text: var(--action-text);
+  --color-action-hover: var(--action-hover);
+  --color-field-line: var(--field-line);
+
+  --font-sans: var(--font-body);
+  --font-serif: var(--font-title);
+  --font-mono: var(--font-code);
+
+  --radius-control: var(--rounded-control);
+  --radius-card: var(--rounded-card);
+  --radius-input: var(--rounded-input);
+  --radius-agent: var(--rounded-agent);
+}

@@ -86,11 +86,11 @@ function SpendFaultBanner({
     <div
       role="alert"
       data-testid="spend-fault-banner"
-      className="space-y-3 rounded-xl border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-4 text-sm text-[var(--text)]"
+      className="space-y-3 rounded-xl border border-[var(--warning)]/40 bg-[var(--warning-soft)] p-4 text-sm text-[var(--text)]"
     >
       <div className="flex items-start gap-2">
         <AlertOctagon
-          className="mt-0.5 h-5 w-5 shrink-0 text-[var(--danger)]"
+          className="mt-0.5 h-5 w-5 shrink-0 text-[var(--warning)]"
           aria-hidden="true"
         />
         <div className="min-w-0 space-y-1">

@@ -106,9 +106,9 @@ export function AppShell({ companies }: { companies: Company[] }) {
     <UnsavedGuardProvider>
     <div className="flex min-h-dvh flex-col bg-[var(--bg)] md:flex-row">
       {/* Desktop sidebar */}
-      <aside className="hidden md:sticky md:top-0 md:flex md:h-dvh md:w-60 md:shrink-0 md:flex-col md:border-r md:border-[var(--border)] md:bg-[var(--surface)]">
+      <aside className="hidden md:sticky md:top-0 md:flex md:h-dvh md:w-60 md:shrink-0 md:flex-col md:border-r md:border-[var(--border)] md:bg-[var(--surface-sidebar)]">
         <div className="flex items-center gap-2 border-b border-[var(--border)] px-4 py-3.5">
-          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-solid)] text-sm font-bold text-white">
+          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--accent-solid)] text-sm font-bold text-[var(--accent-solid-text)]">
             z
           </span>
           <span className="text-sm font-semibold tracking-tight text-[var(--text)]">
@@ -139,7 +139,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
                 <span
                   data-testid="memory-proposals-badge-desktop"
                   aria-label={`${pendingProposals} pending proposal${pendingProposals === 1 ? "" : "s"}`}
-                  className="inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1.5 py-0.5 text-[11px] leading-none font-semibold text-white tabular-nums"
+                  className="inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1.5 py-0.5 text-[11px] leading-none font-semibold text-[var(--accent-solid-text)] tabular-nums"
                 >
                   {pendingProposals > 99 ? "99+" : pendingProposals}
                 </span>
@@ -162,7 +162,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
               <span
                 data-testid="approvals-badge-desktop"
                 aria-label={`${waitingApprovals} approval${waitingApprovals === 1 ? "" : "s"} waiting`}
-                className="inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1.5 py-0.5 text-[11px] leading-none font-semibold text-white tabular-nums"
+                className="inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1.5 py-0.5 text-[11px] leading-none font-semibold text-[var(--accent-solid-text)] tabular-nums"
               >
                 {waitingApprovals > 99 ? "99+" : waitingApprovals}
               </span>
@@ -238,7 +238,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
               <span
                 data-testid="approvals-badge-mobile"
                 aria-hidden="true"
-                className="absolute -top-1.5 -right-1.5 inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1 py-0.5 text-[11px] leading-none font-semibold text-white tabular-nums"
+                className="absolute -top-1.5 -right-1.5 inline-flex min-w-5 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1 py-0.5 text-[11px] leading-none font-semibold text-[var(--accent-solid-text)] tabular-nums"
               >
                 {waitingApprovals > 99 ? "99+" : waitingApprovals}
               </span>
@@ -275,17 +275,17 @@ export function AppShell({ companies }: { companies: Company[] }) {
           <div
             role="status"
             aria-live="polite"
-            className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--warning)]/30 bg-[var(--warning-soft)] px-4 py-2 text-xs text-[var(--text)]"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--surface-subtle)] px-4 py-2 text-xs text-[var(--text)]"
           >
             <div className="flex items-center gap-2">
               {isConnecting ? (
                 <Loader2
-                  className="h-4 w-4 shrink-0 animate-spin text-[var(--warning)]"
+                  className="h-4 w-4 shrink-0 animate-spin text-[var(--text-secondary)]"
                   aria-hidden="true"
                 />
               ) : (
                 <WifiOff
-                  className="h-4 w-4 shrink-0 text-[var(--warning)]"
+                  className="h-4 w-4 shrink-0 text-[var(--text-secondary)]"
                   aria-hidden="true"
                 />
               )}
@@ -361,7 +361,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
                 <span
                   data-testid="memory-proposals-badge-mobile"
                   aria-label={`${pendingProposals} pending proposal${pendingProposals === 1 ? "" : "s"}`}
-                  className="absolute -top-1.5 -right-2.5 inline-flex min-w-4 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1 py-0.5 text-[10px] leading-none font-semibold text-white tabular-nums"
+                  className="absolute -top-1.5 -right-2.5 inline-flex min-w-4 items-center justify-center rounded-full bg-[var(--accent-solid)] px-1 py-0.5 text-[10px] leading-none font-semibold text-[var(--accent-solid-text)] tabular-nums"
                 >
                   {pendingProposals > 99 ? "99+" : pendingProposals}
                 </span>

@@ -14,6 +14,7 @@ import type { Device } from "../api/types";
 import { ConnectionPill } from "../components/Badges";
 import { NotificationsCard } from "../components/NotificationsCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
+import { ThemeCard } from "../components/ThemeCard";
 import { useHosted } from "../hosted/context";
 import {
   Button,
@@ -70,7 +71,7 @@ export function SettingsPage() {
     <div className="space-y-5">
       <PageHeader
         title="Settings"
-        subtitle="Connection state, this device and paired devices."
+        subtitle="Connection state, this device, the theme and paired devices."
       />
 
       {/* Connection card */}
@@ -124,7 +125,7 @@ export function SettingsPage() {
         </p>
 
         {connection.lastError ? (
-          <p className="text-xs text-[var(--warning)]">
+          <p className="text-xs text-[var(--text-secondary)]">
             Last notice: {connection.lastError}
           </p>
         ) : null}
@@ -224,6 +225,8 @@ export function SettingsPage() {
         ) : null}
       </Card>
 
+      <ThemeCard />
+
       <NotificationsCard />
 
       <RemoteAccessCard />
@@ -304,7 +307,7 @@ export function SettingsPage() {
                       {formatRelativeTime(device.last_seen_at)}
                     </p>
                     {confirming && device.connect_device_id ? (
-                      <p className="text-xs text-[var(--warning)]">
+                      <p className="text-xs text-[var(--text)]">
                         Revoking also refuses this device on the computer
                         {isCurrent ? " and ends your own session" : ""}. Only Allow brings it
                         back.

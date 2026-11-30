@@ -79,7 +79,7 @@ function WindowRow({ window: w, now }: { window: UsageWindow; now: number }) {
         <div
           className={`h-full ${exhausted ? "bg-[var(--danger)]" : "bg-[var(--accent-solid)]"} ${
             exhausted
-              ? "bg-[repeating-linear-gradient(135deg,transparent_0_5px,rgba(255,255,255,0.35)_5px_9px)]"
+              ? "bg-[repeating-linear-gradient(135deg,transparent_0_5px,color-mix(in_srgb,var(--bg)_45%,transparent)_5px_9px)]"
               : ""
           }`}
           style={{ width: `${fill}%` }}

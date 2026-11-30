@@ -1,3 +1,4 @@
+import { searchForWorkspaceRoot } from "vite";
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
@@ -70,10 +71,11 @@ export default defineConfig(({ mode }) => {
         scope: "/",
         display: "standalone",
         // W3C Web App Manifest allows only one scalar theme_color/background_color;
-        // matches the light theme here, while index.html supplies prefers-color-scheme
-        // <meta name="theme-color"> overrides for both light (#f8fafc) and dark (#0b0f17).
-        background_color: "#f8fafc",
-        theme_color: "#f8fafc",
+        // matches the dark theme (the default) here, while index.html supplies
+        // prefers-color-scheme <meta name="theme-color"> overrides for both light (#f3f1ec)
+        // and dark (#191917). Values from @zerohead/design/tokens.css.
+        background_color: "#191917",
+        theme_color: "#191917",
         icons: [
           {
             src: "icons/icon-192.png",
@@ -101,7 +103,7 @@ export default defineConfig(({ mode }) => {
             // hosted app is always the latest one, and no route is registered for the service's
             // own addresses (/v1, /api, the relay socket): a request the worker has no route for
             // is not touched by it.
-            globPatterns: ["assets/*.{js,css}", "icons/*.png", "favicon.svg"],
+            globPatterns: ["assets/*.{js,css,woff2}", "icons/*.png", "favicon.svg"],
             importScripts: ["push-sw.js"],
             navigateFallback: null,
             cleanupOutdatedCaches: true,
@@ -126,6 +128,14 @@ export default defineConfig(({ mode }) => {
   ],
   server: {
     port: 5173,
+    // The design package is linked from ../design (fonts and CSS). Naming any folder replaces
+    // Vite's default, so the app's own root is listed too.
+    fs: {
+      allow: [
+        searchForWorkspaceRoot(fileURLToPath(new URL(".", import.meta.url))),
+        fileURLToPath(new URL("../design", import.meta.url)),
+      ],
+    },
     proxy: {
       "/api": {
         target: apiTarget,

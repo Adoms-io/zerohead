@@ -28,12 +28,12 @@ const RELAY_LABELS: Record<RelayState, { label: string; tone: string; sentence: 
   },
   offline: {
     label: "Offline",
-    tone: "text-[var(--warning)]",
+    tone: "text-[var(--text-secondary)]",
     sentence: "The service cannot be reached. This computer keeps trying.",
   },
   replaced: {
     label: "Replaced",
-    tone: "text-[var(--warning)]",
+    tone: "text-[var(--text-secondary)]",
     sentence:
       "Another connection took this computer's place at the service, so this one stopped. Restart zerohead on this computer to connect again.",
   },
@@ -126,7 +126,7 @@ function DeviceRow({
         )}
       </div>
       {confirming && isThisDevice ? (
-        <p className="text-xs text-[var(--warning)] sm:basis-full">
+        <p className="text-xs text-[var(--text)] sm:basis-full">
           This is the device you are using. Refusing it ends your session on this computer, and
           only Allow, from another device or with zerohead connect allow on the computer, lets it
           back in.

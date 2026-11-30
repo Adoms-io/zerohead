@@ -54,10 +54,10 @@ export async function saveScreenshot(page: Page, filename: string): Promise<void
 /** Takes a dark-theme screenshot and puts the page back to the light theme. */
 export async function saveDarkScreenshot(page: Page, filename: string): Promise<void> {
   await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
-  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(11, 15, 23)");
+  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(25, 25, 23)");
   await saveScreenshot(page, filename);
   await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
-  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(248, 250, 252)");
+  await expect(page.locator("body")).toHaveCSS("background-color", "rgb(243, 241, 236)");
 }
 
 /**

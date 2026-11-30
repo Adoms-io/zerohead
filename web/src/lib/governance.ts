@@ -316,7 +316,7 @@ function typedHoldToItem(
       return {
         key: `typed:usage_exhausted:${hold.adapter}:${hold.label}`,
         rule: "usage",
-        tone: "warning",
+        tone: "info",
         title: `Held: the ${adapterName} ${windowLabel(hold.label).toLowerCase()} is full.`,
         ends: `Agents of this type run again when the window resets at ${formatUtc(hold.resets_at)}, or earlier if you clear the limit.`,
         to: "/usage",
@@ -414,7 +414,7 @@ export function agentHolds(
           items.push({
             key: `reason:usage:${i}`,
             rule: "usage",
-            tone: "warning",
+            tone: "info",
             title: `Held: the ${ADAPTER_LABELS[agent.adapter]} subscription usage window is full.`,
             ends: "Agents of this type run again once the window resets or you clear the limit.",
             to: "/usage",
@@ -446,7 +446,7 @@ export function agentHolds(
     items.push({
       key: "flag:usage",
       rule: "usage",
-      tone: "warning",
+      tone: "info",
       title: `Held: the ${ADAPTER_LABELS[agent.adapter]} subscription usage window is full.`,
       ends: `Agents of this type run again when the window resets at ${formatUtc(agent.usage_limited_until)}, or earlier if you clear the limit.`,
       to: "/usage",

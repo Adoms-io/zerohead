@@ -228,9 +228,9 @@ for (const vp of VIEWPORTS) {
       expect(manifestCheck.ok).toBe(true);
       expect(manifestCheck.name).toBe("zerohead");
       expect(manifestCheck.display).toBe("standalone");
-      expect(manifestCheck.themeColor).toBe("#f8fafc");
-      expect(manifestCheck.lightThemeMeta).toBe("#f8fafc");
-      expect(manifestCheck.darkThemeMeta).toBe("#0b0f17");
+      expect(manifestCheck.themeColor).toBe("#191917");
+      expect(manifestCheck.lightThemeMeta).toBe("#f3f1ec");
+      expect(manifestCheck.darkThemeMeta).toBe("#191917");
       expect(manifestCheck.iconStatuses?.length).toBeGreaterThanOrEqual(3);
       for (const icon of manifestCheck.iconStatuses ?? []) {
         expect(icon.status, `manifest icon ${icon.src}`).toBe(200);
@@ -322,14 +322,14 @@ for (const vp of VIEWPORTS) {
       await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
       await expect(page.locator("#filter-status")).toHaveCSS(
         "background-color",
-        "rgb(17, 24, 39)",
+        "rgb(39, 38, 35)",
       );
       await assertScreenLayout(page, `${vp.name}-tasks-dark`, vp);
       await saveScreenshot(page, `${vp.name}-tasks-dark.png`);
       await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
       await expect(page.locator("#filter-status")).toHaveCSS(
         "background-color",
-        "rgb(255, 255, 255)",
+        "rgb(252, 251, 248)",
       );
 
       // 6. Visit Task Detail: verify fake agent comment, post a user comment, check light + dark screenshots
@@ -362,14 +362,14 @@ for (const vp of VIEWPORTS) {
       await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
       await expect(page.locator("#task-detail-title")).toHaveCSS(
         "background-color",
-        "rgb(17, 24, 39)",
+        "rgb(39, 38, 35)",
       );
       await assertScreenLayout(page, `${vp.name}-task-detail-dark`, vp);
       await saveScreenshot(page, `${vp.name}-task-detail-dark.png`);
       await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
       await expect(page.locator("#task-detail-title")).toHaveCSS(
         "background-color",
-        "rgb(255, 255, 255)",
+        "rgb(252, 251, 248)",
       );
 
       // 7. Visit Run Detail directly from the task's Runs card and verify streamed log
@@ -767,14 +767,14 @@ for (const vp of VIEWPORTS) {
       await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
       await expect(page.locator("body")).toHaveCSS(
         "background-color",
-        "rgb(11, 15, 23)",
+        "rgb(25, 25, 23)",
       );
       await assertScreenLayout(page, `${vp.name}-memory-page-dark`, vp);
       await saveScreenshot(page, `${vp.name}-memory-page-dark.png`);
       await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
       await expect(page.locator("body")).toHaveCSS(
         "background-color",
-        "rgb(248, 250, 252)",
+        "rgb(243, 241, 236)",
       );
 
       // Find it by search: word appears inside a Markdown link [snapshots](https://example.com/backups)
@@ -837,14 +837,14 @@ for (const vp of VIEWPORTS) {
       await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
       await expect(page.locator("body")).toHaveCSS(
         "background-color",
-        "rgb(11, 15, 23)",
+        "rgb(25, 25, 23)",
       );
       await assertScreenLayout(page, `${vp.name}-memory-pages-dark`, vp);
       await saveScreenshot(page, `${vp.name}-memory-pages-dark.png`);
       await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
       await expect(page.locator("body")).toHaveCSS(
         "background-color",
-        "rgb(248, 250, 252)",
+        "rgb(243, 241, 236)",
       );
 
       // Verify Handoff link on Task #1 detail opens the handoff page

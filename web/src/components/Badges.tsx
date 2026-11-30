@@ -44,7 +44,7 @@ export function TaskStatusIcon({
     case "in_review":
       return <Eye className={`${className} text-[var(--accent)]`} aria-hidden="true" />;
     case "blocked":
-      return <AlertTriangle className={`${className} text-[var(--warning)]`} aria-hidden="true" />;
+      return <AlertTriangle className={`${className} text-[var(--text)]`} aria-hidden="true" />;
     case "done":
       return <CheckCircle2 className={`${className} text-[var(--success)]`} aria-hidden="true" />;
     case "cancelled":
@@ -63,7 +63,7 @@ export function TaskStatusBadge({ status }: { status: TaskStatus }) {
 
 const priorityClasses: Record<TaskPriority, string> = {
   urgent: "border-[var(--danger)]/35 bg-[var(--danger-soft)] text-[var(--danger)]",
-  high: "border-[var(--warning)]/35 bg-[var(--warning-soft)] text-[var(--warning)]",
+  high: "border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[var(--text)]",
   medium: "border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]",
   low: "border-[var(--border)] bg-transparent text-[var(--text-muted)]",
 };
@@ -105,7 +105,7 @@ export function AgentTrustBadge({ trust }: { trust: AgentTrust }) {
       className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium ${
         trusted
           ? "border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
-          : "border-[var(--warning)]/35 bg-[var(--warning-soft)] text-[var(--warning)]"
+          : "border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[var(--text)]"
       }`}
     >
       {trusted ? (
@@ -122,8 +122,8 @@ export function RunStatusBadge({ status }: { status: RunStatus }) {
   switch (status) {
     case "running":
       return (
-        <span className="inline-flex items-center gap-1.5 rounded-md border border-[var(--accent)]/35 bg-[var(--accent-soft)] px-2 py-0.5 text-xs font-medium text-[var(--accent-text)]">
-          <span className="h-2 w-2 rounded-full bg-[var(--accent)] animate-pulse-dot" />
+        <span className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--surface-subtle)] px-2 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
+          <span className="h-2 w-2 rounded-full bg-[var(--water)] animate-pulse-dot" />
           {RUN_STATUS_LABELS[status]}
         </span>
       );
@@ -186,9 +186,9 @@ export function ConnectionPill({
       tone: "text-[var(--text-secondary)]",
     },
     reconnecting: {
-      dot: "bg-[var(--warning)] animate-pulse-dot",
+      dot: "bg-[var(--text-muted)] animate-pulse-dot",
       label: "Reconnecting",
-      tone: "text-[var(--warning)]",
+      tone: "text-[var(--text-secondary)]",
     },
     disconnected: {
       dot: "bg-[var(--danger)]",

@@ -171,9 +171,9 @@ describe("PWA update lifecycle and theme-color consistency (M11)", () => {
     cleanup();
   });
 
-  it("keeps index.html light/dark theme-color metas, app.css --bg tokens, and manifest theme_color aligned", async () => {
+  it("keeps index.html light/dark theme-color metas, the design tokens' page colours, and manifest theme_color aligned", async () => {
     const html = await readText("index.html");
-    const css = await readText("src/styles/app.css");
+    const css = await readText("../design/tokens.css");
     const viteConfig = await readText("vite.config.ts");
 
     const lightMeta = html.match(
@@ -183,9 +183,10 @@ describe("PWA update lifecycle and theme-color consistency (M11)", () => {
       /<meta\s+name="theme-color"\s+content="(#[0-9a-f]{6})"\s+media="\(prefers-color-scheme:\s*dark\)"\s*\/>/i,
     )?.[1];
 
-    const darkStart = css.indexOf("@media (prefers-color-scheme: dark)");
-    const lightBg = css.slice(0, darkStart).match(/--bg:\s*(#[0-9a-f]{6});/i)?.[1];
-    const darkBg = css.slice(darkStart).match(/--bg:\s*(#[0-9a-f]{6});/i)?.[1];
+    // The page with no agents' state set (the working set), in each theme.
+    const lightStart = css.indexOf("@media (prefers-color-scheme: light)");
+    const darkBg = css.slice(0, lightStart).match(/--working-page:\s*(#[0-9a-f]{6});/i)?.[1];
+    const lightBg = css.slice(lightStart).match(/--working-page:\s*(#[0-9a-f]{6});/i)?.[1];
 
     const manifestTheme = viteConfig.match(/theme_color:\s*"(#[0-9a-f]{6})"/i)?.[1];
     const manifestBg = viteConfig.match(/background_color:\s*"(#[0-9a-f]{6})"/i)?.[1];
@@ -194,8 +195,8 @@ describe("PWA update lifecycle and theme-color consistency (M11)", () => {
     expect(darkMeta).toBeDefined();
     expect(lightMeta).toBe(lightBg);
     expect(darkMeta).toBe(darkBg);
-    // W3C manifest accepts a single theme_color scalar; it matches the light meta default
-    expect(manifestTheme).toBe(lightMeta);
-    expect(manifestBg).toBe(lightBg);
+    // W3C manifest accepts a single theme_color scalar; it matches the dark theme, the default
+    expect(manifestTheme).toBe(darkMeta);
+    expect(manifestBg).toBe(darkBg);
   });
 });
