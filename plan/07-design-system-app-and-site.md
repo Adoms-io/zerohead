@@ -155,7 +155,20 @@ Answered by the owner on 2026-11-30:
 
 None open.
 
-## 10. Not verified
+## 10. Later: Assistants
+
+The owner asked on 2026-11-30 to note this for later. It is not designed and not part of the order of work in §7.
+
+zerohead is built around a hierarchy: agents report to a manager in an org tree. The owner also wants a second section, called **Assistants** (or "Personal assistants"), where **each agent reports directly to the owner**: no manager above it and no coordinating agent in between.
+
+What this will need when it is designed:
+
+- A place in the sidebar beside Home, Tasks, Team and Memory.
+- A decision on where assistants live: inside a company with no manager, or outside any company, with their own memory and budget.
+- How the owner talks to one: most likely a conversation per assistant, not tasks handed down a tree.
+- The same safety rules as every agent: runs that end, budgets, approvals, and nothing that wakes an agent except the owner's decision.
+
+## 11. Not verified
 
 - The mockups are HTML drawings, not the app. The phone layout was only checked for overflow, and the animations only in still pictures.
 - Nuxt Studio on Cloudflare Workers, and Nuxt with a linked CSS package, are untested.
