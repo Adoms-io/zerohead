@@ -565,6 +565,12 @@
 .run-last[data-you="true"] {
   color: var(--light);
 }
+.run-side {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+}
 .run-time {
   flex: none;
   font-size: 13px;
@@ -736,6 +742,22 @@
   }
   .tab .nav-count {
     margin-left: 0;
+  }
+  .menu-item {
+    min-height: 44px;
+  }
+  /* A row's time and button go under its sentence, so the sentence keeps the width. */
+  .run-row {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+  .run-body {
+    flex: 1 1 calc(100% - 38px);
+  }
+  .run-side {
+    width: 100%;
+    padding-left: 38px;
+    justify-content: space-between;
   }
   .tab[aria-current="page"],
   .tab[data-current="true"] {

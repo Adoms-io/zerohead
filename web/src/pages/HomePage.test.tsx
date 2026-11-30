@@ -87,11 +87,12 @@ const COMPANY_BUDGET: Budget = {
   updated_at: 1,
 };
 
-async function home(handlers: RpcHandlers) {
+async function home(handlers: RpcHandlers, serverApiLevel?: number) {
   return renderInShell({
     entry: "/",
     routes: ROUTES,
     handlers: { "tasks.list": () => ({ tasks: [TASK] }), ...handlers },
+    ...(serverApiLevel !== undefined ? { serverApiLevel } : {}),
   });
 }
 
@@ -230,11 +231,35 @@ describe("Home", () => {
     await user.type(within(dialog).getByLabelText("Reason (optional)"), "Backups are fine");
     await user.click(within(dialog).getByRole("button", { name: "Confirm approval" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // Home says what the decision did, as the approval's own page does.
+    expect(await screen.findByTestId("home-decided")).toHaveTextContent(
+      "Approved. Ada will run again once, and is shown your reason.",
+    );
     expect(calls.find((c) => c.method === "approvals.decide")!.params).toMatchObject({
       approval_id: "ap-1",
       decision: "approved",
       reason: "Backups are fine",
     });
+  });
+
+  it("says a rejection made from Home in words too", async () => {
+    const user = userEvent.setup();
+    const store = { approvals: [approval("ap-1", 10)] };
+    await home({
+      "agents.list": () => ({ agents: [ADA] }),
+      "approvals.list": () => ({ approvals: store.approvals }),
+      "approvals.decide": () => {
+        const decided = { ...store.approvals[0]!, status: "rejected", decided_by: "user", decided_at: NOW };
+        store.approvals = [];
+        return { approval: decided };
+      },
+    });
+    await user.click(await screen.findByRole("button", { name: "Approve" }));
+    const dialog = await screen.findByRole("dialog", { name: "Approve this request?" });
+    await user.click(within(dialog).getByRole("button", { name: "Back" }));
+    await user.click(within(dialog).getByRole("button", { name: "Reject" }));
+    await user.click(within(dialog).getByRole("button", { name: "Confirm rejection" }));
+    expect(await screen.findByTestId("home-decided")).toHaveTextContent("Rejected. Ada will run again once.");
   });
 
   it("raises an agent's own budget from its card", async () => {
@@ -303,5 +328,19 @@ describe("Home", () => {
     const dialog = await screen.findByRole("dialog", { name: "New task" });
     expect(within(dialog).getByLabelText("Title")).toHaveValue("Write the December changelog");
     expect(calls.some((c) => c.method === "tasks.create")).toBe(false);
+  });
+
+  it("leaves failed runs out on a computer older than the seen mark", async () => {
+    // Level 1: no seen_at and no unseen_failed filter, so every failed run would look unseen.
+    const { calls } = await home(
+      {
+        "agents.list": () => ({ agents: [ADA] }),
+        "runs.list": () => ({ runs: [run("old-fail", "failed")] }),
+      },
+      1,
+    );
+    await waitFor(() => expect(title()).toHaveTextContent("All quiet."));
+    expect(calls.some((c) => c.method === "runs.list" && c.params.unseen_failed)).toBe(false);
+    expect(screen.queryByRole("region", { name: "What needs you" })).toBeNull();
   });
 });

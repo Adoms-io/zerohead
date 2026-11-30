@@ -219,7 +219,8 @@ export async function assertScreenLayout(
           tag === "select" ||
           tag === "textarea" ||
           (tag === "input" && inputType !== "hidden" && inputType !== "checkbox") ||
-          (tag === "a" && htmlEl.closest("nav") !== null);
+          (tag === "a" && htmlEl.closest("nav") !== null) ||
+          htmlEl.getAttribute("role") === "menuitem";
         // A checkbox is its label's tap target, which is checked as a label below.
         const isCheckboxLabel = tag === "label" && htmlEl.querySelector('input[type="checkbox"]');
         if ((isTarget || isCheckboxLabel) && rect.height < 43.5) {

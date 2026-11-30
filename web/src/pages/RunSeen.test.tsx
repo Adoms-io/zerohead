@@ -1,8 +1,8 @@
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Run, RunLogEntry } from "../api/types";
 import { latestStep } from "../components/RunLogView";
-import { ADA, renderInShell } from "../test/harness";
+import { ADA, RpcFailure, renderInShell } from "../test/harness";
 import { RunDetailPage } from "./RunDetailPage";
 import { TaskDetailPage } from "./TaskDetailPage";
 
@@ -80,6 +80,51 @@ describe("the seen mark", () => {
       expect(calls.some((c) => c.method === "runs.mark_seen")).toBe(false);
       document.body.innerHTML = "";
     }
+  });
+
+  it("is tried again when the page is looked at again after a failure, then never again", async () => {
+    const failed = run("run-f", "failed");
+    let fail = true;
+    const { calls } = await renderInShell({
+      entry: "/runs/run-f",
+      routes: [{ path: "runs/:runId", element: <RunDetailPage /> }],
+      handlers: {
+        "runs.get": () => ({ run: failed }),
+        "runs.log": () => ({ entries: [] }),
+        "runs.mark_seen": () => {
+          if (fail) throw new RpcFailure("internal", "not now");
+          return { run: { ...failed, seen_at: 3 } };
+        },
+      },
+    });
+    const marks = () => calls.filter((c) => c.method === "runs.mark_seen").length;
+    await waitFor(() => expect(marks()).toBe(1));
+    // No loop: nothing more happens by itself.
+    await new Promise((r) => setTimeout(r, 100));
+    expect(marks()).toBe(1);
+    fail = false;
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await waitFor(() => expect(marks()).toBe(2));
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    expect(marks()).toBe(2);
+  });
+
+  it("is never asked of a computer older than the seen mark", async () => {
+    const failed = run("run-f", "failed");
+    const { calls } = await renderInShell({
+      entry: "/runs/run-f",
+      routes: [{ path: "runs/:runId", element: <RunDetailPage /> }],
+      handlers: { "runs.get": () => ({ run: failed }), "runs.log": () => ({ entries: [] }) },
+      serverApiLevel: 1,
+    });
+    await screen.findAllByText("Failed");
+    await new Promise((r) => setTimeout(r, 50));
+    expect(calls.some((c) => c.method === "runs.mark_seen")).toBe(false);
   });
 
   it("is set for each failed run of a task the owner opens", async () => {

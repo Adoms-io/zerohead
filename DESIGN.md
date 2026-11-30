@@ -247,7 +247,7 @@ Sidebar items: icon, word, count on the right. The current item gets the `stone-
 
 ### The running line (signature)
 
-The sidebar's right edge is a 1 px line. It is still when the company is quiet. While any agent runs, a short 2 px segment of water travels down it every 6.5 seconds. It turns amber when something needs the owner (and the segment keeps travelling if an agent is still running). On a phone it is the line under the agent strip, without the segment. The website draws the same line down the left of the page.
+The sidebar's right edge is a 1 px line. It is still when the company is quiet. While any agent runs, a short 2 px segment of water travels down it every 6.5 seconds. It turns amber when something needs the owner (and the segment keeps travelling if an agent is still running). On a phone it is the 1 px line under the agent strip, in the state's colour (the plain line colour, or amber when something needs the owner or the company is stopped), and nothing moves along it: there is no water segment on a phone. A working agent's face still pulses in the strip. The website draws the same line down the left of the page.
 
 ### Agent faces (signature)
 

@@ -101,12 +101,16 @@ describe("the app shell", () => {
       },
     });
     const nav = screen.getByRole("navigation", { name: "Main navigation" });
-    const tasks = await within(nav).findByRole("link", { name: "Tasks 2 open" });
+    const tasks = await within(nav).findByRole("link", { name: "Tasks 2 open tasks" });
     expect(tasks).toHaveAttribute("aria-current", "page");
     expect(within(nav).getByRole("link", { name: /^Home/ })).not.toHaveAttribute("aria-current");
     // Home counts what needs the owner: Ada's approval and Cy's budget. Amber, and said in words.
     const home = await within(nav).findByRole("link", { name: "Home 2 things need you" });
-    expect(within(home).getByTestId("needs-count-desktop")).toHaveAttribute("data-you", "true");
+    const digit = within(home).getByTestId("needs-count-desktop");
+    expect(digit).toHaveAttribute("data-you", "true");
+    // The digit is for the eye; the words are visually hidden text that is part of the name.
+    expect(digit).toHaveAttribute("aria-hidden", "true");
+    expect(digit).not.toHaveAttribute("aria-label");
     expect(within(nav).getByRole("link", { name: "Team 3 agents" })).toBeInTheDocument();
     expect(within(nav).getByRole("link", { name: "Memory 1 page" })).toBeInTheDocument();
     expect(document.documentElement).toHaveAttribute("data-agents-state", "needs");
@@ -176,6 +180,19 @@ describe("the app shell", () => {
     await user.keyboard("{Enter}");
     await waitFor(() => expect(router.state.location.pathname).toBe("/approvals"));
     expect(await screen.findByText("Approvals page")).toBeInTheDocument();
+  });
+
+  it("closes More with Escape and gives focus back to its button", async () => {
+    const user = userEvent.setup();
+    await renderInShell({ entry: "/tasks", routes: ROUTES, handlers: {} });
+    const more = screen.getAllByRole("button", { name: "More" })[0]!;
+    more.focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(more).toHaveFocus();
+    expect(more).toHaveAttribute("aria-expanded", "false");
   });
 
   it("starts with a skip link to the content", async () => {

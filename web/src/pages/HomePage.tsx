@@ -42,11 +42,11 @@ import {
   type NeedItem,
 } from "../lib/agentsState";
 import { formatErrorMessage } from "../lib/errors";
-import { periodRange, utcMonthStart } from "../lib/governance";
+import { utcMonthStart } from "../lib/governance";
 import { formatProposalAuthor } from "../lib/memory";
 import { formatMoneyE7, sumE7 } from "../lib/money";
 import { useAgentsState } from "../lib/useAgentsState";
-import { useNow } from "../lib/useNow";
+import { useNow, useThisMonth } from "../lib/useNow";
 
 type Dialog =
   | { type: "approve"; approval: Approval }
@@ -70,13 +70,15 @@ export function HomePage() {
   const { result } = state;
   const tasksQuery = useTasks(companyId);
   const projectsQuery = useProjects(companyId);
-  const monthRange = useMemo(() => periodRange("this_month", Date.now()), []);
+  const monthRange = useThisMonth();
   const costsQuery = useCostsSummary(companyId, monthRange, "agent");
   const createTask = useCreateTask();
   const now = useNow(true, 30_000);
   const [showAll, setShowAll] = useState(false);
   const [dialog, setDialog] = useState<Dialog>(null);
   const [draft, setDraft] = useState("");
+  // What the owner's last decision on Home did, said until they leave Home.
+  const [decided, setDecided] = useState<string | null>(null);
 
   const agentsById = useMemo(() => new Map(state.agents.map((a) => [a.id, a])), [state.agents]);
   const tasksById = useMemo(
@@ -255,6 +257,11 @@ export function HomePage() {
               )}
             </h1>
             <p className="sub">{sub}</p>
+            {decided ? (
+              <p className="sub" role="status" data-testid="home-decided">
+                {decided}
+              </p>
+            ) : null}
             {state.failed ? (
               <p className="sub">
                 Part of this could not be loaded, so it may be incomplete.{" "}
@@ -367,6 +374,10 @@ export function HomePage() {
           task={dialog.approval.task_id ? tasksById.get(dialog.approval.task_id) : undefined}
           now={now}
           onClose={close}
+          onDecided={(message) => {
+            setDecided(message);
+            close();
+          }}
         />
       ) : null}
 
@@ -468,10 +479,12 @@ function RunningRow({
           {step}
         </p>
       </div>
-      <span className="run-time">{shortDuration(run.started_at ?? run.created_at, now)}</span>
-      <Link to={`/runs/${run.id}`} className="btn" aria-label={`Watch ${name}'s run`}>
-        Watch
-      </Link>
+      <div className="run-side">
+        <span className="run-time">{shortDuration(run.started_at ?? run.created_at, now)}</span>
+        <Link to={`/runs/${run.id}`} className="btn" aria-label={`Watch ${name}'s run`}>
+          Watch
+        </Link>
+      </div>
     </li>
   );
 }
@@ -531,10 +544,12 @@ function FinishedRow({
           {[task ? `Task ${task.number}.` : null, cost].filter(Boolean).join(" ")}
         </p>
       </div>
-      <span className="run-time">{shortAgo(run.finished_at ?? run.updated_at, now)}</span>
-      <Link to={`/runs/${run.id}`} className="btn" aria-label={`Open ${name}'s run`}>
-        Open
-      </Link>
+      <div className="run-side">
+        <span className="run-time">{shortAgo(run.finished_at ?? run.updated_at, now)}</span>
+        <Link to={`/runs/${run.id}`} className="btn" aria-label={`Open ${name}'s run`}>
+          Open
+        </Link>
+      </div>
     </li>
   );
 }
@@ -546,6 +561,7 @@ function ApproveSheet({
   task,
   now,
   onClose,
+  onDecided,
 }: {
   companyId: CompanyId;
   approval: Approval;
@@ -553,6 +569,8 @@ function ApproveSheet({
   task: Task | undefined;
   now: number;
   onClose: () => void;
+  /** The decision was saved; the message is the one the approval's own page shows. */
+  onDecided: (message: string) => void;
 }) {
   const [stale, setStale] = useState<string | null>(null);
   return (
@@ -592,7 +610,7 @@ function ApproveSheet({
             approval={approval}
             agentName={agentName}
             initialChoice="approved"
-            onDecided={onClose}
+            onDecided={onDecided}
             onStale={setStale}
           />
         )}

@@ -132,6 +132,8 @@ for (const size of SIZES) {
 
       await page.getByRole("button", { name: "More", exact: true }).filter({ visible: true }).click();
       await expect(page.getByRole("menuitem", { name: "Approvals" })).toBeVisible();
+      // With the menu open: nothing overflows, and on a phone every item is a 44 px target.
+      await assertScreenLayout(page, `${size.name}-more-menu`, size);
       await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
       await saveScreenshot(page, `more-menu-${size.name}-light.png`);
       await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });

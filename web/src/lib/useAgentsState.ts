@@ -6,6 +6,8 @@ import {
   useMemoryProposals,
   useRuns,
 } from "../api/hooks";
+import { useApi } from "../api/provider";
+import { hasSeenMark } from "../api/serverInfo";
 import type { CompanyId } from "../api/types";
 import { computeAgentsState, type AgentsStateResult } from "./agentsState";
 
@@ -16,7 +18,8 @@ export const UNSEEN_FAILED_RUNS = { unseen_failed: true, limit: 500 } as const;
 /**
  * The agents' state of the selected company, from requests the app already makes (agents with
  * their holds, pending approvals, memory proposals, budgets with the spend fault, the latest
- * runs) plus the failed runs not yet seen. Live events keep every one of them current. `result`
+ * runs) plus the failed runs not yet seen, asked only of a computer that has the seen mark
+ * (SEEN_MARK_API_LEVEL; an older one leaves that source out). Live events keep every one of them current. `result`
  * is null until each request has answered; a request that failed counts as empty and is named in
  * `failed`, so the screen can say so.
  */
@@ -25,10 +28,12 @@ export function useAgentsState(companyId: CompanyId | null) {
   const approvals = useApprovals(companyId, "pending");
   const proposals = useMemoryProposals(companyId);
   const budgets = useBudgets(companyId);
-  const unseenFailed = useRuns(companyId, UNSEEN_FAILED_RUNS);
+  const { connection } = useApi();
+  const seenMark = hasSeenMark(connection.server);
+  const unseenFailed = useRuns(seenMark ? companyId : null, UNSEEN_FAILED_RUNS);
   const runs = useRuns(companyId, RECENT_RUNS);
 
-  const queries = [agents, approvals, proposals, budgets, unseenFailed, runs];
+  const queries = [agents, approvals, proposals, budgets, ...(seenMark ? [unseenFailed] : []), runs];
   const ready = queries.every((q) => q.data !== undefined || q.isError);
   const failed = queries.some((q) => q.isError && q.data === undefined);
 
@@ -39,12 +44,13 @@ export function useAgentsState(companyId: CompanyId | null) {
       approvals: approvals.data ?? [],
       proposals: proposals.data ?? [],
       budgets: budgets.data ?? { budgets: [] },
-      unseenFailed: unseenFailed.data ?? [],
+      unseenFailed: seenMark ? (unseenFailed.data ?? []) : [],
       runs: runs.data ?? [],
     });
   }, [
     companyId,
     ready,
+    seenMark,
     agents.data,
     approvals.data,
     proposals.data,

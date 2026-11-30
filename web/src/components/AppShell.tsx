@@ -20,7 +20,7 @@ import {
 import { useApi } from "../api/provider";
 import type { Agent, Company, Run } from "../api/types";
 import { agentLine, type AgentsStateResult } from "../lib/agentsState";
-import { pendingByAgent, periodRange, totalCosts } from "../lib/governance";
+import { pendingByAgent, totalCosts } from "../lib/governance";
 import { formatMoneyE7 } from "../lib/money";
 import {
   dismissPwaUpdate,
@@ -28,7 +28,7 @@ import {
   subscribePwaUpdate,
 } from "../lib/pwa";
 import { useAgentsState, useAgentsStateAttribute } from "../lib/useAgentsState";
-import { useNow } from "../lib/useNow";
+import { useNow, useThisMonth } from "../lib/useNow";
 import { AgentFace } from "./AgentFace";
 import { CompanySwitcher } from "./CompanySwitcher";
 import { MoreMenu } from "./MoreMenu";
@@ -47,6 +47,39 @@ export function Mark({ running }: { running: boolean }) {
 }
 
 const OPEN_TASK = (status: string) => status !== "done" && status !== "cancelled";
+
+const needsWords = (n: number) => `${n} ${n === 1 ? "thing needs" : "things need"} you`;
+
+/** "5 open tasks", "3 agents", "12 pages": what a section's count means, in words. */
+function countWords(label: string, n: number): string {
+  const unit = label === "Tasks" ? "open task" : label === "Team" ? "agent" : "page";
+  return `${n} ${unit}${n === 1 ? "" : "s"}`;
+}
+
+/**
+ * A section's count: the digit is what the eye reads, the words (visually hidden) are what a
+ * screen reader reads as part of the link's name.
+ */
+function NavCount({
+  count,
+  words,
+  you = false,
+  testId,
+}: {
+  count: number;
+  words: string;
+  you?: boolean;
+  testId?: string;
+}) {
+  return (
+    <>
+      <span className="nav-count" data-you={you ? "true" : undefined} data-testid={testId} aria-hidden="true">
+        {count}
+      </span>
+      <span className="sr-only">{` ${words}`}</span>
+    </>
+  );
+}
 
 interface AgentRowData {
   agent: Agent;
@@ -95,7 +128,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
   const pagesQuery = useMemoryPages(activeCompanyId);
   // Projects are loaded here so the new-task form opens with them ready.
   useProjects(activeCompanyId);
-  const monthRange = useMemo(() => periodRange("this_month", Date.now()), []);
+  const monthRange = useThisMonth();
   const costsQuery = useCostsSummary(activeCompanyId, monthRange, "agent");
   const setup = useSetupSteps(activeCompanyId);
   const now = useNow(true, 30_000);
@@ -205,25 +238,10 @@ export function AppShell({ companies }: { companies: Company[] }) {
                 {label}
                 {to === "/" ? (
                   needsCount > 0 ? (
-                    <span
-                      className="nav-count"
-                      data-you="true"
-                      data-testid="needs-count-desktop"
-                      aria-label={`${needsCount} ${needsCount === 1 ? "thing needs" : "things need"} you`}
-                    >
-                      {needsCount}
-                    </span>
+                    <NavCount count={needsCount} words={needsWords(needsCount)} you testId="needs-count-desktop" />
                   ) : null
                 ) : count !== null ? (
-                  <span className="nav-count" aria-label={`${count} ${
-                    label === "Team"
-                      ? count === 1 ? "agent" : "agents"
-                      : label === "Memory"
-                        ? count === 1 ? "page" : "pages"
-                        : "open"
-                  }`}>
-                    {count}
-                  </span>
+                  <NavCount count={count} words={countWords(label, count)} />
                 ) : null}
               </NavLink>
             ))}
@@ -358,14 +376,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
             <NavLink key={to} to={to} end={end} className="tab">
               {label}
               {to === "/" && needsCount > 0 ? (
-                <span
-                  className="nav-count"
-                  data-you="true"
-                  data-testid="needs-count-mobile"
-                  aria-label={`${needsCount} ${needsCount === 1 ? "thing needs" : "things need"} you`}
-                >
-                  {needsCount}
-                </span>
+                <NavCount count={needsCount} words={needsWords(needsCount)} you testId="needs-count-mobile" />
               ) : null}
             </NavLink>
           ))}
