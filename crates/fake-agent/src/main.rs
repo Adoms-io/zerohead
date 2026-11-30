@@ -24,8 +24,9 @@
 //!   comment; run again after the owner decides, and the prompt carries `Approval ID: <id>`, it
 //!   runs the approved call with the tool `approval_run`. With no connector tool
 //!   listed it says so on the task and ends.
-//! - `busy_log`: print a busy log: `ZEROHEAD_FAKE_LINES` lines of text (default 2,500), as
-//!   fast as it can, then succeed. Claude Code's stream only.
+//! - `busy_log`: print a busy log: `ZEROHEAD_FAKE_LINES` lines of text (default 2,500), quickly
+//!   (a pause of 1 ms every 10 lines, so hundreds of lines a second, as a chatty agent), then
+//!   succeed. Claude Code's stream only.
 //! - `fail`: exit with code 1.
 //! - `hang`: start a child process and run until killed. The child holds a TCP port open, so a
 //!   test can see whether the whole process tree died.
@@ -653,6 +654,9 @@ fn busy_log() -> ExitCode {
     init();
     for n in 0..lines {
         say(&format!("busy line {n}"));
+        if n % 10 == 9 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
     result(false, "done");
     ExitCode::SUCCESS

@@ -36,13 +36,19 @@ const MORE: u8 = 0x01;
 pub(crate) const MAX_PIECE: usize = 1_048_552 - 1;
 /// The largest request, the same as the largest `/ws` message.
 pub(crate) const MAX_MESSAGE: usize = 2 * 1024 * 1024;
-/// How many messages may wait for the writer; past that the request loop waits, as it waits on
-/// a slow `/ws` socket.
-const WRITER_QUEUE: usize = 256;
+/// How many bytes of messages may wait for the writer; past that the request loop waits, as it
+/// waits on a slow `/ws` socket. Large, so that a burst of events waits here, where it becomes
+/// one batch, rather than in the engine's buffer of 1,024 events, where it would close the
+/// session; bounded, so a device that stopped reading costs at most this much memory.
+const WRITER_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+
+/// A message waiting for the writer, with its share of [`WRITER_QUEUE_BYTES`].
+type Queued = (String, tokio::sync::OwnedSemaphorePermit);
 
 pub(crate) struct RemoteTransport {
     incoming: tokio::sync::mpsc::Receiver<Vec<u8>>,
-    writer: tokio::sync::mpsc::Sender<String>,
+    writer: tokio::sync::mpsc::UnboundedSender<Queued>,
+    room: std::sync::Arc<tokio::sync::Semaphore>,
     partial: Vec<u8>,
     /// Set when the transport itself ended the connection, with the close code to use.
     pub(crate) refused: Option<(u16, &'static str)>,
@@ -50,11 +56,12 @@ pub(crate) struct RemoteTransport {
 
 impl RemoteTransport {
     pub(crate) fn new(parts: SessionParts) -> Self {
-        let (writer, queue) = tokio::sync::mpsc::channel(WRITER_QUEUE);
+        let (writer, queue) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(write_batches(queue, parts.outgoing));
         Self {
             incoming: parts.incoming,
             writer,
+            room: std::sync::Arc::new(tokio::sync::Semaphore::new(WRITER_QUEUE_BYTES)),
             partial: Vec::new(),
             refused: None,
         }
@@ -65,15 +72,16 @@ impl RemoteTransport {
 /// those that arrived while it waited, joined into one batch. Ends when the transport is dropped
 /// and everything queued is sent, or when the link's side is gone.
 async fn write_batches(
-    mut queue: tokio::sync::mpsc::Receiver<String>,
+    mut queue: tokio::sync::mpsc::UnboundedReceiver<Queued>,
     outgoing: tokio::sync::mpsc::Sender<Vec<u8>>,
 ) {
+    // Each message's share of the queue is given back as soon as the writer has taken it.
     let mut carried: Option<String> = None;
     loop {
         let first = match carried.take() {
             Some(first) => first,
             None => match queue.recv().await {
-                Some(first) => first,
+                Some((first, _room)) => first,
                 None => return,
             },
         };
@@ -84,7 +92,7 @@ async fn write_batches(
         let mut batch = vec![first];
         let mut size = batch[0].len() + 2;
         while size < MAX_PIECE {
-            match queue.try_recv() {
+            match queue.try_recv().map(|(next, _room)| next) {
                 Ok(next) if size + next.len() < MAX_PIECE => {
                     size += next.len() + 1;
                     batch.push(next);
@@ -161,7 +169,15 @@ impl Transport for RemoteTransport {
     }
 
     async fn send_text(&mut self, text: String) -> Result<(), ()> {
-        self.writer.send(text).await.map_err(drop)
+        // A message larger than the whole queue takes all of it, and goes once the queue is empty.
+        let share = text.len().clamp(1, WRITER_QUEUE_BYTES) as u32;
+        let room = self
+            .room
+            .clone()
+            .acquire_many_owned(share)
+            .await
+            .map_err(drop)?;
+        self.writer.send((text, room)).map_err(drop)
     }
 }
 

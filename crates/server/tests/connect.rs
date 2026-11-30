@@ -1363,7 +1363,9 @@ async fn a_refusal_the_server_reads_before_the_link_does_still_says_device_refus
     server.stop().await;
 }
 
-#[tokio::test]
+// On several threads, as `zerohead serve` runs: on one, the engine can publish the whole burst
+// before the session's loop gets a turn, which says nothing about the relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_relay_session_watches_a_busy_run_to_the_end_in_batches() {
     let (service, server, mut client) = linked_server().await;
     let phone = service.add_device("phone");
