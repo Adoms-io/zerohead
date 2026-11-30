@@ -11,7 +11,8 @@
 # folder, updates to a second release (with wget and shasum) without giving them, checks they
 # were kept and the data is still there, and uninstalls, which keeps the data and names it.
 # With a user service manager it also checks the service: running, its own process answering,
-# the web app served from inside the program, restarted by the update.
+# restarted by the update, and, with a release folder, the web app served from inside the program
+# (a program given with --program need not carry it).
 #
 # It never touches your own install: before anything else HOME, XDG_CONFIG_HOME, XDG_DATA_HOME,
 # XDG_STATE_HOME, XDG_CACHE_HOME, TMPDIR and ZEROHEAD_HOME point into a temporary folder, the
@@ -275,11 +276,16 @@ if [ "$manager" = yes ]; then
   check "install: prints the address" has "Address: http://localhost:$port" "$out"
   check "install: prints the pairing link" has "Open http://localhost:$port/pair#code=" "$out"
   check "install: no pairing code in the journal" bash -c "! journalctl --user -u '$unit.service' --no-pager 2>/dev/null | grep -q 'Pairing code'"
-  index="$(curl -fs "http://127.0.0.1:$port/")"
-  check "install: serves the web app from inside the program" has '<link rel="manifest"' "$index"
-  check "install: not the placeholder page" bash -c '! grep -q "zerohead is running" <<<"$1"' _ "$index"
-  asset="$(grep -o '/assets/[^"]*\.js' <<<"$index" | head -n 1)"
-  check "install: serves a hashed asset" curl -fs -o /dev/null "http://127.0.0.1:$port$asset"
+  if [ -n "$release" ]; then
+    index="$(curl -fs "http://127.0.0.1:$port/")"
+    check "install: serves the web app from inside the program" has '<link rel="manifest"' "$index"
+    check "install: not the placeholder page" bash -c '! grep -q "zerohead is running" <<<"$1"' _ "$index"
+    asset="$(grep -o '/assets/[^"]*\.js' <<<"$index" | head -n 1)"
+    check "install: serves a hashed asset" curl -fs -o /dev/null "http://127.0.0.1:$port$asset"
+  else
+    # Only a release build carries the web app; a program given with --program need not.
+    echo "SKIP install: the web app inside the program (checked with a release folder)"
+  fi
   check "install: the data folder is the one given" [ -f "$data/instance.sqlite" ]
 
   code="$(sed -n 's/^Pairing code: \([^ ]*\).*/\1/p' <<<"$out" | head -n 1)"
