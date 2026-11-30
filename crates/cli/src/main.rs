@@ -1,6 +1,7 @@
-//! The `zerohead` binary: `serve`, `pair`, `status`, `connect` and `disconnect`.
+//! The `zerohead` binary: `serve`, `pair`, `status`, `service`, `connect` and `disconnect`.
 
 mod connect;
+mod service;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -54,9 +55,10 @@ enum Command {
         /// Maximum duration of one agent run, in seconds.
         #[arg(long, env = "ZEROHEAD_RUN_TIMEOUT_S", default_value_t = 1800)]
         run_timeout_s: u64,
-        /// The built web app. A placeholder page is served when the folder is missing.
-        #[arg(long, env = "ZEROHEAD_WEB_DIR", default_value = "web/dist")]
-        web_dir: PathBuf,
+        /// A folder holding the built web app. Without it: the app inside the program in a
+        /// release build, `web/dist` otherwise. A placeholder page is served when there is none.
+        #[arg(long, env = "ZEROHEAD_WEB_DIR")]
+        web_dir: Option<PathBuf>,
         /// Additional Host and Origin names accepted by the server, comma-separated.
         #[arg(long, env = "ZEROHEAD_ALLOWED_HOSTS", value_delimiter = ',')]
         allowed_hosts: Vec<String>,
@@ -82,6 +84,32 @@ enum Command {
     },
     /// Unlink this computer from Connect, whether or not the service can be reached.
     Disconnect,
+    /// Run zerohead as your own background service, which starts again when you log in.
+    Service {
+        /// The service's name.
+        #[arg(long, env = "ZEROHEAD_SERVICE_NAME", default_value = "zerohead")]
+        name: String,
+        /// Install only until the computer restarts, outside your own service folder (for tests).
+        #[arg(
+            long,
+            env = "ZEROHEAD_SERVICE_RUNTIME",
+            hide = true,
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        runtime: bool,
+        #[command(subcommand)]
+        action: ServiceAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ServiceAction {
+    /// Install the service and start it; run again to restart it after an update.
+    Install,
+    /// Stop the service and remove it. Your data is kept.
+    Uninstall,
+    /// Whether the service is installed and running.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -125,7 +153,9 @@ fn main() -> Result<()> {
                 home,
                 bind: cli.bind,
                 port: cli.port,
-                web_dir,
+                web_dir: web_dir.or_else(|| {
+                    (!zerohead_server::EMBEDDED_WEB_APP).then(|| PathBuf::from("web/dist"))
+                }),
                 allowed_hosts,
                 engine: EngineConfig {
                     tick: Duration::from_millis(tick_ms.max(1)),
@@ -158,6 +188,23 @@ fn main() -> Result<()> {
             }
         },
         Command::Disconnect => connect::disconnect(&home),
+        Command::Service {
+            name,
+            runtime,
+            action,
+        } => {
+            let service = zerohead_runner::platform::service::Service::new(&name, runtime)?;
+            match action {
+                ServiceAction::Install => service::install(
+                    &service,
+                    &home,
+                    local_address(cli.bind, cli.port),
+                    &cli.bind.to_string(),
+                ),
+                ServiceAction::Uninstall => service::uninstall(&service, &home),
+                ServiceAction::Status => service::status(&service),
+            }
+        }
     }
 }
 

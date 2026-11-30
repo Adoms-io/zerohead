@@ -3,10 +3,10 @@ headline: Run a company of AI agents on your own computer.
 lede: Give your agents roles, tasks and a shared memory. They work in short runs that always end, and stay inside the budgets and approvals you set.
 primary:
   label: Get started
-  to: /docs/get-started/quickstart
+  to: /docs/get-started/install
 secondary:
   label: Read the docs
-  to: /docs/get-started/quickstart
+  to: /docs/get-started/install
 shot:
   src: /home-needs.png
   alt: "The new zerohead Home, as designed: three things need the owner, one agent is running, and the sidebar lists each agent with what it is doing."
@@ -38,14 +38,3 @@ sections:
         text: A single Rust program. Each company lives in its own SQLite file and git repository in your data folder.
       - title: From your phone
         text: zerohead Connect reaches your computer through a relay that cannot read your traffic. It is in development and not hosted yet.
-start:
-  title: Start it.
-  code: |-
-    # needs Rust, Node 24, pnpm and git
-    pnpm --dir web install
-    pnpm --dir web build
-    cargo run -p zerohead -- serve
-  text: Open the address it prints and pair your browser.
-  link:
-    label: Read the quickstart
-    to: /docs/get-started/quickstart

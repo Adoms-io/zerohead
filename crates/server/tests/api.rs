@@ -294,7 +294,7 @@ async fn a_built_web_app_is_served_with_its_own_routes() {
     )
     .unwrap();
     let web_dir = web.path().to_owned();
-    let server = TestServer::start_with(move |config| config.web_dir = web_dir).await;
+    let server = TestServer::start_with(move |config| config.web_dir = Some(web_dir)).await;
 
     assert_eq!(
         get(&server.url("/")).await,
@@ -330,7 +330,7 @@ async fn static_files_cannot_escape_the_web_root_through_symlinks() {
     let outside = dir.path().join("secret.txt");
     std::fs::write(&outside, "secret").unwrap();
     symlink(&outside, web.join("leak")).unwrap();
-    let server = TestServer::start_with(|config| config.web_dir = web).await;
+    let server = TestServer::start_with(|config| config.web_dir = Some(web)).await;
     let (status, body) = get(&server.url("/leak")).await;
     assert_eq!(status, 404, "outside file is never served: {body}");
     server.stop().await;

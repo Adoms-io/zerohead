@@ -33,7 +33,7 @@ Success means the owner hands real work to agents and trusts the result. They de
 ## Capabilities and Constraints
 
 - Built: the server, seven agent adapters, company memory, budgets and usage windows, approvals, Web Push, connectors to outside MCP servers, and zerohead Connect (not deployed). `plan/06-build-log.md` lists what is verified and what is not.
-- No installer yet. The owner builds from source.
+- Users install, never build: on Linux x86_64 one command (`curl -fsSL https://zerohead.app/install.sh | sh`) installs a single static program for the user, runs it as a `systemd --user` service and prints a pairing link. It is built and tested on one machine; no release is published yet, so the website shows the command only once its installer switch is on. macOS and Windows come later. Building from source is for contributors only.
 - The hosted build of the app runs under a strict Content-Security-Policy: no inline script or style, nothing from another address, no `data:` images. Fonts, icons and images ship as files from the same address.
 - Secrets never reach a client: an agent's `env` and `headers` values show as "set".
 - Terminology: company, agent, task, run, company memory (pages), approval, budget, usage window, connector, the owner.

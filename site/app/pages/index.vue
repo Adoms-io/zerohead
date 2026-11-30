@@ -2,13 +2,16 @@
 const { data: home } = await useAsyncData('home', () => queryCollection('home').first())
 if (!home.value) throw createError({ statusCode: 500, statusMessage: 'content/home.yml is missing', fatal: true })
 
-const lines = computed(() => home.value!.start.code.split('\n'))
-
 // The words that depend on whether the source is public (content/source/, one file per build).
 const { data: words } = await useAsyncData('source', () => queryCollection('source').first())
 if (!words.value) throw createError({ statusCode: 500, statusMessage: 'content/source/ is missing', fatal: true })
 const description = computed(() => words.value!.description)
 const status = computed(() => words.value!.status)
+
+// The words that depend on whether the installer is out (content/install/, one file per build).
+const { data: install } = await useAsyncData('install', () => queryCollection('install').first())
+if (!install.value) throw createError({ statusCode: 500, statusMessage: 'content/install/ is missing', fatal: true })
+const start = computed(() => install.value!.start)
 
 useSeoMeta({
   title: () => home.value!.title,
@@ -29,7 +32,7 @@ useSeoMeta({
           <NuxtLink class="btn main" :to="home.primary.to">{{ home.primary.label }}<UIcon name="i-lucide-arrow-right" class="i" /></NuxtLink>
           <NuxtLink class="btn" :to="home.secondary.to">{{ home.secondary.label }}</NuxtLink>
         </div>
-        <p class="status"><b>{{ status.lead }}</b> {{ status.text }}</p>
+        <p class="status"><b>{{ status.lead }}</b> {{ status.text }} {{ install!.status }}</p>
       </section>
 
       <figure class="shot">
@@ -52,10 +55,10 @@ useSeoMeta({
       </section>
 
       <section class="band">
-        <h2>{{ home.start.title }}</h2>
-        <p v-if="words?.start" class="intro">{{ words.start }}</p>
-        <pre class="code"><template v-for="(line, i) in lines" :key="i"><span v-if="line.startsWith('#')" class="dim">{{ line }}</span><template v-else>{{ line }}</template>{{ i < lines.length - 1 ? '\n' : '' }}</template></pre>
-        <p class="more">{{ home.start.text }} <NuxtLink :to="home.start.link.to">{{ home.start.link.label }}</NuxtLink></p>
+        <h2>{{ start.title }}</h2>
+        <pre v-if="start.code" class="code">{{ start.code }}</pre>
+        <p class="more">{{ start.text }} <NuxtLink :to="start.link.to">{{ start.link.label }}</NuxtLink></p>
+        <p v-if="start.note" class="more">{{ start.note }}</p>
       </section>
     </main>
   </div>

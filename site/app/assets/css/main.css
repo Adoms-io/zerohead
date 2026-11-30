@@ -375,11 +375,9 @@ svg.i {
   border: 1px solid var(--line);
   font: 14px/1.75 var(--font-code);
   color: var(--text-secondary);
-  white-space: pre;
-  overflow-x: auto;
-}
-.code .dim {
-  color: var(--text-muted);
+  /* One command: on a phone it wraps rather than scrolls. */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .more {
   margin: 16px 0 0;

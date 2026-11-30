@@ -1,0 +1,9 @@
+status: It installs on Linux today.
+start:
+  title: Install it.
+  code: curl -fsSL https://zerohead.app/install.sh | sh
+  text: This installs zerohead for your user, starts it in the background, and prints a link to pair your browser.
+  note: On Linux x86_64. macOS and Windows are coming.
+  link:
+    label: Read how to install
+    to: /docs/get-started/install
