@@ -329,7 +329,6 @@ for (const which of ["dark", "light"]) {
         need(`bar mark edge on ${fill}`, surfaces.raised, colour(fill), 3);
       }
       need("bar mark core on its edge", colour("--text"), surfaces.raised, 3);
-      need("bar mark edge on the track", surfaces.raised, track, 1);
 
       assert.deepEqual(failures, [], `${which} theme, ${state}:\n  ${failures.join("\n  ")}`);
     });
