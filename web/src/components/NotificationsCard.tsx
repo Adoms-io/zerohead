@@ -177,9 +177,13 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
                 disabled={busy}
                 onClick={() =>
                   void run(async () => {
-                    await disablePush(browser, server);
+                    const { computerTold } = await disablePush(browser, server);
                     setState({ kind: "off" });
-                    setNotice("Notifications are off for this device.");
+                    setNotice(
+                      computerTold
+                        ? "Notifications are off for this device."
+                        : "Notifications are off for this device. The computer could not be reached, so it was not told; it will stop sending when it finds nothing to deliver to.",
+                    );
                   }, "Could not turn notifications off.")
                 }
               >

@@ -71,6 +71,44 @@ describe("notifications through Connect", () => {
     expect(hasSubscription()).toBe(false);
   });
 
+  it("turning off when the computer cannot be reached but the service let go: drops the browser's subscription, says off, and says the computer was not told", async () => {
+    const { browser, hasSubscription } = standIn();
+    const pushServer = {
+      publicKey: async () => "BAEC_w",
+      subscribe: async () => undefined,
+      unsubscribe: async () => ({ computerTold: false }),
+      test: async () => undefined,
+    };
+    const view = mountHosted(<NotificationsCard browser={browser} />, { session: { pushServer } });
+    await view.open();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Turn on notifications" }));
+    await waitFor(() => expect(screen.getByTestId("notifications-state")).toHaveAttribute("data-state", "on"));
+    await user.click(screen.getByRole("button", { name: "Turn off" }));
+    await waitFor(() => expect(screen.getByTestId("notifications-state")).toHaveAttribute("data-state", "off"));
+    expect(hasSubscription()).toBe(false);
+    expect(await screen.findByText(/computer could not be reached, so it was not told/)).toBeInTheDocument();
+  });
+
+  it("turning off when the service could not remove it is an error, and the card still says on", async () => {
+    const { browser, hasSubscription } = standIn();
+    const pushServer = {
+      publicKey: async () => "BAEC_w",
+      subscribe: async () => undefined,
+      unsubscribe: async () => Promise.reject(new Error("The service did not answer.")),
+      test: async () => undefined,
+    };
+    const view = mountHosted(<NotificationsCard browser={browser} />, { session: { pushServer } });
+    await view.open();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Turn on notifications" }));
+    await waitFor(() => expect(screen.getByTestId("notifications-state")).toHaveAttribute("data-state", "on"));
+    await user.click(screen.getByRole("button", { name: "Turn off" }));
+    expect(await screen.findByText("The service did not answer.")).toBeInTheDocument();
+    expect(screen.getByTestId("notifications-state")).toHaveAttribute("data-state", "on");
+    expect(hasSubscription()).toBe(true);
+  });
+
   it("the permission prompt comes only from a tap: nothing asks on its own", async () => {
     const { browser } = standIn();
     const requestPermission = vi.spyOn(browser, "requestPermission");

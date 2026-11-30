@@ -97,7 +97,11 @@ export function SettingsPage() {
             <dt className="text-xs text-[var(--text-muted)]">Server version</dt>
             <dd className="mt-0.5 font-mono text-xs text-[var(--text)]">
               {hosted
-                ? "Not shown through Connect"
+                ? connection.server?.version
+                  ? `v${connection.server.version}`
+                  : connection.server
+                    ? "Not reported"
+                    : "Checking…"
                 : healthQuery.data
                   ? `v${healthQuery.data.version}`
                   : healthQuery.isLoading

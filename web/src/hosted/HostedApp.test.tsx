@@ -45,6 +45,7 @@ const world = vi.hoisted(() => ({
   connect: vi.fn(),
   listComputers: vi.fn(),
   register: vi.fn(),
+  pushRemoved: [] as string[],
   /** Every device client the app made: a new key needs a new one. */
   clients: [] as unknown[],
 }));
@@ -78,7 +79,9 @@ vi.mock("./service", async (original) => ({
     world.forgot.push(id);
     world.devices = [];
   },
-  removePushSubscription: async () => undefined,
+  removePushSubscription: async (id: string) => {
+    world.pushRemoved.push(id);
+  },
   vapidPublicKey: async () => "key",
 }));
 
@@ -95,7 +98,7 @@ function computerBehind(channel: FakeChannel, answers: Record<string, unknown> =
       return;
     }
     const results: Record<string, unknown> = {
-      "connect.status": { status: { linked: true, service_url: "https://connect.test", computer_id: "comp-1", account: null, relay: "online", detail: null, retry_at: null, devices: [] } },
+      "connect.status": { server: { version: "0.1.0", api_level: 1, min_app_level: 1 }, status: { linked: true, service_url: "https://connect.test", computer_id: "comp-1", account: null, relay: "online", detail: null, retry_at: null, devices: [] } },
       "devices.list": { devices: [{ id: "local-1", name: "Pixel 9", created_at: 1, last_seen_at: 2, connect_device_id: "dev-9" }] },
       "companies.list": { companies: [{ id: "c1", name: "Acme Robotics", created_at: 1, updated_at: 1 }] },
     };
@@ -120,6 +123,7 @@ beforeEach(() => {
   world.signedOut = 0;
   world.failAccount = false;
   world.clients.length = 0;
+  world.pushRemoved.length = 0;
   world.connect.mockReset();
   world.listComputers.mockReset().mockResolvedValue([COMPUTER]);
   world.register.mockReset().mockResolvedValue(DEVICE);
@@ -178,7 +182,7 @@ describe("the hosted app", () => {
     try {
       world.account = ACCOUNT;
       world.devices = [{ ...DEVICE, public_key: "AQID" }];
-      world.connect.mockRejectedValue(new DeviceClosed(4401, "unauthorized"));
+      world.connect.mockRejectedValue(new DeviceClosed(4401, "device_refused"));
       mountApp();
       expect(await screen.findByText(/refused by the computer/)).toBeInTheDocument();
       expect(screen.getByLabelText("Allow command")).toHaveTextContent("zerohead connect allow dev-9");
@@ -243,6 +247,44 @@ describe("the hosted app", () => {
     expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();
     expect(world.signedOut).toBe(1);
     expect(world.forgot).toEqual([]);
+  });
+
+  it("signing out forgets the active company and the last computer, and takes this browser's notification subscription away", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.listComputers.mockResolvedValue([COMPUTER, { ...COMPUTER, id: "comp-2", name: "Linux box", online: false }]);
+    const dropped = vi.fn(async () => true);
+    const registration = { pushManager: { getSubscription: async () => ({ unsubscribe: dropped }) } };
+    Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: { getRegistration: async () => registration } });
+    mountApp();
+    const user = userEvent.setup();
+    await screen.findByRole("heading", { name: "Your computers" });
+    window.localStorage.setItem("zerohead.active_company_id", "c1");
+    window.localStorage.setItem("zerohead.hosted.last_computer", "comp-1");
+    await user.click(screen.getByRole("button", { name: /Sign out/ }));
+    expect(await screen.findByRole("button", { name: "Sign in" })).toBeInTheDocument();
+    expect(window.localStorage.getItem("zerohead.active_company_id")).toBeNull();
+    expect(window.localStorage.getItem("zerohead.hosted.last_computer")).toBeNull();
+    expect(world.pushRemoved).toEqual(["dev-9"]);
+    expect(dropped).toHaveBeenCalledTimes(1);
+    // The browser keeps nothing that names a company or a computer.
+    expect(Object.keys(window.localStorage)).toEqual([]);
+  });
+
+  it("forgetting the device forgets the active company too", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.listComputers.mockResolvedValue([COMPUTER, { ...COMPUTER, id: "comp-2", name: "Linux box", online: false }]);
+    mountApp();
+    const user = userEvent.setup();
+    await screen.findByRole("heading", { name: "Your computers" });
+    window.localStorage.setItem("zerohead.active_company_id", "c1");
+    window.localStorage.setItem("zerohead.hosted.last_computer", "comp-1");
+    await user.click(screen.getByRole("button", { name: /Forget this device/ }));
+    await user.click(screen.getByRole("button", { name: "Forget it" }));
+    await screen.findByRole("heading", { name: "This device" });
+    expect(window.localStorage.getItem("zerohead.active_company_id")).toBeNull();
+    expect(window.localStorage.getItem("zerohead.hosted.last_computer")).toBeNull();
   });
 
   it("forgetting the device removes it, and the next screen asks to register again", async () => {

@@ -64,8 +64,18 @@ describe("Web Push in hosted mode", () => {
     const { server: offline } = setup(async () => {
       throw new Error("computer offline");
     });
-    await expect(offline.unsubscribe("x")).rejects.toThrow("computer offline");
+    // The computer cannot be reached but the service's removal worked: nothing can be delivered any
+    // more, so this is a success that says the computer was not told.
+    await expect(offline.unsubscribe("x")).resolves.toEqual({ computerTold: false });
     expect(calls.removed).toEqual(["dev-1"]);
+
+    // Both failing is an error: the service may still deliver.
+    calls.failRemove = true;
+    const { server: neither } = setup(async () => {
+      throw new Error("computer offline");
+    });
+    calls.failRemove = true;
+    await expect(neither.unsubscribe("x")).rejects.toThrow("service down");
   });
 
   it("sends the test through the channel", async () => {

@@ -7,7 +7,8 @@ import type { EventFrame, InstallEventFrame } from "./types";
 import { ZeroheadClient } from "./ws";
 
 const OWN = "connect-device-1";
-const STATUS = { status: { linked: true, relay: "online", devices: [] } };
+const SERVER = { version: "0.1.0", api_level: 1, min_app_level: 1 };
+const STATUS = { status: { linked: true, relay: "online", devices: [] }, server: SERVER };
 const OWN_DEVICE = { ...SAMPLE_DEVICE, connect_device_id: OWN };
 
 describe("ZeroheadClient through the relay", () => {
@@ -198,7 +199,7 @@ describe("ZeroheadClient through the relay", () => {
 
   describe("every way a connection ends is a state", () => {
     const cases: Array<{ code: number; reason?: string; kind: ProblemKind; state: "blocked" | "reconnecting" }> = [
-      { code: 4401, reason: "unauthorized", kind: "refused", state: "blocked" },
+      { code: 4401, reason: "device_refused", kind: "refused", state: "blocked" },
       { code: 4003, reason: "computer_unlinked", kind: "computer_unlinked", state: "blocked" },
       { code: 4004, reason: "device_removed", kind: "device_removed", state: "blocked" },
       { code: SyntheticClose.signedOut, kind: "signed_out", state: "blocked" },
@@ -246,7 +247,7 @@ describe("ZeroheadClient through the relay", () => {
       const queued = client.rpc("companies.list");
       const rejected = expect(queued).rejects.toThrow(/refused/i);
       sockets[0]!.triggerOpen();
-      sockets[0]!.triggerClose({ code: 4401, reason: "unauthorized" });
+      sockets[0]!.triggerClose({ code: 4401, reason: "device_refused" });
       await rejected;
       await vi.advanceTimersByTimeAsync(60 * 60_000);
       expect(sockets).toHaveLength(1);
@@ -262,7 +263,7 @@ describe("ZeroheadClient through the relay", () => {
       const client = createClient();
       client.connectRelay();
       await verify(sockets[0]!);
-      sockets[0]!.triggerClose({ code: 4401, reason: "unauthorized" });
+      sockets[0]!.triggerClose({ code: 4401, reason: "device_refused" });
       client.reconnectNow();
       expect(sockets).toHaveLength(2);
       expect(client.getSnapshot().state).toBe("connecting");
@@ -355,20 +356,269 @@ describe("ZeroheadClient through the relay", () => {
   });
 
   describe("versions", () => {
-    it("a computer that does not know a method the app needs is too old: it stops, and says which side to update", async () => {
+    async function open(server: unknown) {
       const client = createClient();
       client.connectRelay();
-      const ws = sockets[0]!;
+      const ws = sockets.at(-1)!;
       ws.triggerOpen();
-      ws.replyError("1", "invalid", "unknown method `connect.status`");
-      ws.replyOk("2", { devices: [] });
+      ws.replyOk("1", server === undefined ? { status: STATUS.status } : { status: STATUS.status, server });
+      ws.replyOk("2", { devices: [OWN_DEVICE] });
       await vi.advanceTimersByTimeAsync(0);
+      return client;
+    }
+
+    it("a computer whose api level is lower than the app needs is too old: it stops, says so, and names its version", async () => {
+      const client = await open({ version: "0.0.9", api_level: 0, min_app_level: 1 });
       const snapshot = client.getSnapshot();
       expect(snapshot.state).toBe("blocked");
       expect(snapshot.problem?.kind).toBe("server_outdated");
       expect(snapshot.problem?.message).toMatch(/update zerohead on the computer/i);
+      expect(snapshot.server?.version).toBe("0.0.9");
       await vi.advanceTimersByTimeAsync(10 * 60_000);
       expect(sockets).toHaveLength(1);
+    });
+
+    it("an app whose own level is lower than the computer's minimum is too old: it says to reload", async () => {
+      const client = await open({ version: "9.0.0", api_level: 7, min_app_level: 2 });
+      const snapshot = client.getSnapshot();
+      expect(snapshot.state).toBe("blocked");
+      expect(snapshot.problem?.kind).toBe("app_outdated");
+      expect(snapshot.problem?.message).toMatch(/reload/i);
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(sockets).toHaveLength(1);
+    });
+
+    it("a missing server field, or a missing number in it, counts as level 0: a computer from before there was one", async () => {
+      expect((await open(undefined)).getSnapshot().problem?.kind).toBe("server_outdated");
+      expect((await open({ version: "0.1.0", min_app_level: 1 })).getSnapshot().problem?.kind).toBe("server_outdated");
+      expect((await open("not an object")).getSnapshot().problem?.kind).toBe("server_outdated");
+    });
+
+    it("a computer that is newer and asks nothing more of this app is fine, and its version is kept", async () => {
+      const client = await open({ version: "1.4.0", api_level: 9, min_app_level: 1 });
+      expect(client.getSnapshot().state).toBe("connected");
+      expect(client.getSnapshot().server).toEqual({ version: "1.4.0", apiLevel: 9, minAppLevel: 1 });
+    });
+
+    it("no longer treats an unknown method as the sign of an old computer", async () => {
+      const client = createClient();
+      client.connectRelay();
+      const ws = sockets.at(-1)!;
+      ws.triggerOpen();
+      ws.replyError("1", "invalid", "unknown method `connect.status`");
+      ws.replyOk("2", { devices: [] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.getSnapshot().problem?.kind).not.toBe("server_outdated");
+      expect(client.getSnapshot().state).toBe("reconnecting");
+    });
+
+    it("the local app records what auth.login says, and never stops for it", async () => {
+      const client = new ZeroheadClient({ url: "ws://x/ws", createSocket: () => { const w = new FakeWebSocket(); sockets.push(w); return w; } });
+      client.connect("tok");
+      const ws = sockets.at(-1)!;
+      ws.triggerOpen();
+      ws.replyOk("1", { device: SAMPLE_DEVICE, server: { version: "0.5.0", api_level: 0, min_app_level: 9 } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.getSnapshot().state).toBe("connected");
+      expect(client.getSnapshot().server?.version).toBe("0.5.0");
+    });
+  });
+
+  describe("why a session was not accepted (4401)", () => {
+    it("`device_refused` is the refused screen and no retry, until the owner acts", async () => {
+      const client = createClient();
+      client.connectRelay();
+      await verify(sockets[0]!);
+      sockets[0]!.triggerClose({ code: 4401, reason: "device_refused" });
+      expect(client.getSnapshot().problem?.kind).toBe("refused");
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(sockets).toHaveLength(1);
+    });
+
+    it("any other reason tries again with a fresh pass, twice, with a short wait, then stops on its own screen", async () => {
+      const client = createClient();
+      client.connectRelay();
+      const delays: number[] = [];
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const ws = sockets.at(-1)!;
+        ws.triggerOpen();
+        ws.triggerClose({ code: 4401, reason: "unauthorized" });
+        if (attempt < 2) {
+          expect(client.getSnapshot().state).toBe("reconnecting");
+          expect(client.getSnapshot().problem?.kind).toBe("pass_rejected");
+          const before = sockets.length;
+          const at = Date.now();
+          while (sockets.length === before) await vi.advanceTimersByTimeAsync(10);
+          delays.push(Math.round((Date.now() - at) / 10) * 10);
+        }
+      }
+      // Two more attempts after the first, each a new socket (and so a new pass), quickly.
+      expect(sockets).toHaveLength(3);
+      expect(delays.every((d) => d <= 400)).toBe(true);
+      const snapshot = client.getSnapshot();
+      expect(snapshot.state).toBe("blocked");
+      expect(snapshot.problem?.kind).toBe("pass_not_accepted");
+      expect(snapshot.problem?.message).toMatch(/restart zerohead on the computer/i);
+      expect(snapshot.problem?.message).toMatch(/clock/i);
+      await vi.advanceTimersByTimeAsync(10 * 60_000);
+      expect(sockets).toHaveLength(3);
+    });
+
+    it("a pass that is taken the second time resets the count, so a later hiccup gets its tries again", async () => {
+      const client = createClient();
+      client.connectRelay();
+      sockets[0]!.triggerOpen();
+      sockets[0]!.triggerClose({ code: 4401, reason: "unauthorized" });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await verify(sockets[1]!, ["3", "4"]);
+      expect(client.getSnapshot().state).toBe("connected");
+      for (let n = 2; n < 4; n++) {
+        sockets.at(-1)!.triggerClose({ code: 4401, reason: "unauthorized" });
+        expect(client.getSnapshot().state).toBe("reconnecting");
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      expect(client.getSnapshot().state).not.toBe("blocked");
+    });
+
+    it("the owner's Try again gives the tries back", async () => {
+      const client = createClient();
+      client.connectRelay();
+      for (let n = 0; n < 3; n++) {
+        sockets.at(-1)!.triggerOpen();
+        sockets.at(-1)!.triggerClose({ code: 4401, reason: "unauthorized" });
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      expect(client.getSnapshot().state).toBe("blocked");
+      client.reconnectNow();
+      sockets.at(-1)!.triggerClose({ code: 4401, reason: "unauthorized" });
+      expect(client.getSnapshot().state).toBe("reconnecting");
+    });
+
+    it("a computer that still says `unauthorized` for a real refusal costs two more attempts, then the second screen", async () => {
+      const client = createClient();
+      client.connectRelay();
+      for (let n = 0; n < 3; n++) {
+        sockets.at(-1)!.triggerClose({ code: 4401, reason: "unauthorized" });
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      expect(client.getSnapshot().problem?.kind).toBe("pass_not_accepted");
+      expect(sockets).toHaveLength(3);
+    });
+
+    it("a 4401 with no reason at all is treated as any other", async () => {
+      expect(classifyClose(4401, "").kind).toBe("pass_rejected");
+      expect(classifyClose(4401, "device_refused").kind).toBe("refused");
+    });
+  });
+
+  describe("batches", () => {
+    it("handles an array of envelopes in order, as if each had arrived alone: answers and events together", async () => {
+      const client = createClient();
+      const events: string[] = [];
+      client.onEvent((frame) => events.push(`event:${frame.event}`));
+      client.onInstallEvent((frame) => events.push(`install:${frame.event}`));
+      client.connectRelay();
+      const ws = sockets[0]!;
+      await verify(ws);
+      const first = client.rpc("companies.list");
+      const second = client.rpc("agents.list", { company_id: "c" });
+      ws.triggerRawMessage(
+        JSON.stringify([
+          { event: "company.updated", company_id: "c", seq: 1, data: {} },
+          { id: "3", ok: true, result: { companies: [] } },
+          { event: "connect.changed", seq: 2, data: { status: STATUS.status } },
+          { id: "4", ok: true, result: { agents: [] } },
+        ]),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      // The envelopes were handled in order: the two events one after the other, each answer to its own request.
+      expect(events).toEqual(["event:company.updated", "install:connect.changed"]);
+      await expect(first).resolves.toEqual({ companies: [] });
+      await expect(second).resolves.toEqual({ agents: [] });
+    });
+
+    it("still takes one envelope", async () => {
+      const client = createClient();
+      client.connectRelay();
+      await verify(sockets[0]!);
+      const call = client.rpc("companies.list");
+      sockets[0]!.replyOk("3", { companies: [] });
+      await expect(call).resolves.toEqual({ companies: [] });
+    });
+
+    it("ignores what is not an envelope inside a batch, and an empty batch", async () => {
+      const client = createClient();
+      client.connectRelay();
+      await verify(sockets[0]!);
+      sockets[0]!.triggerRawMessage("[]");
+      sockets[0]!.triggerRawMessage(JSON.stringify([null, 3, "x", { hello: 1 }]));
+      expect(client.getSnapshot().state).toBe("connected");
+    });
+
+    it("stops handling a batch when one of its envelopes ends the connection", async () => {
+      const client = createClient();
+      const events: string[] = [];
+      client.onEvent((frame) => events.push(frame.event));
+      client.connectRelay();
+      const ws = sockets[0]!;
+      await verify(ws);
+      const call = client.rpc("companies.list");
+      const rejected = expect(call).rejects.toBeInstanceOf(ApiError);
+      ws.triggerRawMessage(
+        JSON.stringify([
+          { id: "3", ok: false, error: { code: "unauthenticated", message: "this device was revoked" } },
+          { event: "company.updated", company_id: "c", seq: 1, data: {} },
+        ]),
+      );
+      await rejected;
+      expect(events).toEqual([]);
+      expect(client.getSnapshot().problem?.kind).toBe("refused");
+    });
+  });
+
+  describe("the cap on requests in flight", () => {
+    it("sends the subscriptions through the same queue, so they obey the cap too", async () => {
+      const client = createClient({ relay: { deviceId: OWN, maxInFlight: 2 }, requestTimeoutMs: 60_000 });
+      client.connectRelay();
+      for (const id of ["c1", "c2", "c3", "c4"]) client.subscribeCompany(id);
+      const ws = sockets[0]!;
+      await verify(ws);
+      const subscribes = () => ws.sent.filter((f) => f.method === "events.subscribe");
+      expect(subscribes()).toHaveLength(2);
+      let answered = 0;
+      while (subscribes().length < 4) {
+        ws.replyOk(ws.sent[2 + answered]!.id, {});
+        answered += 1;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(ws.sent.length - 2 - answered).toBeLessThanOrEqual(2);
+      }
+      expect(subscribes().map((f) => f.params?.["company_id"])).toEqual(["c1", "c2", "c3", "c4"]);
+    });
+
+    it("counts the channel messages of a large request, which is what the computer counts", async () => {
+      const client = createClient({ relay: { deviceId: OWN, maxInFlight: 3, frameBytes: 1_000 }, requestTimeoutMs: 60_000 });
+      client.connectRelay();
+      const ws = sockets[0]!;
+      await verify(ws);
+      // 2,500 bytes of text is three channel messages of 1,000, and that is the whole cap.
+      const big = client.rpc("tasks.comment", { company_id: "c", task_id: "t", body: "x".repeat(2_400) } as never);
+      const small = client.rpc("companies.list");
+      expect(ws.sent.map((f) => f.method).slice(2)).toEqual(["tasks.comment"]);
+      ws.replyOk("3", { comment: {} });
+      await big;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ws.sent.map((f) => f.method).slice(2)).toEqual(["tasks.comment", "companies.list"]);
+      ws.replyOk("4", { companies: [] });
+      await small;
+    });
+
+    it("lets a request that is heavier than the whole cap go alone, so it is never starved", async () => {
+      const client = createClient({ relay: { deviceId: OWN, maxInFlight: 2, frameBytes: 1_000 }, requestTimeoutMs: 60_000 });
+      client.connectRelay();
+      const ws = sockets[0]!;
+      await verify(ws);
+      void client.rpc("tasks.comment", { company_id: "c", task_id: "t", body: "x".repeat(5_000) } as never);
+      expect(ws.sent.map((f) => f.method).slice(2)).toEqual(["tasks.comment"]);
     });
   });
 

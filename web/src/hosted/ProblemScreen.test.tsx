@@ -67,7 +67,7 @@ describe("the screen shown while the computer cannot be reached", () => {
     {
       name: "this device was refused on the computer",
       code: 4401,
-      reason: "unauthorized",
+      reason: "device_refused",
       kind: "refused",
       title: /refused by the computer/,
       text: /refused or revoked/,
@@ -149,6 +149,62 @@ describe("the screen shown while the computer cannot be reached", () => {
     else expect(screen.queryByTestId("retry-countdown")).toBeNull();
   });
 
+  it("a computer too old for this app says so, names its version, and offers a retry (not a reload)", async () => {
+    const view = mountHosted(<ProblemScreen />, {
+      respond: (method) => (method === "connect.status" ? { server: { version: "0.0.9", api_level: 0, min_app_level: 1 } } : undefined),
+    });
+    await view.open();
+    expect(await screen.findByText("zerohead on the computer is too old")).toBeInTheDocument();
+    expect(screen.getByTestId("connection-problem")).toHaveAttribute("data-kind", "server_outdated");
+    expect(screen.getByText(/Update zerohead on the computer, restart it/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Try again/ })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: /Reload this page/ })).toBeNull();
+  });
+
+  it("an app too old for the computer says so, and its button reloads the page", async () => {
+    const reload = vi.fn();
+    const original = window.location;
+    Object.defineProperty(window, "location", { configurable: true, value: { ...original, reload } });
+    try {
+      const view = mountHosted(<ProblemScreen />, {
+        respond: (method) => (method === "connect.status" ? { server: { version: "9.0.0", api_level: 5, min_app_level: 2 } } : undefined),
+      });
+      await view.open();
+      expect(await screen.findByText("This app is too old")).toBeInTheDocument();
+      expect(screen.getByTestId("connection-problem")).toHaveAttribute("data-kind", "app_outdated");
+      await userEvent.setup({ advanceTimers: vi.advanceTimersByTime }).click(screen.getByRole("button", { name: /Reload this page/ }));
+      expect(reload).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole("button", { name: /Try again/ })).toBeNull();
+    } finally {
+      Object.defineProperty(window, "location", { configurable: true, value: original });
+    }
+  });
+
+  it("a pass the computer will not take: tries again quietly, then stops on its own screen with what to check", async () => {
+    // The computer says nothing of a session it refuses: the close is all there is.
+    const view = mountHosted(<ProblemScreen />, { autoAnswer: false });
+    await view.open();
+    await view.close(4401, "unauthorized");
+    expect(screen.getByTestId("connection-problem")).toHaveAttribute("data-kind", "pass_rejected");
+    // It is not the refused screen, and no command that would do nothing is shown.
+    expect(screen.queryByLabelText("Allow command")).toBeNull();
+    for (let n = 0; n < 2; n++) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      await view.open();
+      await view.close(4401, "unauthorized");
+    }
+    const card = screen.getByTestId("connection-problem");
+    expect(card).toHaveAttribute("data-kind", "pass_not_accepted");
+    expect(card).toHaveTextContent("The computer did not accept this device's pass");
+    expect(card).toHaveTextContent(/Restart zerohead on the computer/);
+    expect(card).toHaveTextContent(/clock/);
+    expect(screen.queryByLabelText("Allow command")).toBeNull();
+    expect(screen.getByRole("button", { name: /Try again/ })).toBeEnabled();
+    expect(screen.queryByTestId("retry-countdown")).toBeNull();
+  });
+
   it("counts down to the next try, and the owner can try now", async () => {
     const view = mountHosted(<ProblemScreen />);
     await view.open();
@@ -162,14 +218,14 @@ describe("the screen shown while the computer cannot be reached", () => {
   it("a refused device is told the command that brings it back, with its own ID", async () => {
     const view = mountHosted(<ProblemScreen />);
     await view.open();
-    await view.close(4401, "unauthorized");
+    await view.close(4401, "device_refused");
     expect(screen.getByLabelText("Allow command")).toHaveTextContent("zerohead connect allow connect-device-1");
   });
 
   it("does not try again by itself after a refusal", async () => {
     const view = mountHosted(<ProblemScreen />);
     await view.open();
-    await view.close(4401, "unauthorized");
+    await view.close(4401, "device_refused");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(10 * 60_000);
     });

@@ -31,9 +31,13 @@ export function hostedPushServer(
         client.rpc("push.unsubscribe", endpoint ? { endpoint } : {}),
         removePushSubscription(deviceId),
       ]);
-      // Both are tried; either failing is reported so the owner can try again.
-      if (onComputer.status === "rejected") throw onComputer.reason;
+      // The service's removal is what stops notifications: with no endpoint there, nothing can be
+      // delivered. If it failed, the owner is told and can try again. If only the computer could
+      // not be reached, the subscription is as good as gone: the browser drops it and the card
+      // says off, and says the computer was not told (it learns when the service has nowhere to
+      // deliver to).
       if (onService.status === "rejected") throw onService.reason;
+      if (onComputer.status === "rejected") return { computerTold: false };
     },
     test: async () => {
       await client.rpc("push.test");

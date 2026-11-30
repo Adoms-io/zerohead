@@ -3,6 +3,7 @@ import { createBrowserRouter, RouterProvider } from "react-router";
 import { useQueryClient } from "@tanstack/react-query";
 import { appRoutes } from "../App";
 import { ApiProvider } from "../api/provider";
+import { setStoredCompanyId } from "../api/storage";
 import { ZeroheadClient } from "../api/ws";
 import { ErrorState, LoadingState } from "../components/ui";
 import { HostedContext, type HostedSession } from "./context";
@@ -14,6 +15,7 @@ import {
   forgetDevice as forgetDeviceAtService,
   getAccount,
   listDevices,
+  removePushSubscription,
   signOut as signOutAtService,
   type AccountInfo,
   type ComputerRecord,
@@ -82,6 +84,8 @@ export default function HostedApp() {
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
   const [autoOpen, setAutoOpen] = useState(true);
   const generation = useRef(0);
+  const deviceIdRef = useRef<string | null>(null);
+  deviceIdRef.current = phase.kind === "computers" || phase.kind === "open" ? phase.device.id : null;
 
   const load = useCallback(async () => {
     const mine = ++generation.current;
@@ -108,9 +112,15 @@ export default function HostedApp() {
   }, [load]);
 
   const signOut = useCallback(async () => {
+    // A signed-out browser shows no notifications: its subscription is removed at the service (which
+    // needs the session, so first) and in the browser. The computer keeps the keys it was given,
+    // but with no endpoint at the service nothing it sends can be delivered.
+    if (deviceIdRef.current) await removePushSubscription(deviceIdRef.current).catch(() => undefined);
+    await dropBrowserPushSubscription();
     await signOutAtService();
     queryClient.clear();
     writeLastComputer(null);
+    setStoredCompanyId(null);
     setAutoOpen(true);
     setPhase({ kind: "signed_out" });
   }, [queryClient]);
@@ -122,6 +132,7 @@ export default function HostedApp() {
       deviceClientRef.current = createDeviceClient();
       queryClient.clear();
       writeLastComputer(null);
+      setStoredCompanyId(null);
       setAutoOpen(true);
       await load();
     },

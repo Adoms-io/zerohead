@@ -14,7 +14,7 @@ describe("Settings through Connect", () => {
     const view = mountHosted(<SettingsPage />);
     await view.open();
     expect(await screen.findByText("Studio Mac through https://connect.test")).toBeInTheDocument();
-    expect(screen.getByText("Not shown through Connect")).toBeInTheDocument();
+    expect(screen.getByText("v0.1.0")).toBeInTheDocument();
     expect(screen.getByTestId("remote-access")).toBeInTheDocument();
     expect(await screen.findByTestId("relay-state")).toHaveTextContent("Online");
     expect(screen.queryByText(/zerohead pair/)).toBeNull();

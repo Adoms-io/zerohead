@@ -23,13 +23,26 @@
     return text.length > MAX_TEXT ? text.slice(0, MAX_TEXT - 1) + "…" : text;
   }
 
-  // Only a path inside this app is ever opened: no other origin, no scheme, no protocol-relative URL.
+  // The service's own addresses, which a notification must never open: the page for approving a
+  // computer's code, the health check, the service's API and account routes, the key address.
+  var SERVICE_PATH = /^\/(device|health|v1|api|\.well-known)(\/|$)/i;
+
+  // Only a path inside this app is ever opened: no other origin, no scheme, no protocol-relative
+  // URL, and none of the service's own addresses (checked after the browser's own reading of dots
+  // and percent escapes, so `/a/../device` and `/%64evice` are caught too).
   function safePath(value) {
     if (typeof value !== "string") return "/";
     if (value.charAt(0) !== "/" || value.charAt(1) === "/" || value.indexOf("\\") !== -1) {
       return "/";
     }
     if (/[\u0000-\u001f\u007f]/.test(value)) return "/";
+    try {
+      var resolved = new URL(value, self.location.origin);
+      if (resolved.origin !== self.location.origin) return "/";
+      if (SERVICE_PATH.test(decodeURIComponent(resolved.pathname))) return "/";
+    } catch (_error) {
+      return "/";
+    }
     return value;
   }
 

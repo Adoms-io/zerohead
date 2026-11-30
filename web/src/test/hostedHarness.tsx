@@ -7,6 +7,9 @@ import { ZeroheadClient } from "../api/ws";
 import { HostedContext, type HostedSession } from "../hosted/context";
 import { FakeWebSocket, SAMPLE_DEVICE } from "./fakeSocket";
 
+/** What a computer of today says about itself in its first answer. */
+export const SERVER_INFO = { version: "0.1.0", api_level: 1, min_app_level: 1 };
+
 export const OWN_CONNECT_ID = "connect-device-1";
 
 export const CONNECT_STATUS = {
@@ -117,13 +120,20 @@ export function mountHosted(
         }
         try {
           const custom = options.respond?.(frame.method, params);
-          if (custom !== undefined) return socket.replyOk(frame.id, custom);
+          if (custom !== undefined) {
+            // A test that answers `connect.status` is about the status; the computer's version is a given.
+            const answer =
+              frame.method === "connect.status" && custom && typeof custom === "object" && !("server" in custom)
+                ? { ...custom, server: SERVER_INFO }
+                : custom;
+            return socket.replyOk(frame.id, answer);
+          }
         } catch (error) {
           const failure = error as { code?: string; message?: string };
           if (failure.code) return socket.replyError(frame.id, failure.code, failure.message ?? "");
           throw error;
         }
-        if (frame.method === "connect.status") return socket.replyOk(frame.id, { status: CONNECT_STATUS });
+        if (frame.method === "connect.status") return socket.replyOk(frame.id, { status: CONNECT_STATUS, server: SERVER_INFO });
         if (frame.method === "devices.list") {
           return socket.replyOk(frame.id, {
             devices: [

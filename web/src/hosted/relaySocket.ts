@@ -14,7 +14,11 @@ export interface RelayChannel {
 export type RelayConnector = () => Promise<RelayChannel>;
 
 export interface PacerOptions {
-  /** Frames allowed in any `windowMs`. The relay closes a device at 120 per 10 s. */
+  /**
+   * Frames allowed in any `windowMs`. The relay closes a device at 120 per fixed 10 s, counted on
+   * arrival: frames held up on the way can land in the next window together with the following
+   * burst, so two windows' worth must fit under 120 with the handshake frame too: 2 × 59 + 1.
+   */
   maxFrames?: number;
   windowMs?: number;
   now?: () => number;
@@ -33,10 +37,15 @@ export class FramePacer {
   private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(options: PacerOptions = {}) {
-    this.maxFrames = options.maxFrames ?? 90;
+    this.maxFrames = options.maxFrames ?? 59;
     this.windowMs = options.windowMs ?? 10_000;
     this.now = options.now ?? Date.now;
     this.sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+  }
+
+  /** Counts a frame that was sent without waiting (the handshake, which the library sends itself). */
+  record(): void {
+    this.stamps.push(this.now());
   }
 
   /** Resolves when one more frame may be sent, and counts it. */
@@ -110,6 +119,8 @@ export class RelaySocket implements WebSocketLike {
       return;
     }
     this.channel = channel;
+    // The handshake frame went out when the channel opened, and the relay counts it.
+    this.pacer.record();
     this.readyState = 1;
     this.onopen?.({});
     void this.pump(channel);

@@ -14,6 +14,9 @@ export type ProblemKind =
   | "limit"
   | "key_changed"
   | "server_outdated"
+  | "app_outdated"
+  | "pass_rejected"
+  | "pass_not_accepted"
   | "lagged"
   | "restarting"
   | "network"
@@ -97,6 +100,23 @@ const PROBLEMS: Record<ProblemKind, Omit<Problem, "kind">> = {
       "This app needs a newer zerohead than the one on the computer. Update zerohead on the computer, restart it, then try again.",
     retry: "never",
   },
+  app_outdated: {
+    title: "This app is too old",
+    message:
+      "The zerohead on your computer needs a newer version of this app than the one loaded here. Reload this page to get the latest.",
+    retry: "never",
+  },
+  pass_rejected: {
+    title: "The computer did not take this device's pass",
+    message: "Trying again with a fresh one.",
+    retry: "normal",
+  },
+  pass_not_accepted: {
+    title: "The computer did not accept this device's pass",
+    message:
+      "It was tried again with fresh passes and the computer still would not take them. Restart zerohead on the computer, and check that its clock is right (within a few seconds of the real time). Then try again.",
+    retry: "never",
+  },
   lagged: {
     title: "Catching up",
     message: "The connection fell behind and was restarted. Reloading what you missed.",
@@ -154,7 +174,10 @@ export function classifyClose(code: number, reason: string): Problem {
     case 4010:
       return problemOf("limit");
     case 4401:
-      return problemOf("refused");
+      // Only `device_refused` is a refusal of this device. Any other reason is a pass or a handshake
+      // the computer would not take (expired, not yet valid, from before it started, used, late), and
+      // a computer that still says `unauthorized` for a real refusal costs two more attempts.
+      return reason === "device_refused" ? problemOf("refused") : problemOf("pass_rejected");
     case 4400:
       return reason === "computer_key_mismatch" || reason === "invalid_computer_key"
         ? problemOf("key_changed")

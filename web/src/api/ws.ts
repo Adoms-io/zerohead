@@ -1,5 +1,8 @@
 import { ApiError } from "./types";
+import { isMutatingMethod } from "./methodKinds";
 import { classifyClose, problemOf } from "./problems";
+import { readServerInfo, versionProblem } from "./serverInfo";
+import type { ServerInfo } from "./serverInfo";
 import type { Problem, RetryClass } from "./problems";
 import type {
   CompanyId,
@@ -46,6 +49,8 @@ export interface RelayOptions {
    * 32 waiting, so the default stays well under that; the rest wait here, unsent.
    */
   maxInFlight?: number;
+  /** The most one channel message carries; a request over it is sent as several and counts for each. */
+  frameBytes?: number;
 }
 
 export interface ZeroheadClientOptions {
@@ -73,6 +78,8 @@ export interface ConnectionSnapshot {
   problem: Problem | null;
   /** When the next attempt starts (Unix ms), while one is scheduled. */
   retryAt: number | null;
+  /** What the computer said about its version in its first answer. */
+  server: ServerInfo | null;
 }
 
 interface PendingCall {
@@ -80,6 +87,8 @@ interface PendingCall {
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
   method: string;
+  /** How many channel messages the request takes, which is what the computer counts. */
+  weight: number;
 }
 
 interface QueuedCall {
@@ -93,6 +102,9 @@ interface QueuedCall {
 const WS_OPEN = 1;
 /** Well under the 32 the computer allows (crates/server `connect`), and the relay's pacing. */
 const DEFAULT_MAX_IN_FLIGHT = 16;
+const DEFAULT_FRAME_BYTES = 1_048_551;
+/** A pass the computer would not take is tried again this many times, quickly, before the app stops. */
+const MAX_PASS_RETRIES = 2;
 
 /** Reconnect waits by retry class: first wait, last wait. */
 const BACKOFF: Record<Exclude<RetryClass, "never">, [number, number]> = {
@@ -100,40 +112,6 @@ const BACKOFF: Record<Exclude<RetryClass, "never">, [number, number]> = {
   slow: [5_000, 60_000],
   limit: [15_000, 120_000],
 };
-
-const MUTATING_METHODS = new Set<string>([
-  "companies.create",
-  "companies.update",
-  "projects.create",
-  "projects.update",
-  "agents.create",
-  "agents.update",
-  "agents.run_now",
-  "tasks.create",
-  "tasks.update",
-  "tasks.comment",
-  "runs.cancel",
-  "devices.revoke",
-  "memory.write",
-  "memory.delete",
-  "memory.undo",
-  "memory.approve",
-  "memory.reject",
-  "budgets.set",
-  "budgets.delete",
-  "budgets.acknowledge_fault",
-  "usage.clear",
-  "approvals.decide",
-  "push.subscribe",
-  "push.unsubscribe",
-  "push.test",
-  "connect.refuse",
-  "connect.allow",
-]);
-
-export function isMutatingMethod(method: string): boolean {
-  return MUTATING_METHODS.has(method);
-}
 
 function buildSocketLossError(method: string, reason: string): ApiError {
   if (isMutatingMethod(method)) {
@@ -174,6 +152,7 @@ export class ZeroheadClient {
   private readonly url: string;
   private readonly relay: RelayOptions | null;
   private readonly maxInFlight: number;
+  private readonly frameBytes: number;
   private readonly createSocket: WebSocketFactory;
   private readonly baseReconnectMs: number;
   private readonly maxReconnectMs: number;
@@ -199,7 +178,8 @@ export class ZeroheadClient {
    * Requests whose time ran out. The computer may still answer, so they keep their place in the
    * count of requests waiting there until it does or the socket ends.
    */
-  private orphans = new Set<string>();
+  private orphans = new Map<string, number>();
+  private passRetries = 0;
   /** Requests not sent yet: waiting for the connection, or for a free place under the cap. */
   private waitingForAuth: QueuedCall[] = [];
   private subscribedCompanies = new Set<CompanyId>();
@@ -220,6 +200,7 @@ export class ZeroheadClient {
     lastConnectedAt: null,
     problem: null,
     retryAt: null,
+    server: null,
   };
 
   constructor(options: ZeroheadClientOptions = {}) {
@@ -228,6 +209,7 @@ export class ZeroheadClient {
     this.maxInFlight = options.relay
       ? (options.relay.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT)
       : Number.POSITIVE_INFINITY;
+    this.frameBytes = options.relay?.frameBytes ?? DEFAULT_FRAME_BYTES;
     this.createSocket =
       options.createSocket ??
       ((wsUrl: string) => new WebSocket(wsUrl) as unknown as WebSocketLike);
@@ -307,6 +289,7 @@ export class ZeroheadClient {
   }
 
   private start(): void {
+    this.passRetries = 0;
     this.shouldReconnect = true;
     this.currentReconnectAttempt = 0;
     this.clearReconnectTimer();
@@ -352,6 +335,7 @@ export class ZeroheadClient {
   /** The owner asks to try again. It also lifts a stop (`blocked`). */
   reconnectNow(): void {
     if (!this.wantsConnection) return;
+    this.passRetries = 0;
     this.shouldReconnect = true;
     this.currentReconnectAttempt = 0;
     this.clearReconnectTimer();
@@ -481,12 +465,17 @@ export class ZeroheadClient {
       this.snapshot.state === "connected" &&
       this.socket?.readyState === WS_OPEN &&
       this.waitingForAuth.length === 0 &&
-      this.inFlight() < this.maxInFlight
+      this.fits(this.weigh(method, params))
     ) {
       return this.sendFrame(method, params) as Promise<MethodResult<M>>;
     }
 
-    return new Promise<MethodResult<M>>((resolve, reject) => {
+    return this.queueCall(method, params) as Promise<MethodResult<M>>;
+  }
+
+  /** Holds a request until the connection is up and there is room under the cap. Nothing is sent yet. */
+  private queueCall(method: string, params: unknown, front = false): Promise<unknown> {
+    return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         const index = this.waitingForAuth.findIndex((entry) => entry.timer === timer);
         if (index !== -1) {
@@ -500,19 +489,33 @@ export class ZeroheadClient {
         );
       }, this.requestTimeoutMs);
 
-      this.waitingForAuth.push({
-        method,
-        params,
-        resolve: resolve as (value: unknown) => void,
-        reject,
-        timer,
-      });
+      const call = { method, params, resolve, reject, timer };
+      if (front) this.waitingForAuth.unshift(call);
+      else this.waitingForAuth.push(call);
     });
   }
 
-  /** Requests the computer may still be working on, or has not answered. */
+  /** How many channel messages a request takes: the computer counts those, not requests. */
+  private weigh(method: string, params: unknown): number {
+    if (!this.relay) return 1;
+    const text = JSON.stringify({ id: String(this.nextId + 1), method, params });
+    // UTF-8 takes at most 3 bytes for a UTF-16 unit, so a short text cannot be over one frame.
+    if (text.length * 3 <= this.frameBytes) return 1;
+    return Math.max(1, Math.ceil(new TextEncoder().encode(text).length / this.frameBytes));
+  }
+
+  /** Requests the computer may still be working on, or has not answered, in channel messages. */
   private inFlight(): number {
-    return this.pending.size + this.orphans.size;
+    let total = 0;
+    for (const call of this.pending.values()) total += call.weight;
+    for (const weight of this.orphans.values()) total += weight;
+    return total;
+  }
+
+  /** Room for one more request of this weight. A request heavier than the cap goes alone, never starved. */
+  private fits(weight: number): boolean {
+    const used = this.inFlight();
+    return used === 0 || used + weight <= this.maxInFlight;
   }
 
   /** Sends what waited, in order, while the connection is up and there is room under the cap. */
@@ -523,7 +526,7 @@ export class ZeroheadClient {
       this.snapshot.state === "connected" &&
       ws &&
       ws.readyState === WS_OPEN &&
-      this.inFlight() < this.maxInFlight
+      this.fits(this.weigh(this.waitingForAuth[0]!.method, this.waitingForAuth[0]!.params))
     ) {
       const item = this.waitingForAuth.shift()!;
       clearTimeout(item.timer);
@@ -577,7 +580,11 @@ export class ZeroheadClient {
     this.sendFrame("auth.login", { token }, ws)
       .then((result) => {
         if (this.socket !== ws) return;
-        this.becomeConnected(ws, (result as MethodResult<"auth.login">).device);
+        this.becomeConnected(
+          ws,
+          (result as MethodResult<"auth.login">).device,
+          readServerInfo(result),
+        );
       })
       .catch((error: unknown) => {
         if (this.socket !== ws) return;
@@ -599,18 +606,23 @@ export class ZeroheadClient {
    */
   private verifySession(ws: WebSocketLike, relay: RelayOptions): void {
     Promise.all([this.sendFrame("connect.status", undefined, ws), this.sendFrame("devices.list", undefined, ws)])
-      .then(([, listed]) => {
+      .then(([status, listed]) => {
         if (this.socket !== ws) return;
+        // The computer's first answer says which version it is. Too old for this app, or this app
+        // too old for it: stop and say which side to update, rather than failing screen by screen.
+        const server = readServerInfo(status);
+        const mismatch = versionProblem(server);
+        if (mismatch) {
+          this.updateSnapshot({ server });
+          this.stop(problemOf(mismatch));
+          return;
+        }
         const devices = (listed as MethodResult<"devices.list">).devices;
         const found = devices.find((device) => device.connect_device_id === relay.deviceId);
-        this.becomeConnected(ws, found ? { ...found, name: relay.deviceName ?? found.name } : null);
+        this.becomeConnected(ws, found ? { ...found, name: relay.deviceName ?? found.name } : null, server);
       })
       .catch((error: unknown) => {
         if (this.socket !== ws) return;
-        if (error instanceof ApiError && error.code === "invalid" && /unknown method/i.test(error.message)) {
-          this.stop(problemOf("server_outdated"));
-          return;
-        }
         if (error instanceof ApiError && error.code === "unauthenticated") {
           this.stop(problemOf("refused"));
           return;
@@ -622,9 +634,10 @@ export class ZeroheadClient {
       });
   }
 
-  private becomeConnected(ws: WebSocketLike, device: Device | null): void {
+  private becomeConnected(ws: WebSocketLike, device: Device | null, server: ServerInfo): void {
     const wasReconnect = this.hasConnectedOnce;
     this.hasConnectedOnce = true;
+    this.passRetries = 0;
 
     this.updateSnapshot({
       state: "connected",
@@ -633,6 +646,7 @@ export class ZeroheadClient {
       lastConnectedAt: this.now(),
       problem: null,
       retryAt: null,
+      server,
     });
 
     // Only reset the reconnect backoff counter once the socket stays healthy
@@ -648,9 +662,10 @@ export class ZeroheadClient {
     }
 
     // Re-subscribe to all active companies first
-    const subscriptions = Array.from(this.subscribedCompanies);
+    // They go through the same queue as every request, at the front, so they obey the cap too.
+    const subscriptions = Array.from(this.subscribedCompanies).reverse();
     for (const companyId of subscriptions) {
-      void this.sendFrame("events.subscribe", { company_id: companyId }, ws).catch(() => {
+      void this.queueCall("events.subscribe", { company_id: companyId }, true).catch(() => {
         // Company may no longer exist
       });
     }
@@ -684,18 +699,19 @@ export class ZeroheadClient {
       params === undefined
         ? { id, method }
         : { id, method, params: params as JsonValue };
+    const weight = this.weigh(method, params);
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         // The computer may still answer, and may still be working on it.
-        if (this.socket === ws) this.orphans.add(id);
+        if (this.socket === ws) this.orphans.set(id, weight);
         if (isMutatingMethod(method)) this.notifyOutcomeUnknown();
         reject(buildTimeoutError(method));
         this.flushQueue();
       }, timeoutMs ?? this.requestTimeoutMs);
 
-      this.pending.set(id, { resolve, reject, timer, method });
+      this.pending.set(id, { resolve, reject, timer, method, weight });
       try {
         ws.send(JSON.stringify(frame));
       } catch (error) {
@@ -722,6 +738,21 @@ export class ZeroheadClient {
     } catch {
       return;
     }
+    // One envelope, or a batch: an array of envelopes handled in order, each as if it had arrived
+    // alone. The computer sends a batch when several answers or events wait for the same session.
+    // A handler that ends the connection ends the batch too.
+    if (Array.isArray(parsed)) {
+      const socket = this.socket;
+      for (const envelope of parsed) {
+        if (this.socket !== socket) return;
+        this.handleEnvelope(envelope);
+      }
+      return;
+    }
+    this.handleEnvelope(parsed);
+  }
+
+  private handleEnvelope(parsed: unknown): void {
     if (!parsed || typeof parsed !== "object") return;
 
     if ("event" in parsed && "seq" in parsed) {
@@ -805,7 +836,13 @@ export class ZeroheadClient {
 
   /** The relay socket closed, or never opened: say why, and retry only if that makes sense. */
   private handleRelayClose(code: number, reason: string): void {
-    const problem = classifyClose(code, reason);
+    let problem = classifyClose(code, reason);
+    if (problem.kind === "pass_rejected") {
+      // A pass the computer would not take: a fresh one, a short wait, at most twice. The reasons
+      // are mostly passing (a restart, a late handshake); a computer whose clock is off never accepts.
+      if (this.passRetries >= MAX_PASS_RETRIES) problem = problemOf("pass_not_accepted");
+      else this.passRetries += 1;
+    }
     if (problem.retry === "never") {
       this.clearStableTimer();
       this.rejectPendingOnLoss(problem.title);

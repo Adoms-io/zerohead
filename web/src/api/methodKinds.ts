@@ -1,0 +1,87 @@
+/**
+ * Every method of the client protocol is one of two kinds. A method that changes something is
+ * never sent again after a lost connection or a lost answer, and when its answer is lost the app
+ * says "may have been saved" and reloads what it shows. A method that only reads or sets up the
+ * connection can simply be asked again. `methodKinds.test.ts` fails for a method in the generated
+ * list that is in neither set, so a new method cannot be forgotten: someone has to decide.
+ */
+
+export const MUTATING_METHODS: ReadonlySet<string> = new Set([
+  "devices.revoke",
+  "companies.create",
+  "companies.update",
+  "projects.create",
+  "projects.update",
+  "agents.create",
+  "agents.update",
+  "agents.run_now",
+  "tasks.create",
+  "tasks.update",
+  "tasks.comment",
+  "runs.cancel",
+  "memory.write",
+  "memory.delete",
+  "memory.undo",
+  "memory.approve",
+  "memory.reject",
+  "budgets.set",
+  "budgets.delete",
+  "budgets.acknowledge_fault",
+  "usage.clear",
+  "approvals.decide",
+  "connectors.create",
+  "connectors.update",
+  "connectors.set_credential",
+  "connectors.delete",
+  // Talks to the connector's own service and records the call.
+  "connectors.test",
+  "connectors.set_tool_approval",
+  "connectors.grant",
+  "connectors.revoke",
+  "push.subscribe",
+  "push.unsubscribe",
+  "push.test",
+  "connect.refuse",
+  "connect.allow",
+]);
+
+export const READING_METHODS: ReadonlySet<string> = new Set([
+  "auth.login",
+  "events.subscribe",
+  "events.unsubscribe",
+  "devices.list",
+  "companies.list",
+  "companies.get",
+  "projects.list",
+  "agents.list",
+  "agents.get",
+  "tasks.list",
+  "tasks.get",
+  "tasks.comments",
+  "runs.list",
+  "runs.get",
+  "runs.log",
+  "activity.list",
+  "memory.list",
+  "memory.read",
+  "memory.search",
+  "memory.changes",
+  "memory.change_diff",
+  "memory.proposals",
+  "costs.summary",
+  "budgets.list",
+  "budgets.incidents",
+  "usage.windows",
+  "approvals.list",
+  "approvals.get",
+  "connectors.presets",
+  "connectors.list",
+  "connectors.grants",
+  "connectors.calls",
+  "push.public_key",
+  "connect.status",
+]);
+
+export function isMutatingMethod(method: string): boolean {
+  return MUTATING_METHODS.has(method);
+}

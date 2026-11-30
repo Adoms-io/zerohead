@@ -26,6 +26,7 @@ function loadServiceWorkerScript(options: { windows?: FakeClient[] } = {}) {
   const shown: Array<{ title: string; options: Record<string, unknown> }> = [];
   const opened: string[] = [];
   const self = {
+    location: { origin: "https://connect.test" },
     addEventListener: (type: string, fn: Listener) => listeners.set(type, fn),
     registration: {
       showNotification: vi.fn(async (title: string, opts: Record<string, unknown>) => {
@@ -40,7 +41,8 @@ function loadServiceWorkerScript(options: { windows?: FakeClient[] } = {}) {
       }),
     },
   };
-  runInNewContext(source, { self });
+  // A service worker has `URL` and `decodeURIComponent`; the bare context of this test does not.
+  runInNewContext(source, { self, URL, decodeURIComponent });
   return { listeners, shown, opened, self };
 }
 
@@ -200,6 +202,40 @@ describe("service worker tap handler (public/push-sw.js)", () => {
     await settled();
     expect(dead.postMessage).not.toHaveBeenCalled();
     expect(live.postMessage).toHaveBeenCalledWith({ type: "zerohead:navigate", url: "/budgets" });
+  });
+
+  it("never opens one of the service's own pages, however the path is written", async () => {
+    for (const bad of [
+      "/device",
+      "/device?user_code=ABCD1234",
+      "/device/",
+      "/health",
+      "/v1/me",
+      "/api/auth/get-session",
+      "/.well-known/jwks.json",
+      "/DEVICE",
+      "/%64evice",
+      "/%2e%2e/device",
+      "/tasks/../device",
+      "/tasks/%2e%2e/v1/computers",
+      "/%E0%A4%A",
+    ]) {
+      const sw = loadServiceWorkerScript({ windows: [] });
+      const { event, settled } = clickEvent({ navigate: bad });
+      sw.listeners.get("notificationclick")!(event);
+      await settled();
+      expect(sw.opened, bad).toEqual(["/"]);
+    }
+  });
+
+  it("still opens the app's own screens, query and all", async () => {
+    for (const good of ["/approvals", "/approvals/ap-1?x=1#y", "/memory/page/devices.md", "/tasks/t-1", "/devices-list", "/healthy"]) {
+      const sw = loadServiceWorkerScript({ windows: [] });
+      const { event, settled } = clickEvent({ navigate: good });
+      sw.listeners.get("notificationclick")!(event);
+      await settled();
+      expect(sw.opened, good).toEqual([good]);
+    }
   });
 
   it("a notification with no or a hostile destination goes to the app's start", async () => {

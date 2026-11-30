@@ -98,6 +98,11 @@ export default function ProblemScreen() {
               <Replace className="h-4 w-4" aria-hidden="true" />
               Register this device again
             </Button>
+          ) : problem?.kind === "app_outdated" ? (
+            <Button variant="primary" onClick={() => window.location.reload()}>
+              <RefreshCw className="h-4 w-4" aria-hidden="true" />
+              Reload this page
+            </Button>
           ) : problem?.kind === "computer_unlinked" ? null : (
             <Button variant="primary" onClick={reconnectNow} disabled={connecting}>
               <RefreshCw className="h-4 w-4" aria-hidden="true" />

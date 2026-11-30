@@ -166,6 +166,33 @@ describe("FramePacer", () => {
     expect(done).toEqual([1, 2, 3, 4, 5]);
   });
 
+  it("counts the handshake frame, which the library sends itself", async () => {
+    const channel = new FakeChannel();
+    const pacer = new FramePacer({ maxFrames: 3, windowMs: 1_000, now: () => now, sleep: (ms) => new Promise((r) => setTimeout(() => { now += ms; r(); }, ms)) });
+    new RelaySocket(async () => channel, pacer);
+    await vi.advanceTimersByTimeAsync(0);
+    const done: number[] = [];
+    for (let n = 1; n <= 4; n++) void pacer.take().then(() => done.push(n));
+    await vi.advanceTimersByTimeAsync(0);
+    // Room for three in the window: the handshake and two more.
+    expect(done).toEqual([1, 2]);
+  });
+
+  it("stays under 60 frames per 10 seconds, so that frames bunched up for up to 10 seconds still stay under the relay's 120", async () => {
+    const stamps: number[] = [0]; // the handshake
+    const pacer = new FramePacer({ now: () => now, sleep: (ms) => new Promise((r) => setTimeout(() => { now += ms; r(); }, ms)) });
+    pacer.record();
+    for (let n = 0; n < 700; n++) void pacer.take().then(() => stamps.push(now));
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(stamps).toHaveLength(701);
+    for (let i = 0; i < stamps.length; i++) {
+      const inTenSeconds = stamps.filter((t) => t >= stamps[i]! && t < stamps[i]! + 10_000).length;
+      expect(inTenSeconds).toBeLessThan(60);
+      // Two windows delayed into one: still under what the relay allows.
+      expect(stamps.filter((t) => t >= stamps[i]! && t < stamps[i]! + 20_000).length).toBeLessThan(120);
+    }
+  });
+
   it("never lets more than the limit go out in any window of the relay's 10 seconds", async () => {
     const stamps: number[] = [];
     const pacer = new FramePacer({ now: () => now, sleep: (ms) => new Promise((r) => setTimeout(() => { now += ms; r(); }, ms)) });
@@ -180,14 +207,12 @@ describe("FramePacer", () => {
 
   it("keeps a burst of frames from one big message from being sent in a rush", async () => {
     const channel = new FakeChannel();
-    const pacer = new FramePacer({ maxFrames: 2, windowMs: 1_000, now: () => now, sleep: (ms) => new Promise((r) => setTimeout(() => { now += ms; r(); }, ms)) });
+    const pacer = new FramePacer({ maxFrames: 3, windowMs: 1_000, now: () => now, sleep: (ms) => new Promise((r) => setTimeout(() => { now += ms; r(); }, ms)) });
     const socket = new RelaySocket(async () => channel, pacer);
     await vi.advanceTimersByTimeAsync(0);
     for (let n = 0; n < 5; n++) socket.send(`{"id":"${n}"}`);
     await vi.advanceTimersByTimeAsync(0);
-    expect(channel.sent).toHaveLength(2);
-    await vi.advanceTimersByTimeAsync(1_000);
-    expect(channel.sent).toHaveLength(4);
+    expect(channel.sent).toHaveLength(2); // the handshake took the third place
     await vi.advanceTimersByTimeAsync(1_000);
     expect(channel.sent).toHaveLength(5);
   });

@@ -36,7 +36,8 @@ export interface PushServer {
     endpoint: string;
     keys: { p256dh: string; auth: string };
   }): Promise<void>;
-  unsubscribe(endpoint?: string): Promise<void>;
+  /** `computerTold: false` when the subscription is gone at the service but the computer could not be told. */
+  unsubscribe(endpoint?: string): Promise<void | { computerTold: boolean }>;
   test(): Promise<void>;
 }
 
@@ -145,11 +146,12 @@ export async function enablePush(
 export async function disablePush(
   browser: PushBrowser,
   server: PushServer,
-): Promise<void> {
+): Promise<{ computerTold: boolean }> {
   const registration = await browser.registration();
   const subscription = await registration.pushManager.getSubscription();
-  await server.unsubscribe(subscription?.endpoint);
+  const result = await server.unsubscribe(subscription?.endpoint);
   if (subscription) await subscription.unsubscribe();
+  return { computerTold: !result || result.computerTold };
 }
 
 /**
