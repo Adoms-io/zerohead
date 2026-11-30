@@ -17,6 +17,9 @@ export default defineContentConfig({
     // The words of the home page. Edit content/home.yml; the page's layout is in app/pages/index.vue.
     // Every sentence must be true of the code today (PRODUCT.md, "Evidence on Hand"). The file holds
     // no comments, because saving it from Nuxt Studio's form rewrites it and would drop them.
+    // `private` holds the words used while NUXT_PUBLIC_REPO_URL is empty (the source is not public):
+    // they replace the description and status line, add a line above "Start it." commands, and add a
+    // notice to every docs page.
     home: defineCollection({
       type: 'data',
       source: 'home.yml',
@@ -39,6 +42,12 @@ export default defineContentConfig({
           code: z.string(),
           text: z.string(),
           link: z.object({ label: z.string(), to: z.string() })
+        }),
+        private: z.object({
+          description: z.string(),
+          status: z.object({ lead: z.string(), text: z.string() }),
+          start: z.string(),
+          docsNotice: z.string()
         })
       })
     })

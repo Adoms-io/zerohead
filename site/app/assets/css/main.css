@@ -46,6 +46,22 @@
   --gut: clamp(20px, 5vw, 56px);
 }
 
+/* Nuxt UI's corner utilities compute from --ui-radius (7 px x 1.5 = 10.5 px for rounded-md), with the
+   value written into each utility. Unlayered, these set them to the corner tokens instead. */
+.rounded-xs,
+.rounded-sm,
+.rounded-md {
+  border-radius: var(--rounded-control);
+}
+.rounded-lg {
+  border-radius: var(--rounded-card);
+}
+.rounded-xl,
+.rounded-2xl,
+.rounded-3xl {
+  border-radius: var(--rounded-input);
+}
+
 /* ---------- Base ---------- */
 html {
   background: var(--page);
@@ -412,14 +428,19 @@ svg.i {
 .tree {
   font-size: 14px;
 }
-.tree h3 {
+.tree .group {
   margin: 20px 0 6px;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--text-muted);
 }
-.tree h3:first-child {
+.tree .group:first-child {
   margin-top: 0;
+}
+.tree ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 .tree a {
   display: block;

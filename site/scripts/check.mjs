@@ -12,9 +12,15 @@
 // - tabs through the home page and a docs page: every link and button is reached, with a ring;
 // - checks the running line stands still under reduced motion, an unknown address answers 404,
 //   /docs opens the Quickstart, and nothing scrolls sideways at 360 px;
+// - checks every corner on screen is a corner token;
+// - checks the words follow NUXT_PUBLIC_REPO_URL, read from the build: empty, the source is "not
+//   public yet" (no "Free and open source", no GitHub link, a notice on every docs page); set, the
+//   reverse, with the clone command on the Quickstart and Build from source;
+// - on the phone, Escape and a search opened from the menu return focus to the menu button;
 // - with a folder given, saves screenshots of the home page (full) and the Quickstart at
-//   1440x900 and 360x780.
-import { mkdir, readFile } from 'node:fs/promises'
+//   1440x900 and 360x780, and of the top of both, dark, ending -private or -public.
+import { mkdir, readFile, readdir } from 'node:fs/promises'
+import { join } from 'node:path'
 import { chromium } from 'playwright'
 import { serve } from './serve.mjs'
 
@@ -29,6 +35,45 @@ const browser = await chromium.launch()
 const failures = []
 const fail = msg => failures.push(msg)
 const QUICKSTART = '/docs/get-started/quickstart'
+
+// Which build this is: the public repository address as the pages carry it.
+const indexHtml = await readFile('.output/public/index.html', 'utf8')
+const repoUrl = (indexHtml.match(/repoUrl:"([^"]*)"/) ?? [, ''])[1]
+const caseName = repoUrl ? 'public' : 'private'
+{
+  const pages = []
+  const walk = async (dir) => {
+    for (const e of await readdir(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name)
+      if (e.isDirectory()) await walk(p)
+      else if (e.name.endsWith('.html') && e.name !== '200.html') pages.push(p)
+    }
+  }
+  await walk('.output/public')
+  const NOTICE = 'The source is not public yet. These pages describe'
+  for (const p of pages) {
+    const html = await readFile(p, 'utf8')
+    const name = p.replace('.output/public/', '')
+    const docs = name.startsWith('docs/')
+    if (!repoUrl) {
+      if (html.includes('Free and open source')) fail(`private: ${name} says "Free and open source"`)
+      if (/href="https:\/\/github\.com/.test(html)) fail(`private: ${name} links to GitHub`)
+      if (docs && !html.includes(NOTICE)) fail(`private: ${name} has no notice`)
+      if (html.includes('git clone')) fail(`private: ${name} shows a clone command`)
+    } else {
+      if (html.includes('not public yet')) fail(`public: ${name} says the source is not public`)
+      if (docs && !html.includes(`href="${repoUrl}"`)) fail(`public: ${name} has no GitHub link`)
+    }
+  }
+  if (!repoUrl && !indexHtml.includes('The source is not public yet. It will be published under MIT.')) fail('private: the home page has no "not public yet" status')
+  if (!repoUrl && !indexHtml.includes('Once the source is published, this is all it takes:')) fail('private: "Start it." has no line above the commands')
+  if (repoUrl && !indexHtml.includes('Free and open source under MIT.')) fail('public: the home page has no "Free and open source" status')
+  if (repoUrl) {
+    for (const page of ['docs/get-started/quickstart.html', 'docs/get-started/build-from-source.html']) {
+      if (!(await readFile(`.output/public/${page}`, 'utf8')).includes(`git clone ${repoUrl.replace(/\/$/, '')}.git`)) fail(`public: ${page} has no clone command with the address`)
+    }
+  }
+}
 
 async function open(scheme, viewport = { width: 1440, height: 900 }, extra = {}) {
   const context = await browser.newContext({ colorScheme: scheme, viewport, ...extra })
@@ -66,6 +111,8 @@ async function colours(page, where) {
       if (v && /^(#|rgb)/.test(v)) tokens.add(norm(v))
     }
     const allowed = new Set([...tokens, 'rgba(0, 0, 0, 0)'])
+    const radii = new Set(['0px', '50%'])
+    for (const name of tokenNames.filter(n => n.startsWith('--rounded-'))) radii.add(root.getPropertyValue(name).trim())
     const out = new Set()
     for (const el of document.querySelectorAll('body *')) {
       if (el === probe) continue
@@ -80,6 +127,10 @@ async function colours(page, where) {
       }
       if ([...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim())) check('color', cs.color)
       check('background-color', cs.backgroundColor)
+      for (const corner of ['TopLeft', 'TopRight', 'BottomRight', 'BottomLeft']) {
+        const r = cs[`border${corner}Radius`]
+        if (!radii.has(r)) out.add(`corner ${r} on <${el.tagName.toLowerCase()} class="${el.getAttribute('class') ?? ''}">`)
+      }
       for (const side of ['Top', 'Right', 'Bottom', 'Left']) {
         if (parseFloat(cs[`border${side}Width`]) > 0 && cs[`border${side}Style`] !== 'none') check('border-color', cs[`border${side}Color`])
       }
@@ -157,6 +208,7 @@ for (const scheme of ['dark', 'light']) {
     await fonts(page, `${scheme} home`)
     await colours(page, `${scheme} home`)
     if (shots) await page.screenshot({ path: `${shots}/home-1440-${scheme}.png`, fullPage: true })
+    if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/home-top-1440-${caseName}.png` })
     await keyboard(page, `${scheme} home`)
 
     // Follow "Get started" (client-side navigation).
@@ -167,10 +219,11 @@ for (const scheme of ['dark', 'light']) {
     await fonts(page, `${scheme} quickstart`)
     await colours(page, `${scheme} quickstart`)
     if (shots) await page.screenshot({ path: `${shots}/quickstart-1440-${scheme}.png`, fullPage: true })
+    if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/quickstart-top-1440-${caseName}.png` })
     await keyboard(page, `${scheme} quickstart`)
 
     // Copy button.
-    await page.locator('.code-block .copy').first().click()
+    await page.locator('.code-block', { hasText: 'cargo run' }).first().locator('.copy').click()
     const copied = await page.evaluate(() => navigator.clipboard.readText())
     if (!copied.includes('cargo run -p zerohead -- serve')) fail(`${scheme}: the copy button copied ${JSON.stringify(copied)}`)
 
@@ -213,9 +266,27 @@ for (const scheme of ['dark', 'light']) {
     await page.goto(url + '/', { waitUntil: 'networkidle' })
     await noSideScroll(page, `${scheme} 360 home`)
     if (shots) await page.screenshot({ path: `${shots}/home-360-${scheme}.png`, fullPage: true })
+    if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/home-top-360-${caseName}.png` })
     await page.goto(url + QUICKSTART, { waitUntil: 'networkidle' })
     await noSideScroll(page, `${scheme} 360 quickstart`)
     if (shots) await page.screenshot({ path: `${shots}/quickstart-360-${scheme}.png`, fullPage: true })
+    if (shots && scheme === 'dark') await page.screenshot({ path: `${shots}/quickstart-top-360-${caseName}.png` })
+
+    // Focus returns to the menu button: after Escape, and after a search opened from the menu.
+    const menuButton = page.locator('.menu-btn')
+    const focusedIsMenu = () => page.evaluate(() => document.activeElement?.classList.contains('menu-btn'))
+    await menuButton.click()
+    await page.locator('#site-menu a').first().focus()
+    await page.keyboard.press('Escape')
+    await page.locator('#site-menu').waitFor({ state: 'hidden' })
+    if (!(await focusedIsMenu())) fail(`${scheme} 360: Escape on the menu did not return focus to the menu button`)
+    await menuButton.click()
+    await page.locator('#site-menu').getByRole('button', { name: 'Search the docs' }).click()
+    await page.getByPlaceholder('Search the docs').waitFor()
+    await page.keyboard.press('Escape')
+    await page.getByPlaceholder('Search the docs').waitFor({ state: 'hidden' })
+    await page.waitForTimeout(300)
+    if (!(await focusedIsMenu())) fail(`${scheme} 360: closing search opened from the menu did not return focus to the menu button`)
     await page.getByRole('button', { name: 'Menu' }).click()
     await page.locator('#site-menu .tree a', { hasText: 'Pair a browser' }).click()
     await page.waitForURL(url + '/docs/get-started/pair-a-browser')
@@ -248,4 +319,4 @@ if (failures.length) {
   console.error(`\n${new Set(failures).size} failure(s).`)
   process.exit(1)
 }
-console.log('Browser checks passed: no other address, no console errors, tokens only, keyboard, search, 404, phone.')
+console.log(`Browser checks passed (${caseName} build): no other address, no console errors, tokens only, keyboard, search, 404, phone, wording.`)

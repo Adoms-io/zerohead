@@ -31,7 +31,8 @@ const favicon = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
 `
 await writeFile(`${pub}favicon.svg`, favicon)
 
-// The social image, 1200 x 630, dark. The fonts are inlined only in this throwaway page.
+// The social image, 1200 x 630, dark: the name and the headline. It says nothing about the source,
+// which is not public yet. The fonts are inlined only in this throwaway page.
 const font = async name => `data:font/woff2;base64,${(await readFile(`${design}fonts/${name}`)).toString('base64')}`
 const html = `<!doctype html><html><head><style>
 @font-face{font-family:Newsreader;src:url("${await font('newsreader-latin-wght-normal.woff2')}");font-weight:200 800}
@@ -41,11 +42,9 @@ body{width:1200px;height:630px;box-sizing:border-box;padding:84px 96px;backgroun
   font-family:Figtree;display:flex;flex-direction:column;justify-content:space-between;border-left:1px solid ${token(dark, 'line')}}
 .brand{display:flex;align-items:center;gap:16px;font-family:Newsreader;font-size:40px;font-weight:500;letter-spacing:-.01em}
 h1{margin:0;font-family:Newsreader;font-weight:400;font-size:76px;line-height:1.04;letter-spacing:-.022em;max-width:15em}
-p{margin:0;font-size:26px;color:${token(dark, 'text-muted')}}
 </style></head><body>
 <div class="brand"><svg width="44" height="44" viewBox="0 0 24 24">${mark(token(dark, 'text'), token(dark, 'water'))}</svg>zerohead</div>
 <h1>Run a company of AI agents on your own computer.</h1>
-<p>Free and open source under MIT. Early: you build it from source.</p>
 </body></html>`
 
 const browser = await chromium.launch()

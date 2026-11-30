@@ -32,10 +32,10 @@ Escape, an unknown address that does not answer 404, and sideways scrolling at 3
 | `content/docs/` | The docs. Each folder is a group in the tree (its title in `.navigation.yml`); the number before a file name sets the order and is not part of the address |
 | `content.config.ts` | The two collections (`docs`, `home`) and the home page's fields |
 | `app/pages/index.vue`, `app/pages/docs/[...slug].vue` | The home page and a docs page |
-| `app/components/` | The top bar, the docs tree, the mark; `content/` holds the code block (with its copy button) and `::note` |
+| `app/components/` | The top bar, the docs tree, the mark; `content/` holds the code block (with its copy button), `::note`, and `::clone-command` (the `git clone` lines, shown only with `NUXT_PUBLIC_REPO_URL`) |
 | `app/assets/css/main.css` | All styles. It imports the design package and maps its tokens onto Nuxt UI's theme variables |
 | `server/routes/` | `search.json` (the search data), `sitemap.xml`, `robots.txt`, all written as files at build time |
-| `public/` | `home-needs.png` (the designed Home), `favicon.svg`, `og.png`, `_redirects` (`/docs` to the Quickstart) |
+| `public/` | `home-needs.png` (the designed Home), `favicon.svg`, `og.png`, `_redirects` (`/docs` to the Quickstart), `.assetsignore` (keeps Nuxt's `200.html` fallback from being served) |
 | `scripts/` | `links.mjs`, `check.mjs`, `serve.mjs` (the static server the checks use), `assets.mjs` |
 | `wrangler.jsonc` | The Cloudflare Workers static-assets deployment of `.output/public` |
 
@@ -46,7 +46,7 @@ Both are read when the site is built (`pnpm generate`), from the environment.
 | Variable | Default | What it does |
 |---|---|---|
 | `NUXT_PUBLIC_SITE_URL` | `https://zerohead.app` | The site's own address, used in canonical links, the sitemap, `robots.txt` and the social tags |
-| `NUXT_PUBLIC_REPO_URL` | empty | The GitHub repository, as `https://github.com/<owner>/<repo>`. Empty: no GitHub links and no "Edit this page". Set: both appear, and "Edit this page" opens the page's file on the `main` branch in GitHub's editor |
+| `NUXT_PUBLIC_REPO_URL` | empty | The GitHub repository, as `https://github.com/<owner>/<repo>`. Set it only when that repository is public. Empty: the site says the source is not public yet (the `private` words in `content/home.yml`: description, status line, a line above "Start it.", a notice on every docs page), with no GitHub links and no "Edit this page". Set: "Free and open source under MIT", the GitHub links, "Edit this page" (the page's file on `main` in GitHub's editor), and `git clone` lines on the Quickstart and Build from source pages (`::clone-command`) |
 
 ## Editing the content
 
@@ -94,6 +94,15 @@ If Studio cannot run there, the fallback in `plan/07` §5 is Decap CMS.
 
 ## Deploying
 
-The site is deployed to Cloudflare Workers as static assets (`wrangler.jsonc`: no account id and
-no domain in it; the owner sets those up in Cloudflare). An agent may deploy the website only when
-the owner asks, with the access the owner has set up, and never runs `wrangler login`.
+The site is deployed to Cloudflare Workers as static assets (`wrangler.jsonc`), with
+`pnpm --dir site generate` and then `wrangler deploy` from `site/`.
+
+- The Connect service is never deployed from an agent session.
+- An agent may deploy the website (`site/` only) when the owner asks for that deploy. A later deploy
+  needs a new ask, unless the owner has said to keep the site in step with `main`.
+- The agent uses the access the owner has set up and never runs `wrangler login`.
+- Build with `NUXT_PUBLIC_REPO_URL` set only when that repository is public. While it is empty the
+  site says the source is not public yet.
+- `wrangler.jsonc` may name the site's own domain once the owner has named it. It never holds an
+  account id or a secret.
+- The agent changes nothing else in the owner's Cloudflare account.

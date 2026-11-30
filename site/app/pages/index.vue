@@ -4,11 +4,16 @@ if (!home.value) throw createError({ statusCode: 500, statusMessage: 'content/ho
 
 const lines = computed(() => home.value!.start.code.split('\n'))
 
+// While the repository address is empty the source is not public, and the words say so.
+const { repoUrl } = useRuntimeConfig().public
+const description = computed(() => (repoUrl ? home.value!.description : home.value!.private.description))
+const status = computed(() => (repoUrl ? home.value!.status : home.value!.private.status))
+
 useSeoMeta({
   title: () => home.value!.title,
   ogTitle: () => home.value!.title,
-  description: () => home.value!.description,
-  ogDescription: () => home.value!.description
+  description: () => description.value,
+  ogDescription: () => description.value
 })
 </script>
 
@@ -23,7 +28,7 @@ useSeoMeta({
           <NuxtLink class="btn main" :to="home.primary.to">{{ home.primary.label }}<UIcon name="i-lucide-arrow-right" class="i" /></NuxtLink>
           <NuxtLink class="btn" :to="home.secondary.to">{{ home.secondary.label }}</NuxtLink>
         </div>
-        <p class="status"><b>{{ home.status.lead }}</b> {{ home.status.text }}</p>
+        <p class="status"><b>{{ status.lead }}</b> {{ status.text }}</p>
       </section>
 
       <figure class="shot">
@@ -47,6 +52,7 @@ useSeoMeta({
 
       <section class="band">
         <h2>{{ home.start.title }}</h2>
+        <p v-if="!repoUrl" class="intro">{{ home.private.start }}</p>
         <pre class="code"><template v-for="(line, i) in lines" :key="i"><span v-if="line.startsWith('#')" class="dim">{{ line }}</span><template v-else>{{ line }}</template>{{ i < lines.length - 1 ? '\n' : '' }}</template></pre>
         <p class="more">{{ home.start.text }} <NuxtLink :to="home.start.link.to">{{ home.start.link.label }}</NuxtLink></p>
       </section>

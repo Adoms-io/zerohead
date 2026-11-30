@@ -1,6 +1,7 @@
 // The public website as a Cloudflare Workers static-assets deployment: no Worker code, only the
-// files `pnpm generate` writes. No account id and no domain here: the owner sets those up in
-// Cloudflare. Local preview: `pnpm preview` (wrangler dev). Never `wrangler login` from an agent session.
+// files `pnpm generate` writes. It may name the site's own domain once the owner has named it, and
+// never holds an account id or a secret (AGENTS.md, "Deploying"). Local preview: `pnpm preview`
+// (wrangler dev). Never `wrangler login` from an agent session.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "zerohead-site",

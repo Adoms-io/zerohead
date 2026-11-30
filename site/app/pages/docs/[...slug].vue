@@ -8,6 +8,10 @@ const groups = inject<Ref<ContentNavigationItem[]>>('docs-groups', ref([]))
 const { data: page } = await useAsyncData(`docs:${route.path}`, () => queryCollection('docs').path(route.path).first())
 if (!page.value) throw createError({ statusCode: 404, statusMessage: 'Page not found', fatal: true })
 
+// While the source is not public, every docs page says so at the top (words in content/home.yml).
+const { data: home } = await useAsyncData('home', () => queryCollection('home').first())
+const notice = computed(() => (repoUrl ? '' : home.value?.private.docsNotice ?? ''))
+
 const { data: surround } = await useAsyncData(`docs-surround:${route.path}`, () =>
   queryCollectionItemSurroundings('docs', route.path, { fields: ['title'] })
 )
@@ -50,6 +54,7 @@ onBeforeUnmount(() => observer?.disconnect())
       <p v-if="group" class="crumb">{{ group.title }}</p>
       <h1>{{ page.title }}</h1>
       <p v-if="page.description" class="lede">{{ page.description }}</p>
+      <div v-if="notice" class="prose"><div class="note source-note">{{ notice }}</div></div>
       <ContentRenderer :value="page" class="prose" />
 
       <nav class="pager" aria-label="Pages">

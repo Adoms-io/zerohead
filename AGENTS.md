@@ -80,7 +80,8 @@ and everything not yet verified live (`plan/06-build-log.md`).
 | `crates/runner/ADAPTER-NOTES.md` | Real CLI flags, documented formats, and adapter command lines (`claude_code`, `codex`, `opencode`, `pi`, `http`, `process`) |
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
-| `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux; the web app's checks and both of its builds; the design package's check; the website's typecheck, static build and link check; the Connect service's checks. Changes that only touch Markdown files don't run it, except `DESIGN.md` and anything under `site/` (the docs are Markdown) |
+| `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux; the web app's checks and both of its builds; the design package's check; the Connect service's checks. Changes that only touch Markdown files don't run it, except `DESIGN.md` |
+| `.github/workflows/site.yml` | CI for the website: install, typecheck, static build and link check. Runs for changes under `site/` (Markdown included), `design/` and the file itself |
 | `scripts/` | Developer scripts. `cross-lint.sh` lints the workspace for macOS and Windows from Linux |
 
 ## Stack
@@ -161,8 +162,11 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 - Connect tests in Rust use `zerohead_link::testing` (feature `test-support`): a stand-in service on
   loopback that issues real access passes. Nothing contacts a real service.
 - **Deploying:** the Connect service is never deployed from an agent session. The **website** (`site/`
-  only) may be deployed by an agent when the owner asks, with the access the owner has set up. Never run
-  `wrangler login`.
+  only) may be deployed by an agent when the owner asks for that deploy; a later deploy needs a new ask,
+  unless the owner has said to keep the site in step with `main`. The agent uses the access the owner has
+  set up and never runs `wrangler login`. Deploy with `NUXT_PUBLIC_REPO_URL` set only when that repository
+  is public. `site/wrangler.jsonc` may name the site's own domain once the owner has named it; it never
+  holds an account id or a secret. The agent changes nothing else in the owner's Cloudflare account.
 - Colours in `site/` come only from the tokens, as in `web/`; `pnpm --dir site check` fails on any other
   colour on screen. Words on the site say only what the code backs (`PRODUCT.md`, "Evidence on Hand").
 - Tests use `zerohead-fake-agent` (`crates/fake-agent`), found through

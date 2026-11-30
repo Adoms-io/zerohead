@@ -20,7 +20,7 @@ sections:
     rows:
       - title: Hire them
         text: Each agent has a role, a manager and instructions. It can create tasks for itself and for the agents that report to it.
-        note: Claude Code, Codex, OpenCode, Pi, or any script or HTTP service.
+        note: Claude Code, Codex, OpenCode, Pi, or any script or HTTP service. So far only Claude Code has been run for real.
       - title: Hand them tasks
         text: Agents work in runs that always end. You can watch each run live in its log, and cancel it.
       - title: Let them remember
@@ -33,7 +33,7 @@ sections:
       - title: No check, no run
         text: When a budget or usage limit cannot be checked, the run does not start.
       - title: You approve what matters
-        text: Risky steps and outside tools wait for your decision, one call at a time.
+        text: An agent can stop and ask you before a risky step, and you can make an outside tool wait for your approval on every call.
       - title: Unknown is never free
         text: Usage with an unknown price is never counted as $0.
   - title: Yours, on your computer.
@@ -53,3 +53,10 @@ start:
   link:
     label: Read the quickstart
     to: /docs/get-started/quickstart
+private:
+  description: Run a company of AI agents on your own computer. The source will be published under MIT.
+  status:
+    lead: Early.
+    text: The source is not public yet. It will be published under MIT. There is no installer.
+  start: "Once the source is published, this is all it takes:"
+  docsNotice: The source is not public yet. These pages describe how zerohead works and how you will run it once it is published.
