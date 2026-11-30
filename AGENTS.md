@@ -51,7 +51,8 @@ listed in `plan/06-build-log.md`.
 
 | Path | Contents |
 |---|---|
-| `README.md` | Architecture blueprint of the reference system and index of the docs |
+| `README.md` | What zerohead is, how to run it, what is and isn't verified, and where things are. It describes zerohead only and does not name the reference system |
+| `docs/README.md` | Architecture blueprint of the reference system and index of the specs in `docs/` |
 | `docs/01`–`docs/11` | Feature-by-feature specs (architecture, data model, orchestration, runner, sandboxes, MCP, skills, security, API) |
 | `plan/01-clean-room-build-roadmap.md` | 6-phase build roadmap with milestones and exit criteria; `plan/02` §4, `plan/03` and `plan/04` win where they conflict |
 | `plan/02-twist-and-differentiation-guide.md` | What to simplify or skip, where zerohead can differ, and zerohead's worksheet answers (§4) |
