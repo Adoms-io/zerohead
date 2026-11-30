@@ -60,19 +60,25 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Records a session the link accepted for a Connect device and returns its entry in the
-    /// device list, creating it on first use. `None` when the owner refused the device: the
-    /// check and the entry are one transaction, so a refusal can't slip in between.
-    pub fn connect_session_opened(&self, connect_device_id: &str) -> Result<Option<Device>> {
+    /// Records a session the link accepted for a Connect device, under the link to
+    /// `computer_id`, and returns its entry in the device list, creating it on first use. `None`
+    /// when the owner refused the device: the check and the entry are one transaction, so a
+    /// refusal can't slip in between.
+    pub fn connect_session_opened(
+        &self,
+        connect_device_id: &str,
+        computer_id: &str,
+    ) -> Result<Option<Device>> {
         let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute(
-            "INSERT INTO connect_devices (connect_device_id, name, first_seen_at, last_seen_at, updated_at)
-             VALUES (?1, ?2, ?3, ?3, ?3)
+            "INSERT INTO connect_devices (connect_device_id, name, first_seen_at, last_seen_at, updated_at, computer_id)
+             VALUES (?1, ?2, ?3, ?3, ?3, ?4)
              ON CONFLICT (connect_device_id) DO UPDATE SET
-                 last_seen_at = excluded.last_seen_at, updated_at = excluded.updated_at",
-            params![connect_device_id, UNNAMED_CONNECT_DEVICE, now],
+                 last_seen_at = excluded.last_seen_at, updated_at = excluded.updated_at,
+                 computer_id = excluded.computer_id",
+            params![connect_device_id, UNNAMED_CONNECT_DEVICE, now, computer_id],
         )?;
         let (name, refused): (String, Option<i64>) = tx.query_row(
             "SELECT name, refused_at FROM connect_devices WHERE connect_device_id = ?1",
@@ -227,15 +233,22 @@ impl Store {
         Ok(removed.into_iter().map(DeviceId::from).collect())
     }
 
-    /// Every Connect device this computer knows, oldest first.
-    pub fn list_connect_devices(&self) -> Result<Vec<StoredConnectDevice>> {
+    /// The Connect devices worth showing, oldest first: those that connected under the link to
+    /// `computer_id` (none when nothing is linked), and every refused one whatever link it came
+    /// from, so the owner can still allow it. A device of an earlier link that was never refused
+    /// is left out: it can't connect, and its name belongs to that link's account.
+    pub fn list_connect_devices(
+        &self,
+        computer_id: Option<&str>,
+    ) -> Result<Vec<StoredConnectDevice>> {
         let conn = self.conn();
         let mut statement = conn.prepare(
             "SELECT c.connect_device_id, d.id, c.name, c.refused_at, c.first_seen_at, c.last_seen_at
              FROM connect_devices c LEFT JOIN devices d ON d.connect_device_id = c.connect_device_id
+             WHERE c.refused_at IS NOT NULL OR (?1 IS NOT NULL AND c.computer_id = ?1)
              ORDER BY c.first_seen_at, c.connect_device_id",
         )?;
-        let rows = statement.query_map([], |row| {
+        let rows = statement.query_map([computer_id], |row| {
             Ok(StoredConnectDevice {
                 connect_device_id: row.get(0)?,
                 device_id: row.get::<_, Option<String>>(1)?.map(DeviceId::from),
@@ -262,11 +275,17 @@ mod tests {
     #[test]
     fn a_connect_device_joins_the_device_list_and_cannot_sign_in_with_a_token() {
         let (_dir, store) = store();
-        let device = store.connect_session_opened("phone-1").unwrap().unwrap();
+        let device = store
+            .connect_session_opened("phone-1", "computer-1")
+            .unwrap()
+            .unwrap();
         assert_eq!(device.connect_device_id.as_deref(), Some("phone-1"));
         assert_eq!(device.name, UNNAMED_CONNECT_DEVICE);
         assert!(device.last_seen_at.is_some());
-        let again = store.connect_session_opened("phone-1").unwrap().unwrap();
+        let again = store
+            .connect_session_opened("phone-1", "computer-1")
+            .unwrap()
+            .unwrap();
         assert_eq!(again.id, device.id, "one entry per device");
         assert_eq!(store.list_devices().unwrap().len(), 1);
         assert!(store.device_for_token("connect:phone-1").unwrap().is_none());
@@ -287,7 +306,10 @@ mod tests {
     #[test]
     fn a_refusal_removes_the_entry_survives_revoke_and_unlink_and_can_be_lifted() {
         let (_dir, store) = store();
-        let device = store.connect_session_opened("phone-1").unwrap().unwrap();
+        let device = store
+            .connect_session_opened("phone-1", "computer-1")
+            .unwrap()
+            .unwrap();
         store.pin_connect_device("phone-1", &[4, 1, 2]).unwrap();
         store.pin_connect_device("phone-1", &[4, 9, 9]).unwrap();
         assert_eq!(
@@ -301,16 +323,26 @@ mod tests {
             Some(device.id.clone())
         );
         assert!(!store.device_exists(&device.id).unwrap());
-        assert!(store.connect_session_opened("phone-1").unwrap().is_none());
+        assert!(
+            store
+                .connect_session_opened("phone-1", "computer-1")
+                .unwrap()
+                .is_none()
+        );
         assert!(store.connect_refused().unwrap().contains("phone-1"));
         assert_eq!(store.remove_connect_devices_from_list().unwrap(), vec![]);
         assert!(store.connect_refused().unwrap().contains("phone-1"));
 
         assert!(store.allow_connect_device("phone-1").unwrap());
-        assert!(store.connect_session_opened("phone-1").unwrap().is_some());
+        assert!(
+            store
+                .connect_session_opened("phone-1", "computer-1")
+                .unwrap()
+                .is_some()
+        );
         assert!(!store.allow_connect_device("never-seen").unwrap());
         assert_eq!(store.refuse_connect_device("never-seen").unwrap(), None);
-        let listed = store.list_connect_devices().unwrap();
+        let listed = store.list_connect_devices(Some("computer-1")).unwrap();
         assert_eq!(listed.len(), 2);
         assert!(
             listed
@@ -323,7 +355,10 @@ mod tests {
     #[test]
     fn revoking_a_connect_entry_refuses_it_and_unlinking_empties_the_list() {
         let (_dir, store) = store();
-        let device = store.connect_session_opened("phone-1").unwrap().unwrap();
+        let device = store
+            .connect_session_opened("phone-1", "computer-1")
+            .unwrap()
+            .unwrap();
         let (paired, _) = store.add_device("Laptop").unwrap();
         assert_eq!(store.refuse_connect_device_of(&paired.id).unwrap(), None);
         assert_eq!(
@@ -340,5 +375,34 @@ mod tests {
             vec![device.id]
         );
         assert_eq!(store.list_devices().unwrap(), vec![paired]);
+    }
+
+    #[test]
+    fn the_list_holds_the_current_links_devices_and_every_refused_one() {
+        let (_dir, store) = store();
+        store
+            .connect_session_opened("old-phone", "computer-1")
+            .unwrap();
+        store
+            .connect_session_opened("old-tablet", "computer-1")
+            .unwrap();
+        store.refuse_connect_device("old-tablet").unwrap();
+        store
+            .connect_session_opened("new-phone", "computer-2")
+            .unwrap();
+        // Sorted here: devices seen in the same millisecond list in name order.
+        let ids = |computer: Option<&str>| -> Vec<String> {
+            let mut ids: Vec<String> = store
+                .list_connect_devices(computer)
+                .unwrap()
+                .into_iter()
+                .map(|device| device.connect_device_id)
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(Some("computer-2")), vec!["new-phone", "old-tablet"]);
+        assert_eq!(ids(Some("computer-1")), vec!["old-phone", "old-tablet"]);
+        assert_eq!(ids(None), vec!["old-tablet"], "unlinked: only the refused");
     }
 }

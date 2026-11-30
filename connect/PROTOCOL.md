@@ -523,7 +523,8 @@ Every binary WebSocket message uses a **5-byte big-endian header**:
 | `4009` | `rate_limited` | WebSocket message rate limit exceeded |
 | `4010` | `conn_id_exhausted` | No unused `conn_id` available to allocate for a new device connection |
 | `4400` | `decryption_failed` | E2EE handshake/decryption or sequence-number verification failed |
-| `4401` | `unauthorized` | Computer rejected the access pass, device key binding, or device identity; the owner refused the device on the computer; or the handshake did not arrive within 10 seconds (§7.3) |
+| `4401` | `device_refused` | The owner refused this device on the computer, or revoked it there (§7.3, "Before Message 0"). Decided from the device's ID alone, so it tells nobody anything new. Also the reason when an open session is ended because the device was just refused or revoked. Do not retry until the owner allows the device again |
+| `4401` | `unauthorized` | Every other refusal: the computer rejected the access pass (expired, not yet valid, issued before the computer started, used before), the device key binding or the device identity, or the handshake did not arrive within 10 seconds (§7.3). A fresh pass may succeed |
 
 ---
 
@@ -626,7 +627,7 @@ The very first binary message sent by the device on a new relay connection **MUS
 
 #### Before Message 0 (computer-local rules)
 
-- **Local refusal.** The owner can refuse a device on the computer itself. When the relay's `OPEN` names a refused `device_id`, the computer sends `CLOSE(conn_id, 4401, "unauthorized")` at once and reads nothing that arrives for that `conn_id`. Only the device named in `OPEN` can be accepted on a connection (step 3), so this turns away every session of that device whatever the service says.
+- **Local refusal.** The owner can refuse a device on the computer itself. When the relay's `OPEN` names a refused `device_id`, the computer sends `CLOSE(conn_id, 4401, "device_refused")` at once and reads nothing that arrives for that `conn_id`. Only the device named in `OPEN` can be accepted on a connection (step 3), so this turns away every session of that device whatever the service says.
 - **Handshake deadline.** A connection whose Message 0 has not arrived 10 seconds after its `OPEN` is closed with `CLOSE(conn_id, 4401, "unauthorized")`, so sockets that never authenticate cannot hold the computer's connection slots.
 
 #### Mandatory Order of Checks on the Computer (Message 0)
@@ -857,7 +858,7 @@ The device reports the code and reason of every close, its own or the peer's, an
 | `4005` `computer_reconnected` | The computer opened a new relay connection. Connect again with a new pass |
 | `4008`, `4009`, `4010` | A limit was hit. Wait before trying again |
 | `4400` | The session failed. Connect again with a new pass |
-| `4401` | The computer refused the pass or the device. Do not resend that pass |
+| `4401` | The computer refused the pass or the device. Do not resend that pass. Reason `device_refused`: the owner refused this device on the computer; stop until the owner allows it. Reason `unauthorized`: the pass, key or handshake was not taken; a fresh pass may succeed |
 | `1006` | The socket dropped, could not be opened in time, or refused a write, or the service refused the upgrade (§9.3) |
 
 Codes `4001`, `1002`, `1003` and `1009` are sent to the computer or by the relay in answer to a misbehaving client; a correct device does not normally receive them, and reports them like any other code if it does.

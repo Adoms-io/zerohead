@@ -141,7 +141,8 @@ impl Connect {
 
     /// The status as the app sees it. Reads the database: call it on a blocking thread.
     pub(crate) fn status(&self) -> zerohead_store::Result<ConnectStatus> {
-        let stored = self.store.list_connect_devices()?;
+        let computer_id = self.lock().computer_id.clone();
+        let stored = self.store.list_connect_devices(computer_id.as_deref())?;
         let inner = self.lock();
         let mut open: HashMap<&str, u32> = HashMap::new();
         for live in inner.sessions.values() {
@@ -325,12 +326,16 @@ pub(crate) async fn supervise(state: AppState) {
         // when there is nothing to do.
         if record && next.is_none() {
             let store = connect.store.clone();
-            if let Ok(Ok(removed)) =
-                tokio::task::spawn_blocking(move || keep_entries_for(&store, None)).await
-            {
-                for device in removed {
-                    let _ = state.revoked.send(device);
+            match tokio::task::spawn_blocking(move || keep_entries_for(&store, None)).await {
+                Ok(Ok(removed)) => {
+                    for device in removed {
+                        let _ = state.revoked.send(device);
+                    }
                 }
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "could not remove Connect devices from the list")
+                }
+                Err(_) => {}
             }
         }
         if next != identity {
@@ -449,7 +454,7 @@ pub(crate) async fn supervise(state: AppState) {
             };
             // Refused from the CLI: close what is open now.
             for device in added {
-                connect.close_sessions_of(&device, 4401, "unauthorized");
+                connect.close_sessions_of(&device, 4401, zerohead_link::DEVICE_REFUSED);
             }
         }
 
@@ -564,28 +569,31 @@ async fn serve_session(state: AppState, active: Arc<Active>, session: Session) {
     let (parts, closer) = session.split();
     let connect_device_id = parts.device_id.clone();
     if connect.refused().contains(&connect_device_id) {
-        closer.close(4401, "unauthorized");
+        closer.close(4401, zerohead_link::DEVICE_REFUSED);
         return;
     }
     let store = state.store.clone();
     let id = connect_device_id.clone();
-    let device = match tokio::task::spawn_blocking(move || store.connect_session_opened(&id)).await
-    {
-        Ok(Ok(Some(device))) => device,
-        Ok(Ok(None)) => {
-            closer.close(4401, "unauthorized");
-            return;
-        }
-        Ok(Err(error)) => {
-            tracing::error!(%error, "could not record a Connect session");
-            closer.close(1011, "internal_error");
-            return;
-        }
-        Err(_) => {
-            closer.close(1011, "internal_error");
-            return;
-        }
-    };
+    let computer_id = active.computer.computer_id.clone();
+    let device =
+        match tokio::task::spawn_blocking(move || store.connect_session_opened(&id, &computer_id))
+            .await
+        {
+            Ok(Ok(Some(device))) => device,
+            Ok(Ok(None)) => {
+                closer.close(4401, zerohead_link::DEVICE_REFUSED);
+                return;
+            }
+            Ok(Err(error)) => {
+                tracing::error!(%error, "could not record a Connect session");
+                closer.close(1011, "internal_error");
+                return;
+            }
+            Err(_) => {
+                closer.close(1011, "internal_error");
+                return;
+            }
+        };
     let session_id = {
         let mut inner = connect.lock();
         let id = inner.next_session;
@@ -601,7 +609,7 @@ async fn serve_session(state: AppState, active: Arc<Active>, session: Session) {
     };
     // Refused between the check above and now: the refusal could not see this session yet.
     if connect.refused().contains(&connect_device_id) {
-        connect.close_sessions_of(&connect_device_id, 4401, "unauthorized");
+        connect.close_sessions_of(&connect_device_id, 4401, zerohead_link::DEVICE_REFUSED);
     }
     connect.publish().await;
     if device.name == UNNAMED_CONNECT_DEVICE {
@@ -662,6 +670,7 @@ fn connect_device_id(raw: &str) -> Outcome<String> {
 pub(crate) fn status(state: &AppState) -> Outcome<ConnectStatusResult> {
     Ok(ConnectStatusResult {
         status: state.connect.status()?,
+        server: Some(crate::server_info()),
     })
 }
 
@@ -670,9 +679,10 @@ pub(crate) fn status(state: &AppState) -> Outcome<ConnectStatusResult> {
 fn refuse_blocking(state: &AppState, connect_device_id: &str) -> Outcome<()> {
     let removed = state.store.refuse_connect_device(connect_device_id)?;
     state.connect.refused().insert(connect_device_id.to_owned());
-    let closing = state
-        .connect
-        .close_sessions_of(connect_device_id, 4401, "unauthorized");
+    let closing =
+        state
+            .connect
+            .close_sessions_of(connect_device_id, 4401, zerohead_link::DEVICE_REFUSED);
     // Answer once the sessions are closed (nothing more can reach them), or after one second.
     if !closing.is_empty()
         && let Ok(runtime) = tokio::runtime::Handle::try_current()

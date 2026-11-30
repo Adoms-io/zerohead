@@ -16,6 +16,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/instance/0001_init.sql"),
     include_str!("../migrations/instance/0002_push_and_usage.sql"),
     include_str!("../migrations/instance/0003_connect.sql"),
+    include_str!("../migrations/instance/0004_connect_device_link.sql"),
 ];
 
 /// All of zerohead's data under one data directory.

@@ -111,7 +111,10 @@ async fn a_refused_device_is_turned_away_at_open_and_no_session_is_delivered() {
     let device = service.add_device("phone");
     pins.refused.lock().unwrap().insert(device.id.clone());
     let mut channel = service.connect(&device);
-    assert_eq!(channel.closed(PATIENCE).await, Some(4401));
+    assert_eq!(
+        channel.closed_with(PATIENCE).await,
+        Some((4401, "device_refused".to_owned()))
+    );
     assert!(
         tokio::time::timeout(Duration::from_millis(300), sessions.recv())
             .await
@@ -140,7 +143,11 @@ async fn a_socket_that_never_sends_its_handshake_is_closed_after_ten_seconds() {
     let device = service.add_device("phone");
     let started = std::time::Instant::now();
     let mut channel = service.open_socket(&device.id);
-    assert_eq!(channel.closed(PATIENCE).await, Some(4401));
+    // Late is not refused: the device may try again with a fresh pass.
+    assert_eq!(
+        channel.closed_with(PATIENCE).await,
+        Some((4401, "unauthorized".to_owned()))
+    );
     let waited = started.elapsed();
     assert!(
         waited >= Duration::from_secs(9) && waited < Duration::from_secs(13),
@@ -324,5 +331,32 @@ async fn a_close_with_a_code_wins_over_the_drop_that_follows_it() {
         .unwrap();
         assert_eq!(channel.closed(PATIENCE).await, Some(4401));
     }
+    link.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_handshake_without_a_usable_pass_is_unauthorized_not_refused() {
+    let (service, _, _, link, mut sessions, _) = start().await;
+    let device = service.add_device("phone");
+    let computer_id = service.computer_id().unwrap();
+    for plaintext in [&b"not json"[..], br#"{"access_pass": ""}"#] {
+        let mut channel = service.open_socket(&device.id);
+        let (_, frame) =
+            device
+                .key
+                .handshake(&service.computer_public_key(), &computer_id, plaintext);
+        channel.send_raw(frame);
+        assert_eq!(
+            channel.closed_with(PATIENCE).await,
+            Some((4401, "unauthorized".to_owned())),
+            "{}",
+            String::from_utf8_lossy(plaintext)
+        );
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), sessions.recv())
+            .await
+            .is_err()
+    );
     link.shutdown().await;
 }

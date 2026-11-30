@@ -96,7 +96,7 @@ Ended by the relay or the computer, reported unchanged:
 | `4005` | The computer opened a new relay connection; connect again |
 | `4008` / `4009` / `4010` | Too many connections / rate limit / no free connection id |
 | `4400` | The computer could not decrypt the handshake or a message |
-| `4401` | The computer refused the access pass or this device |
+| `4401` | The computer refused the access pass or this device. The reason says which: `device_refused` when the owner refused (or revoked) this device on the computer, so do not retry until it is allowed again; `unauthorized` for a pass, key or handshake it did not take, where a fresh pass may succeed |
 | `1002` / `1003` / `1009` / `4001` | Reported if received; a correct device does not normally see them |
 | `1006` | The socket dropped without a close frame. With reason `connect_timeout`: the socket did not open in time; nothing was sent and the computer's key was not remembered. With reason `send_failed`: the socket refused a write, so the channel was ended |
 

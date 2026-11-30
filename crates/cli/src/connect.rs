@@ -281,7 +281,11 @@ pub fn status(home: &Path, server: SocketAddr) -> Result<()> {
     } else {
         println!("Server: not running at http://{server}");
     }
-    let devices = store.list_connect_devices()?;
+    let current = match &linked {
+        Ok(Some(stored)) => Some(stored.computer.computer_id.as_str()),
+        _ => None,
+    };
+    let devices = store.list_connect_devices(current)?;
     if !devices.is_empty() {
         println!("Connect devices:");
         for device in devices {

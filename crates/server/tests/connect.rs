@@ -110,6 +110,10 @@ struct Remote {
     channel: FakeChannel,
     next_id: u64,
     events: VecDeque<Value>,
+    /// Envelopes of a batch not handed out yet.
+    batched: VecDeque<Value>,
+    /// Joined messages received (one per envelope or batch).
+    frames: usize,
 }
 
 impl Remote {
@@ -118,6 +122,8 @@ impl Remote {
             channel,
             next_id: 0,
             events: VecDeque::new(),
+            batched: VecDeque::new(),
+            frames: 0,
         }
     }
 
@@ -128,14 +134,26 @@ impl Remote {
     }
 
     /// The next whole protocol message, or how the channel ended.
+    /// The next envelope, whether it came alone or in a batch.
     async fn frame(&mut self) -> Result<Value, (u16, String)> {
+        if let Some(next) = self.batched.pop_front() {
+            return Ok(next);
+        }
         let mut joined = Vec::new();
         loop {
             let piece = self.channel.recv(PATIENCE).await?;
             assert!(!piece.is_empty(), "an empty channel message");
             joined.extend_from_slice(&piece[1..]);
             match piece[0] {
-                LAST => return Ok(serde_json::from_slice(&joined).unwrap()),
+                LAST => {
+                    let mut envelopes: VecDeque<Value> = zerohead_link::testing::envelopes(&joined)
+                        .expect("an envelope or a batch")
+                        .into();
+                    self.frames += 1;
+                    let first = envelopes.pop_front().expect("a batch is not empty");
+                    self.batched.extend(envelopes);
+                    return Ok(first);
+                }
                 MORE => continue,
                 other => panic!("unknown piece flag {other}"),
             }
@@ -180,6 +198,11 @@ impl Remote {
 
     async fn closed(&mut self) -> Option<u16> {
         self.channel.closed(PATIENCE).await
+    }
+
+    /// The close code and reason, as the hosted app reads them.
+    async fn closed_with(&mut self) -> Option<(u16, String)> {
+        self.channel.closed_with(PATIENCE).await
     }
 }
 
@@ -427,7 +450,13 @@ async fn every_refusal_comes_before_a_request_is_read() {
         let mut message = vec![LAST];
         message.extend_from_slice(request.to_string().as_bytes());
         channel.send_raw(crypto.seal(&message));
-        assert_eq!(channel.closed(PATIENCE).await, Some(code), "{what}");
+        // A pass, a key or a handshake the computer will not take: `unauthorized`, never
+        // `device_refused`, so the app tries again with a fresh pass.
+        assert_eq!(
+            channel.closed_with(PATIENCE).await,
+            Some((code, "unauthorized".to_owned())),
+            "{what}"
+        );
     }
     // A handshake that does not decrypt.
     let mut garbage = service.open_socket(&phone.id);
@@ -536,9 +565,8 @@ async fn a_session_that_falls_behind_the_events_is_closed() {
     let phone = service.add_device("phone");
     let mut remote = open_remote(&service, &phone).await;
     let company = client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone();
-    // The relay takes at most 500 frames in ten seconds from the computer, so far more events
-    // than the server buffers per connection (1024), published at once, leave the session
-    // behind. A `/ws` client that does not read falls behind the same way.
+    // Far more events than the server buffers per connection (1024), published at once without
+    // a pause, leave the session behind. A `/ws` client falls behind the same way.
     let company: zerohead_core::Company = serde_json::from_value(company).unwrap();
     for n in 0..3_000 {
         let mut renamed = company.clone();
@@ -547,9 +575,6 @@ async fn a_session_that_falls_behind_the_events_is_closed() {
             &company.id,
             zerohead_core::Event::CompanyUpdated { company: renamed },
         );
-        if n % 100 == 0 {
-            tokio::task::yield_now().await;
-        }
     }
     let mut code = None;
     while code.is_none() {
@@ -584,7 +609,11 @@ async fn a_device_refused_locally_is_closed_at_once_and_cannot_come_back() {
         .ok("connect.refuse", json!({"connect_device_id": phone.id}))
         .await["status"]
         .clone();
-    assert_eq!(remote.closed().await, Some(4401));
+    // An open session ended because the device was refused says so.
+    assert_eq!(
+        remote.closed_with().await,
+        Some((4401, "device_refused".to_owned()))
+    );
     assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(status["devices"][0]["refused"], true);
     assert_eq!(status["devices"][0]["device_id"], Value::Null);
@@ -597,7 +626,10 @@ async fn a_device_refused_locally_is_closed_at_once_and_cannot_come_back() {
 
     // Turned away as its socket opens, before any handshake, whatever the service says.
     let mut again = Remote::new(service.connect(&phone));
-    assert_eq!(again.closed().await, Some(4401));
+    assert_eq!(
+        again.closed_with().await,
+        Some((4401, "device_refused".to_owned()))
+    );
 
     client
         .ok("connect.allow", json!({"connect_device_id": phone.id}))
@@ -612,10 +644,16 @@ async fn a_device_refused_locally_is_closed_at_once_and_cannot_come_back() {
         .refuse_connect_device(&phone.id)
         .unwrap();
     let started = std::time::Instant::now();
-    assert_eq!(back.closed().await, Some(4401));
+    assert_eq!(
+        back.closed_with().await,
+        Some((4401, "device_refused".to_owned()))
+    );
     assert!(started.elapsed() < Duration::from_secs(3));
     let mut refused = Remote::new(service.connect(&phone));
-    assert_eq!(refused.closed().await, Some(4401));
+    assert_eq!(
+        refused.closed_with().await,
+        Some((4401, "device_refused".to_owned()))
+    );
     client
         .ok("connect.allow", json!({"connect_device_id": phone.id}))
         .await;
@@ -632,9 +670,15 @@ async fn a_device_refused_locally_is_closed_at_once_and_cannot_come_back() {
     client
         .ok("devices.revoke", json!({"device_id": entry["id"]}))
         .await;
-    assert_eq!(fresh.closed().await, Some(4401));
+    assert_eq!(
+        fresh.closed_with().await,
+        Some((4401, "device_refused".to_owned()))
+    );
     let mut after = Remote::new(service.connect(&phone));
-    assert_eq!(after.closed().await, Some(4401));
+    assert_eq!(
+        after.closed_with().await,
+        Some((4401, "device_refused".to_owned()))
+    );
 
     assert_eq!(
         client
@@ -902,7 +946,9 @@ async fn losing_and_regaining_the_relay_does_not_start_stop_or_repeat_a_run() {
 }
 
 /// Spends the link's outbound budget on `remote`: far more events than the relay may take in
-/// ten seconds, so the rest wait in the queues. Returns once nothing more arrives for a while.
+/// one window, one at a time so that each goes in a frame of its own (events that wait together
+/// would go as one batch), so the rest wait in the queues. Returns once nothing more arrives for
+/// a while.
 async fn spend_the_budget(server: &TestServer, client: &mut common::Client, remote: &mut Remote) {
     let company: zerohead_core::Company = serde_json::from_value(
         client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone(),
@@ -915,6 +961,9 @@ async fn spend_the_budget(server: &TestServer, client: &mut common::Client, remo
             &company.id,
             zerohead_core::Event::CompanyUpdated { company: renamed },
         );
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
     }
     let mut received = 0;
     while let Ok(_frame) = remote.channel.recv(Duration::from_millis(400)).await {
@@ -934,8 +983,22 @@ async fn closes_at_once(
     bound: Duration,
     started: std::time::Instant,
 ) {
+    closes_at_once_with(remote, code, None, bound, started).await;
+}
+
+async fn closes_at_once_with(
+    remote: &mut Remote,
+    code: u16,
+    reason: Option<&str>,
+    bound: Duration,
+    started: std::time::Instant,
+) {
     match remote.channel.recv(bound).await {
-        Err((closed, _)) if closed == code => {}
+        Err((closed, said)) if closed == code => {
+            if let Some(reason) = reason {
+                assert_eq!(said, reason);
+            }
+        }
         Ok(_) => panic!("a data frame reached the device after it was cut off"),
         Err(other) => panic!("expected close {code}, got {other:?}"),
     }
@@ -956,7 +1019,14 @@ async fn a_refusal_closes_the_session_at_once_even_when_the_outbound_budget_is_s
     client
         .ok("connect.refuse", json!({"connect_device_id": phone.id}))
         .await;
-    closes_at_once(&mut remote, 4401, Duration::from_millis(900), started).await;
+    closes_at_once_with(
+        &mut remote,
+        4401,
+        Some("device_refused"),
+        Duration::from_millis(900),
+        started,
+    )
+    .await;
     server.stop().await;
 }
 
@@ -977,7 +1047,14 @@ async fn revoking_a_connect_device_closes_it_at_once_under_load() {
     client
         .ok("devices.revoke", json!({"device_id": entry["id"]}))
         .await;
-    closes_at_once(&mut remote, 4401, Duration::from_millis(900), started).await;
+    closes_at_once_with(
+        &mut remote,
+        4401,
+        Some("device_refused"),
+        Duration::from_millis(900),
+        started,
+    )
+    .await;
     server.stop().await;
 }
 
@@ -996,7 +1073,7 @@ async fn a_cli_refusal_or_unlinking_closes_the_session_at_once_once_the_server_s
         .store()
         .refuse_connect_device(&phone.id)
         .unwrap();
-    closes_at_once(&mut remote, 4401, bound, started).await;
+    closes_at_once_with(&mut remote, 4401, Some("device_refused"), bound, started).await;
 
     client
         .ok("connect.allow", json!({"connect_device_id": phone.id}))
@@ -1018,7 +1095,10 @@ async fn a_connect_device_notification_is_not_sent_when_the_device_list_cannot_b
     let server = TestServer::start_with(move |config| config.push = Some(transport)).await;
     let store = server.server.store();
     let company = store.create_company("Acme").unwrap();
-    let device = store.connect_session_opened("phone-1").unwrap().unwrap();
+    let device = store
+        .connect_session_opened("phone-1", "the-old-computer")
+        .unwrap()
+        .unwrap();
     let keys = zerohead_link::testing::TestDevice::new().public_key();
     let b64 = |bytes: &[u8]| {
         use ct_codecs::{Base64UrlSafeNoPadding, Encoder};
@@ -1116,14 +1196,16 @@ async fn many_sessions_make_few_status_events_and_a_removed_device_gets_none() {
     loop {
         match watching.channel.recv(PATIENCE).await {
             Ok(piece) => {
-                let frame: Value = serde_json::from_slice(&piece[1..]).unwrap();
-                assert_ne!(
-                    frame["event"], "connect.changed",
-                    "a device whose entry is gone got the status"
-                );
+                for frame in zerohead_link::testing::envelopes(&piece[1..]).unwrap() {
+                    assert_ne!(
+                        frame["event"], "connect.changed",
+                        "a device whose entry is gone got the status"
+                    );
+                }
             }
-            Err((code, _)) => {
-                assert_eq!(code, 4401);
+            Err((code, reason)) => {
+                // Its entry was deleted on this computer: refused, as far as it can tell.
+                assert_eq!((code, reason.as_str()), (4401, "device_refused"));
                 break;
             }
         }
@@ -1186,7 +1268,10 @@ async fn entries_left_by_an_unlinking_while_the_server_was_stopped_go_at_start()
         // What a stopped install holds after `zerohead disconnect`: no link file, and a Connect
         // entry that belonged to the link.
         let store = zerohead_store::Store::open(&config.home).unwrap();
-        store.connect_session_opened("phone-1").unwrap().unwrap();
+        store
+            .connect_session_opened("phone-1", "the-old-computer")
+            .unwrap()
+            .unwrap();
         store
             .set_setting("connect_entries_for", "the-old-computer")
             .unwrap();
@@ -1254,5 +1339,245 @@ async fn a_connectors_method_gives_the_same_answer_through_the_relay_as_on_ws() 
             json!({"company_id": company["id"], "connector_id": connector["id"], "enabled": false}),
         )
         .await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_refusal_the_server_reads_before_the_link_does_still_says_device_refused() {
+    // Refused in the database (as the CLI does) and connecting at once, before the server's
+    // next look at the refusals: the link has not heard of it, so the server turns the session
+    // away itself, with the same reason.
+    let (service, server, _client) = linked_server().await;
+    let phone = service.add_device("phone");
+    open_remote(&service, &phone).await.channel.close();
+    server
+        .server
+        .store()
+        .refuse_connect_device(&phone.id)
+        .unwrap();
+    let mut refused = Remote::new(service.connect(&phone));
+    assert_eq!(
+        refused.closed_with().await,
+        Some((4401, "device_refused".to_owned()))
+    );
+    server.stop().await;
+}
+
+// On several threads, as `zerohead serve` runs: on one, the engine can publish the whole burst
+// before the session's loop gets a turn, which says nothing about the relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_relay_session_watches_a_busy_run_to_the_end_in_batches() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone();
+    remote
+        .ok("events.subscribe", json!({"company_id": company["id"]}))
+        .await;
+    let mut agent = fake_agent("busy_log");
+    agent["env"]["ZEROHEAD_FAKE_LINES"] = json!("2500");
+    let ada = client
+        .ok(
+            "agents.create",
+            json!({"company_id": company["id"], "name": "Ada", "title": "Engineer",
+                   "adapter": "claude_code", "adapter_config": agent}),
+        )
+        .await["agent"]
+        .clone();
+    let frames_before = remote.frames;
+    let computer_frames_before = service.computer_frame_count();
+    let started = std::time::Instant::now();
+    client
+        .ok(
+            "agents.run_now",
+            json!({"company_id": company["id"], "agent_id": ada["id"]}),
+        )
+        .await;
+    // Every line of the run's log, once and in order, then the end of the run.
+    let mut run_id = None;
+    let mut next_seq = 1;
+    loop {
+        let frame = match remote.events.pop_front() {
+            Some(frame) => frame,
+            None => remote
+                .frame()
+                .await
+                .unwrap_or_else(|end| panic!("the session was closed: {end:?}")),
+        };
+        match frame["event"].as_str() {
+            Some("run.started") => run_id = Some(frame["data"]["run"]["id"].clone()),
+            Some("run.event") => {
+                assert_eq!(Some(&frame["data"]["run_id"]), run_id.as_ref());
+                assert_eq!(
+                    frame["data"]["entry"]["seq"], next_seq,
+                    "events arrive once and in order"
+                );
+                next_seq += 1;
+            }
+            Some("run.finished") => break,
+            _ => {}
+        }
+    }
+    let events = next_seq - 1;
+    let frames = remote.frames - frames_before;
+    let written = service.computer_frame_count() - computer_frames_before;
+    eprintln!(
+        "busy run: {events} log events reached the device in {frames} messages ({written} frames written) in {:?}",
+        started.elapsed()
+    );
+    assert!(events >= 2_500, "{events} log events");
+    // Batches, whatever the machine's speed: events that go alone while the budget lasts are
+    // at most its 500 a window, and every event after that waits and is joined.
+    assert!(
+        written * 4 < events,
+        "{events} events took {written} frames"
+    );
+    remote.ok("companies.list", json!({})).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_status_lists_the_current_links_devices_and_every_refused_one() {
+    let (first, server, mut client) = linked_server().await;
+    let kept = first.add_device("first account's phone");
+    let refused = first.add_device("first account's tablet");
+    open_remote(&first, &kept).await.channel.close();
+    open_remote(&first, &refused).await.channel.close();
+    client
+        .ok("connect.refuse", json!({"connect_device_id": refused.id}))
+        .await;
+
+    // Linked again, to another account at another service (what `zerohead connect --relink`
+    // writes).
+    let second = FakeService::start().await;
+    let relinked = link_at(&second).await;
+    connect_link::save(&home(&server), &relinked).unwrap();
+    let mut online = false;
+    for _ in 0..200 {
+        let status = client.ok("connect.status", json!({})).await["status"].clone();
+        if status["computer_id"] == relinked.computer.computer_id.as_str()
+            && status["relay"] == "online"
+        {
+            online = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(online, "the server took the new link");
+    let phone = second.add_device("second account's phone");
+    open_remote(&second, &phone).await.channel.close();
+
+    let status = client.ok("connect.status", json!({})).await["status"].clone();
+    let mut listed: Vec<(String, bool)> = status["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["connect_device_id"].as_str().unwrap().to_owned(),
+                d["refused"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    listed.sort();
+    let mut expected = vec![(phone.id.clone(), false), (refused.id.clone(), true)];
+    expected.sort();
+    assert_eq!(listed, expected, "{status}");
+    // The answer also says which server this is.
+    let answer = client.ok("connect.status", json!({})).await;
+    assert_eq!(answer["server"]["api_level"], 1);
+    assert_eq!(answer["server"]["min_app_level"], 1);
+    assert_eq!(answer["server"]["version"], env!("CARGO_PKG_VERSION"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn auth_login_reports_the_server_version_and_levels() {
+    let server = TestServer::start().await;
+    let token = server.pair("Laptop").await;
+    let mut client = server.connect().await;
+    let login = client.ok("auth.login", json!({"token": token})).await;
+    assert_eq!(
+        login["server"],
+        json!({"version": env!("CARGO_PKG_VERSION"), "api_level": 1, "min_app_level": 1})
+    );
+    // `connect.changed` does not carry it.
+    server.server.flood_connect_status_for_tests(1);
+    let event = client.event_named("connect.changed").await;
+    assert!(event["data"].get("server").is_none(), "{event}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_relay_session_may_have_four_connection_tests_running_and_is_served_meanwhile() {
+    let service = FakeService::start().await;
+    let stored = link_at(&service).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = zerohead_server::Config {
+        home: dir.path().join("data"),
+        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        port: 0,
+        web_dir: dir.path().join("no-web-app"),
+        allowed_hosts: Vec::new(),
+        engine: zerohead_engine::EngineConfig {
+            tick: Duration::from_millis(20),
+            ..zerohead_engine::EngineConfig::default()
+        },
+        push: Some(Arc::new(Recorder::default())),
+    };
+    connect_link::save(&config.home, &stored).unwrap();
+    let limits = zerohead_connectors::Limits {
+        connect_timeout: Duration::from_secs(3),
+        list_timeout: Duration::from_secs(3),
+        call_timeout: Duration::from_secs(3),
+        ..zerohead_connectors::Limits::default()
+    };
+    let server = TestServer {
+        server: zerohead_server::Server::start_with_limits(config, limits)
+            .await
+            .unwrap(),
+        dir,
+    };
+    let mut client = server.client().await;
+    until_relay(&mut client, "online").await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+
+    let outside = standin::Standin::start(standin::Era::Modern).await;
+    outside.trick(|tricks| tricks.hang_on = Some("tools/list"));
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone();
+    let connector = client
+        .ok(
+            "connectors.create",
+            json!({"company_id": company["id"], "slug": "slow", "name": "Slow",
+                   "url": outside.url, "auth": {"type": "none"}}),
+        )
+        .await["connector"]
+        .clone();
+    for id in ["t1", "t2", "t3", "t4", "t5"] {
+        remote.send_text(
+            &json!({"id": id, "method": "connectors.test",
+                    "params": {"company_id": company["id"], "connector_id": connector["id"]}})
+            .to_string(),
+        );
+    }
+    remote.send_text(r#"{"id":"meanwhile","method":"companies.list"}"#);
+    let mut answers = Vec::new();
+    while answers.len() < 6 {
+        let frame = remote.frame().await.expect("the session stays open");
+        if frame.get("event").is_none() {
+            answers.push(frame);
+        }
+    }
+    let ids: Vec<&str> = answers.iter().map(|a| a["id"].as_str().unwrap()).collect();
+    // The fifth is refused at once and the other request is answered while the four wait on
+    // the outside server; the four answer last, when their limit is up.
+    assert_eq!(&ids[..2], &["t5", "meanwhile"], "{answers:?}");
+    assert_eq!(answers[0]["error"]["code"], "conflict");
+    assert_eq!(answers[1]["ok"], true);
+    for answer in &answers[2..] {
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!(answer["result"]["ok"], false, "{answer}");
+    }
     server.stop().await;
 }

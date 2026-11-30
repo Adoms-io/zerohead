@@ -39,6 +39,16 @@ use crate::framing::{CloseFrame, Frame, FrameType};
 
 type HpkeSender = hpke::aead::AeadCtxS<AesGcm256, HkdfSha256, DhP256HkdfSha256>;
 
+/// The envelopes in one joined zerohead message from the computer: a JSON object is one
+/// envelope, a JSON array is a batch of them, in order. `None` when it is neither.
+pub fn envelopes(text: &[u8]) -> Option<Vec<Value>> {
+    match serde_json::from_slice::<Value>(text).ok()? {
+        Value::Array(batch) if batch.iter().all(Value::is_object) => Some(batch),
+        envelope @ Value::Object(_) => Some(vec![envelope]),
+        _ => None,
+    }
+}
+
 /// A device key pair, as a phone holds it.
 pub struct TestDevice {
     secret: <DhP256HkdfSha256 as Kem>::PrivateKey,
@@ -240,6 +250,19 @@ impl FakeChannel {
             Ok(Some(FakeEvent::Closed { code, reason })) => Err((code, reason)),
             Ok(None) => Err((4002, "computer_offline".into())),
             Err(_) => Err((0, "timed out".into())),
+        }
+    }
+
+    /// Waits for the channel to close and returns its code and reason, skipping messages.
+    pub async fn closed_with(&mut self, patience: Duration) -> Option<(u16, String)> {
+        let deadline = tokio::time::Instant::now() + patience;
+        loop {
+            match tokio::time::timeout_at(deadline, self.events.recv()).await {
+                Ok(Some(FakeEvent::Data(_))) => continue,
+                Ok(Some(FakeEvent::Closed { code, reason })) => return Some((code, reason)),
+                Ok(None) => return Some((4002, "computer_offline".into())),
+                Err(_) => return None,
+            }
         }
     }
 
