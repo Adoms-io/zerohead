@@ -286,6 +286,15 @@ struct Inner {
     next_conn: AtomicU32,
     channels: Mutex<HashMap<u32, mpsc::UnboundedSender<FakeEvent>>>,
     pushes: Mutex<Vec<RecordedPush>>,
+    /// When each message from the computer's relay socket arrived, to check its rate.
+    computer_frames: Mutex<Vec<std::time::Instant>>,
+    /// For each closed device socket, how many messages the computer had written before its
+    /// `CLOSE`.
+    close_positions: Mutex<HashMap<u32, usize>>,
+    /// Milliseconds the relay waits after reading each message from the computer.
+    read_delay_ms: AtomicUsize,
+    sign_outs: AtomicUsize,
+    fail_register: AtomicBool,
 }
 
 /// A stand-in Connect service on `127.0.0.1`. Dropping it stops it.
@@ -335,6 +344,11 @@ impl FakeService {
             next_conn: AtomicU32::new(1),
             channels: Mutex::new(HashMap::new()),
             pushes: Mutex::new(Vec::new()),
+            computer_frames: Mutex::new(Vec::new()),
+            close_positions: Mutex::new(HashMap::new()),
+            read_delay_ms: AtomicUsize::new(0),
+            sign_outs: AtomicUsize::new(0),
+            fail_register: AtomicBool::new(false),
         });
         Self::serve(listener, url, inner)
     }
@@ -343,6 +357,7 @@ impl FakeService {
         let app = Router::new()
             .route("/api/auth/device/code", post(device_code))
             .route("/api/auth/device/token", post(device_token))
+            .route("/api/auth/sign-out", post(sign_out))
             .route("/v1/me", get(me))
             .route("/v1/computers", post(register))
             .route("/v1/computers/me", get(computer_me).delete(unlink_me))
@@ -362,40 +377,6 @@ impl FakeService {
         }
     }
 
-    /// Stops answering, keeps its state, and hands back the port so it can come back.
-    pub async fn stop(self) -> (tokio::net::TcpListener, ServiceState) {
-        let address = SocketAddr::new(
-            self.url.host_str().expect("host").parse().expect("ip"),
-            self.url.port().expect("port"),
-        );
-        self.drop_relay();
-        self.task.abort();
-        while !self.task.is_finished() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let state = ServiceState(self.inner.clone());
-        drop(self);
-        // The old server's listener is gone with its task; bind the same port again.
-        let mut attempts = 0;
-        let listener = loop {
-            match tokio::net::TcpListener::bind(address).await {
-                Ok(listener) => break listener,
-                Err(_) if attempts < 100 => {
-                    attempts += 1;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(error) => panic!("could not bind {address} again: {error}"),
-            }
-        };
-        (listener, state)
-    }
-
-    /// Brings a stopped service back with the state it had.
-    pub fn resume(listener: tokio::net::TcpListener, state: ServiceState) -> Self {
-        let url = state.0.url.lock().unwrap().clone();
-        Self::serve(listener, url, state.0)
-    }
-
     /// While down, every HTTP request answers 503 and the relay refuses sockets.
     pub fn set_down(&self, down: bool) {
         self.inner.down.store(down, Ordering::SeqCst);
@@ -412,6 +393,53 @@ impl FakeService {
     /// HTTP requests and socket upgrades received so far.
     pub fn requests(&self) -> usize {
         self.inner.requests.load(Ordering::SeqCst)
+    }
+
+    /// Account sessions signed out with `POST /api/auth/sign-out`.
+    pub fn sign_outs(&self) -> usize {
+        self.inner.sign_outs.load(Ordering::SeqCst)
+    }
+
+    /// While set, `POST /v1/computers` fails with 500.
+    pub fn set_fail_register(&self, fail: bool) {
+        self.inner.fail_register.store(fail, Ordering::SeqCst);
+    }
+
+    /// The most messages the computer wrote to its relay socket in any `window`. The real relay
+    /// closes a computer that writes more than 600 in 10 seconds (PROTOCOL.md §6.5).
+    pub fn most_computer_frames_in(&self, window: Duration) -> usize {
+        let frames = self.inner.computer_frames.lock().unwrap().clone();
+        let mut most = 0;
+        let mut start = 0;
+        for end in 0..frames.len() {
+            while frames[end].duration_since(frames[start]) >= window {
+                start += 1;
+            }
+            most = most.max(end - start + 1);
+        }
+        most
+    }
+
+    /// Makes the relay read the computer's socket slowly, so the computer's writes back up.
+    pub fn set_read_delay(&self, delay: Duration) {
+        self.inner
+            .read_delay_ms
+            .store(delay.as_millis() as usize, Ordering::SeqCst);
+    }
+
+    /// Messages the computer has written to its relay socket so far.
+    pub fn computer_frame_count(&self) -> usize {
+        self.inner.computer_frames.lock().unwrap().len()
+    }
+
+    /// How many messages the computer had written when it closed device socket `conn_id`.
+    pub fn frames_before_close(&self, conn_id: u32) -> Option<usize> {
+        self.inner
+            .close_positions
+            .lock()
+            .unwrap()
+            .get(&conn_id)
+            .copied()
     }
 
     pub fn relay_connects(&self) -> usize {
@@ -590,9 +618,6 @@ impl FakeService {
     }
 }
 
-/// The stand-in's state while it is stopped.
-pub struct ServiceState(Arc<Inner>);
-
 impl Inner {
     fn end_channels(&self, code: u16, reason: &str) {
         for (_, channel) in self.channels.lock().unwrap().drain() {
@@ -702,6 +727,14 @@ async fn device_token(State(inner): State<Arc<Inner>>) -> Response {
     }
 }
 
+async fn sign_out(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
+    if !session_ok(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    inner.sign_outs.fetch_add(1, Ordering::SeqCst);
+    Json(json!({"success": true})).into_response()
+}
+
 fn session_ok(headers: &HeaderMap) -> bool {
     bearer(headers).as_deref() == Some("account-session-secret")
 }
@@ -725,6 +758,9 @@ async fn register(
 ) -> Response {
     if !session_ok(&headers) {
         return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    if inner.fail_register.load(Ordering::SeqCst) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     }
     let mut computer = inner.computer.lock().unwrap();
     if computer.is_some() {
@@ -871,6 +907,15 @@ async fn relay_socket(inner: Arc<Inner>, socket: WebSocket) {
         }
     });
     while let Some(Ok(message)) = stream.next().await {
+        let position = {
+            let mut frames = inner.computer_frames.lock().unwrap();
+            frames.push(std::time::Instant::now());
+            frames.len()
+        };
+        let delay = inner.read_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+        }
         let Message::Binary(bytes) = message else {
             if let Message::Close(_) = message {
                 break;
@@ -887,6 +932,11 @@ async fn relay_socket(inner: Arc<Inner>, socket: WebSocket) {
                 let _ = channel.send(FakeEvent::Data(frame.payload));
             }
             FrameType::Close => {
+                inner
+                    .close_positions
+                    .lock()
+                    .unwrap()
+                    .insert(frame.conn_id, position);
                 let close = CloseFrame::decode(&frame.payload).unwrap_or(CloseFrame {
                     code: 1000,
                     reason: String::new(),

@@ -2,10 +2,10 @@
 //! Nothing else in this module wakes an agent.
 
 use zerohead_core::{
-    Actor, AgentId, Approval, ApprovalDecision, ApprovalId, ApprovalStatus, CompanyId, Event,
-    RunId, TaskId, enum_str,
+    Actor, AgentId, Approval, ApprovalDecision, ApprovalId, ApprovalStatus, CompanyId,
+    EXTERNAL_ACTION_KIND, Event, RunId, TaskId, enum_str,
 };
-use zerohead_store::{ApprovalRequest, CompanyDb};
+use zerohead_store::{ApprovalRequest, CompanyDb, ExternalRequest};
 
 use crate::budgets::format_utc;
 use crate::memory::{author_for_user, to_core_change};
@@ -16,6 +16,39 @@ const MAX_KIND_CHARS: usize = 50;
 const MAX_DETAILS_CHARS: usize = 20_000;
 const MAX_REASON_CHARS: usize = 2_000;
 const MAX_DECISION_PAGE_NAMES: u32 = 50;
+
+/// The request with its text collapsed to one line where it must be one, and its sizes checked.
+fn checked_request(ask: ApprovalAsk) -> Result<ApprovalRequest> {
+    // One line each, so a title or kind cannot pose as structure in a prompt or a page.
+    let title = ask.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        return Err(EngineError::Invalid("an approval needs a title".into()));
+    }
+    let kind = ask
+        .kind
+        .as_deref()
+        .map(|kind| kind.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or_else(|| "approval".into());
+    if title.chars().count() > MAX_TITLE_CHARS
+        || kind.chars().count() > MAX_KIND_CHARS
+        || ask.details.chars().count() > MAX_DETAILS_CHARS
+    {
+        return Err(EngineError::Invalid(format!(
+            "an approval title is at most {MAX_TITLE_CHARS} characters, its kind \
+             {MAX_KIND_CHARS} and its details {MAX_DETAILS_CHARS}"
+        )));
+    }
+    Ok(ApprovalRequest {
+        kind,
+        title,
+        details: ask.details,
+        actor: Actor::Agent(ask.agent_id.clone()).to_string(),
+        agent_id: ask.agent_id,
+        run_id: ask.run_id,
+        task_id: ask.task_id,
+    })
+}
 
 const WAIT: &str =
     "Approval requested. Stop and wait for the owner. Do not continue until they decide.";
@@ -49,37 +82,43 @@ impl Engine {
     }
 
     /// Records an approval for the run that asked, and blocks that run's task when it has one.
+    /// The kind `external_action` is the server's own, for outside calls, so an agent cannot
+    /// ask for it: the owner reads that kind as "this exact call will run".
     pub fn request_approval(&self, company_id: &CompanyId, ask: ApprovalAsk) -> Result<Approval> {
-        // One line each, so a title or kind cannot pose as structure in a prompt or a page.
-        let title = ask.title.split_whitespace().collect::<Vec<_>>().join(" ");
-        if title.is_empty() {
-            return Err(EngineError::Invalid("an approval needs a title".into()));
-        }
-        let kind = ask
-            .kind
-            .as_deref()
-            .map(|kind| kind.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|kind| !kind.is_empty())
-            .unwrap_or_else(|| "approval".into());
-        if title.chars().count() > MAX_TITLE_CHARS
-            || kind.chars().count() > MAX_KIND_CHARS
-            || ask.details.chars().count() > MAX_DETAILS_CHARS
-        {
+        let request = checked_request(ask)?;
+        if request.kind.eq_ignore_ascii_case(EXTERNAL_ACTION_KIND) {
             return Err(EngineError::Invalid(format!(
-                "an approval title is at most {MAX_TITLE_CHARS} characters, its kind \
-                 {MAX_KIND_CHARS} and its details {MAX_DETAILS_CHARS}"
+                "the kind `{EXTERNAL_ACTION_KIND}` is reserved for calls to outside tools; \
+                 choose another kind"
             )));
         }
         let db = self.inner.store.company(company_id)?;
-        let approval = db.request_approval(&ApprovalRequest {
-            kind,
-            title,
-            details: ask.details,
-            agent_id: ask.agent_id.clone(),
-            run_id: ask.run_id,
-            task_id: ask.task_id,
-            actor: Actor::Agent(ask.agent_id).to_string(),
-        })?;
+        let approval = db.request_approval(&request)?;
+        self.announce_requested(company_id, &db, &approval);
+        Ok(approval)
+    }
+
+    /// Records an approval for an outside call a run asked for, carrying the call itself. When
+    /// this agent already has one waiting for the same connector, tool and arguments, that one
+    /// is returned (with `false`) and nothing new is raised. The kind is always
+    /// `external_action`; nothing here wakes the agent, only the owner's decision does.
+    pub fn request_external_approval(
+        &self,
+        company_id: &CompanyId,
+        mut ask: ApprovalAsk,
+        external: &ExternalRequest,
+    ) -> Result<(Approval, bool)> {
+        ask.kind = Some(EXTERNAL_ACTION_KIND.to_owned());
+        let request = checked_request(ask)?;
+        let db = self.inner.store.company(company_id)?;
+        let (approval, created) = db.request_external_approval(&request, external)?;
+        if created {
+            self.announce_requested(company_id, &db, &approval);
+        }
+        Ok((approval, created))
+    }
+
+    fn announce_requested(&self, company_id: &CompanyId, db: &CompanyDb, approval: &Approval) {
         self.publish(
             company_id,
             Event::ApprovalRequested {
@@ -92,7 +131,46 @@ impl Engine {
         {
             self.publish(company_id, Event::TaskUpdated { task });
         }
-        Ok(approval)
+    }
+
+    /// The approved, unused approval of this agent for exactly this call, if any, with the call
+    /// as it was approved.
+    pub fn usable_external_approval(
+        &self,
+        company_id: &CompanyId,
+        agent_id: &AgentId,
+        connector_id: &str,
+        tool: &str,
+        digest: &str,
+    ) -> Result<Option<(ApprovalId, ExternalRequest)>> {
+        Ok(self
+            .inner
+            .store
+            .company(company_id)?
+            .usable_external_approval(agent_id, connector_id, tool, digest)?)
+    }
+
+    /// The outside call an approval was raised for, whatever its state.
+    pub fn external_request(
+        &self,
+        company_id: &CompanyId,
+        id: &ApprovalId,
+    ) -> Result<Option<ExternalRequest>> {
+        Ok(self.inner.store.company(company_id)?.external_request(id)?)
+    }
+
+    /// Spends an approval in one atomic step, for the agent it belongs to. `true` for exactly one caller.
+    pub fn claim_external_approval(
+        &self,
+        company_id: &CompanyId,
+        id: &ApprovalId,
+        agent_id: &AgentId,
+    ) -> Result<bool> {
+        Ok(self
+            .inner
+            .store
+            .company(company_id)?
+            .claim_external_approval(id, agent_id)?)
     }
 
     /// The sentence the tool returns to the agent after a request is recorded.
@@ -265,6 +343,7 @@ mod tests {
             decided_by: Some("user".into()),
             decided_at: Some(0),
             reason: Some("Too expensive.".into()),
+            external: None,
             created_at: 0,
             updated_at: 0,
         };

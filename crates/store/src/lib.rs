@@ -12,8 +12,9 @@ mod secret;
 mod usage;
 
 pub use company::{
-    ApprovalRequest, BudgetPosition, CompanyDb, NewAgent, NewCost, NewEstimate, NewTask,
-    RecordedProcess, RunFilter, RunFinish, TaskFilter, TaskPatch,
+    ApprovalRequest, BudgetPosition, CompanyDb, ConnectorPatch, ExternalRequest, NewAgent,
+    NewConnector, NewConnectorCall, NewCost, NewEstimate, NewTask, RecordedProcess, RunFilter,
+    RunFinish, StoredConnector, TaskFilter, TaskPatch,
 };
 pub use connect::{StoredConnectDevice, UNNAMED_CONNECT_DEVICE};
 pub use instance::Store;

@@ -14,6 +14,7 @@ import {
 import { formatErrorMessage } from "../lib/errors";
 import { formatActor, formatRelativeTime, formatTimestamp } from "../lib/format";
 import { findApprovalDecisionPath } from "../lib/approvals";
+import { capOutsideText } from "../lib/connectors";
 import { memoryPageHref } from "../lib/memory";
 
 function agentName(agents: Map<AgentId, Agent>, id: AgentId): string {
@@ -136,6 +137,16 @@ export function ApprovalsPage() {
                   >
                     {approval.title}
                   </Link>
+                  {approval.external ? (
+                    <p
+                      data-testid="external-line"
+                      className="text-xs break-words text-[var(--text-secondary)]"
+                    >
+                      Calls <span className="font-mono">{approval.external.tool}</span> on{" "}
+                      {approval.external.connector_name}:{" "}
+                      {capOutsideText(approval.external.arguments_summary, 160)}
+                    </p>
+                  ) : null}
                   <div className="text-xs">
                     <TaskLink approval={approval} tasks={tasksById} />
                   </div>

@@ -370,11 +370,7 @@ export function createApp(options: AppOptions = {}) {
     const computer = await requireComputerAuth(c);
     const devices = await listDevices(c.env.DB, computer.user_id);
     return c.json({
-      devices: devices.map((device) => ({
-        id: device.id,
-        name: device.name,
-        public_key_hash: device.public_key_hash,
-      })),
+      devices: devices.map((device) => ({ id: device.id, name: device.name })),
     });
   });
 

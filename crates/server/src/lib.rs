@@ -2,6 +2,7 @@
 //! plain HTTP, the agent tool endpoint at `/mcp`, and the web app at everything else.
 
 mod connect;
+mod connectors;
 mod governance;
 mod http;
 mod mcp;
@@ -63,6 +64,8 @@ pub enum ServerError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Engine(#[from] EngineError),
+    #[error("the client for outside servers could not be set up: {0}")]
+    Connectors(String),
     #[error("could not listen on {address}: {source}")]
     Bind {
         address: SocketAddr,
@@ -83,6 +86,8 @@ pub(crate) struct AppState {
     pub unauthenticated_sockets: Arc<AtomicUsize>,
     pub pairing_failures: Arc<Mutex<PairingFailures>>,
     pub push: Arc<dyn PushTransport>,
+    /// Outside servers (connectors) and the key that seals their credentials.
+    pub connectors: Arc<connectors::ConnectorRuntime>,
     /// Last usage-limit push per adapter, so one transition notifies once.
     pub usage_notices: Arc<StdMutex<HashMap<String, String>>>,
     /// When each agent's last run-failure push went out, and how many failures it swallowed.
@@ -138,6 +143,19 @@ impl Server {
     /// Opens the data directory, recovers from an unclean stop, starts the scheduler and starts
     /// listening.
     pub async fn start(config: Config) -> Result<Self, ServerError> {
+        Self::start_with_limits(config, zerohead_connectors::Limits::default()).await
+    }
+
+    /// Like [`Server::start`], with the time and size limits for calls to outside servers.
+    /// Tests shorten them.
+    pub async fn start_with_limits(
+        config: Config,
+        connector_limits: zerohead_connectors::Limits,
+    ) -> Result<Self, ServerError> {
+        let connectors = Arc::new(
+            connectors::ConnectorRuntime::new(&config.home, connector_limits)
+                .map_err(ServerError::Connectors)?,
+        );
         let store = Arc::new(Store::open(&config.home)?);
         let requested = SocketAddr::new(config.bind, config.port);
         let bind_error = |source| ServerError::Bind {
@@ -167,6 +185,7 @@ impl Server {
             revoked: broadcast::channel(16).0,
             shutdown: CancellationToken::new(),
             push,
+            connectors,
             usage_notices: Arc::new(StdMutex::new(HashMap::new())),
             run_failures: Arc::new(StdMutex::new(push::FailureLimiter::default())),
             allowed_hosts: Arc::new(
@@ -217,6 +236,22 @@ impl Server {
 
     pub fn engine(&self) -> &Engine {
         &self.state.engine
+    }
+
+    /// Sends `count` `connect.changed` events at once, more than a connection can hold, to test
+    /// that falling behind them does not close it.
+    #[doc(hidden)]
+    pub fn flood_connect_status_for_tests(&self, count: usize) {
+        self.state.connect.flood_status_for_tests(count);
+    }
+
+    /// How often the server has read the Connect refusals (for tests: none while not linked).
+    #[doc(hidden)]
+    pub fn connect_refusal_reads(&self) -> usize {
+        self.state
+            .connect
+            .refusal_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Stops listening, closes client connections, cancels every run and waits for all of it.

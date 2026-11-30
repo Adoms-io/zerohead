@@ -4,6 +4,8 @@
 //! computer, and nothing here touches the agents.
 
 mod common;
+#[path = "../../connectors/tests/standin/mod.rs"]
+mod standin;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -650,15 +652,10 @@ async fn unlinking_drops_the_relay_and_every_session_even_with_the_service_down(
     let mut remote = open_remote(&service, &phone).await;
 
     // The service is unreachable, then the owner unlinks on the computer (what
-    // `zerohead disconnect` does locally).
+    // `zerohead disconnect` does locally: it deletes the link file and nothing else).
     service.set_down(true);
     assert!(remote.closed().await.is_some());
     connect_link::remove(&home(&server)).unwrap();
-    server
-        .server
-        .store()
-        .remove_connect_devices_from_list()
-        .unwrap();
     until_relay(&mut client, "not_linked").await;
     let connects = service.relay_connects();
     let requests = service.requests();
@@ -672,7 +669,7 @@ async fn unlinking_drops_the_relay_and_every_session_even_with_the_service_down(
     assert_eq!(
         listed.as_array().unwrap().len(),
         1,
-        "only the paired browser"
+        "the server removed the Connect device from the list itself"
     );
     server.stop().await;
 }
@@ -707,7 +704,11 @@ async fn counting_listener() -> (std::net::SocketAddr, Arc<Mutex<usize>>) {
 
 #[tokio::test]
 async fn a_server_that_was_never_linked_makes_no_outbound_connection() {
-    let service = FakeService::start().await;
+    // That a never-linked server contacts no service holds by construction: the only place the
+    // server builds a `ConnectConfig` or starts a `Link` is `connect::start`, fed by the link
+    // file, and there is no default address. Counting connections to a service it was never
+    // told about would prove nothing, so this checks what can fail: it does not read the
+    // refusals while unlinked, and an unusable link file connects nowhere.
     let (address, connections) = counting_listener().await;
     let server = TestServer::start().await;
     let mut client = server.client().await;
@@ -715,8 +716,11 @@ async fn a_server_that_was_never_linked_makes_no_outbound_connection() {
     let status = client.ok("connect.status", json!({})).await["status"].clone();
     assert_eq!(status["relay"], "not_linked");
     assert_eq!(status["linked"], false);
-    assert_eq!(service.requests(), 0);
-    assert_eq!(*connections.lock().unwrap(), 0);
+    assert_eq!(
+        server.server.connect_refusal_reads(),
+        0,
+        "an unlinked install does not query the refusals"
+    );
     // An unusable link file is reported and connects nowhere either.
     let link_file = connect_link::path(&home(&server));
     std::fs::write(
@@ -737,7 +741,10 @@ async fn a_relay_that_goes_away_and_comes_back_is_reconnected() {
     let (service, server, mut client) = linked_server().await;
     let phone = service.add_device("phone");
     let mut remote = open_remote(&service, &phone).await;
-    let (listener, saved) = service.stop().await;
+    // The service goes away: every request fails and the relay drops the computer. (It stays
+    // on its port: closing a listener and binding the same port again is not reliable on every
+    // system.)
+    service.set_down(true);
     assert!(remote.closed().await.is_some());
     until_relay(&mut client, "offline").await;
     let status = client.ok("connect.status", json!({})).await["status"].clone();
@@ -745,7 +752,7 @@ async fn a_relay_that_goes_away_and_comes_back_is_reconnected() {
     assert!(status["detail"].as_str().is_some());
     client.ok("companies.list", json!({})).await;
 
-    let service = FakeService::resume(listener, saved);
+    service.set_down(false);
     until_relay(&mut client, "online").await;
     let mut back = open_remote(&service, &phone).await;
     back.ok("companies.list", json!({})).await;
@@ -801,7 +808,9 @@ async fn a_connect_device_gets_its_notifications_through_the_service_encrypted()
         Base64UrlSafeNoPadding::encode_to_string(bytes).unwrap()
     };
     let subscription = json!({"subscription": {
-        "endpoint": "http://127.0.0.1:9/push/phone",
+        // A public https address, which the direct sender would accept: a send there would be
+        // caught (the sender is a fake; nothing is contacted).
+        "endpoint": "https://push.example.test/push/phone",
         "keys": {"p256dh": b64(&p256dh), "auth": b64(&[3u8; 16])},
     }});
     remote.ok("push.subscribe", subscription).await;
@@ -890,4 +899,360 @@ async fn losing_and_regaining_the_relay_does_not_start_stop_or_repeat_a_run() {
     assert_eq!(after[0]["status"], "running", "the run was not stopped");
     server.stop().await;
     drop(service);
+}
+
+/// Spends the link's outbound budget on `remote`: far more events than the relay may take in
+/// ten seconds, so the rest wait in the queues. Returns once nothing more arrives for a while.
+async fn spend_the_budget(server: &TestServer, client: &mut common::Client, remote: &mut Remote) {
+    let company: zerohead_core::Company = serde_json::from_value(
+        client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone(),
+    )
+    .unwrap();
+    for n in 0..700 {
+        let mut renamed = company.clone();
+        renamed.name = format!("Acme {n}");
+        server.server.engine().publish(
+            &company.id,
+            zerohead_core::Event::CompanyUpdated { company: renamed },
+        );
+    }
+    let mut received = 0;
+    while let Ok(_frame) = remote.channel.recv(Duration::from_millis(400)).await {
+        received += 1;
+    }
+    assert!(
+        (400..700).contains(&received),
+        "the budget is spent with frames still held: {received}"
+    );
+}
+
+/// After `act`, the device's very next event is its session closing with `code`, within
+/// `bound`: nothing queued for it was sent after the cut-off.
+async fn closes_at_once(
+    remote: &mut Remote,
+    code: u16,
+    bound: Duration,
+    started: std::time::Instant,
+) {
+    match remote.channel.recv(bound).await {
+        Err((closed, _)) if closed == code => {}
+        Ok(_) => panic!("a data frame reached the device after it was cut off"),
+        Err(other) => panic!("expected close {code}, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < bound,
+        "closed after {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_closes_the_session_at_once_even_when_the_outbound_budget_is_spent() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+    spend_the_budget(&server, &mut client, &mut remote).await;
+    let started = std::time::Instant::now();
+    client
+        .ok("connect.refuse", json!({"connect_device_id": phone.id}))
+        .await;
+    closes_at_once(&mut remote, 4401, Duration::from_millis(900), started).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn revoking_a_connect_device_closes_it_at_once_under_load() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+    let entry = client.ok("devices.list", json!({})).await["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["connect_device_id"] == phone.id.as_str())
+        .cloned()
+        .unwrap();
+    spend_the_budget(&server, &mut client, &mut remote).await;
+    let started = std::time::Instant::now();
+    client
+        .ok("devices.revoke", json!({"device_id": entry["id"]}))
+        .await;
+    closes_at_once(&mut remote, 4401, Duration::from_millis(900), started).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_cli_refusal_or_unlinking_closes_the_session_at_once_once_the_server_sees_it() {
+    // The server reads the database and the link file every 500 ms; after that the close is
+    // as immediate as from the API.
+    let bound = Duration::from_millis(1_500);
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+    spend_the_budget(&server, &mut client, &mut remote).await;
+    let started = std::time::Instant::now();
+    server
+        .server
+        .store()
+        .refuse_connect_device(&phone.id)
+        .unwrap();
+    closes_at_once(&mut remote, 4401, bound, started).await;
+
+    client
+        .ok("connect.allow", json!({"connect_device_id": phone.id}))
+        .await;
+    let mut again = open_remote(&service, &phone).await;
+    // Let the link's 16-second window pass so this spends a fresh budget.
+    tokio::time::sleep(Duration::from_secs(16)).await;
+    spend_the_budget(&server, &mut client, &mut again).await;
+    let started = std::time::Instant::now();
+    connect_link::remove(&home(&server)).unwrap();
+    closes_at_once(&mut again, 4002, bound, started).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_connect_device_notification_is_not_sent_when_the_device_list_cannot_be_read() {
+    let direct = Arc::new(Recorder::default());
+    let transport = direct.clone();
+    let server = TestServer::start_with(move |config| config.push = Some(transport)).await;
+    let store = server.server.store();
+    let company = store.create_company("Acme").unwrap();
+    let device = store.connect_session_opened("phone-1").unwrap().unwrap();
+    let keys = zerohead_link::testing::TestDevice::new().public_key();
+    let b64 = |bytes: &[u8]| {
+        use ct_codecs::{Base64UrlSafeNoPadding, Encoder};
+        Base64UrlSafeNoPadding::encode_to_string(bytes).unwrap()
+    };
+    store
+        .upsert_push_subscription(
+            &device.id,
+            &zerohead_core::PushSubscription {
+                // A public https address the direct sender would take, so a fallback to it
+                // shows (the sender is a fake; nothing is contacted).
+                endpoint: "https://push.example.test/push/phone".into(),
+                keys: zerohead_core::PushSubscriptionKeys {
+                    p256dh: b64(&keys),
+                    auth: b64(&[3u8; 16]),
+                },
+            },
+        )
+        .unwrap();
+    // Make the device list unreadable while the subscriptions still are.
+    let database = rusqlite::Connection::open(home(&server).join("instance.sqlite")).unwrap();
+    database
+        .execute_batch("ALTER TABLE devices RENAME TO devices_gone;")
+        .unwrap();
+    server.server.engine().publish(
+        &company.id,
+        zerohead_core::Event::BudgetFaultRaised {
+            fault: zerohead_core::SpendFault {
+                raised_at: 1,
+                run_id: None,
+                detail: "test".into(),
+            },
+        },
+    );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        direct.0.lock().unwrap().is_empty(),
+        "a Connect device's subscription went to the direct sender"
+    );
+    database
+        .execute_batch("ALTER TABLE devices_gone RENAME TO devices;")
+        .unwrap();
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn many_sessions_make_few_status_events_and_a_removed_device_gets_none() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let watcher = service.add_device("watcher");
+    let mut watching = open_remote(&service, &watcher).await;
+    // Let the first session's events go by.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    while !client.no_event_within(Duration::from_millis(100)).await {
+        client.event().await;
+    }
+
+    for _ in 0..20 {
+        let remote = open_remote(&service, &phone).await;
+        remote.channel.close();
+    }
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let mut events = 0;
+    while !client.no_event_within(Duration::from_millis(300)).await {
+        let event = client.event().await;
+        if event["event"] == "connect.changed" {
+            events += 1;
+        }
+    }
+    assert!(
+        (1..10).contains(&events),
+        "20 sessions opening and closing made {events} status events"
+    );
+    // The paired browser is still connected.
+    client.ok("companies.list", json!({})).await;
+
+    // The watcher's entry is deleted behind its back; the next status change must not reach it.
+    let entry = client.ok("devices.list", json!({})).await["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["connect_device_id"] == watcher.id.as_str())
+        .cloned()
+        .unwrap();
+    let id = zerohead_core::DeviceId::from(entry["id"].as_str().unwrap());
+    // What the watcher was sent before this point does not count.
+    while watching
+        .channel
+        .recv(Duration::from_millis(400))
+        .await
+        .is_ok()
+    {}
+    server.server.store().delete_device(&id).unwrap();
+    let _trigger = open_remote(&service, &phone).await;
+    loop {
+        match watching.channel.recv(PATIENCE).await {
+            Ok(piece) => {
+                let frame: Value = serde_json::from_slice(&piece[1..]).unwrap();
+                assert_ne!(
+                    frame["event"], "connect.changed",
+                    "a device whose entry is gone got the status"
+                );
+            }
+            Err((code, _)) => {
+                assert_eq!(code, 4401);
+                break;
+            }
+        }
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_server_keeps_device_entries_of_the_linked_computer_only() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut old = open_remote(&service, &phone).await;
+    let connect_entries = |devices: &Value| {
+        devices
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d.get("connect_device_id").is_some())
+            .count()
+    };
+    assert_eq!(
+        connect_entries(&client.ok("devices.list", json!({})).await["devices"]),
+        1
+    );
+
+    // Relinked to another computer (what `zerohead connect --relink` writes): the old link's
+    // entries go, and a session accepted under the new link keeps its entry.
+    service.unlink();
+    assert!(old.closed().await.is_some());
+    let relinked = link_at(&service).await;
+    connect_link::save(&home(&server), &relinked).unwrap();
+    until_relay(&mut client, "online").await;
+    let mut deadline = 0;
+    while service.computer_id().as_deref() != Some(relinked.computer.computer_id.as_str())
+        || !service.computer_online()
+    {
+        deadline += 1;
+        assert!(deadline < 200);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        connect_entries(&client.ok("devices.list", json!({})).await["devices"]),
+        0,
+        "the previous computer's entries are gone"
+    );
+    let mut fresh = open_remote(&service, &phone).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    fresh.ok("companies.list", json!({})).await;
+    assert_eq!(
+        connect_entries(&client.ok("devices.list", json!({})).await["devices"]),
+        1,
+        "the entry made under the new link stays"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn entries_left_by_an_unlinking_while_the_server_was_stopped_go_at_start() {
+    let server = TestServer::start_with(|config| {
+        // What a stopped install holds after `zerohead disconnect`: no link file, and a Connect
+        // entry that belonged to the link.
+        let store = zerohead_store::Store::open(&config.home).unwrap();
+        store.connect_session_opened("phone-1").unwrap().unwrap();
+        store
+            .set_setting("connect_entries_for", "the-old-computer")
+            .unwrap();
+    })
+    .await;
+    let mut client = server.client().await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let devices = client.ok("devices.list", json!({})).await["devices"].clone();
+    assert!(
+        devices
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|device| device.get("connect_device_id").is_none()),
+        "{devices}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_connection_that_falls_behind_the_status_events_stays_open() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    // Far more than the 64 a connection can hold, sent without a pause, so it falls behind.
+    server.server.flood_connect_status_for_tests(200);
+    client.ok("companies.list", json!({})).await;
+    client.event_named("connect.changed").await;
+    client.ok("companies.list", json!({})).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_connectors_method_gives_the_same_answer_through_the_relay_as_on_ws() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+    let outside = standin::Standin::start(standin::Era::Modern).await;
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone();
+    let connector = client
+        .ok(
+            "connectors.create",
+            json!({"company_id": company["id"], "slug": "stand", "name": "Stand-in",
+                   "url": outside.url, "auth": {"type": "none"}}),
+        )
+        .await["connector"]
+        .clone();
+    let by_id = json!({"company_id": company["id"], "connector_id": connector["id"]});
+    for (method, params) in [
+        ("connectors.presets", json!({})),
+        ("connectors.list", json!({"company_id": company["id"]})),
+        // The one method that runs on a task of its own and waits on the outside server.
+        ("connectors.test", by_id.clone()),
+        ("connectors.grants", json!({"company_id": company["id"]})),
+    ] {
+        let on_ws = client.ok(method, params.clone()).await;
+        let by_relay = remote.ok(method, params).await;
+        assert_eq!(on_ws, by_relay, "{method}");
+    }
+    let tested = remote.ok("connectors.test", by_id).await;
+    assert_eq!(tested["ok"], true, "{tested}");
+    // A relay session can change them too, like a paired browser.
+    remote
+        .ok(
+            "connectors.update",
+            json!({"company_id": company["id"], "connector_id": connector["id"], "enabled": false}),
+        )
+        .await;
+    server.stop().await;
 }

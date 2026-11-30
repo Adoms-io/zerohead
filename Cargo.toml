@@ -16,6 +16,7 @@ zerohead-store = { path = "crates/store" }
 zerohead-runner = { path = "crates/runner" }
 zerohead-memory = { path = "crates/memory" }
 zerohead-engine = { path = "crates/engine" }
+zerohead-connectors = { path = "crates/connectors" }
 zerohead-server = { path = "crates/server" }
 zerohead-link = { path = "crates/link" }
 zerohead-fake-agent = { path = "crates/fake-agent" }

@@ -9,7 +9,8 @@
 //!
 //! Events: `user_code`, `registered`, `link_failed`, `status`, `session`,
 //! `push_keys`, `push`.
-//! Commands: `say` (send a message nobody asked for to every session), `push`,
+//! Commands: `say` (send a message nobody asked for to every session), `flood` (send `count`
+//! messages to every session as fast as the link takes them, then report `flooded`), `push`,
 //! `second_link` (open a second relay connection as the same computer),
 //! `shutdown`.
 
@@ -196,6 +197,19 @@ async fn serve(
                         for speaker in speakers {
                             let _ = speaker.send(message.clone().into_bytes()).await;
                         }
+                    }
+                    Some("flood") => {
+                        let count = command["count"].as_u64().unwrap_or(0);
+                        let speakers = shared.speakers.lock().map_err(|err| err.to_string())?.clone();
+                        tokio::spawn(async move {
+                            for n in 0..count {
+                                let message = json!({"kind": "flood", "n": n}).to_string();
+                                for speaker in &speakers {
+                                    let _ = speaker.send(message.clone().into_bytes()).await;
+                                }
+                            }
+                            emit(json!({"event": "flooded", "count": count}));
+                        });
                     }
                     Some("push") => push(&cfg, &computer, &shared, text).await,
                     Some("second_link") => links.push((start(links.len() + 1), "")),

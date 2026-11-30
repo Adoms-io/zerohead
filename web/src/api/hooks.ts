@@ -25,6 +25,21 @@ import type {
   Company,
   CompanyId,
   ConnectStatus,
+  Connector,
+  ConnectorCall,
+  ConnectorGrant,
+  ConnectorId,
+  ConnectorPreset,
+  ConnectorsCallsResult,
+  ConnectorsCreateParams,
+  ConnectorsDeleteParams,
+  ConnectorsGrantParams,
+  ConnectorsRevokeParams,
+  ConnectorsSetCredentialParams,
+  ConnectorsSetToolApprovalParams,
+  ConnectorsTestParams,
+  ConnectorsUpdateParams,
+  ConnectorTestResult,
   CostGroup,
   CostSummaryRow,
   DeviceId,
@@ -1004,5 +1019,162 @@ export function useClearUsageWindow() {
     onError: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.usageWindows() });
     },
+  });
+}
+
+// Connectors
+
+export function useConnectorPresets() {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<ConnectorPreset[]>({
+    queryKey: queryKeys.connectorPresets(),
+    queryFn: async () => (await client.rpc("connectors.presets")).presets,
+    enabled: connected,
+    staleTime: 5 * 60_000,
+  });
+}
+
+export function useConnectors(companyId: CompanyId | null) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Connector[]>({
+    queryKey: companyId ? queryKeys.connectors(companyId) : ["connectors", "none"],
+    queryFn: async () =>
+      (await client.rpc("connectors.list", { company_id: companyId! })).connectors,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export interface ConnectorFilter {
+  connector_id?: ConnectorId;
+  agent_id?: AgentId;
+}
+
+export function useConnectorGrants(
+  companyId: CompanyId | null,
+  filter: ConnectorFilter = {},
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<ConnectorGrant[]>({
+    queryKey: companyId
+      ? queryKeys.connectorGrants(companyId, filter)
+      : ["connector-grants", "none"],
+    queryFn: async () =>
+      (await client.rpc("connectors.grants", { company_id: companyId!, ...filter })).grants,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export function useConnectorCalls(
+  companyId: CompanyId | null,
+  filter: ConnectorFilter = {},
+  pageSize = 20,
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useInfiniteQuery<ConnectorsCallsResult>({
+    queryKey: companyId
+      ? queryKeys.connectorCalls(companyId, filter)
+      : ["connector-calls", "none"],
+    initialPageParam: undefined as string | undefined,
+    queryFn: async ({ pageParam }) =>
+      client.rpc("connectors.calls", {
+        company_id: companyId!,
+        limit: pageSize,
+        ...filter,
+        ...(typeof pageParam === "string" ? { before: pageParam } : {}),
+      }),
+    getNextPageParam: (lastPage) => lastPage.next_before ?? undefined,
+    enabled: connected && Boolean(companyId),
+  });
+}
+
+export type { ConnectorCall };
+
+function invalidateConnectors(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: CompanyId,
+) {
+  void queryClient.invalidateQueries({ queryKey: queryKeys.connectors(companyId) });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.connectorGrantsAll(companyId) });
+  void queryClient.invalidateQueries({ queryKey: queryKeys.approvalsAll(companyId) });
+}
+
+export function useCreateConnector() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ConnectorsCreateParams) =>
+      (await client.rpc("connectors.create", params)).connector,
+    onSuccess: (_connector, params) => invalidateConnectors(queryClient, params.company_id),
+  });
+}
+
+export function useUpdateConnector() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ConnectorsUpdateParams) =>
+      (await client.rpc("connectors.update", params)).connector,
+    onSuccess: (_connector, params) => invalidateConnectors(queryClient, params.company_id),
+  });
+}
+
+export function useSetConnectorCredential() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ConnectorsSetCredentialParams) =>
+      (await client.rpc("connectors.set_credential", params)).connector,
+    onSuccess: (_connector, params) => invalidateConnectors(queryClient, params.company_id),
+  });
+}
+
+export function useSetToolApproval() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ConnectorsSetToolApprovalParams) =>
+      (await client.rpc("connectors.set_tool_approval", params)).connector,
+    onSuccess: (_connector, params) => invalidateConnectors(queryClient, params.company_id),
+  });
+}
+
+export function useDeleteConnector() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ConnectorsDeleteParams) =>
+      client.rpc("connectors.delete", params),
+    onSuccess: (_res, params) => invalidateConnectors(queryClient, params.company_id),
+  });
+}
+
+export function useTestConnector() {
+  const { client } = useApi();
+  return useMutation<ConnectorTestResult, unknown, ConnectorsTestParams>({
+    mutationFn: async (params) => client.rpc("connectors.test", params),
+  });
+}
+
+export function useGrantConnector() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ConnectorsGrantParams) =>
+      (await client.rpc("connectors.grant", params)).grant,
+    onSuccess: (_grant, params) => invalidateConnectors(queryClient, params.company_id),
+  });
+}
+
+export function useRevokeConnector() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ConnectorsRevokeParams) =>
+      client.rpc("connectors.revoke", params),
+    onSuccess: (_res, params) => invalidateConnectors(queryClient, params.company_id),
   });
 }

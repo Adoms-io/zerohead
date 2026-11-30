@@ -64,6 +64,14 @@ pub fn link(home: &Path, url: Option<&str>, relink: bool, name: Option<&str>) ->
     let url = connect_link::service_url(url).map_err(anyhow::Error::msg)?;
     let name = name.map(str::to_owned).unwrap_or_else(default_name);
     let previous = existing.ok().flatten();
+    if let Some(warning) = key_file_warning(
+        cfg!(windows),
+        &absolute(home),
+        profile_folder().as_deref(),
+        roaming_folder().as_deref(),
+    ) {
+        eprintln!("WARNING: {warning}");
+    }
 
     runtime()?.block_on(async {
         let cfg = ConnectConfig::new(url.clone()).context("the service address is not usable")?;
@@ -84,6 +92,8 @@ pub fn link(home: &Path, url: Option<&str>, relink: bool, name: Option<&str>) ->
                 Ok(LoginPoll::Pending | LoginPoll::SlowDown) => {}
                 Ok(LoginPoll::Denied) => bail!("the sign-in was denied"),
                 Ok(LoginPoll::Expired) => bail!("the code expired; run the command again"),
+                // The service did not answer this time: keep asking until the code expires.
+                Err(LinkError::Request) => {}
                 Err(error) => bail!("the sign-in failed: {error}"),
             }
         };
@@ -93,18 +103,30 @@ pub fn link(home: &Path, url: Option<&str>, relink: bool, name: Option<&str>) ->
 
         // The new sign-in is approved: only now let go of the old link, which frees its place
         // in the plan.
-        if let Some(previous) = &previous {
-            unlink_previous(previous).await;
-        }
+        let unlinked_previous = match &previous {
+            Some(previous) => unlink_previous(previous).await,
+            None => false,
+        };
 
         let keys = generate_computer_keys();
-        let computer = match register_computer(&cfg, &session, &name, &keys).await {
+        let registered = register_computer(&cfg, &session, &name, &keys).await;
+        let computer = match registered {
             Ok(computer) => computer,
-            Err(LinkError::PlanLimit) => bail!(
-                "the account's plan allows no more computers. Unlink one in your Connect account, or run this again with --relink on the computer that is linked now"
-            ),
-            Err(error) => bail!("could not link this computer: {error}"),
+            Err(error) => {
+                sign_out(&cfg, &session).await;
+                if unlinked_previous {
+                    // The old link is dead at the service now; don't leave it looking usable.
+                    let _ = connect_link::remove(home);
+                    bail!(
+                        "{}. This computer is now unlinked: the previous link was removed at the service. Link it again with `zerohead connect --url {}`.",
+                        register_error(&error),
+                        url.as_str().trim_end_matches('/')
+                    );
+                }
+                bail!("{}", register_error(&error));
+            }
         };
+        sign_out(&cfg, &session).await;
         drop(session);
         let stored = StoredLink {
             service_url: url.as_str().trim_end_matches('/').to_owned(),
@@ -113,10 +135,9 @@ pub fn link(home: &Path, url: Option<&str>, relink: bool, name: Option<&str>) ->
             account,
             linked_at: now_ms(),
         };
+        // A running server removes the previous link's devices from the list when it sees the
+        // file change.
         connect_link::save(home, &stored).context("could not store the link")?;
-        if previous.is_some() {
-            Store::open(home)?.remove_connect_devices_from_list()?;
-        }
         println!(
             "Linked to {} ({}) as \"{name}\".",
             stored.account.email, stored.service_url
@@ -126,12 +147,26 @@ pub fn link(home: &Path, url: Option<&str>, relink: bool, name: Option<&str>) ->
     })
 }
 
-async fn unlink_previous(previous: &StoredLink) {
+fn register_error(error: &LinkError) -> String {
+    match error {
+        LinkError::PlanLimit => "the account's plan allows no more computers. Unlink one in your Connect account, or run this again with --relink on the computer that is linked now".to_owned(),
+        error => format!("could not link this computer: {error}"),
+    }
+}
+
+/// Signs the account session out at the service. The computer never needs it again; a failure
+/// only leaves it to expire.
+async fn sign_out(cfg: &ConnectConfig, session: &zerohead_link::AccountSession) {
+    let _ = tokio::time::timeout(UNLINK_TIMEOUT, zerohead_link::sign_out(cfg, session)).await;
+}
+
+/// `true` when the service removed the previous registration.
+async fn unlink_previous(previous: &StoredLink) -> bool {
     let Ok(url) = connect_link::service_url(&previous.service_url) else {
-        return;
+        return false;
     };
     let Ok(cfg) = ConnectConfig::new(url) else {
-        return;
+        return false;
     };
     match tokio::time::timeout(
         UNLINK_TIMEOUT,
@@ -139,10 +174,16 @@ async fn unlink_previous(previous: &StoredLink) {
     )
     .await
     {
-        Ok(Ok(())) => println!("The previous link was removed at the service."),
-        _ => println!(
-            "The previous link could not be removed at the service; remove it in your Connect account."
-        ),
+        Ok(Ok(())) => {
+            println!("The previous link was removed at the service.");
+            true
+        }
+        _ => {
+            println!(
+                "The previous link could not be removed at the service; remove it in your Connect account."
+            );
+            false
+        }
     }
 }
 
@@ -183,10 +224,9 @@ pub fn disconnect(home: &Path) -> Result<()> {
             ),
         }
     }
+    // A running server removes the Connect devices from the list when it sees the file go;
+    // a stopped one does when it next starts.
     connect_link::remove(home).context("could not remove the link file")?;
-    if home.join("instance.sqlite").is_file() {
-        Store::open(home)?.remove_connect_devices_from_list()?;
-    }
     println!(
         "Unlinked. A running server drops the relay connection and every remote session within a second."
     );
@@ -195,7 +235,16 @@ pub fn disconnect(home: &Path) -> Result<()> {
 
 /// `zerohead connect status`
 pub fn status(home: &Path, server: SocketAddr) -> Result<()> {
-    match connect_link::load(home) {
+    let linked = connect_link::load(home);
+    if let Some(warning) = key_file_warning(
+        cfg!(windows),
+        &absolute(home),
+        profile_folder().as_deref(),
+        roaming_folder().as_deref(),
+    ) {
+        println!("Warning: {}", warning.lines().next().unwrap_or(warning));
+    }
+    match &linked {
         Ok(Some(stored)) => {
             println!(
                 "Connect: linked to {} at {}",
@@ -225,8 +274,8 @@ pub fn status(home: &Path, server: SocketAddr) -> Result<()> {
             println!("Relay: {relay}");
             let connected: Vec<_> = status.devices.iter().filter(|d| d.sessions > 0).collect();
             println!("Devices connected now: {}", connected.len());
-            if status.relay == RelayState::NotLinked && status.linked {
-                println!("The server has not picked up the link yet.");
+            if let Some(hint) = link_hint(matches!(linked, Ok(Some(_))), &status) {
+                println!("{hint}");
             }
         }
     } else {
@@ -268,4 +317,146 @@ pub fn allow(home: &Path, connect_device_id: &str) -> Result<()> {
     }
     println!("Allowed {id} again. A running server lets it in within a second.");
     Ok(())
+}
+
+/// What to say when the running server's status and the link file disagree: the server reads
+/// the file every half second.
+fn link_hint(file_linked: bool, status: &ConnectStatus) -> Option<&'static str> {
+    match (file_linked, status.linked) {
+        (true, false) if status.relay == RelayState::NotLinked => {
+            Some("The server has not picked up the link yet.")
+        }
+        (false, true) => Some("The server has not seen the unlinking yet."),
+        _ => None,
+    }
+}
+
+fn absolute(path: &Path) -> std::path::PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// The user's roaming profile folder on Windows (`%APPDATA%`), which may be copied to a file
+/// server.
+fn roaming_folder() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(std::path::PathBuf::from)
+}
+
+/// The user's profile folder on Windows.
+fn profile_folder() -> Option<std::path::PathBuf> {
+    std::env::var_os("USERPROFILE").map(std::path::PathBuf::from)
+}
+
+/// On Windows the link file's privacy rests on its folder's access list (zerohead sets none of
+/// its own). A data folder under the user's local profile is private to the user; one under the
+/// roaming profile may be copied to a file server, and one elsewhere may not be private at all.
+/// The check compares the paths' text: it does not follow a link or junction that leads out of
+/// the profile. `None` when there is nothing to warn about.
+fn key_file_warning(
+    windows: bool,
+    home: &Path,
+    profile: Option<&Path>,
+    roaming: Option<&Path>,
+) -> Option<&'static str> {
+    if !windows {
+        return None;
+    }
+    if roaming.is_some_and(|roaming| is_inside(home, roaming)) {
+        return Some(
+            "the data folder is in your roaming profile folder.\nThe file with this computer's Connect key may be copied to a file server with your roaming profile. Use a data folder in your local profile (%LOCALAPPDATA%\\zerohead, the default), for example with ZEROHEAD_HOME.",
+        );
+    }
+    if profile.is_some_and(|profile| is_inside(home, profile)) {
+        return None;
+    }
+    Some(
+        "the data folder is outside your user profile folder.\nThe file with this computer's Connect key is protected only by that folder's permissions, and other users of this computer may be able to read it. Use a data folder under your profile (the default), or limit the folder to your account.",
+    )
+}
+
+/// Whether `path` is `folder` or inside it. Windows paths are compared without regard to case.
+fn is_inside(path: &Path, folder: &Path) -> bool {
+    let fold = |component: std::path::Component<'_>| {
+        component.as_os_str().to_string_lossy().to_lowercase()
+    };
+    let mut path = path.components().map(fold);
+    folder
+        .components()
+        .map(fold)
+        .all(|part| path.next().as_deref() == Some(part.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn a_data_folder_outside_the_profile_is_warned_about_on_windows_only() {
+        let profile = PathBuf::from("/Users/Alice");
+        let roaming = PathBuf::from("/Users/Alice/AppData/Roaming");
+        for inside in [
+            "/Users/Alice/AppData/Local/zerohead",
+            "/users/alice/data",
+            "/Users/Alice",
+        ] {
+            assert!(
+                key_file_warning(true, Path::new(inside), Some(&profile), Some(&roaming)).is_none(),
+                "{inside}"
+            );
+        }
+        for outside in [
+            "/zerohead",
+            "/Users/Alicia/zerohead",
+            "/Users",
+            "/Shared/zerohead",
+        ] {
+            assert!(
+                key_file_warning(true, Path::new(outside), Some(&profile), Some(&roaming))
+                    .is_some(),
+                "{outside}"
+            );
+        }
+        assert!(key_file_warning(true, Path::new("/Users/Alice/x"), None, None).is_some());
+        assert!(key_file_warning(false, Path::new("/zerohead"), Some(&profile), None).is_none());
+        // Under the roaming folder, which is inside the profile, it warns too: also the old
+        // default when LOCALAPPDATA is missing.
+        let warning = key_file_warning(
+            true,
+            Path::new("/Users/Alice/AppData/Roaming/zerohead"),
+            Some(&profile),
+            Some(&roaming),
+        );
+        assert!(warning.is_some_and(|text| text.contains("roaming")));
+        assert!(
+            key_file_warning(
+                false,
+                Path::new("/Users/Alice/AppData/Roaming/zerohead"),
+                Some(&profile),
+                Some(&roaming)
+            )
+            .is_none()
+        );
+    }
+
+    fn status(linked: bool, relay: RelayState) -> ConnectStatus {
+        ConnectStatus {
+            linked,
+            service_url: None,
+            computer_id: None,
+            account: None,
+            relay,
+            detail: None,
+            retry_at: None,
+            devices: vec![],
+        }
+    }
+
+    #[test]
+    fn status_says_when_the_server_has_not_caught_up_with_the_link_file() {
+        assert!(link_hint(true, &status(false, RelayState::NotLinked)).is_some());
+        assert!(link_hint(false, &status(true, RelayState::Online)).is_some());
+        assert!(link_hint(true, &status(true, RelayState::Online)).is_none());
+        assert!(link_hint(false, &status(false, RelayState::NotLinked)).is_none());
+        assert!(link_hint(true, &status(false, RelayState::Failed)).is_none());
+    }
 }

@@ -198,6 +198,10 @@ pub struct Approval {
     pub decided_by: Option<String>,
     pub decided_at: Option<i64>,
     pub reason: Option<String>,
+    /// Set for an approval of kind `external_action`: the outside call it is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub external: Option<crate::connectors::ExternalAction>,
     pub created_at: i64,
     pub updated_at: i64,
 }

@@ -201,3 +201,128 @@ async fn the_computer_lists_device_names_and_unlinks_itself_with_its_credential(
         Err(zerohead_link::LinkError::Unlinked)
     );
 }
+
+/// Sends `count` frames on `session` and waits until the device has `expected` of them.
+async fn spend_the_budget(session: &Session, channel: &mut zerohead_link::testing::FakeChannel) {
+    let sender = session.outgoing.clone();
+    tokio::spawn(async move {
+        for n in 0..600u32 {
+            if sender.send(n.to_be_bytes().to_vec()).await.is_err() {
+                return;
+            }
+        }
+    });
+    for _ in 0..500 {
+        channel.recv(PATIENCE).await.expect("a paced frame");
+    }
+    // The rest are held by the pacer: nothing more arrives now.
+    assert!(matches!(
+        channel.recv(Duration::from_millis(300)).await,
+        Err((0, _))
+    ));
+}
+
+#[tokio::test]
+async fn a_close_takes_effect_at_once_even_when_the_budget_is_spent() {
+    let (service, _, _, link, mut sessions, _) = start().await;
+    let device = service.add_device("phone");
+    let mut channel = service.connect(&device);
+    let session = sessions.recv().await.unwrap();
+    spend_the_budget(&session, &mut channel).await;
+
+    let started = std::time::Instant::now();
+    let (_parts, closer) = session.split();
+    closer.close(4401, "unauthorized").wait().await;
+    // Nothing that was queued for the session reaches the device after the close: its next
+    // event is the close itself.
+    assert_eq!(
+        channel.recv(Duration::from_millis(900)).await,
+        Err((4401, "unauthorized".into()))
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "{:?}",
+        started.elapsed()
+    );
+    link.shutdown().await;
+}
+
+#[tokio::test]
+async fn sockets_opened_quickly_by_a_refused_device_never_push_the_computer_past_the_relay_limit() {
+    let (service, _, _, link, _sessions, pins) = start().await;
+    let device = service.add_device("phone");
+    pins.refused.lock().unwrap().insert(device.id.clone());
+    let mut channels: Vec<_> = (0..700).map(|_| service.open_socket(&device.id)).collect();
+    // Every one of them is closed in the end, the ones past the limit when there is room.
+    for channel in &mut channels {
+        assert_eq!(channel.closed(Duration::from_secs(30)).await, Some(4401));
+    }
+    let most = service.most_computer_frames_in(Duration::from_secs(10));
+    assert!(
+        most <= 590,
+        "the computer wrote {most} frames in ten seconds"
+    );
+    link.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inbound_frames_are_read_while_the_data_queue_is_full() {
+    let (service, _, _, link, mut sessions, pins) = start().await;
+    let busy = service.add_device("busy");
+    let mut channel = service.connect(&busy);
+    let session = sessions.recv().await.unwrap();
+    // Large frames and a relay that reads slowly keep the computer's data queue full.
+    service.set_read_delay(Duration::from_millis(2));
+    let sender = session.outgoing.clone();
+    let writer = tokio::spawn(async move {
+        for _ in 0..450u32 {
+            if sender.send(vec![7u8; 64 * 1024]).await.is_err() {
+                return;
+            }
+        }
+    });
+    for _ in 0..20 {
+        channel.recv(PATIENCE).await.expect("data is flowing");
+    }
+    // A refused device's socket opens while the queue is full of data; the computer reads its
+    // `OPEN` and closes it without waiting for the queue to drain.
+    let refused = service.add_device("refused");
+    pins.refused.lock().unwrap().insert(refused.id.clone());
+    let before = service.computer_frame_count();
+    let mut turned_away = service.open_socket(&refused.id);
+    assert_eq!(turned_away.closed(PATIENCE).await, Some(4401));
+    let at = service.frames_before_close(turned_away.conn_id).unwrap();
+    assert!(
+        // Measured: 3 with a fair `select!`, 61 when data had priority over inbound frames.
+        at - before < 30,
+        "the OPEN waited behind {} data frames",
+        at - before
+    );
+    service.set_read_delay(Duration::ZERO);
+    writer.await.unwrap();
+    drop(session);
+    link.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_with_a_code_wins_over_the_drop_that_follows_it() {
+    let (service, _, _, link, mut sessions, _) = start().await;
+    let device = service.add_device("phone");
+    // Without the fix this failed within the first few rounds.
+    for _ in 0..100 {
+        let mut channel = service.connect(&device);
+        let session = sessions.recv().await.unwrap();
+        let (parts, closer) = session.split();
+        // What a server does when a session ends: close with its code, then drop the session,
+        // whose own close (1000) then follows in the data queue.
+        // On another worker than the socket task, as on a server.
+        tokio::spawn(async move {
+            let _ = closer.close(4401, "unauthorized");
+            drop(parts);
+        })
+        .await
+        .unwrap();
+        assert_eq!(channel.closed(PATIENCE).await, Some(4401));
+    }
+    link.shutdown().await;
+}

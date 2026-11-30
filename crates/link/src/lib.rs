@@ -23,10 +23,10 @@ pub use crypto::{
 };
 pub use framing::{CloseFrame, Frame, FrameType};
 pub use http::{
-    account_info, list_account_devices, poll_device_login, register_computer, send_push,
+    account_info, list_account_devices, poll_device_login, register_computer, send_push, sign_out,
     start_device_login, unlink_computer, unlink_this_computer,
 };
-pub use relay::{Link, LinkStatus, Session, SessionCloser, SessionParts, Urgency};
+pub use relay::{CloseDone, Link, LinkStatus, Session, SessionCloser, SessionParts, Urgency};
 
 const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);

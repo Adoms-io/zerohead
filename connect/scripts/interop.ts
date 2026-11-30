@@ -784,6 +784,61 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     }
   });
 
+  // --- The pacing margin, against the real relay code --------------------------
+  await check("the computer sends at its full budget, bunched by 5 seconds, and the relay keeps it connected", async () => {
+    // Three windows' worth of the link's data budget (500 per 16 s), while the frames the
+    // computer writes are held back by up to 5 seconds and reach the relay in bunches, as after
+    // a stalled network. The relay closes a computer that sends 600 in its 10 s. With the link's
+    // old 11 s window this check fails.
+    const total = 1_500;
+    const closesBefore = proxy.closes.length;
+    const statusesBefore = computer.count("status");
+    const releasedBefore = proxy.released.length;
+    proxy.hold("computer", "to-service");
+    computer.command({ cmd: "flood", count: total });
+    let received = 0;
+    const receiving = (async () => {
+      while (received < total) {
+        const message = JSON.parse(utf8Decode(await channel.receive())) as Json;
+        if (message["kind"] === "flood") received++;
+      }
+    })();
+    const releasing = (async () => {
+      // The worst case for a 5 s spread first: the first window's frames are held for 5 s,
+      // and the next window's go straight through, so both reach the relay as close together
+      // as the link's window allows. Then frames are bunched every 5 s for the rest.
+      await sleep(5_000);
+      proxy.release("computer", "to-service", true);
+      await sleep(13_000);
+      proxy.hold("computer", "to-service");
+      while (received < total) {
+        await sleep(5_000);
+        proxy.release("computer", "to-service");
+      }
+    })();
+    await within(receiving, 120_000, "every flooded message to arrive");
+    proxy.release("computer", "to-service", true);
+    await releasing;
+    await computer.next("flooded");
+    const computerCloses = proxy.closes.slice(closesBefore).filter((c) => c.socket === "computer");
+    assert(computerCloses.length === 0, `the relay closed the computer: ${JSON.stringify(computerCloses)}`);
+    const offline = computer.events
+      .filter((event) => event["event"] === "status")
+      .slice(statusesBefore)
+      .filter((event) => event["status"] !== "online");
+    assert(offline.length === 0, `the computer's link went ${JSON.stringify(offline)}`);
+    // What the relay got from the computer in its worst 10 seconds.
+    const arrivals = proxy.released.slice(releasedBefore).map((entry) => entry.at);
+    let most = 0;
+    for (let end = 0, start = 0; end < arrivals.length; end++) {
+      while (arrivals[end]! - arrivals[start]! >= 10_000) start++;
+      most = Math.max(most, end - start + 1);
+    }
+    console.log(`      (the relay received at most ${most} frames from the computer in 10 s)`);
+    assert(most <= 590, `the relay received ${most} frames in 10 s`);
+    await ask(channel, secret("AFTER-FLOOD"));
+  });
+
   // --- Tampering -------------------------------------------------------------
   const flipLastBit = (data: Buffer): Buffer => {
     const copy = Buffer.from(data);
@@ -1146,12 +1201,13 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
   }
   const relayConnections = () => computerRequests().filter((r) => r.path === "/v1/relay/computer").length;
 
-  await check("zerohead serve that was never linked contacts no service", async () => {
-    const before = computerRequests().length;
-    await sleep(2_000);
-    assert(computerRequests().length === before, "an unlinked server made a request to the service");
+  // A server that was never linked does not know this service's address, so counting its
+  // requests here would prove nothing; that it contacts no service holds by construction (the
+  // server starts a link only from its link file). This checks that it starts unlinked.
+  await check("zerohead serve starts unlinked", async () => {
     const status = await zerohead("connect", "status");
     assert(status.includes("Connect: not linked"), `status said: ${status}`);
+    assert(status.includes("Server: running"), `status said: ${status}`);
   });
 
   await check("zerohead connect refuses an address that is not https", async () => {

@@ -6,6 +6,7 @@ import type {
   BudgetsListResult,
   Company,
   CompanyId,
+  Connector,
   EventFrame,
   MemoryChange,
   MemoryChangesResult,
@@ -92,6 +93,20 @@ export const queryKeys = {
     groupBy: "agent" | "day",
   ) => ["costs", companyId, from, to, groupBy] as const,
   usageWindows: () => ["usage-windows"] as const,
+  connectorPresets: () => ["connector-presets"] as const,
+  connectors: (companyId: CompanyId) => ["connectors", companyId] as const,
+  connectorGrantsAll: (companyId: CompanyId) =>
+    ["connector-grants", companyId] as const,
+  connectorGrants: (
+    companyId: CompanyId,
+    filter?: { connector_id?: string; agent_id?: string },
+  ) => ["connector-grants", companyId, filter ?? {}] as const,
+  connectorCallsAll: (companyId: CompanyId) =>
+    ["connector-calls", companyId] as const,
+  connectorCalls: (
+    companyId: CompanyId,
+    filter?: { connector_id?: string; agent_id?: string },
+  ) => ["connector-calls", companyId, filter ?? {}] as const,
 };
 
 /**
@@ -385,6 +400,42 @@ export function applyEventToQueryCache(
         void queryClient.invalidateQueries({ queryKey: queryKeys.tasksAll(companyId) });
         void queryClient.invalidateQueries({ queryKey: queryKeys.memoryPagesAll(companyId) });
       }
+      return;
+    }
+
+    case "connector.created":
+    case "connector.updated": {
+      const connector: Connector = frame.data.connector;
+      queryClient.setQueryData<Connector[]>(queryKeys.connectors(companyId), (prev) =>
+        upsertIfLoaded(prev, connector),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      // A changed address or credential retires approvals.
+      void queryClient.invalidateQueries({ queryKey: queryKeys.approvalsAll(companyId) });
+      return;
+    }
+
+    case "connector.deleted": {
+      const id = frame.data.connector_id;
+      queryClient.setQueryData<Connector[]>(queryKeys.connectors(companyId), (prev) =>
+        prev ? prev.filter((connector) => connector.id !== id) : prev,
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.connectorGrantsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.approvalsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "connector.granted":
+    case "connector.revoked": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.connectorGrantsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "connector.call": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.connectorCallsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       return;
     }
 

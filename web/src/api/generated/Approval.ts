@@ -2,6 +2,7 @@
 import type { AgentId } from "./AgentId";
 import type { ApprovalId } from "./ApprovalId";
 import type { ApprovalStatus } from "./ApprovalStatus";
+import type { ExternalAction } from "./ExternalAction";
 import type { RunId } from "./RunId";
 import type { TaskId } from "./TaskId";
 
@@ -9,4 +10,8 @@ export type Approval = { id: ApprovalId, kind: string, title: string, details: s
 /**
  * The request moved its task to `blocked`, so deciding it may move the task back to `todo`.
  */
-blocked_task: boolean, status: ApprovalStatus, decided_by: string | null, decided_at: number | null, reason: string | null, created_at: number, updated_at: number, };
+blocked_task: boolean, status: ApprovalStatus, decided_by: string | null, decided_at: number | null, reason: string | null, 
+/**
+ * Set for an approval of kind `external_action`: the outside call it is about.
+ */
+external?: ExternalAction, created_at: number, updated_at: number, };
