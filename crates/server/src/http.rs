@@ -164,10 +164,14 @@ async fn serve_web_file(web_dir: &Path, uri: Uri) -> Response {
     {
         return StatusCode::NOT_FOUND.into_response();
     }
+    // A path ending in `/` names a folder, never a file. Linux and Windows refuse to resolve
+    // `file/` by themselves; macOS resolves it to the file, so say it here and every system
+    // answers alike (and as the app inside the program does).
+    let names_folder = uri.path().ends_with('/');
     let mut target = web_dir.join(&relative);
     let canonical = tokio::fs::canonicalize(&target).await;
     let resolved = match canonical {
-        Ok(path) if path.starts_with(&root) && path.is_file() => path,
+        Ok(path) if path.starts_with(&root) && path.is_file() && !names_folder => path,
         Ok(path) if !path.starts_with(&root) => return StatusCode::NOT_FOUND.into_response(),
         Ok(_) => {
             relative = Path::new("index.html").to_path_buf();
