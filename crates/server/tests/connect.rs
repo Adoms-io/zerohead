@@ -1095,7 +1095,10 @@ async fn a_connect_device_notification_is_not_sent_when_the_device_list_cannot_b
     let server = TestServer::start_with(move |config| config.push = Some(transport)).await;
     let store = server.server.store();
     let company = store.create_company("Acme").unwrap();
-    let device = store.connect_session_opened("phone-1").unwrap().unwrap();
+    let device = store
+        .connect_session_opened("phone-1", "the-old-computer")
+        .unwrap()
+        .unwrap();
     let keys = zerohead_link::testing::TestDevice::new().public_key();
     let b64 = |bytes: &[u8]| {
         use ct_codecs::{Base64UrlSafeNoPadding, Encoder};
@@ -1265,7 +1268,10 @@ async fn entries_left_by_an_unlinking_while_the_server_was_stopped_go_at_start()
         // What a stopped install holds after `zerohead disconnect`: no link file, and a Connect
         // entry that belonged to the link.
         let store = zerohead_store::Store::open(&config.home).unwrap();
-        store.connect_session_opened("phone-1").unwrap().unwrap();
+        store
+            .connect_session_opened("phone-1", "the-old-computer")
+            .unwrap()
+            .unwrap();
         store
             .set_setting("connect_entries_for", "the-old-computer")
             .unwrap();
@@ -1354,5 +1360,222 @@ async fn a_refusal_the_server_reads_before_the_link_does_still_says_device_refus
         refused.closed_with().await,
         Some((4401, "device_refused".to_owned()))
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_relay_session_watches_a_busy_run_to_the_end_in_batches() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone();
+    remote
+        .ok("events.subscribe", json!({"company_id": company["id"]}))
+        .await;
+    let mut agent = fake_agent("busy_log");
+    agent["env"]["ZEROHEAD_FAKE_LINES"] = json!("2500");
+    let ada = client
+        .ok(
+            "agents.create",
+            json!({"company_id": company["id"], "name": "Ada", "title": "Engineer",
+                   "adapter": "claude_code", "adapter_config": agent}),
+        )
+        .await["agent"]
+        .clone();
+    let frames_before = remote.frames;
+    let computer_frames_before = service.computer_frame_count();
+    let started = std::time::Instant::now();
+    client
+        .ok(
+            "agents.run_now",
+            json!({"company_id": company["id"], "agent_id": ada["id"]}),
+        )
+        .await;
+    // Every line of the run's log, once and in order, then the end of the run.
+    let mut run_id = None;
+    let mut next_seq = 1;
+    loop {
+        let frame = match remote.events.pop_front() {
+            Some(frame) => frame,
+            None => remote
+                .frame()
+                .await
+                .unwrap_or_else(|end| panic!("the session was closed: {end:?}")),
+        };
+        match frame["event"].as_str() {
+            Some("run.started") => run_id = Some(frame["data"]["run"]["id"].clone()),
+            Some("run.event") => {
+                assert_eq!(Some(&frame["data"]["run_id"]), run_id.as_ref());
+                assert_eq!(
+                    frame["data"]["entry"]["seq"], next_seq,
+                    "events arrive once and in order"
+                );
+                next_seq += 1;
+            }
+            Some("run.finished") => break,
+            _ => {}
+        }
+    }
+    let events = next_seq - 1;
+    let frames = remote.frames - frames_before;
+    let written = service.computer_frame_count() - computer_frames_before;
+    eprintln!(
+        "busy run: {events} log events reached the device in {frames} messages ({written} frames written) in {:?}",
+        started.elapsed()
+    );
+    assert!(events >= 2_500, "{events} log events");
+    // Batches, whatever the machine's speed: events that go alone while the budget lasts are
+    // at most its 500 a window, and every event after that waits and is joined.
+    assert!(
+        written * 4 < events,
+        "{events} events took {written} frames"
+    );
+    remote.ok("companies.list", json!({})).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_status_lists_the_current_links_devices_and_every_refused_one() {
+    let (first, server, mut client) = linked_server().await;
+    let kept = first.add_device("first account's phone");
+    let refused = first.add_device("first account's tablet");
+    open_remote(&first, &kept).await.channel.close();
+    open_remote(&first, &refused).await.channel.close();
+    client
+        .ok("connect.refuse", json!({"connect_device_id": refused.id}))
+        .await;
+
+    // Linked again, to another account at another service (what `zerohead connect --relink`
+    // writes).
+    let second = FakeService::start().await;
+    let relinked = link_at(&second).await;
+    connect_link::save(&home(&server), &relinked).unwrap();
+    let mut online = false;
+    for _ in 0..200 {
+        let status = client.ok("connect.status", json!({})).await["status"].clone();
+        if status["computer_id"] == relinked.computer.computer_id.as_str()
+            && status["relay"] == "online"
+        {
+            online = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(online, "the server took the new link");
+    let phone = second.add_device("second account's phone");
+    open_remote(&second, &phone).await.channel.close();
+
+    let status = client.ok("connect.status", json!({})).await["status"].clone();
+    let mut listed: Vec<(String, bool)> = status["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                d["connect_device_id"].as_str().unwrap().to_owned(),
+                d["refused"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    listed.sort();
+    let mut expected = vec![(phone.id.clone(), false), (refused.id.clone(), true)];
+    expected.sort();
+    assert_eq!(listed, expected, "{status}");
+    // The answer also says which server this is.
+    let answer = client.ok("connect.status", json!({})).await;
+    assert_eq!(answer["server"]["api_level"], 1);
+    assert_eq!(answer["server"]["min_app_level"], 1);
+    assert_eq!(answer["server"]["version"], env!("CARGO_PKG_VERSION"));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn auth_login_reports_the_server_version_and_levels() {
+    let server = TestServer::start().await;
+    let token = server.pair("Laptop").await;
+    let mut client = server.connect().await;
+    let login = client.ok("auth.login", json!({"token": token})).await;
+    assert_eq!(
+        login["server"],
+        json!({"version": env!("CARGO_PKG_VERSION"), "api_level": 1, "min_app_level": 1})
+    );
+    // `connect.changed` does not carry it.
+    server.server.flood_connect_status_for_tests(1);
+    let event = client.event_named("connect.changed").await;
+    assert!(event["data"].get("server").is_none(), "{event}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_relay_session_may_have_four_connection_tests_running_and_is_served_meanwhile() {
+    let service = FakeService::start().await;
+    let stored = link_at(&service).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = zerohead_server::Config {
+        home: dir.path().join("data"),
+        bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        port: 0,
+        web_dir: dir.path().join("no-web-app"),
+        allowed_hosts: Vec::new(),
+        engine: zerohead_engine::EngineConfig {
+            tick: Duration::from_millis(20),
+            ..zerohead_engine::EngineConfig::default()
+        },
+        push: Some(Arc::new(Recorder::default())),
+    };
+    connect_link::save(&config.home, &stored).unwrap();
+    let limits = zerohead_connectors::Limits {
+        connect_timeout: Duration::from_secs(3),
+        list_timeout: Duration::from_secs(3),
+        call_timeout: Duration::from_secs(3),
+        ..zerohead_connectors::Limits::default()
+    };
+    let server = TestServer {
+        server: zerohead_server::Server::start_with_limits(config, limits)
+            .await
+            .unwrap(),
+        dir,
+    };
+    let mut client = server.client().await;
+    until_relay(&mut client, "online").await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+
+    let outside = standin::Standin::start(standin::Era::Modern).await;
+    outside.trick(|tricks| tricks.hang_on = Some("tools/list"));
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone();
+    let connector = client
+        .ok(
+            "connectors.create",
+            json!({"company_id": company["id"], "slug": "slow", "name": "Slow",
+                   "url": outside.url, "auth": {"type": "none"}}),
+        )
+        .await["connector"]
+        .clone();
+    for id in ["t1", "t2", "t3", "t4", "t5"] {
+        remote.send_text(
+            &json!({"id": id, "method": "connectors.test",
+                    "params": {"company_id": company["id"], "connector_id": connector["id"]}})
+            .to_string(),
+        );
+    }
+    remote.send_text(r#"{"id":"meanwhile","method":"companies.list"}"#);
+    let mut answers = Vec::new();
+    while answers.len() < 6 {
+        let frame = remote.frame().await.expect("the session stays open");
+        if frame.get("event").is_none() {
+            answers.push(frame);
+        }
+    }
+    let ids: Vec<&str> = answers.iter().map(|a| a["id"].as_str().unwrap()).collect();
+    // The fifth is refused at once and the other request is answered while the four wait on
+    // the outside server; the four answer last, when their limit is up.
+    assert_eq!(&ids[..2], &["t5", "meanwhile"], "{answers:?}");
+    assert_eq!(answers[0]["error"]["code"], "conflict");
+    assert_eq!(answers[1]["ok"], true);
+    for answer in &answers[2..] {
+        assert_eq!(answer["ok"], true, "{answer}");
+        assert_eq!(answer["result"]["ok"], false, "{answer}");
+    }
     server.stop().await;
 }

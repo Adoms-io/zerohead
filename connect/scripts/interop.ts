@@ -1258,10 +1258,15 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
   const [zhComputer] = await zhPhone.listComputers();
   assert(zhComputer && zhComputer.online, "the linked zerohead is not listed online");
 
-  /** zerohead's client protocol inside a channel: JSON, in pieces flagged 0x01 (more) and 0x00 (last). */
+  /**
+   * zerohead's client protocol inside a channel: JSON, in pieces flagged 0x01 (more) and 0x00
+   * (last). A joined message is one envelope or a batch (an array of envelopes, in order).
+   */
   class ZeroheadApi {
     private nextId = 0;
     private readonly events: Json[] = [];
+    private readonly batched: Json[] = [];
+    batches = 0;
     constructor(readonly channel: DeviceChannel) {}
 
     async sendText(text: string): Promise<void> {
@@ -1277,6 +1282,8 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     }
 
     async frame(): Promise<Json> {
+      const waiting = this.batched.shift();
+      if (waiting) return waiting;
       const pieces: Uint8Array[] = [];
       for (;;) {
         const message = await within(this.channel.receive(), 15_000, "a message from zerohead");
@@ -1284,7 +1291,12 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
         if (message[0] === 0x00) break;
         assert(message[0] === 0x01, `unknown piece flag ${message[0]}`);
       }
-      return JSON.parse(utf8Decode(Buffer.concat(pieces))) as Json;
+      const message = JSON.parse(utf8Decode(Buffer.concat(pieces))) as Json | Json[];
+      if (!Array.isArray(message)) return message;
+      assert(message.length > 0, "an empty batch");
+      this.batches++;
+      this.batched.push(...message.slice(1));
+      return message[0]!;
     }
 
     async call(method: string, params: Json = {}): Promise<Json> {
@@ -1327,7 +1339,10 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     await zh.call("projects.create", { company_id: created["id"], name: projectName, path: tmp });
     const projectEvent = await zh.event("project.created");
     assert(projectEvent["company_id"] === created["id"], "the project event is for another company");
-    const status = ((await zh.call("connect.status"))["status"] as Json)["devices"] as Json[];
+    const statusAnswer = await zh.call("connect.status");
+    const server = statusAnswer["server"] as Json;
+    assert(server["api_level"] === 1 && server["min_app_level"] === 1, `server: ${JSON.stringify(server)}`);
+    const status = (statusAnswer["status"] as Json)["devices"] as Json[];
     const me = status.find((entry) => entry["connect_device_id"] === zhDevice.id);
     assert(me && me["sessions"] === 1, `zerohead does not list this session: ${JSON.stringify(status)}`);
     const devices = (await zh.call("devices.list"))["devices"] as Json[];
@@ -1371,9 +1386,11 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
 
   await check("a device refused on the computer is turned away, until it is allowed again", async () => {
     await zerohead("connect", "refuse", zhDevice.id);
-    await expectClose(zh.channel, 4401, "the refused device's session");
+    const ended = await expectClose(zh.channel, 4401, "the refused device's session");
+    assert(ended.reason === "device_refused", `the refused session closed with ${ended.reason}`);
     const turnedAway = await zhPhone.connect({ computerId: zhComputer.id, deviceId: zhDevice.id });
-    await expectClose(turnedAway, 4401, "a new session of the refused device");
+    const away = await expectClose(turnedAway, 4401, "a new session of the refused device");
+    assert(away.reason === "device_refused", `a refused device was turned away with ${away.reason}`);
     await zerohead("connect", "allow", zhDevice.id);
     // The CLI writes only the data directory; the running server reads it every half second.
     await sleep(1_500);

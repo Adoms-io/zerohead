@@ -191,6 +191,8 @@ pub(crate) async fn serve<T: Transport>(
     let _end_tests = tests_cancel.clone().drop_guard();
     let (answers, mut answered) = tokio::sync::mpsc::unbounded_channel::<zerohead_core::Response>();
     let tests_running = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // When the device was last found in the database, for the event branches.
+    let mut checked_at: Option<tokio::time::Instant> = None;
     let mut events = state.engine.subscribe();
     let mut install_events = state.connect.subscribe();
     let mut revoked = state.revoked.subscribe();
@@ -259,7 +261,7 @@ pub(crate) async fn serve<T: Transport>(
                         continue;
                     }
                     if let Some(device) = &session.device
-                        && !device_exists(state, device).await
+                        && !still_there(state, device, &mut checked_at).await
                     {
                         return Ended::Revoked;
                     }
@@ -280,7 +282,7 @@ pub(crate) async fn serve<T: Transport>(
             event = install_events.recv() => match event {
                 Ok(status) => {
                     let Some(device) = &session.device else { continue };
-                    if !device_exists(state, device).await {
+                    if !still_there(state, device, &mut checked_at).await {
                         return Ended::Revoked;
                     }
                     session.seq += 1;
@@ -310,6 +312,26 @@ pub(crate) async fn serve<T: Transport>(
 
 fn revoke_error_requires_close(error: &Result<DeviceId, RecvError>) -> bool {
     matches!(error, Err(RecvError::Lagged(_)) | Err(RecvError::Closed))
+}
+
+/// How long an event branch trusts the last "the device still exists". A request always looks
+/// again; a busy run makes thousands of events, and one database look per event leaves the
+/// connection behind. A revocation closes the connection at once anyway (`revoked`).
+const DEVICE_RECHECK: Duration = Duration::from_millis(100);
+
+/// [`device_exists`], at most once per [`DEVICE_RECHECK`] while the answer is yes.
+async fn still_there(
+    state: &AppState,
+    device: &DeviceId,
+    checked_at: &mut Option<tokio::time::Instant>,
+) -> bool {
+    let now = tokio::time::Instant::now();
+    if checked_at.is_some_and(|at| now.duration_since(at) < DEVICE_RECHECK) {
+        return true;
+    }
+    let exists = device_exists(state, device).await;
+    *checked_at = exists.then_some(now);
+    exists
 }
 
 async fn device_exists(state: &AppState, device: &DeviceId) -> bool {

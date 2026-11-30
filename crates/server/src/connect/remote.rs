@@ -85,7 +85,7 @@ async fn write_batches(
         let mut size = batch[0].len() + 2;
         while size < MAX_PIECE {
             match queue.try_recv() {
-                Ok(next) if size + next.len() + 1 <= MAX_PIECE => {
+                Ok(next) if size + next.len() < MAX_PIECE => {
                     size += next.len() + 1;
                     batch.push(next);
                 }

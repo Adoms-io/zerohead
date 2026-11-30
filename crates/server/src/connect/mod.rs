@@ -141,7 +141,8 @@ impl Connect {
 
     /// The status as the app sees it. Reads the database: call it on a blocking thread.
     pub(crate) fn status(&self) -> zerohead_store::Result<ConnectStatus> {
-        let stored = self.store.list_connect_devices()?;
+        let computer_id = self.lock().computer_id.clone();
+        let stored = self.store.list_connect_devices(computer_id.as_deref())?;
         let inner = self.lock();
         let mut open: HashMap<&str, u32> = HashMap::new();
         for live in inner.sessions.values() {
@@ -325,12 +326,16 @@ pub(crate) async fn supervise(state: AppState) {
         // when there is nothing to do.
         if record && next.is_none() {
             let store = connect.store.clone();
-            if let Ok(Ok(removed)) =
-                tokio::task::spawn_blocking(move || keep_entries_for(&store, None)).await
-            {
-                for device in removed {
-                    let _ = state.revoked.send(device);
+            match tokio::task::spawn_blocking(move || keep_entries_for(&store, None)).await {
+                Ok(Ok(removed)) => {
+                    for device in removed {
+                        let _ = state.revoked.send(device);
+                    }
                 }
+                Ok(Err(error)) => {
+                    tracing::error!(%error, "could not remove Connect devices from the list")
+                }
+                Err(_) => {}
             }
         }
         if next != identity {
@@ -569,23 +574,26 @@ async fn serve_session(state: AppState, active: Arc<Active>, session: Session) {
     }
     let store = state.store.clone();
     let id = connect_device_id.clone();
-    let device = match tokio::task::spawn_blocking(move || store.connect_session_opened(&id)).await
-    {
-        Ok(Ok(Some(device))) => device,
-        Ok(Ok(None)) => {
-            closer.close(4401, zerohead_link::DEVICE_REFUSED);
-            return;
-        }
-        Ok(Err(error)) => {
-            tracing::error!(%error, "could not record a Connect session");
-            closer.close(1011, "internal_error");
-            return;
-        }
-        Err(_) => {
-            closer.close(1011, "internal_error");
-            return;
-        }
-    };
+    let computer_id = active.computer.computer_id.clone();
+    let device =
+        match tokio::task::spawn_blocking(move || store.connect_session_opened(&id, &computer_id))
+            .await
+        {
+            Ok(Ok(Some(device))) => device,
+            Ok(Ok(None)) => {
+                closer.close(4401, zerohead_link::DEVICE_REFUSED);
+                return;
+            }
+            Ok(Err(error)) => {
+                tracing::error!(%error, "could not record a Connect session");
+                closer.close(1011, "internal_error");
+                return;
+            }
+            Err(_) => {
+                closer.close(1011, "internal_error");
+                return;
+            }
+        };
     let session_id = {
         let mut inner = connect.lock();
         let id = inner.next_session;
