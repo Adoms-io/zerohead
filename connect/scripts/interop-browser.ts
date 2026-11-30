@@ -106,7 +106,7 @@ async function main(): Promise<void> {
 
 async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Promise<void> {
   console.log("building zerohead (crates/cli) and the hosted app (web/)");
-  const artifacts = await run("cargo", ["build", "-p", "zerohead", "--message-format=json"], {
+  const artifacts = await run("cargo", ["build", "-p", "zerohead", "-p", "zerohead-fake-agent", "--message-format=json"], {
     cwd: repoRoot,
     env: { CARGO_BUILD_JOBS: "4", ...process.env },
   });
@@ -117,6 +117,13 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     .find((m) => m.target?.name === "zerohead" && m.target.kind?.includes("bin") && m.executable)?.executable;
   assert(zhBinary, "cargo did not report the zerohead executable");
   const zhBin: string = zhBinary;
+  // The fake agent (the test double of an agent CLI, never a real one) the busy-run check uses.
+  const fakeAgent = artifacts
+    .split("\n")
+    .filter((line) => line.startsWith("{"))
+    .map((line) => JSON.parse(line) as { target?: { name?: string; kind?: string[] }; executable?: string })
+    .find((m) => m.target?.name === "zerohead-fake-agent" && m.executable)?.executable;
+  assert(fakeAgent, "cargo did not report the zerohead-fake-agent executable");
   await run("pnpm", ["--dir", webDir, "build:hosted"], { cwd: repoRoot });
 
   // --- The service, the push service, the computer ---------------------------------------
@@ -141,7 +148,14 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
 
   const zhHome = path.join(tmp, "zerohead-home");
   const zhPort = await freePort();
-  const zhEnv: NodeJS.ProcessEnv = { ...process.env, ZEROHEAD_COMPUTER_NAME: "Studio Mac" };
+  // Every run in this stage is the fake agent printing a long log (the busy-run check starts the only one).
+  const BUSY_LINES = 10_000;
+  const zhEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    ZEROHEAD_COMPUTER_NAME: "Studio Mac",
+    ZEROHEAD_FAKE_SCENARIO: "busy_log",
+    ZEROHEAD_FAKE_LINES: String(BUSY_LINES),
+  };
   const zhArgs = (...rest: string[]) => ["--home", zhHome, "--port", String(zhPort), ...rest];
   const zerohead = (...rest: string[]) => run(zhBin, zhArgs(...rest), { cwd: tmp, env: zhEnv });
   let serve: ChildProcess | null = null;
@@ -212,8 +226,10 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     });
     let counter = 0;
     const waiting = new Map<string, (frame: Json) => void>();
+    const events: Json[] = [];
     socket.on("message", (raw) => {
       const frame = JSON.parse(String(raw)) as Json;
+      if ("event" in frame) events.push(frame);
       const done = waiting.get(String(frame["id"]));
       if (done) done(frame);
     });
@@ -231,7 +247,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
         return frame["result"] as Json;
       });
     await call("auth.login", { token: paired.token });
-    return { call, close: () => socket.close() };
+    return { call, events, close: () => socket.close() };
   }
 
   for (const viewport of process.env["ZEROHEAD_INTEROP_PASS"]
@@ -622,6 +638,77 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     });
 
     // ---- Remote access -----------------------------------------------------------------
+    await check(`${viewport.name}: a phone watching a busy run: the session stays open, and the whole log arrives`, async () => {
+      // The fake agent prints BUSY_LINES lines of a chatty agent as fast as it can. The run is
+      // opened in the app while it prints.
+      const local = await localClient();
+      try {
+        const companies = (await local.call("companies.list"))["companies"] as Json[];
+        const companyId = String(companies.find((c) => c["name"] === company)?.["id"]);
+        assert(companyId !== "undefined", "the active company was not found");
+        await local.call("events.subscribe", { company_id: companyId });
+        const project = (await local.call("projects.create", { company_id: companyId, name: "Busy", path: tmp }))["project"] as Json;
+        const agent = (await local.call("agents.create", {
+          company_id: companyId,
+          name: `Ada ${viewport.name}`,
+          title: "Chatty",
+          adapter: "claude_code",
+          adapter_config: { command: fakeAgent },
+        }))["agent"] as Json;
+        await page.goto("/runs");
+        await page.locator("h1", { hasText: "Runs" }).waitFor({ timeout: 30_000 });
+        const framesBefore = proxy.frames.length;
+        const connectsBefore = relayConnections();
+        const closesBefore = proxy.closes.length;
+        const title = secret("BUSY");
+        await local.call("tasks.create", { company_id: companyId, title, project_id: project["id"], assignee_agent_id: agent["id"] });
+        const link = page.locator('main a[href^="/runs/"]').first();
+        await link.waitFor({ timeout: 60_000 });
+        await link.click();
+        await page.waitForURL(/\/runs\/[^/]+$/);
+        const runId = new URL(page.url()).pathname.split("/").pop()!;
+        const openedWhileRunning = await page.getByText("Running", { exact: true }).first().isVisible().catch(() => false);
+        assert(openedWhileRunning, "the run had already finished when the page was opened: it did not watch it print");
+        await shot("07g-busy-run-while-printing");
+        await page.getByText("Succeeded", { exact: true }).first().waitFor({ timeout: 120_000 });
+        const finished = Date.now();
+        // Every event of the run, as the computer's own /ws client saw them.
+        await until("the /ws client to have seen the whole log", 30_000, () =>
+          local.events.some((e) => e["event"] === "run.finished") || local.events.filter((e) => e["event"] === "run.event").length > BUSY_LINES,
+        );
+        const runEvents = local.events.filter((e) => e["event"] === "run.event" && (e["data"] as Json)["run_id"] === runId);
+        const total = runEvents.length;
+        assert(total >= BUSY_LINES, `only ${total} log events were produced`);
+        // The page keeps the newest 2,000 events of a log by design (`MAX_RETAINED_RUN_LOG_ENTRIES`).
+        // It must hold exactly those, with nothing missing inside them, ending at the last line.
+        const summary = page.getByText(/of \d+ events/);
+        await summary.first().waitFor({ timeout: 30_000 });
+        const shown = Number(/of (\d+) events/.exec((await summary.first().textContent()) ?? "")?.[1]);
+        assert(shown === Math.min(total, 2_000), `the page holds ${shown} events, the computer sent ${total}`);
+        const seqs = runEvents.map((e) => Number(((e["data"] as Json)["entry"] as Json)["seq"]));
+        assert(seqs.every((seq, i) => i === 0 || seq === seqs[i - 1]! + 1), "the events were not in order");
+        for (let more = page.getByRole("button", { name: /earlier/ }); (await more.count()) > 0; ) await more.first().click();
+        const lines = [...((await page.getByRole("log").innerText()).matchAll(/busy line (\d+)/g))].map((m) => Number(m[1]));
+        assert(lines.length >= 1_900, `only ${lines.length} log lines are on the page`);
+        assert(lines.every((n, i) => i === 0 || n === lines[i - 1]! + 1), "a line is missing inside what the page holds");
+        assert(lines.at(-1) === BUSY_LINES - 1, `the last line on the page is ${lines.at(-1)}, not ${BUSY_LINES - 1}`);
+        // The session was neither closed nor made again.
+        assert(relayConnections() === connectsBefore, `the app connected again ${relayConnections() - connectsBefore} time(s) during the run`);
+        const closed = proxy.closes.slice(closesBefore).filter((c) => c.socket === "device");
+        assert(closed.length === 0, `a device socket was closed: ${JSON.stringify(closed)}`);
+        assert((await page.getByTestId("connection-problem").count()) === 0, "the connection problem screen was shown");
+        const frames = proxy.frames.slice(framesBefore).filter((f) => f.socket === "device" && f.direction === "from-service");
+        const bytes = frames.reduce((sum, f) => sum + f.data.length, 0);
+        console.log(`      busy run (${viewport.name}): ${total} events, ${frames.length} relay frames from the computer to this device (${Math.round(bytes / 1024)} KiB), ${Math.round((Date.now() - finished) / 1000)} s after the run ended it was complete`);
+        assert(frames.length < total / 2, `${frames.length} frames for ${total} events: they were not batched`);
+        const reported = await violations();
+        assert(reported.length === 0, `the policy blocked: ${reported.join("; ")}`);
+        await shot("07h-busy-run-done");
+      } finally {
+        local.close();
+      }
+    });
+
     await check(`${viewport.name}: Remote access shows the link, the relay and this device`, async () => {
       await page.goto("/settings");
       await page.getByTestId("remote-access").waitFor({ timeout: 30_000 });
@@ -631,6 +718,46 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       assert(await page.getByTestId("remote-access").getByText("This device").isVisible(), "this device is not marked");
       await page.getByTestId("remote-access").scrollIntoViewIfNeeded();
       await shot("08-remote-access");
+    });
+
+    await check(`${viewport.name}: a pass the computer will not take (one already used) is tried again with a fresh one, and the app gets in`, async () => {
+      // The access-pass answer of the connection that is open now is played back for the next attempt.
+      // The computer has used that pass (PROTOCOL.md §5.2 rule 14), so it closes the socket with
+      // `4401 unauthorized`; the app must ask for a fresh pass and get in. No check is weakened.
+      let lastPass: string | null = null;
+      context.on("response", async (response: any) => {
+        if (/\/access-pass$/.test(response.url()) && response.status() === 200) lastPass = await response.text().catch(() => null);
+      });
+      await page.goto("/settings");
+      await page.getByTestId("relay-state").waitFor({ timeout: 30_000 });
+      await until("a pass to have been seen", 10_000, () => lastPass !== null);
+      let armed = true;
+      let handed = 0;
+      await page.route("**/access-pass", async (route: any) => {
+        if (armed) {
+          armed = false;
+          handed += 1;
+          await route.fulfill({ status: 200, contentType: "application/json", headers: { "cache-control": "no-store" }, body: lastPass! });
+        } else await route.continue();
+      });
+      const connectsBefore = relayConnections();
+      const closesBefore = proxy.closes.length;
+      await page.getByRole("button", { name: "Reconnect" }).first().click();
+      await until("two attempts at the relay (the played-back pass, then a fresh one)", 30_000, () => relayConnections() >= connectsBefore + 2);
+      await page.getByTestId("relay-state").waitFor();
+      await page.getByText("Connected", { exact: true }).filter({ visible: true }).first().waitFor({ timeout: 30_000 });
+      await sleep(1_500);
+      assert(handed === 1, `the played-back pass was handed out ${handed} times`);
+      assert(relayConnections() === connectsBefore + 2, `${relayConnections() - connectsBefore} attempts for one rejected pass`);
+      const refused = proxy.closes.slice(closesBefore).filter((c) => c.socket === "device" && c.by === "service");
+      assert(
+        refused.some((c) => c.code === 4401 && c.reason === "unauthorized"),
+        `the computer did not close the used pass with 4401 unauthorized: ${JSON.stringify(refused)}`,
+      );
+      assert(!refused.some((c) => c.reason === "device_refused"), "a used pass was reported as a refusal of the device");
+      assert((await page.getByTestId("connection-problem").count()) === 0, "a connection problem screen was shown");
+      await page.unroute("**/access-pass");
+      await visible(company).waitFor({ timeout: 30_000 });
     });
 
     // ---- Notifications -----------------------------------------------------------------

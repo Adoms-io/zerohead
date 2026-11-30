@@ -43,7 +43,7 @@ client (`crates/link`) and the device library (`connect/device/`), with `zerohea
 through the relay with the `/ws` code (`plan/05` §9). The hosted web app uses it: the same `web/`
 app built in hosted mode (sign in, register this browser, pick the computer, then the same screens
 through the encrypted relay), served by the Connect worker under a strict Content-Security-Policy,
-plus a Remote access screen in Settings. Nothing is deployed.
+plus a Remote access screen in Settings, and both sides agree on versions, the reason of a refusal and batches (`connect/PROTOCOL.md`, `plan/05` §9). It has run against the real server and a real browser on this machine; nothing is deployed.
 Next: the rest of `plan/04-first-build.md`; `plan/06-build-log.md` tracks each
 layer.
 
@@ -121,6 +121,7 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Link to Connect | `cargo run -p zerohead -- connect --url <https service>` (`--relink` to replace a link); `connect status`, `connect refuse <id>`, `connect allow <id>`, `disconnect`. Plain http only for a loopback address |
 | Connect service check & test | `pnpm --dir connect install --frozen-lockfile`, then `pnpm --dir connect typecheck && pnpm --dir connect test` |
 | Connect end-to-end run | `pnpm --dir connect interop` (local only, ~10 minutes): the real service in local workerd, the link example, the device library, a stage that drives the real `zerohead serve`, and a browser stage (`connect/scripts/interop-browser.ts`) in which Playwright's Chromium drives the hosted app at 360×740 and 1280×800. Needs `pnpm --dir web install` and Playwright's Chromium (`pnpm --dir web exec playwright install chromium`); builds the hosted app itself. Screenshots go to `connect/interop-screenshots/` (and `ZEROHEAD_E2E_SCREENSHOT_COPY_DIR` if set). Not part of CI. Deploys nothing |
+| Run the hosted app locally | `pnpm --dir web build:hosted`, then `pnpm --dir connect db:migrate:local` and `pnpm --dir connect dev` (needs `connect/.dev.vars`, see `connect/README.md`): the service and the app at `http://127.0.0.1:8787`. Link a computer with `cargo run -p zerohead -- connect --url http://127.0.0.1:8787`. The app is only served from the service's own address |
 | Web dev server | `pnpm --dir web dev` (proxies `/ws` and `/api` to the server) |
 | Web check & test | `pnpm --dir web typecheck && pnpm --dir web test` |
 | Web build | `pnpm --dir web build` (outputs `web/dist`); `pnpm --dir web build:hosted` builds the hosted app (outputs `web/dist-hosted`, which the Connect worker serves) |
