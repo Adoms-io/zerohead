@@ -1,9 +1,10 @@
 import { expect, test } from "@playwright/test";
 import { startZeroheadServer, type RunningServer } from "./server";
+import { DARK_PAGES, LIGHT_PAGES } from "./helpers";
 
-// The page colours of @zerohead/design/tokens.css (the working state).
-const DARK_PAGE = "rgb(25, 25, 23)";
-const LIGHT_PAGE = "rgb(243, 241, 236)";
+// The page colours of @zerohead/design/tokens.css, in any of the agents' states.
+const DARK_PAGE = DARK_PAGES;
+const LIGHT_PAGE = LIGHT_PAGES;
 
 let server: RunningServer;
 
@@ -58,7 +59,7 @@ for (const [stored, system, expected, barColour] of [
       expect(bundleRequested, "the bundle was requested and is held back").toBe(true);
       expect(before.rootChildren, "the app has not rendered yet").toBe(0);
       expect(before.theme).toBe(stored);
-      expect(before.background).toBe(expected);
+      expect(before.background).toMatch(expected);
       expect(before.bar).toEqual([barColour, barColour]);
     } finally {
       release();
@@ -74,7 +75,7 @@ test("a theme picked in Settings wins over the system's, both ways", async ({ br
     await page.goto(`${server.baseUrl}/pair#code=${server.pairingCode}`);
     await page.getByLabel("Company name").fill("Theme Co");
     await page.getByRole("button", { name: "Create company" }).click();
-    await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { level: 1, name: "All quiet." })).toBeVisible();
     await expect(page.locator("body")).toHaveCSS("background-color", DARK_PAGE);
 
     await page.goto(`${server.baseUrl}/settings`);

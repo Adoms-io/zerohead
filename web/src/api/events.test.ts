@@ -307,6 +307,40 @@ describe("applyEventToQueryCache", () => {
     expect(qc.getQueryData<Run>(queryKeys.run("c1", "r1"))?.seen_at).toBe(50);
   });
 
+  it("keeps the list of failed runs not yet seen to the runs that fit it", () => {
+    const qc = new QueryClient();
+    const unseen = queryKeys.runs("c1", { unseen_failed: true, limit: 500 });
+    const old: Run = { ...SAMPLE_RUN, id: "r-old", status: "failed", finished_at: 900 };
+    qc.setQueryData<Run[]>(unseen, [old]);
+
+    // A run that starts does not join it, so Home does not flash "needs you".
+    applyEventToQueryCache(qc, { company_id: "c1", seq: 1, event: "run.started", data: { run: SAMPLE_RUN } });
+    expect(qc.getQueryData<Run[]>(unseen)?.map((r) => r.id)).toEqual(["r-old"]);
+
+    // One that fails does.
+    const failed: Run = { ...SAMPLE_RUN, status: "failed", finished_at: 2000 };
+    applyEventToQueryCache(qc, { company_id: "c1", seq: 2, event: "run.finished", data: { run: failed } });
+    expect(qc.getQueryData<Run[]>(unseen)?.map((r) => r.id)).toEqual(["run-1", "r-old"]);
+
+    // Seen on another device: it leaves the list.
+    applyEventToQueryCache(qc, {
+      company_id: "c1",
+      seq: 3,
+      event: "run.updated",
+      data: { run: { ...old, seen_at: 3000 } },
+    });
+    expect(qc.getQueryData<Run[]>(unseen)?.map((r) => r.id)).toEqual(["run-1"]);
+
+    // A run that succeeds never joins it.
+    applyEventToQueryCache(qc, {
+      company_id: "c1",
+      seq: 4,
+      event: "run.finished",
+      data: { run: { ...SAMPLE_RUN, id: "r-ok", status: "succeeded", finished_at: 4000 } },
+    });
+    expect(qc.getQueryData<Run[]>(unseen)?.map((r) => r.id)).toEqual(["run-1"]);
+  });
+
   it("a late run.finished does not undo a seen mark", () => {
     const qc = new QueryClient();
     const failed: Run = { ...SAMPLE_RUN, status: "failed", finished_at: 2000 };

@@ -12,6 +12,7 @@ import {
   saveScreenshot,
   watchPage,
   type Viewport,
+  openSection,
 } from "./helpers";
 
 // The settings of each kind of agent in a real browser, against the real server and the fake
@@ -23,11 +24,6 @@ const ENV_SECRET = "e2e-env-secret-value-8842";
 const HEADER_SECRET = "Bearer e2e-header-secret-7731";
 const ENV_REPLACEMENT = "e2e-replaced-env-value-5519";
 
-function navFor(page: Page, vp: Viewport) {
-  return vp.isPhone
-    ? page.locator('nav[aria-label="Primary navigation"]')
-    : page.locator('nav[aria-label="Main navigation"]');
-}
 
 /** A small agent on loopback: records what it was sent and answers like an HTTP agent. */
 async function startHttpAgent() {
@@ -69,8 +65,8 @@ function runCompanySql(homeDir: string, sql: string): void {
 }
 
 async function openNewAgent(page: Page, vp: Viewport) {
-  await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
-  await expect(page.getByRole("heading", { name: "Agents", exact: true })).toBeVisible();
+  await openSection(page, vp.isPhone, "Agents");
+  await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "New agent" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
 }
@@ -129,9 +125,9 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByText("Create your first company")).toBeVisible();
       await page.getByLabel("Company name").fill("Acme");
       await page.getByRole("button", { name: "Create company" }).click();
-      await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
+      await expect(page.getByRole("heading", { level: 1, name: "All quiet." })).toBeVisible();
 
-      await navFor(page, vp).getByRole("link", { name: "Projects" }).click();
+      await openSection(page, vp.isPhone, "Projects");
       await page.getByRole("button", { name: "New project" }).click();
       await page.getByLabel("Name").fill("Core Platform");
       await page.getByLabel("Working folder").fill(server.projectDir);
@@ -173,7 +169,7 @@ for (const vp of VIEWPORTS) {
       await sheetShot(page, vp, `${vp.name}-agent-form-process-dark.png`, true);
       await dialog.getByRole("button", { name: "Create agent" }).click();
       await expect(dialog).toBeHidden();
-      await expect(page.getByRole("link", { name: /Proc/ })).toBeVisible();
+      await expect(page.getByRole("main").getByRole("link", { name: /Proc/ })).toBeVisible();
 
       // 3. An http agent against the loopback server, with one header.
       await page.getByRole("button", { name: "New agent" }).first().click();
@@ -198,14 +194,14 @@ for (const vp of VIEWPORTS) {
       await sheetShot(page, vp, `${vp.name}-agent-form-http-dark.png`, true);
       await dialog.getByRole("button", { name: "Create agent" }).click();
       await expect(dialog).toBeHidden();
-      await expect(page.getByRole("link", { name: /Web/ })).toBeVisible();
+      await expect(page.getByRole("main").getByRole("link", { name: /Web/ })).toBeVisible();
 
       // 4. Both agents run their task to success.
       for (const [agent, title] of [
         ["Proc — Script runner", "Run the script"],
         ["Web — Remote agent", "Ask the web agent"],
       ] as const) {
-        await navFor(page, vp).getByRole("link", { name: "Tasks" }).click();
+        await openSection(page, vp.isPhone, "Tasks");
         await page.getByRole("button", { name: "New task" }).click();
         const taskDialog = page.getByRole("dialog");
         await taskDialog.getByLabel("Title").fill(title);
@@ -214,7 +210,7 @@ for (const vp of VIEWPORTS) {
         await taskDialog.getByRole("button", { name: "Create task" }).click();
         await expect(taskDialog).toBeHidden();
       }
-      await navFor(page, vp).getByRole("link", { name: "Runs" }).click();
+      await openSection(page, vp.isPhone, "Runs");
       await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
       await expect(page.getByText("Succeeded")).toHaveCount(2, { timeout: 30_000 });
       expect(httpAgent.requests).toHaveLength(1);
@@ -235,8 +231,8 @@ for (const vp of VIEWPORTS) {
       // 5. Reload so nothing typed is still in the page, then open each agent: its settings
       //    say "set" and no secret is anywhere.
       await page.reload();
-      await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
-      await page.getByRole("link", { name: /Proc/ }).click();
+      await openSection(page, vp.isPhone, "Agents");
+      await page.getByRole("main").getByRole("link", { name: /Proc/ }).click();
       const settings = page.getByTestId("agent-settings");
       await expect(settings).toBeVisible();
       await expect(settings.getByText("ZEROHEAD_FAKE_EXTRA")).toBeVisible();
@@ -288,8 +284,8 @@ for (const vp of VIEWPORTS) {
       await expect(settings.getByText("set", { exact: true })).toBeVisible();
 
       await page.reload();
-      await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
-      await page.getByRole("link", { name: /Web/ }).click();
+      await openSection(page, vp.isPhone, "Agents");
+      await page.getByRole("main").getByRole("link", { name: /Web/ }).click();
       const webSettings = page.getByTestId("agent-settings");
       await expect(webSettings.getByText(httpAgent.url)).toBeVisible();
       await expect(webSettings.getByText("Authorization")).toBeVisible();
@@ -309,8 +305,8 @@ for (const vp of VIEWPORTS) {
          VALUES ('agent-old', 'Oldie', 'Legacy', 'cursor', '{"command":"cursor-agent"}', 'trusted', '', 1, 1)`,
       );
       await page.reload();
-      await navFor(page, vp).getByRole("link", { name: "Agents" }).click();
-      await page.getByRole("link", { name: /Oldie/ }).click();
+      await openSection(page, vp.isPhone, "Agents");
+      await page.getByRole("main").getByRole("link", { name: /Oldie/ }).click();
       await expect(page.getByText("Cursor is not available yet, so this agent cannot run.")).toBeVisible();
       await expect(page.getByTestId("unavailable-settings")).toContainText("cursor-agent");
       await assertScreenLayout(page, `${vp.name}-agent-detail-unavailable`, vp);

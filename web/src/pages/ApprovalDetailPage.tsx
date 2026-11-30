@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Link, useParams } from "react-router";
 import {
   ArrowLeft,
@@ -12,31 +12,25 @@ import {
 import {
   useAgent,
   useApproval,
-  useDecideApproval,
   useMemoryPages,
   useTask,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { Actor, ApprovalDecision } from "../api/types";
-import { useUnsavedGuard } from "../components/UnsavedGuard";
+import type { Actor } from "../api/types";
+import { ApprovalDecision } from "../components/ApprovalDecision";
 import { ExternalActionCard } from "../components/connectors/ExternalActionCard";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
 import {
-  Button,
   Card,
   ErrorState,
-  Field,
   InlineAlert,
   LoadingState,
   OfflineState,
-  Textarea,
 } from "../components/ui";
-import { describeDecideError, findApprovalDecisionPath } from "../lib/approvals";
+import { findApprovalDecisionPath } from "../lib/approvals";
 import { formatErrorMessage } from "../lib/errors";
 import { formatActor, formatTimestamp } from "../lib/format";
 import { memoryPageHref } from "../lib/memory";
-
-const MAX_REASON = 2000;
 
 export function ApprovalDetailPage() {
   const { approvalId } = useParams<{ approvalId: string }>();
@@ -53,27 +47,15 @@ export function ApprovalDetailPage() {
 
 function ApprovalDetailView({ approvalId }: { approvalId: string | undefined }) {
   const { activeCompanyId, connection, reconnectNow } = useApi();
-  const { setUnsavedGuard } = useUnsavedGuard();
 
   const approvalQuery = useApproval(activeCompanyId, approvalId ?? null);
   const approval = approvalQuery.data;
   const agentQuery = useAgent(activeCompanyId, approval?.agent_id ?? null);
   const taskQuery = useTask(activeCompanyId, approval?.task_id ?? null);
   const memoryQuery = useMemoryPages(activeCompanyId);
-  const decide = useDecideApproval();
 
-  const [reason, setReason] = useState("");
-  const [choice, setChoice] = useState<ApprovalDecision | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<string | null>(null);
-
-  const isPending = approval?.status === "pending";
-
-  // Text typed as a reason is unsaved until the decision is made.
-  useEffect(() => {
-    setUnsavedGuard(isPending === true && reason.trim().length > 0);
-    return () => setUnsavedGuard(false);
-  }, [isPending, reason, setUnsavedGuard]);
 
   const back = (
     <Link
@@ -119,34 +101,6 @@ function ApprovalDetailView({ approvalId }: { approvalId: string | undefined }) 
     approval.id,
     (memoryQuery.data ?? []).map((p) => p.path),
   );
-
-  async function submit() {
-    if (!choice) return;
-    setError(null);
-    const trimmed = reason.trim();
-    try {
-      await decide.mutateAsync({
-        company_id: companyId,
-        approval_id: approval!.id,
-        decision: choice,
-        ...(trimmed ? { reason: trimmed } : {}),
-      });
-      setConfirmation(
-        choice === "approved"
-          ? `Approved. ${agentName} will run again once${trimmed ? ", and is shown your reason" : ""}.`
-          : `Rejected. ${agentName} will run again once${trimmed ? ", and is shown your reason" : ""}.`,
-      );
-      setReason("");
-      setChoice(null);
-    } catch (err) {
-      const described = describeDecideError(err);
-      setError(described.message);
-      if (described.stale) {
-        setChoice(null);
-        setReason("");
-      }
-    }
-  }
 
   return (
     <div className="space-y-4">
@@ -234,67 +188,16 @@ function ApprovalDetailView({ approvalId }: { approvalId: string | undefined }) 
       {approval.external ? <ExternalActionCard approval={approval} /> : null}
 
       {approval.status === "pending" ? (
-        <Card className="space-y-3 p-4">
-          <h2 className="text-sm font-semibold text-[var(--text)]">Your decision</h2>
-          <Field
-            label="Reason (optional)"
-            htmlFor="approval-reason"
-            hint={`${agentName} is shown this the next time it runs.`}
-          >
-            <Textarea
-              id="approval-reason"
-              rows={3}
-              maxLength={MAX_REASON}
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              disabled={decide.isPending}
-            />
-          </Field>
-
-          {choice === null ? (
-            <div className="grid grid-cols-2 gap-2">
-              <Button variant="primary" onClick={() => setChoice("approved")}>
-                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                Approve
-              </Button>
-              <Button variant="danger" onClick={() => setChoice("rejected")}>
-                <XCircle className="h-4 w-4" aria-hidden="true" />
-                Reject
-              </Button>
-            </div>
-          ) : (
-            <div
-              role="group"
-              aria-label="Confirm your decision"
-              className="space-y-2.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-subtle)] p-3"
-            >
-              <p className="text-sm text-[var(--text)]">
-                {choice === "approved" ? "Approve" : "Reject"} this request? {agentName}{" "}
-                will be woken once and told your decision.
-              </p>
-              <div className="grid grid-cols-2 gap-2">
-                <Button
-                  variant="ghost"
-                  disabled={decide.isPending}
-                  onClick={() => setChoice(null)}
-                >
-                  Back
-                </Button>
-                <Button
-                  variant={choice === "approved" ? "primary" : "danger"}
-                  disabled={decide.isPending}
-                  onClick={() => void submit()}
-                >
-                  {decide.isPending
-                    ? "Saving…"
-                    : choice === "approved"
-                      ? "Confirm approval"
-                      : "Confirm rejection"}
-                </Button>
-              </div>
-            </div>
-          )}
-        </Card>
+        <ApprovalDecision
+          companyId={companyId}
+          approval={approval}
+          agentName={agentName}
+          onDecided={(message) => {
+            setError(null);
+            setConfirmation(message);
+          }}
+          onStale={setError}
+        />
       ) : (
         <Card className="space-y-2 p-4 text-sm">
           <h2 className="text-sm font-semibold text-[var(--text)]">The decision</h2>

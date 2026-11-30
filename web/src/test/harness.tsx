@@ -42,6 +42,7 @@ export type RpcHandlers = Record<string, (params: Record<string, unknown>) => un
 const DEFAULT_RESULTS: Record<string, unknown> = {
   "agents.list": { agents: [] },
   "tasks.list": { tasks: [] },
+  "runs.list": { runs: [] },
   "projects.list": { projects: [] },
   "memory.list": { pages: [] },
   "memory.proposals": { proposals: [] },
@@ -66,6 +67,8 @@ export async function renderInShell(options: {
   entry: string;
   routes: RouteObject[];
   handlers: RpcHandlers;
+  /** The computer's `api_level` in its answer to `auth.login` (default: this server's, 2). */
+  serverApiLevel?: number;
 }) {
   window.localStorage.setItem("zerohead.device_token", "tok-1");
   window.localStorage.setItem("zerohead.active_company_id", COMPANY.id);
@@ -79,7 +82,10 @@ export async function renderInShell(options: {
         const params = (frame.params ?? {}) as Record<string, unknown>;
         calls.push({ method: frame.method, params });
         if (frame.method === "auth.login") {
-          socket.replyOk(frame.id, { device: SAMPLE_DEVICE });
+          socket.replyOk(frame.id, {
+            device: SAMPLE_DEVICE,
+            server: { version: "0.1.0", api_level: options.serverApiLevel ?? 2, min_app_level: 1 },
+          });
           return;
         }
         if (frame.method === "events.subscribe" || frame.method === "events.unsubscribe") {

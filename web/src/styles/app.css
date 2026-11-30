@@ -3,6 +3,7 @@
 @import "@zerohead/design/tokens.css";
 @import "@zerohead/design/fonts.css";
 @import "@zerohead/design/tailwind.css";
+@import "./shell.css";
 
 * {
   box-sizing: border-box;

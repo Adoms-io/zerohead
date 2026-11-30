@@ -571,6 +571,9 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
         const id = String(companies.find((c) => c["name"] === company)?.["id"]);
         const title = secret("TASK");
         liveTitle = title;
+        // The app opens on Home; the task shows up on Tasks.
+        await page.getByRole("link", { name: /^Tasks/ }).filter({ visible: true }).first().click();
+        await page.getByRole("heading", { name: "Tasks", exact: true }).waitFor({ timeout: 15_000 });
         await local.call("tasks.create", { company_id: id, title });
         await visible(title).waitFor({ timeout: 15_000 });
         await shot("07-live-task");

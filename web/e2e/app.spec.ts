@@ -7,6 +7,7 @@ import {
   startZeroheadServer,
   type RunningServer,
 } from "./server";
+import { DARK_PAGES, DARK_RAISED, LIGHT_PAGES, LIGHT_RAISED, openSection } from "./helpers";
 
 const LOCAL_SCREENSHOT_DIR = path.join(WEB_DIR, "e2e", "screenshots");
 // Optional second folder every screenshot is also copied to.
@@ -247,10 +248,10 @@ for (const vp of VIEWPORTS) {
       // 2. Create the first company
       await page.getByLabel("Company name").fill("Acme Robotics");
       await page.getByRole("button", { name: "Create company" }).click();
-      await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
+      await expect(page.getByRole("heading", { level: 1, name: "All quiet." })).toBeVisible();
 
       // Verify Radix DropdownMenu -> Sheet handoff in CompanySwitcher does not leave body pointer-events blocked
-      const switcherScope = vp.isPhone ? page.locator("header") : page.locator("aside");
+      const switcherScope = page.locator("aside");
       await switcherScope.getByRole("button", { name: "Switch company" }).click();
       await page.getByRole("menuitem", { name: "Rename company" }).click();
       await expect(page.getByRole("heading", { name: "Rename company", exact: true })).toBeVisible();
@@ -262,11 +263,7 @@ for (const vp of VIEWPORTS) {
       expect(bodyPointerEvents).not.toBe("none");
 
       // 3. Create a project
-      if (vp.isPhone) {
-        await page.locator('nav[aria-label="Primary navigation"]').getByRole("link", { name: "Projects" }).click();
-      } else {
-        await page.locator('nav[aria-label="Main navigation"]').getByRole("link", { name: "Projects" }).click();
-      }
+      await openSection(page, vp.isPhone, "Projects");
       await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeVisible();
       await page.getByRole("button", { name: "New project" }).click();
       await page.getByLabel("Name").fill("Core Platform");
@@ -277,12 +274,8 @@ for (const vp of VIEWPORTS) {
       await saveScreenshot(page, `${vp.name}-projects-light.png`);
 
       // 4. Create an agent using the built fake agent binary
-      if (vp.isPhone) {
-        await page.locator('nav[aria-label="Primary navigation"]').getByRole("link", { name: "Agents" }).click();
-      } else {
-        await page.locator('nav[aria-label="Main navigation"]').getByRole("link", { name: "Agents" }).click();
-      }
-      await expect(page.getByRole("heading", { name: "Agents", exact: true })).toBeVisible();
+      await openSection(page, vp.isPhone, "Agents");
+      await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
       await page.getByRole("button", { name: "New agent" }).click();
       await page.getByLabel("Name").fill("Ada");
       await page.getByLabel("Title").fill("Staff Engineer");
@@ -290,16 +283,12 @@ for (const vp of VIEWPORTS) {
       await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
       await page.getByLabel("Instructions").fill("Ship clean, well-tested changes.");
       await page.getByRole("button", { name: "Create agent" }).click();
-      await expect(page.getByRole("link", { name: /Ada/ })).toBeVisible();
+      await expect(page.getByRole("main").getByRole("link", { name: /Ada/ })).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-agents`, vp);
       await saveScreenshot(page, `${vp.name}-agents-light.png`);
 
       // 5. Create a task assigned to Ada & Core Platform, and watch the run + task complete
-      if (vp.isPhone) {
-        await page.locator('nav[aria-label="Primary navigation"]').getByRole("link", { name: "Tasks" }).click();
-      } else {
-        await page.locator('nav[aria-label="Main navigation"]').getByRole("link", { name: "Tasks" }).click();
-      }
+      await openSection(page, vp.isPhone, "Tasks");
       await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
       await page.getByRole("button", { name: "New task" }).click();
       const taskDialog = page.getByRole("dialog");
@@ -322,18 +311,18 @@ for (const vp of VIEWPORTS) {
       await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
       await expect(page.locator("#filter-status")).toHaveCSS(
         "background-color",
-        "rgb(39, 38, 35)",
+        DARK_RAISED,
       );
       await assertScreenLayout(page, `${vp.name}-tasks-dark`, vp);
       await saveScreenshot(page, `${vp.name}-tasks-dark.png`);
       await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
       await expect(page.locator("#filter-status")).toHaveCSS(
         "background-color",
-        "rgb(252, 251, 248)",
+        LIGHT_RAISED,
       );
 
       // 6. Visit Task Detail: verify fake agent comment, post a user comment, check light + dark screenshots
-      await page.getByRole("link", { name: /Ship the walking skeleton/ }).click();
+      await page.getByRole("main").getByRole("link", { name: /Ship the walking skeleton/ }).click();
       await expect(page.getByLabel("Title")).toHaveValue("Ship the walking skeleton");
       await expect(page.getByText("Done by the fake agent.")).toBeVisible();
 
@@ -345,10 +334,6 @@ for (const vp of VIEWPORTS) {
       // On phone, verify sticky header and sticky bottom nav stay pinned during scroll
       if (vp.isPhone) {
         await page.evaluate(() => window.scrollTo(0, 400));
-        const headerTop = await page
-          .locator("header")
-          .evaluate((el) => Math.round(el.getBoundingClientRect().top));
-        expect(headerTop, "mobile sticky header stays at top on scroll").toBe(0);
         const navBottom = await page
           .locator('nav[aria-label="Primary navigation"]')
           .evaluate((el) => Math.round(el.getBoundingClientRect().bottom));
@@ -362,18 +347,18 @@ for (const vp of VIEWPORTS) {
       await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
       await expect(page.locator("#task-detail-title")).toHaveCSS(
         "background-color",
-        "rgb(39, 38, 35)",
+        DARK_RAISED,
       );
       await assertScreenLayout(page, `${vp.name}-task-detail-dark`, vp);
       await saveScreenshot(page, `${vp.name}-task-detail-dark.png`);
       await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
       await expect(page.locator("#task-detail-title")).toHaveCSS(
         "background-color",
-        "rgb(252, 251, 248)",
+        LIGHT_RAISED,
       );
 
       // 7. Visit Run Detail directly from the task's Runs card and verify streamed log
-      await page.locator('a[href^="/runs/"]').first().click();
+      await page.locator('main a[href^="/runs/"]').first().click();
       await expect(page.getByRole("heading", { name: "Live log", exact: true })).toBeVisible();
       await expect(page.getByText(/Process started/)).toBeVisible();
       await expect(page.getByText("task_comment", { exact: true })).toBeVisible();
@@ -383,46 +368,30 @@ for (const vp of VIEWPORTS) {
       await saveScreenshot(page, `${vp.name}-run-detail-light.png`);
 
       // 8. Visit Runs list
-      if (vp.isPhone) {
-        await page.locator('nav[aria-label="Primary navigation"]').getByRole("link", { name: "Runs" }).click();
-      } else {
-        await page.locator('nav[aria-label="Main navigation"]').getByRole("link", { name: "Runs" }).click();
-      }
+      await openSection(page, vp.isPhone, "Runs");
       await expect(page.getByRole("heading", { name: "Runs", exact: true })).toBeVisible();
       await expect(page.getByText("Succeeded").first()).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-runs`, vp);
       await saveScreenshot(page, `${vp.name}-runs-light.png`);
 
       // 9. Visit Agent Detail
-      if (vp.isPhone) {
-        await page.locator('nav[aria-label="Primary navigation"]').getByRole("link", { name: "Agents" }).click();
-      } else {
-        await page.locator('nav[aria-label="Main navigation"]').getByRole("link", { name: "Agents" }).click();
-      }
-      await expect(page.getByRole("heading", { name: "Agents", exact: true })).toBeVisible();
-      await page.locator('a[href^="/agents/"]').filter({ hasText: "Ada" }).first().click();
+      await openSection(page, vp.isPhone, "Agents");
+      await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
+      await page.locator('main a[href^="/agents/"]').filter({ hasText: "Ada" }).first().click();
       await expect(page.getByRole("heading", { name: "Ada", exact: true })).toBeVisible();
       await expect(page.getByText("Assigned tasks (1)")).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-agent-detail`, vp);
       await saveScreenshot(page, `${vp.name}-agent-detail-light.png`);
 
       // 10. Visit Activity
-      if (vp.isPhone) {
-        await page.locator('nav[aria-label="Primary navigation"]').getByRole("link", { name: "Activity" }).click();
-      } else {
-        await page.locator('nav[aria-label="Main navigation"]').getByRole("link", { name: "Activity" }).click();
-      }
+      await openSection(page, vp.isPhone, "Activity");
       await expect(page.getByRole("heading", { name: "Activity", exact: true })).toBeVisible();
       await expect(page.locator("ol li").first()).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-activity`, vp);
       await saveScreenshot(page, `${vp.name}-activity-light.png`);
 
       // 11. Visit Settings
-      if (vp.isPhone) {
-        await page.getByRole("link", { name: /Open settings/i }).click();
-      } else {
-        await page.locator('nav[aria-label="Main navigation"]').getByRole("link", { name: "Settings" }).click();
-      }
+      await openSection(page, vp.isPhone, "Settings");
       await expect(page.getByRole("heading", { name: "Settings", exact: true })).toBeVisible();
       await expect(page.locator("main").getByText("Connected", { exact: true })).toBeVisible();
       await expect(page.locator("main").getByText("This device").first()).toBeVisible();
@@ -549,10 +518,6 @@ for (const vp of VIEWPORTS) {
       }
     });
 
-    const navLocator = () =>
-      vp.isPhone
-        ? page.locator('nav[aria-label="Primary navigation"]')
-        : page.locator('nav[aria-label="Main navigation"]');
 
     try {
       server = await startZeroheadServer({ fakeScenario: "write_memory" });
@@ -563,7 +528,7 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByText("Create your first company")).toBeVisible();
       await page.getByLabel("Company name").fill("Memory Labs");
       await page.getByRole("button", { name: "Create company" }).click();
-      await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
+      await expect(page.getByRole("heading", { level: 1, name: "All quiet." })).toBeVisible();
 
       // Create a second company so company-switching guard can be exercised later,
       // then switch back to Memory Labs.
@@ -578,7 +543,7 @@ for (const vp of VIEWPORTS) {
       await page.getByRole("menuitem", { name: "Memory Labs" }).click();
       await expect(companySwitcherButton()).toContainText("Memory Labs");
 
-      await navLocator().getByRole("link", { name: "Projects" }).click();
+      await openSection(page, vp.isPhone, "Projects");
       await expect(page.getByRole("heading", { name: "Projects", exact: true })).toBeVisible();
       await page.getByRole("button", { name: "New project" }).click();
       await page.getByLabel("Name").fill("Core Repo");
@@ -587,7 +552,7 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByText("Core Repo")).toBeVisible();
 
       // 1. Owner writes a page, edits it, finds it by search, and sees both changes in the feed
-      await navLocator().getByRole("link", { name: /Memory/ }).click();
+      await openSection(page, vp.isPhone, "Memory");
       await expect(page.getByText("Company memory is empty")).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-memory-empty`, vp);
 
@@ -653,7 +618,7 @@ for (const vp of VIEWPORTS) {
       await saveScreenshot(page, `${vp.name}-memory-editor-light.png`);
 
       // Leave guard 1: tapping another section in bottom bar (phone) / sidebar (desktop) asks first
-      await navLocator().getByRole("link", { name: "Tasks" }).click();
+      await openSection(page, vp.isPhone, "Tasks");
       const leaveDialog = page.getByRole("dialog");
       await expect(
         leaveDialog.getByRole("heading", { name: "Discard unsaved changes?" }),
@@ -767,14 +732,14 @@ for (const vp of VIEWPORTS) {
       await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
       await expect(page.locator("body")).toHaveCSS(
         "background-color",
-        "rgb(25, 25, 23)",
+        DARK_PAGES,
       );
       await assertScreenLayout(page, `${vp.name}-memory-page-dark`, vp);
       await saveScreenshot(page, `${vp.name}-memory-page-dark.png`);
       await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
       await expect(page.locator("body")).toHaveCSS(
         "background-color",
-        "rgb(243, 241, 236)",
+        LIGHT_PAGES,
       );
 
       // Find it by search: word appears inside a Markdown link [snapshots](https://example.com/backups)
@@ -802,7 +767,7 @@ for (const vp of VIEWPORTS) {
       await expect(changesFeed.getByText("Document SQLite decision")).toBeVisible();
 
       // 2. Trusted agent run with write_memory adds a page and a handoff, both appearing live
-      await navLocator().getByRole("link", { name: "Agents" }).click();
+      await openSection(page, vp.isPhone, "Agents");
       await page.getByRole("button", { name: "New agent" }).click();
       await page.getByLabel("Name").fill("Ada");
       await page.getByLabel("Title").fill("Staff Engineer");
@@ -810,9 +775,9 @@ for (const vp of VIEWPORTS) {
       await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
       await page.getByLabel("Memory trust").selectOption("trusted");
       await page.getByRole("button", { name: "Create agent" }).click();
-      await expect(page.getByRole("link", { name: /Ada/ })).toBeVisible();
+      await expect(page.getByRole("main").getByRole("link", { name: /Ada/ })).toBeVisible();
 
-      await navLocator().getByRole("link", { name: "Tasks" }).click();
+      await openSection(page, vp.isPhone, "Tasks");
       await page.getByRole("button", { name: "New task" }).click();
       const taskDialog1 = page.getByRole("dialog");
       await taskDialog1.getByLabel("Title").fill("Document runtime notes");
@@ -825,7 +790,7 @@ for (const vp of VIEWPORTS) {
       await taskDialog1.getByRole("button", { name: "Create task" }).click();
 
       // Immediately open Memory Pages to verify live updates without reload
-      await navLocator().getByRole("link", { name: /Memory/ }).click();
+      await openSection(page, vp.isPhone, "Memory");
       await expect(page.getByText("Fake Agent Note")).toBeVisible({ timeout: 30_000 });
       await expect(
         page.getByText(/Handoff: Task #1 — Document runtime notes/),
@@ -837,19 +802,19 @@ for (const vp of VIEWPORTS) {
       await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
       await expect(page.locator("body")).toHaveCSS(
         "background-color",
-        "rgb(25, 25, 23)",
+        DARK_PAGES,
       );
       await assertScreenLayout(page, `${vp.name}-memory-pages-dark`, vp);
       await saveScreenshot(page, `${vp.name}-memory-pages-dark.png`);
       await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
       await expect(page.locator("body")).toHaveCSS(
         "background-color",
-        "rgb(243, 241, 236)",
+        LIGHT_PAGES,
       );
 
       // Verify Handoff link on Task #1 detail opens the handoff page
-      await navLocator().getByRole("link", { name: "Tasks" }).click();
-      await page.getByRole("link", { name: /Document runtime notes/ }).click();
+      await openSection(page, vp.isPhone, "Tasks");
+      await page.getByRole("main").getByRole("link", { name: /Document runtime notes/ }).click();
       await expect(page.getByRole("link", { name: "Handoff" })).toBeVisible();
       await page.getByRole("link", { name: "Handoff" }).click();
       await expect(page.getByText("handoffs/task-1.md")).toBeVisible();
@@ -897,7 +862,7 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByText("Fake Agent Note")).toBeHidden();
 
       // 4. Low-trust agent run produces a proposal, badge shows it, and owner approves it
-      await navLocator().getByRole("link", { name: "Agents" }).click();
+      await openSection(page, vp.isPhone, "Agents");
       await page.getByRole("button", { name: "New agent" }).click();
       await page.getByLabel("Name").fill("Junior");
       await page.getByLabel("Title").fill("Apprentice");
@@ -905,15 +870,15 @@ for (const vp of VIEWPORTS) {
       await page.getByLabel("Command", { exact: true }).fill(FAKE_AGENT_BIN);
       await page.getByLabel("Memory trust").selectOption("low");
       await page.getByRole("button", { name: "Create agent" }).click();
-      await expect(page.getByRole("link", { name: /Junior/ })).toBeVisible();
+      await expect(page.getByRole("main").getByRole("link", { name: /Junior/ })).toBeVisible();
 
       // Confirm agent detail screen shows trust level
-      await page.getByRole("link", { name: /Junior/ }).first().click();
+      await page.getByRole("main").getByRole("link", { name: /Junior/ }).first().click();
       await expect(page.getByText("Low trust")).toBeVisible();
       await expect(page.getByText("Low (waits for approval)")).toBeVisible();
 
       // Assign a task to Junior to trigger a proposal
-      await navLocator().getByRole("link", { name: "Tasks" }).click();
+      await openSection(page, vp.isPhone, "Tasks");
       await page.getByRole("button", { name: "New task" }).click();
       const taskDialog2 = page.getByRole("dialog");
       await taskDialog2.getByLabel("Title").fill("Propose knowledge update");
@@ -928,12 +893,12 @@ for (const vp of VIEWPORTS) {
       // Badge on Memory navigation entry shows 1 pending proposal live
       const navBadge = page.getByTestId(
         vp.isPhone
-          ? "memory-proposals-badge-mobile"
-          : "memory-proposals-badge-desktop",
+          ? "needs-count-mobile"
+          : "needs-count-desktop",
       );
       await expect(navBadge).toHaveText("1", { timeout: 30_000 });
 
-      await navLocator().getByRole("link", { name: /Memory/ }).click();
+      await openSection(page, vp.isPhone, "Memory");
       await page
         .locator('nav[aria-label="Memory sections"]')
         .getByRole("link", { name: /Proposals/ })

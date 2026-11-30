@@ -5,7 +5,7 @@ mod common;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use common::{Client, HoldingAdapter, TestServer, get, next_run, post, post_text};
+use common::{Client, HoldingAdapter, TestServer, fake_agent, get, next_run, post, post_text};
 use serde_json::{Value, json};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use zerohead_core::rpc::METHODS;
@@ -1272,6 +1272,50 @@ async fn runs_can_be_listed_read_followed_and_cancelled() {
         client.fails("agents.run_now", wrong_task).await,
         "not_found"
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn runs_list_can_ask_for_the_failed_runs_not_yet_seen() {
+    let server = TestServer::start().await;
+    let (mut client, company_id) = company(&server).await;
+    let mut run_ids = std::collections::HashMap::new();
+    for (name, scenario) in [("Fails", "fail"), ("Works", "text_only")] {
+        let created = client
+            .ok(
+                "agents.create",
+                json!({"company_id": company_id, "name": name, "title": "Engineer",
+                       "adapter": "claude_code", "adapter_config": fake_agent(scenario)}),
+            )
+            .await["agent"]
+            .clone();
+        client
+            .ok(
+                "tasks.create",
+                json!({"company_id": company_id, "title": name, "assignee_agent_id": created["id"]}),
+            )
+            .await;
+        let finished = client.event_named("run.finished").await["data"]["run"].clone();
+        assert_eq!(finished["agent_id"], created["id"]);
+        run_ids.insert(scenario, finished);
+    }
+    assert_eq!(run_ids["fail"]["status"], "failed");
+    assert_eq!(run_ids["text_only"]["status"], "succeeded");
+
+    let unseen = json!({"company_id": company_id, "unseen_failed": true});
+    let runs = client.ok("runs.list", unseen.clone()).await["runs"].clone();
+    assert_eq!(
+        names(&runs, "id"),
+        vec![run_ids["fail"]["id"].as_str().unwrap()]
+    );
+    let everything = json!({"company_id": company_id, "unseen_failed": false});
+    let all = client.ok("runs.list", everything).await["runs"].clone();
+    assert_eq!(all.as_array().unwrap().len(), 2, "false is no filter");
+
+    let by_id = json!({"company_id": company_id, "run_id": run_ids["fail"]["id"]});
+    client.ok("runs.mark_seen", by_id).await;
+    let runs = client.ok("runs.list", unseen).await["runs"].clone();
+    assert_eq!(runs, json!([]), "opened, so it no longer needs the owner");
     server.stop().await;
 }
 

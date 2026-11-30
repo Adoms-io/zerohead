@@ -9,15 +9,16 @@ use crate::ids::DeviceId;
 /// The server's API level. Raise it by one whenever the server gains something an app may
 /// depend on (a method, a field, an event, a form of message), so an app that needs it can tell
 /// an older computer apart. 1: `server` in `auth.login` and `connect.status`, the
-/// `device_refused` close reason, and batches for relay sessions.
-pub const API_LEVEL: u32 = 1;
+/// `device_refused` close reason, and batches for relay sessions. 2: the seen mark on runs
+/// (`seen_at`, `runs.mark_seen`, `run.updated`) and `runs.list {unseen_failed}`.
+pub const API_LEVEL: u32 = 2;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
 pub const MIN_APP_LEVEL: u32 = 1;
 
 /// What a client learns about the server it talks to, in `auth.login` and `connect.status`:
-/// `{"version": "0.1.0", "api_level": 1, "min_app_level": 1}`.
+/// `{"version": "0.1.0", "api_level": 2, "min_app_level": 1}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ServerInfo {

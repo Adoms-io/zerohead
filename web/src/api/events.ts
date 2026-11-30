@@ -25,7 +25,17 @@ import type {
 export interface RunsFilter {
   agent_id?: AgentId;
   task_id?: TaskId;
+  /** Only failed runs the owner has not opened (`seen_at` unset). */
+  unseen_failed?: boolean;
   limit?: number;
+}
+
+/** Whether `run` belongs in a list loaded with `filter`. */
+function runFitsFilter(run: Run, filter: RunsFilter): boolean {
+  if (filter.agent_id && filter.agent_id !== run.agent_id) return false;
+  if (filter.task_id && filter.task_id !== run.task_id) return false;
+  if (filter.unseen_failed && !(run.status === "failed" && run.seen_at == null)) return false;
+  return true;
 }
 
 export const queryKeys = {
@@ -170,8 +180,16 @@ function updateLoadedRunLists(
   for (const [key, prev] of cached) {
     if (!prev) continue;
     const filter = (key[2] as RunsFilter | undefined) ?? {};
-    if (filter.agent_id && filter.agent_id !== run.agent_id) continue;
-    if (filter.task_id && filter.task_id !== run.task_id) continue;
+    if (!runFitsFilter(run, filter)) {
+      // It left this list (a run that failed and was seen, or one that is no longer failed).
+      if (prev.some((existing) => existing.id === run.id)) {
+        queryClient.setQueryData<Run[]>(
+          key,
+          prev.filter((existing) => existing.id !== run.id),
+        );
+      }
+      continue;
+    }
     const updated = upsertIfLoaded(prev, run, true);
     if (!updated) continue;
     const capped =
@@ -183,7 +201,8 @@ function updateLoadedRunLists(
 }
 
 /** Replaces `run` in every loaded list that already holds it, and never adds it: a change to
- *  an old run must not put it at the top of a list it is not part of. */
+ *  an old run must not put it at the top of a list it is not part of. A list it no longer fits
+ *  (the failed runs not yet seen, once it is seen) drops it. */
 function replaceInLoadedRunLists(
   queryClient: QueryClient,
   companyId: CompanyId,
@@ -194,9 +213,12 @@ function replaceInLoadedRunLists(
   });
   for (const [key, prev] of cached) {
     if (!prev || !prev.some((existing) => existing.id === run.id)) continue;
+    const filter = (key[2] as RunsFilter | undefined) ?? {};
     queryClient.setQueryData<Run[]>(
       key,
-      prev.map((existing) => (existing.id === run.id ? run : existing)),
+      runFitsFilter(run, filter)
+        ? prev.map((existing) => (existing.id === run.id ? run : existing))
+        : prev.filter((existing) => existing.id !== run.id),
     );
   }
 }
