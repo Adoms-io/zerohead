@@ -6,6 +6,40 @@ use ts_rs::TS;
 
 use crate::ids::DeviceId;
 
+/// The server's API level. Raise it by one whenever the server gains something an app may
+/// depend on (a method, a field, an event, a form of message), so an app that needs it can tell
+/// an older computer apart. 1: `server` in `auth.login` and `connect.status`, the
+/// `device_refused` close reason, and batches for relay sessions.
+pub const API_LEVEL: u32 = 1;
+
+/// The lowest app level this server still supports. Raise it only when the server stops
+/// supporting what older apps use, so those apps say they must be reloaded.
+pub const MIN_APP_LEVEL: u32 = 1;
+
+/// What a client learns about the server it talks to, in `auth.login` and `connect.status`:
+/// `{"version": "0.1.0", "api_level": 1, "min_app_level": 1}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ServerInfo {
+    /// The server binary's version.
+    pub version: String,
+    /// [`API_LEVEL`].
+    pub api_level: u32,
+    /// [`MIN_APP_LEVEL`].
+    pub min_app_level: u32,
+}
+
+impl ServerInfo {
+    /// This server, with the version of the binary that runs it.
+    pub fn current(version: &str) -> Self {
+        Self {
+            version: version.to_owned(),
+            api_level: API_LEVEL,
+            min_app_level: MIN_APP_LEVEL,
+        }
+    }
+}
+
 /// The relay connection of a running server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

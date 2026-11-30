@@ -16,6 +16,13 @@
 //! channel message that is empty or starts with another byte closes it with
 //! `1003 unsupported_data`. A message that is not valid UTF-8 is ignored, as `/ws` ignores a
 //! binary frame.
+//!
+//! **Batches.** Towards the device, a joined message is one envelope (a JSON object) or a batch
+//! (a JSON array of envelopes, to be handled in order as if each had arrived alone). A writer
+//! task per session sends each message as soon as the link's queue has room; what arrives while
+//! it waits for room joins one batch, of at most one piece. Nothing is held back to wait for
+//! others, so no message waits longer than the link takes to make room. The device never sends
+//! a batch. `/ws` is unchanged: one envelope per message.
 
 use zerohead_core::DeviceId;
 use zerohead_link::SessionParts;
@@ -29,10 +36,13 @@ const MORE: u8 = 0x01;
 pub(crate) const MAX_PIECE: usize = 1_048_552 - 1;
 /// The largest request, the same as the largest `/ws` message.
 pub(crate) const MAX_MESSAGE: usize = 2 * 1024 * 1024;
+/// How many messages may wait for the writer; past that the request loop waits, as it waits on
+/// a slow `/ws` socket.
+const WRITER_QUEUE: usize = 256;
 
 pub(crate) struct RemoteTransport {
     incoming: tokio::sync::mpsc::Receiver<Vec<u8>>,
-    outgoing: tokio::sync::mpsc::Sender<Vec<u8>>,
+    writer: tokio::sync::mpsc::Sender<String>,
     partial: Vec<u8>,
     /// Set when the transport itself ended the connection, with the close code to use.
     pub(crate) refused: Option<(u16, &'static str)>,
@@ -40,13 +50,85 @@ pub(crate) struct RemoteTransport {
 
 impl RemoteTransport {
     pub(crate) fn new(parts: SessionParts) -> Self {
+        let (writer, queue) = tokio::sync::mpsc::channel(WRITER_QUEUE);
+        tokio::spawn(write_batches(queue, parts.outgoing));
         Self {
             incoming: parts.incoming,
-            outgoing: parts.outgoing,
+            writer,
             partial: Vec::new(),
             refused: None,
         }
     }
+}
+
+/// Sends the session's messages in order: each one as soon as the link's queue has room, and
+/// those that arrived while it waited, joined into one batch. Ends when the transport is dropped
+/// and everything queued is sent, or when the link's side is gone.
+async fn write_batches(
+    mut queue: tokio::sync::mpsc::Receiver<String>,
+    outgoing: tokio::sync::mpsc::Sender<Vec<u8>>,
+) {
+    let mut carried: Option<String> = None;
+    loop {
+        let first = match carried.take() {
+            Some(first) => first,
+            None => match queue.recv().await {
+                Some(first) => first,
+                None => return,
+            },
+        };
+        // Wait for room; what arrives meanwhile goes into the same batch.
+        let Ok(permit) = outgoing.reserve().await else {
+            return;
+        };
+        let mut batch = vec![first];
+        let mut size = batch[0].len() + 2;
+        while size < MAX_PIECE {
+            match queue.try_recv() {
+                Ok(next) if size + next.len() + 1 <= MAX_PIECE => {
+                    size += next.len() + 1;
+                    batch.push(next);
+                }
+                Ok(next) => {
+                    carried = Some(next);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        let text = if batch.len() == 1 {
+            batch.pop().unwrap_or_default()
+        } else {
+            format!("[{}]", batch.join(","))
+        };
+        let mut pieces = pieces(text.into_bytes()).into_iter();
+        if let Some(first) = pieces.next() {
+            permit.send(first);
+        }
+        for piece in pieces {
+            if outgoing.send(piece).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// One message as channel messages: flag byte, then at most [`MAX_PIECE`] bytes each.
+fn pieces(bytes: Vec<u8>) -> Vec<Vec<u8>> {
+    if bytes.is_empty() {
+        return vec![vec![LAST]];
+    }
+    let count = bytes.len().div_ceil(MAX_PIECE);
+    bytes
+        .chunks(MAX_PIECE)
+        .enumerate()
+        .map(|(index, piece)| {
+            let mut message = Vec::with_capacity(piece.len() + 1);
+            message.push(if index + 1 < count { MORE } else { LAST });
+            message.extend_from_slice(piece);
+            message
+        })
+        .collect()
 }
 
 impl Transport for RemoteTransport {
@@ -79,18 +161,7 @@ impl Transport for RemoteTransport {
     }
 
     async fn send_text(&mut self, text: String) -> Result<(), ()> {
-        let bytes = text.into_bytes();
-        let mut pieces = bytes.chunks(MAX_PIECE).peekable();
-        if pieces.peek().is_none() {
-            return self.outgoing.send(vec![LAST]).await.map_err(drop);
-        }
-        while let Some(piece) = pieces.next() {
-            let mut message = Vec::with_capacity(piece.len() + 1);
-            message.push(if pieces.peek().is_some() { MORE } else { LAST });
-            message.extend_from_slice(piece);
-            self.outgoing.send(message).await.map_err(drop)?;
-        }
-        Ok(())
+        self.writer.send(text).await.map_err(drop)
     }
 }
 
@@ -105,7 +176,8 @@ pub(crate) async fn serve(
     let mut transport = RemoteTransport::new(parts);
     let ended = ws::serve(&mut transport, state, ws::Session::signed_in(device), None).await;
     let code = transport.refused.unwrap_or(match ended {
-        Ended::Revoked => (4401, "unauthorized"),
+        // The device's entry is gone: it was refused or revoked on this computer.
+        Ended::Revoked => (4401, zerohead_link::DEVICE_REFUSED),
         Ended::Lagged => (1000, "events_lagged"),
         Ended::ServerStopping => (1000, "server_stopping"),
         Ended::Gone | Ended::LoginTimeout => (1000, "normal_closure"),
@@ -117,23 +189,29 @@ pub(crate) async fn serve(
 mod tests {
     use super::*;
 
-    fn transport() -> (
+    fn transport_with(
+        room: usize,
+    ) -> (
         RemoteTransport,
         tokio::sync::mpsc::Sender<Vec<u8>>,
         tokio::sync::mpsc::Receiver<Vec<u8>>,
     ) {
         let (in_tx, incoming) = tokio::sync::mpsc::channel(64);
-        let (outgoing, out_rx) = tokio::sync::mpsc::channel(64);
-        (
-            RemoteTransport {
-                incoming,
-                outgoing,
-                partial: Vec::new(),
-                refused: None,
-            },
-            in_tx,
-            out_rx,
-        )
+        let (outgoing, out_rx) = tokio::sync::mpsc::channel(room);
+        let transport = RemoteTransport::new(SessionParts {
+            device_id: "phone".into(),
+            incoming,
+            outgoing,
+        });
+        (transport, in_tx, out_rx)
+    }
+
+    fn transport() -> (
+        RemoteTransport,
+        tokio::sync::mpsc::Sender<Vec<u8>>,
+        tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        transport_with(64)
     }
 
     fn text(incoming: Option<Incoming>) -> Option<String> {
@@ -181,6 +259,54 @@ mod tests {
             tx.send(bad).await.unwrap();
             assert!(t.recv().await.is_none());
             assert_eq!(t.refused, Some((1003, "unsupported_data")));
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_that_wait_for_room_go_as_one_batch_and_nothing_waits_otherwise() {
+        // The link's queue has room for one message, and nobody takes it yet.
+        let (mut t, _tx, mut rx) = transport_with(1);
+        t.send_text(r#"{"id":"1"}"#.into()).await.unwrap();
+        // Alone: nothing else was waiting, so it went at once.
+        assert_eq!(rx.recv().await.unwrap(), b"\x00{\"id\":\"1\"}".to_vec());
+        // The room is taken (by a message nobody has read); these three wait together and go
+        // as one batch, in order, when there is room.
+        t.send_text(r#"{"id":"0"}"#.into()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        t.send_text(r#"{"id":"2"}"#.into()).await.unwrap();
+        t.send_text(r#"{"event":"a","seq":1}"#.into())
+            .await
+            .unwrap();
+        t.send_text(r#"{"event":"b","seq":2}"#.into())
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(rx.recv().await.unwrap(), b"\x00{\"id\":\"0\"}".to_vec());
+        let batch = rx.recv().await.unwrap();
+        assert_eq!(batch[0], LAST);
+        let parsed: serde_json::Value = serde_json::from_slice(&batch[1..]).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!([{"id": "2"}, {"event": "a", "seq": 1}, {"event": "b", "seq": 2}])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_never_larger_than_one_piece() {
+        let (mut t, _tx, mut rx) = transport_with(1);
+        t.send_text("{}".into()).await.unwrap();
+        let big = format!("{{\"x\":\"{}\"}}", "y".repeat(MAX_PIECE / 2));
+        for _ in 0..3 {
+            t.send_text(big.clone()).await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let mut envelopes = 0;
+        while envelopes < 4 {
+            let piece = rx.recv().await.unwrap();
+            assert!(piece.len() <= MAX_PIECE + 1);
+            assert_eq!(piece[0], LAST, "every message fits one piece here");
+            let parsed: serde_json::Value = serde_json::from_slice(&piece[1..]).unwrap();
+            envelopes += parsed.as_array().map_or(1, Vec::len);
         }
     }
 }

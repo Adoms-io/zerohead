@@ -403,7 +403,10 @@ async fn handle(
             return Err(RpcError::unauthenticated("unknown or revoked device token").into());
         };
         session.device = Some(device.id.clone());
-        return rpc::result(AuthLoginResult { device });
+        return rpc::result(AuthLoginResult {
+            device,
+            server: Some(crate::server_info()),
+        });
     };
 
     match method.as_str() {

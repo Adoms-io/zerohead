@@ -49,6 +49,10 @@ pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// relay code by `pnpm --dir connect interop` with frames held back in 5-second bunches.
 pub(crate) const OUTBOUND_WINDOW: Duration = Duration::from_secs(16);
 pub(crate) const OUTBOUND_LIMIT: usize = 500;
+/// The reason of the `4401` close for a device the owner refused (or revoked) on this computer,
+/// decided from the device's ID alone. Every other `4401` (a pass, a key or a handshake the
+/// computer will not take) says `unauthorized` (PROTOCOL.md §6.6).
+pub const DEVICE_REFUSED: &str = "device_refused";
 /// Every frame the computer writes counts, data or not. Data stops at [`OUTBOUND_LIMIT`]; the
 /// room above it is kept for `CLOSE` frames, so a close goes out at once even when the data
 /// budget is spent. Past this, a `CLOSE` waits for the window too, and the relay's 600 is never
@@ -737,7 +741,7 @@ async fn connect_once(
                                 // session can only ever be accepted for the device the relay
                                 // names here (PROTOCOL.md §7.3 step 3), so this covers all of them.
                                 if pins.is_refused(&device_id) {
-                                    if send_close(&mut sink, stop, write_timeout, &mut pacer, frame.conn_id, 4401, "unauthorized").await.is_err() {
+                                    if send_close(&mut sink, stop, write_timeout, &mut pacer, frame.conn_id, 4401, DEVICE_REFUSED).await.is_err() {
                                         return ConnectEnd::Retryable { was_online: true };
                                     }
                                     continue;

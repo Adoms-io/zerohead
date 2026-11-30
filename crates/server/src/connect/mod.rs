@@ -449,7 +449,7 @@ pub(crate) async fn supervise(state: AppState) {
             };
             // Refused from the CLI: close what is open now.
             for device in added {
-                connect.close_sessions_of(&device, 4401, "unauthorized");
+                connect.close_sessions_of(&device, 4401, zerohead_link::DEVICE_REFUSED);
             }
         }
 
@@ -564,7 +564,7 @@ async fn serve_session(state: AppState, active: Arc<Active>, session: Session) {
     let (parts, closer) = session.split();
     let connect_device_id = parts.device_id.clone();
     if connect.refused().contains(&connect_device_id) {
-        closer.close(4401, "unauthorized");
+        closer.close(4401, zerohead_link::DEVICE_REFUSED);
         return;
     }
     let store = state.store.clone();
@@ -573,7 +573,7 @@ async fn serve_session(state: AppState, active: Arc<Active>, session: Session) {
     {
         Ok(Ok(Some(device))) => device,
         Ok(Ok(None)) => {
-            closer.close(4401, "unauthorized");
+            closer.close(4401, zerohead_link::DEVICE_REFUSED);
             return;
         }
         Ok(Err(error)) => {
@@ -601,7 +601,7 @@ async fn serve_session(state: AppState, active: Arc<Active>, session: Session) {
     };
     // Refused between the check above and now: the refusal could not see this session yet.
     if connect.refused().contains(&connect_device_id) {
-        connect.close_sessions_of(&connect_device_id, 4401, "unauthorized");
+        connect.close_sessions_of(&connect_device_id, 4401, zerohead_link::DEVICE_REFUSED);
     }
     connect.publish().await;
     if device.name == UNNAMED_CONNECT_DEVICE {
@@ -662,6 +662,7 @@ fn connect_device_id(raw: &str) -> Outcome<String> {
 pub(crate) fn status(state: &AppState) -> Outcome<ConnectStatusResult> {
     Ok(ConnectStatusResult {
         status: state.connect.status()?,
+        server: Some(crate::server_info()),
     })
 }
 
@@ -670,9 +671,10 @@ pub(crate) fn status(state: &AppState) -> Outcome<ConnectStatusResult> {
 fn refuse_blocking(state: &AppState, connect_device_id: &str) -> Outcome<()> {
     let removed = state.store.refuse_connect_device(connect_device_id)?;
     state.connect.refused().insert(connect_device_id.to_owned());
-    let closing = state
-        .connect
-        .close_sessions_of(connect_device_id, 4401, "unauthorized");
+    let closing =
+        state
+            .connect
+            .close_sessions_of(connect_device_id, 4401, zerohead_link::DEVICE_REFUSED);
     // Answer once the sessions are closed (nothing more can reach them), or after one second.
     if !closing.is_empty()
         && let Ok(runtime) = tokio::runtime::Handle::try_current()

@@ -260,6 +260,11 @@ pub struct AuthLoginParams {
 #[ts(export)]
 pub struct AuthLoginResult {
     pub device: Device,
+    /// The server's version and levels. Always sent; optional for clients, which count a
+    /// missing one as level 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub server: Option<crate::connect::ServerInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -815,6 +820,11 @@ pub struct MemoryRejectParams {
 #[ts(export)]
 pub struct ConnectStatusResult {
     pub status: ConnectStatus,
+    /// The server's version and levels. Always sent; optional for clients, which count a
+    /// missing one as level 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub server: Option<crate::connect::ServerInfo>,
 }
 
 /// `connect.refuse` and `connect.allow`: one device, by its ID at the Connect service.
