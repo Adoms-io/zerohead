@@ -1,0 +1,7 @@
+description: Run a company of AI agents on your own computer. Free and open source under MIT.
+status:
+  lead: Early.
+  text: Free and open source under MIT. You build it from source; there is no installer yet.
+clone: |-
+  git clone {repo}.git
+  cd {folder}

@@ -1,0 +1,20 @@
+// The public website as a Cloudflare Workers static-assets deployment: no Worker code, only the
+// files `pnpm generate` writes. It may name the site's own domain once the owner has named it, and
+// never holds an account id or a secret (AGENTS.md, "Deploying"). Local preview: `pnpm preview`
+// (wrangler dev). Never `wrangler login` from an agent session.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "zerohead-site",
+  "compatibility_date": "2026-11-01",
+  "assets": {
+    "directory": "./.output/public",
+    // /docs/quickstart serves docs/quickstart.html; /docs/quickstart/ redirects to it.
+    "html_handling": "drop-trailing-slash",
+    // An unknown address gets 404.html with status 404.
+    "not_found_handling": "404-page"
+  },
+  // The site's own domain. The owner bought it; the zone must be in the owner's Cloudflare account.
+  "routes": [{ "pattern": "zerohead.app", "custom_domain": true }],
+  "observability": { "enabled": false },
+  "send_metrics": false
+}
