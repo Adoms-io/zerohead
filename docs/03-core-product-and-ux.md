@@ -1,6 +1,6 @@
 # 03 — Core Product & UX Surfaces
 
-This document specifies every core user-facing concept, workflow, state machine, UI shell, conversational surface, and design principle in Paperclip AI.
+This document specifies every core user-facing concept, workflow, state machine, UI shell, conversational surface, and design principle in the reference system.
 
 ---
 
@@ -23,7 +23,7 @@ Instance
 
 ### Key Product Principles (`DESIGN.md` & `PRODUCT.md`)
 - **Board-level abstraction wins**: Every screen answers in order: *(1) what is happening, (2) does it need me, (3) what do I do about it.*
-- **Conversation stays attached to work objects**: Paperclip is *not* a free-floating chatbot; every Agent Chat is backed by a real task and hands real execution off to linked, assigned tasks.
+- **Conversation stays attached to work objects**: the reference system is *not* a free-floating chatbot; every Agent Chat is backed by a real task and hands real execution off to linked, assigned tasks.
 - **Progressive disclosure**: Top layer = human-readable summary, plan, and decision cards; middle layer = folded turn summary (`Worked · 38s · 3 tools · +34 −3 · 12.3k tokens`) + inline diffs + artifacts; bottom layer = raw tool calls and transcripts.
 - **Output-first**: Work isn't finished until deliverables (documents, PRs, screenshots, CSVs, HTML reports, preview URLs) are surfaced and inspectable.
 - **Canonical copy**: The UI always calls work items **Tasks** (even though API paths use `/api/issues`).
@@ -33,7 +33,7 @@ Instance
 
 ## 2. UI Shells & Navigation Architecture
 
-Paperclip supports **three shell presentations** over the exact same underlying data:
+The reference system supports **three shell presentations** over the exact same underlying data:
 
 | Shell | Availability | Navigation Structure |
 |---|---|---|
@@ -55,7 +55,7 @@ Paperclip supports **three shell presentations** over the exact same underlying 
 stateDiagram-v2
     [*] --> backlog
     backlog --> todo : ready
-    todo --> in_progress : atomic POST /checkout (expectedStatuses + X-Paperclip-Run-Id)
+    todo --> in_progress : atomic POST /checkout (expectedStatuses + X-Ref-Run-Id)
     in_progress --> in_review : submit / execution policy stage / pending gate
     in_progress --> done : complete (or native status arbitration)
     in_progress --> blocked : blocker + unblockDescriptor or blockedByIssueIds
@@ -72,7 +72,7 @@ stateDiagram-v2
 ```
 
 ### Critical Task Rules & Invariants
-1. **Atomic Checkout**: Transitioning `todo -> in_progress` requires `POST /api/issues/:id/checkout` with `expectedStatuses` and `X-Paperclip-Run-Id`. If another agent owns the task, the server returns `409 Conflict` (terminal — agents must never retry, except adopting a stale lock from a dead/finished run).
+1. **Atomic Checkout**: Transitioning `todo -> in_progress` requires `POST /api/issues/:id/checkout` with `expectedStatuses` and `X-Ref-Run-Id`. If another agent owns the task, the server returns `409 Conflict` (terminal — agents must never retry, except adopting a stale lock from a dead/finished run).
 2. **Agent Subtask Depth Cap**: Agents can only create trees **2 levels deep** (root -> child). If an agent requests a grandchild, the server creates it as a sibling under the parent and returns `parentAdjusted: { reason: "max_agent_depth", applied: true }`. Humans can nest arbitrarily deep.
 3. **Blocker Rules**: `blockedByIssueIds` validates same-company, no self-blocking, and **acyclic** graphs. Entering `blocked` requires at least one of: unresolved `blockedByIssueIds`, pending interaction/approval, or an explicit `unblockDescriptor { owner, action }`. **Cancelled blockers do NOT resolve dependencies**; only `done` wakes dependents (`issue_blockers_resolved`).
 4. **Parent Auto-Wake**: When all children of a parent task reach terminal states, the parent assignee wakes with `issue_children_completed`.
@@ -142,7 +142,7 @@ The default Task Detail page replaces static ticket forms with a **two-pane conv
 ### 5.2 Composer, Work Modes, Steering & Interrupts
 - **Per-Message Work Modes** (cycled via `⌘+.` / `Shift+Tab` or `+` menu):
   - **Auto (`standard`)**: Full execution and deliverables.
-  - **Plan (`planning`)**: Shapes the task's `plan` document without modifying code. On Paperclip Runner, puts Codex/Claude into native plan mode and surfaces an **Approve plan / Request changes** confirmation gate (newer plan revisions supersede old approval cards).
+  - **Plan (`planning`)**: Shapes the task's `plan` document without modifying code. On the reference-system Runner, puts Codex/Claude into native plan mode and surfaces an **Approve plan / Request changes** confirmation gate (newer plan revisions supersede old approval cards).
   - **Ask (`ask`)**: Read-only Q&A; never edits code or saves task plans.
 - **Target Controls**: Switch assignee (hands off task; sending to `done`/`cancelled`/`blocked` reopens it), override **model** and **effort** level (plus Codex Fast mode) per turn.
 - **Docked Agent Plan List**: While running, the agent's live step checklist docks right above the composer (`2/5` progress bar, collapsed on mobile, disappears on run end).

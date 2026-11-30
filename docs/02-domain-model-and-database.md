@@ -1,6 +1,6 @@
 # 02 — Domain Model & Database Schema
 
-This document provides the complete clean-room relational data model inferred from Paperclip AI's ~200+ Drizzle PostgreSQL schema modules. Tables are organized into **14 logical domains**, along with Entity-Relationship diagrams, canonical enums, critical partial unique indexes, and concurrency/idempotency patterns.
+This document provides the complete clean-room relational data model inferred from the reference system's ~200+ Drizzle PostgreSQL schema modules. Tables are organized into **14 logical domains**, along with Entity-Relationship diagrams, canonical enums, critical partial unique indexes, and concurrency/idempotency patterns.
 
 > **PostgreSQL Features Used Heavily:** UUID primary keys, `jsonb` for extensible configs/receipts, `numeric(24, 7)` for sub-cent money precision, `pg_trgm` GIN indexes for fast fuzzy search, partial unique indexes (`WHERE ...`) as atomic concurrency/idempotency fences, `CHECK` constraints for structural invariants, and `CREATE INDEX CONCURRENTLY` for zero-downtime migrations.
 
@@ -65,7 +65,7 @@ erDiagram
 | **Agents** | `AgentStatus` | `active`, `paused`, `idle`, `running`, `error`, `pending_approval`, `terminated` |
 | | `AgentLifecycleState` | `pending_approval`, `preparing`, `verifying`, `ready`, `pausing`, `paused`, `resuming`, `terminating`, `cleaning_up`, `terminated`, `rejected` |
 | | `AgentRole` | `ceo`, `cto`, `cmo`, `cfo`, `security`, `engineer`, `designer`, `pm`, `qa`, `devops`, `researcher`, `general` |
-| | `AgentAdapterType` | `paperclip_runner`, `claude_local`, `codex_local`, `opencode_local`, `cursor`, `cursor_cloud`, `gemini_local`, `grok_local`, `kimi_local`, `pi_local`, `hermes_local`, `hermes_gateway`, `openclaw_gateway`, `process`, `http` (+ external plugin types) |
+| | `AgentAdapterType` | `refsys_runner`, `claude_local`, `codex_local`, `opencode_local`, `cursor`, `cursor_cloud`, `gemini_local`, `grok_local`, `kimi_local`, `pi_local`, `hermes_local`, `hermes_gateway`, `openclaw_gateway`, `process`, `http` (+ external plugin types) |
 | **Issues / Tasks** | `IssueStatus` (stored) | `backlog`, `todo`, `in_progress`, `in_review`, `done`, `blocked`, `cancelled` |
 | | `IssueDisplayStatus` (derived UI) | `backlog`, `todo`, `in_progress`, `monitoring`, `in_review`, `done`, `blocked`, `cancelled` (+ nightly `waiting`) |
 | | `IssuePriority` | `critical`, `high`, `medium`, `low` |
@@ -101,7 +101,7 @@ erDiagram
 - **`auth_users`, `auth_sessions`, `auth_accounts`, `auth_verifications`**: Better Auth identity tables. Even in `local_trusted`, a real `local-board` user row exists so user-attributed features behave identically.
 - **`instance_user_roles`**: Instance-wide roles (`instance_admin`), independent of company memberships.
 - **`board_api_keys`**: Hashed `pcp_board_*` CLI/API bearer keys with `name`, `expiresAt`, `lastUsedAt`, `revokedAt`.
-- **`cli_auth_challenges`**: Short-lived device-code style browser approval challenges for `paperclipai auth login`.
+- **`cli_auth_challenges`**: Short-lived device-code style browser approval challenges for `refsys auth login`.
 - **`companies`**: Core tenant object (`id`, `name`, `description`, `status`, `pauseReason`, `issuePrefix` unique, `issueCounter`, `budgetMonthlyCents`, `spendMonthUtc`, `spentMonthlyCents`, `defaultResponsibleUserId`, `defaultDecisionOwnerUserId`, `budgetOwnerUserId`, `requireBoardApprovalForNewAgents`, `interactionResolverGovernance` JSONB, feedback-sharing consent fields).
 - **`company_logos`, `company_onboarding_seeds`, `company_observability`, `company_transfer_runs`**: Company branding assets, onboarding state, Braintrust/OTLP export configs, and chunked import/export transfer jobs.
 - **`tailscale_connections`, `announcement_dismissals`, `user_company_preferences`, `user_workspace_preferences`, `user_sidebar_preferences`, `company_user_sidebar_preferences`**: Per-user preferences (including `classicWorkspaceEnabled`, personal primary agent, sidebar order, dismissed announcements).
@@ -177,7 +177,7 @@ erDiagram
 - **`environment_custom_image_templates` & `environment_custom_image_setup_sessions`**: Interactive setup sandboxes and captured reusable images (`active | superseded | revoked | failed`).
 - **`project_workspaces`**: Baseline project repositories/folders, base refs, and default runtime service configs.
 - **`execution_workspaces`**: Per-task/subtask isolated working copies (`mode`, `strategyType`, `cwd`, `repoUrl`, `baseRef`, `branchName`, `providerType`, `providerRef`, `derivedFromExecutionWorkspaceId`, `cleanupEligibleAt`, remote workspace metadata).
-- **`execution_workspace_repositories`, `execution_workspace_repository_roots`, `execution_workspace_repository_access`**: Multi-repo project checkouts (shared clones + `.paperclip-repositories/` worktrees).
+- **`execution_workspace_repositories`, `execution_workspace_repository_roots`, `execution_workspace_repository_access`**: Multi-repo project checkouts (shared clones + `.refsys-repositories/` worktrees).
 - **`execution_workspace_snapshots` & `execution_workspace_restore_points`**: S3 encrypted remote snapshots (with writer epochs and retention pins) and Git restore points.
 - **`workspace_operations`, `workspace_runtime_services`, `execution_workspace_runtime_leases`**: Operation logs (prepare/save/restore/cleanup) and managed dev/preview server processes.
 
@@ -192,7 +192,7 @@ erDiagram
 - **`prompt_injection_prevention`, `browser_use_*`, `public_mcp`**: Classifier config, Browser Use Cloud sessions/cost caps, and Assistant Connections (Public MCP OAuth clients, tokens, refresh families, webhook subscriptions, file transfers).
 
 ### Domain 8: Communication Channels
-- **`chat_endpoints`, `chat_endpoint_resources`, `chat_external_principals`, `chat_identity_links`, `chat_conversations`, `chat_deliveries`, `chat_publications`, `chat_message_links`, `chat_actions`, `chat_agent_routes`, `chat_endpoint_leases`, `chat_sdk_state`**: Unified Chat SDK channel engine mapping external threads/users to Paperclip issues/principals with durable delivery outboxes.
+- **`chat_endpoints`, `chat_endpoint_resources`, `chat_external_principals`, `chat_identity_links`, `chat_conversations`, `chat_deliveries`, `chat_publications`, `chat_message_links`, `chat_actions`, `chat_agent_routes`, `chat_endpoint_leases`, `chat_sdk_state`**: Unified Chat SDK channel engine mapping external threads/users to reference-system issues/principals with durable delivery outboxes.
 - **Provider-specific sidecars**: `chat_slack_registrations`, `chat_slack_manager_grants`, `chat_discord_command_owners`, `chat_telegram_draft_ids`, `chat_teams_file_transfers`, `chat_github` (`chat_github_configurations`, `chat_github_registrations`, `chat_github_reviews`), `chat_completion_deliveries`, `email` (AgentMail inboxes/threads), `chat_voice_sessions`, `chat_voice_callbacks`, `chat_voice_reports`, `chat_voice_inbound` (Speko phone lines/calls).
 
 ### Domain 9: Company Skills & Skill Studio

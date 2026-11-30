@@ -39,7 +39,7 @@ Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `r
 | Unsafe | Denied for the whole workspace, including `runner::platform`. |
 | Paths | Never built by string concatenation. Use `Path`/`PathBuf`. |
 | Dependencies | Permissive licences only (MIT, Apache-2.0, BSD, ISC, Zlib). One other is accepted: `webpki-roots` (CDLA-Permissive-2.0, the Mozilla CA list), which the Web Push sender's TLS uses through `ureq`. |
-| Naming | The product is `zerohead`. No Paperclip names anywhere. |
+| Naming | The product is `zerohead`. The reference system's name appears nowhere, in code or in documents. |
 | TypeScript types | Generated from `core` with `ts-rs` into `web/src/api/generated/` by `cargo test -p zerohead-core`, and committed. `i64` and `u64` become `number`. CI fails if they are stale. `.cargo/config.toml` holds the settings. |
 | Secrets | Device tokens and pairing codes are made in `store` and stored only as SHA-256 hashes. A run's tool token lives in memory only. |
 | Web | pnpm, React 19, Vite, Tailwind v4, TypeScript strict, vitest. |

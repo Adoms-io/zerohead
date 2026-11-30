@@ -21,8 +21,9 @@ appending contradictions. If nothing here changed, leave it alone.
 zerohead is a clean-room build of an open-source **control plane for autonomous
 AI companies**: agents (Claude Code, Codex, HTTP/process scripts, ...) work as
 employees in an org tree, pick up durable tasks, run in finite heartbeats, and
-stay inside budgets and human approval gates. It is inspired by Paperclip AI
-(`paperclipai/paperclip`, MIT), studied in `docs/`.
+stay inside budgets and human approval gates. It was designed after studying an
+existing open-source system of the same kind, called "the reference system" in
+this repository and described in `docs/`.
 
 First user: a solo technical founder. It's a general platform (any role) from
 day one, and its main edge is living company memory (see `plan/02` §4).
@@ -51,7 +52,8 @@ listed in `plan/06-build-log.md`.
 
 | Path | Contents |
 |---|---|
-| `README.md` | Architecture blueprint of the reference system and index of the docs |
+| `README.md` | What zerohead is, how to run it, what is and isn't verified, and where things are. It describes zerohead only and does not name the reference system |
+| `docs/README.md` | Architecture blueprint of the reference system and index of the specs in `docs/` |
 | `docs/01`–`docs/11` | Feature-by-feature specs (architecture, data model, orchestration, runner, sandboxes, MCP, skills, security, API) |
 | `plan/01-clean-room-build-roadmap.md` | 6-phase build roadmap with milestones and exit criteria; `plan/02` §4, `plan/03` and `plan/04` win where they conflict |
 | `plan/02-twist-and-differentiation-guide.md` | What to simplify or skip, where zerohead can differ, and zerohead's worksheet answers (§4) |
@@ -144,11 +146,12 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 
 ## Rules
 
-- **Clean room:** write zerohead's own code from the specs. Don't copy
-  Paperclip source files. The specs describe behaviour, not code to paste.
-- **Naming:** the product is `zerohead`. Don't use Paperclip names
-  (`paperclip`, `X-Paperclip-*`, `PAPERCLIP_*`) in new code; use zerohead
-  equivalents.
+- **Clean room:** write zerohead's own code from the specs. Don't copy the
+  reference system's source files. The specs describe behaviour, not code to paste.
+- **Naming:** the product is `zerohead`. The reference system's name appears
+  nowhere in this repository: not in code, identifiers, headers or environment
+  variables, and not in documents. Use zerohead equivalents in code, and write
+  "the reference system" in documents.
 - **License:** MIT (`LICENSE`). The GitHub repo is private for now but is
   meant to be cloned and forked later, so don't commit secrets, personal data,
   or anything that can't be released under MIT.
