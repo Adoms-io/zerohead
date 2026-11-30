@@ -47,7 +47,8 @@ through the encrypted relay), served by the Connect worker under a strict Conten
 plus a Remote access screen in Settings, and both sides agree on versions, the reason of a refusal and batches (`connect/PROTOCOL.md`, `plan/05` §9). It has run against the real server and a real browser on this machine; nothing is deployed.
 The redesign in `plan/07` has begun: step 1, the shared `design/` package (tokens, fonts, checks) with the
 web app switched to it in both themes, and the theme choice in Settings; and step 6, the website with its docs
-(`site/`, Nuxt), built as static files and not deployed. Next: step 2 (the app shell and Home),
+(`site/`, Nuxt), built as static files and deployed at `https://zerohead.app` with the words for a private
+source (2026-11-30). Next: step 2 (the app shell and Home),
 and everything not yet verified live (`plan/06-build-log.md`).
 
 ## Repo layout
@@ -128,7 +129,8 @@ website with its docs (`site/`). Cursor (sidecar) is planned.
 - **Connectors:** a generic MCP gateway (Streamable HTTP, static credentials sealed in the company database under `<data dir>/connector.key`) with GitHub, Slack and Google Workspace as presets. Slack and Google wait on OAuth sign-in, which does not exist yet. Agents see a connector's tools as `x_<slug>_<tool>`, only where the owner granted them; a tool can need the owner's approval per call (`external_action` approvals, one call each; the agent runs an approved call by its ID with the tool `approval_run`, since every run starts a fresh session).
 - **API types:** Rust types are the source of truth; the web app's TypeScript
   types are generated from them with ts-rs.
-- **Still open:** paid tiers and domain names. See `plan/03`.
+- **Domain:** `zerohead.app` is the website (the owner also holds `zerohead.dev`, which serves nothing yet).
+- **Still open:** paid tiers, and the Connect service's address. See `plan/03`.
 
 ## Commands
 

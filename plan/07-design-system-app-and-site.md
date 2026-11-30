@@ -153,7 +153,7 @@ Answered by the owner on 2026-11-30:
 
 1. **Light theme:** build it now (§4).
 2. **Failed runs:** count as "needs you" until opened (§2).
-3. **Domain:** the owner sets it up with the Cloudflare account; then the website is deployed from here (§5).
+3. **Domain:** the owner sets it up with the Cloudflare account; then the website is deployed from here (§5). Done on 2026-11-30: the website is at `https://zerohead.app`, deployed from the commit of fix round 2 with `NUXT_PUBLIC_REPO_URL` empty (the source is private). `www.zerohead.app` and `zerohead.dev` serve nothing yet.
 4. **The Claude Design canvas:** kept up to date with the approved screens, beside `plan/07-mockups/`.
 
 None open.

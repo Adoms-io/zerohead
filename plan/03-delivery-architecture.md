@@ -196,7 +196,7 @@ connect/    Connect service: Better Auth accounts and the relay (TypeScript on C
 ## Open questions
 
 - **Paid tiers:** prices and limits, once the free tier is in use.
-- **Domains:** none bought yet, so the docs use `<domain>` placeholders. Needed: the product domain and the Connect service's address (the relay and the hosted app share it).
+- **Domains:** the product domain is `zerohead.app` (bought on 2026-11-30, with `zerohead.dev`); the website is there. Still needed: the Connect service's address (the relay and the hosted app share it), so the docs still use `<domain>` placeholders for it.
 
 ## Sources
 

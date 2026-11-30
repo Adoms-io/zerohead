@@ -98,6 +98,12 @@ If Studio cannot run there, the fallback in `plan/07` §5 is Decap CMS.
 The site is deployed to Cloudflare Workers as static assets (`wrangler.jsonc`), with
 `pnpm --dir site generate` and then `wrangler deploy` from `site/`.
 
+It is live at `https://zerohead.app` (first deployed on 2026-11-30, with `NUXT_PUBLIC_REPO_URL` empty).
+`wrangler.jsonc` names that domain, and with a domain named the `workers.dev` address is off.
+`www.zerohead.app` and `zerohead.dev` serve nothing yet. Plain `http://` is not redirected by the
+site itself: browsers always use https for `.app` addresses, and "Always Use HTTPS" is a setting of
+the owner's Cloudflare zone.
+
 - The Connect service is never deployed from an agent session.
 - An agent may deploy the website (`site/` only) when the owner asks for that deploy. A later deploy
   needs a new ask, unless the owner has said to keep the site in step with `main`.
