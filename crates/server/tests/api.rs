@@ -1300,7 +1300,14 @@ async fn a_finished_run_is_marked_seen_once_and_nothing_else_happens() {
     assert!(run.get("seen_at").is_none());
 
     client.ok("runs.cancel", by_id.clone()).await;
-    let finished = client.event_named("run.finished").await["data"]["run"].clone();
+    let finished = loop {
+        let event = client.event().await;
+        let name = event["event"].as_str().unwrap().to_owned();
+        assert_ne!(name, "run.updated", "a run still going was announced");
+        if name == "run.finished" {
+            break event["data"]["run"].clone();
+        }
+    };
     assert!(finished.get("seen_at").is_none(), "unseen until opened");
     let unseen = client.ok("runs.get", by_id.clone()).await["run"].clone();
     assert!(unseen.get("seen_at").is_none());
