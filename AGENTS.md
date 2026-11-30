@@ -45,8 +45,8 @@ through the relay with the `/ws` code (`plan/05` §9). The hosted web app uses i
 app built in hosted mode (sign in, register this browser, pick the computer, then the same screens
 through the encrypted relay), served by the Connect worker under a strict Content-Security-Policy,
 plus a Remote access screen in Settings, and both sides agree on versions, the reason of a refusal and batches (`connect/PROTOCOL.md`, `plan/05` §9). It has run against the real server and a real browser on this machine; nothing is deployed.
-Next: the owner's open questions and everything that is not yet verified live. Both are
-listed in `plan/06-build-log.md`.
+Next: the redesign in `plan/07` (written and waiting for the owner's approval; nothing built yet), the owner's open
+questions, and everything not yet verified live (`plan/06-build-log.md`).
 
 ## Repo layout
 
@@ -61,6 +61,9 @@ listed in `plan/06-build-log.md`.
 | `plan/04-first-build.md` | Scope and order of the first build, per-company storage, company memory, budgets, and how each agent is driven |
 | `plan/05-technical-design.md` | The contract code is built against: layout, conventions, client protocol, schema, adapter interface, engine rules |
 | `plan/06-build-log.md` | Status of each layer, decisions made during the build, and what isn't verified live |
+| `plan/07-design-system-app-and-site.md` | The redesign: the agents' state, app structure and screens, the shared `design/` package, the website and its docs (Nuxt, Nuxt Studio), and the order of work. `plan/07-mockups/` holds the approved pictures |
+| `PRODUCT.md` | What zerohead is, who it is for, its voice and principles. Read it before any design or copy work |
+| `DESIGN.md` | The look (stone, water and light): tokens in the frontmatter, rules in the body. Read it before touching how anything looks |
 | `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `memory`, `connectors`, `engine`, `server`, `link` (the Connect client), `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
 | `crates/link/` | The computer's Connect client: device-code sign-in, relay socket, HPKE sessions, access-pass checks, push. Feature `test-support` has a stand-in service and a test device for other crates' tests. `crates/link/README.md` |
 | `crates/server/src/connect/` | Connect inside the server: the private link file (`connect-link.json`), the supervisor that keeps the link in step with it, remote sessions (served by `ws::serve`), refusals, status, pushes through the service |
