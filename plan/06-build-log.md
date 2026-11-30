@@ -1,6 +1,6 @@
 # 06 — Build Log
 
-Status of the first build, the decisions made while building it, and what has and hasn't been verified. Updated at every layer boundary. Last updated 2026-11-30, with the Cursor agent.
+Status of the first build, the decisions made while building it, and what has and hasn't been verified. Updated at every layer boundary. Last updated 2026-11-30, when the first steps of the redesign, the Linux install and the Cursor agent were merged.
 
 ## Status by layer
 
@@ -16,7 +16,7 @@ Each layer was a branch with its own pull request, stacked on the one above it i
 | More agents | `build/05-agents` | #7 | Merged. CI green on Linux, Windows and macOS. Script, HTTP, OpenCode and Pi adapters, and settings for every kind of agent in the app | Adapters reviewed and fixed over two rounds. Agent settings reviewed, fixed and re-checked. Screens driven in a real headless browser at phone and desktop sizes. The Cursor sidecar is reviewed and approved, but stays on its own branch until question 3 is answered |
 | Connectors | `build/06-connectors` | #8 | Merged. CI green on Linux, Windows and macOS. The gateway to outside MCP servers (`crates/connectors`), wired into the server, the agents' tools, the approval flow and the app. GitHub works as a preset; Slack and Google Workspace are defined and wait for OAuth sign-in | Gateway reviewed, fixed and approved. Wiring reviewed, fixed and re-checked. Screens driven in a real headless browser at phone and desktop sizes. Nothing contacted a real service |
 | zerohead Connect | `build/07-connect` | #9 | Merged. CI green on Linux, Windows and macOS. The hosted service (`connect/`), the computer's client (`crates/link`), the device library (`connect/device/`), the server's side (`zerohead connect`, sessions through the relay), and the hosted app with a Remote access screen. A one-command run of all of them on one machine passes, with a real browser driving the hosted app | Each part reviewed by a different model. The end-to-end run, the server's side and the hosted app were each reviewed, fixed and re-checked, and a last re-check of both sides together approved them. Never deployed |
-| Cursor agent | `feat/cursor-cli-adapter` | #12 | Open. A seventh adapter, which drives Cursor's own command-line agent | Reviewed against Cursor's documentation by a different model, fixed over two rounds and re-checked. Never run against a real Cursor |
+| Cursor agent | `feat/cursor-cli-adapter` | #12 | Merged. CI green on Linux, Windows and macOS. A seventh adapter, which drives Cursor's own command-line agent | Reviewed against Cursor's documentation by a different model, fixed over two rounds and re-checked. Never run against a real Cursor |
 
 How the work was done: each piece was written by one AI model and reviewed by a different one (Claude, GPT, Grok and Gemini were used; the later layers were built and reviewed by different Claude models), with the findings sent back for fixing and then re-checked. A piece got at most two fix rounds; after that the orchestrating agent checked the result itself instead of ordering a third review.
 
@@ -103,6 +103,42 @@ Made by the orchestrating agent while the owner was away (from the night of 2026
 | 71 | To give a Cursor run zerohead's tools, the adapter adds one entry named `zerohead` to the owner's `~/.cursor/mcp.json`. The entry holds no secret: it names environment variables that each run supplies. Before each run the adapter approves that one server, and it refuses to start when a project's own Cursor settings define a server of that name, mention zerohead's variables, or are not strict JSON. | Cursor's CLI has no flag for a per-run settings file. Approving every server would start the project's servers too, and one of them could read the run's token. | Low |
 | 72 | Cursor agents run without permission prompts and with Cursor's sandbox off (`--force`), like the other local agents (decision 15). Tool servers the owner already approved in Cursor stay available to the agent. | An unattended agent cannot answer a prompt. See question 17 | Low |
 | 73 | A run whose result carries no usage is charged the estimate, for Cursor, Codex and Claude Code alike. Before, such a result was recorded as zero usage, which switched the estimate off. | Cursor's output never reports usage, so every successful Cursor run would have counted as $0 against a budget. This completes decision 34. | None |
+
+## What is left to do
+
+Written on 2026-11-30, after pull requests #12 to #19 were merged into `main` and the website was deployed with the install wording. Merged that day besides the Cursor agent: the design documents (#13), the seen mark for failed runs (#14), the kill retry (#15), the design package (#16), the website (#17), the app shell and Home (#18) and the Linux install (#19). `main` as merged passed the whole set of checks on one machine: format, lint, tests, the lint for macOS and Windows, the web app's tests and both builds, the browser tests, the site's checks and the Connect end-to-end run. Nothing below is started.
+
+**To publish the first Linux release**
+
+1. Add a check that the released program serves the web app. Nothing in the release workflow asks the release program for a page today: `scripts/test-install.sh` checks it only where a user service manager exists, the runner has none, and `scripts/release-linux.sh` checks only the linking and `--version`. Start the release program by hand (temporary home, free port), ask for `/`, and fail on the placeholder page.
+2. The owner adds three repository secrets: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` (top of `.github/workflows/release.yml`).
+3. Push the tag `v0.1.0` from `main`. The release workflow builds, tests and uploads to the bucket.
+4. Check `https://zerohead.app/download/latest/linux-x86_64` and the archive it names, and how the real bucket answers a range past the end (`curl -i -H 'Range: bytes=999999999-' https://zerohead.app/download/latest/linux-x86_64`).
+5. Set `ready: true` in `site/content/installer.yml` on its own branch, merge, and deploy the site (the owner asks for each deploy). Then run `curl -fsSL https://zerohead.app/install.sh | sh` on a clean Linux machine.
+6. Still untried: other distributions, ARM, a machine without systemd, and a real logout with lingering off ("Not verified live").
+
+**The redesign (`plan/07`)**
+
+7. Step 3: Tasks and one task, with "What happened" written from the run's structured events.
+8. Step 4: Team and Memory. The drawings of Team, one agent, Memory and one page wait for the owner's approval. After it they go into `plan/07-mockups/` and the Claude Design canvas, and are built.
+9. Step 5: the other screens (Runs, Projects, Spending, Connectors, Activity, Settings), the phone layout and search.
+10. Later, noted only: the Assistants section (`plan/07` §10).
+
+**The website**
+
+11. The website is deployed with the installer switch off: it says "The installer for Linux is coming", shows no command, and `/download/*` answers from the empty bucket. `www.zerohead.app` and `zerohead.dev` serve nothing; a redirect needs a rule in the owner's Cloudflare account or a small Worker.
+12. Cloudflare adds its analytics script to the live pages. Only the owner can turn that zone setting off; the site's own rule is to load nothing from another address.
+13. Publishing the source. The old git history names the system zerohead was designed after, so a fresh public repository made from the current files is the clean way. Then build with `NUXT_PUBLIC_REPO_URL` set and deploy.
+14. Editing online with Nuxt Studio needs a GitHub OAuth app that only the owner can create.
+15. The docs have no page for the Cursor agent, and they still name the Team screen "Agents" (two pages).
+16. A Content-Security-Policy for the site.
+
+**Agents, systems and Connect**
+
+17. The Cursor agent has never run against a real Cursor (question 18). One run of the `real_cursor` test settles four assumptions. It spends the subscription, so only when the owner asks.
+18. macOS and Windows: the background service, the installers and code signing (the owner deferred signing and said Linux first).
+19. Connect is not deployed, its address is not chosen, and it needs a security review before anyone relies on it (questions 6 and 7).
+20. The Slack and Google Workspace connectors wait for OAuth sign-in.
 
 ## Not verified live
 
