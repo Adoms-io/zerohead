@@ -2,6 +2,8 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Agent, Approval, Run, Task } from "../api/types";
+import { renderHook } from "@testing-library/react";
+import { useAgentsStateAttribute } from "../lib/useAgentsState";
 import { ADA, renderInShell } from "../test/harness";
 
 const ROUTES = [
@@ -106,7 +108,7 @@ describe("the app shell", () => {
     const home = await within(nav).findByRole("link", { name: "Home 2 things need you" });
     expect(within(home).getByTestId("needs-count-desktop")).toHaveAttribute("data-you", "true");
     expect(within(nav).getByRole("link", { name: "Team 3 agents" })).toBeInTheDocument();
-    expect(within(nav).getByRole("link", { name: "Memory 1 pages" })).toBeInTheDocument();
+    expect(within(nav).getByRole("link", { name: "Memory 1 page" })).toBeInTheDocument();
     expect(document.documentElement).toHaveAttribute("data-agents-state", "needs");
   });
 
@@ -214,7 +216,25 @@ describe("the app shell", () => {
         "memory.list": () => ({ pages: [{ path: "a.md", title: "A", size: 1, updated_at: 1 }] }),
       },
     });
-    await screen.findByRole("link", { name: "Team 1 agents" });
+    await screen.findByRole("link", { name: "Team 1 agent" });
     expect(screen.queryByRole("button", { name: /setup steps? left/ })).toBeNull();
+  });
+});
+
+describe("data-agents-state", () => {
+  it("is set from the state, removed without one, and removed on unmount", () => {
+    const root = document.documentElement;
+    const { rerender, unmount } = renderHook(
+      ({ state }: { state: "needs" | "quiet" | null }) => useAgentsStateAttribute(state),
+      { initialProps: { state: "needs" as "needs" | "quiet" | null } },
+    );
+    expect(root).toHaveAttribute("data-agents-state", "needs");
+    rerender({ state: "quiet" });
+    expect(root).toHaveAttribute("data-agents-state", "quiet");
+    rerender({ state: null });
+    expect(root).not.toHaveAttribute("data-agents-state");
+    rerender({ state: "needs" });
+    unmount();
+    expect(root).not.toHaveAttribute("data-agents-state");
   });
 });

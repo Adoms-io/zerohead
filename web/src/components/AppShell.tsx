@@ -215,7 +215,13 @@ export function AppShell({ companies }: { companies: Company[] }) {
                     </span>
                   ) : null
                 ) : count !== null ? (
-                  <span className="nav-count" aria-label={`${count} ${label === "Team" ? "agents" : label === "Memory" ? "pages" : "open"}`}>
+                  <span className="nav-count" aria-label={`${count} ${
+                    label === "Team"
+                      ? count === 1 ? "agent" : "agents"
+                      : label === "Memory"
+                        ? count === 1 ? "page" : "pages"
+                        : "open"
+                  }`}>
                     {count}
                   </span>
                 ) : null}
