@@ -80,7 +80,7 @@ carry the header too. The hashes change with each build, so the file is never ed
 (`run_worker_first`), which `_headers` does not touch, and they carry no policy.
 
 The script fails the build, naming the page, on what a hash cannot cover: an inline event handler
-(`onclick="…"`), a `javascript:` address or a `style="…"` attribute. It also fails when the header line
+(`onclick="…"`), a `javascript:` address or a `style="…"` attribute (an empty one too). It also fails when the header line
 would pass 2,000 characters, which means the pages differ more than they should: find out why before
 changing the policy. Today it holds 2 script hashes (the import map and the Nuxt configuration, the same
 on every page) and 1 style hash.
@@ -88,7 +88,7 @@ on every page) and 1 style hash.
 | Directive | Value | Why |
 |---|---|---|
 | `default-src` | `'self'` | Everything not named below comes from the site itself |
-| `script-src` | `'self'`, one hash per inline script, `https://static.cloudflareinsights.com/beacon.min.js` | `'self'` for `/_nuxt/*.js`. The hashes are Nuxt's inline import map and configuration. The beacon is the one script from another address (below) |
+| `script-src` | `'self'`, one hash per inline script, `https://static.cloudflareinsights.com/beacon.min.js` and the same with a trailing `/` | `'self'` for `/_nuxt/*.js`. The hashes are Nuxt's inline import map and configuration. The beacon is the one script from another address (below). A source with a path matches that exact path, and the tag Cloudflare injects is `…/beacon.min.js/v<version>`, so the trailing-slash form is the one that matches it |
 | `style-src` | `'self'`, one hash per `<style>` element | The stylesheet is a file. One inline element, `nuxt-ui-colors`, is written by Nuxt UI, so it is hashed |
 | `connect-src` | `'self'` | The search data (`/search.json`) and, on the live site, the beacon's reports, which Cloudflare's automatic setup sends to the site's own address (`/cdn-cgi/rum`; Cloudflare Web Analytics FAQ). `default-src` would give the same; it is stated so the beacon's need is written down |
 | `object-src` | `'none'` | No plug-ins |
@@ -102,11 +102,16 @@ blocks, so `nuxt.config.ts` removes it from the generated pages (`prerender:gene
 
 **The analytics script stays.** On `zerohead.app` the owner's Cloudflare zone adds
 `static.cloudflareinsights.com/beacon.min.js` to the pages it serves (Web Analytics, automatic setup), and
-on 2026-12-01 the owner decided to keep it. That is why the policy names it. The build itself loads
+on 2026-12-01 the owner decided to keep it. That is why the policy names it. The tag seen on the live
+page on 2026-12-01 is `<script type="module" src="https://static.cloudflareinsights.com/beacon.min.js/v…"
+integrity="sha512-…" data-cf-beacon='{…}' crossorigin="anonymous">`, the last thing in `<body>`, and it is the
+only script Cloudflare adds. The build itself loads
 nothing from another address, and `pnpm --dir site check` keeps proving that, because the beacon is not in
-the build. Not seen on Cloudflare itself: that the beacon runs under this policy on the live site (the
-Web Analytics FAQ says `connect-src 'self'` covers automatic setup). Look at the live page's console after
-the next deploy.
+the build. `pnpm --dir site check` loads a stand-in with that address shape (and one with another path of
+the same host, which must be blocked), so the path match is proved in a real browser. Not seen on
+Cloudflare itself: that the beacon runs under this policy on the live site, and that its reports reach
+`/cdn-cgi/rum` (the Web Analytics FAQ says `connect-src 'self'` covers automatic setup). Look at the live
+page's console after the next deploy.
 
 The header is served by `pnpm --dir site preview` and `pnpm --dir site check`. It is **not** served by
 `pnpm --dir site dev` (Nuxt's dev server, which serves no `_headers` file and loads Nuxt Studio) or by a
@@ -114,8 +119,8 @@ The header is served by `pnpm --dir site preview` and `pnpm --dir site check`. I
 
 To check it by hand, after `generate` and with `preview` running: `curl -sI http://localhost:8788/` and read
 `content-security-policy`. `pnpm --dir site check` does this for every page it opens, in a browser, and fails
-on any `securitypolicyviolation` event or console error. It also adds an inline script to a page and
-expects the policy to block it.
+on any `securitypolicyviolation` event or console error, on every generated page, not a sample. It also adds
+an inline script to a page and expects the policy to block it.
 
 ## Downloads
 

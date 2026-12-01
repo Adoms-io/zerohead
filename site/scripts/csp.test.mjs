@@ -16,7 +16,9 @@ test('a page with two inline scripts gives a header with both hashes', () => {
   const { value, scripts } = policy({ 'index.html': page(`<script>${a}</script><script type="importmap">${b}</script>`) })
   assert.equal(scripts, 2)
   const list = value.split('; ').find(d => d.startsWith('script-src'))
-  assert.equal(list, `script-src 'self' ${[sha(a), sha(b)].sort().join(' ')} ${BEACON}`)
+  assert.equal(list, `script-src 'self' ${[sha(a), sha(b)].sort().join(' ')} ${BEACON.join(' ')}`)
+  // Cloudflare injects .../beacon.min.js/v<version>: the trailing-slash source is what matches it.
+  assert.ok(BEACON.includes('https://static.cloudflareinsights.com/beacon.min.js/'))
 })
 
 test('the same script on every page is one hash, a different one on a page is another', () => {
@@ -54,6 +56,7 @@ test('an inline event handler fails, and the message names the page', () => {
 
 test('a style attribute and a javascript: address fail, text that only looks like one does not', () => {
   assert.throws(() => policy({ 'a.html': page('<p style="color:red">x</p>') }), /a\.html: a style attribute on <p>/)
+  assert.throws(() => policy({ 'a.html': page('<svg style=""></svg>') }), /a\.html: a style attribute on <svg>/)
   assert.throws(() => policy({ 'a.html': page('<a href="javascript:void(0)">x</a>') }), /javascript: address \(href\) on <a>/)
   policy({ 'a.html': page('<p title="onclick=1 style=2">use onclick="x" and style="y" here</p><!-- <b onclick="x"> -->') })
 })

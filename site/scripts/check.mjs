@@ -8,9 +8,11 @@
 // - opens the home page and two docs pages, follows a link, opens search (Ctrl K), types, follows a
 //   result, closes it with Escape, presses a copy button and opens the phone menu; fails on any
 //   request to another address, any same-origin request that fails, any console error and any
-//   Content-Security-Policy violation (a securitypolicyviolation event); checks every page that
-//   answers has the policy header, the one _headers holds, and that the policy blocks an inline
-//   script it has no hash for;
+//   Content-Security-Policy violation (a securitypolicyviolation event); opens every generated page
+//   with that listener on; checks every page that answers has the policy header, the one _headers
+//   holds, that the policy blocks an inline script it has no hash for, lets through a script tag shaped
+//   like the one Cloudflare injects (beacon.min.js/v<version>, answered by a stand-in) and blocks
+//   any other script of that host;
 // - checks the three fonts loaded from the site itself (the code font where code is shown);
 // - checks every colour on screen (search open too) is one of the design tokens;
 // - tabs through the home page and a docs page: every link and button is reached, with a ring;
@@ -69,6 +71,22 @@ const failures = []
 const fail = msg => failures.push(msg)
 const INSTALL = '/docs/get-started/install'
 const COMMAND = 'curl -fsSL https://zerohead.app/install.sh | sh'
+
+// The address of every generated page (the 404 page is opened separately, by an unknown address).
+const pagesOfBuild = []
+{
+  const walk = async (dir) => {
+    for (const e of await readdir(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name)
+      if (e.isDirectory()) await walk(p)
+      else if (e.name.endsWith('.html') && !['200.html', '404.html', 'docs.html'].includes(p.replace('.output/public/', ''))) {
+        pagesOfBuild.push('/' + p.replace('.output/public/', '').replace(/(^|\/)index\.html$/, '').replace(/\.html$/, ''))
+      }
+    }
+  }
+  await walk('.output/public')
+  pagesOfBuild.sort()
+}
 
 // Which build this is: the public repository address as the pages carry it.
 const indexHtml = await readFile('.output/public/index.html', 'utf8')
@@ -170,6 +188,8 @@ const installer = indexHtml.includes(COMMAND) ? 'on' : 'off'
 
 // Set while the policy probe breaks the policy on purpose (its console error is expected).
 const expectViolation = { on: false }
+// Set while the beacon probe loads a stand-in for Cloudflare's script (a request to another address).
+const expectBeacon = { on: false }
 
 async function open(scheme, viewport = { width: 1440, height: 900 }, extra = {}) {
   const context = await browser.newContext({ colorScheme: scheme, viewport, ...extra })
@@ -179,7 +199,7 @@ async function open(scheme, viewport = { width: 1440, height: 900 }, extra = {})
   page.on('pageerror', e => fail(`[${label}] page error on ${page.url()}: ${e.message}`))
   page.on('request', r => {
     const u = new URL(r.url())
-    if (!['data:', 'blob:'].includes(u.protocol) && u.origin !== origin) fail(`[${label}] request to another address: ${r.url()}`)
+    if (!['data:', 'blob:'].includes(u.protocol) && u.origin !== origin && !(expectBeacon.on && u.hostname === 'static.cloudflareinsights.com')) fail(`[${label}] request to another address: ${r.url()}`)
     if (/sql_dump|\.wasm/.test(u.pathname)) fail(`[${label}] the browser loaded the content database: ${u.pathname}`)
   })
   page.on('response', r => {
@@ -198,7 +218,7 @@ async function open(scheme, viewport = { width: 1440, height: 900 }, extra = {})
     })
   })
   // A prefetch the browser drops when the page changes is not a failure.
-  page.on('requestfailed', r => r.failure()?.errorText !== 'net::ERR_ABORTED' && fail(`[${label}] request failed: ${r.url()} (${r.failure()?.errorText})`))
+  page.on('requestfailed', r => r.failure()?.errorText !== 'net::ERR_ABORTED' && !expectViolation.on && fail(`[${label}] request failed: ${r.url()} (${r.failure()?.errorText})`))
   return { context, page }
 }
 
@@ -385,6 +405,33 @@ for (const scheme of ['dark', 'light']) {
     })
     expectViolation.on = false
     if (probe.ran || !probe.sawViolation) fail(`${scheme}: the policy did not block an inline script (ran ${probe.ran}, violation seen ${probe.sawViolation})`)
+
+    // Cloudflare's analytics tag (seen on the live page) is allowed, and nothing else of its host is.
+    // The scripts are stand-ins served by the browser's own route, with no real request.
+    await page.route('https://static.cloudflareinsights.com/**', r => r.fulfill({ contentType: 'text/javascript', body: '' }))
+    const loadScript = src => page.evaluate(src => new Promise((resolve) => {
+      const script = document.createElement('script')
+      script.type = 'module'
+      script.crossOrigin = 'anonymous'
+      script.src = src
+      script.onload = () => resolve(true)
+      script.onerror = () => resolve(false)
+      document.head.append(script)
+    }), src)
+    expectBeacon.on = true
+    if (!(await loadScript('https://static.cloudflareinsights.com/beacon.min.js/vTEST'))) fail(`${scheme}: the policy blocks Cloudflare's analytics script`)
+    expectViolation.on = true
+    await page.evaluate(() => { window.__cspExpect = true })
+    if (await loadScript('https://static.cloudflareinsights.com/other.js')) fail(`${scheme}: the policy lets another script of Cloudflare's analytics host run`)
+    await page.evaluate(() => { window.__cspExpect = false })
+    expectViolation.on = false
+    expectBeacon.on = false
+
+    // Every generated page, with the violation listener on (the pages above are only a sample).
+    for (const route of pagesOfBuild) {
+      const res = await page.goto(url + route, { waitUntil: 'networkidle' })
+      if (res.status() !== 200) fail(`${scheme}: ${route} answered ${res.status()}`)
+    }
 
     // /docs opens Install; an unknown address answers 404 with the 404 page.
     await page.goto(url + '/docs', { waitUntil: 'networkidle' })

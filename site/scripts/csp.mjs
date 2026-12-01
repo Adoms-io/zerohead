@@ -7,14 +7,18 @@
 // each inline script (and each <style> element), and writes them into `_headers`, the file
 // Cloudflare reads to add response headers to the static files (README.md, "The Content-Security-Policy").
 // A page with an inline event handler (onclick="..."), a javascript: address or a style="..."
-// attribute cannot be covered by a hash, so it fails the build and the message names the page.
+// attribute (even an empty one: a browser blocks it too) cannot be covered by a hash, so it fails
+// the build and the message names the page.
 import { createHash } from 'node:crypto'
 import { readFile, readdir, writeFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 
 // The one script from another address: Cloudflare's analytics beacon, which the zone's Web
-// Analytics setting adds to the live pages (the owner decided to keep it on 2026-12-01).
-export const BEACON = 'https://static.cloudflareinsights.com/beacon.min.js'
+// Analytics setting adds to the live pages (the owner decided to keep it on 2026-12-01). A source
+// with a path matches that exact path, and the tag Cloudflare injects is
+// .../beacon.min.js/v<version> (seen on the live page on 2026-12-01), so the path with a trailing
+// slash is allowed as well: it matches that and nothing else on the host.
+export const BEACON = ['https://static.cloudflareinsights.com/beacon.min.js', 'https://static.cloudflareinsights.com/beacon.min.js/']
 
 // Cloudflare reads at most 2,000 characters on one line of `_headers`.
 export const LINE_LIMIT = 2000
@@ -46,7 +50,7 @@ export function inspect(html) {
   for (const [, name, open] of rest.matchAll(/<([a-zA-Z][^\s/>]*)([^>]*)>/g)) {
     for (const [attr, value] of attrs(open)) {
       if (/^on/.test(attr)) problems.push(`an inline event handler (${attr}) on <${name}>`)
-      else if (attr === 'style' && value.trim()) problems.push(`a style attribute on <${name}>`)
+      else if (attr === 'style') problems.push(`a style attribute on <${name}>`)
       else if (/^\s*javascript:/i.test(value)) problems.push(`a javascript: address (${attr}) on <${name}>`)
     }
   }
@@ -69,7 +73,7 @@ export function policy(pages) {
   }
   const value = [
     `default-src 'self'`,
-    `script-src 'self' ${[...scripts].sort().join(' ')} ${BEACON}`,
+    `script-src 'self' ${[...scripts].sort().join(' ')} ${BEACON.join(' ')}`,
     `style-src 'self' ${[...styles].sort().join(' ')}`.trimEnd(),
     `connect-src 'self'`,
     `object-src 'none'`,
