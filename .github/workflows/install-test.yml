@@ -7,12 +7,15 @@ name: Install test
 # manager, so this covers every download and checksum case, every prefix of the script, the
 # install, the update to a second release (with wget and shasum) and the uninstall, and the
 # "start it yourself" path. The release workflow runs the same test against the release build.
+# It also runs the release check (scripts/serves-web-app.sh) on the debug build, which has no web
+# app inside: the check must refuse it.
 on:
   pull_request:
     paths:
       - "site/public/install.sh"
       - "scripts/test-install.sh"
       - "scripts/release-linux.sh"
+      - "scripts/serves-web-app.sh"
       - "crates/cli/**"
       - "crates/runner/src/platform/**"
       - "crates/server/build.rs"
@@ -46,6 +49,13 @@ jobs:
 
       - name: Build zerohead
         run: cargo build -p zerohead
+
+      # This build has no web app inside, which is what the release check exists to catch.
+      - name: The release check refuses a program without the web app
+        run: |
+          out="$(scripts/serves-web-app.sh target/debug/zerohead 2>&1)" && { echo "$out"; exit 1; }
+          echo "$out"
+          grep -q 'it serves the placeholder page' <<<"$out"
 
       - name: Install test
         run: scripts/test-install.sh --program target/debug/zerohead
