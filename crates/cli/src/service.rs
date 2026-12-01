@@ -168,7 +168,13 @@ pub fn install(service: &Service, wanted: &Wanted) -> Result<()> {
             println!();
             println!("  {} serve", program.display());
             println!();
-            println!("It prints its address and a link to pair your browser.");
+            println!(
+                "It prints its address and a link to pair your browser. To keep it running after you"
+            );
+            println!(
+                "close the terminal, start it inside `tmux` or `screen`, or with `nohup zerohead serve &`."
+            );
+            println!("Docs: https://zerohead.app/docs/get-started/install");
             return Ok(());
         }
         Installed::Started { unit } => unit,
@@ -193,7 +199,8 @@ pub fn install(service: &Service, wanted: &Wanted) -> Result<()> {
         "zerohead is running in the background as your user service {} ({until}).",
         service.name
     );
-    if Service::lingers() == Some(false) {
+    let lingers = Service::lingers();
+    if lingers == Some(false) {
         println!(
             "It stops when you log out of your last session, which cancels runs that are still going. To keep it running, you can turn on `loginctl enable-linger` yourself."
         );
@@ -209,7 +216,37 @@ pub fn install(service: &Service, wanted: &Wanted) -> Result<()> {
     } else {
         println!("To pair another browser: zerohead pair");
     }
+    println!();
+    print!("{}", commands(&service.name, service.runtime, lingers));
     Ok(())
+}
+
+/// The commands to run, stop and keep the service, printed after it is installed.
+fn commands(name: &str, runtime: bool, lingers: Option<bool>) -> String {
+    let mut out = String::from("Commands:\n");
+    let mut line = |what: &str, command: &str| out.push_str(&format!("  {what:<28}{command}\n"));
+    line("Is it running?", "zerohead status");
+    line("Stop it", &format!("systemctl --user stop {name}"));
+    line("Start it again", &format!("systemctl --user start {name}"));
+    line("Restart it", &format!("systemctl --user restart {name}"));
+    line("Follow its log", &format!("journalctl --user -u {name} -f"));
+    line("Pair another browser", "zerohead pair");
+    if !runtime {
+        line(
+            "Do not start it at login",
+            &format!("systemctl --user disable {name}"),
+        );
+        if lingers != Some(true) {
+            line("Keep it running logged out", "loginctl enable-linger");
+        }
+    }
+    line("Update", "curl -fsSL https://zerohead.app/install.sh | sh");
+    line(
+        "Remove (keeps your data)",
+        "curl -fsSL https://zerohead.app/install.sh | sh -s -- --uninstall",
+    );
+    out.push_str("Docs: https://zerohead.app/docs/get-started/install\n");
+    out
 }
 
 pub fn uninstall(service: &Service, home: &Path) -> Result<()> {
@@ -337,5 +374,25 @@ mod tests {
         );
         assert!(said.is_empty());
         assert!(parse_settings(&["--port".into(), "x".into()]).is_err());
+    }
+
+    #[test]
+    fn the_commands_name_the_service_and_follow_lingering() {
+        let usual = commands("zerohead", false, Some(false));
+        for want in [
+            "systemctl --user stop zerohead",
+            "systemctl --user start zerohead",
+            "journalctl --user -u zerohead -f",
+            "systemctl --user disable zerohead",
+            "loginctl enable-linger",
+            "sh -s -- --uninstall",
+            "https://zerohead.app/docs/get-started/install",
+        ] {
+            assert!(usual.contains(want), "missing {want:?} in:\n{usual}");
+        }
+        assert!(!commands("zerohead", false, Some(true)).contains("enable-linger"));
+        let test = commands("zerohead-test", true, Some(false));
+        assert!(test.contains("systemctl --user stop zerohead-test"));
+        assert!(!test.contains("disable") && !test.contains("enable-linger"));
     }
 }
