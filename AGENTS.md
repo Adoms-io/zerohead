@@ -53,11 +53,12 @@ and deployed at `https://zerohead.app` with the words for a private source (2026
 version 0.1.0 was published on 2026-12-01 by the release workflow, a static release build with the web app inside, in
 the R2 bucket behind the site's `/download/*` Worker. The site offers the install command (`site/public/install.sh`;
 `site/content/installer.yml` says `ready: true`), which installs the program and makes it a `systemd --user` unit
-(`zerohead service install`). The command has not yet been run on a clean machine.
+(`zerohead service install`). The published command has run for real against the live site on one machine, in a
+temporary home with a test service; a clean machine is untried.
 Users install; build steps are for contributors (the site's Contributing group). Step 3 is in (2026-12-01): the Tasks
 list and one task's page, redrawn, with "What happened" said in plain sentences from each run's events
 (`web/src/lib/whatHappened.ts`), the cost of each task from one call (`costs.by_task`, API level 3), and the parsers'
-`summary` now holding the key argument of a tool call. Next: step 4 (Team and Memory, drawn first), and everything not
+`summary` now holding the key argument of a tool call. Next: step 4 (Team and Memory; their drawings are approved for now), and everything not
 yet verified live (`plan/06-build-log.md`).
 
 ## Repo layout

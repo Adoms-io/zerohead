@@ -202,7 +202,52 @@ svg.i{width:17px;height:17px;flex:none;fill:none;stroke:currentColor;stroke-widt
 .task-title{font-size:14.5px;font-weight:550;color:var(--text)}
 .task-sub{font-size:13px;color:var(--text-3)}
 .task-state{flex:none;min-width:158px;font-size:13px;color:var(--text-2)}
-.task-cost{flex:none;width:52px;text-align:right;font-size:13px;color:var(--text-3)}
+.task-cost{flex:none;min-width:52px;white-space:nowrap;text-align:right;font-size:13px;color:var(--text-3)}
+
+
+/* ---------- team, one agent, memory, one page ---------- */
+.screen[data-screen="team"] .view[data-view="team"],
+.screen[data-screen="agent"] .view[data-view="agent"],
+.screen[data-screen="memory"] .view[data-view="memory"],
+.screen[data-screen="page"] .view[data-view="page"]{display:flex}
+.top-acts{display:flex;gap:6px;flex:none}
+
+.tree{margin-top:22px;border-top:1px solid var(--line)}
+.tree-row{position:relative;display:flex;align-items:center;gap:12px;padding:11px 2px;border-bottom:1px solid var(--line)}
+a.tree-row:hover{background:var(--bg-hover)}
+.tree-row.d1{padding-left:30px}
+.tree-row.d2{padding-left:62px}
+.tree-row.d1::before,.tree-row.d2::before{content:"";position:absolute;top:0;height:50%;width:14px;border-left:1px solid var(--line);border-bottom:1px solid var(--line);border-bottom-left-radius:5px}
+.tree-row.d1::before{left:10px}
+.tree-row.d2::before{left:42px}
+.you-mark{display:inline-grid;place-items:center;height:26px;padding:0 9px;border-radius:7px;background:var(--bg-raised);font-size:12.5px;font-weight:700;color:var(--text-2)}
+.tree-note{font-size:13px;color:var(--text-3)}
+.tree-main{flex:0 0 200px;min-width:0;display:grid;line-height:1.3}
+.tree-row.d2 .tree-main{flex-basis:168px}
+.tree-main b{font-size:14.5px;font-weight:650}
+.role{font-size:13px;color:var(--text-3)}
+.tree-row .doing,.meta-row .doing{flex:1;font-size:13.5px;color:var(--text-2)}
+.meta-row .doing{flex:none}
+.tree-row .doing.you,.meta-row .doing.you{color:var(--attention)}
+.tree-end{flex:none;text-align:right;font-size:12.5px;line-height:1.4;color:var(--text-3)}
+
+.prose-box{max-width:62ch;font-size:14.5px;line-height:1.55;color:var(--text-2)}
+.inline-link{display:inline-block;margin-top:8px;font-size:13px;color:var(--text-3)}
+.inline-link:hover{color:var(--text-2)}
+.facts{margin:0;border-top:1px solid var(--line)}
+.fact{display:flex;gap:16px;padding:9px 2px;border-bottom:1px solid var(--line);font-size:14px}
+.fact dt{flex:0 0 150px;color:var(--text-3)}
+.fact dd{margin:0;color:var(--text)}
+.fact dd span{color:var(--text-3)}
+
+.path{font:12.5px "Plex Mono",ui-monospace,monospace;color:var(--text-3)}
+.filters .search-in{margin-left:auto;height:30px;width:200px;padding:0 10px;border:1px solid var(--line);border-radius:7px;background:transparent;color:var(--text);font:inherit;font-size:13.5px}
+.search-in::placeholder{color:var(--text-3);opacity:1}
+.page-body{margin-top:22px;max-width:64ch;font-size:15.5px;line-height:1.6;color:var(--text-2)}
+.page-body h3{margin:22px 0 6px;font-size:16px;font-weight:650;color:var(--text)}
+.page-body p{margin:0 0 10px}
+.page-body ul{padding-left:18px;list-style:disc}
+.page-body li{margin:4px 0}
 
 .tabs{display:none}
 
@@ -213,6 +258,9 @@ svg.i{width:17px;height:17px;flex:none;fill:none;stroke:currentColor;stroke-widt
   .dock{padding:0 24px 18px}
   .say{font-size:27px}
   .task-state{min-width:120px}
+  .tree-row{flex-wrap:wrap;row-gap:3px}
+  .tree-main,.tree-row.d2 .tree-main{flex:1 1 140px}
+  .tree-row .doing{order:3;flex:1 1 100%;margin-left:38px;white-space:normal}
 }
 /* phone: the sidebar becomes a strip of agents, the sections move to a bar at the bottom */
 @media (max-width:600px){
@@ -229,6 +277,12 @@ svg.i{width:17px;height:17px;flex:none;fill:none;stroke:currentColor;stroke-widt
   .body{padding:20px 16px 14px}
   .dock{padding:0 16px 16px}
   .task-cost{display:none}
+  .tree-main{flex:1 1 120px}
+  .tree-end{display:none}
+  .tree-row .doing{flex:1 1 100%}
+  .tree-row{flex-wrap:wrap}
+  .fact dt{flex:0 0 110px}
+  .filters .search-in{width:100%;margin:6px 0 0}
   .task-state{min-width:0}
   .tabs{display:flex;position:absolute;left:0;right:0;bottom:0;height:54px;align-items:center;justify-content:space-around;padding:0 8px;font-size:13.5px;color:var(--text-3);border-top:1px solid var(--line);background:var(--bg-side)}
   .tabs a[aria-current]{color:var(--text);font-weight:600}
@@ -263,7 +317,7 @@ html.full .screen{border-radius:0}
   <div class="ctl" role="group" aria-label="Mockup controls, not part of the app">
     <div class="ctl-group"><span>Screen</span>
       <div class="seg" data-key="screen">
-        <button type="button" data-v="home">Home</button><button type="button" data-v="tasks">Tasks</button><button type="button" data-v="task">One task</button>
+        <button type="button" data-v="home">Home</button><button type="button" data-v="tasks">Tasks</button><button type="button" data-v="task">One task</button><button type="button" data-v="team">Team</button><button type="button" data-v="agent">One agent</button><button type="button" data-v="memory">Memory</button><button type="button" data-v="page">One page</button>
       </div>
     </div>
     <div class="ctl-group"><span>Agents' state</span>
@@ -283,35 +337,35 @@ html.full .screen{border-radius:0}
       <nav class="nav" aria-label="Main">
         <a class="nav-item" href="#" data-go="home"><svg class="i" aria-hidden="true"><use href="#i-home"/></svg>Home<span class="count you" data-for="needs">3</span><span class="count you" data-for="stopped">1</span></a>
         <a class="nav-item" href="#" data-go="tasks"><svg class="i" aria-hidden="true"><use href="#i-tasks"/></svg>Tasks<span class="count">5</span></a>
-        <a class="nav-item" href="#"><svg class="i" aria-hidden="true"><use href="#i-team"/></svg>Team<span class="count">4</span></a>
-        <a class="nav-item" href="#"><svg class="i" aria-hidden="true"><use href="#i-memory"/></svg>Memory<span class="count">12</span></a>
+        <a class="nav-item" href="#" data-go="team"><svg class="i" aria-hidden="true"><use href="#i-team"/></svg>Team<span class="count">4</span></a>
+        <a class="nav-item" href="#" data-go="memory"><svg class="i" aria-hidden="true"><use href="#i-memory"/></svg>Memory<span class="count">12</span></a>
       </nav>
 
       <div class="side-agents">
         <p class="side-label">Agents</p>
         <div data-for="quiet"><ul class="agents">
-          <li><a class="agent" href="#"><span class="av">A</span><span class="agent-text"><b>Ada</b><span class="doing">Engineer, idle</span></span></a></li>
-          <li><a class="agent" href="#"><span class="av">B</span><span class="agent-text"><b>Bo</b><span class="doing">Designer, idle</span></span></a></li>
-          <li><a class="agent" href="#"><span class="av">C</span><span class="agent-text"><b>Cy</b><span class="doing">Researcher, idle</span></span></a></li>
-          <li><a class="agent" href="#"><span class="av">D</span><span class="agent-text"><b>Dee</b><span class="doing">Support, idle</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av">A</span><span class="agent-text"><b>Ada</b><span class="doing">Engineer, idle</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av">B</span><span class="agent-text"><b>Bo</b><span class="doing">Designer, idle</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av">C</span><span class="agent-text"><b>Cy</b><span class="doing">Researcher, idle</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av">D</span><span class="agent-text"><b>Dee</b><span class="doing">Support, idle</span></span></a></li>
         </ul></div>
         <div data-for="working"><ul class="agents">
-          <li><a class="agent" href="#"><span class="av working">A</span><span class="agent-text"><b>Ada</b><span class="doing">Fixing the login redirect</span></span></a></li>
-          <li><a class="agent" href="#"><span class="av">B</span><span class="agent-text"><b>Bo</b><span class="doing">Designer, idle</span></span></a></li>
-          <li><a class="agent" href="#"><span class="av">C</span><span class="agent-text"><b>Cy</b><span class="doing">Researcher, idle</span></span></a></li>
-          <li><a class="agent" href="#"><span class="av working">D</span><span class="agent-text"><b>Dee</b><span class="doing">Answering a refund question</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av working">A</span><span class="agent-text"><b>Ada</b><span class="doing">Fixing the login redirect</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av">B</span><span class="agent-text"><b>Bo</b><span class="doing">Designer, idle</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av">C</span><span class="agent-text"><b>Cy</b><span class="doing">Researcher, idle</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av working">D</span><span class="agent-text"><b>Dee</b><span class="doing">Answering a refund question</span></span></a></li>
         </ul></div>
         <div data-for="needs"><ul class="agents">
-          <li><a class="agent" href="#"><span class="av you">A</span><span class="agent-text"><b>Ada</b><span class="doing you">Waiting on you</span></span></a></li>
-          <li><a class="agent" href="#"><span class="av working">B</span><span class="agent-text"><b>Bo</b><span class="doing">Redesigning the invoice email</span></span></a></li>
-          <li><a class="agent" href="#"><span class="av you">C</span><span class="agent-text"><b>Cy</b><span class="doing you">Held, budget used up</span></span></a></li>
-          <li><a class="agent" href="#"><span class="av you">D</span><span class="agent-text"><b>Dee</b><span class="doing you">Waiting on you</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av you">A</span><span class="agent-text"><b>Ada</b><span class="doing you">Waiting on you</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av working">B</span><span class="agent-text"><b>Bo</b><span class="doing">Redesigning the invoice email</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av you">C</span><span class="agent-text"><b>Cy</b><span class="doing you">Held, budget used up</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av you">D</span><span class="agent-text"><b>Dee</b><span class="doing you">Waiting on you</span></span></a></li>
         </ul></div>
         <div data-for="stopped"><ul class="agents">
-          <li><a class="agent" href="#"><span class="av you">A</span><span class="agent-text"><b>Ada</b><span class="doing you">Held, company budget</span></span></a></li>
-          <li><a class="agent" href="#"><span class="av you">B</span><span class="agent-text"><b>Bo</b><span class="doing you">Held, company budget</span></span></a></li>
-          <li><a class="agent" href="#"><span class="av you">C</span><span class="agent-text"><b>Cy</b><span class="doing you">Held, company budget</span></span></a></li>
-          <li><a class="agent" href="#"><span class="av you">D</span><span class="agent-text"><b>Dee</b><span class="doing you">Held, company budget</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av you">A</span><span class="agent-text"><b>Ada</b><span class="doing you">Held, company budget</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av you">B</span><span class="agent-text"><b>Bo</b><span class="doing you">Held, company budget</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av you">C</span><span class="agent-text"><b>Cy</b><span class="doing you">Held, company budget</span></span></a></li>
+          <li><a class="agent" href="#" data-go="agent"><span class="av you">D</span><span class="agent-text"><b>Dee</b><span class="doing you">Held, company budget</span></span></a></li>
         </ul></div>
       </div>
 
@@ -523,6 +577,145 @@ html.full .screen{border-radius:0}
         </div>
       </div></div>
       </div>
+
+      <!-- ============ team: the org tree as an outline ============ -->
+      <div class="view" data-view="team">
+      <div class="body"><div class="col">
+        <header class="top">
+          <div class="top-text"><h1 class="say">Team</h1><p class="sub">Four agents. Each reports to you, directly or through its manager.</p></div>
+          <button class="btn main-act" type="button">Add an agent</button>
+        </header>
+        <ul class="tree">
+          <li><div class="tree-row"><span class="you-mark">You</span><span class="tree-note">The owner. Approvals and budgets end with you.</span></div></li>
+          <li><a class="tree-row d1" href="#" data-go="agent" data-agent="ada"><span class="av">A</span><span class="tree-main"><b>Ada</b><span class="role">Engineer. Leads Bo and Cy.</span></span><span class="doing"></span><span class="tree-end">Claude Code<br>$12.40 of $50</span></a></li>
+          <li><a class="tree-row d2" href="#" data-go="agent" data-agent="bo"><span class="av">B</span><span class="tree-main"><b>Bo</b><span class="role">Designer</span></span><span class="doing"></span><span class="tree-end">Codex<br>$6.10 of $20</span></a></li>
+          <li><a class="tree-row d2" href="#" data-go="agent" data-agent="cy"><span class="av">C</span><span class="tree-main"><b>Cy</b><span class="role">Researcher</span></span><span class="doing"></span><span class="tree-end">Pi<br>$20.00 of $20</span></a></li>
+          <li><a class="tree-row d1" href="#" data-go="agent" data-agent="dee"><span class="av">D</span><span class="tree-main"><b>Dee</b><span class="role">Support</span></span><span class="doing"></span><span class="tree-end">HTTP service<br>$2.70 of $10</span></a></li>
+        </ul>
+      </div></div>
+      </div>
+
+      <!-- ============ one agent ============ -->
+      <div class="view" data-view="agent">
+      <div class="body"><div class="col">
+        <header class="top">
+          <div class="top-text">
+            <p class="crumb"><a href="#" data-go="team">Team</a> / Ada</p>
+            <h1 class="say">Ada</h1>
+            <p class="meta-row" data-agent="ada" data-sm="1"><span class="who"><span class="av sm">A</span>Engineer</span><span class="doing"></span><span>Claude Code</span><span>Reports to you</span><span>$12.40 of $50 this month</span></p>
+          </div>
+          <div class="top-acts"><button class="btn" type="button">Run now</button><button class="btn plain" type="button">Pause</button></div>
+        </header>
+
+        <div data-for="needs"><ul class="slips">
+          <li class="slip">
+            <div class="slip-body"><p class="slip-say"><b>Ada</b> wants to run the database migration.</p><p class="slip-meta">Task 14, Fix the login redirect. Asked 4 minutes ago.</p></div>
+            <div class="slip-acts"><button class="btn main-act" type="button" data-go="task">Look at it</button></div>
+          </li>
+        </ul></div>
+        <div data-for="stopped"><ul class="slips">
+          <li class="slip">
+            <div class="slip-body"><p class="slip-say">Ada is held: the company's budget is used up.</p><p class="slip-meta">It starts again when you raise the budget, or on 1 December.</p></div>
+            <div class="slip-acts"><button class="btn main-act" type="button">Raise budget</button></div>
+          </li>
+        </ul></div>
+
+        <h2 class="label">Instructions</h2>
+        <div class="prose-box">
+          <p>You are the company's engineer. Keep changes small and tested. Ask before anything that touches production data. Hand design work to Bo and research to Cy.</p>
+          <a class="inline-link" href="#">Edit instructions</a>
+        </div>
+
+        <h2 class="label">Settings</h2>
+        <dl class="facts">
+          <div class="fact"><dt>Runs with</dt><dd>Claude Code <span>on your sign-in</span></dd></div>
+          <div class="fact"><dt>Works in</dt><dd>Website <span>the project's folder</span></dd></div>
+          <div class="fact"><dt>May do</dt><dd>Edit files and run commands <span>asks you before risky steps</span></dd></div>
+          <div class="fact"><dt>Environment</dt><dd>3 values set <span>never shown again</span></dd></div>
+          <div class="fact"><dt>Memory</dt><dd>Writes pages directly <span>trusted</span></dd></div>
+          <div class="fact"><dt>Budget</dt><dd>$50 a month <span>stops runs at the limit</span></dd></div>
+        </dl>
+
+        <h2 class="label">Recent runs</h2>
+        <ul>
+          <li><div class="run"><div class="run-body"><p class="run-title">Fix the login redirect</p><p class="run-last">Task 14</p></div><span class="run-time"><span data-for="working"><span class="dot alive"></span>Running, 3 min</span><span data-for="needs" class="you-text"><span class="dot you"></span>Waiting on you</span><span data-for="quiet">Finished 10 min ago</span><span data-for="stopped" class="you-text"><span class="dot you"></span>Held</span></span><span class="task-cost">$0.38</span></div></li>
+          <li><div class="run"><div class="run-body"><p class="run-title">Update the pricing page</p><p class="run-last">Task 12</p></div><span class="run-time">Finished today</span><span class="task-cost">$0.42</span></div></li>
+          <li><div class="run"><div class="run-body"><p class="run-title">Review the invoice email footer</p><p class="run-last">Task 9</p></div><span class="run-time">Finished yesterday</span><span class="task-cost">$0.19</span></div></li>
+        </ul>
+      </div></div>
+      <div class="dock"><div class="col">
+        <div class="write">
+          <label class="sr" for="to-agent">Give Ada a task</label>
+          <input id="to-agent" type="text" placeholder="Give Ada a task" autocomplete="off">
+          <button class="icon-btn" type="button" aria-label="Create the task"><svg class="i" aria-hidden="true"><use href="#i-enter"/></svg></button>
+        </div>
+      </div></div>
+      </div>
+
+      <!-- ============ memory ============ -->
+      <div class="view" data-view="memory">
+      <div class="body"><div class="col">
+        <header class="top">
+          <div class="top-text"><h1 class="say">Memory</h1><p class="sub">Twelve pages your agents read before they work.</p></div>
+          <button class="btn" type="button">New page</button>
+        </header>
+        <div data-for="needs"><ul class="slips">
+          <li class="slip">
+            <div class="slip-body"><p class="slip-say"><b>Dee</b> wrote a memory page, Refund policy.</p><p class="slip-meta">It waits for your review before agents can read it.</p></div>
+            <div class="slip-acts"><button class="btn main-act" type="button" data-go="page">Read it</button></div>
+          </li>
+        </ul></div>
+        <div class="filters">
+          <a class="filter" href="#" aria-current="true">Pages <span>12</span></a>
+          <a class="filter" href="#">Changes</a>
+          <a class="filter" href="#">Waiting for review <span data-for="needs">1</span><span data-for="quiet working stopped">0</span></a>
+          <input class="search-in" type="search" placeholder="Search memory" aria-label="Search memory">
+        </div>
+        <ul class="task-list">
+          <li><a class="task-row" href="#" data-go="page"><span class="task-main"><span class="task-title">Login flow</span><span class="path">product/login-flow.md</span></span><span class="task-state">Ada, 2 hours ago</span><span class="task-cost">6 changes</span></a></li>
+          <li><a class="task-row" href="#" data-go="page"><span class="task-main"><span class="task-title">Refund policy</span><span class="path">support/refund-policy.md</span></span><span class="task-state"><span data-for="needs" class="you-text"><span class="dot you"></span>Waiting for review</span><span data-for="quiet working stopped">Dee, 22 minutes ago</span></span><span class="task-cost">1 change</span></a></li>
+          <li><a class="task-row" href="#" data-go="page"><span class="task-main"><span class="task-title">Pricing</span><span class="path">product/pricing.md</span></span><span class="task-state">Ada, 10 minutes ago</span><span class="task-cost">9 changes</span></a></li>
+          <li><a class="task-row" href="#" data-go="page"><span class="task-main"><span class="task-title">Tone of voice</span><span class="path">company/tone-of-voice.md</span></span><span class="task-state">You, last week</span><span class="task-cost">2 changes</span></a></li>
+          <li><a class="task-row" href="#" data-go="page"><span class="task-main"><span class="task-title">Handoff: Fix the login redirect</span><span class="path">handoffs/task-14.md</span></span><span class="task-state">Ada, 4 minutes ago</span><span class="task-cost">3 changes</span></a></li>
+        </ul>
+        <p class="raw"><a href="#">Show all 12</a></p>
+      </div></div>
+      </div>
+
+      <!-- ============ one memory page ============ -->
+      <div class="view" data-view="page">
+      <div class="body"><div class="col">
+        <header class="top">
+          <div class="top-text">
+            <p class="crumb"><a href="#" data-go="memory">Memory</a> / support / refund-policy.md</p>
+            <h1 class="say">Refund policy</h1>
+            <p class="meta-row"><span class="who"><span class="av sm">D</span>Dee</span><span data-for="needs" class="you-text"><span class="dot you"></span>Waiting for your review</span><span data-for="quiet working stopped">Changed 22 minutes ago</span><span>1 change</span></p>
+          </div>
+          <button class="btn" type="button">Edit</button>
+        </header>
+        <div data-for="needs"><ul class="slips">
+          <li class="slip">
+            <div class="slip-body"><p class="slip-say"><b>Dee</b> proposes this page.</p><p class="slip-meta">Dee's changes to memory wait for you. Agents cannot read this page until you approve it.</p></div>
+            <div class="slip-acts"><button class="btn main-act" type="button">Approve</button><button class="btn" type="button">Reject</button></div>
+          </li>
+        </ul></div>
+        <article class="page-body">
+          <p>We refund any order within 30 days of delivery, no questions asked.</p>
+          <h3>After 30 days</h3>
+          <p>Offer store credit. Ask the owner when the order is above $200.</p>
+          <h3>How to refund</h3>
+          <ul>
+            <li>Confirm the order number and the email on the order.</li>
+            <li>Refund to the original payment method.</li>
+            <li>Write the refund on the customer's task.</li>
+          </ul>
+        </article>
+        <h2 class="label">History</h2>
+        <ul>
+          <li><div class="run"><span class="av sm">D</span><div class="run-body"><p class="run-title"><b>Dee</b> wrote the page</p><p class="run-last">While answering the refund question from Marta, task 15.</p></div><span class="run-time">22 minutes ago</span><span data-for="quiet working stopped"><button class="btn" type="button">Undo</button></span></div></li>
+        </ul>
+      </div></div>
+      </div>
     </div>
 
     <nav class="tabs" aria-label="Main">
@@ -535,13 +728,29 @@ html.full .screen{border-radius:0}
 (function(){
   var screen=document.querySelector('.screen');
   var attr={state:'data-state',screen:'data-screen'};
+  var DOING={
+    quiet:{ada:['','Idle'],bo:['','Idle'],cy:['','Idle'],dee:['','Idle']},
+    working:{ada:['working','Fixing the login redirect'],bo:['','Idle'],cy:['','Idle'],dee:['working','Answering a refund question']},
+    needs:{ada:['you','Waiting on you'],bo:['working','Redesigning the invoice email'],cy:['you','Held, budget used up'],dee:['you','Waiting on you']},
+    stopped:{ada:['you','Held, company budget'],bo:['you','Held, company budget'],cy:['you','Held, company budget'],dee:['you','Held, company budget']}
+  };
+  function paint(state){
+    document.querySelectorAll('[data-agent]').forEach(function(el){
+      var now=DOING[state][el.getAttribute('data-agent')];
+      el.querySelector('.av').className='av'+(el.hasAttribute('data-sm')?' sm':'')+(now[0]?' '+now[0]:'');
+      var doing=el.querySelector('.doing');
+      doing.textContent=now[1];
+      doing.className='doing'+(now[0]==='you'?' you':'');
+    });
+  }
   function set(key,v){
+    if(key==='state')paint(v);
     screen.setAttribute(attr[key],v);
     document.querySelectorAll('.seg[data-key="'+key+'"] button').forEach(function(b){
       b.setAttribute('aria-pressed',String(b.getAttribute('data-v')===v));
     });
     if(key==='screen'){
-      var section=v==='task'?'tasks':v;
+      var section={task:'tasks',agent:'team',page:'memory'}[v]||v;
       document.querySelectorAll('.nav-item[data-go]').forEach(function(a){
         if(a.getAttribute('data-go')===section)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');
       });
@@ -564,7 +773,7 @@ html.full .screen{border-radius:0}
   if(opts.full)document.documentElement.classList.add('full');
   if(opts.h)screen.style.minHeight=opts.h+'px';
   set('state',opts.state||'needs');
-  set('screen',opts.screen||'task');
+  set('screen',opts.screen||'team');
 })();
 </script>
 </body>

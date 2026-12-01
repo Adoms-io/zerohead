@@ -52,7 +52,7 @@ On a phone: a strip of agent faces at the top, the working area, and a bottom ba
 
 ### Screens
 
-Drawn and approved (`plan/07-mockups/app.html`):
+Drawn and approved (`plan/07-mockups/app.html`): Home, Tasks and one task on 2026-11-30; Team, one agent, Memory and one page on 2026-12-01 ("approved for now", so they may still change before step 4 builds them).
 
 - **Home** is the inbox. The title says the state. Then the cards for what needs the owner (at most three, then "Show all N", which expands in place), "Running now" (each running agent with the latest step of its run as a plain sentence, the time it has run, and Watch), and "Finished today". The write box creates a task.
 - **Tasks:** one sentence that says the state of the list, then filter words (Open, Waiting on you, Finished, All), then rows: agent face, title, task number with agent and project, state in words with a dot, cost. As built in step 3 (decisions marked):
@@ -69,11 +69,11 @@ Drawn and approved (`plan/07-mockups/app.html`):
   - **Layout.** Home, Tasks and one task are the screens that fill the working area themselves (the shell does not wrap them in the padded page container): they start where Home does, and their box is docked at the bottom of the working area (above the bottom bar on a phone), in view while a long list or history scrolls.
   - **Details** (a closed section) keeps every other control of the old page: title and description, status, priority, assignee, project, parent, run now, sub-tasks, blockers, the comments and the runs.
   - The page reads the logs of the task's 20 newest runs; older runs show only how they began and ended. Opening a task still marks its failed runs seen.
+- **Team:** the org tree as an outline (each agent: face, name, role, what it does now, its manager), then one agent's page (instructions, adapter and settings, budget, recent runs).
+- **Memory:** pages as a list with search, then one page (rendered Markdown, its history of commits, who changed what, Undo; proposals waiting for review).
 
 Not drawn yet. Each is drawn in the mockup and shown to the owner before it is built:
 
-- **Team:** the org tree as an outline (each agent: face, name, role, what it does now, its manager), then one agent's page (instructions, adapter and settings, budget, recent runs).
-- **Memory:** pages as a list with search, then one page (rendered Markdown, its history of commits, who changed what, Undo; proposals waiting for review).
 - **Runs, Projects, Spending, Connectors, Activity, Settings:** the same rules. One title sentence, rows divided by hairlines, the state in words, raw data one click away.
 
 Every existing feature keeps working. The redesign changes how screens look and where they sit, not what the server does.
@@ -174,7 +174,7 @@ Each step is its own branch and pull request, and each keeps the end-to-end test
 1. **`design/` package.** Tokens, fonts, the check, and `web/` switched to the new tokens with no layout change, so the whole app turns dark in the new colours at once. The `link:` dependency needs Vite's `server.fs.allow`, a lockfile change, the CI cache path and the Connect interop build checked, and the service worker must precache the font files.
 2. **App shell and Home.** Sidebar with the agents and the running line, the agents' state with its tint, the new Home.
 3. **Tasks and one task.** Built, see "Step 3, as built" below.
-4. **Team and Memory**, drawn first and shown to the owner, then built.
+4. **Team and Memory**, drawn first and shown to the owner, then built. The drawings were approved on 2026-12-01; not built yet.
 5. **The other screens** (Runs, Projects, Spending, Connectors, Activity, Settings) and the phone layout, checked at 360 px.
 6. **`site/`.** Home page, docs with the first pages, then a trial of Nuxt Studio on its own deployment.
 

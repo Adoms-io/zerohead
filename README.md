@@ -20,7 +20,7 @@ Agents work as employees in an org tree. Each one has a role, a manager and inst
 
 | Agent | How | Run with the real tool? |
 |---|---|---|
-| Claude Code | its command-line tool, with your sign-in | One real run |
+| Claude Code | its command-line tool, with your sign-in | Two real runs |
 | Codex | its command-line tool, with your sign-in | Not yet |
 | OpenCode | its command-line tool | Not yet |
 | Cursor | its command-line tool, with your sign-in | Not yet |
@@ -38,7 +38,7 @@ curl -fsSL https://zerohead.app/install.sh | sh
 
 It installs the `zerohead` program for your user in `~/.local/bin`, starts it in the background as your own service (`systemd --user`), and prints the address, `http://localhost:4747`, and a link to pair your browser. Open the link, then create a company, add an agent, create a task and assign it to the agent. Run the command again to update; add `-s -- --uninstall` after `sh` to remove it (your data is kept). macOS and Windows are coming.
 
-**First release: 0.1.0, on 2026-12-01.** The release workflow built it and uploaded it, and the download was checked from outside: the checksum matches, and the program is static and serves the web app. The install script has run end to end in tests, on one machine (Ubuntu under WSL 2) and on GitHub's runner, against a local copy of the release. The command above has not yet been run on a clean machine, and other distributions, ARM and machines without `systemd` are untried.
+**First release: 0.1.0, on 2026-12-01.** The release workflow built it and uploaded it, and the download was checked from outside: the checksum matches, and the program is static and serves the web app. The install script has run end to end in tests, on one machine (Ubuntu under WSL 2) and on GitHub's runner, against a local copy of the release. The command above, and its uninstall, have also run for real against the live site on that machine, in a temporary home with a test service. A clean machine, other distributions, ARM and machines without `systemd` are untried.
 
 You also need git, which company memory uses, and at least one agent's command-line tool, installed and signed in. Claude Code is the best-tested. The docs: [Install](https://zerohead.app/docs/get-started/install).
 
@@ -55,7 +55,7 @@ Every run spends your subscription or your API budget, so these rules hold every
 ## What is and isn't verified
 
 - **Tests:** the Rust tests run on Linux, Windows and macOS in CI. The web app and the Connect service have their own tests. A browser test drives the app at phone and desktop sizes.
-- **Real agents:** Claude Code has had one real run. Codex, OpenCode, Cursor and Pi have not yet run for real.
+- **Real agents:** Claude Code has had two real runs, the second on 2026-12-01. Codex, OpenCode, Cursor and Pi have not yet finished a real task.
 - **Connectors:** nothing has contacted GitHub or any other real outside service.
 - **Connect:** nothing is deployed. It has not run on a real phone, and its encryption has not had a security review by a person. Do not rely on it before it has one.
 - **Install:** the Linux installer has run end to end on one machine (Ubuntu under WSL 2), against a release built there and served locally. No release is published yet, and it has not run on other distributions, on ARM, or on a machine without systemd.
