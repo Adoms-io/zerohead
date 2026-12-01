@@ -1,0 +1,122 @@
+# Deploys zerohead Connect (connect/, Cloudflare Workers, https://connect.zerohead.app): the
+# accounts, the relay, and the hosted web app it serves (web/ built in hosted mode).
+#
+# It runs by itself on every push to main that changes connect/, web/ (the hosted app) or design/
+# (which web/ uses), and only then, and by its "Run workflow" button. It applies the database's
+# new migrations, then deploys. The service's keys are Cloudflare secrets set when it was first
+# deployed (connect/README.md); a deploy keeps them.
+#
+# It uses the repository secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID. Besides the
+# template "Edit Cloudflare Workers", the token needs the permission Account, D1, Edit, for the
+# migrations (connect/README.md, "Deploying").
+#
+# The hosted app is built in a job with no secret. The deploy job installs only the service's own
+# packages, without install scripts, before the token is in its environment.
+name: Deploy Connect
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "connect/**"
+      - "web/**"
+      - "design/**"
+
+# A newer change waits for the deploy in progress, then deploys after it.
+concurrency:
+  group: deploy-connect
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the hosted app
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: Build
+        run: pnpm --dir web install --frozen-lockfile && pnpm --dir web build:hosted
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: web-dist-hosted
+          path: web/dist-hosted
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: Deploy
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: connect
+    steps:
+      - name: From main
+        working-directory: .
+        run: |
+          [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::Connect is deployed from main, not from $GITHUB_REF"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: web-dist-hosted
+          path: web/dist-hosted
+
+      # Wrangler bundles the service from these packages; no package's install script runs.
+      - name: Install the service's packages
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Apply new database migrations
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: pnpm exec wrangler d1 migrations apply zerohead-connect --remote
+
+      - name: Deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: pnpm exec wrangler deploy
+
+      - name: The live service answers
+        run: |
+          for i in $(seq 1 12); do
+            if curl -fsS --max-time 10 https://connect.zerohead.app/health | grep -q '"ok":true'; then
+              echo "live: https://connect.zerohead.app/health"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::https://connect.zerohead.app/health does not answer ok"
+          exit 1

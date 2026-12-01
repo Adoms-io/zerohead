@@ -180,9 +180,25 @@ Nothing is deployed. No Cloudflare account, no real email and no real push servi
 
 The run does not read or write `connect/.dev.vars`: its keys are generated for the run and kept in the temporary folder, which is deleted at the end. Wrangler's own files for the run are kept there too.
 
-## Deploying to Cloudflare (Owner Steps)
+## Deploying
 
-Do not run these steps during automated/local test runs. When ready to deploy to production:
+**Live at `https://connect.zerohead.app`** since 2026-12-01: the Worker `zerohead-connect`, the D1 database
+`zerohead-connect`, the Durable Object `ComputerRelay`, and its three keys (`BETTER_AUTH_SECRET`,
+`ACCESS_PASS_PRIVATE_KEY_JWK`, `VAPID_PRIVATE_KEY_JWK`) as Cloudflare secrets, generated once and kept nowhere
+else. `wrangler.jsonc` holds the production address, the database id and the custom domain; local development
+and the tests override the address (`.dev.vars`, the test bindings). Sign-up is open to anyone.
+
+**Later deploys are automatic:** `.github/workflows/deploy-connect.yml` runs on every push to `main` that changes
+`connect/`, `web/` or `design/` (and by its button). It applies new migrations, then deploys. The repository's
+`CLOUDFLARE_API_TOKEN` needs the permission **Account, D1, Edit** besides the template "Edit Cloudflare
+Workers" (Cloudflare dashboard, My Profile, API Tokens, edit the token, add the permission).
+
+**To link a computer:** `zerohead connect --url https://connect.zerohead.app`, then approve the code at
+`https://connect.zerohead.app/device`.
+
+### Setting it up from nothing (done once)
+
+The steps used for the first deploy, kept for a new account or a rebuild:
 
 1. **Authenticate Wrangler:**
    ```bash

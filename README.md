@@ -57,7 +57,7 @@ Every run spends your subscription or your API budget, so these rules hold every
 - **Tests:** the Rust tests run on Linux, Windows and macOS in CI. The web app and the Connect service have their own tests. A browser test drives the app at phone and desktop sizes.
 - **Real agents:** Claude Code has had two real runs, the second on 2026-12-01. Codex, OpenCode, Cursor and Pi have not yet finished a real task.
 - **Connectors:** nothing has contacted GitHub or any other real outside service.
-- **Connect:** nothing is deployed. It has not run on a real phone, and its encryption has not had a security review by a person. Do not rely on it before it has one.
+- **Connect:** deployed at `https://connect.zerohead.app` since 2026-12-01. It has not run on a real phone, and its encryption has not had a security review by a person.
 - **Install:** the Linux installer has run end to end on one machine (Ubuntu under WSL 2), against a release built there and served locally. No release is published yet, and it has not run on other distributions, on ARM, or on a machine without systemd.
 
 The full account, with every decision made during the build and the questions still open, is in [`plan/06-build-log.md`](plan/06-build-log.md).

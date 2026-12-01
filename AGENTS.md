@@ -44,11 +44,10 @@ client (`crates/link`) and the device library (`connect/device/`), with `zerohea
 through the relay with the `/ws` code (`plan/05` §9). The hosted web app uses it: the same `web/`
 app built in hosted mode (sign in, register this browser, pick the computer, then the same screens
 through the encrypted relay), served by the Connect worker under a strict Content-Security-Policy,
-plus a Remote access screen in Settings, and both sides agree on versions, the reason of a refusal and batches (`connect/PROTOCOL.md`, `plan/05` §9). It has run against the real server and a real browser on this machine; nothing is deployed. A device can also be paired by a code with no account on it:
+plus a Remote access screen in Settings, and both sides agree on versions, the reason of a refusal and batches (`connect/PROTOCOL.md`, `plan/05` §9). It is deployed at `https://connect.zerohead.app` (2026-12-01, Cloudflare Workers, D1 database `zerohead-connect`), and the owner's computer is linked to it. Sign-up is open to anyone, by the owner's decision. Its encryption has not had a security review by a person. A device can also be paired by a code with no account on it:
 Settings → Pair a device on the computer signs in (or up) at the service and links the computer, shows a code, and another
 device types it at the service's address and is in; the computer says "Paired: <name>" when it connects (`connect/PROTOCOL.md`
-§10, `plan/05` §9; run only on one machine in two real browsers, never against the deployed service, whose D1 needs
-`connect/migrations/0003_pairing.sql` first).
+§10, `plan/05` §9; run on one machine in two real browsers; the deploy applies `connect/migrations/0003_pairing.sql` before the Worker).
 The redesign in `plan/07` is under way: step 1, the shared `design/` package (tokens, fonts, checks) with the
 web app switched to it in both themes, and the theme choice in Settings; step 2, the app shell (sidebar with the
 agents and the running line, More, the phone's strip and bottom bar), the agents' state with its page tint, and
@@ -105,6 +104,7 @@ yet verified live (`plan/06-build-log.md`).
 | `.github/workflows/site.yml` | CI for the website: install, typecheck, static build (which also writes the Content-Security-Policy), link check and `sh -n` of `install.sh`. Runs for changes under `site/` (Markdown included), `design/` and the file itself |
 | `.github/workflows/release.yml` | Publishes a release when a change of `version` in `Cargo.toml` reaches `main`: it tags that commit `v<version>` itself (`scripts/release-plan.sh`; a version tag pushed by hand does the same; never a pull request), builds the Linux release in one job (with the few-second check that the program runs and serves its web app; no tests) and uploads it from another, the only one that holds the bucket's keys and one that runs no build or dependency code (`scripts/release-upload.sh`: nothing published is replaced, the installer is never moved back to an older version, and running a release again is safe), and writes the GitHub release with its notes. It does not deploy the website. Actions pinned to commits. Needs the secrets `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (top of the file) |
 | `.github/workflows/deploy-site.yml` | Deploys the website by itself on every push to `main` that changes `site/` or `design/`, and only then, and by its "Run workflow" button. Builds the site in a job with no secret, deploys it from another job (the only one with the Cloudflare token; it installs Wrangler alone, without install scripts), and checks that the live site serves that build (`site/scripts/live.sh`). Needs the secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` (set); the repository variable `SITE_REPO_URL` is the source's address once it is public. Actions pinned to commits |
+| `.github/workflows/deploy-connect.yml` | Deploys Connect by itself on every push to `main` that changes `connect/`, `web/` or `design/`, and by its "Run workflow" button: builds the hosted app in a job with no secret, then applies new D1 migrations and deploys from another. Uses `CLOUDFLARE_API_TOKEN` (which also needs Account, D1, Edit) and `CLOUDFLARE_ACCOUNT_ID`. Actions pinned to commits |
 | `.github/workflows/tests.yml` | Every test, only by hand (Actions, "Tests", "Run workflow"): `cargo test` on Windows, macOS and Linux, the web, Connect and website tests, the release scripts' tests and `install.sh` end to end. Nothing runs it by itself |
 | `scripts/` | Developer scripts. `cross-lint.sh` lints the workspace for macOS and Windows from Linux; `release-linux.sh` builds the Linux release into a folder; `serves-web-app.sh` checks that a program serves the web app built into it, and the release script runs it before packing; `test-install.sh` runs `install.sh` against the release; `release-plan.sh` tells the release workflow whether the version in `Cargo.toml` is new, and tags it (`test-release-plan.sh` tests it against a throwaway repository); `release-upload.sh` uploads a release to the bucket by its rules (`test-release-upload.sh` tests them against a stand-in bucket in a folder) |
 
@@ -220,7 +220,9 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 - The end-to-end gate is `crates/server/tests/e2e.rs`. Every change must keep it green.
 - Connect tests in Rust use `zerohead_link::testing` (feature `test-support`): a stand-in service on
   loopback that issues real access passes. Nothing contacts a real service.
-- **Deploying:** the Connect service is never deployed from an agent session. The **website** (`site/` only)
+- **Deploying:** the **Connect service** (`connect/` and the hosted app from `web/`) deploys by itself when a change
+  under `connect/`, `web/` or `design/` reaches `main` (`.github/workflows/deploy-connect.yml`, which also applies new
+  D1 migrations), and by that workflow's button; its keys are Cloudflare secrets, kept across deploys. The **website** (`site/` only)
   deploys by itself when a change under `site/` or `design/` reaches `main` (`.github/workflows/deploy-site.yml`,
   the owner's decision of 2026-12-01: deploy only what changed), and by that workflow's button. A merged site
   change therefore goes live at once. An agent may also deploy it from its session when the owner asks for that
