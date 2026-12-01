@@ -6,6 +6,7 @@
 mod company;
 mod connect;
 mod db;
+mod harness;
 mod instance;
 mod push;
 mod secret;

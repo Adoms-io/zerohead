@@ -5,6 +5,7 @@
 @import "@zerohead/design/tailwind.css";
 @import "./shell.css";
 @import "./tasks.css";
+@import "./tools.css";
 
 * {
   box-sizing: border-box;

@@ -292,6 +292,18 @@ async function main(): Promise<void> {
     stage.once("error", reject);
     stage.once("exit", (code) => (code === 0 ? resolve() : reject(new Error(`the browser stage failed (exit ${code})`))));
   });
+
+  // The pairing stage: Pair a device on the computer, a code, a second browser that enters it
+  // with no sign-in (see scripts/interop-pairing.ts).
+  console.log("\npairing stage: Pair a device by code, in two browsers");
+  await new Promise<void>((resolve, reject) => {
+    const stage = spawn(process.execPath, [path.join(connectDir, "node_modules", "tsx", "dist", "cli.mjs"), path.join(connectDir, "scripts", "interop-pairing.ts")], {
+      cwd: connectDir,
+      stdio: "inherit",
+    });
+    stage.once("error", reject);
+    stage.once("exit", (code) => (code === 0 ? resolve() : reject(new Error(`the pairing stage failed (exit ${code})`))));
+  });
 }
 
 async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Promise<void> {
@@ -1361,7 +1373,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     assert(projectEvent["company_id"] === created["id"], "the project event is for another company");
     const statusAnswer = await zh.call("connect.status");
     const server = statusAnswer["server"] as Json;
-    assert(server["api_level"] === 3 && server["min_app_level"] === 1, `server: ${JSON.stringify(server)}`);
+    assert(server["api_level"] === 5 && server["min_app_level"] === 1, `server: ${JSON.stringify(server)}`);
     const status = (statusAnswer["status"] as Json)["devices"] as Json[];
     const me = status.find((entry) => entry["connect_device_id"] === zhDevice.id);
     assert(me && me["sessions"] === 1, `zerohead does not list this session: ${JSON.stringify(status)}`);

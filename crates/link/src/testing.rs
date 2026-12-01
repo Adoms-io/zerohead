@@ -17,11 +17,11 @@ use std::time::Duration;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use axum::extract::ws::{CloseFrame as WsCloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Request, State};
+use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
@@ -286,6 +286,15 @@ struct Computer {
     public_key: Vec<u8>,
 }
 
+/// The one pairing code the stand-in keeps (a computer has one live code).
+struct FakePairing {
+    id: String,
+    /// Without the hyphen.
+    code: String,
+    expires_at: i64,
+    redeemed: Option<(String, String)>,
+}
+
 struct Socket {
     generation: u64,
     out: mpsc::UnboundedSender<Message>,
@@ -318,6 +327,17 @@ struct Inner {
     read_delay_ms: AtomicUsize,
     sign_outs: AtomicUsize,
     fail_register: AtomicBool,
+    /// The account's password, set by a sign-up or by [`FakeService::set_password`].
+    password: Mutex<Option<String>>,
+    sign_ins: AtomicUsize,
+    pairing: Mutex<Option<FakePairing>>,
+    /// IDs of devices that were paired with a code (so the computer may remove them).
+    paired: Mutex<Vec<String>>,
+    pairing_requests: AtomicUsize,
+    /// A refusal for the next request to create a code: its error code.
+    refuse_pairing: Mutex<Option<(u16, String)>>,
+    /// Milliseconds a password sign-in or sign-up waits before it answers.
+    sign_in_delay_ms: AtomicUsize,
 }
 
 /// A stand-in Connect service on `127.0.0.1`. Dropping it stops it.
@@ -372,6 +392,13 @@ impl FakeService {
             read_delay_ms: AtomicUsize::new(0),
             sign_outs: AtomicUsize::new(0),
             fail_register: AtomicBool::new(false),
+            password: Mutex::new(None),
+            sign_ins: AtomicUsize::new(0),
+            pairing: Mutex::new(None),
+            paired: Mutex::new(Vec::new()),
+            pairing_requests: AtomicUsize::new(0),
+            refuse_pairing: Mutex::new(None),
+            sign_in_delay_ms: AtomicUsize::new(0),
         });
         Self::serve(listener, url, inner)
     }
@@ -381,6 +408,17 @@ impl FakeService {
             .route("/api/auth/device/code", post(device_code))
             .route("/api/auth/device/token", post(device_token))
             .route("/api/auth/sign-out", post(sign_out))
+            .route("/api/auth/sign-up/email", post(sign_up))
+            .route("/api/auth/sign-in/email", post(sign_in))
+            .route("/v1/computers/me/pairing-codes", post(create_pairing_code))
+            .route(
+                "/v1/computers/me/pairing-codes/{id}",
+                get(pairing_status).delete(cancel_pairing_code),
+            )
+            .route(
+                "/v1/computers/me/devices/{id}",
+                delete(remove_paired_device),
+            )
             .route("/v1/me", get(me))
             .route("/v1/computers", post(register))
             .route("/v1/computers/me", get(computer_me).delete(unlink_me))
@@ -510,6 +548,85 @@ impl FakeService {
 
     pub fn pushes(&self) -> Vec<RecordedPush> {
         self.inner.pushes.lock().unwrap().clone()
+    }
+
+    /// Sets the account's password, as a sign-up would.
+    pub fn set_password(&self, password: &str) {
+        *self.inner.password.lock().unwrap() = Some(password.to_owned());
+    }
+
+    /// Password sign-ins that succeeded, and sign-ups.
+    pub fn sign_ins(&self) -> usize {
+        self.inner.sign_ins.load(Ordering::SeqCst)
+    }
+
+    /// Requests for a pairing code, its status or its cancellation.
+    pub fn pairing_requests(&self) -> usize {
+        self.inner.pairing_requests.load(Ordering::SeqCst)
+    }
+
+    /// Makes the next request for a pairing code fail with this status and error code.
+    pub fn refuse_next_pairing(&self, status: u16, code: &str) {
+        *self.inner.refuse_pairing.lock().unwrap() = Some((status, code.to_owned()));
+    }
+
+    /// Makes password sign-ins and sign-ups answer this much later (to hold one call open).
+    pub fn set_sign_in_delay(&self, delay: Duration) {
+        self.inner
+            .sign_in_delay_ms
+            .store(delay.as_millis() as usize, Ordering::SeqCst);
+    }
+
+    /// The live pairing code, as the computer shows it (`ABCDE-FGHJK`).
+    pub fn pairing_code(&self) -> Option<String> {
+        self.inner
+            .pairing
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|p| format!("{}-{}", &p.code[..5], &p.code[5..]))
+    }
+
+    /// Another device enters the code at the service: it becomes a device of the computer and the
+    /// code is used up. `None` for a code that is not the live one, or one already used.
+    pub fn redeem_pairing_code(&self, code: &str, name: &str) -> Option<FakeDevice> {
+        let normalized: String = code
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .collect::<String>()
+            .to_uppercase();
+        let mut pairing = self.inner.pairing.lock().unwrap();
+        let live = pairing.as_mut()?;
+        if live.code != normalized || live.redeemed.is_some() || live.expires_at <= now_ms() {
+            return None;
+        }
+        let device = FakeDevice {
+            id: uuid_like(),
+            name: name.into(),
+            key: Arc::new(TestDevice::new()),
+        };
+        live.redeemed = Some((device.id.clone(), device.name.clone()));
+        self.inner.devices.lock().unwrap().push(device.clone());
+        self.inner.paired.lock().unwrap().push(device.id.clone());
+        Some(device)
+    }
+
+    /// The IDs of the devices the service holds now (account devices and paired ones).
+    pub fn device_ids(&self) -> Vec<String> {
+        self.inner
+            .devices
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|d| d.id.clone())
+            .collect()
+    }
+
+    /// Makes the live code expire now.
+    pub fn expire_pairing_code(&self) {
+        if let Some(pairing) = self.inner.pairing.lock().unwrap().as_mut() {
+            pairing.expires_at = now_ms() - 1;
+        }
     }
 
     /// Registers a device to the account.
@@ -685,6 +802,10 @@ impl Inner {
             .as_ref()
             .is_some_and(|c| c.credential == token)
     }
+}
+
+fn now_ms() -> i64 {
+    (now_secs() * 1000) as i64
 }
 
 fn now_secs() -> u64 {
@@ -993,4 +1114,155 @@ async fn relay_socket(inner: Arc<Inner>, socket: WebSocket) {
         drop(current);
         inner.end_channels(4002, "computer_offline");
     }
+}
+
+async fn sign_up(State(inner): State<Arc<Inner>>, Json(body): Json<Value>) -> Response {
+    let delay = inner.sign_in_delay_ms.load(Ordering::SeqCst) as u64;
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    if body["email"].as_str() == Some("taken@example.test") {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"message": "taken", "code": "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL"})),
+        )
+            .into_response();
+    }
+    let password = body["password"].as_str().unwrap_or_default();
+    if password.len() < 8 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"message": "short", "code": "PASSWORD_TOO_SHORT"})),
+        )
+            .into_response();
+    }
+    *inner.password.lock().unwrap() = Some(password.to_owned());
+    inner.sign_ins.fetch_add(1, Ordering::SeqCst);
+    Json(json!({
+        "token": "account-session-secret",
+        "user": {"id": inner.user_id, "email": body["email"], "name": body["name"]},
+    }))
+    .into_response()
+}
+
+async fn sign_in(State(inner): State<Arc<Inner>>, Json(body): Json<Value>) -> Response {
+    let known = inner.password.lock().unwrap().clone();
+    if known.is_none() || body["password"].as_str() != known.as_deref() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"message": "wrong", "code": "INVALID_EMAIL_OR_PASSWORD"})),
+        )
+            .into_response();
+    }
+    inner.sign_ins.fetch_add(1, Ordering::SeqCst);
+    Json(json!({
+        "token": "account-session-secret",
+        "user": {"id": inner.user_id, "email": body["email"], "name": "Owner"},
+    }))
+    .into_response()
+}
+
+const PAIRING_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+async fn create_pairing_code(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
+    inner.pairing_requests.fetch_add(1, Ordering::SeqCst);
+    if !inner.credential_ok(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    if let Some((status, code)) = inner.refuse_pairing.lock().unwrap().take() {
+        return error(
+            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
+            &code,
+        );
+    }
+    let mut bytes = [0u8; 10];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let code: String = bytes
+        .iter()
+        .map(|b| PAIRING_ALPHABET[*b as usize % PAIRING_ALPHABET.len()] as char)
+        .collect();
+    let id = uuid_like();
+    let expires_at = now_ms() + 600_000;
+    let shown = format!("{}-{}", &code[..5], &code[5..]);
+    *inner.pairing.lock().unwrap() = Some(FakePairing {
+        id: id.clone(),
+        code,
+        expires_at,
+        redeemed: None,
+    });
+    (
+        StatusCode::CREATED,
+        Json(json!({"pairing": {"id": id, "code": shown, "expires_at": expires_at}})),
+    )
+        .into_response()
+}
+
+async fn pairing_status(
+    State(inner): State<Arc<Inner>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    inner.pairing_requests.fetch_add(1, Ordering::SeqCst);
+    if !inner.credential_ok(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let pairing = inner.pairing.lock().unwrap();
+    let Some(live) = pairing.as_ref().filter(|p| p.id == id) else {
+        return error(StatusCode::NOT_FOUND, "pairing_not_found");
+    };
+    let status = if live.redeemed.is_some() {
+        "redeemed"
+    } else if live.expires_at <= now_ms() {
+        "expired"
+    } else {
+        "pending"
+    };
+    let device = live
+        .redeemed
+        .as_ref()
+        .map(|(id, name)| json!({"id": id, "name": name}));
+    Json(json!({"pairing": {
+        "id": live.id,
+        "status": status,
+        "expires_at": live.expires_at,
+        "redeemed_at": live.redeemed.as_ref().map(|_| now_ms()),
+        "device": device,
+    }}))
+    .into_response()
+}
+
+async fn cancel_pairing_code(
+    State(inner): State<Arc<Inner>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    inner.pairing_requests.fetch_add(1, Ordering::SeqCst);
+    if !inner.credential_ok(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let mut pairing = inner.pairing.lock().unwrap();
+    let cancelled = pairing
+        .as_ref()
+        .is_some_and(|p| p.id == id && p.redeemed.is_none());
+    if cancelled {
+        *pairing = None;
+    }
+    Json(json!({"cancelled": cancelled})).into_response()
+}
+
+async fn remove_paired_device(
+    State(inner): State<Arc<Inner>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if !inner.credential_ok(&headers) {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let mut paired = inner.paired.lock().unwrap();
+    if !paired.contains(&id) {
+        return error(StatusCode::NOT_FOUND, "device_not_found");
+    }
+    paired.retain(|d| *d != id);
+    inner.devices.lock().unwrap().retain(|d| d.id != id);
+    Json(json!({"removed": true, "device_id": id})).into_response()
 }

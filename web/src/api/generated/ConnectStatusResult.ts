@@ -7,4 +7,8 @@ export type ConnectStatusResult = { status: ConnectStatus,
  * The server's version and levels. Always sent; optional for clients, which count a
  * missing one as level 0.
  */
-server?: ServerInfo, };
+server?: ServerInfo, 
+/**
+ * The Connect service this computer offers to link to when it is not linked yet (level 5).
+ */
+default_service_url?: string, };

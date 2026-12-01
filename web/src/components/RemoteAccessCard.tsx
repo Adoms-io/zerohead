@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { Globe, Link2Off, ShieldCheck, ShieldOff, Smartphone } from "lucide-react";
-import { useConnectStatus, useSetConnectDeviceAllowed } from "../api/hooks";
+import { Globe, Link2Off, ShieldCheck, ShieldOff, Smartphone, Trash2 } from "lucide-react";
+import { useConnectStatus, useRemoveConnectDevice, useSetConnectDeviceAllowed } from "../api/hooks";
 import { useApi } from "../api/provider";
+import { hasPairing } from "../api/serverInfo";
 import type { ConnectDevice, ConnectStatus, RelayState } from "../api/types";
 import { useHosted } from "../hosted/context";
 import { formatErrorMessage } from "../lib/errors";
@@ -59,14 +60,18 @@ function DeviceRow({
   device,
   isThisDevice,
   onChange,
+  onRemove,
   busy,
 }: {
   device: ConnectDevice;
   isThisDevice: boolean;
   onChange: (device: ConnectDevice, allowed: boolean) => void;
+  /** Absent when the computer cannot remove a device (an older one). */
+  onRemove?: (device: ConnectDevice) => void;
   busy: boolean;
 }) {
   const [confirming, setConfirming] = useState(false);
+  const [removing, setRemoving] = useState(false);
   return (
     <li className="flex flex-col gap-2.5 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between">
       <div className="min-w-0 space-y-0.5">
@@ -124,7 +129,38 @@ function DeviceRow({
             Refuse
           </Button>
         )}
+        {onRemove && !removing ? (
+          <Button size="sm" variant="ghost" disabled={busy} onClick={() => setRemoving(true)}>
+            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+            Remove
+          </Button>
+        ) : null}
+        {removing ? (
+          <>
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => setRemoving(false)}>
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              disabled={busy}
+              onClick={() => {
+                setRemoving(false);
+                onRemove?.(device);
+              }}
+            >
+              Remove for good
+            </Button>
+          </>
+        ) : null}
       </div>
+      {removing ? (
+        <p className="text-xs text-[var(--text)] sm:basis-full">
+          {isThisDevice ? "This is the device you are using: removing it ends your session. " : ""}
+          Removing keeps this device out and, if it was paired with a code, deletes it at the
+          service. To use it again it has to be paired again.
+        </p>
+      ) : null}
       {confirming && isThisDevice ? (
         <p className="text-xs text-[var(--text)] sm:basis-full">
           This is the device you are using. Refusing it ends your session on this computer, and
@@ -140,6 +176,7 @@ function Linked({ status }: { status: ConnectStatus }) {
   const hosted = useHosted();
   const { connection } = useApi();
   const setAllowed = useSetConnectDeviceAllowed();
+  const remove = useRemoveConnectDevice();
   const [error, setError] = useState<string | null>(null);
   const relay = RELAY_LABELS[status.relay];
   const now = useNow(status.retry_at !== null);
@@ -149,6 +186,15 @@ function Linked({ status }: { status: ConnectStatus }) {
     status.retry_at !== null && status.retry_at > now
       ? Math.ceil((status.retry_at - now) / 1000)
       : null;
+
+  async function removeDevice(device: ConnectDevice) {
+    setError(null);
+    try {
+      await remove.mutateAsync(device.connect_device_id);
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not remove the device."));
+    }
+  }
 
   async function change(device: ConnectDevice, allowed: boolean) {
     setError(null);
@@ -202,8 +248,8 @@ function Linked({ status }: { status: ConnectStatus }) {
         {error ? <InlineAlert className="mt-2">{error}</InlineAlert> : null}
         {status.devices.length === 0 ? (
           <p className="mt-2 text-sm text-[var(--text-muted)]">
-            None yet. Open the hosted app on a phone or another computer, sign in to the same
-            account and choose this computer.
+            None yet. Use Pair a device above, or open the hosted app on a phone or another
+            computer, sign in to the same account and choose this computer.
           </p>
         ) : (
           <ul className="mt-2 divide-y divide-[var(--border)] rounded-lg border border-[var(--border)]">
@@ -212,8 +258,9 @@ function Linked({ status }: { status: ConnectStatus }) {
                 key={device.connect_device_id}
                 device={device}
                 isThisDevice={own === device.connect_device_id}
-                busy={setAllowed.isPending}
+                busy={setAllowed.isPending || remove.isPending}
                 onChange={(d, allowed) => void change(d, allowed)}
+                onRemove={hasPairing(connection.server) ? (d) => void removeDevice(d) : undefined}
               />
             ))}
           </ul>
@@ -248,6 +295,11 @@ function NotLinked() {
         check that the code matches, and approve. The computer then keeps one outbound connection
         to the service; nothing on it accepts inbound connections.
       </p>
+      {hosted ? null : (
+        <p className="text-xs text-[var(--text-muted)]">
+          Or link it from here: Pair a device, above, signs in for you and shows a code.
+        </p>
+      )}
     </div>
   );
 }

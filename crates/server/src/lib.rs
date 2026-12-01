@@ -4,6 +4,7 @@
 mod connect;
 mod connectors;
 mod governance;
+pub mod harness;
 mod http;
 mod mcp;
 mod push;
@@ -62,7 +63,15 @@ pub struct Config {
     /// Where push messages go. `None` uses the built-in HTTPS sender, which runs only when a
     /// subscription exists.
     pub push: Option<Arc<dyn PushTransport>>,
+    /// The Connect service the app offers to link this computer to when the owner pairs a device
+    /// from the app (`ZEROHEAD_CONNECT_URL`). `None`: [`DEFAULT_CONNECT_URL`].
+    pub connect_url: Option<String>,
+    /// Where agent harnesses are looked for; tests replace the installers.
+    pub harness: harness::HarnessOptions,
 }
+
+/// Where a computer that is not linked yet signs in when the owner pairs a device from the app.
+pub const DEFAULT_CONNECT_URL: &str = "https://connect.zerohead.app";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
@@ -100,6 +109,8 @@ pub(crate) struct AppState {
     pub run_failures: Arc<StdMutex<push::FailureLimiter>>,
     /// zerohead Connect: the link, its sessions and its devices.
     pub connect: Arc<connect::Connect>,
+    /// The agent harnesses on this computer.
+    pub harnesses: Arc<harness::Harnesses>,
 }
 
 pub(crate) struct PairingFailures {
@@ -185,6 +196,10 @@ impl Server {
             .unwrap_or_else(|| Arc::new(push::UreqPush) as Arc<dyn PushTransport>);
 
         let connect_store = store.clone();
+        let harnesses = Arc::new(harness::Harnesses::new(
+            store.clone(),
+            config.harness.clone(),
+        ));
         let state = AppState {
             store,
             engine,
@@ -205,7 +220,15 @@ impl Server {
             port: address.port(),
             unauthenticated_sockets: Arc::new(AtomicUsize::new(0)),
             pairing_failures: Arc::new(Mutex::new(PairingFailures::new())),
-            connect: Arc::new(connect::Connect::new(config.home.clone(), connect_store)),
+            connect: Arc::new(connect::Connect::new(
+                config.home.clone(),
+                connect_store,
+                config
+                    .connect_url
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_CONNECT_URL.to_owned()),
+            )),
+            harnesses,
         };
         let push_state = state.clone();
         tokio::spawn(async move { push::listen(push_state, events).await });
@@ -238,6 +261,11 @@ impl Server {
 
     pub fn store(&self) -> &Arc<Store> {
         &self.state.store
+    }
+
+    /// The agent harnesses of this server, as `harness.*` and `zerohead harness` use them.
+    pub fn harnesses(&self) -> &Arc<harness::Harnesses> {
+        &self.state.harnesses
     }
 
     pub fn engine(&self) -> &Engine {

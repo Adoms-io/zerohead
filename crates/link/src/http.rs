@@ -1,6 +1,7 @@
 use crate::{
     AccountInfo, AccountSession, ComputerKeys, ComputerLink, ConnectConfig, DeviceLogin, LinkError,
-    LoginPoll, PollState, PushKeys, PushOutcome, RegisteredDevice, b64,
+    LoginPoll, PairingCode, PairingOutcome, PairingProgress, PollState, PushKeys, PushOutcome,
+    RegisteredDevice, b64,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,9 @@ fn map_error(status: u16, raw: &[u8]) -> LinkError {
     }
     match parse_code(raw).as_deref() {
         Some("plan_limit_exceeded") => LinkError::PlanLimit,
+        Some(code @ ("rate_limited" | "too_many_paired_devices")) => {
+            LinkError::Refused(code.to_owned())
+        }
         Some(_) => LinkError::Rejected,
         None if (400..500).contains(&status) => LinkError::Rejected,
         _ => LinkError::Request,
@@ -452,5 +456,216 @@ pub async fn send_push(
         _ if status.as_u16() == 502 => Err(LinkError::DeliveryFailed),
         _ if status.is_client_error() => Err(LinkError::Rejected),
         _ => Err(LinkError::Request),
+    }
+}
+
+// Signing in for the owner, from the computer's own server (a browser is not involved).
+
+#[derive(Deserialize)]
+struct SignInResponse {
+    token: Option<String>,
+}
+
+/// Better Auth answers `{"message", "code"}` where the other routes answer `{"error": {...}}`.
+fn account_error(status: u16, raw: &[u8]) -> LinkError {
+    if status >= 500 || (300..400).contains(&status) {
+        return LinkError::Request;
+    }
+    let code = serde_json::from_slice::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|value| value["code"].as_str().map(str::to_owned))
+        // Only the service's own codes: all capitals, digits and underscores.
+        .filter(|code| {
+            !code.is_empty()
+                && code.len() <= 64
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        });
+    match code {
+        Some(code) => LinkError::Refused(code),
+        None if status == 429 => LinkError::Refused("rate_limited".to_owned()),
+        None => LinkError::Rejected,
+    }
+}
+
+async fn account_session(
+    cfg: &ConnectConfig,
+    path: &str,
+    body: serde_json::Value,
+) -> Result<AccountSession, LinkError> {
+    let url = cfg.endpoint(path)?;
+    // A client that is not a browser sends no `Origin`, no cookie and no Fetch Metadata header,
+    // which is what the service takes for the computer itself (PROTOCOL.md §3.1).
+    let response = cfg
+        .client
+        .post(url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|_| LinkError::Request)?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    let bytes = read_bounded_body(response, MAX_HTTP_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        return Err(account_error(status.as_u16(), &bytes));
+    }
+    let answer: SignInResponse =
+        serde_json::from_slice(&bytes).map_err(|_| LinkError::InvalidResponse)?;
+    match answer.token {
+        Some(token) if !token.trim().is_empty() => Ok(AccountSession {
+            token,
+            expires_in: 604_800,
+        }),
+        _ => Err(LinkError::InvalidResponse),
+    }
+}
+
+/// `POST /api/auth/sign-in/email`. The password is sent once and kept nowhere.
+pub async fn sign_in_with_password(
+    cfg: &ConnectConfig,
+    email: &str,
+    password: &str,
+) -> Result<AccountSession, LinkError> {
+    account_session(
+        cfg,
+        "api/auth/sign-in/email",
+        serde_json::json!({"email": email, "password": password}),
+    )
+    .await
+}
+
+/// `POST /api/auth/sign-up/email`. The password is sent once and kept nowhere.
+pub async fn sign_up_with_password(
+    cfg: &ConnectConfig,
+    name: &str,
+    email: &str,
+    password: &str,
+) -> Result<AccountSession, LinkError> {
+    account_session(
+        cfg,
+        "api/auth/sign-up/email",
+        serde_json::json!({"name": name, "email": email, "password": password}),
+    )
+    .await
+}
+
+// Pairing by code (PROTOCOL.md §10.1), with the computer's credential.
+
+async fn computer_call(
+    cfg: &ConnectConfig,
+    link: &ComputerLink,
+    method: reqwest::Method,
+    path: &str,
+) -> Result<Vec<u8>, LinkError> {
+    let url = cfg.endpoint(path)?;
+    let response = cfg
+        .client
+        .request(method, url)
+        .bearer_auth(&link.credential)
+        .send()
+        .await
+        .map_err(|_| LinkError::Request)?;
+    let status = response.status();
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    if status.as_u16() == 401 {
+        return Err(LinkError::Unlinked);
+    }
+    let bytes = read_bounded_body(response, MAX_HTTP_RESPONSE_BYTES).await?;
+    if status.is_success() {
+        Ok(bytes)
+    } else if status.as_u16() == 404 {
+        Err(LinkError::Rejected)
+    } else {
+        Err(map_error(status.as_u16(), &bytes))
+    }
+}
+
+#[derive(Deserialize)]
+struct PairingCodeResponse {
+    pairing: PairingCode,
+}
+
+/// `POST /v1/computers/me/pairing-codes`: a new code. Earlier unused ones stop working.
+pub async fn create_pairing_code(
+    cfg: &ConnectConfig,
+    link: &ComputerLink,
+) -> Result<PairingCode, LinkError> {
+    let bytes = computer_call(
+        cfg,
+        link,
+        reqwest::Method::POST,
+        "v1/computers/me/pairing-codes",
+    )
+    .await?;
+    let created: PairingCodeResponse =
+        serde_json::from_slice(&bytes).map_err(|_| LinkError::InvalidResponse)?;
+    if created.pairing.id.is_empty() || created.pairing.code.is_empty() {
+        return Err(LinkError::InvalidResponse);
+    }
+    Ok(created.pairing)
+}
+
+#[derive(Deserialize)]
+struct PairingProgressResponse {
+    pairing: PairingProgress,
+}
+
+/// `GET /v1/computers/me/pairing-codes/:id`. `Rejected` when the service does not know the code.
+pub async fn pairing_status(
+    cfg: &ConnectConfig,
+    link: &ComputerLink,
+    id: &str,
+) -> Result<PairingProgress, LinkError> {
+    let path = format!(
+        "v1/computers/me/pairing-codes/{}",
+        percent_encode_path_segment(id)
+    );
+    let bytes = computer_call(cfg, link, reqwest::Method::GET, &path).await?;
+    let progress: PairingProgressResponse =
+        serde_json::from_slice(&bytes).map_err(|_| LinkError::InvalidResponse)?;
+    Ok(progress.pairing)
+}
+
+/// `DELETE /v1/computers/me/pairing-codes/:id`: the code stops working.
+pub async fn cancel_pairing_code(
+    cfg: &ConnectConfig,
+    link: &ComputerLink,
+    id: &str,
+) -> Result<(), LinkError> {
+    let path = format!(
+        "v1/computers/me/pairing-codes/{}",
+        percent_encode_path_segment(id)
+    );
+    computer_call(cfg, link, reqwest::Method::DELETE, &path).await?;
+    Ok(())
+}
+
+/// `DELETE /v1/computers/me/devices/:id`: removes a device paired to this computer, so its
+/// credential stops working. `Ok(false)` when it is not one of this computer's paired devices.
+pub async fn remove_paired_device(
+    cfg: &ConnectConfig,
+    link: &ComputerLink,
+    device_id: &str,
+) -> Result<bool, LinkError> {
+    let path = format!(
+        "v1/computers/me/devices/{}",
+        percent_encode_path_segment(device_id)
+    );
+    match computer_call(cfg, link, reqwest::Method::DELETE, &path).await {
+        Ok(_) => Ok(true),
+        Err(LinkError::Rejected) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+impl PairingOutcome {
+    /// Whether the code can still be used.
+    pub fn is_open(self) -> bool {
+        self == Self::Pending
     }
 }

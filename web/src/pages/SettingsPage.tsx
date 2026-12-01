@@ -1,5 +1,7 @@
 import { useState } from "react";
+import { Link } from "react-router";
 import {
+  Bot,
   LogOut,
   RefreshCw,
   Shield,
@@ -8,11 +10,13 @@ import {
   Trash2,
   Wifi,
 } from "lucide-react";
-import { useDevices, useHealth, useRevokeDevice } from "../api/hooks";
+import { useDevices, useHarnesses, useHealth, useRevokeDevice } from "../api/hooks";
 import { useApi } from "../api/provider";
+import { hasHarnesses } from "../api/serverInfo";
 import type { Device } from "../api/types";
 import { ConnectionPill } from "../components/Badges";
 import { NotificationsCard } from "../components/NotificationsCard";
+import { PairDeviceCard } from "../components/PairDeviceCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
 import { ThemeCard } from "../components/ThemeCard";
 import { useHosted } from "../hosted/context";
@@ -27,6 +31,7 @@ import {
 } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
+import { AGENT_TOOLS_PATH } from "../lib/harness";
 
 export function SettingsPage() {
   const { client, connection, deviceId, unpairLocal, reconnectNow } = useApi();
@@ -176,22 +181,27 @@ export function SettingsPage() {
         {hosted ? (
           <div className="space-y-2.5 border-t border-[var(--border)] pt-3">
             <p className="text-xs text-[var(--text-muted)]">
-              Signed in as {hosted.account.user.email}. Signing out ends the account session at the
-              service; this device and its key stay, so signing in again reuses them.
+              {hosted.account
+                ? `Signed in as ${hosted.account.user.email}. Signing out ends the account session at the service; this device and its key stay, so signing in again reuses them.`
+                : `Paired with a code. This device reaches ${hosted.computer.name} only, and has no account.`}
             </p>
             {sessionError ? <InlineAlert>{sessionError}</InlineAlert> : null}
             <div className="flex flex-wrap gap-2">
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => void hosted.signOut().catch((err: unknown) => setSessionError(formatErrorMessage(err, "Could not sign out.")))}
-              >
-                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                Sign out
-              </Button>
-              <Button size="sm" variant="secondary" onClick={hosted.switchComputer}>
-                Choose another computer
-              </Button>
+              {hosted.account ? (
+                <>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void hosted.signOut().catch((err: unknown) => setSessionError(formatErrorMessage(err, "Could not sign out.")))}
+                  >
+                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                    Sign out
+                  </Button>
+                  <Button size="sm" variant="secondary" onClick={hosted.switchComputer}>
+                    Choose another computer
+                  </Button>
+                </>
+              ) : null}
               {confirmForget ? (
                 <>
                   <Button size="sm" variant="ghost" onClick={() => setConfirmForget(false)}>
@@ -217,17 +227,22 @@ export function SettingsPage() {
             </div>
             {confirmForget ? (
               <p className="text-xs text-[var(--text-secondary)]">
-                This removes the key from this browser and the device from your account. To use
-                this browser again, register it again.
+                {hosted.account
+                  ? "This removes the key from this browser and the device from your account. To use this browser again, register it again."
+                  : "This removes the key from this browser and the device from your computer. To use this browser again, pair it again with a new code."}
               </p>
             ) : null}
           </div>
         ) : null}
       </Card>
 
+      <AgentToolsSummary />
+
       <ThemeCard />
 
       <NotificationsCard />
+
+      {hosted ? null : <PairDeviceCard />}
 
       <RemoteAccessCard />
 
@@ -353,5 +368,37 @@ export function SettingsPage() {
         )}
       </Card>
     </div>
+  );
+}
+
+/** The agent tools in one line, with the way to the list. Left out on a computer that has none. */
+function AgentToolsSummary() {
+  const { connection } = useApi();
+  const tools = useHarnesses();
+  if (!hasHarnesses(connection.server)) return null;
+  const list = tools.data ?? [];
+  const connected = list.filter((tool) => tool.state === "connected").length;
+  return (
+    <Card className="space-y-2 p-4" data-testid="agent-tools-summary">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
+          <Bot className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
+          Agent tools
+        </h2>
+        <Link
+          to={AGENT_TOOLS_PATH}
+          className="inline-flex min-h-11 items-center text-sm text-[var(--text)] underline sm:min-h-9"
+        >
+          Open the list
+        </Link>
+      </div>
+      <p className="text-xs text-[var(--text-secondary)]">
+        {tools.data === undefined
+          ? "Claude Code, Codex, Cursor, OpenCode and Pi run your agents once you connect them."
+          : connected === 0
+            ? "No agent tool is connected, so no agent runs. Connect the ones you use."
+            : `${connected} of ${list.length} agent tools are connected. Only a connected tool runs agents.`}
+      </p>
+    </Card>
   );
 }

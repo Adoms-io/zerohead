@@ -12,10 +12,16 @@ import {
   deleteDeviceStorage,
   type ComputerRecord,
   type DeviceRecord,
+  type PairedSession,
 } from "./device";
 
-export type { ComputerRecord, DeviceRecord };
+export type { ComputerRecord, DeviceRecord, PairedSession };
 export { DeviceRequestError };
+
+/** What the app needs to know of a computer it opens: an account lists them, a paired device has one. */
+export type HostedComputer = Pick<ComputerRecord, "id" | "name">;
+/** What it needs to know of this browser's device. */
+export type HostedDevice = Pick<DeviceRecord, "id" | "name">;
 
 export interface AccountInfo {
   user: { id: string; email: string; name: string };
@@ -113,12 +119,14 @@ export async function vapidPublicKey(): Promise<string> {
 /**
  * Removes the device's key and every pinned computer key from this browser, and deletes the
  * registration at the service. The registration goes first: a failure there leaves the key, so
- * the device can still be found and removed later.
+ * the device can still be found and removed later. A device paired with a code removes itself
+ * with its own credential (`paired`), an account's device with the account's session.
  */
-export async function forgetDevice(deviceId: string | null): Promise<void> {
+export async function forgetDevice(deviceId: string | null, paired = false): Promise<void> {
   if (deviceId) {
     try {
-      await removeDevice(deviceId);
+      if (paired) await call("DELETE", "/v1/devices/me");
+      else await removeDevice(deviceId);
     } catch (error) {
       // Already gone at the service (or signed out): the local key is what is left to remove.
       if (!(error instanceof DeviceRequestError && (error.status === 404 || error.status === 401))) {

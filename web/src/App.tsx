@@ -44,6 +44,9 @@ const ActivityPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
 );
+const AgentToolsPage = lazy(() =>
+  import("./pages/AgentToolsPage").then((m) => ({ default: m.AgentToolsPage })),
+);
 const MemoryLayout = lazy(() =>
   import("./components/memory/MemoryLayout").then((m) => ({
     default: m.MemoryLayout,
@@ -318,6 +321,14 @@ export const appRoutes: RouteObject[] = [
         element: (
           <Suspense fallback={<RouteFallback />}>
             <SettingsPage />
+          </Suspense>
+        ),
+      },
+      {
+        path: "settings/agent-tools",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <AgentToolsPage />
           </Suspense>
         ),
       },

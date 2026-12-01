@@ -54,10 +54,38 @@ export interface RunningServer {
   cleanup: () => void;
 }
 
+/** The five agent tools; the same names `zerohead harness` takes. */
+export const HARNESS_NAMES = ["claude_code", "codex", "cursor", "opencode", "pi"] as const;
+
 export interface StartServerOptions {
+  /**
+   * Connect the five agent tools to the stand-in program first, with `zerohead harness connect`
+   * as the owner would (default). Off for a test that connects them itself.
+   */
+  connectHarnesses?: boolean;
   fakeScenario?: string;
   /** Extra environment for the server (and so for the fake agents it starts). */
   env?: Record<string, string>;
+}
+
+/**
+ * A `PATH` of its own for the server: a folder with only the few programs it needs (`git` for
+ * company memory, a shell). The real agent tools on the machine are never on it, so nothing here
+ * can find or run one.
+ */
+function isolatedPath(tempRoot: string): string {
+  const bin = path.join(tempRoot, "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  for (const program of ["git", "sh", "bash", "env"]) {
+    for (const folder of (process.env.PATH ?? "").split(path.delimiter)) {
+      const found = path.join(folder, program);
+      if (folder && fs.existsSync(found)) {
+        fs.symlinkSync(found, path.join(bin, program));
+        break;
+      }
+    }
+  }
+  return bin;
 }
 
 export async function startZeroheadServer(
@@ -76,6 +104,7 @@ export async function startZeroheadServer(
   fs.mkdirSync(userHomeDir, { recursive: true });
   fs.mkdirSync(projectDir, { recursive: true });
   fs.cpSync(WEB_DIST_DIR, webDir, { recursive: true });
+  const isolated = isolatedPath(tempRoot);
 
   const child: ChildProcess = spawn(
     ZEROHEAD_BIN,
@@ -98,6 +127,7 @@ export async function startZeroheadServer(
         ...process.env,
         HOME: userHomeDir,
         USERPROFILE: userHomeDir,
+        PATH: isolated,
         ...options.env,
         ZEROHEAD_FAKE_SCENARIO: options.fakeScenario ?? "complete_task",
       },
@@ -208,6 +238,19 @@ export async function startZeroheadServer(
     const healthRes = await fetch(`${baseUrl}/api/health`);
     if (!healthRes.ok) {
       throw new Error(`Health check failed with ${healthRes.status}`);
+    }
+
+    if (options.connectHarnesses !== false) {
+      for (const name of HARNESS_NAMES) {
+        execFileSync(
+          ZEROHEAD_BIN,
+          ["--home", homeDir, "harness", "connect", name, "--path", FAKE_AGENT_BIN],
+          {
+            env: { ...process.env, HOME: userHomeDir, USERPROFILE: userHomeDir, PATH: isolated },
+            stdio: "pipe",
+          },
+        );
+      }
     }
 
     return { baseUrl, pairingCode, homeDir, userHomeDir, projectDir, webDir, stop, cleanup };

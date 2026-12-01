@@ -7,6 +7,7 @@ use ts_rs::TS;
 use crate::connect::ConnectStatus;
 use crate::connectors::*;
 use crate::governance::*;
+use crate::harness::HarnessInfo;
 use crate::ids::*;
 use crate::model::*;
 use crate::run_event::RunLogEntry;
@@ -124,7 +125,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 71] = [
+pub const METHODS: [&str; 81] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -196,6 +197,16 @@ pub const METHODS: [&str; 71] = [
     "connect.status",
     "connect.refuse",
     "connect.allow",
+    "connect.account",
+    "connect.pair_start",
+    "connect.pair_cancel",
+    "connect.remove_device",
+    "harness.list",
+    "harness.check",
+    "harness.connect",
+    "harness.disconnect",
+    "harness.install",
+    "harness.waiting",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -838,6 +849,10 @@ pub struct ConnectStatusResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub server: Option<crate::connect::ServerInfo>,
+    /// The Connect service this computer offers to link to when it is not linked yet (level 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_service_url: Option<String>,
 }
 
 /// `connect.refuse` and `connect.allow`: one device, by its ID at the Connect service.
@@ -845,6 +860,121 @@ pub struct ConnectStatusResult {
 #[ts(export)]
 pub struct ConnectDeviceParams {
     pub connect_device_id: String,
+}
+
+// Agent harnesses
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessesResult {
+    pub harnesses: Vec<HarnessInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessResult {
+    pub harness: HarnessInfo,
+    /// Something the owner should know about what was done, in words. `harness.disconnect` says
+    /// here what it left behind when it could not remove zerohead's entry from a settings file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub notice: Option<String>,
+}
+
+/// `harness.disconnect`: one harness. Only `claude_code`, `codex`,
+/// `opencode`, `cursor` and `pi` are harnesses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessParams {
+    pub harness: AdapterKind,
+}
+
+/// `harness.install`. `confirm` must be the exact command the app showed (`install.command` of
+/// the harness's row): the app sends it only from its second press, and the server refuses an
+/// install without it. A device that is paired may install, through Connect too: the owner
+/// controls the computer from it on purpose (`plan/05` §5, "Harnesses").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct HarnessInstallParams {
+    pub harness: AdapterKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
+}
+
+/// `harness.waiting`: the agents of a company whose harness is not connected and how many wake-ups
+/// each has waiting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessWaitingParams {
+    pub company_id: CompanyId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessWaiting {
+    pub agent_id: AgentId,
+    pub harness: AdapterKind,
+    /// Wake-ups pending for the agent. They run when the owner connects the harness, except
+    /// those older than seven days, which are dropped then.
+    pub runs: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct HarnessWaitingResult {
+    pub agents: Vec<HarnessWaiting>,
+}
+
+/// `harness.check` and `harness.connect`. `path` names the program when it is not on `PATH`
+/// (a full path to the file); without it zerohead looks on `PATH` and in the folders the vendors'
+/// installers use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct HarnessConnectParams {
+    pub harness: AdapterKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// `connect.account`: signs in to the Connect service for the owner and links this computer to
+/// that account, as `zerohead connect` does (level 5). The service is the one this computer is
+/// set to offer (`default_service_url`), never one the request names.
+///
+/// The server reads `password` apart from the rest (it takes it out before the other fields are
+/// parsed, so no error can quote it), never stores it and never logs it. It is a field here only
+/// so the web app's type for the call is complete; the server's own copy of this type has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ConnectAccountParams {
+    pub mode: ConnectAccountMode,
+    pub email: String,
+    pub password: String,
+    /// The owner's name, for a new account (`sign_up`).
+    #[serde(default)]
+    #[ts(optional)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ConnectAccountMode {
+    SignIn,
+    SignUp,
+}
+
+/// What `connect.pair_start` returns: the code, once, and where to enter it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ConnectPairStartResult {
+    /// `ABCDE-FGHJK`. Only this answer carries it.
+    pub code: String,
+    pub expires_at: i64,
+    /// The service's address, as the person types it.
+    pub service_url: String,
+    /// The same service with the code filled in (`<service>/#code=ABCDE-FGHJK`, a fragment, so the browser never sends the code to the service).
+    pub link_url: String,
+    pub status: ConnectStatus,
 }
 
 /// The params and result types of one method. Only used to give the web app a typed method
@@ -1003,6 +1133,26 @@ pub struct Methods {
     pub connect_refuse: MethodDef<ConnectDeviceParams, ConnectStatusResult>,
     #[ts(rename = "connect.allow")]
     pub connect_allow: MethodDef<ConnectDeviceParams, ConnectStatusResult>,
+    #[ts(rename = "connect.account")]
+    pub connect_account: MethodDef<ConnectAccountParams, ConnectStatusResult>,
+    #[ts(rename = "connect.pair_start")]
+    pub connect_pair_start: MethodDef<Empty, ConnectPairStartResult>,
+    #[ts(rename = "connect.pair_cancel")]
+    pub connect_pair_cancel: MethodDef<Empty, ConnectStatusResult>,
+    #[ts(rename = "connect.remove_device")]
+    pub connect_remove_device: MethodDef<ConnectDeviceParams, ConnectStatusResult>,
+    #[ts(rename = "harness.list")]
+    pub harness_list: MethodDef<Empty, HarnessesResult>,
+    #[ts(rename = "harness.check")]
+    pub harness_check: MethodDef<HarnessConnectParams, HarnessResult>,
+    #[ts(rename = "harness.connect")]
+    pub harness_connect: MethodDef<HarnessConnectParams, HarnessResult>,
+    #[ts(rename = "harness.disconnect")]
+    pub harness_disconnect: MethodDef<HarnessParams, HarnessResult>,
+    #[ts(rename = "harness.install")]
+    pub harness_install: MethodDef<HarnessInstallParams, HarnessResult>,
+    #[ts(rename = "harness.waiting")]
+    pub harness_waiting: MethodDef<HarnessWaitingParams, HarnessWaitingResult>,
 }
 
 #[cfg(test)]

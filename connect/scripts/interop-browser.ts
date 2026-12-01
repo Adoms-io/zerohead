@@ -153,8 +153,14 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
   // one by one, so only the computer's 50 ms gathering keeps it within the budget.
   const BUSY_LINES = 1_300;
   const BUSY_RATE = 100;
+  // A home folder of its own: connecting Cursor writes its settings file there, never to the
+  // owner's real one.
+  const userHome = path.join(tmp, "user-home");
+  fs.mkdirSync(userHome, { recursive: true });
   const zhEnv: NodeJS.ProcessEnv = {
     ...process.env,
+    HOME: userHome,
+    USERPROFILE: userHome,
     ZEROHEAD_COMPUTER_NAME: "Studio Mac",
     ZEROHEAD_FAKE_SCENARIO: "busy_log",
     ZEROHEAD_FAKE_LINES: String(BUSY_LINES),
@@ -189,6 +195,11 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     await exited(child);
   };
   cleanups.push(stopServe);
+  // An agent runs only when its tool is connected: connect the five to the fake agent, as the
+  // owner's Connect button would (`zerohead harness connect`).
+  for (const name of ["claude_code", "codex", "cursor", "opencode", "pi"]) {
+    await zerohead("harness", "connect", name, "--path", fakeAgent);
+  }
   await startServe();
 
   // --- Plaintext that must never reach the service -----------------------------------------

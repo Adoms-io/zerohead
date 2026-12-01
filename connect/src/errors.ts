@@ -36,5 +36,10 @@ export function errorBody(err: ConnectError): ErrorEnvelope {
 }
 
 export function errorResponse(err: ConnectError): Response {
-  return Response.json(errorBody(err), { status: err.status });
+  // A refusal to go on for a while says for how long, as HTTP does.
+  const wait = err.status === 429 ? err.details?.["retry_after_s"] : undefined;
+  return Response.json(errorBody(err), {
+    status: err.status,
+    ...(typeof wait === "number" ? { headers: { "Retry-After": String(wait) } } : {}),
+  });
 }

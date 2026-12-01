@@ -50,7 +50,7 @@ export default function ProblemScreen() {
       title={hosted.computer.name}
       subtitle="Reaching your computer"
       account={hosted.account}
-      onSignOut={() => void run(hosted.signOut)}
+      onSignOut={hosted.account ? () => void run(hosted.signOut) : undefined}
     >
       <Card className="space-y-4 p-5" data-testid="connection-problem" data-kind={problem?.kind ?? (connecting ? "connecting" : "none")}>
         <div role={stopped ? "alert" : "status"} aria-live="polite" className="flex items-start gap-3">
@@ -96,7 +96,7 @@ export default function ProblemScreen() {
           ) : problem?.kind === "device_removed" ? (
             <Button variant="primary" onClick={hosted.refresh}>
               <Replace className="h-4 w-4" aria-hidden="true" />
-              Register this device again
+              {hosted.account ? "Register this device again" : "Pair this device again"}
             </Button>
           ) : problem?.kind === "app_outdated" ? (
             <Button variant="primary" onClick={() => window.location.reload()}>
@@ -109,9 +109,11 @@ export default function ProblemScreen() {
               {stopped ? "Try again" : "Try now"}
             </Button>
           )}
-          <Button variant="secondary" onClick={hosted.switchComputer}>
-            Choose another computer
-          </Button>
+          {hosted.account ? (
+            <Button variant="secondary" onClick={hosted.switchComputer}>
+              Choose another computer
+            </Button>
+          ) : null}
           {problem?.kind === "key_changed" ? (
             forgetting ? (
               <>

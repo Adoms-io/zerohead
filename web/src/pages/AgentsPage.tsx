@@ -5,6 +5,7 @@ import {
   useAgents,
   useApprovals,
   useCreateAgent,
+  useHarnesses,
   useRunAgentNow,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
@@ -23,7 +24,9 @@ import {
   OfflineState,
   PageHeader,
 } from "../components/ui";
+import { ToolNotice } from "../components/ToolNotice";
 import { formatErrorMessage } from "../lib/errors";
+import { waitingFor } from "../lib/harness";
 import { agentHolds, pendingByAgent, runNowErrorMessage } from "../lib/governance";
 import {
   ADAPTER_LABELS,
@@ -59,6 +62,7 @@ export function AgentsPage() {
   const createAgent = useCreateAgent();
   const { confirmLeave } = useUnsavedGuard();
   const runAgentNow = useRunAgentNow();
+  const tools = useHarnesses();
 
   const [createOpen, setCreateOpen] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -91,6 +95,7 @@ export function AgentsPage() {
     const { agent, children } = node;
     const cfg = getAdapterConfigRecord(agent.adapter_config);
     const model = typeof cfg.model === "string" ? cfg.model : null;
+    const toolWaiting = waitingFor(agent, tools.data);
     const holds = agentHolds(
       agent,
       Date.now(),
@@ -141,7 +146,7 @@ export function AgentsPage() {
             <Button
               size="sm"
               variant="secondary"
-              disabled={agent.status === "paused" || runAgentNow.isPending}
+              disabled={agent.status === "paused" || runAgentNow.isPending || Boolean(toolWaiting)}
               onClick={() => void handleRunNow(agent)}
               aria-label={`Run ${agent.name} now`}
             >
@@ -150,6 +155,8 @@ export function AgentsPage() {
             </Button>
           </div>
         </div>
+
+        <ToolNotice adapter={agent.adapter} who={agent.name} className="mt-2" />
 
         {holds.length > 0 ? (
           <div

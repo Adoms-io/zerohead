@@ -316,6 +316,20 @@ impl Engine {
             if agent.usage_limited_until.is_some_and(|until| now < until) {
                 continue;
             }
+            // Nothing runs through a harness the owner has not connected. The wake-up stays and
+            // runs once they connect; no run is made, failed or retried in the meantime.
+            match self.harness_block(agent.adapter) {
+                Ok(None) => {}
+                Ok(Some(_)) => continue,
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        agent = %agent.id,
+                        "could not read which harnesses are connected; the run does not start"
+                    );
+                    continue;
+                }
+            }
             // The holds above were computed before any run of this pass was claimed. This check
             // sees them: a run claimed a moment ago still keeps its reservation.
             match self.start_check(db, &agent.id, now) {
@@ -572,12 +586,24 @@ impl Engine {
         let saved = &agent.adapter_config;
         let adapter = (config.adapters)(agent.adapter)
             .map_err(|error| agent_config::redact(&error.to_string(), saved))?;
+        let mut run_config = agent_config::config_for_run(saved);
+        // The connected program, unless the agent names its own.
+        if let Some(program) = self.connected_program(agent.adapter) {
+            if run_config.is_null() {
+                run_config = json!({});
+            }
+            if let Some(object) = run_config.as_object_mut() {
+                object
+                    .entry("command")
+                    .or_insert_with(|| serde_json::Value::String(program));
+            }
+        }
         let spec = RunSpec {
             run_id: run_id.to_string(),
             agent_id: agent.id.to_string(),
             task_id,
             adapter: agent.adapter,
-            config: agent_config::config_for_run(saved),
+            config: run_config,
             cwd,
             prompt,
             system_append: None,
@@ -847,7 +873,13 @@ mod tests {
     fn a_wakeup_for_an_agent_created_after_the_pass_listed_agents_waits_for_the_next_pass() {
         let dir = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(zerohead_store::Store::open(dir.path()).unwrap());
-        let engine = Engine::new(store.clone(), crate::EngineConfig::default());
+        let engine = Engine::new(
+            store.clone(),
+            crate::EngineConfig {
+                require_connected_harness: false,
+                ..crate::EngineConfig::default()
+            },
+        );
         let company = store.create_company("Acme").unwrap();
         let db = store.company(&company.id).unwrap();
         let new_agent = |name: &str| zerohead_store::NewAgent {
@@ -886,7 +918,13 @@ mod tests {
     fn mark_started_persists_started_at_before_pump_events_so_recovery_charges_an_estimate() {
         let dir = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(zerohead_store::Store::open(dir.path()).unwrap());
-        let engine = Engine::new(store.clone(), crate::EngineConfig::default());
+        let engine = Engine::new(
+            store.clone(),
+            crate::EngineConfig {
+                require_connected_harness: false,
+                ..crate::EngineConfig::default()
+            },
+        );
         let company = store.create_company("Acme").unwrap();
         let db = store.company(&company.id).unwrap();
         let agent = db

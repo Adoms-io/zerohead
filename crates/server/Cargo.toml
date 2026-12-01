@@ -19,6 +19,7 @@ zerohead-connectors.workspace = true
 zerohead-core.workspace = true
 zerohead-engine.workspace = true
 zerohead-memory.workspace = true
+zerohead-runner.workspace = true
 zerohead-store.workspace = true
 zerohead-link.workspace = true
 axum.workspace = true
@@ -35,6 +36,7 @@ sad-web-push = { version = "=0.11.1", default-features = false }
 p256 = { version = "0.14", features = ["ecdh"], default-features = false }
 ureq = { workspace = true, features = ["rustls"] }
 url.workspace = true
+zeroize = "1"
 
 [dev-dependencies]
 zerohead-link = { workspace = true, features = ["test-support"] }

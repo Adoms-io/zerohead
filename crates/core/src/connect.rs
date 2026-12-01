@@ -11,14 +11,18 @@ use crate::ids::DeviceId;
 /// an older computer apart. 1: `server` in `auth.login` and `connect.status`, the
 /// `device_refused` close reason, and batches for relay sessions. 2: the seen mark on runs
 /// (`seen_at`, `runs.mark_seen`, `run.updated`) and `runs.list {unseen_failed}`. 3: `costs.by_task`.
-pub const API_LEVEL: u32 = 3;
+/// 4: `harness.*`, the list of agent harnesses and their connection; an agent whose harness is
+/// not connected starts no run.
+/// 5: pairing a device by code from the app (`connect.account`, `connect.pair_start`,
+/// `connect.pair_cancel`, `connect.remove_device`, `pairing` in `connect.status`).
+pub const API_LEVEL: u32 = 5;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
 pub const MIN_APP_LEVEL: u32 = 1;
 
 /// What a client learns about the server it talks to, in `auth.login` and `connect.status`:
-/// `{"version": "0.1.0", "api_level": 3, "min_app_level": 1}`.
+/// `{"version": "0.1.0", "api_level": 5, "min_app_level": 1}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ServerInfo {
@@ -105,6 +109,35 @@ pub struct ConnectStatus {
     /// When the next connection attempt is due, while `offline`.
     pub retry_at: Option<i64>,
     pub devices: Vec<ConnectDevice>,
+    /// The pairing code on show, if the owner asked for one (level 5). Never the code itself:
+    /// that goes only to the connection that asked for it.
+    #[serde(default)]
+    pub pairing: Option<PairingState>,
+}
+
+/// Where a pairing code stands (PROTOCOL.md §10): shown and waiting, used by a device, or gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum PairingPhase {
+    /// Shown, not used yet.
+    Waiting,
+    /// A device used it. `device_name` and `connect_device_id` say which.
+    Paired,
+    /// Ten minutes passed without a device, or the service no longer knows the code.
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct PairingState {
+    pub phase: PairingPhase,
+    /// When the code stops working (Unix milliseconds).
+    pub expires_at: i64,
+    /// The name the device gave, once one has used the code.
+    pub device_name: Option<String>,
+    /// The device's ID at the Connect service, to find it in `devices`.
+    pub connect_device_id: Option<String>,
 }
 
 /// An event that concerns the whole install rather than one company. It reaches every
@@ -145,6 +178,7 @@ mod tests {
             detail: None,
             retry_at: None,
             devices: vec![],
+            pairing: None,
         };
         let frame = InstallEventFrame {
             seq: 3,

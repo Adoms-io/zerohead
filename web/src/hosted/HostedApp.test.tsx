@@ -42,6 +42,10 @@ const world = vi.hoisted(() => ({
   forgot: [] as Array<string | null>,
   signedOut: 0,
   failAccount: false,
+  /** What `GET /v1/pairing/session` says: a device paired with a code, or nothing. */
+  paired: null as unknown,
+  pairedForgot: 0,
+  pair: vi.fn(),
   connect: vi.fn(),
   listComputers: vi.fn(),
   register: vi.fn(),
@@ -56,6 +60,8 @@ vi.mock("./service", async (original) => ({
     const client = {
       publicKey: async () => new Uint8Array([1, 2, 3]),
       register: world.register,
+      pairedSession: async () => world.paired,
+      pair: world.pair,
       listComputers: world.listComputers,
       connect: world.connect,
       setPushSubscription: async () => undefined,
@@ -75,9 +81,11 @@ vi.mock("./service", async (original) => ({
   signIn: async () => {
     world.account = ACCOUNT;
   },
-  forgetDevice: async (id: string | null) => {
+  forgetDevice: async (id: string | null, paired = false) => {
     world.forgot.push(id);
+    if (paired) world.pairedForgot += 1;
     world.devices = [];
+    world.paired = null;
   },
   removePushSubscription: async (id: string) => {
     world.pushRemoved.push(id);
@@ -118,6 +126,9 @@ function mountApp() {
 
 beforeEach(() => {
   world.account = null;
+  world.paired = null;
+  world.pairedForgot = 0;
+  world.pair.mockReset();
   world.devices = [];
   world.forgot = [];
   world.signedOut = 0;
@@ -316,5 +327,105 @@ describe("the hosted app", () => {
     expect(world.clients.length).toBe(2);
     await user.click(screen.getByRole("button", { name: /Register this device/ }));
     expect(world.register).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a device paired with a code", () => {
+  const PAIRED_DEVICE = { id: "dev-p", user_id: "u1", name: "Chrome on Mac", public_key: "AQID", public_key_hash: "h", computer_id: "comp-1", created_at: 1, updated_at: 1 };
+  const PAIRED_COMPUTER = { id: "comp-1", name: "Studio Mac", public_key: "pk", last_seen_at: null, online: true };
+
+  it("asks for the code first, with sign-in below it", async () => {
+    mountApp();
+    expect(await screen.findByRole("heading", { name: "Enter your pairing code" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Pairing code")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Pair this device" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeInTheDocument();
+    expect(world.pair).not.toHaveBeenCalled();
+  });
+
+  it("takes the code, pairs with no account, and opens the computer without asking which", async () => {
+    world.pair.mockResolvedValue({ device: PAIRED_DEVICE, computer: PAIRED_COMPUTER });
+    world.connect.mockImplementation(async () => computerBehind(new FakeChannel()));
+    mountApp();
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Pairing code"), "abcde-fghjk");
+    const name = screen.getByLabelText("Name of this device");
+    await user.clear(name);
+    await user.type(name, "Chrome on Mac");
+    await user.click(screen.getByRole("button", { name: "Pair this device" }));
+    expect(world.pair).toHaveBeenCalledWith("abcde-fghjk", "Chrome on Mac");
+    await waitFor(() => expect(world.connect).toHaveBeenCalledWith({ computerId: "comp-1", deviceId: "dev-p" }));
+    // No account, no list of computers, no registering.
+    expect(world.listComputers).not.toHaveBeenCalled();
+    expect(world.register).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getAllByText("Acme Robotics").length).toBeGreaterThan(0), { timeout: 5_000 });
+  });
+
+  it("a browser paired earlier goes straight to its computer, and forgetting it removes it with its own credential", async () => {
+    world.paired = { device: PAIRED_DEVICE, computer: PAIRED_COMPUTER };
+    world.connect.mockRejectedValue(new DeviceClosed(4002, "computer_offline"));
+    mountApp();
+    expect(await screen.findByText("Your computer is offline")).toBeInTheDocument();
+    expect(world.connect).toHaveBeenCalledWith({ computerId: "comp-1", deviceId: "dev-p" });
+    expect(world.listComputers).not.toHaveBeenCalled();
+    // There is no account to sign out of and no other computer to choose.
+    expect(screen.queryByRole("button", { name: /Sign out/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Choose another computer/ })).toBeNull();
+  });
+
+  it("says in words when the code is wrong, and keeps what was typed", async () => {
+    world.pair.mockRejectedValue(new DeviceRequestError(400, "invalid_pairing_code", "That code is not valid."));
+    mountApp();
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Pairing code"), "ABCDE-FGHJK");
+    await user.click(screen.getByRole("button", { name: "Pair this device" }));
+    expect(await screen.findByText(/not right, or it ran out/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Pairing code")).toHaveValue("ABCDE-FGHJK");
+    world.pair.mockRejectedValue(new DeviceRequestError(429, "rate_limited", "Too many."));
+    await user.click(screen.getByRole("button", { name: "Pair this device" }));
+    expect(await screen.findByText(/Too many wrong codes/)).toBeInTheDocument();
+  });
+
+  it("fills in the code from the address fragment but never uses it by itself", async () => {
+    window.history.replaceState(null, "", "/#code=ABCDE-FGHJK");
+    mountApp();
+    expect(await screen.findByLabelText("Pairing code")).toHaveValue("ABCDE-FGHJK");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(world.pair).not.toHaveBeenCalled();
+  });
+
+  it("asks for a code when it is pressed with nothing typed", async () => {
+    mountApp();
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Pair this device" }));
+    expect(await screen.findByText("Type the code your computer shows.")).toBeInTheDocument();
+    expect(world.pair).not.toHaveBeenCalled();
+  });
+
+  it("takes the code out of the address as soon as the page loads, whatever screen it shows", async () => {
+    window.history.replaceState(null, "", "/#code=ABCDE-FGHJK");
+    mountApp();
+    expect(await screen.findByLabelText("Pairing code")).toHaveValue("ABCDE-FGHJK");
+    expect(window.location.hash).toBe("");
+    // Signed in, with a link that carries a code: the same.
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.connect.mockRejectedValue(new DeviceClosed(4002, "computer_offline"));
+    window.history.replaceState(null, "", "/#code=ABCDE-FGHJK");
+    mountApp();
+    await waitFor(() => expect(window.location.hash).toBe(""));
+  });
+
+  it("offers pairing when a link carries a code and an account is already signed in, and the account is one tap away", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.listComputers.mockResolvedValue([COMPUTER, { ...COMPUTER, id: "comp-2", name: "Linux box", online: false }]);
+    window.history.replaceState(null, "", "/#code=ABCDE-FGHJK");
+    mountApp();
+    const user = userEvent.setup();
+    expect(await screen.findByLabelText("Pairing code")).toHaveValue("ABCDE-FGHJK");
+    expect(world.pair).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /Use my account instead/ }));
+    expect(await screen.findByRole("heading", { name: "Your computers" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Pairing code")).toBeNull();
   });
 });

@@ -13,7 +13,7 @@ Agents work as employees in an org tree. Each one has a role, a manager and inst
 - **Company memory.** Markdown pages in a git repository for each company. Agents read and write them through tools. Every change is a commit you can undo, and the changes of an agent you trust less wait for your approval.
 - **Budgets and approvals.** Monthly dollar budgets and subscription usage windows hold agents when they are reached. Agents ask for approval before risky steps, you decide in the app, and the app can notify your phone.
 - **Connectors.** Agents can use the tools of outside MCP servers, such as GitHub, but only the ones you grant. A tool can need your approval for every call, and every call leaves a record.
-- **Remote access.** zerohead Connect lets you reach your computer from a phone through a relay that cannot read your traffic. It is built and tested on one machine, and not deployed anywhere yet.
+- **Remote access.** zerohead Connect lets you reach your computer from a phone through a relay that cannot read your traffic. A device can pair with a short code your computer shows, with no account on that device. It is built and tested on one machine, and not deployed anywhere yet.
 - **Your computer, your data.** One Rust server with a web app. Everything lives in SQLite files and git repositories in your data folder.
 
 ## Agents it can drive

@@ -38,7 +38,7 @@ Messages are bytes. What they mean is between the application and the computer.
 | `baseUrl` | The Connect service. |
 | `keyStore` | Where the device key pair lives: `IndexedDbKeyStore` in a browser, `MemoryKeyStore` in tests. |
 | `pins` | Where each computer's public key is remembered: `IndexedDbPinStore` in a browser. Default `MemoryPinStore`, which forgets when the page closes. |
-| `sessionToken` | The account session token, sent as `Authorization: Bearer`. Leave it out in a browser that holds the session cookie; requests then use `credentials: "include"`. |
+| `sessionToken` | The account session token, or a paired device's credential (`zhd_...`), sent as `Authorization: Bearer`. Leave it out in a browser that holds the session or device cookie; requests then use `credentials: "include"`. |
 | `fetch` | Replaces the global `fetch`. |
 | `webSocket` | `(url) => WebSocket`. Default `new WebSocket(url)`, which in a browser authenticates with the session cookie. A Node client passes one that adds the bearer header: `(url) => new WebSocket(url, { headers: { authorization: "Bearer " + token } })`. |
 | `connectTimeoutMs` | How long to wait for the relay socket to open. Default 15000. |
@@ -47,7 +47,10 @@ Messages are bytes. What they mean is between the application and the computer.
 |---|---|
 | `publicKey()` | The device's 65-byte public key. The key pair is created and saved on first use. |
 | `register(name)` | `POST /v1/devices`. Returns the device record; keep its `id`. |
-| `listComputers()` | `GET /v1/computers`, each with `online`. |
+| `pair(code, name)` | `POST /v1/pairing/redeem`: uses the pairing code a computer shows and makes this device a device of that computer, with no account. A browser is given a cookie; a client that is not a browser gets `credential` in the answer and passes it as `sessionToken` from then on. A wrong, used or expired code all reject with `DeviceRequestError` `invalid_pairing_code`; many wrong ones, `rate_limited`. |
+| `pairedSession()` | `GET /v1/pairing/session`: the paired device and its computer, or `null`. Always answers 200. |
+| `forgetPaired()` | `DELETE /v1/devices/me`: a paired device removes itself. |
+| `listComputers()` | `GET /v1/computers` (an account session), each with `online`. A paired device has no list: its one computer is in `pairedSession()`. |
 | `fetchAccessPass(computerId, deviceId)` | `POST /v1/computers/:id/access-pass`. A pass lasts 60 seconds and the computer accepts it once. |
 | `setPushSubscription(deviceId, endpoint)` | `PUT /v1/devices/:id/push-subscription`. Only the endpoint URL goes to the service; send the subscription's `p256dh` and `auth` to the computer over a channel. |
 | `connect({ computerId, deviceId, accessPass? })` | Opens a channel. Fetches a pass unless one is given. |
