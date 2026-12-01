@@ -36,6 +36,9 @@ export class RpcFailure {
   ) {}
 }
 
+/** A handler returns this to leave the request unanswered (a screen that is still loading). */
+export const NEVER_ANSWERED = Symbol("never answered");
+
 export type RpcHandlers = Record<string, (params: Record<string, unknown>) => unknown>;
 
 /** Empty answers for everything the shell and pages ask for, unless a test overrides them. */
@@ -50,6 +53,7 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "budgets.list": { budgets: [] },
   "budgets.incidents": { incidents: [] },
   "costs.summary": { rows: [] },
+  "costs.by_task": { rows: [] },
   "usage.windows": { windows: [] },
   "activity.list": { activity: [] },
   "connectors.presets": { presets: [] },
@@ -67,7 +71,7 @@ export async function renderInShell(options: {
   entry: string;
   routes: RouteObject[];
   handlers: RpcHandlers;
-  /** The computer's `api_level` in its answer to `auth.login` (default: this server's, 2). */
+  /** The computer's `api_level` in its answer to `auth.login` (default: this server's, 3). */
   serverApiLevel?: number;
 }) {
   window.localStorage.setItem("zerohead.device_token", "tok-1");
@@ -84,7 +88,7 @@ export async function renderInShell(options: {
         if (frame.method === "auth.login") {
           socket.replyOk(frame.id, {
             device: SAMPLE_DEVICE,
-            server: { version: "0.1.0", api_level: options.serverApiLevel ?? 2, min_app_level: 1 },
+            server: { version: "0.1.0", api_level: options.serverApiLevel ?? 3, min_app_level: 1 },
           });
           return;
         }
@@ -95,7 +99,8 @@ export async function renderInShell(options: {
         const handler = options.handlers[frame.method];
         try {
           if (handler) {
-            socket.replyOk(frame.id, handler(params));
+            const answer = handler(params);
+            if (answer !== NEVER_ANSWERED) socket.replyOk(frame.id, answer);
           } else if (frame.method in DEFAULT_RESULTS) {
             socket.replyOk(frame.id, DEFAULT_RESULTS[frame.method]);
           } else {

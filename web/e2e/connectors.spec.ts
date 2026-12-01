@@ -17,6 +17,7 @@ import {
   watchPage,
   type Viewport,
   openSection,
+  openNewTaskForm,
 } from "./helpers";
 
 // Connectors, against the real server, the fake agent and the connectors crate's stand-in MCP
@@ -115,8 +116,8 @@ async function createProjectAndAgent(page: Page, vp: Viewport, server: RunningSe
 
 async function createTaskForAda(page: Page, vp: Viewport, title: string) {
   await openSection(page, vp.isPhone, "Tasks");
-  await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "New task" }).click();
+  await expect(page.getByLabel("New task")).toBeVisible();
+  await openNewTaskForm(page);
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Title").fill(title);
   await dialog.getByLabel("Description").fill("Echo something through the connector.");

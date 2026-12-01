@@ -13,6 +13,7 @@ import {
   watchPage,
   type Viewport,
   openSection,
+  openNewTaskForm,
 } from "./helpers";
 
 // The settings of each kind of agent in a real browser, against the real server and the fake
@@ -231,7 +232,7 @@ for (const vp of VIEWPORTS) {
         ["Web — Remote agent", "Ask the web agent"],
       ] as const) {
         await openSection(page, vp.isPhone, "Tasks");
-        await page.getByRole("button", { name: "New task" }).click();
+        await openNewTaskForm(page);
         const taskDialog = page.getByRole("dialog");
         await taskDialog.getByLabel("Title").fill(title);
         await taskDialog.getByLabel("Assignee", { exact: true }).selectOption({ label: agent });

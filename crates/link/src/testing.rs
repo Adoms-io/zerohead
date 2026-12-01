@@ -443,6 +443,19 @@ impl FakeService {
         most
     }
 
+    /// The messages the computer wrote in the last `window`, and how long ago the oldest of them
+    /// was written (`None` when there are none). Times are those of the relay reading them.
+    pub fn computer_frames_within(&self, window: Duration) -> (usize, Option<Duration>) {
+        let frames = self.inner.computer_frames.lock().unwrap();
+        let now = std::time::Instant::now();
+        let recent: Vec<Duration> = frames
+            .iter()
+            .map(|at| now.duration_since(*at))
+            .filter(|age| *age < window)
+            .collect();
+        (recent.len(), recent.iter().max().copied())
+    }
+
     /// Makes the relay read the computer's socket slowly, so the computer's writes back up.
     pub fn set_read_delay(&self, delay: Duration) {
         self.inner

@@ -1,0 +1,28 @@
+[
+  {
+    "type": "session",
+    "id": "ebfa163b-7a3d-4cc4-a767-ed15ab0febda"
+  },
+  {
+    "type": "text",
+    "text": "ok"
+  },
+  {
+    "type": "usage_window",
+    "label": "five_hour",
+    "used_pct": 19.0,
+    "resets_at": 1795892400000
+  },
+  {
+    "type": "usage_window",
+    "label": "seven_day",
+    "used_pct": 2.0,
+    "resets_at": 1796490000000
+  },
+  {
+    "type": "usage",
+    "input_tokens": 2,
+    "output_tokens": 4,
+    "cost_e7": 299439
+  }
+]

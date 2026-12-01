@@ -242,18 +242,22 @@ async fn the_owner_api_reports_costs_budgets_and_usage() {
     }])));
     let ada = rig.agent("Ada").await;
     let bea = rig.agent("Bea").await;
-    rig.client
+    let priced_task = rig
+        .client
         .ok(
             "tasks.create",
             json!({"company_id": rig.company_id, "title": "Priced", "assignee_agent_id": ada}),
         )
-        .await;
-    rig.client
+        .await["task"]["id"]
+        .clone();
+    let unpriced_task = rig
+        .client
         .ok(
             "tasks.create",
             json!({"company_id": rig.company_id, "title": "Unpriced", "assignee_agent_id": bea}),
         )
-        .await;
+        .await["task"]["id"]
+        .clone();
     let company_id = rig.company_id.clone();
     wait_for("both runs priced", async || {
         let runs = rig
@@ -284,6 +288,27 @@ async fn the_owner_api_reports_costs_budgets_and_usage() {
     assert_eq!(unpriced["cost_e7"], 0);
     assert_eq!(unpriced["unpriced_input_tokens"], 80);
     assert_eq!(unpriced["unpriced_output_tokens"], 20);
+
+    // `costs.by_task`: the priced task has its price; the unpriced one has none (never $0) and
+    // says so.
+    let by_task = rig
+        .client
+        .ok("costs.by_task", json!({"company_id": rig.company_id}))
+        .await;
+    let rows = by_task["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let priced = rows
+        .iter()
+        .find(|row| row["task_id"] == priced_task)
+        .unwrap();
+    assert_eq!(priced["cost_e7"], 10_000_000);
+    assert_eq!(priced["unpriced"], false);
+    let unpriced = rows
+        .iter()
+        .find(|row| row["task_id"] == unpriced_task)
+        .unwrap();
+    assert!(unpriced["cost_e7"].is_null(), "{unpriced}");
+    assert_eq!(unpriced["unpriced"], true);
 
     assert_eq!(
         rig.client

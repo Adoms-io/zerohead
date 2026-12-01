@@ -292,3 +292,62 @@ export async function pushSubscribeCalls(page: Page): Promise<{ stubbed: boolean
     return { stubbed: w.__pushStubbed, calls: w.__pushSubscribeCalls };
   });
 }
+
+/**
+ * Calls one method of the server's protocol from inside the page, with the device token the page
+ * is paired with, to set a test up (companies, agents and tasks that the screens would take many
+ * clicks to make). It opens a socket of its own and closes it again.
+ */
+export async function rpc<T = Record<string, unknown>>(
+  page: Page,
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<T> {
+  return page.evaluate(
+    async ({ method: name, params: args }) => {
+      const token = window.localStorage.getItem("zerohead.device_token");
+      const socket = new WebSocket(
+        `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}/ws`,
+      );
+      await new Promise<void>((resolve, reject) => {
+        socket.onopen = () => resolve();
+        socket.onerror = () => reject(new Error("the socket did not open"));
+      });
+      const call = (id: string, callMethod: string, callParams: unknown) =>
+        new Promise<unknown>((resolve, reject) => {
+          const onMessage = (event: MessageEvent) => {
+            const frame = JSON.parse(String(event.data)) as {
+              id?: string;
+              ok?: boolean;
+              result?: unknown;
+              error?: { code: string; message: string };
+            };
+            if (frame.id !== id) return;
+            socket.removeEventListener("message", onMessage);
+            if (frame.ok) resolve(frame.result);
+            else reject(new Error(`${callMethod}: ${frame.error?.code} ${frame.error?.message}`));
+          };
+          socket.addEventListener("message", onMessage);
+          socket.send(JSON.stringify({ id, method: callMethod, params: callParams }));
+        });
+      try {
+        await call("login", "auth.login", { token });
+        return await call("call", name, args);
+      } finally {
+        socket.close();
+      }
+    },
+    { method, params },
+  ) as Promise<T>;
+}
+
+/**
+ * Opens the new-task form on the Tasks screen, as the owner does: Enter in the box at the bottom
+ * (a title typed there is carried into the form; empty, the form opens empty).
+ */
+export async function openNewTaskForm(page: Page, title = ""): Promise<void> {
+  const box = page.getByLabel("New task");
+  await box.fill(title);
+  await box.press("Enter");
+  await expect(page.getByRole("dialog", { name: "New task" })).toBeVisible();
+}

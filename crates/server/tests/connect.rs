@@ -945,26 +945,81 @@ async fn losing_and_regaining_the_relay_does_not_start_stop_or_repeat_a_run() {
     drop(service);
 }
 
-/// Spends the link's outbound budget while `remote` is watching: a steady stream of events to
-/// it and to eight sessions of another device. One session sends at most 20 frames a second (its
-/// writer gathers for 50 ms), so it takes several to spend the shared 500. Returns once the
-/// budget is spent and nothing more reaches `remote`, with its later events held back.
+/// The link's outbound window and data limit (`OUTBOUND_WINDOW` and `OUTBOUND_LIMIT` in
+/// `crates/link/src/relay.rs`, not public).
+const OUTBOUND_WINDOW: Duration = Duration::from_secs(16);
+const OUTBOUND_LIMIT: usize = 500;
+/// What the cut-off and its checks may take on a slow machine, on top of the test's own bound.
+const CUTOFF_SLACK: Duration = Duration::from_secs(2);
+const SPEND_ATTEMPTS: usize = 3;
+
+/// Spends the link's outbound budget while `remote` is watching, so that `remote`'s later events
+/// are held back, and returns when the cut-off the caller makes next can be judged fairly.
+///
+/// A held-back event goes out, legitimately, as soon as the oldest frame of the window is 16
+/// seconds old. A test that cuts `remote` off must therefore finish the cut-off, and the `bound`
+/// in which it expects the close, well before that. When the spend ends too late for that (a slow
+/// machine: the age of the oldest frame is read from what the stand-in service received), the
+/// window is let empty and the budget is spent again, up to [`SPEND_ATTEMPTS`] times, then the
+/// test fails saying so. The caller's assertion stays exactly as strict.
 async fn spend_the_budget(
     service: &FakeService,
     server: &TestServer,
     client: &mut common::Client,
     remote: &mut Remote,
+    bound: Duration,
+) {
+    let company: zerohead_core::Company = serde_json::from_value(
+        client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone(),
+    )
+    .unwrap();
+    let room = OUTBOUND_WINDOW.saturating_sub(bound + CUTOFF_SLACK);
+    let mut tried = Vec::new();
+    for _ in 0..SPEND_ATTEMPTS {
+        spend_once(service, server, remote, &company).await;
+        let (in_window, oldest) = service.computer_frames_within(OUTBOUND_WINDOW);
+        let oldest = oldest.unwrap_or_default();
+        if in_window >= OUTBOUND_LIMIT - 10 && oldest < room {
+            return;
+        }
+        tried.push(format!(
+            "{in_window} frames in the window, the oldest {oldest:?} old"
+        ));
+        eprintln!(
+            "the budget was spent too slowly ({}); trying again",
+            tried.last().unwrap()
+        );
+        // Every frame written so far, and the held-back events that go out as the window
+        // empties (the last of them at most one window after the last frame), must be gone.
+        tokio::time::sleep(OUTBOUND_WINDOW * 2 + Duration::from_secs(1)).await;
+        while remote
+            .channel
+            .recv(Duration::from_millis(400))
+            .await
+            .is_ok()
+        {}
+    }
+    panic!(
+        "the machine is too slow for this test: the outbound budget was not spent within {room:?} \
+         in {SPEND_ATTEMPTS} attempts ({tried:?})"
+    );
+}
+
+/// One go at spending the budget: a steady stream of events to `remote` and to eight sessions of
+/// another device. One session sends at most 20 frames a second (its writer gathers for 50 ms), so
+/// it takes several to spend the shared 500. Stops once the window holds about 500 frames and
+/// `remote` has events waiting that are not sent, and nothing more reaches `remote`.
+async fn spend_once(
+    service: &FakeService,
+    server: &TestServer,
+    remote: &mut Remote,
+    company: &zerohead_core::Company,
 ) {
     let filler = service.add_device("filler");
     let mut fillers = Vec::new();
     for _ in 0..8 {
         fillers.push(open_remote(service, &filler).await);
     }
-    let company: zerohead_core::Company = serde_json::from_value(
-        client.ok("companies.create", json!({"name": "Acme"})).await["company"].clone(),
-    )
-    .unwrap();
-    let before = service.computer_frame_count();
     let mut spent_at = None;
     for n in 0..2_000 {
         let mut renamed = company.clone();
@@ -974,7 +1029,9 @@ async fn spend_the_budget(
             zerohead_core::Event::CompanyUpdated { company: renamed },
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
-        if spent_at.is_none() && service.computer_frame_count() - before >= 480 {
+        if spent_at.is_none()
+            && service.computer_frames_within(OUTBOUND_WINDOW).0 >= OUTBOUND_LIMIT - 10
+        {
             spent_at = Some(n);
         }
         // A little more after that, so `remote` has events waiting that are not sent.
@@ -989,11 +1046,6 @@ async fn spend_the_budget(
         .await
         .is_ok()
     {}
-    let written = service.computer_frame_count() - before;
-    assert!(
-        written >= 450,
-        "the budget is spent: {written} frames written"
-    );
     // The fillers have done their part; their places are given back.
     for filler in fillers {
         filler.channel.close();
@@ -1036,27 +1088,22 @@ async fn closes_at_once_with(
 
 #[tokio::test]
 async fn a_refusal_closes_the_session_at_once_even_when_the_outbound_budget_is_spent() {
+    let bound = Duration::from_millis(900);
     let (service, server, mut client) = linked_server().await;
     let phone = service.add_device("phone");
     let mut remote = open_remote(&service, &phone).await;
-    spend_the_budget(&service, &server, &mut client, &mut remote).await;
+    spend_the_budget(&service, &server, &mut client, &mut remote, bound).await;
     let started = std::time::Instant::now();
     client
         .ok("connect.refuse", json!({"connect_device_id": phone.id}))
         .await;
-    closes_at_once_with(
-        &mut remote,
-        4401,
-        Some("device_refused"),
-        Duration::from_millis(900),
-        started,
-    )
-    .await;
+    closes_at_once_with(&mut remote, 4401, Some("device_refused"), bound, started).await;
     server.stop().await;
 }
 
 #[tokio::test]
 async fn revoking_a_connect_device_closes_it_at_once_under_load() {
+    let bound = Duration::from_millis(900);
     let (service, server, mut client) = linked_server().await;
     let phone = service.add_device("phone");
     let mut remote = open_remote(&service, &phone).await;
@@ -1067,19 +1114,12 @@ async fn revoking_a_connect_device_closes_it_at_once_under_load() {
         .find(|d| d["connect_device_id"] == phone.id.as_str())
         .cloned()
         .unwrap();
-    spend_the_budget(&service, &server, &mut client, &mut remote).await;
+    spend_the_budget(&service, &server, &mut client, &mut remote, bound).await;
     let started = std::time::Instant::now();
     client
         .ok("devices.revoke", json!({"device_id": entry["id"]}))
         .await;
-    closes_at_once_with(
-        &mut remote,
-        4401,
-        Some("device_refused"),
-        Duration::from_millis(900),
-        started,
-    )
-    .await;
+    closes_at_once_with(&mut remote, 4401, Some("device_refused"), bound, started).await;
     server.stop().await;
 }
 
@@ -1091,7 +1131,7 @@ async fn a_cli_refusal_or_unlinking_closes_the_session_at_once_once_the_server_s
     let (service, server, mut client) = linked_server().await;
     let phone = service.add_device("phone");
     let mut remote = open_remote(&service, &phone).await;
-    spend_the_budget(&service, &server, &mut client, &mut remote).await;
+    spend_the_budget(&service, &server, &mut client, &mut remote, bound).await;
     let started = std::time::Instant::now();
     server
         .server
@@ -1105,8 +1145,8 @@ async fn a_cli_refusal_or_unlinking_closes_the_session_at_once_once_the_server_s
         .await;
     let mut again = open_remote(&service, &phone).await;
     // Let the link's 16-second window pass so this spends a fresh budget.
-    tokio::time::sleep(Duration::from_secs(16)).await;
-    spend_the_budget(&service, &server, &mut client, &mut again).await;
+    tokio::time::sleep(OUTBOUND_WINDOW).await;
+    spend_the_budget(&service, &server, &mut client, &mut again, bound).await;
     let started = std::time::Instant::now();
     connect_link::remove(&home(&server)).unwrap();
     closes_at_once(&mut again, 4002, bound, started).await;
@@ -1510,7 +1550,7 @@ async fn the_status_lists_the_current_links_devices_and_every_refused_one() {
     assert_eq!(listed, expected, "{status}");
     // The answer also says which server this is.
     let answer = client.ok("connect.status", json!({})).await;
-    assert_eq!(answer["server"]["api_level"], 2);
+    assert_eq!(answer["server"]["api_level"], 3);
     assert_eq!(answer["server"]["min_app_level"], 1);
     assert_eq!(answer["server"]["version"], env!("CARGO_PKG_VERSION"));
     server.stop().await;
@@ -1524,7 +1564,7 @@ async fn auth_login_reports_the_server_version_and_levels() {
     let login = client.ok("auth.login", json!({"token": token})).await;
     assert_eq!(
         login["server"],
-        json!({"version": env!("CARGO_PKG_VERSION"), "api_level": 2, "min_app_level": 1})
+        json!({"version": env!("CARGO_PKG_VERSION"), "api_level": 3, "min_app_level": 1})
     );
     // `connect.changed` does not carry it.
     server.server.flood_connect_status_for_tests(1);

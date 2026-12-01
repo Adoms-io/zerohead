@@ -70,6 +70,7 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "memory.change_diff",
   "memory.proposals",
   "costs.summary",
+  "costs.by_task",
   "budgets.list",
   "budgets.incidents",
   "usage.windows",

@@ -1,6 +1,7 @@
 import {
   useInfiniteQuery,
   useMutation,
+  useQueries,
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
@@ -8,7 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { mergeRunLogEntries, queryKeys } from "./events";
 import { fetchHealth } from "./http";
 import { useApi } from "./provider";
-import { hasSeenMark } from "./serverInfo";
+import { hasSeenMark, hasTaskCosts } from "./serverInfo";
 import { isApiError } from "./types";
 import type {
   Agent,
@@ -46,6 +47,7 @@ import type {
   CostGroup,
   CostSummaryRow,
   DeviceId,
+  TaskCostRow,
   MemoryApproveParams,
   MemoryChangeDiffResult,
   MemoryChangesResult,
@@ -451,6 +453,45 @@ function isContiguousLog(entries: RunLogEntry[]): boolean {
   return true;
 }
 
+/** Reads a run's log, adding to what is cached, and keeps the live events that arrive meanwhile. */
+async function fetchRunLog(
+  client: ReturnType<typeof useApi>["client"],
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: CompanyId,
+  runId: RunId,
+): Promise<RunLogEntry[]> {
+  const key = queryKeys.runLog(companyId, runId);
+  const before = queryClient.getQueryData<RunLogEntry[]>(key);
+  const afterSeq =
+    before && before.length > 0 && isContiguousLog(before)
+      ? before[before.length - 1]!.seq
+      : undefined;
+
+  // Buffer any live run.event frames that arrive while runs.log is in flight
+  const buffered: RunLogEntry[] = [];
+  const offEvent = client.onEvent((frame) => {
+    if (
+      frame.event === "run.event" &&
+      frame.company_id === companyId &&
+      frame.data.run_id === runId
+    ) {
+      buffered.push(frame.data.entry);
+    }
+  });
+
+  try {
+    const result = await client.rpc("runs.log", {
+      company_id: companyId,
+      run_id: runId,
+      ...(afterSeq !== undefined ? { after_seq: afterSeq } : {}),
+    });
+    const current = queryClient.getQueryData<RunLogEntry[]>(key);
+    return mergeRunLogEntries(current ?? before, [...result.entries, ...buffered]);
+  } finally {
+    offEvent();
+  }
+}
+
 export function useRunLog(companyId: CompanyId | null, runId: RunId | null) {
   const { client } = useApi();
   const queryClient = useQueryClient();
@@ -458,42 +499,25 @@ export function useRunLog(companyId: CompanyId | null, runId: RunId | null) {
   return useQuery<RunLogEntry[]>({
     queryKey:
       companyId && runId ? queryKeys.runLog(companyId, runId) : ["run-log", "none"],
-    queryFn: async () => {
-      const key = queryKeys.runLog(companyId!, runId!);
-      const before = queryClient.getQueryData<RunLogEntry[]>(key);
-      const afterSeq =
-        before && before.length > 0 && isContiguousLog(before)
-          ? before[before.length - 1]!.seq
-          : undefined;
-
-      // Buffer any live run.event frames that arrive while runs.log is in flight
-      const buffered: RunLogEntry[] = [];
-      const offEvent = client.onEvent((frame) => {
-        if (
-          frame.event === "run.event" &&
-          frame.company_id === companyId &&
-          frame.data.run_id === runId
-        ) {
-          buffered.push(frame.data.entry);
-        }
-      });
-
-      try {
-        const result = await client.rpc("runs.log", {
-          company_id: companyId!,
-          run_id: runId!,
-          ...(afterSeq !== undefined ? { after_seq: afterSeq } : {}),
-        });
-        const current = queryClient.getQueryData<RunLogEntry[]>(key);
-        return mergeRunLogEntries(current ?? before, [
-          ...result.entries,
-          ...buffered,
-        ]);
-      } finally {
-        offEvent();
-      }
-    },
+    queryFn: () => fetchRunLog(client, queryClient, companyId!, runId!),
     enabled: connected && Boolean(companyId) && Boolean(runId),
+  });
+}
+
+/**
+ * The logs of several runs (a task's page says what happened across all its runs). Each is the
+ * same query as `useRunLog`, so a log already loaded or kept live by events is reused.
+ */
+export function useRunLogs(companyId: CompanyId | null, runIds: readonly RunId[]) {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  const connected = useIsConnected();
+  return useQueries({
+    queries: runIds.map((runId) => ({
+      queryKey: companyId ? queryKeys.runLog(companyId, runId) : ["run-log", "none"],
+      queryFn: () => fetchRunLog(client, queryClient, companyId!, runId),
+      enabled: connected && Boolean(companyId),
+    })),
   });
 }
 
@@ -1071,6 +1095,22 @@ export function useCostsSummary(
         })
       ).rows,
     enabled: connected && Boolean(companyId),
+  });
+}
+
+/**
+ * What each task has cost, in one call (`costs.by_task`). Asked only of a computer that has it
+ * (TASK_COSTS_API_LEVEL); an older one gives no rows, so the list leaves the cost out.
+ */
+export function useTaskCosts(companyId: CompanyId | null) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  const available = hasTaskCosts(connection.server);
+  return useQuery<TaskCostRow[]>({
+    queryKey: companyId ? queryKeys.taskCosts(companyId) : ["task-costs", "none"],
+    queryFn: async () =>
+      (await client.rpc("costs.by_task", { company_id: companyId! })).rows,
+    enabled: connected && available && Boolean(companyId),
   });
 }
 

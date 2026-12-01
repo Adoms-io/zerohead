@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::RunEvent;
 use crate::process::StreamParser;
-use crate::summary::one_line;
+use crate::summary::{one_line, tool_input};
 
 /// Turns output lines into events and remembers how the run ended.
 #[derive(Debug, Default)]
@@ -67,10 +67,8 @@ impl Parser {
                     if let Some(id) = block["id"].as_str() {
                         self.tools.insert(id.to_owned(), name.clone());
                     }
-                    events.push(RunEvent::ToolCall {
-                        name,
-                        summary: one_line(&block["input"].to_string()),
-                    });
+                    let summary = tool_input(&name, &block["input"]);
+                    events.push(RunEvent::ToolCall { name, summary });
                 }
                 _ => {}
             }
@@ -345,7 +343,7 @@ mod tests {
                 },
                 RunEvent::ToolCall {
                     name: "Bash".into(),
-                    summary: r#"{"command":"echo hi","description":"Print hi"}"#.into(),
+                    summary: "echo hi".into(),
                 },
                 RunEvent::UsageWindow {
                     label: "five_hour".into(),
@@ -631,5 +629,49 @@ mod tests {
         };
         assert_eq!(summary.chars().count(), summary::LIMIT + 1);
         assert!(summary.ends_with('…'));
+    }
+
+    #[test]
+    fn a_tool_call_says_the_file_the_command_or_the_pattern() {
+        let mut parser = Parser::default();
+        let call = |name: &str, input: &str| {
+            format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"x","name":"{name}","input":{input}}}]}}}}"#
+            )
+        };
+        let summaries: Vec<String> = [
+            call("Read", r#"{"file_path":"src/auth/session.rs","limit":50}"#),
+            call(
+                "Edit",
+                r#"{"file_path":"src/auth/redirect.rs","old_string":"a","new_string":"b"}"#,
+            ),
+            call("Grep", r#"{"pattern":"session","path":"src"}"#),
+            call(
+                "mcp__zerohead__memory_read",
+                r#"{"path":"knowledge/login-flow.md"}"#,
+            ),
+        ]
+        .iter()
+        .flat_map(|line| parser.line(line))
+        .map(|event| match event {
+            RunEvent::ToolCall { summary, .. } => summary,
+            other => panic!("unexpected {other:?}"),
+        })
+        .collect();
+        assert_eq!(
+            summaries,
+            [
+                "src/auth/session.rs",
+                "src/auth/redirect.rs",
+                "session",
+                "knowledge/login-flow.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_web_app_reads_what_this_parser_says_of_the_fixtures() {
+        summary::check_events_json("claude-tool", &parse_fixture("tool.jsonl"));
+        summary::check_events_json("claude-text", &parse_fixture("text.jsonl"));
     }
 }

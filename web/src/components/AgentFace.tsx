@@ -10,9 +10,18 @@ export function agentInitial(name: string): string {
  * ring while it waits on the owner or is held by a budget. The state is always said in words
  * next to it, so the face itself is hidden from screen readers.
  */
-export function AgentFace({ name, ring = null }: { name: string; ring?: FaceRing }) {
+export function AgentFace({
+  name,
+  ring = null,
+  small = false,
+}: {
+  name: string;
+  ring?: FaceRing;
+  /** 22 px, for a line of text (the task's header). */
+  small?: boolean;
+}) {
   return (
-    <span className="face" data-ring={ring ?? undefined} aria-hidden="true">
+    <span className={small ? "face face-sm" : "face"} data-ring={ring ?? undefined} aria-hidden="true">
       {agentInitial(name)}
     </span>
   );

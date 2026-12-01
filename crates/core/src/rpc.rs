@@ -124,7 +124,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 70] = [
+pub const METHODS: [&str; 71] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -166,6 +166,7 @@ pub const METHODS: [&str; 70] = [
     "memory.approve",
     "memory.reject",
     "costs.summary",
+    "costs.by_task",
     "budgets.list",
     "budgets.set",
     "budgets.delete",
@@ -942,6 +943,8 @@ pub struct Methods {
     pub memory_reject: MethodDef<MemoryRejectParams, Empty>,
     #[ts(rename = "costs.summary")]
     pub costs_summary: MethodDef<CostsSummaryParams, CostsSummaryResult>,
+    #[ts(rename = "costs.by_task")]
+    pub costs_by_task: MethodDef<CostsByTaskParams, CostsByTaskResult>,
     #[ts(rename = "budgets.list")]
     pub budgets_list: MethodDef<BudgetsListParams, BudgetsListResult>,
     #[ts(rename = "budgets.set")]

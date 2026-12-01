@@ -18,6 +18,7 @@ import {
   watchPage,
   type Viewport,
   openSection,
+  openNewTaskForm,
 } from "./helpers";
 
 // Screens added with budgets, approvals, usage windows and notifications, against the real
@@ -66,8 +67,8 @@ async function createProjectAndAgent(page: Page, vp: Viewport, server: RunningSe
 
 async function createTaskForAda(page: Page, vp: Viewport, title: string) {
   await openSection(page, vp.isPhone, "Tasks");
-  await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "New task" }).click();
+  await expect(page.getByLabel("New task")).toBeVisible();
+  await openNewTaskForm(page);
   const dialog = page.getByRole("dialog");
   await dialog.getByLabel("Title").fill(title);
   await dialog.getByLabel("Description").fill("Governance end-to-end check.");

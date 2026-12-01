@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it } from "vitest";
@@ -244,11 +244,16 @@ describe("TaskDetailPage", () => {
     });
 
     // Post a comment through the real useAddTaskComment hook (I7)
-    const commentBox = screen.getByLabelText("Add a comment");
+    const commentBox = screen.getByLabelText("Write to Ada about this task");
     await user.type(commentBox, "Please verify edge cases.");
-    await user.click(screen.getByRole("button", { name: "Comment" }));
+    await user.click(screen.getByRole("button", { name: "Send to Ada" }));
     await waitFor(() => {
-      expect(screen.getByText("Please verify edge cases.")).toBeInTheDocument();
+      // It is said in "What happened" (and listed under Details).
+      expect(
+        within(screen.getByRole("region", { name: "What happened" })).getByText(
+          "Please verify edge cases.",
+        ),
+      ).toBeInTheDocument();
     });
 
     // Clear assignee and project -> must send explicit null (I7)

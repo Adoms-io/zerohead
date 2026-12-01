@@ -1,0 +1,40 @@
+[
+  {
+    "type": "session",
+    "id": "c6b62c6f-7ead-4fd6-9922-e952131177ff"
+  },
+  {
+    "type": "text",
+    "text": "I'll read the README.md file"
+  },
+  {
+    "type": "tool_call",
+    "name": "read",
+    "summary": "README.md"
+  },
+  {
+    "type": "tool_result",
+    "name": "read",
+    "ok": true,
+    "summary": "# Project This is a sample project..."
+  },
+  {
+    "type": "text",
+    "text": "Based on the README, I'll create a summary"
+  },
+  {
+    "type": "tool_call",
+    "name": "write",
+    "summary": "summary.txt"
+  },
+  {
+    "type": "tool_result",
+    "name": "write",
+    "ok": true,
+    "summary": "{\"fileSize\":942,\"linesCreated\":19,\"path\":\"/Users/user/project/summary.txt\"}"
+  },
+  {
+    "type": "text",
+    "text": "Done! I've created the summary in summary.txt"
+  }
+]
