@@ -28,8 +28,30 @@ export interface DeviceRecord {
   name: string;
   public_key: string;
   public_key_hash: string;
+  /** The one computer a device paired with a code belongs to; `null` for an account device. */
+  computer_id?: string | null;
   created_at: number;
   updated_at: number;
+}
+
+/** The computer a device paired with a code belongs to (`GET /v1/pairing/session`). */
+export interface PairedComputerRecord {
+  id: string;
+  name: string;
+  public_key: string;
+  last_seen_at: number | null;
+  online: boolean;
+}
+
+/** A device paired to one computer with a code, and the computer. */
+export interface PairedSession {
+  device: DeviceRecord;
+  computer: PairedComputerRecord;
+  /**
+   * The device credential. Only a client that is not a browser is given it (keep it, and pass it
+   * as `sessionToken`); a browser holds it in a cookie its scripts cannot read.
+   */
+  credential?: string;
 }
 
 export interface ComputerRecord {
@@ -235,6 +257,31 @@ export class DeviceClient {
       public_key: base64UrlEncode(await this.publicKey()),
     });
     return body.device;
+  }
+
+  /**
+   * `POST /v1/pairing/redeem`: uses a pairing code the computer shows, and makes this device a
+   * device of that computer, with no account. Registers the key this client holds. Rejects with
+   * `DeviceRequestError` `invalid_pairing_code` for a code that is wrong, used or expired (the
+   * service does not say which), and `rate_limited` after too many wrong ones.
+   */
+  async pair(code: string, name: string): Promise<PairedSession> {
+    return this.request<PairedSession>("POST", "/v1/pairing/redeem", {
+      code,
+      name,
+      public_key: base64UrlEncode(await this.publicKey()),
+    });
+  }
+
+  /** `GET /v1/pairing/session`: the computer this device was paired with, or `null`. */
+  async pairedSession(): Promise<PairedSession | null> {
+    const body = await this.request<{ paired: PairedSession | null }>("GET", "/v1/pairing/session");
+    return body.paired ?? null;
+  }
+
+  /** `DELETE /v1/devices/me`: a paired device removes itself at the service. */
+  async forgetPaired(): Promise<void> {
+    await this.request("DELETE", "/v1/devices/me");
   }
 
   /** `GET /v1/computers`. */

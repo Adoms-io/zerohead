@@ -11,6 +11,7 @@
 
 pub mod stored;
 
+pub(crate) mod pairing;
 pub(crate) mod remote;
 
 use std::collections::{HashMap, HashSet};
@@ -72,11 +73,17 @@ struct Inner {
     active: Option<Arc<Active>>,
     sessions: HashMap<u64, Live>,
     next_session: u64,
+    /// The pairing code on show (never the code itself), and its watcher.
+    pairing: Option<pairing::Pairing>,
 }
 
 /// The install's Connect state, shared by the supervisor, the sessions and the methods.
 pub(crate) struct Connect {
     home: PathBuf,
+    /// The service the app offers to link to (`Config::connect_url`).
+    default_url: String,
+    /// Held while the app links this computer (`connect.account`).
+    linking: tokio::sync::Mutex<()>,
     store: Arc<Store>,
     events: broadcast::Sender<ConnectStatus>,
     /// Refused Connect device IDs, read by the link as sockets open. The database is the truth;
@@ -90,9 +97,11 @@ pub(crate) struct Connect {
 }
 
 impl Connect {
-    pub(crate) fn new(home: PathBuf, store: Arc<Store>) -> Self {
+    pub(crate) fn new(home: PathBuf, store: Arc<Store>, default_url: String) -> Self {
         Self {
             home,
+            default_url,
+            linking: tokio::sync::Mutex::new(()),
             store,
             events: broadcast::channel(64).0,
             refused: Arc::new(Mutex::new(HashSet::new())),
@@ -106,6 +115,7 @@ impl Connect {
                 active: None,
                 sessions: HashMap::new(),
                 next_session: 1,
+                pairing: None,
             }),
             dirty: Notify::new(),
             refusal_reads: AtomicUsize::new(0),
@@ -172,6 +182,7 @@ impl Connect {
             detail: inner.detail.clone(),
             retry_at: inner.retry_at,
             devices,
+            pairing: inner.pairing.as_ref().map(|p| p.state.clone()),
         })
     }
 
@@ -350,6 +361,8 @@ pub(crate) async fn supervise(state: AppState) {
                 inner.service_url = None;
                 inner.computer_id = None;
                 inner.account = None;
+                // A code belongs to the link it was asked for.
+                inner.pairing = None;
             }
             // The device list holds Connect entries of one computer only: the server removes
             // them when the link goes or names another computer (also one changed while the
@@ -671,6 +684,7 @@ pub(crate) fn status(state: &AppState) -> Outcome<ConnectStatusResult> {
     Ok(ConnectStatusResult {
         status: state.connect.status()?,
         server: Some(crate::server_info()),
+        default_service_url: Some(state.connect.offered_service()),
     })
 }
 

@@ -28,6 +28,8 @@ export type PushUrgency = "very-low" | "low" | "normal" | "high";
 export interface SendPushInput {
   env: Env;
   userId: string;
+  /** The computer that sends. */
+  computerId?: string;
   deviceId: unknown;
   ciphertext: unknown;
   ttl: unknown;
@@ -97,6 +99,7 @@ export async function sendPushNotification(
     input.env.DB,
     input.userId,
     input.deviceId,
+    input.computerId,
   );
   if (!sub) {
     throw new ConnectError(

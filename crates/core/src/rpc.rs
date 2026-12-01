@@ -125,7 +125,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 77] = [
+pub const METHODS: [&str; 81] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -197,6 +197,10 @@ pub const METHODS: [&str; 77] = [
     "connect.status",
     "connect.refuse",
     "connect.allow",
+    "connect.account",
+    "connect.pair_start",
+    "connect.pair_cancel",
+    "connect.remove_device",
     "harness.list",
     "harness.check",
     "harness.connect",
@@ -845,6 +849,10 @@ pub struct ConnectStatusResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub server: Option<crate::connect::ServerInfo>,
+    /// The Connect service this computer offers to link to when it is not linked yet (level 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub default_service_url: Option<String>,
 }
 
 /// `connect.refuse` and `connect.allow`: one device, by its ID at the Connect service.
@@ -926,6 +934,47 @@ pub struct HarnessConnectParams {
     pub harness: AdapterKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+}
+
+/// `connect.account`: signs in to the Connect service for the owner and links this computer to
+/// that account, as `zerohead connect` does (level 5). The service is the one this computer is
+/// set to offer (`default_service_url`), never one the request names.
+///
+/// The server reads `password` apart from the rest (it takes it out before the other fields are
+/// parsed, so no error can quote it), never stores it and never logs it. It is a field here only
+/// so the web app's type for the call is complete; the server's own copy of this type has none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ConnectAccountParams {
+    pub mode: ConnectAccountMode,
+    pub email: String,
+    pub password: String,
+    /// The owner's name, for a new account (`sign_up`).
+    #[serde(default)]
+    #[ts(optional)]
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ConnectAccountMode {
+    SignIn,
+    SignUp,
+}
+
+/// What `connect.pair_start` returns: the code, once, and where to enter it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ConnectPairStartResult {
+    /// `ABCDE-FGHJK`. Only this answer carries it.
+    pub code: String,
+    pub expires_at: i64,
+    /// The service's address, as the person types it.
+    pub service_url: String,
+    /// The same service with the code filled in (`<service>/#code=ABCDE-FGHJK`, a fragment, so the browser never sends the code to the service).
+    pub link_url: String,
+    pub status: ConnectStatus,
 }
 
 /// The params and result types of one method. Only used to give the web app a typed method
@@ -1084,6 +1133,14 @@ pub struct Methods {
     pub connect_refuse: MethodDef<ConnectDeviceParams, ConnectStatusResult>,
     #[ts(rename = "connect.allow")]
     pub connect_allow: MethodDef<ConnectDeviceParams, ConnectStatusResult>,
+    #[ts(rename = "connect.account")]
+    pub connect_account: MethodDef<ConnectAccountParams, ConnectStatusResult>,
+    #[ts(rename = "connect.pair_start")]
+    pub connect_pair_start: MethodDef<Empty, ConnectPairStartResult>,
+    #[ts(rename = "connect.pair_cancel")]
+    pub connect_pair_cancel: MethodDef<Empty, ConnectStatusResult>,
+    #[ts(rename = "connect.remove_device")]
+    pub connect_remove_device: MethodDef<ConnectDeviceParams, ConnectStatusResult>,
     #[ts(rename = "harness.list")]
     pub harness_list: MethodDef<Empty, HarnessesResult>,
     #[ts(rename = "harness.check")]

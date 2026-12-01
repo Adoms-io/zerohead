@@ -15,13 +15,25 @@ import {
   getDeviceForUser,
   listComputers,
   listDevices,
+  listDevicesVisibleToComputer,
   registerComputer,
   registerDevice,
   renameComputer,
   touchComputerLastSeen,
   upsertPushSubscription,
 } from "./db/repository.js";
-import type { ComputerRecord } from "./db/repository.js";
+import {
+  authenticateDeviceCredential,
+  cancelPairingCode,
+  createPairingCode,
+  DEVICE_CREDENTIAL_PREFIX,
+  deletePairedDevice,
+  formatPairingCode,
+  getComputerById,
+  getPairingStatus,
+  redeemPairingCode,
+} from "./db/pairing.js";
+import type { ComputerRecord, DeviceRecord } from "./db/repository.js";
 import type { Env } from "./env.js";
 import { getIssuer } from "./env.js";
 import { ConnectError, errorResponse } from "./errors.js";
@@ -178,6 +190,91 @@ function forwardSessionHeaders(req: Request): Headers {
   const authorization = req.headers.get("authorization");
   if (authorization) headers.set("authorization", authorization);
   return headers;
+}
+
+
+// --- Paired devices (PROTOCOL.md §10) ---
+
+type PairedDevice = DeviceRecord & { computer_id: string };
+
+/** The cookie that carries a paired browser's device credential. `__Host-` needs https. */
+function deviceCookieName(env: Env): string {
+  return getIssuer(env).startsWith("https:") ? "__Host-zh_device" : "zh_device";
+}
+
+function deviceCookie(env: Env, value: string, maxAgeSeconds: number): string {
+  const secure = getIssuer(env).startsWith("https:") ? "; Secure" : "";
+  return `${deviceCookieName(env)}=${value}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${maxAgeSeconds}${secure}`;
+}
+
+/** A device credential in `Authorization: Bearer` (a script) or in the device cookie (a browser). */
+function readDeviceCredential(c: Context<{ Bindings: Env }>): string | null {
+  const bearer = extractBearerToken(c.req.raw);
+  if (bearer?.startsWith(DEVICE_CREDENTIAL_PREFIX)) return bearer;
+  const name = deviceCookieName(c.env);
+  for (const part of (c.req.header("cookie") ?? "").split(";")) {
+    const [key, ...value] = part.trim().split("=");
+    if (key === name && value.length > 0) return value.join("=");
+  }
+  return null;
+}
+
+async function pairedDeviceOf(c: Context<{ Bindings: Env }>): Promise<PairedDevice | null> {
+  const credential = readDeviceCredential(c);
+  return credential ? authenticateDeviceCredential(c.env.DB, credential) : null;
+}
+
+async function requirePairedDevice(c: Context<{ Bindings: Env }>): Promise<PairedDevice> {
+  const device = await pairedDeviceOf(c);
+  if (!device) {
+    throw new ConnectError(401, "unauthenticated", "Valid device credential required");
+  }
+  return device;
+}
+
+/**
+ * Who is asking for something of `deviceId`: the paired device itself, with its credential, or
+ * else an account session. `scopedTo` is the one computer a paired device is limited to; an
+ * account session has none. A credential that is for another device is not an account.
+ */
+async function requireDeviceActor(
+  c: Context<{ Bindings: Env }>,
+  deviceId: string,
+): Promise<{ userId: string; scopedTo: string | null }> {
+  const paired = await pairedDeviceOf(c);
+  if (paired && paired.id === deviceId) {
+    return { userId: paired.user_id, scopedTo: paired.computer_id };
+  }
+  if (paired && extractBearerToken(c.req.raw)?.startsWith(DEVICE_CREDENTIAL_PREFIX)) {
+    throw new ConnectError(404, "device_not_found", "Device not found");
+  }
+  const user = await requireUserSession(c);
+  return { userId: user.id, scopedTo: null };
+}
+
+/** What a paired device sees of its computer. */
+async function publicComputer(c: Context<{ Bindings: Env }>, computer: ComputerRecord) {
+  const online = await c.env.COMPUTER_RELAY.getByName(computer.id).isComputerOnline();
+  return {
+    id: computer.id,
+    name: computer.name,
+    public_key: computer.public_key,
+    last_seen_at: computer.last_seen_at,
+    online,
+  };
+}
+
+/** A device without the fields that are the service's own. */
+function publicDevice(device: DeviceRecord) {
+  return {
+    id: device.id,
+    name: device.name,
+    public_key: device.public_key,
+    public_key_hash: device.public_key_hash,
+    computer_id: device.computer_id,
+    created_at: device.created_at,
+    updated_at: device.updated_at,
+  };
 }
 
 function parseStoredTimestampMs(raw: string | number): number {
@@ -430,10 +527,102 @@ export function createApp(options: AppOptions = {}) {
   // The names the account's devices were registered under, so the computer can show them.
   app.get("/v1/computers/me/devices", async (c) => {
     const computer = await requireComputerAuth(c);
-    const devices = await listDevices(c.env.DB, computer.user_id);
+    const devices = await listDevicesVisibleToComputer(c.env.DB, computer.user_id, computer.id);
     return c.json({
       devices: devices.map((device) => ({ id: device.id, name: device.name })),
     });
+  });
+
+  // --- Pairing by code: the computer's side (PROTOCOL.md §10) ---
+
+  app.post("/v1/computers/me/pairing-codes", async (c) => {
+    const computer = await requireComputerAuth(c);
+    const created = await createPairingCode(c.env, computer);
+    return c.json(
+      {
+        pairing: {
+          id: created.id,
+          code: formatPairingCode(created.code),
+          expires_at: created.expires_at,
+        },
+      },
+      201,
+      { "Cache-Control": "no-store" },
+    );
+  });
+
+  app.get("/v1/computers/me/pairing-codes/:pairingId", async (c) => {
+    const computer = await requireComputerAuth(c);
+    const status = await getPairingStatus(c.env.DB, computer.id, c.req.param("pairingId"));
+    if (!status) throw new ConnectError(404, "pairing_not_found", "Pairing code not found");
+    return c.json({ pairing: status }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.delete("/v1/computers/me/pairing-codes/:pairingId", async (c) => {
+    const computer = await requireComputerAuth(c);
+    const cancelled = await cancelPairingCode(c.env.DB, computer.id, c.req.param("pairingId"));
+    return c.json({ cancelled });
+  });
+
+  // Removes a device paired to this computer, so its credential stops working at once.
+  app.delete("/v1/computers/me/devices/:deviceId", async (c) => {
+    const computer = await requireComputerAuth(c);
+    const deviceId = c.req.param("deviceId");
+    if (!(await deletePairedDevice(c.env.DB, computer.id, deviceId))) {
+      throw new ConnectError(404, "device_not_found", "Device not found");
+    }
+    await c.env.COMPUTER_RELAY.getByName(computer.id).disconnectDevice(deviceId);
+    return c.json({ removed: true, device_id: deviceId });
+  });
+
+  // --- Pairing by code: the device's side ---
+
+  app.post("/v1/pairing/redeem", async (c) => {
+    const body = await parseJsonBody(c);
+    const redeemed = await redeemPairingCode(c.env, {
+      code: body["code"],
+      name: body["name"],
+      publicKey: body["public_key"],
+      address: c.req.header("cf-connecting-ip") ?? "unknown",
+    });
+    const payload = {
+      device: publicDevice(redeemed.device),
+      computer: await publicComputer(c, redeemed.computer),
+    };
+    c.header("Cache-Control", "no-store");
+    // A browser keeps the credential in a cookie its scripts cannot read, and is not given it.
+    // A script (not a page) is given it to keep.
+    if (fromBrowser(c.req.raw)) {
+      c.header("Set-Cookie", deviceCookie(c.env, redeemed.credential, 365 * 24 * 60 * 60));
+      return c.json(payload, 201);
+    }
+    return c.json({ ...payload, credential: redeemed.credential }, 201);
+  });
+
+  // Who this browser is, if it was paired: always 200, so a page that is not paired makes no
+  // failed request.
+  app.get("/v1/pairing/session", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const device = await pairedDeviceOf(c);
+    const computer = device ? await getComputerById(c.env.DB, device.computer_id) : null;
+    if (!device || !computer) {
+      if (readDeviceCredential(c) && !extractBearerToken(c.req.raw)) {
+        c.header("Set-Cookie", deviceCookie(c.env, "", 0));
+      }
+      return c.json({ paired: null });
+    }
+    return c.json({
+      paired: { device: publicDevice(device), computer: await publicComputer(c, computer) },
+    });
+  });
+
+  // A paired device removes itself. Registered before `/v1/devices/:deviceId`.
+  app.delete("/v1/devices/me", async (c) => {
+    const device = await requirePairedDevice(c);
+    await deleteDevice(c.env.DB, device.user_id, device.id);
+    await c.env.COMPUTER_RELAY.getByName(device.computer_id).disconnectDevice(device.id);
+    c.header("Set-Cookie", deviceCookie(c.env, "", 0));
+    return c.json({ removed: true, device_id: device.id });
   });
 
   app.get("/v1/computers/:computerId/status", async (c) => {
@@ -475,7 +664,6 @@ export function createApp(options: AppOptions = {}) {
   // --- Access passes ---
 
   app.post("/v1/computers/:computerId/access-pass", async (c) => {
-    const user = await requireUserSession(c);
     const computerId = c.req.param("computerId");
     const body = await parseJsonBody(c);
     const deviceId = body["device_id"];
@@ -483,16 +671,19 @@ export function createApp(options: AppOptions = {}) {
     if (typeof deviceId !== "string" || deviceId.trim().length === 0) {
       throw new ConnectError(400, "invalid_request", "device_id is required");
     }
+    const actor = await requireDeviceActor(c, deviceId);
+    const user = { id: actor.userId };
 
     const [computer, device] = await Promise.all([
       getComputerForUser(c.env.DB, user.id, computerId),
       getDeviceForUser(c.env.DB, user.id, deviceId),
     ]);
 
-    if (!computer) {
+    if (!computer || (actor.scopedTo !== null && actor.scopedTo !== computer.id)) {
       throw new ConnectError(404, "computer_not_found", "Computer not found");
     }
-    if (!device) {
+    // A device paired to one computer has no pass for another.
+    if (!device || (device.computer_id !== null && device.computer_id !== computer.id)) {
       throw new ConnectError(404, "device_not_found", "Device not found");
     }
 
@@ -559,8 +750,8 @@ export function createApp(options: AppOptions = {}) {
   // --- Push subscriptions & relay ---
 
   app.put("/v1/devices/:deviceId/push-subscription", async (c) => {
-    const user = await requireUserSession(c);
     const deviceId = c.req.param("deviceId");
+    const user = { id: (await requireDeviceActor(c, deviceId)).userId };
     const body = await parseJsonBody(c);
     const subscription = await upsertPushSubscription(c.env.DB, {
       userId: user.id,
@@ -577,8 +768,8 @@ export function createApp(options: AppOptions = {}) {
   });
 
   app.delete("/v1/devices/:deviceId/push-subscription", async (c) => {
-    const user = await requireUserSession(c);
     const deviceId = c.req.param("deviceId");
+    const user = { id: (await requireDeviceActor(c, deviceId)).userId };
     const deleted = await deletePushSubscription(c.env.DB, user.id, deviceId);
     if (!deleted) {
       throw new ConnectError(
@@ -596,6 +787,7 @@ export function createApp(options: AppOptions = {}) {
     const result = await sendPushNotification({
       env: c.env,
       userId: computer.user_id,
+      computerId: computer.id,
       deviceId: body["device_id"],
       ciphertext: body["ciphertext"],
       ttl: body["ttl"],
@@ -627,28 +819,31 @@ export function createApp(options: AppOptions = {}) {
     if (c.req.header("upgrade")?.toLowerCase() !== "websocket") {
       throw new ConnectError(426, "upgrade_required", "WebSocket upgrade required");
     }
-    const user = await requireUserSession(c);
     const computerId = c.req.param("computerId");
     const deviceId =
       c.req.query("device_id") ?? c.req.header("x-zerohead-device-id") ?? "";
 
     if (!deviceId) {
+      // The caller is named first, so the missing ID is not told to a stranger.
+      await requireDeviceActor(c, "");
       throw new ConnectError(
         400,
         "invalid_request",
         "device_id query parameter or X-Zerohead-Device-Id header is required",
       );
     }
+    const actor = await requireDeviceActor(c, deviceId);
+    const user = { id: actor.userId };
 
     const [computer, device] = await Promise.all([
       getComputerForUser(c.env.DB, user.id, computerId),
       getDeviceForUser(c.env.DB, user.id, deviceId),
     ]);
 
-    if (!computer) {
+    if (!computer || (actor.scopedTo !== null && actor.scopedTo !== computer.id)) {
       throw new ConnectError(404, "computer_not_found", "Computer not found");
     }
-    if (!device) {
+    if (!device || (device.computer_id !== null && device.computer_id !== computer.id)) {
       throw new ConnectError(403, "device_not_registered", "Device is not registered to this account");
     }
 

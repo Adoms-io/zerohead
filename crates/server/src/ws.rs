@@ -135,6 +135,9 @@ pub(crate) struct Session {
     subscriptions: HashSet<CompanyId>,
     /// The `seq` of the last event sent.
     seq: u64,
+    /// A session that came through the relay, from another device. It may not mint access
+    /// (a code, an account link): that is done on the computer itself.
+    remote: bool,
 }
 
 impl Session {
@@ -142,6 +145,7 @@ impl Session {
     pub(crate) fn signed_in(device: DeviceId) -> Self {
         Self {
             device: Some(device),
+            remote: true,
             ..Self::default()
         }
     }
@@ -509,6 +513,21 @@ async fn handle(
             let EventsUnsubscribeParams { company_id } = params(raw)?;
             session.subscriptions.remove(&company_id);
             rpc::result(Empty {})
+        }
+        // The owner's Connect calls that wait on the service.
+        "connect.account"
+        | "connect.pair_start"
+        | "connect.pair_cancel"
+        | "connect.remove_device" => {
+            let checked = state.clone();
+            blocking(move || {
+                if !checked.store.device_exists(&device)? {
+                    return Err(RpcError::unauthenticated("this device was revoked").into());
+                }
+                Ok(())
+            })
+            .await?;
+            crate::connect::pairing::dispatch(&state, &method, raw, session.remote).await
         }
         _ => {
             blocking(move || {

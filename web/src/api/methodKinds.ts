@@ -44,6 +44,11 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "push.test",
   "connect.refuse",
   "connect.allow",
+  // Signing in sends a password, and a code is made once: neither is sent again by itself.
+  "connect.account",
+  "connect.pair_start",
+  "connect.pair_cancel",
+  "connect.remove_device",
   // Connect and Disconnect change what zerohead adds to a tool; Install runs the vendor's installer.
   "harness.connect",
   "harness.disconnect",

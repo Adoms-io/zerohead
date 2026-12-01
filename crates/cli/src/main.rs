@@ -68,6 +68,10 @@ enum Command {
         /// journal; `zerohead service install` and `zerohead pair` print one).
         #[arg(long, hide = true)]
         no_pairing_code: bool,
+        /// The Connect service the app offers to link this computer to when you pair a device
+        /// from the app. Default: https://connect.zerohead.app
+        #[arg(long, env = "ZEROHEAD_CONNECT_URL")]
+        connect_url: Option<String>,
     },
     /// Print a one-time pairing code and the pairing URL.
     Pair,
@@ -200,6 +204,7 @@ fn main() -> Result<()> {
             web_dir,
             allowed_hosts,
             no_pairing_code,
+            connect_url,
         } => {
             let config = Config {
                 home,
@@ -217,6 +222,7 @@ fn main() -> Result<()> {
                     ..EngineConfig::default()
                 },
                 push: None,
+                connect_url,
                 harness: Default::default(),
             };
             tokio::runtime::Runtime::new()?.block_on(serve(config, !no_pairing_code))

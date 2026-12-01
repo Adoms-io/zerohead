@@ -30,9 +30,14 @@ export interface DeviceRecord {
   name: string;
   public_key: string;
   public_key_hash: string;
+  /** The one computer a paired device belongs to (PROTOCOL.md §10). `null` for an account device. */
+  computer_id: string | null;
   created_at: number;
   updated_at: number;
 }
+
+const DEVICE_COLUMNS =
+  "id, user_id, name, public_key, public_key_hash, computer_id, created_at, updated_at";
 
 export interface PushSubscriptionRecord {
   device_id: string;
@@ -99,7 +104,7 @@ export async function getAccountUsage(
     .prepare(
       `SELECT
         (SELECT COUNT(*) FROM computers WHERE user_id = ?) AS computers,
-        (SELECT COUNT(*) FROM devices WHERE user_id = ?) AS devices`,
+        (SELECT COUNT(*) FROM devices WHERE user_id = ? AND computer_id IS NULL) AS devices`,
     )
     .bind(userId, userId)
     .first<{ computers: number; devices: number }>();
@@ -310,7 +315,7 @@ export async function registerDevice(
     .prepare(
       `INSERT INTO devices (id, user_id, name, public_key, public_key_hash, created_at, updated_at)
        SELECT ?, ?, ?, ?, ?, ?, ?
-       WHERE (SELECT COUNT(*) FROM devices WHERE user_id = ?) < ?`,
+       WHERE (SELECT COUNT(*) FROM devices WHERE user_id = ? AND computer_id IS NULL) < ?`,
     )
     .bind(
       id,
@@ -346,23 +351,51 @@ export async function registerDevice(
     name,
     public_key: validatedKey.normalized,
     public_key_hash: validatedKey.hash,
+    computer_id: null,
     created_at: now,
     updated_at: now,
   };
 }
 
+/**
+ * The account's own devices: those registered from an account session. A device paired to one
+ * computer is not among them (it is not the account's to use, and it does not count against the
+ * plan).
+ */
 export async function listDevices(
   db: D1Database,
   userId: string,
 ): Promise<DeviceRecord[]> {
   const { results } = await db
     .prepare(
-      `SELECT id, user_id, name, public_key, public_key_hash, created_at, updated_at
+      `SELECT ${DEVICE_COLUMNS}
        FROM devices
-       WHERE user_id = ?
+       WHERE user_id = ? AND computer_id IS NULL
        ORDER BY created_at ASC`,
     )
     .bind(userId)
+    .all<DeviceRecord>();
+
+  return results;
+}
+
+/**
+ * What a computer may see of its account's devices: the account's own, and the ones paired to
+ * this computer. Never a device paired to another computer of the account.
+ */
+export async function listDevicesVisibleToComputer(
+  db: D1Database,
+  userId: string,
+  computerId: string,
+): Promise<DeviceRecord[]> {
+  const { results } = await db
+    .prepare(
+      `SELECT ${DEVICE_COLUMNS}
+       FROM devices
+       WHERE user_id = ? AND (computer_id IS NULL OR computer_id = ?)
+       ORDER BY created_at ASC`,
+    )
+    .bind(userId, computerId)
     .all<DeviceRecord>();
 
   return results;
@@ -375,7 +408,7 @@ export async function getDeviceForUser(
 ): Promise<DeviceRecord | null> {
   return db
     .prepare(
-      `SELECT id, user_id, name, public_key, public_key_hash, created_at, updated_at
+      `SELECT ${DEVICE_COLUMNS}
        FROM devices
        WHERE id = ? AND user_id = ?`,
     )
@@ -448,18 +481,25 @@ export async function upsertPushSubscription(
   };
 }
 
+/**
+ * `computerId` is the computer that sends: a device paired to another computer of the account is
+ * not one it can reach.
+ */
 export async function getPushSubscriptionForUserDevice(
   db: D1Database,
   userId: string,
   deviceId: string,
+  computerId?: string,
 ): Promise<PushSubscriptionRecord | null> {
   return db
     .prepare(
-      `SELECT device_id, user_id, endpoint, created_at, updated_at
-       FROM push_subscriptions
-       WHERE device_id = ? AND user_id = ?`,
+      `SELECT p.device_id, p.user_id, p.endpoint, p.created_at, p.updated_at
+       FROM push_subscriptions p
+       JOIN devices d ON d.id = p.device_id
+       WHERE p.device_id = ? AND p.user_id = ?
+         AND (? IS NULL OR d.computer_id IS NULL OR d.computer_id = ?)`,
     )
-    .bind(deviceId, userId)
+    .bind(deviceId, userId, computerId ?? null, computerId ?? null)
     .first<PushSubscriptionRecord>();
 }
 

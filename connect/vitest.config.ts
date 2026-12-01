@@ -45,6 +45,8 @@ export default defineConfig({
                 VAPID_PRIVATE_KEY_JWK: testVapidJwk,
                 VAPID_SUBJECT: "mailto:test-push@zerohead.example",
                 DEVICE_AUTH_POLL_INTERVAL: "0s",
+                PAIRING_ATTEMPTS_GLOBAL: "40",
+                PAIRED_DEVICES_PER_COMPUTER: "3",
                 RELAY_MAX_DEVICES_PER_COMPUTER: "4",
                 RELAY_DEVICE_RATE_LIMIT_MAX: "25",
                 RELAY_DEVICE_RATE_LIMIT_WINDOW_MS: "10000",

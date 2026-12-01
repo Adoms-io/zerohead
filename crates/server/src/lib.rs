@@ -63,9 +63,15 @@ pub struct Config {
     /// Where push messages go. `None` uses the built-in HTTPS sender, which runs only when a
     /// subscription exists.
     pub push: Option<Arc<dyn PushTransport>>,
+    /// The Connect service the app offers to link this computer to when the owner pairs a device
+    /// from the app (`ZEROHEAD_CONNECT_URL`). `None`: [`DEFAULT_CONNECT_URL`].
+    pub connect_url: Option<String>,
     /// Where agent harnesses are looked for; tests replace the installers.
     pub harness: harness::HarnessOptions,
 }
+
+/// Where a computer that is not linked yet signs in when the owner pairs a device from the app.
+pub const DEFAULT_CONNECT_URL: &str = "https://connect.zerohead.app";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServerError {
@@ -214,7 +220,14 @@ impl Server {
             port: address.port(),
             unauthenticated_sockets: Arc::new(AtomicUsize::new(0)),
             pairing_failures: Arc::new(Mutex::new(PairingFailures::new())),
-            connect: Arc::new(connect::Connect::new(config.home.clone(), connect_store)),
+            connect: Arc::new(connect::Connect::new(
+                config.home.clone(),
+                connect_store,
+                config
+                    .connect_url
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_CONNECT_URL.to_owned()),
+            )),
             harnesses,
         };
         let push_state = state.clone();
