@@ -150,6 +150,8 @@ export function useConnectAccount() {
       password: string;
       name?: string;
     }) => (await client.rpc("connect.account", input)).status,
+    // Nothing keeps the password once the call is over: the cache drops it with the observer.
+    gcTime: 0,
     onSuccess: (status: ConnectStatus) => {
       queryClient.setQueryData(queryKeys.connectStatus(), status);
     },

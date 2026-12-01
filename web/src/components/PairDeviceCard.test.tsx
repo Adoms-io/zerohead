@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ApiProvider } from "../api/provider";
 import { ZeroheadClient } from "../api/ws";
 import { FakeWebSocket, SAMPLE_DEVICE, type SentFrame } from "../test/fakeSocket";
@@ -37,6 +37,8 @@ interface World {
   handler?: (frame: SentFrame, socket: FakeWebSocket) => boolean;
 }
 
+let lastClient: QueryClient | null = null;
+
 async function mount(world: World) {
   window.localStorage.setItem("zerohead.device_token", "tok-1");
   const sockets: FakeWebSocket[] = [];
@@ -61,8 +63,9 @@ async function mount(world: World) {
       return ws;
     },
   });
+  lastClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
-    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <QueryClientProvider client={lastClient}>
       <ApiProvider client={client}>
         <PairDeviceCard />
       </ApiProvider>
@@ -74,7 +77,14 @@ async function mount(world: World) {
   return sockets;
 }
 
-afterEach(() => window.localStorage.clear());
+function secure(value: boolean) {
+  Object.defineProperty(window, "isSecureContext", { configurable: true, value });
+}
+beforeEach(() => secure(true));
+afterEach(() => {
+  window.localStorage.clear();
+  secure(true);
+});
 
 describe("Pair a device, in the app the computer serves", () => {
   it("not linked: asks for an account first, sends the password once and empties the field", async () => {
@@ -186,5 +196,79 @@ describe("Pair a device, in the app the computer serves", () => {
     await mount({ status: NOT_LINKED, server: { version: "0.1.0", api_level: 3, min_app_level: 1 } });
     expect(await screen.findByText(/cannot show a pairing code/)).toBeInTheDocument();
     expect(screen.queryByLabelText("Password")).toBeNull();
+  });
+
+  it("holds the password in no state of the app once the call is over, whether it worked or not", async () => {
+    const world: World = {
+      status: NOT_LINKED,
+      server: SERVER,
+      handler: (frame, socket) => {
+        if (frame.method !== "connect.account") return false;
+        socket.replyError(frame.id, "invalid", "The email or the password is wrong.");
+        return true;
+      },
+    };
+    await mount(world);
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Email"), "owner@example.com");
+    await user.type(screen.getByLabelText("Password"), PASSWORD);
+    await user.click(screen.getByRole("button", { name: /Create account and continue/ }));
+    await screen.findByText("The email or the password is wrong.");
+    const remembered = lastClient!
+      .getMutationCache()
+      .getAll()
+      .map((mutation) => JSON.stringify(mutation.state.variables ?? null));
+    expect(remembered.join("")).not.toContain(PASSWORD);
+    world.handler = (frame, socket) => {
+      if (frame.method !== "connect.account") return false;
+      world.status = LINKED;
+      socket.replyOk(frame.id, { status: LINKED });
+      return true;
+    };
+    await user.type(screen.getByLabelText("Password"), PASSWORD);
+    await user.click(screen.getByRole("button", { name: /Create account and continue/ }));
+    await screen.findByRole("button", { name: "Pair a device" });
+    expect(
+      lastClient!
+        .getMutationCache()
+        .getAll()
+        .map((mutation) => JSON.stringify(mutation.state.variables ?? null))
+        .join(""),
+    ).not.toContain(PASSWORD);
+  });
+
+  it("asks for the sign-in only on a page that is secure, and otherwise sends the owner to the computer", async () => {
+    secure(false);
+    await mount({ status: NOT_LINKED, server: SERVER });
+    expect(await screen.findByText("Open zerohead on this computer to sign in.")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Password")).toBeNull();
+    expect(screen.queryByLabelText("Email")).toBeNull();
+  });
+
+  it("keeps the code through a status that has not caught up with it", async () => {
+    const waiting = { ...LINKED, pairing: { phase: "waiting", expires_at: Date.now() + 600_000, device_name: null, connect_device_id: null } };
+    const world: World = {
+      status: LINKED,
+      server: SERVER,
+      handler: (frame, socket) => {
+        if (frame.method !== "connect.pair_start") return false;
+        socket.replyOk(frame.id, {
+          code: CODE,
+          expires_at: waiting.pairing.expires_at,
+          service_url: "https://connect.test",
+          link_url: `https://connect.test/#code=${CODE}`,
+          status: waiting,
+        });
+        return true;
+      },
+    };
+    const sockets = await mount(world);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Pair a device" }));
+    await screen.findByTestId("pair-code-value");
+    // An older status, sent before the code was made, arrives late.
+    act(() => sockets[0]!.triggerMessage({ event: "connect.changed", seq: 7, data: { status: LINKED } }));
+    await waitFor(() => expect(screen.queryByTestId("pair-code-value")).toBeNull());
+    act(() => sockets[0]!.triggerMessage({ event: "connect.changed", seq: 8, data: { status: waiting } }));
+    expect(await screen.findByTestId("pair-code-value")).toHaveTextContent(CODE);
   });
 });

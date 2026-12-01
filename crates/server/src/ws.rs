@@ -135,6 +135,9 @@ pub(crate) struct Session {
     subscriptions: HashSet<CompanyId>,
     /// The `seq` of the last event sent.
     seq: u64,
+    /// A session that came through the relay, from another device. It may not mint access
+    /// (a code, an account link): that is done on the computer itself.
+    remote: bool,
 }
 
 impl Session {
@@ -142,6 +145,7 @@ impl Session {
     pub(crate) fn signed_in(device: DeviceId) -> Self {
         Self {
             device: Some(device),
+            remote: true,
             ..Self::default()
         }
     }
@@ -458,7 +462,7 @@ async fn handle(
                 Ok(())
             })
             .await?;
-            crate::connect::pairing::dispatch(&state, &method, raw).await
+            crate::connect::pairing::dispatch(&state, &method, raw, session.remote).await
         }
         _ => {
             blocking(move || {

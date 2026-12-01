@@ -86,9 +86,41 @@ function hashCode(env: Env, code: string): Promise<string> {
   return hmacSha256Hex(env.BETTER_AUTH_SECRET, `pairing-code:${code}`);
 }
 
+/**
+ * The client an address stands for. IPv4-mapped IPv6 is the IPv4 address; any other IPv6 address
+ * is its /64 (the first four groups of the expanded address), because one host owns a whole /64
+ * and could otherwise use a new address for every try.
+ */
+export function clientOfAddress(raw: string): string {
+  let address = raw.trim().toLowerCase().split("%")[0]!;
+  if (!address.includes(":")) return address || "unknown";
+  const mapped = /^(?:0{0,4}:){2,5}ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(address);
+  if (mapped) return mapped[1]!;
+  // An embedded dotted IPv4 tail is two groups.
+  const dotted = /^(.*:)(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(address);
+  if (dotted) {
+    const [a, b, c, d] = dotted.slice(2).map(Number) as [number, number, number, number];
+    address = `${dotted[1]}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+  }
+  const halves = address.split("::");
+  if (halves.length > 2) return address;
+  const head = halves[0] ? halves[0].split(":") : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const fill = halves.length === 2 ? 8 - head.length - tail.length : 0;
+  const groups = [...head, ...Array(Math.max(fill, 0)).fill("0"), ...tail].map((g) => g.padStart(4, "0"));
+  if (groups.length !== 8) return address;
+  // ::ffff:a.b.c.d written in hex groups.
+  if (groups.slice(0, 5).every((g) => g === "0000") && groups[5] === "ffff") {
+    const hi = Number.parseInt(groups[6]!, 16);
+    const lo = Number.parseInt(groups[7]!, 16);
+    return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+  }
+  return `${groups.slice(0, 4).join(":")}::/64`;
+}
+
 /** The pairing code's rows hold no secret in the clear; this is the key for an address. */
 function addressBucket(env: Env, address: string): Promise<string> {
-  return hmacSha256Hex(env.BETTER_AUTH_SECRET, `pairing-address:${address}`);
+  return hmacSha256Hex(env.BETTER_AUTH_SECRET, `pairing-address:${clientOfAddress(address)}`);
 }
 
 export function pairedDevicesPerComputer(env: Env): number {
@@ -125,20 +157,21 @@ export async function createPairingCode(
 ): Promise<{ id: string; code: string; expires_at: number }> {
   const db = env.DB;
   const now = Date.now();
-  const recent = await db
-    .prepare(`SELECT COUNT(*) AS n FROM pairing_codes WHERE computer_id = ? AND created_at > ?`)
-    .bind(computer.id, now - 60 * 60 * 1000)
-    .first<{ n: number }>();
-  if ((recent?.n ?? 0) >= PAIRING_CODES_PER_HOUR) {
+  const limit = pairedDevicesPerComputer(env);
+  if ((await pairedDeviceCount(db, computer.id)) >= limit) throw tooManyPaired(limit);
+  // Counted in a row of its own, because the computer's old codes are deleted below and could
+  // not be counted.
+  const bucket = `codes:${computer.id}`;
+  const asked = await bump(db, bucket, now, 60 * 60 * 1000);
+  if (asked.count > PAIRING_CODES_PER_HOUR) {
+    await giveBack(db, [bucket]);
     throw new ConnectError(
       429,
       "rate_limited",
       "This computer asked for too many pairing codes. Try again in a while.",
-      { retry_after_s: 600 },
+      { retry_after_s: Math.max(1, Math.ceil(asked.retryAfterMs / 1000)) },
     );
   }
-  const limit = pairedDevicesPerComputer(env);
-  if ((await pairedDeviceCount(db, computer.id)) >= limit) throw tooManyPaired(limit);
 
   const id = crypto.randomUUID();
   const code = generatePairingCode();
@@ -220,34 +253,39 @@ export async function deletePairedDevice(
 // ---------------------------------------------------------------------------------------------
 // The device's side
 
-async function bucketCount(
+/**
+ * Counts one more attempt in a bucket and says how many there are in its window now. The
+ * increment is the check: one statement, so requests that start together are counted one by one
+ * and no more than the limit get past.
+ */
+async function bump(
   db: D1Database,
   bucket: string,
   now: number,
+  windowMs: number,
 ): Promise<{ count: number; retryAfterMs: number }> {
+  const stale = now - windowMs;
   const row = await db
-    .prepare(`SELECT window_start, count FROM pairing_attempts WHERE bucket = ?`)
-    .bind(bucket)
-    .first<{ window_start: number; count: number }>();
-  if (!row || row.window_start <= now - PAIRING_WINDOW_MS) return { count: 0, retryAfterMs: 0 };
-  return { count: row.count, retryAfterMs: row.window_start + PAIRING_WINDOW_MS - now };
+    .prepare(
+      `INSERT INTO pairing_attempts (bucket, window_start, count) VALUES (?, ?, 1)
+       ON CONFLICT(bucket) DO UPDATE SET
+         count = CASE WHEN window_start <= ? THEN 1 ELSE count + 1 END,
+         window_start = CASE WHEN window_start <= ? THEN ? ELSE window_start END
+       RETURNING count, window_start`,
+    )
+    .bind(bucket, now, stale, stale, now)
+    .first<{ count: number; window_start: number }>();
+  if (!row) throw new ConnectError(500, "internal_error", "Internal server error");
+  return { count: row.count, retryAfterMs: Math.max(0, row.window_start + windowMs - now) };
 }
 
-async function recordFailure(db: D1Database, buckets: string[], now: number): Promise<void> {
-  const stale = now - PAIRING_WINDOW_MS;
-  await db.batch([
-    ...buckets.map((bucket) =>
-      db
-        .prepare(
-          `INSERT INTO pairing_attempts (bucket, window_start, count) VALUES (?, ?, 1)
-           ON CONFLICT(bucket) DO UPDATE SET
-             count = CASE WHEN window_start <= ? THEN 1 ELSE count + 1 END,
-             window_start = CASE WHEN window_start <= ? THEN ? ELSE window_start END`,
-        )
-        .bind(bucket, now, stale, stale, now),
+/** Gives back an attempt that should not count (a right code, a try that was refused). */
+async function giveBack(db: D1Database, buckets: string[]): Promise<void> {
+  await db.batch(
+    buckets.map((bucket) =>
+      db.prepare(`UPDATE pairing_attempts SET count = MAX(count - 1, 0) WHERE bucket = ?`).bind(bucket),
     ),
-    db.prepare(`DELETE FROM pairing_attempts WHERE window_start < ?`).bind(now - 6 * PAIRING_WINDOW_MS),
-  ]);
+  );
 }
 
 /** The same answer for a wrong, a used and an expired code: it says nothing about which. */
@@ -293,22 +331,24 @@ export async function redeemPairingCode(env: Env, input: RedeemInput): Promise<R
   const addressKey = await addressBucket(env, input.address);
   const perAddress = parsePositiveInt(env.PAIRING_ATTEMPTS_PER_ADDRESS, DEFAULT_ATTEMPTS_PER_ADDRESS);
   const global = parsePositiveInt(env.PAIRING_ATTEMPTS_GLOBAL, DEFAULT_ATTEMPTS_GLOBAL);
-  const [mine, everyone] = await Promise.all([
-    bucketCount(db, addressKey, now),
-    bucketCount(db, GLOBAL_BUCKET, now),
-  ]);
-  const blocked =
-    mine.count >= perAddress ? mine : everyone.count >= global ? everyone : null;
-  if (blocked) {
-    const retry = Math.max(1, Math.ceil(blocked.retryAfterMs / 1000));
+  // The increment is the check (see `bump`): a try is counted before it is made.
+  const mine = await bump(db, addressKey, now, PAIRING_WINDOW_MS);
+  const refuse = async (when: { retryAfterMs: number }, buckets: string[]): Promise<never> => {
+    await giveBack(db, buckets);
     console.log(JSON.stringify({ event: "pairing.rate_limited", address: addressKey.slice(0, 12) }));
     throw new ConnectError(429, "rate_limited", "Too many wrong codes. Wait and try again.", {
-      retry_after_s: retry,
+      retry_after_s: Math.max(1, Math.ceil(when.retryAfterMs / 1000)),
     });
-  }
+  };
+  if (mine.count > perAddress) return refuse(mine, [addressKey]);
+  const everyone = await bump(db, GLOBAL_BUCKET, now, PAIRING_WINDOW_MS);
+  // A refused try counts for nothing, so a blocked address cannot use up the service's budget.
+  if (everyone.count > global) return refuse(everyone, [addressKey, GLOBAL_BUCKET]);
+
+  /** A try that was not a wrong guess (the code was right) is not counted. */
+  const forgive = () => giveBack(db, [addressKey, GLOBAL_BUCKET]);
 
   const fail = async (reason: string): Promise<never> => {
-    await recordFailure(db, [addressKey, GLOBAL_BUCKET], now);
     console.log(
       JSON.stringify({ event: "pairing.failed", reason, address: addressKey.slice(0, 12) }),
     );
@@ -345,65 +385,93 @@ export async function redeemPairingCode(env: Env, input: RedeemInput): Promise<R
     .run();
   if ((claim.meta.changes ?? 0) === 0) return fail("used");
 
-  const computer = await db
-    .prepare(
-      `SELECT id, user_id, name, public_key, created_at, updated_at, last_seen_at
-       FROM computers WHERE id = ?`,
-    )
-    .bind(row.computer_id)
-    .first<ComputerRecord>();
-  if (!computer) {
-    // The computer was unlinked after the code was made.
-    return fail("unlinked");
-  }
+  const afterClaim = async (): Promise<RedeemResult> => {
+    const computer = await db
+      .prepare(
+        `SELECT id, user_id, name, public_key, created_at, updated_at, last_seen_at
+         FROM computers WHERE id = ?`,
+      )
+      .bind(row.computer_id)
+      .first<ComputerRecord>();
+    if (!computer) {
+      // The computer was unlinked after the code was made.
+      return fail("unlinked");
+    }
 
-  const limit = pairedDevicesPerComputer(env);
-  const id = crypto.randomUUID();
-  const credential = generateRandomToken(DEVICE_CREDENTIAL_PREFIX, 32);
-  const inserted = await db
-    .prepare(
-      `INSERT INTO devices
-         (id, user_id, name, public_key, public_key_hash, computer_id, credential_hash, created_at, updated_at)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
-       WHERE (SELECT COUNT(*) FROM devices WHERE computer_id = ?) < ?`,
-    )
-    .bind(
-      id,
-      computer.user_id,
-      name,
-      key.normalized,
-      key.hash,
-      computer.id,
-      await sha256Hex(credential),
-      now,
-      now,
-      computer.id,
-      limit,
-    )
-    .run();
-  if ((inserted.meta.changes ?? 0) === 0) {
-    // The code was right, so this is not a guess: give it back and say why.
-    await db.prepare(`UPDATE pairing_codes SET redeemed_at = NULL WHERE id = ?`).bind(row.id).run();
-    throw tooManyPaired(limit);
-  }
-  await db.prepare(`UPDATE pairing_codes SET device_id = ? WHERE id = ?`).bind(id, row.id).run();
-  console.log(
-    JSON.stringify({ event: "pairing.redeemed", computer_id: computer.id, pairing_id: row.id, device_id: id }),
-  );
-  return {
-    device: {
-      id,
-      user_id: computer.user_id,
-      name,
-      public_key: key.normalized,
-      public_key_hash: key.hash,
-      computer_id: computer.id,
-      created_at: now,
-      updated_at: now,
-    },
-    credential,
-    computer,
+    const limit = pairedDevicesPerComputer(env);
+    const id = crypto.randomUUID();
+    const credential = generateRandomToken(DEVICE_CREDENTIAL_PREFIX, 32);
+    // The same browser key pairing again is the same device: its old row goes in the same batch.
+    const replaced = await db
+      .prepare(`SELECT id FROM devices WHERE computer_id = ? AND public_key_hash = ?`)
+      .bind(computer.id, key.hash)
+      .first<{ id: string }>();
+    const [, inserted] = await db.batch([
+      db.prepare(`DELETE FROM devices WHERE computer_id = ? AND public_key_hash = ?`).bind(computer.id, key.hash),
+      db
+        .prepare(
+          `INSERT INTO devices
+             (id, user_id, name, public_key, public_key_hash, computer_id, credential_hash, created_at, updated_at)
+           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+           WHERE (SELECT COUNT(*) FROM devices WHERE computer_id = ?) < ?`,
+        )
+        .bind(
+          id,
+          computer.user_id,
+          name,
+          key.normalized,
+          key.hash,
+          computer.id,
+          await sha256Hex(credential),
+          now,
+          now,
+          computer.id,
+          limit,
+        ),
+    ]);
+    if ((inserted!.meta.changes ?? 0) === 0) {
+      // The code was right, so this is not a guess: it is given back (below) and the reason said.
+      throw tooManyPaired(limit);
+    }
+    await db.prepare(`UPDATE pairing_codes SET device_id = ? WHERE id = ?`).bind(id, row.id).run();
+    if (replaced) {
+      // Whatever the old row still had open is closed.
+      await env.COMPUTER_RELAY.getByName(computer.id).disconnectDevice(replaced.id).catch(() => undefined);
+    }
+    console.log(
+      JSON.stringify({ event: "pairing.redeemed", computer_id: computer.id, pairing_id: row.id, device_id: id }),
+    );
+    return {
+      device: {
+        id,
+        user_id: computer.user_id,
+        name,
+        public_key: key.normalized,
+        public_key_hash: key.hash,
+        computer_id: computer.id,
+        created_at: now,
+        updated_at: now,
+      },
+      credential,
+      computer,
+    };
   };
+
+  try {
+    const done = await afterClaim();
+    await forgive();
+    return done;
+  } catch (error) {
+    // Whatever went wrong after the code was taken, the code is not spent: a right code is not
+    // burnt by a failure of ours or a computer that is full.
+    await db
+      .prepare(`UPDATE pairing_codes SET redeemed_at = NULL WHERE id = ?`)
+      .bind(row.id)
+      .run()
+      .catch(() => undefined);
+    if (error instanceof ConnectError && error.code !== "invalid_pairing_code") await forgive().catch(() => undefined);
+    throw error;
+  }
 }
 
 /**

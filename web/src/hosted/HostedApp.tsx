@@ -5,7 +5,7 @@ import { appRoutes } from "../App";
 import { ApiProvider } from "../api/provider";
 import { setStoredCompanyId } from "../api/storage";
 import { ZeroheadClient } from "../api/ws";
-import { ErrorState, LoadingState } from "../components/ui";
+import { Button, ErrorState, LoadingState } from "../components/ui";
 import { HostedContext, type HostedSession } from "./context";
 import { base64UrlEncode, type DeviceClient } from "./device";
 import { hostedPushServer } from "./pushServer";
@@ -24,7 +24,14 @@ import {
   type HostedDevice,
   type PairedSession,
 } from "./service";
-import { ComputersScreen, DeviceScreen, HostedFrame, SignInScreen, accountErrorMessage } from "./screens";
+import {
+  ComputersScreen,
+  DeviceScreen,
+  HostedFrame,
+  PairByCodeCard,
+  SignInScreen,
+  accountErrorMessage,
+} from "./screens";
 
 /** The one computer the owner opened last on this browser. A preference, not a secret. */
 const LAST_COMPUTER_KEY = "zerohead.hosted.last_computer";
@@ -50,6 +57,8 @@ type Phase =
   | { kind: "loading" }
   | { kind: "unreachable"; message: string }
   | { kind: "signed_out" }
+  /** Signed in, and a link carried a pairing code: pairing is offered first. */
+  | { kind: "pair_offer"; account: AccountInfo }
   | { kind: "device"; account: AccountInfo }
   | { kind: "computers"; account: AccountInfo; device: DeviceRecord }
   | { kind: "open"; account: AccountInfo; device: DeviceRecord; computer: ComputerRecord }
@@ -63,6 +72,19 @@ async function findOwnDevice(client: DeviceClient): Promise<DeviceRecord | null>
 }
 
 const router = createBrowserRouter(appRoutes);
+
+/**
+ * The code a link carries, `#code=ABCDE-FGHJK`: a fragment, so the browser never sent it to the
+ * service. It is read once into state and taken out of the address at once, so it does not
+ * linger in the address bar, the history or a bookmark.
+ */
+function codeInAddress(): string {
+  try {
+    return new URLSearchParams(window.location.hash.replace(/^#/, "")).get("code")?.slice(0, 32) ?? "";
+  } catch {
+    return "";
+  }
+}
 
 /** The app for a device paired with a code: straight to its computer. */
 function openPaired(paired: PairedSession): Phase {
@@ -105,6 +127,18 @@ export default function HostedApp() {
   const deviceClient = deviceClientRef.current;
   const [phase, setPhase] = useState<Phase>({ kind: "loading" });
   const [autoOpen, setAutoOpen] = useState(true);
+  const [linkCode, setLinkCode] = useState(codeInAddress);
+  const linkCodeRef = useRef(linkCode);
+  linkCodeRef.current = linkCode;
+  useEffect(() => {
+    try {
+      if (window.location.hash.includes("code=")) {
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      }
+    } catch {
+      // Not a page that can change its address.
+    }
+  }, []);
   const generation = useRef(0);
   const deviceIdRef = useRef<string | null>(null);
   deviceIdRef.current = phase.kind === "computers" || phase.kind === "open" ? phase.device.id : null;
@@ -124,6 +158,11 @@ export default function HostedApp() {
         const paired = await deviceClient.pairedSession();
         if (mine !== generation.current) return;
         setPhase(paired ? openPaired(paired) : { kind: "signed_out" });
+        return;
+      }
+      if (linkCodeRef.current) {
+        // The person followed a pairing link: offer that before the account's own screens.
+        setPhase({ kind: "pair_offer", account });
         return;
       }
       const device = await findOwnDevice(deviceClient);
@@ -200,8 +239,44 @@ export default function HostedApp() {
       return (
         <SignInScreen
           onDone={() => void load()}
-          pairing={{ deviceClient, onPaired: (paired) => setPhase(openPaired(paired)) }}
+          pairing={{
+            deviceClient,
+            initialCode: linkCode,
+            onPaired: (paired) => {
+              setLinkCode("");
+              setPhase(openPaired(paired));
+            },
+          }}
         />
+      );
+    case "pair_offer":
+      return (
+        <HostedFrame
+          title="zerohead"
+          subtitle="Reach your computer from anywhere"
+          account={phase.account}
+          onSignOut={() => void signOut()}
+        >
+          <PairByCodeCard
+            deviceClient={deviceClient}
+            initialCode={linkCode}
+            onPaired={(paired) => {
+              setLinkCode("");
+              setPhase(openPaired(paired));
+            }}
+          />
+          <Button
+            variant="secondary"
+            className="w-full"
+            onClick={() => {
+              setLinkCode("");
+              linkCodeRef.current = "";
+              void load();
+            }}
+          >
+            Use my account instead
+          </Button>
+        </HostedFrame>
       );
     case "device":
       return (

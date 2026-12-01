@@ -400,4 +400,32 @@ describe("a device paired with a code", () => {
     expect(await screen.findByText("Type the code your computer shows.")).toBeInTheDocument();
     expect(world.pair).not.toHaveBeenCalled();
   });
+
+  it("takes the code out of the address as soon as the page loads, whatever screen it shows", async () => {
+    window.history.replaceState(null, "", "/#code=ABCDE-FGHJK");
+    mountApp();
+    expect(await screen.findByLabelText("Pairing code")).toHaveValue("ABCDE-FGHJK");
+    expect(window.location.hash).toBe("");
+    // Signed in, with a link that carries a code: the same.
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.connect.mockRejectedValue(new DeviceClosed(4002, "computer_offline"));
+    window.history.replaceState(null, "", "/#code=ABCDE-FGHJK");
+    mountApp();
+    await waitFor(() => expect(window.location.hash).toBe(""));
+  });
+
+  it("offers pairing when a link carries a code and an account is already signed in, and the account is one tap away", async () => {
+    world.account = ACCOUNT;
+    world.devices = [{ ...DEVICE, public_key: "AQID" }];
+    world.listComputers.mockResolvedValue([COMPUTER, { ...COMPUTER, id: "comp-2", name: "Linux box", online: false }]);
+    window.history.replaceState(null, "", "/#code=ABCDE-FGHJK");
+    mountApp();
+    const user = userEvent.setup();
+    expect(await screen.findByLabelText("Pairing code")).toHaveValue("ABCDE-FGHJK");
+    expect(world.pair).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: /Use my account instead/ }));
+    expect(await screen.findByRole("heading", { name: "Your computers" })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Pairing code")).toBeNull();
+  });
 });

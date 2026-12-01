@@ -1,5 +1,5 @@
 import { env } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { sha256Hex } from "../src/crypto/encoding.js";
 import { verifyAccessPassOffline } from "../src/crypto/access-pass.js";
 import type { JwksDocument } from "../src/crypto/access-pass.js";
@@ -284,7 +284,7 @@ describe("pairing a device by code", () => {
     await env.DB.prepare(`DELETE FROM pairing_attempts`).run();
   });
 
-  it("limits how often one computer asks for a code, and how many devices it can have", async () => {
+  it("limits how many devices one computer can have", async () => {
     const setup = await linkedComputer();
     for (let i = 0; i < 3; i += 1) await pair(setup);
     const fourth = await apiFetch("/v1/computers/me/pairing-codes", {
@@ -293,20 +293,6 @@ describe("pairing a device by code", () => {
     });
     expect(fourth.status).toBe(403);
     expect(((await fourth.json()) as { error: { code: string } }).error.code).toBe("too_many_paired_devices");
-
-    const other = await linkedComputer();
-    for (let i = 0; i < 10; i += 1) {
-      await env.DB.prepare(
-        `INSERT INTO pairing_codes (id, computer_id, code_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)`,
-      )
-        .bind(crypto.randomUUID(), other.computer.id, crypto.randomUUID(), Date.now(), Date.now() + 1000)
-        .run();
-    }
-    const tooMany = await apiFetch("/v1/computers/me/pairing-codes", {
-      method: "POST",
-      headers: bearer(other.credential),
-    });
-    expect(tooMany.status).toBe(429);
   });
 
   it("takes a code back when the computer is full, and counts no paired device against the plan", async () => {
@@ -636,5 +622,119 @@ describe("the computer's server signing in for its owner", () => {
     expect(page.status).toBe(200);
     expect(page.headers.get("set-auth-token")).toBeNull();
     expect(JSON.stringify(await page.json())).not.toContain('"token"');
+  });
+});
+
+describe("the limits hold (fix round 1)", () => {
+  // The whole-service budget is shared by every test of the file; start each from nothing.
+  beforeEach(async () => {
+    await env.DB.prepare(`DELETE FROM pairing_attempts`).run();
+  });
+
+  function wrong(address: string): Promise<Response> {
+    return redeem("ABCDE-FGHJK", { address });
+  }
+  const hextets = () => crypto.randomUUID().replace(/-/g, "").slice(0, 16).match(/.{4}/g)!.join(":");
+
+  it("counts an IPv6 client by its /64, and IPv4 inside IPv6 as the IPv4 address", async () => {
+    const net = hextets();
+    // Ten wrong tries from ten addresses of one /64 are ten tries of one client.
+    for (let i = 0; i < 10; i += 1) {
+      expect((await wrong(`${net}:${i.toString(16)}::${i + 1}`)).status).toBe(400);
+    }
+    expect((await wrong(`${net}:ffff:1:2:3`)).status).toBe(429);
+    // Another /64 is another client, and so is the same /64's text written another way.
+    expect((await wrong(`${hextets()}::1`)).status).toBe(400);
+    const expanded = net.split(":").concat(["0", "0", "0", "9"]).join(":");
+    expect((await wrong(expanded.toUpperCase())).status).toBe(429);
+
+    const v4 = `198.51.${100 + (addressCounter % 100)}.${(crypto.getRandomValues(new Uint8Array(1))[0]! % 250) + 1}`;
+    for (let i = 0; i < 10; i += 1) expect((await wrong(v4)).status).toBe(400);
+    expect((await wrong(`::ffff:${v4}`)).status).toBe(429);
+    const [a, b, c, d] = v4.split(".").map(Number) as [number, number, number, number];
+    const hex = `${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
+    expect((await wrong(`::ffff:${hex}`)).status).toBe(429);
+  });
+
+  it("lets no more than the limit through a burst that starts together", async () => {
+    const address = freshAddress();
+    const results = await Promise.all(Array.from({ length: 40 }, () => wrong(address)));
+    const tried = results.filter((r) => r.status === 400).length;
+    expect(tried).toBeLessThanOrEqual(10);
+    expect(results.filter((r) => r.status === 429).length).toBe(40 - tried);
+    await env.DB.prepare(`DELETE FROM pairing_attempts`).run();
+  });
+
+  it("gives a right code its place back in the address's count", async () => {
+    const setup = await linkedComputer();
+    const { code } = await newCode(setup);
+    const address = freshAddress();
+    for (let i = 0; i < 9; i += 1) expect((await wrong(address)).status).toBe(400);
+    expect((await redeem(code, { address })).status).toBe(201);
+    // Nine wrong and one right is nine tries, so the tenth wrong one is still tried and the next is not.
+    expect((await wrong(address)).status).toBe(400);
+    expect((await wrong(address)).status).toBe(429);
+  });
+
+  it("does not let a blocked address use up the budget of the whole service", async () => {
+    const address = freshAddress();
+    const before = await env.DB.prepare(`SELECT count FROM pairing_attempts WHERE bucket = 'all'`).first<{ count: number }>();
+    for (let i = 0; i < 10; i += 1) await wrong(address);
+    const mid = await env.DB.prepare(`SELECT count FROM pairing_attempts WHERE bucket = 'all'`).first<{ count: number }>();
+    for (let i = 0; i < 20; i += 1) expect((await wrong(address)).status).toBe(429);
+    const after = await env.DB.prepare(`SELECT count FROM pairing_attempts WHERE bucket = 'all'`).first<{ count: number }>();
+    expect(after?.count).toBe(mid?.count);
+    expect((mid?.count ?? 0) - (before?.count ?? 0)).toBe(10);
+  });
+
+  it("limits the codes one computer may ask for in an hour, even though old codes are deleted", async () => {
+    const setup = await linkedComputer();
+    for (let i = 0; i < 10; i += 1) await newCode(setup);
+    const eleventh = await apiFetch("/v1/computers/me/pairing-codes", {
+      method: "POST",
+      headers: bearer(setup.credential),
+    });
+    expect(eleventh.status).toBe(429);
+    expect(((await eleventh.json()) as { error: { code: string } }).error.code).toBe("rate_limited");
+    expect(Number(eleventh.headers.get("Retry-After"))).toBeGreaterThan(0);
+  });
+
+  it("replaces the row of a browser that pairs again with the same key, and does not fill the computer", async () => {
+    const setup = await linkedComputer();
+    const key = await generateP256PublicKey();
+    let first: Redeemed | null = null;
+    for (let i = 0; i < 5; i += 1) {
+      const res = await redeem((await newCode(setup)).code, { publicKey: key.base64url });
+      expect(res.status).toBe(201);
+      const paired = (await res.json()) as Redeemed;
+      first ??= paired;
+      if (i === 0) continue;
+      // The credential of the row it replaced is dead.
+      const old = await apiFetch("/v1/pairing/session", { headers: bearer(first.credential) });
+      expect(await old.json()).toEqual({ paired: null });
+      first = paired;
+    }
+    const rows = await env.DB.prepare(`SELECT COUNT(*) AS n FROM devices WHERE computer_id = ?`)
+      .bind(setup.computer.id)
+      .first<{ n: number }>();
+    expect(rows?.n).toBe(1);
+    // A different browser still gets its own row.
+    expect((await redeem((await newCode(setup)).code)).status).toBe(201);
+  });
+
+  it("gives the code back when something fails after it was taken", async () => {
+    const setup = await linkedComputer();
+    const { code } = await newCode(setup);
+    await env.DB.prepare(
+      `CREATE TRIGGER fail_pairing_insert BEFORE INSERT ON devices WHEN NEW.name = 'boom'
+       BEGIN SELECT RAISE(ABORT, 'boom'); END`,
+    ).run();
+    try {
+      const broken = await redeem(code, { name: "boom" });
+      expect(broken.status).toBe(500);
+    } finally {
+      await env.DB.prepare(`DROP TRIGGER fail_pairing_insert`).run();
+    }
+    expect((await redeem(code)).status).toBe(201);
   });
 });

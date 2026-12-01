@@ -54,7 +54,7 @@ A linked computer shows a short code (Settings → Pair a device in the app it s
 - `src/db/pairing.ts`: making, using and checking codes, the device credential (`zhd_...`, stored only as a SHA-256 hash), and the limits. `src/app.ts`: the routes, and how a paired device is told from an account (the credential in `Authorization: Bearer`, or, in a browser, the `HttpOnly` cookie the redeem call sets).
 - A device credential is for one device of one computer: its own access pass and relay socket, its own push subscription, and `DELETE /v1/devices/me`. Every account route answers it with `401`, and so does every computer route.
 - Optional variables (defaults are right for production): `PAIRING_ATTEMPTS_PER_ADDRESS` (10 wrong tries per address in 10 minutes), `PAIRING_ATTEMPTS_GLOBAL` (3000 across the service), `PAIRED_DEVICES_PER_COMPUTER` (8). The tests lower the last two.
-- The address limits use `CF-Connecting-IP`, which Cloudflare sets. Behind anything else every client counts as one address.
+- The address limits use `CF-Connecting-IP`, which Cloudflare sets (an IPv6 client counts by its /64). Behind anything else every client counts as one address.
 - Tests: `test/pairing.test.ts` (the flow, a wrong, used, expired and malformed code answered the same way, the limits, a device that cannot see an account or another computer, a removed device kept out), `test/device/pairing.test.ts`, and the pairing stage of the end-to-end run (below).
 
 ---

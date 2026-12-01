@@ -82,6 +82,8 @@ pub(crate) struct Connect {
     home: PathBuf,
     /// The service the app offers to link to (`Config::connect_url`).
     default_url: String,
+    /// Held while the app links this computer (`connect.account`).
+    linking: tokio::sync::Mutex<()>,
     store: Arc<Store>,
     events: broadcast::Sender<ConnectStatus>,
     /// Refused Connect device IDs, read by the link as sockets open. The database is the truth;
@@ -99,6 +101,7 @@ impl Connect {
         Self {
             home,
             default_url,
+            linking: tokio::sync::Mutex::new(()),
             store,
             events: broadcast::channel(64).0,
             refused: Arc::new(Mutex::new(HashSet::new())),

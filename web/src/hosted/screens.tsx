@@ -116,23 +116,13 @@ export function HostedFrame({
 export interface PairingProps {
   deviceClient: DeviceClient;
   onPaired: (paired: PairedSession) => void;
-}
-
-/**
- * The code in the address fragment (`/#code=ABCDE-FGHJK`), only to fill the field in: it is never
- * used by itself. A fragment, not a query, so the browser never sends it to the service.
- */
-function codeFromAddress(): string {
-  try {
-    return new URLSearchParams(window.location.hash.replace(/^#/, "")).get("code")?.slice(0, 32) ?? "";
-  } catch {
-    return "";
-  }
+  /** A code a link carried (`#code=`), to fill the field in. Never used until the button is pressed. */
+  initialCode?: string;
 }
 
 /** Where the person types the code their computer shows. No account, no sign-in. */
-export function PairByCodeCard({ deviceClient, onPaired }: PairingProps) {
-  const [code, setCode] = useState(codeFromAddress);
+export function PairByCodeCard({ deviceClient, onPaired, initialCode = "" }: PairingProps) {
+  const [code, setCode] = useState(initialCode);
   const [name, setName] = useState(() => getDefaultDeviceName());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -151,12 +141,6 @@ export function PairByCodeCard({ deviceClient, onPaired }: PairingProps) {
     setError(null);
     try {
       const paired = await deviceClient.pair(code.trim(), name.trim());
-      try {
-        // The code was for this once; it does not stay in the address.
-        window.history.replaceState(null, "", window.location.pathname + window.location.search);
-      } catch {
-        // Not a page that can change its address.
-      }
       onPaired(paired);
     } catch (err) {
       setError(accountErrorMessage(err));

@@ -120,6 +120,13 @@ struct AccountTarget {
 pub(crate) async fn account(state: &AppState, mut raw: Value) -> Outcome<ConnectStatusResult> {
     let password = take_password(&mut raw)?;
     let target: AccountTarget = crate::rpc::params(raw)?;
+    // One sign-in at a time: two at once would register two computers, and the second link
+    // would replace the first and leave it at the service.
+    let Ok(_one_at_a_time) = state.connect.linking.try_lock() else {
+        return Err(
+            RpcError::conflict("Another sign-in is running. Wait for it to finish.").into(),
+        );
+    };
     let email = target.email.trim().to_owned();
     if email.is_empty() || email.len() > 254 {
         return Err(RpcError::invalid("Enter your email address.").into());
@@ -254,7 +261,11 @@ pub(crate) async fn start(state: &AppState) -> Outcome<ConnectPairStartResult> {
     )
     .await
     .unwrap_or(Err(LinkError::Request))
-    .map_err(|error| refusal(&error))?;
+    .map_err(|error| match error {
+        // A service from before pairing has no such route.
+        LinkError::Rejected => RpcError::conflict("This Connect service cannot pair devices yet."),
+        other => refusal(&other),
+    })?;
 
     let id = created.id.clone();
     let expires_at = created.expires_at;
@@ -431,7 +442,17 @@ impl Connect {
 
 /// The async methods of the app's Connect screens. The caller has checked that the device that
 /// asks still exists.
-pub(crate) async fn dispatch(state: &AppState, method: &str, raw: Value) -> Outcome<Value> {
+pub(crate) async fn dispatch(
+    state: &AppState,
+    method: &str,
+    raw: Value,
+    remote: bool,
+) -> Outcome<Value> {
+    // A device that came through the relay may take access away but not hand it out: a code or a
+    // link made from there would outlive the removal of that device.
+    if remote && matches!(method, "connect.account" | "connect.pair_start") {
+        return Err(RpcError::conflict("Do this on the computer itself.").into());
+    }
     match method {
         "connect.account" => crate::rpc::result(account(state, raw).await?),
         "connect.pair_start" => crate::rpc::result(start(state).await?),

@@ -2051,3 +2051,93 @@ async fn a_code_belongs_to_its_link_and_goes_when_the_computer_is_unlinked() {
     .await;
     server.stop().await;
 }
+
+// Fix round 1: what a remote session may do, an older service, and one sign-in at a time.
+
+#[tokio::test]
+async fn a_remote_session_cannot_mint_access_but_can_take_it_away() {
+    let (service, server, mut client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+    for method in ["connect.pair_start", "connect.account"] {
+        let params = if method == "connect.account" {
+            json!({"mode": "sign_in", "email": "owner@example.test", "password": made_up_password()})
+        } else {
+            json!({})
+        };
+        let refused = remote.call(method, params).await.unwrap_err();
+        assert_eq!(
+            refused.message, "Do this on the computer itself.",
+            "{method}"
+        );
+    }
+    assert!(service.pairing_code().is_none(), "no code was made");
+
+    // Taking access away from a distance stays open.
+    client.ok("connect.pair_start", json!({})).await;
+    let cancelled = remote.ok("connect.pair_cancel", json!({})).await;
+    assert_eq!(cancelled["status"]["pairing"], Value::Null);
+    let other = service.add_device("other");
+    let removed = remote
+        .ok(
+            "connect.remove_device",
+            json!({"connect_device_id": other.id}),
+        )
+        .await;
+    let listed = removed["status"]["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["connect_device_id"] == other.id.as_str())
+        .cloned();
+    assert_eq!(listed.unwrap()["refused"], true);
+    // And a session on the computer itself may mint a code.
+    client.ok("connect.pair_start", json!({})).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_service_without_pairing_says_so_and_does_not_say_it_refused() {
+    let (service, server, mut client) = linked_server().await;
+    service.refuse_next_pairing(404, "not_found");
+    let error = client
+        .call("connect.pair_start", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.message,
+        "This Connect service cannot pair devices yet."
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn only_one_sign_in_runs_at_a_time() {
+    let (service, server, mut first) = unlinked_server().await;
+    let mut second = server.client().await;
+    service.set_sign_in_delay(Duration::from_millis(1_500));
+    let password = made_up_password();
+    let one = first.call(
+        "connect.account",
+        json!({"mode": "sign_up", "email": "owner@example.test", "password": password}),
+    );
+    let two = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        second
+            .call(
+                "connect.account",
+                json!({"mode": "sign_up", "email": "owner@example.test", "password": password}),
+            )
+            .await
+    };
+    let (one, two) = tokio::join!(one, two);
+    assert!(one.is_ok(), "{one:?}");
+    let refused = two.unwrap_err();
+    assert_eq!(refused.code, zerohead_core::ErrorCode::Conflict);
+    assert_eq!(
+        service.sign_ins(),
+        1,
+        "only one sign-up reached the service"
+    );
+    server.stop().await;
+}

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { FormEvent } from "react";
 import { CheckCircle2, Loader2, LogIn, Smartphone, UserPlus } from "lucide-react";
 import {
@@ -36,6 +36,9 @@ function minutesLeft(expiresAt: number, now: number): string {
 /** Sign in or create the account this computer links to. The password goes in one request and is cleared. */
 function AccountForm({ serviceUrl, onLinked }: { serviceUrl: string; onLinked: () => void }) {
   const account = useConnectAccount();
+  // The password goes over this page's connection to the server in the clear unless the page is
+  // secure (https, or this computer itself). Nothing is asked of a page that is not.
+  const secure = typeof window === "undefined" || window.isSecureContext !== false;
   const [mode, setMode] = useState<"sign_up" | "sign_in">("sign_up");
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -57,10 +60,20 @@ function AccountForm({ serviceUrl, onLinked }: { serviceUrl: string; onLinked: (
     } catch (err) {
       setPassword("");
       setError(formatErrorMessage(err, "Could not sign in."));
+    } finally {
+      // The password was in the mutation's variables; they go now, worked or not.
+      account.reset();
     }
   }
 
   const busy = account.isPending;
+  if (!secure) {
+    return (
+      <p className="text-sm text-[var(--text-secondary)]" data-testid="pair-account">
+        Open zerohead on this computer to sign in.
+      </p>
+    );
+  }
   return (
     <div className="space-y-3" data-testid="pair-account">
       <p className="text-sm text-[var(--text-secondary)]">
@@ -161,10 +174,10 @@ export function PairDeviceCard() {
   const pairing = status?.pairing ?? null;
   const now = useNow(shown !== null && pairing?.phase === "waiting");
 
-  // A code that the computer says is no longer waiting is not shown any more.
-  useEffect(() => {
-    if (shown && (pairing === null || pairing.phase !== "waiting")) setShown(null);
-  }, [shown, pairing]);
+  // The code is shown while the computer says that very code (its expiry is its mark) is waiting.
+  // A status that has not caught up yet, or one that says nothing of a code, hides it; it is never
+  // shown for another code.
+  const showing = shown !== null && pairing?.phase === "waiting" && pairing.expires_at === shown.expiresAt;
 
   async function newCode() {
     setError(null);
@@ -261,7 +274,7 @@ export function PairDeviceCard() {
             </Button>
           </div>
         </div>
-      ) : shown && pairing?.phase === "waiting" ? (
+      ) : shown && showing ? (
         <div className="space-y-3" data-testid="pair-code">
           <p className="text-sm text-[var(--text-secondary)]">
             On the other device, open{" "}

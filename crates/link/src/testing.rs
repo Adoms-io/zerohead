@@ -336,6 +336,8 @@ struct Inner {
     pairing_requests: AtomicUsize,
     /// A refusal for the next request to create a code: its error code.
     refuse_pairing: Mutex<Option<(u16, String)>>,
+    /// Milliseconds a password sign-in or sign-up waits before it answers.
+    sign_in_delay_ms: AtomicUsize,
 }
 
 /// A stand-in Connect service on `127.0.0.1`. Dropping it stops it.
@@ -396,6 +398,7 @@ impl FakeService {
             paired: Mutex::new(Vec::new()),
             pairing_requests: AtomicUsize::new(0),
             refuse_pairing: Mutex::new(None),
+            sign_in_delay_ms: AtomicUsize::new(0),
         });
         Self::serve(listener, url, inner)
     }
@@ -565,6 +568,13 @@ impl FakeService {
     /// Makes the next request for a pairing code fail with this status and error code.
     pub fn refuse_next_pairing(&self, status: u16, code: &str) {
         *self.inner.refuse_pairing.lock().unwrap() = Some((status, code.to_owned()));
+    }
+
+    /// Makes password sign-ins and sign-ups answer this much later (to hold one call open).
+    pub fn set_sign_in_delay(&self, delay: Duration) {
+        self.inner
+            .sign_in_delay_ms
+            .store(delay.as_millis() as usize, Ordering::SeqCst);
     }
 
     /// The live pairing code, as the computer shows it (`ABCDE-FGHJK`).
@@ -1107,6 +1117,10 @@ async fn relay_socket(inner: Arc<Inner>, socket: WebSocket) {
 }
 
 async fn sign_up(State(inner): State<Arc<Inner>>, Json(body): Json<Value>) -> Response {
+    let delay = inner.sign_in_delay_ms.load(Ordering::SeqCst) as u64;
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
     if body["email"].as_str() == Some("taken@example.test") {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
