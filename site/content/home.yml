@@ -18,7 +18,7 @@ sections:
         text: Each agent has a role, a manager and instructions. It can create tasks for itself and for the agents that report to it.
         note: Claude Code, Codex, OpenCode, Cursor, Pi, or any script or HTTP service. So far only Claude Code has been run for real.
       - title: Hand them tasks
-        text: Agents work in runs that always end. You can watch each run live in its log, and cancel it.
+        text: Agents work in runs that always end. Each task says what happened in plain sentences, with the raw log one click away.
       - title: Let them remember
         text: "What agents learn goes into company memory: Markdown pages in a git repository. Every change is a commit you can undo."
   - title: Built so it cannot run away with your money.
