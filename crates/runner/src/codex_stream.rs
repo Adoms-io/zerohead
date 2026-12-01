@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::RunEvent;
 use crate::process::StreamParser;
-use crate::summary::one_line;
+use crate::summary::{one_line, tool_input};
 
 /// Item types that are commentary, not tool calls.
 const QUIET: &[&str] = &["agent_message", "reasoning"];
@@ -155,7 +155,18 @@ fn item_summary(item: &Value) -> String {
         return one_line(query);
     }
     if item["type"] == "mcp_tool_call" {
-        return one_line(&item["arguments"].to_string());
+        return tool_input(item["tool"].as_str().unwrap_or("tool"), &item["arguments"]);
+    }
+    // The files a `file_change` item touched, in the order it lists them. The item's shape is
+    // from Codex's documentation; no captured run has one (`ADAPTER-NOTES.md`).
+    if let Some(changes) = item["changes"].as_array() {
+        let paths: Vec<&str> = changes
+            .iter()
+            .filter_map(|change| change["path"].as_str())
+            .collect();
+        if !paths.is_empty() {
+            return one_line(&paths.join(", "));
+        }
     }
     one_line(&item.to_string())
 }
@@ -378,5 +389,47 @@ mod tests {
         parser.line(r#"{"type":"turn.failed","error":{"message":"overloaded"}}"#);
         assert_eq!(parser.failure_message().as_deref(), Some("overloaded"));
         assert!(!parser.zero_exit_succeeds());
+    }
+
+    #[test]
+    fn a_file_change_says_its_files_and_an_mcp_call_its_key_argument() {
+        // The `file_change` shape is from Codex's documentation; no captured run has one.
+        let mut parser = Parser::default();
+        let events = parser.line(
+            r#"{"type":"item.completed","item":{"id":"item_4","type":"file_change","changes":[{"path":"src/a.rs","kind":"update"},{"path":"src/b.rs","kind":"add"}],"status":"completed"}}"#,
+        );
+        assert_eq!(
+            events,
+            [RunEvent::ToolResult {
+                name: "file_change".into(),
+                ok: true,
+                summary: String::new(),
+            }]
+        );
+        let started = parser.line(
+            r#"{"type":"item.started","item":{"id":"item_5","type":"file_change","changes":[{"path":"src/a.rs","kind":"update"},{"path":"src/b.rs","kind":"add"}],"status":"in_progress"}}"#,
+        );
+        assert_eq!(
+            started,
+            [RunEvent::ToolCall {
+                name: "file_change".into(),
+                summary: "src/a.rs, src/b.rs".into(),
+            }]
+        );
+        let memory = parser.line(
+            r#"{"type":"item.started","item":{"id":"item_6","type":"mcp_tool_call","server":"zerohead","tool":"memory_read","arguments":{"path":"knowledge/login-flow.md"}}}"#,
+        );
+        assert_eq!(
+            memory,
+            [RunEvent::ToolCall {
+                name: "mcp__zerohead__memory_read".into(),
+                summary: "knowledge/login-flow.md".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn the_web_app_reads_what_this_parser_says_of_the_fixtures() {
+        crate::summary::check_events_json("codex-tool", &parse_fixture("tool.jsonl").0);
     }
 }

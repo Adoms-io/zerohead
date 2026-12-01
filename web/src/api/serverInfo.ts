@@ -14,6 +14,17 @@ export const MIN_SERVER_API_LEVEL = 1;
  */
 export const SEEN_MARK_API_LEVEL = 2;
 
+/**
+ * From this level the computer answers `costs.by_task`: what each task has cost, in one call.
+ * Below it the Tasks list leaves the cost out (it never asks one request per task).
+ */
+export const TASK_COSTS_API_LEVEL = 3;
+
+/** Whether the computer can say what each task has cost. */
+export function hasTaskCosts(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TASK_COSTS_API_LEVEL;
+}
+
 /** Whether the computer has the seen mark on runs. */
 export function hasSeenMark(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= SEEN_MARK_API_LEVEL;

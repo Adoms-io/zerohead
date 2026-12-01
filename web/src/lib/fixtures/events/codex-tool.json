@@ -1,0 +1,27 @@
+[
+  {
+    "type": "session",
+    "id": "01a22388-ad47-7be3-b45c-63312d538479"
+  },
+  {
+    "type": "tool_call",
+    "name": "command_execution",
+    "summary": "/usr/bin/zsh -lc 'echo hi'"
+  },
+  {
+    "type": "tool_result",
+    "name": "command_execution",
+    "ok": true,
+    "summary": "hi"
+  },
+  {
+    "type": "text",
+    "text": "done"
+  },
+  {
+    "type": "usage",
+    "input_tokens": 36435,
+    "output_tokens": 47,
+    "cost_e7": null
+  }
+]

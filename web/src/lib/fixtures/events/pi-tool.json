@@ -1,0 +1,13 @@
+[
+  {
+    "type": "tool_call",
+    "name": "bash",
+    "summary": "ls -la"
+  },
+  {
+    "type": "tool_result",
+    "name": "bash",
+    "ok": true,
+    "summary": "complete output"
+  }
+]

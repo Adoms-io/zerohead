@@ -831,4 +831,72 @@ mod tests {
         assert_eq!(db.list_runs(&unseen, 1).unwrap().len(), 1, "with the limit");
         assert_eq!(db.list_runs(&RunFilter::default(), 10).unwrap().len(), 7);
     }
+
+    #[test]
+    fn task_costs_add_priced_usage_and_never_turn_an_unknown_price_into_zero() {
+        use crate::company::costs::{NewCost, NewEstimate};
+        use zerohead_core::AdapterKind;
+
+        let (_dir, db) = company_db();
+        let agent = db.create_agent(new_agent("A", None)).unwrap();
+        let run_for = |title: &str| {
+            let task = db.create_task(new_task(title, Some(&agent.id))).unwrap();
+            db.add_wakeup(&agent.id, Some(&task.id), WakeReason::Assignment)
+                .unwrap();
+            let wakeup = db.pending_wakeups().unwrap().remove(0);
+            let run = db.claim_wakeup(&wakeup).unwrap().unwrap();
+            db.finish_run(&run.id, finish(RunStatus::Succeeded))
+                .unwrap();
+            (task, run)
+        };
+        let cost = |run: &Run, cost_e7: Option<i64>| {
+            db.insert_cost(&NewCost {
+                run_id: &run.id,
+                agent_id: &agent.id,
+                adapter: AdapterKind::ClaudeCode,
+                model: None,
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_e7,
+            })
+            .unwrap();
+        };
+        let (priced, priced_run) = run_for("priced");
+        cost(&priced_run, Some(1_000_000));
+        cost(&priced_run, Some(2_500_000));
+        let (mixed, mixed_run) = run_for("mixed");
+        cost(&mixed_run, Some(500_000));
+        cost(&mixed_run, None);
+        let (unpriced, unpriced_run) = run_for("unpriced");
+        cost(&unpriced_run, None);
+        let (estimated, estimated_run) = run_for("estimated");
+        db.insert_estimate_if_unreported(&NewEstimate {
+            run_id: &estimated_run.id,
+            agent_id: &agent.id,
+            adapter: AdapterKind::ClaudeCode,
+            model: None,
+            cost_e7: 9_000_000,
+        })
+        .unwrap();
+        let (silent, _) = run_for("no usage at all");
+        // A run with no task has no row either.
+        db.add_wakeup(&agent.id, None, WakeReason::Manual).unwrap();
+        let wakeup = db.pending_wakeups().unwrap().remove(0);
+        let loose = db.claim_wakeup(&wakeup).unwrap().unwrap();
+        cost(&loose, Some(7_000_000));
+
+        let rows = db.task_costs().unwrap();
+        let of = |id: &zerohead_core::TaskId| rows.iter().find(|row| &row.task_id == id);
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        let row = of(&priced.id).unwrap();
+        assert_eq!((row.cost_e7, row.unpriced), (Some(3_500_000), false));
+        let row = of(&mixed.id).unwrap();
+        assert_eq!((row.cost_e7, row.unpriced), (Some(500_000), true));
+        let row = of(&unpriced.id).unwrap();
+        assert_eq!((row.cost_e7, row.unpriced), (None, true));
+        // An estimate is a charge, not a price.
+        let row = of(&estimated.id).unwrap();
+        assert_eq!((row.cost_e7, row.unpriced), (None, true));
+        assert!(of(&silent.id).is_none());
+    }
 }

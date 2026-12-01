@@ -2,7 +2,7 @@
 
 /**
  * What a client learns about the server it talks to, in `auth.login` and `connect.status`:
- * `{"version": "0.1.0", "api_level": 2, "min_app_level": 1}`.
+ * `{"version": "0.1.0", "api_level": 3, "min_app_level": 1}`.
  */
 export type ServerInfo = { 
 /**

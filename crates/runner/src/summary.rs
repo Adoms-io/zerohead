@@ -14,3 +14,159 @@ pub(crate) fn shorten(text: &str) -> String {
         None => text.to_owned(),
     }
 }
+
+/// The argument of a tool call that says what the call does: the file, the command, the pattern,
+/// the address. This is what "What happened" in the app turns into a sentence (`plan/07` §3), so
+/// it must hold what the sentence needs and nothing else. A tool this does not know keeps the
+/// whole input as one line, as before.
+///
+/// `name` may carry an `mcp__<server>__` prefix (Claude Code, Codex, Cursor); only the tool's own
+/// name decides. Upper and lower case are the same: Claude Code says `Read`, Pi `read`.
+pub(crate) fn tool_input(name: &str, input: &serde_json::Value) -> String {
+    let tool = name
+        .rsplit("__")
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase();
+    let fields: &[&str] = match tool.as_str() {
+        "bash" | "shell" | "command_execution" | "exec" | "execute" => &["command", "cmd"],
+        "read" | "write" | "edit" | "multiedit" | "patch" | "apply_patch" | "delete"
+        | "notebookedit" | "notebookread" | "create" => {
+            &["file_path", "filePath", "path", "notebook_path", "filename"]
+        }
+        "glob" | "grep" | "find" | "ls" | "list" | "search" => {
+            &["pattern", "globPattern", "glob", "regex", "query", "path"]
+        }
+        "webfetch" | "fetch" => &["url"],
+        "websearch" | "web_search" => &["query"],
+        "task" | "agent" => &["description", "prompt"],
+        "memory_read" | "memory_write" => &["path"],
+        "memory_search" => &["query"],
+        "memory_list" => &["folder"],
+        "task_set_status" => &["status"],
+        "task_create" | "approval_request" => &["title"],
+        _ => &[],
+    };
+    if let Some(text) = input.as_str() {
+        return one_line(text);
+    }
+    for field in fields {
+        if let Some(value) = input[*field].as_str().filter(|value| !value.is_empty()) {
+            return one_line(value);
+        }
+    }
+    if input.is_null() {
+        return String::new();
+    }
+    one_line(&input.to_string())
+}
+
+/// What the parsers say about each captured fixture, as JSON the web app's "What happened" tests
+/// read (`web/src/lib/fixtures/events/<name>.json`). The file is checked against the parser here,
+/// so the app's tests always run on what the parsers really emit. Run the tests with
+/// `ZEROHEAD_UPDATE_FIXTURES=1` to rewrite the files after a parser or fixture changes.
+#[cfg(test)]
+pub(crate) fn check_events_json(name: &str, events: &[crate::RunEvent]) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../web/src/lib/fixtures/events")
+        .join(format!("{name}.json"));
+    let mut text = serde_json::to_string_pretty(events).unwrap();
+    text.push('\n');
+    if std::env::var_os("ZEROHEAD_UPDATE_FIXTURES").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, &text).unwrap();
+    }
+    let on_disk = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!(
+            "{} is missing: run with ZEROHEAD_UPDATE_FIXTURES=1",
+            path.display()
+        )
+    });
+    assert_eq!(
+        on_disk, text,
+        "{name}.json is out of date: run with ZEROHEAD_UPDATE_FIXTURES=1"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_known_tool_says_its_key_argument() {
+        let cases = [
+            (
+                "Read",
+                json!({"file_path": "src/a.rs", "limit": 10}),
+                "src/a.rs",
+            ),
+            (
+                "Edit",
+                json!({"file_path": "src/b.rs", "old_string": "x", "new_string": "y"}),
+                "src/b.rs",
+            ),
+            ("read", json!({"filePath": "src/c.rs"}), "src/c.rs"),
+            (
+                "Bash",
+                json!({"command": "cargo  test\n-p x", "description": "Test"}),
+                "cargo test -p x",
+            ),
+            (
+                "Grep",
+                json!({"pattern": "fn main", "path": "src"}),
+                "fn main",
+            ),
+            ("Glob", json!({"pattern": "**/*.rs"}), "**/*.rs"),
+            (
+                "WebFetch",
+                json!({"url": "https://example.com", "prompt": "x"}),
+                "https://example.com",
+            ),
+            ("WebSearch", json!({"query": "rust sqlite"}), "rust sqlite"),
+            (
+                "Task",
+                json!({"description": "Find the bug", "prompt": "long"}),
+                "Find the bug",
+            ),
+            (
+                "mcp__zerohead__memory_read",
+                json!({"path": "knowledge/login-flow.md"}),
+                "knowledge/login-flow.md",
+            ),
+            (
+                "mcp__zerohead__memory_search",
+                json!({"query": "refund"}),
+                "refund",
+            ),
+            (
+                "mcp__zerohead__task_set_status",
+                json!({"task_id": "t1", "status": "done"}),
+                "done",
+            ),
+            (
+                "mcp__zerohead__approval_request",
+                json!({"title": "Run the migration", "details": "d"}),
+                "Run the migration",
+            ),
+        ];
+        for (name, input, expected) in cases {
+            assert_eq!(tool_input(name, &input), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_tool_or_a_missing_field_keeps_the_whole_input() {
+        assert_eq!(
+            tool_input(
+                "mcp__zerohead__x_github_create_issue",
+                &json!({"title": "t"})
+            ),
+            r#"{"title":"t"}"#
+        );
+        assert_eq!(tool_input("Read", &json!({"offset": 3})), r#"{"offset":3}"#);
+        assert_eq!(tool_input("Bash", &serde_json::Value::Null), "");
+        assert_eq!(tool_input("bash", &json!("ls -la")), "ls -la");
+    }
+}

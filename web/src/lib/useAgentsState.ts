@@ -64,6 +64,8 @@ export function useAgentsState(companyId: CompanyId | null) {
     failed,
     agents: agents.data ?? [],
     approvals: approvals.data ?? [],
+    /** The failed runs the owner has not opened; empty on a computer without the seen mark. */
+    unseenFailed: seenMark ? (unseenFailed.data ?? []) : [],
     budgets: budgets.data ?? { budgets: [] },
     runs: runs.data ?? [],
     retry: () => {

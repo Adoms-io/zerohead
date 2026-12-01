@@ -7,7 +7,14 @@ import {
   startZeroheadServer,
   type RunningServer,
 } from "./server";
-import { DARK_PAGES, DARK_RAISED, LIGHT_PAGES, LIGHT_RAISED, openSection } from "./helpers";
+import {
+  DARK_PAGES,
+  DARK_RAISED,
+  LIGHT_PAGES,
+  LIGHT_RAISED,
+  openNewTaskForm,
+  openSection,
+} from "./helpers";
 
 const LOCAL_SCREENSHOT_DIR = path.join(WEB_DIR, "e2e", "screenshots");
 // Optional second folder every screenshot is also copied to.
@@ -289,8 +296,8 @@ for (const vp of VIEWPORTS) {
 
       // 5. Create a task assigned to Ada & Core Platform, and watch the run + task complete
       await openSection(page, vp.isPhone, "Tasks");
-      await expect(page.getByRole("heading", { name: "Tasks", exact: true })).toBeVisible();
-      await page.getByRole("button", { name: "New task" }).click();
+      await expect(page.getByLabel("New task")).toBeVisible();
+      await openNewTaskForm(page);
       const taskDialog = page.getByRole("dialog");
       await taskDialog.getByLabel("Title").fill("Ship the walking skeleton");
       await taskDialog.getByLabel("Description").fill("Verify the full core loop end to end.");
@@ -299,9 +306,10 @@ for (const vp of VIEWPORTS) {
       await taskDialog.getByLabel("Project", { exact: true }).selectOption({ label: "Core Platform" });
       await taskDialog.getByRole("button", { name: "Create task" }).click();
 
-      // Wait for task to reach the Done group via live events
+      // Wait for the task to be finished, through live events: it leaves Open and joins Finished.
+      await page.getByRole("main").getByRole("link", { name: "Finished" }).click();
       await expect(
-        page.locator('section[aria-label="Done"]').getByText("Ship the walking skeleton"),
+        page.getByRole("main").getByRole("link", { name: /Ship the walking skeleton/ }),
       ).toBeVisible({ timeout: 30_000 });
 
       await assertScreenLayout(page, `${vp.name}-tasks-light`, vp);
@@ -309,27 +317,28 @@ for (const vp of VIEWPORTS) {
 
       // Dark theme screenshot of tasks list (verify dark surfaces settled, not mid-transition)
       await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
-      await expect(page.locator("#filter-status")).toHaveCSS(
-        "background-color",
-        DARK_RAISED,
-      );
+      await expect(page.locator(".write")).toHaveCSS("background-color", DARK_RAISED);
+      // The status filter, under "More filters", is a field of the old kind: its surface follows the theme.
+      await page.getByRole("main").getByText("More filters").click();
+      await expect(page.getByLabel("Filter by status")).toHaveCSS("background-color", DARK_RAISED);
       await assertScreenLayout(page, `${vp.name}-tasks-dark`, vp);
       await saveScreenshot(page, `${vp.name}-tasks-dark.png`);
       await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
-      await expect(page.locator("#filter-status")).toHaveCSS(
-        "background-color",
-        LIGHT_RAISED,
-      );
+      await expect(page.locator(".write")).toHaveCSS("background-color", LIGHT_RAISED);
+      await expect(page.getByLabel("Filter by status")).toHaveCSS("background-color", LIGHT_RAISED);
 
       // 6. Visit Task Detail: verify fake agent comment, post a user comment, check light + dark screenshots
       await page.getByRole("main").getByRole("link", { name: /Ship the walking skeleton/ }).click();
-      await expect(page.getByLabel("Title")).toHaveValue("Ship the walking skeleton");
-      await expect(page.getByText("Done by the fake agent.")).toBeVisible();
+      await expect(
+        page.getByRole("heading", { level: 1, name: "Ship the walking skeleton" }),
+      ).toBeVisible();
+      const happened = page.getByRole("region", { name: "What happened" });
+      await expect(happened.getByText("Done by the fake agent.")).toBeVisible();
 
-      // Post a user comment
-      await page.getByLabel("Add a comment").fill("Looks great — verified in browser.");
-      await page.getByRole("button", { name: "Comment" }).click();
-      await expect(page.getByText("Looks great — verified in browser.")).toBeVisible();
+      // Post a user comment from the box at the bottom
+      await page.getByLabel("Write to Ada about this task").fill("Looks great — verified in browser.");
+      await page.getByRole("button", { name: "Send to Ada" }).click();
+      await expect(happened.getByText("Looks great — verified in browser.")).toBeVisible();
 
       // On phone, verify sticky header and sticky bottom nav stay pinned during scroll
       if (vp.isPhone) {
@@ -345,17 +354,15 @@ for (const vp of VIEWPORTS) {
       await saveScreenshot(page, `${vp.name}-task-detail-light.png`);
 
       await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
-      await expect(page.locator("#task-detail-title")).toHaveCSS(
-        "background-color",
-        DARK_RAISED,
-      );
+      await expect(page.locator(".write")).toHaveCSS("background-color", DARK_RAISED);
+      // The fields under Details are of the old kind and keep their own check in both themes.
+      await page.locator("main summary", { hasText: "Details" }).click();
+      await expect(page.locator("#task-detail-title")).toHaveCSS("background-color", DARK_RAISED);
       await assertScreenLayout(page, `${vp.name}-task-detail-dark`, vp);
       await saveScreenshot(page, `${vp.name}-task-detail-dark.png`);
       await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
-      await expect(page.locator("#task-detail-title")).toHaveCSS(
-        "background-color",
-        LIGHT_RAISED,
-      );
+      await expect(page.locator(".write")).toHaveCSS("background-color", LIGHT_RAISED);
+      await expect(page.locator("#task-detail-title")).toHaveCSS("background-color", LIGHT_RAISED);
 
       // 7. Visit Run Detail directly from the task's Runs card and verify streamed log
       await page.locator('main a[href^="/runs/"]').first().click();
@@ -778,7 +785,7 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByRole("main").getByRole("link", { name: /Ada/ })).toBeVisible();
 
       await openSection(page, vp.isPhone, "Tasks");
-      await page.getByRole("button", { name: "New task" }).click();
+      await openNewTaskForm(page);
       const taskDialog1 = page.getByRole("dialog");
       await taskDialog1.getByLabel("Title").fill("Document runtime notes");
       await taskDialog1
@@ -814,6 +821,8 @@ for (const vp of VIEWPORTS) {
 
       // Verify Handoff link on Task #1 detail opens the handoff page
       await openSection(page, vp.isPhone, "Tasks");
+      // The task is finished by now, so it is under All.
+      await page.getByRole("main").getByRole("link", { name: "All", exact: true }).click();
       await page.getByRole("main").getByRole("link", { name: /Document runtime notes/ }).click();
       await expect(page.getByRole("link", { name: "Handoff" })).toBeVisible();
       await page.getByRole("link", { name: "Handoff" }).click();
@@ -879,7 +888,7 @@ for (const vp of VIEWPORTS) {
 
       // Assign a task to Junior to trigger a proposal
       await openSection(page, vp.isPhone, "Tasks");
-      await page.getByRole("button", { name: "New task" }).click();
+      await openNewTaskForm(page);
       const taskDialog2 = page.getByRole("dialog");
       await taskDialog2.getByLabel("Title").fill("Propose knowledge update");
       await taskDialog2

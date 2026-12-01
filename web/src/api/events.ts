@@ -96,6 +96,8 @@ export const queryKeys = {
   budgetIncidents: (companyId: CompanyId) =>
     ["budget-incidents", companyId] as const,
   costsAll: (companyId: CompanyId) => ["costs", companyId] as const,
+  /** Under `costsAll`, so a usage report or a finished run refreshes it. */
+  taskCosts: (companyId: CompanyId) => ["costs", companyId, "by-task"] as const,
   costs: (
     companyId: CompanyId,
     from: number,

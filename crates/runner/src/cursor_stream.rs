@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::RunEvent;
 use crate::process::StreamParser;
-use crate::summary::one_line;
+use crate::summary::{one_line, tool_input};
 
 /// What is added when a failure reads like a missing sign-in.
 const SIGN_IN_HINT: &str = "Sign in to Cursor by running `cursor-agent login` in a terminal as the same user, \
@@ -109,7 +109,7 @@ impl Parser {
                 }
                 events.push(RunEvent::ToolCall {
                     name,
-                    summary: one_line(&input),
+                    summary: input,
                 });
                 true
             }
@@ -213,7 +213,7 @@ fn text(line: &str) -> RunEvent {
     }
 }
 
-/// A short name and the arguments, as text, of the tool that `tool_call` holds.
+/// A short name and the one-line summary of the arguments of the tool that `tool_call` holds.
 ///
 /// Cursor names the call by its key: `readToolCall`, `writeToolCall` and so on. An MCP tool's
 /// arguments carry the server and the tool; any other tool may use `function`.
@@ -221,23 +221,29 @@ fn describe(key: &str, body: &Value) -> (String, String) {
     if key == "function" {
         let name = body["name"].as_str().unwrap_or("tool").to_owned();
         let input = match &body["arguments"] {
-            Value::String(text) => text.clone(),
-            other => other.to_string(),
+            // Arguments come as JSON text; text that is not JSON stays text.
+            Value::String(text) => {
+                serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.clone()))
+            }
+            other => other.clone(),
         };
-        return (name, input);
+        let summary = tool_input(&name, &input);
+        return (name, summary);
     }
     let args = &body["args"];
     if let (Some(server), Some(tool)) = (
         args["providerIdentifier"].as_str(),
         args["toolName"].as_str(),
     ) {
-        return (format!("mcp__{server}__{tool}"), args["args"].to_string());
+        let name = format!("mcp__{server}__{tool}");
+        let summary = tool_input(&name, &args["args"]);
+        return (name, summary);
     }
     let name = key
         .strip_suffix("ToolCall")
         .filter(|name| !name.is_empty())
         .unwrap_or(key);
-    (name.to_owned(), args.to_string())
+    (name.to_owned(), tool_input(name, args))
 }
 
 /// Whether a completed call worked, and a short account of what came back.
@@ -329,7 +335,7 @@ mod tests {
             events[2],
             RunEvent::ToolCall {
                 name: "read".into(),
-                summary: r#"{"path":"README.md"}"#.into()
+                summary: "README.md".into()
             }
         );
         let RunEvent::ToolResult { name, ok, summary } = &events[3] else {
@@ -501,5 +507,35 @@ mod tests {
                 cost_e7: None
             }]
         );
+    }
+
+    #[test]
+    fn a_call_says_its_path_command_or_function_argument() {
+        let (_, events) = run(&read("mcp-and-errors.jsonl"));
+        assert!(events.contains(&RunEvent::ToolCall {
+            name: "shell".into(),
+            summary: "rm -rf /".into()
+        }));
+        assert!(events.contains(&RunEvent::ToolCall {
+            name: "write".into(),
+            summary: "/etc/x".into()
+        }));
+        // A function's arguments come as JSON text; an unknown tool keeps them whole.
+        assert!(events.contains(&RunEvent::ToolCall {
+            name: "lookup".into(),
+            summary: r#"{"q":1}"#.into()
+        }));
+    }
+
+    #[test]
+    fn the_web_app_reads_what_this_parser_says_of_the_fixtures() {
+        for (name, file) in [
+            ("cursor-docs", "docs-example.jsonl"),
+            ("cursor-mcp", "mcp-and-errors.jsonl"),
+            ("cursor-unknown", "unknown-and-malformed.jsonl"),
+            ("cursor-error", "error-result.jsonl"),
+        ] {
+            crate::summary::check_events_json(name, &run(&read(file)).1);
+        }
     }
 }

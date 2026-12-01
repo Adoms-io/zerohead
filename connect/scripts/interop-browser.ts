@@ -573,7 +573,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
         liveTitle = title;
         // The app opens on Home; the task shows up on Tasks.
         await page.getByRole("link", { name: /^Tasks/ }).filter({ visible: true }).first().click();
-        await page.getByRole("heading", { name: "Tasks", exact: true }).waitFor({ timeout: 15_000 });
+        await page.getByLabel("New task").waitFor({ timeout: 15_000 });
         await local.call("tasks.create", { company_id: id, title });
         await visible(title).waitFor({ timeout: 15_000 });
         await shot("07-live-task");
@@ -589,8 +589,10 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
       await visible(liveTitle).click();
       const marker = secret("BIG");
       const body = `${marker} ${"y".repeat(1_300_000)} END-${marker}`;
-      await page.getByLabel("Add a comment").fill(body);
-      await page.getByRole("button", { name: "Comment" }).click();
+      await page.getByLabel("Write a comment on this task").fill(body);
+      await page.getByRole("button", { name: "Send the comment" }).click();
+      // "What happened" shows one line of a long message; the whole of it is one click away.
+      await page.getByRole("button", { name: "Show all" }).first().click();
       await until("the large comment to be shown", 60_000, () =>
         page.evaluate((end: string) => document.body.innerText.includes(end), `END-${marker}`),
       );

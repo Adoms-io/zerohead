@@ -4,7 +4,8 @@ use zerohead_core::{
     ApprovalResult, ApprovalsDecideParams, ApprovalsGetParams, ApprovalsListParams,
     ApprovalsListResult, BudgetResult, BudgetsAcknowledgeFaultParams, BudgetsDeleteParams,
     BudgetsIncidentsParams, BudgetsIncidentsResult, BudgetsListParams, BudgetsListResult,
-    BudgetsSetParams, CostsSummaryParams, CostsSummaryResult, UsageClearParams, UsageWindowsResult,
+    BudgetsSetParams, CostsByTaskParams, CostsByTaskResult, CostsSummaryParams, CostsSummaryResult,
+    UsageClearParams, UsageWindowsResult,
 };
 
 use crate::AppState;
@@ -16,6 +17,15 @@ pub(crate) fn costs_summary(
 ) -> rpc::Outcome<CostsSummaryResult> {
     let rows = state.engine.cost_summary(&params.company_id, &params)?;
     Ok(CostsSummaryResult { rows })
+}
+
+pub(crate) fn costs_by_task(
+    state: &AppState,
+    params: CostsByTaskParams,
+) -> rpc::Outcome<CostsByTaskResult> {
+    Ok(CostsByTaskResult {
+        rows: state.engine.task_costs(&params.company_id)?,
+    })
 }
 
 pub(crate) fn budgets_list(

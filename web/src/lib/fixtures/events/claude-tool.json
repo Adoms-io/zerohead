@@ -1,0 +1,51 @@
+[
+  {
+    "type": "session",
+    "id": "dcfe83bf-d011-42c1-9ce1-97d203e2f2d5"
+  },
+  {
+    "type": "tool_call",
+    "name": "Bash",
+    "summary": "echo hi"
+  },
+  {
+    "type": "usage_window",
+    "label": "five_hour",
+    "used_pct": 0.0,
+    "resets_at": 1795910400000
+  },
+  {
+    "type": "usage_window",
+    "label": "seven_day",
+    "used_pct": 2.0,
+    "resets_at": 1796490000000
+  },
+  {
+    "type": "tool_result",
+    "name": "Bash",
+    "ok": true,
+    "summary": "hi"
+  },
+  {
+    "type": "text",
+    "text": "done"
+  },
+  {
+    "type": "usage_window",
+    "label": "five_hour",
+    "used_pct": 1.0,
+    "resets_at": 1795910400000
+  },
+  {
+    "type": "usage_window",
+    "label": "seven_day",
+    "used_pct": 2.0,
+    "resets_at": 1796490000000
+  },
+  {
+    "type": "usage",
+    "input_tokens": 4,
+    "output_tokens": 77,
+    "cost_e7": 1393071
+  }
+]

@@ -171,6 +171,7 @@ pub(crate) fn dispatch(
         "memory.approve" => call(raw, |p| memory_approve(state, p)),
         "memory.reject" => call(raw, |p| memory_reject(state, p)),
         "costs.summary" => call(raw, |p| crate::governance::costs_summary(state, p)),
+        "costs.by_task" => call(raw, |p| crate::governance::costs_by_task(state, p)),
         "budgets.list" => call(raw, |p| crate::governance::budgets_list(state, p)),
         "budgets.set" => call(raw, |p| crate::governance::budgets_set(state, p)),
         "budgets.delete" => call(raw, |p| crate::governance::budgets_delete(state, p)),

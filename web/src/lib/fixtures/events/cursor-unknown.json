@@ -1,0 +1,26 @@
+[
+  {
+    "type": "session",
+    "id": "s-odd"
+  },
+  {
+    "type": "text",
+    "text": "{\"type\":\"future_v9_event\",\"payload\":{\"count\":3}}"
+  },
+  {
+    "type": "text",
+    "text": "not json at all {"
+  },
+  {
+    "type": "text",
+    "text": "{\"type\":\"tool_call\",\"subtype\":\"started\",\"call_id\":\"c1\"}"
+  },
+  {
+    "type": "text",
+    "text": "{\"type\":\"tool_call\",\"subtype\":\"weird\",\"call_id\":\"c2\",\"tool_call\":{\"readToolCall\":{\"args\":{}}}}"
+  },
+  {
+    "type": "text",
+    "text": "[1,2,3]"
+  }
+]

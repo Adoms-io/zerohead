@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::RunEvent;
 use crate::claude_stream::{content_text, decimal_to_e7, json_number};
 use crate::process::StreamParser;
-use crate::summary::one_line;
+use crate::summary::{one_line, tool_input};
 
 const UNKNOWN_ERROR: &str = "OpenCode reported an error";
 
@@ -131,16 +131,9 @@ impl Parser {
         } else {
             &message["args"]
         };
-        let summary = if input.is_null() {
-            String::new()
-        } else if let Some(s) = input.as_str() {
-            one_line(s)
-        } else {
-            one_line(&input.to_string())
-        };
         events.push(RunEvent::ToolCall {
             name: name.clone(),
-            summary,
+            summary: tool_input(&name, input),
         });
 
         let status = state["status"]
@@ -404,5 +397,23 @@ mod tests {
         let mut parser = Parser::default();
         parser.line(r#"{"type":"future_v2_event"}"#);
         assert!(parser.zero_exit_succeeds());
+    }
+
+    #[test]
+    fn a_tool_call_says_its_file_or_command() {
+        // OpenCode's schema is not published (`ADAPTER-NOTES.md`): the shapes are assumed.
+        let mut parser = Parser::default();
+        let mut summaries = Vec::new();
+        for line in [
+            r#"{"type":"tool_use","part":{"tool":"read","callID":"a","state":{"input":{"filePath":"src/a.rs"}}}}"#,
+            r#"{"type":"tool_use","part":{"tool":"bash","callID":"b","state":{"input":{"command":"cargo test"}}}}"#,
+        ] {
+            for event in parser.line(line) {
+                if let RunEvent::ToolCall { summary, .. } = event {
+                    summaries.push(summary);
+                }
+            }
+        }
+        assert_eq!(summaries, ["src/a.rs", "cargo test"]);
     }
 }
