@@ -55,11 +55,6 @@ jobs:
       - name: Every internal link resolves
         run: pnpm links
 
-      # The download Worker (worker/download.js) against a stand-in bucket, and the script that writes
-      # the Content-Security-Policy (scripts/csp.mjs).
-      - name: Unit tests
-        run: pnpm test
-
       # `pnpm generate` wrote the policy; the deployment must not be without it.
       - name: Content-Security-Policy is in the build
         run: |

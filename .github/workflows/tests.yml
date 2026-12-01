@@ -1,0 +1,102 @@
+name: Tests
+
+# Every test, on GitHub, only when someone asks: Actions, "Tests", "Run workflow". Nothing runs
+# it by itself. Pull requests get only the fast checks of ci.yml and site.yml; the tests run on
+# the developer's machine before a pull request is opened (AGENTS.md, "Commands"). This is for
+# what a laptop cannot show: Windows and macOS, and the install command on a clean runner.
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Every test runs even after one fails, so one run shows every failure on a system.
+      - name: Test
+        run: cargo test --workspace --no-fail-fast
+
+      - name: The router serves the web app inside the program (embedded-web)
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          ZEROHEAD_EMBED_WEB_DIR: ${{ github.workspace }}/crates/server/tests/web-fixture
+        run: cargo test -p zerohead-server --features embedded-web --test api embedded_web_app
+
+  javascript:
+    name: Web, Connect and website tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Web app
+        run: pnpm --dir web install --frozen-lockfile && pnpm --dir web test
+
+      - name: Connect service
+        run: pnpm --dir connect install --frozen-lockfile && pnpm --dir connect test
+
+      - name: Website (the download Worker and the policy script)
+        run: pnpm --dir site install --frozen-lockfile && pnpm --dir site test
+
+  install:
+    name: Release scripts and install.sh end to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.98.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: The release plan
+        run: scripts/test-release-plan.sh
+
+      - name: The release upload rules
+        run: scripts/test-release-upload.sh
+
+      - name: Build zerohead
+        run: cargo build -p zerohead
+
+      # This build has no web app inside, which is what the release check exists to catch.
+      - name: The release check refuses a program without the web app
+        run: |
+          out="$(scripts/serves-web-app.sh target/debug/zerohead 2>&1)" && { echo "$out"; exit 1; }
+          echo "$out"
+          grep -q 'it serves the placeholder page' <<<"$out"
+
+      - name: Install test
+        run: scripts/test-install.sh --program target/debug/zerohead

@@ -204,15 +204,14 @@ If Studio cannot run there, the fallback in `plan/07` §5 is Decap CMS.
 The site is deployed to Cloudflare Workers (`wrangler.jsonc`): static assets plus the download
 Worker, with `pnpm --dir site generate` and then `wrangler deploy` from `site/`.
 
-**From GitHub.** `.github/workflows/deploy-site.yml` builds and checks the site in a job that has no
-secret, then deploys that build from a second job, the only one with the Cloudflare token, which
-installs Wrangler alone and runs no other package's code. It then runs `scripts/live.sh`, which
-waits until the live site serves the build it just made (the policy header holds hashes only that
-build has), checks `/install.sh` against the installer switch, and asks the download Worker. The release workflow calls it after
-each release, so the site describes the release; its "Run workflow" button, from `main`, deploys a
-change to the site alone. It needs the owner's secrets `CLOUDFLARE_API_TOKEN` (Cloudflare's template
-"Edit Cloudflare Workers", limited to the account and the zone) and `CLOUDFLARE_ACCOUNT_ID`, and does
-nothing without them. Once the repository is public, set the repository variable `SITE_REPO_URL`.
+**From GitHub.** `.github/workflows/deploy-site.yml` deploys the site by itself whenever a change under
+`site/` or `design/` reaches `main`, and only then; its "Run workflow" button deploys `main` by hand. It builds
+the site in a job that has no secret, then deploys that build from a second job, the only one with the
+Cloudflare token, which installs Wrangler alone and runs no other package's code. It then runs
+`scripts/live.sh`, which waits until the live site serves the build it just made (the policy header holds
+hashes only that build has), checks `/install.sh` against the installer switch, and asks the download
+Worker. The secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are set; once the repository is public,
+set the repository variable `SITE_REPO_URL`.
 
 **By hand,** from `site/` with the owner's own wrangler sign-in: the same two commands. The first deploy
 with the Worker binds the R2 bucket `zerohead-downloads`, which must exist in the same account (it
@@ -233,8 +232,8 @@ is true of the build and not of the live site, and the Content-Security-Policy a
 (see "The Content-Security-Policy").
 
 - The Connect service is never deployed from an agent session.
-- The release workflow and the `Deploy website` button deploy the website once the owner has added
-  the two Cloudflare secrets. An agent may also deploy it (`site/` only) from its session when the
+- The website deploys by itself when `site/` or `design/` changes on `main`, and by the `Deploy
+  website` button. An agent may also deploy it (`site/` only) from its session when the
   owner asks for that deploy; a later deploy needs a new ask.
 - The agent uses the access the owner has set up and never runs `wrangler login`.
 - Build with `NUXT_PUBLIC_REPO_URL` set only when that repository is public. While it is empty the

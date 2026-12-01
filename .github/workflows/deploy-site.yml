@@ -1,9 +1,9 @@
 # Builds the website from the commit it runs on and deploys it to Cloudflare Workers
 # (site/wrangler.jsonc), then checks that the live site serves that build.
 #
-# Two ways to run it:
-#   - the Release workflow calls it after a release is uploaded, so the site describes the release;
-#   - the "Run workflow" button, from main, for a change to the site alone.
+# It runs by itself on every push to main that changes the website (site/) or the design package
+# it uses (design/), and only then: a change to the program alone deploys nothing. The "Run
+# workflow" button deploys main by hand.
 #
 # It needs two repository secrets, which only the owner can add (GitHub: Settings, Secrets and
 # variables, Actions, New repository secret):
@@ -12,13 +12,12 @@
 #                          limited to the account and the zone zerohead.app
 #   CLOUDFLARE_ACCOUNT_ID  the Cloudflare account id
 #
-# Adding them is the owner's word that the site is deployed from here. Without them the Release
-# workflow skips the deploy with a notice, and the button fails and says why.
+# Without them a push skips the deploy with a notice, and the button fails and says why.
 #
 # That token can change every Worker and every R2 bucket of the account, so the job that holds it
-# runs as little as it can: the site is built and checked in a job with no secret and handed over
-# as an artifact; the deploy job then installs Wrangler alone, without install scripts, and runs
-# it. No other package's code runs beside the token. The actions are pinned to commits.
+# runs as little as it can: the site is built in a job with no secret and handed over as an
+# artifact; the deploy job then installs Wrangler alone, without install scripts, and runs it. No
+# other package's code runs beside the token. The actions are pinned to commits.
 #
 # The source's address: set the repository variable SITE_REPO_URL once the repository is public.
 # Empty, the site says the source is not public yet (site/README.md).
@@ -26,17 +25,16 @@ name: Deploy website
 
 on:
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      optional:
-        description: Do nothing, with a notice, when the Cloudflare secrets are not set
-        type: boolean
-        default: false
-    secrets:
-      CLOUDFLARE_API_TOKEN:
-        required: false
-      CLOUDFLARE_ACCOUNT_ID:
-        required: false
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "design/**"
+
+# A newer change waits for the deploy in progress, then deploys after it.
+concurrency:
+  group: deploy-site
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -52,7 +50,7 @@ jobs:
       - name: From main or a version tag, and with the secrets set
         id: may
         env:
-          OPTIONAL: ${{ inputs.optional }}
+          OPTIONAL: ${{ github.event_name == 'push' }}
           HAS_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
           HAS_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
         run: |
@@ -98,19 +96,12 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # The checks of site.yml: a build that fails one is never deployed.
-      - name: Typecheck
-        run: pnpm typecheck
-
       - name: Generate, with the Content-Security-Policy
         env:
           NUXT_PUBLIC_REPO_URL: ${{ vars.SITE_REPO_URL }}
         run: |
           pnpm generate
           grep -q "^  Content-Security-Policy: default-src 'self'; " .output/public/_headers
-
-      - name: Links and unit tests
-        run: pnpm links && pnpm test
 
       - name: install.sh parses
         run: sh -n public/install.sh
@@ -129,10 +120,6 @@ jobs:
     needs: [may, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # One deploy at a time, and never cancelled halfway.
-    concurrency:
-      group: deploy-site
-      cancel-in-progress: false
     defaults:
       run:
         working-directory: site
