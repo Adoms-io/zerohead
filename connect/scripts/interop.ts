@@ -1373,7 +1373,7 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     assert(projectEvent["company_id"] === created["id"], "the project event is for another company");
     const statusAnswer = await zh.call("connect.status");
     const server = statusAnswer["server"] as Json;
-    assert(server["api_level"] === 4 && server["min_app_level"] === 1, `server: ${JSON.stringify(server)}`);
+    assert(server["api_level"] === 5 && server["min_app_level"] === 1, `server: ${JSON.stringify(server)}`);
     const status = (statusAnswer["status"] as Json)["devices"] as Json[];
     const me = status.find((entry) => entry["connect_device_id"] === zhDevice.id);
     assert(me && me["sessions"] === 1, `zerohead does not list this session: ${JSON.stringify(status)}`);

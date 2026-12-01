@@ -1,6 +1,7 @@
-//! The `zerohead` binary: `serve`, `pair`, `status`, `service`, `connect` and `disconnect`.
+//! The `zerohead` binary: `serve`, `pair`, `status`, `service`, `harness`, `connect` and `disconnect`.
 
 mod connect;
+mod harness;
 mod service;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -93,6 +94,12 @@ enum Command {
     },
     /// Unlink this computer from Connect, whether or not the service can be reached.
     Disconnect,
+    /// List, install, connect and disconnect the agent tools (Claude Code, Codex, Cursor, OpenCode
+    /// and Pi). Only a connected tool runs agents.
+    Harness {
+        #[command(subcommand)]
+        action: HarnessAction,
+    },
     /// Run zerohead as your own background service, which starts again when you log in.
     Service {
         /// The service's name.
@@ -108,6 +115,36 @@ enum Command {
         runtime: bool,
         #[command(subcommand)]
         action: ServiceAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum HarnessAction {
+    /// Which agent tools are installed and connected, with where they are and their versions.
+    Status {
+        /// One tool: claude_code, codex, cursor, opencode or pi.
+        #[arg(value_parser = harness::parse_name)]
+        name: Option<zerohead_core::AdapterKind>,
+    },
+    /// Install a tool with the vendor's own installer, for you only, never with sudo. The
+    /// vendor's command is printed first and its output follows.
+    Install {
+        #[arg(value_parser = harness::parse_name)]
+        name: zerohead_core::AdapterKind,
+    },
+    /// Check that the tool runs, record it as connected, and add zerohead to its own settings
+    /// where it has such a file. Only a connected tool runs agents.
+    Connect {
+        #[arg(value_parser = harness::parse_name)]
+        name: zerohead_core::AdapterKind,
+        /// The full path of the program, when it is not on PATH.
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Remove exactly what Connect added, and stop agents that use the tool from starting runs.
+    Disconnect {
+        #[arg(value_parser = harness::parse_name)]
+        name: zerohead_core::AdapterKind,
     },
 }
 
@@ -186,6 +223,7 @@ fn main() -> Result<()> {
                 },
                 push: None,
                 connect_url,
+                harness: Default::default(),
             };
             tokio::runtime::Runtime::new()?.block_on(serve(config, !no_pairing_code))
         }
@@ -209,6 +247,12 @@ fn main() -> Result<()> {
             }
         },
         Command::Disconnect => connect::disconnect(&home),
+        Command::Harness { action } => match action {
+            HarnessAction::Status { name } => harness::status(&home, name),
+            HarnessAction::Install { name } => harness::install(&home, name),
+            HarnessAction::Connect { name, path } => harness::connect(&home, name, path.as_deref()),
+            HarnessAction::Disconnect { name } => harness::disconnect(&home, name),
+        },
         Command::Service {
             name,
             runtime,

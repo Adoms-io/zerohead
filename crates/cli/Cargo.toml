@@ -32,4 +32,5 @@ ureq.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+zerohead-fake-agent.workspace = true
 zerohead-link = { workspace = true, features = ["test-support"] }

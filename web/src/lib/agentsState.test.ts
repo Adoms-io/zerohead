@@ -354,3 +354,54 @@ describe("setup steps", () => {
     expect(some.map((s) => s.to)).toEqual(["/agents", "/tasks", "/memory/new", "/settings"]);
   });
 });
+
+describe("an agent tool that is not connected", () => {
+  const tools = [
+    {
+      harness: "claude_code",
+      label: "Claude Code",
+      program: "claude",
+      state: "not_connected",
+      install: { supported: true, command: "x", vendor_url: "https://v.test" },
+    },
+  ] as unknown as NonNullable<AgentsStateInput["harnesses"]>;
+
+  it("needs the owner once, after a stop and before approvals, and counts in Home's sentence", () => {
+    const result = computeAgentsState({
+      agents: [agent("ada"), agent("bo")],
+      approvals: [approval("ap1", "ada", 5)],
+      proposals: [],
+      budgets: { budgets: [] },
+      unseenFailed: [],
+      runs: [],
+      harnesses: tools,
+    });
+    expect(result.state).toBe("needs");
+    expect(result.needs.map((need) => need.kind)).toEqual(["tool_not_connected", "approval"]);
+    const first = result.needs[0];
+    expect(first?.kind === "tool_not_connected" && first.agents.map((a) => a.id)).toEqual(["ada", "bo"]);
+    expect(homeSentence(result, (id) => id, { now: NOW, formatMoney: formatMoneyE7 }).underlined).toBe(
+      "Two things",
+    );
+  });
+
+  it("is nothing for paused agents, other adapters, or a computer that has no tools", () => {
+    const base = { approvals: [], proposals: [], budgets: { budgets: [] }, unseenFailed: [], runs: [] };
+    const state = (agents: Agent[], harnesses: AgentsStateInput["harnesses"]) =>
+      computeAgentsState({ ...base, agents, harnesses }).needs;
+    expect(state([agent("ada", [], { status: "paused" })], tools)).toEqual([]);
+    expect(state([agent("ada", [], { adapter: "http" })], tools)).toEqual([]);
+    expect(state([agent("ada")], undefined)).toEqual([]);
+  });
+
+  it("is the first thing an agent's line says, in amber", () => {
+    const line = agentLine(agent("ada"), {
+      runningRun: null,
+      taskTitle: null,
+      pendingApprovals: 0,
+      now: NOW,
+      waitingFor: tools[0]!,
+    });
+    expect(line).toEqual({ text: "Claude Code is not connected", needsYou: true, ring: "you" });
+  });
+});

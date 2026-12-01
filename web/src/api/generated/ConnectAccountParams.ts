@@ -3,7 +3,7 @@ import type { ConnectAccountMode } from "./ConnectAccountMode";
 
 /**
  * `connect.account`: signs in to the Connect service for the owner and links this computer to
- * that account, as `zerohead connect` does (level 4). The service is the one this computer is
+ * that account, as `zerohead connect` does (level 5). The service is the one this computer is
  * set to offer (`default_service_url`), never one the request names.
  *
  * The server reads `password` apart from the rest (it takes it out before the other fields are

@@ -38,6 +38,7 @@ import {
   LoadingState,
   OfflineState,
 } from "../components/ui";
+import { ToolNotice, useToolWaiting } from "../components/ToolNotice";
 import { formatErrorMessage } from "../lib/errors";
 import { agentHolds, pendingByAgent, runNowErrorMessage } from "../lib/governance";
 import {
@@ -67,6 +68,7 @@ export function AgentDetailPage() {
   const updateAgent = useUpdateAgent();
   const { confirmLeave } = useUnsavedGuard();
   const runAgentNow = useRunAgentNow();
+  const toolWaiting = useToolWaiting(agentQuery.data?.adapter);
   const createTask = useCreateTask();
 
   const [editOpen, setEditOpen] = useState(false);
@@ -205,7 +207,7 @@ export function AgentDetailPage() {
           <Button
             size="sm"
             variant="primary"
-            disabled={agent.status === "paused" || runAgentNow.isPending}
+            disabled={agent.status === "paused" || runAgentNow.isPending || Boolean(toolWaiting)}
             onClick={() => void handleRunNow()}
           >
             <Play className="h-3.5 w-3.5" aria-hidden="true" />
@@ -215,6 +217,7 @@ export function AgentDetailPage() {
       </div>
 
       {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
+      <ToolNotice adapter={agent.adapter} who={agent.name} />
       {actionError ? <InlineAlert>{actionError}</InlineAlert> : null}
 
       <HoldNotice

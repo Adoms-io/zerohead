@@ -9,6 +9,6 @@ export type ConnectStatusResult = { status: ConnectStatus,
  */
 server?: ServerInfo, 
 /**
- * The Connect service this computer offers to link to when it is not linked yet (level 4).
+ * The Connect service this computer offers to link to when it is not linked yet (level 5).
  */
 default_service_url?: string, };

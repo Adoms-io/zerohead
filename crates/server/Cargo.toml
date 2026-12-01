@@ -19,6 +19,7 @@ zerohead-connectors.workspace = true
 zerohead-core.workspace = true
 zerohead-engine.workspace = true
 zerohead-memory.workspace = true
+zerohead-runner.workspace = true
 zerohead-store.workspace = true
 zerohead-link.workspace = true
 axum.workspace = true

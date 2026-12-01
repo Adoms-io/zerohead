@@ -38,12 +38,36 @@ pub struct TestServer {
 }
 
 impl TestServer {
-    /// A server with the real adapters and a fast scheduler.
+    /// A server with the real adapters and a fast scheduler, and every harness connected (to the
+    /// stand-in program, by the same `connect` the owner's button runs).
     pub async fn start() -> Self {
         Self::start_with(|_| {}).await
     }
 
     pub async fn start_with(configure: impl FnOnce(&mut Config)) -> Self {
+        let server = Self::start_unconnected_with(configure).await;
+        server.connect_harnesses().await;
+        server
+    }
+
+    /// Connects Claude Code, Codex, Cursor, OpenCode and Pi, each with the stand-in program.
+    pub async fn connect_harnesses(&self) {
+        let fake = zerohead_fake_agent::binary_path();
+        for kind in zerohead_runner::harness::HARNESSES {
+            self.server
+                .harnesses()
+                .connect(kind, fake.to_str())
+                .await
+                .unwrap_or_else(|error| panic!("could not connect {kind:?}: {error}"));
+        }
+    }
+
+    /// A server where nothing is connected yet, as after an update.
+    pub async fn start_unconnected() -> Self {
+        Self::start_unconnected_with(|_| {}).await
+    }
+
+    pub async fn start_unconnected_with(configure: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config {
             home: dir.path().join("data"),
@@ -57,6 +81,12 @@ impl TestServer {
             },
             push: Some(Arc::new(NoPush)),
             connect_url: None,
+            harness: zerohead_server::harness::HarnessOptions {
+                // Cursor's settings file goes here, never to the real home folder.
+                home: Some(dir.path().join("home")),
+                search: Some(Vec::new()),
+                ..Default::default()
+            },
         };
         configure(&mut config);
         let server = Server::start(config).await.unwrap();

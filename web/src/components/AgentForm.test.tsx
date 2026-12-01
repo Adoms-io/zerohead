@@ -5,6 +5,10 @@ import type { Agent } from "../api/types";
 import { withoutAdapter } from "../test/noAdapter";
 import { AgentForm } from "./AgentForm";
 
+// The note about an agent tool that is not connected needs the app's connection; its own test is
+// in AgentTools.test.tsx.
+vi.mock("./ToolNotice", () => ({ ToolNotice: () => null }));
+
 const BOSS: Agent = {
   id: "a-boss",
   name: "Grace",

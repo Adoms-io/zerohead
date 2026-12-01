@@ -219,6 +219,10 @@ pub(crate) fn dispatch(
         "connect.status" => call(raw, |_: Empty| crate::connect::status(state)),
         "connect.refuse" => call(raw, |p| crate::connect::refuse(state, p)),
         "connect.allow" => call(raw, |p| crate::connect::allow(state, p)),
+        "harness.list" => call(raw, |_: Empty| harnesses_list(state)),
+        "harness.disconnect" => call(raw, |p| harness_disconnect(state, p)),
+        "harness.install" => call(raw, |p| harness_install(state, p)),
+        "harness.waiting" => call(raw, |p| harness_waiting(state, p)),
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -511,6 +515,37 @@ fn agents_run_now(state: &AppState, p: AgentsRunNowParams) -> Outcome<Empty> {
         .engine
         .run_now(&p.company_id, &p.agent_id, p.task_id.as_ref())?;
     Ok(Empty {})
+}
+
+// Agent harnesses
+
+fn harnesses_list(state: &AppState) -> Outcome<HarnessesResult> {
+    Ok(HarnessesResult {
+        harnesses: state.harnesses.list()?,
+    })
+}
+
+// `harness.check` and `harness.connect` run a program for a moment, so they are answered on a
+// task of their own (`ws.rs`), like `connectors.test`, and are not dispatched here.
+
+fn harness_disconnect(state: &AppState, p: HarnessParams) -> Outcome<HarnessResult> {
+    let (harness, notice) = state.harnesses.disconnect(p.harness)?;
+    Ok(HarnessResult { harness, notice })
+}
+
+fn harness_install(state: &AppState, p: HarnessInstallParams) -> Outcome<HarnessResult> {
+    Ok(HarnessResult {
+        harness: state
+            .harnesses
+            .start_install(p.harness, p.confirm.as_deref())?,
+        notice: None,
+    })
+}
+
+fn harness_waiting(state: &AppState, p: HarnessWaitingParams) -> Outcome<HarnessWaitingResult> {
+    Ok(HarnessWaitingResult {
+        agents: state.harnesses.waiting(&p.company_id)?,
+    })
 }
 
 // Tasks

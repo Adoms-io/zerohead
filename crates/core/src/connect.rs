@@ -11,16 +11,18 @@ use crate::ids::DeviceId;
 /// an older computer apart. 1: `server` in `auth.login` and `connect.status`, the
 /// `device_refused` close reason, and batches for relay sessions. 2: the seen mark on runs
 /// (`seen_at`, `runs.mark_seen`, `run.updated`) and `runs.list {unseen_failed}`. 3: `costs.by_task`.
-/// 4: pairing a device by code from the app (`connect.account`, `connect.pair_start`,
+/// 4: `harness.*`, the list of agent harnesses and their connection; an agent whose harness is
+/// not connected starts no run.
+/// 5: pairing a device by code from the app (`connect.account`, `connect.pair_start`,
 /// `connect.pair_cancel`, `connect.remove_device`, `pairing` in `connect.status`).
-pub const API_LEVEL: u32 = 4;
+pub const API_LEVEL: u32 = 5;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
 pub const MIN_APP_LEVEL: u32 = 1;
 
 /// What a client learns about the server it talks to, in `auth.login` and `connect.status`:
-/// `{"version": "0.1.0", "api_level": 4, "min_app_level": 1}`.
+/// `{"version": "0.1.0", "api_level": 5, "min_app_level": 1}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ServerInfo {
@@ -107,7 +109,7 @@ pub struct ConnectStatus {
     /// When the next connection attempt is due, while `offline`.
     pub retry_at: Option<i64>,
     pub devices: Vec<ConnectDevice>,
-    /// The pairing code on show, if the owner asked for one (level 4). Never the code itself:
+    /// The pairing code on show, if the owner asked for one (level 5). Never the code itself:
     /// that goes only to the connection that asked for it.
     #[serde(default)]
     pub pairing: Option<PairingState>,

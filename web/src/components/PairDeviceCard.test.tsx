@@ -26,7 +26,7 @@ const LINKED = {
   account: { user_id: "u1", email: "owner@example.com", name: "Owner" },
   relay: "online" as const,
 };
-const SERVER = { version: "0.1.0", api_level: 4, min_app_level: 1 };
+const SERVER = { version: "0.1.0", api_level: 5, min_app_level: 1 };
 /** Made up here, at run time: no line of this file looks like a real password. */
 const PASSWORD = `pw-${"x".repeat(4)}-${6_001_234}`;
 const CODE = "K7QM3-XWD9P";
@@ -193,7 +193,7 @@ describe("Pair a device, in the app the computer serves", () => {
   });
 
   it("an older computer is told to update, and is offered nothing it cannot do", async () => {
-    await mount({ status: NOT_LINKED, server: { version: "0.1.0", api_level: 3, min_app_level: 1 } });
+    await mount({ status: NOT_LINKED, server: { version: "0.1.0", api_level: 4, min_app_level: 1 } });
     expect(await screen.findByText(/cannot show a pairing code/)).toBeInTheDocument();
     expect(screen.queryByLabelText("Password")).toBeNull();
   });

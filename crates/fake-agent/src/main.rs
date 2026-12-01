@@ -59,6 +59,9 @@
 //! - `cursor_unknown`: unknown and malformed lines among the known ones, then a normal end.
 //! - `cursor_zero_exit_error`: a `result` line with `is_error: true`, then exit 0.
 //!
+//! `--version` and the sign-in status commands (`auth status`, `login status`, `status`) answer at
+//! once, as a harness that is signed in, whatever the scenario.
+//!
 //! `ZEROHEAD_FAKE_REPORT`, when set, is a path. At startup the process writes a JSON object
 //! there describing its arguments and the MCP config file. The token itself is never written.
 //!
@@ -85,11 +88,31 @@ enum Format {
     Plain,
 }
 
+/// What Connect asks of a harness without sending a prompt: `--version`, and the sign-in status
+/// commands of the real CLIs (`auth status`, `login status`, `status`). Always signed in.
+fn probe(args: &[String]) -> Option<ExitCode> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        ["--version"] => {
+            println!("fake-agent 1.0.0 (stand-in)");
+            Some(ExitCode::SUCCESS)
+        }
+        ["auth" | "login", "status"] | ["status"] => {
+            println!("Logged in as stand-in");
+            Some(ExitCode::SUCCESS)
+        }
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let scenario = std::env::var(SCENARIO).unwrap_or_else(|_| "text_only".to_owned());
     if scenario == "hang_leaf" {
         return hang_leaf();
+    }
+    if let Some(code) = probe(&args) {
+        return code;
     }
     if args.first().map(String::as_str) == Some("mcp") {
         return mcp_command(&args);

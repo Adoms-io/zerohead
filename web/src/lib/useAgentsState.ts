@@ -3,6 +3,8 @@ import {
   useAgents,
   useApprovals,
   useBudgets,
+  useHarnesses,
+  useHarnessWaiting,
   useMemoryProposals,
   useRuns,
 } from "../api/hooks";
@@ -10,6 +12,7 @@ import { useApi } from "../api/provider";
 import { hasSeenMark } from "../api/serverInfo";
 import type { CompanyId } from "../api/types";
 import { computeAgentsState, type AgentsStateResult } from "./agentsState";
+import { unconnectedTools } from "./harness";
 
 /** The newest runs: the ones going now and the ones that ended today come from here. */
 export const RECENT_RUNS = { limit: 100 } as const;
@@ -32,6 +35,13 @@ export function useAgentsState(companyId: CompanyId | null) {
   const seenMark = hasSeenMark(connection.server);
   const unseenFailed = useRuns(seenMark ? companyId : null, UNSEEN_FAILED_RUNS);
   const runs = useRuns(companyId, RECENT_RUNS);
+  // Asked only of a computer that has agent tools; `data` stays undefined on an older one, and
+  // a failed or slow answer never holds the rest of the state back.
+  const harnesses = useHarnesses();
+  const harnessWaiting = useHarnessWaiting(
+    companyId,
+    unconnectedTools(agents.data ?? [], harnesses.data).length > 0,
+  );
 
   const queries = [agents, approvals, proposals, budgets, ...(seenMark ? [unseenFailed] : []), runs];
   const ready = queries.every((q) => q.data !== undefined || q.isError);
@@ -46,6 +56,8 @@ export function useAgentsState(companyId: CompanyId | null) {
       budgets: budgets.data ?? { budgets: [] },
       unseenFailed: seenMark ? (unseenFailed.data ?? []) : [],
       runs: runs.data ?? [],
+      harnesses: harnesses.data,
+      harnessWaiting: harnessWaiting.data,
     });
   }, [
     companyId,
@@ -57,6 +69,8 @@ export function useAgentsState(companyId: CompanyId | null) {
     budgets.data,
     unseenFailed.data,
     runs.data,
+    harnesses.data,
+    harnessWaiting.data,
   ]);
 
   return {
@@ -68,6 +82,7 @@ export function useAgentsState(companyId: CompanyId | null) {
     unseenFailed: seenMark ? (unseenFailed.data ?? []) : [],
     budgets: budgets.data ?? { budgets: [] },
     runs: runs.data ?? [],
+    harnesses: harnesses.data,
     retry: () => {
       for (const q of queries) if (q.isError) void q.refetch();
     },

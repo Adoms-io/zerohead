@@ -47,7 +47,7 @@ afterEach(() => window.localStorage.clear());
 describe("removing a device in Remote access", () => {
   it("asks first, says what it does, and then removes the device by its ID at the service", async () => {
     const sent: SentFrame[] = [];
-    await mountLocal(4, sent);
+    await mountLocal(5, sent);
     const user = userEvent.setup();
     expect(await screen.findByText("Work laptop")).toBeInTheDocument();
     const row = screen.getByText("Work laptop").closest("li")!;
@@ -62,7 +62,7 @@ describe("removing a device in Remote access", () => {
   });
 
   it("offers no removal on a computer that cannot do it", async () => {
-    await mountLocal(3, []);
+    await mountLocal(4, []);
     expect(await screen.findByText("Work laptop")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Remove/ })).toBeNull();
   });

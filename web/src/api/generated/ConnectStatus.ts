@@ -25,7 +25,7 @@ detail: string | null,
  */
 retry_at: number | null, devices: Array<ConnectDevice>, 
 /**
- * The pairing code on show, if the owner asked for one (level 4). Never the code itself:
+ * The pairing code on show, if the owner asked for one (level 5). Never the code itself:
  * that goes only to the connection that asked for it.
  */
 pairing: PairingState | null, };
