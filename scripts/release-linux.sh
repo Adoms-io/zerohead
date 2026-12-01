@@ -49,6 +49,8 @@ if readelf -d "$bin" | grep -q NEEDED; then
   exit 1
 fi
 [ "$("$bin" --version)" = "zerohead $version" ] || { echo "$bin --version is wrong" >&2; exit 1; }
+# And it must serve the web app that was built into it, not the placeholder page.
+scripts/serves-web-app.sh "$bin"
 
 echo "== the archive"
 stage="$(mktemp -d)"

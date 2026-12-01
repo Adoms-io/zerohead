@@ -110,7 +110,7 @@ Written on 2026-11-30, after pull requests #12 to #19 were merged into `main` an
 
 **To publish the first Linux release**
 
-1. Add a check that the released program serves the web app. Nothing in the release workflow asks the release program for a page today: `scripts/test-install.sh` checks it only where a user service manager exists, the runner has none, and `scripts/release-linux.sh` checks only the linking and `--version`. Start the release program by hand (temporary home, free port), ask for `/`, and fail on the placeholder page.
+1. Done on 2026-12-01: a check that the released program serves the web app. `scripts/serves-web-app.sh` starts a program on a data folder and a free port of its own, asks for the page and one of its scripts, and fails on the placeholder page. `scripts/release-linux.sh` runs it before packing, so the release workflow cannot upload a program without the web app. Before, `scripts/test-install.sh` checked this only where a user service manager exists, and the runner has none.
 2. The owner adds three repository secrets: `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` (top of `.github/workflows/release.yml`).
 3. Push the tag `v0.1.0` from `main`. The release workflow builds, tests and uploads to the bucket.
 4. Check `https://zerohead.app/download/latest/linux-x86_64` and the archive it names, and how the real bucket answers a range past the end (`curl -i -H 'Range: bytes=999999999-' https://zerohead.app/download/latest/linux-x86_64`).
