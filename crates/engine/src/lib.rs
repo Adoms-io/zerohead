@@ -6,6 +6,7 @@
 pub mod agent_config;
 mod approvals;
 mod budgets;
+mod harness;
 pub mod memory;
 mod prompt;
 mod run_log;
@@ -15,6 +16,7 @@ pub mod tree;
 mod usage;
 
 pub use approvals::ApprovalAsk;
+pub use harness::not_connected_message;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -48,6 +50,9 @@ pub struct EngineConfig {
     pub runs_per_hour: u32,
     /// The tool endpoint agents are given, such as `http://127.0.0.1:4747/mcp`.
     pub mcp_url: Option<String>,
+    /// Only an agent whose harness the owner connected starts a run (HTTP and process agents have
+    /// no harness). On unless a test of the engine itself swaps in its own adapters.
+    pub require_connected_harness: bool,
     pub adapters: AdapterSource,
 }
 
@@ -59,6 +64,7 @@ impl Default for EngineConfig {
             run_timeout: Duration::from_secs(30 * 60),
             runs_per_hour: 12,
             mcp_url: None,
+            require_connected_harness: true,
             adapters: Arc::new(zerohead_runner::adapter),
         }
     }

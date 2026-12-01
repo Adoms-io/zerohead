@@ -65,6 +65,31 @@ pub(crate) fn ensure_entry(cursor_dir: &Path) -> Result<Outcome, String> {
 
 /// The same without the in-process lock, so a test can race it.
 pub(crate) fn ensure_entry_unlocked(cursor_dir: &Path) -> Result<Outcome, String> {
+    edit_unlocked(cursor_dir, with_entry)
+}
+
+/// Removes zerohead's entry, and only an entry that is exactly the one zerohead adds, leaving
+/// every other byte of the file as it was. `AlreadyThere` here means there was nothing to remove.
+/// The messages are the ones a run would give, reworded for the owner (`for_connect`).
+pub(crate) fn remove_entry(cursor_dir: &Path) -> Result<Outcome, String> {
+    let _guard = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    edit_unlocked(cursor_dir, without_entry)
+}
+
+/// Words made for a run, said to the owner pressing Connect or Disconnect: nothing was started.
+pub(crate) fn for_connect(message: &str) -> String {
+    message
+        .replace(" and did not start the run", "")
+        .replace(" The run did not start; try again.", " Try again.")
+        .replace(" The run did not start.", "")
+}
+
+fn edit_unlocked(
+    cursor_dir: &Path,
+    edit: fn(&str) -> Result<Option<String>, String>,
+) -> Result<Outcome, String> {
     let shown = file_in(cursor_dir);
     // A file that is a link (a dotfiles manager does this) is changed where it points, so the
     // link itself is never replaced by a plain file. A link to nothing is left as it is.
@@ -95,7 +120,7 @@ pub(crate) fn ensure_entry_unlocked(cursor_dir: &Path) -> Result<Outcome, String
             })?,
             None => "",
         };
-        let after = match with_entry(text) {
+        let after = match edit(text) {
             Ok(Some(text)) => text,
             Ok(None) => return Ok(Outcome::AlreadyThere),
             Err(why) => {
@@ -340,6 +365,61 @@ pub(crate) fn with_entry(text: &str) -> Result<Option<String>, String> {
             Ok(Some(insert_member(text, &top_members, &wrapper, newline)))
         }
     }
+}
+
+/// `text` without zerohead's entry, or `None` when it has none. An entry of the name that is not
+/// exactly the one zerohead adds is the owner's and is an error, not removed.
+pub(crate) fn without_entry(text: &str) -> Result<Option<String>, String> {
+    let bom = if text.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let body = &text[bom..];
+    if body.trim().is_empty() {
+        return Ok(None);
+    }
+    let document: Value =
+        serde_json::from_str(body).map_err(|error| format!("cannot be read as JSON ({error})"))?;
+    let Some(known) = document
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .filter(|known| known.contains_key(SERVER))
+    else {
+        return Ok(None);
+    };
+    if known[SERVER] != entry() {
+        return Err(format!(
+            "has an entry named `{SERVER}` that is not zerohead's. zerohead does not change \
+             entries it did not add"
+        ));
+    }
+    let bytes = text.as_bytes();
+    let top = members(bytes, skip_space(bytes, bom));
+    let servers: Vec<&Member> = top
+        .items
+        .iter()
+        .filter(|item| item.key == "mcpServers")
+        .collect();
+    if servers.len() != 1 {
+        return Err("has `mcpServers` more than once".to_owned());
+    }
+    let inner = members(bytes, servers[0].value_start);
+    let Some(at) = inner.items.iter().position(|item| item.key == SERVER) else {
+        return Ok(None);
+    };
+    if inner.items.iter().filter(|item| item.key == SERVER).count() > 1 {
+        return Err(format!("has `{SERVER}` more than once"));
+    }
+    let (from, to) = if inner.items.len() == 1 {
+        // The section stays, empty.
+        (inner.open + 1, servers[0].value_end - 1)
+    } else if let Some(next) = inner.items.get(at + 1) {
+        (inner.items[at].key_start, next.key_start)
+    } else {
+        (inner.items[at - 1].value_end, inner.items[at].value_end)
+    };
+    Ok(Some(format!("{}{}", &text[..from], &text[to..])))
 }
 
 /// `"name": <compact json>`.
@@ -710,5 +790,57 @@ mod tests {
             assert_eq!(new.matches("zerohead").count(), 1, "{new}");
             assert!(new.contains("\"other\": 1"));
         }
+    }
+
+    #[test]
+    fn removing_the_entry_is_the_exact_inverse_of_adding_it() {
+        for old in [
+            "{\r\n\t\"mcpServers\": {\r\n\t\t\"a\":   {\"command\" : \"x\"},\r\n\t\t\"b\": {\"url\": \"http://h/\"}\r\n\t},\r\n\t\"other\": [1, 2.50]\r\n}\r\n",
+            r#"{"mcpServers":{"a":{"url":"http://a/"}}}"#,
+            "{\n  \"theme\": 1\n}\n",
+            r#"{"mcpServers": {}}"#,
+        ] {
+            let added = with_entry(old).unwrap().unwrap();
+            let removed = without_entry(&added).unwrap().unwrap();
+            // What is left says the same as before, and every member the owner had is as it was.
+            let before: Value = serde_json::from_str(old).unwrap();
+            let after: Value = serde_json::from_str(&removed).unwrap();
+            let mut expected = before.clone();
+            if before.get("mcpServers").is_none() {
+                expected["mcpServers"] = json!({});
+            }
+            assert_eq!(after, expected, "{old}");
+            assert_eq!(without_entry(&removed).unwrap(), None, "{old}");
+        }
+        // When the entry was not the first or only one, the text is byte for byte what it was.
+        let old = "{\n  \"mcpServers\": {\n    \"a\": {\"url\": \"http://a/\"}\n  }\n}\n";
+        let added = with_entry(old).unwrap().unwrap();
+        assert_eq!(without_entry(&added).unwrap().unwrap(), old);
+    }
+
+    #[test]
+    fn an_entry_that_is_not_zeroheads_is_never_removed() {
+        let owners = r#"{"mcpServers": {"zerohead": {"url": "http://mine/"}}}"#;
+        let error = without_entry(owners).unwrap_err();
+        assert!(error.contains("not zerohead's"), "{error}");
+        assert_eq!(without_entry("").unwrap(), None);
+        assert_eq!(without_entry("{}").unwrap(), None);
+        assert!(without_entry("{nope").is_err());
+    }
+
+    #[test]
+    fn what_a_run_would_say_is_reworded_for_connect() {
+        let text = "Cursor's MCP settings file /x/mcp.json has `mcpServers` more than once. zerohead did not change it and did not start the run. Fix or remove the file, then try again.";
+        let said = for_connect(text);
+        assert!(!said.contains("start the run"), "{said}");
+        assert!(said.contains("zerohead did not change it."), "{said}");
+        assert_eq!(
+            for_connect("could not write. The run did not start."),
+            "could not write."
+        );
+        assert_eq!(
+            for_connect("kept changing. The run did not start; try again."),
+            "kept changing. Try again."
+        );
     }
 }

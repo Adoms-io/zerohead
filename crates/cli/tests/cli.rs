@@ -278,3 +278,102 @@ fn version_prints_the_version() {
         format!("zerohead {}", env!("CARGO_PKG_VERSION"))
     );
 }
+
+/// `zerohead harness ...` with a home folder and `PATH` of its own, so nothing real is seen.
+fn harness(home: &Path, user_home: &Path, args: &[&str]) -> Output {
+    zerohead(home, &[&["harness"], args].concat())
+        .env("HOME", user_home)
+        .env("USERPROFILE", user_home)
+        .env("PATH", "")
+        // A workspace test build turns the runner's guard on, which takes this program's own
+        // HOME for the real one. It is a temporary folder here, so the guard may stand down.
+        .env("ZEROHEAD_REAL_AGENTS", "1")
+        .output()
+        .unwrap()
+}
+
+fn said(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[test]
+fn harness_connect_and_disconnect_work_without_a_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, user) = (dir.path().join("data"), dir.path().join("user"));
+    std::fs::create_dir_all(&user).unwrap();
+    let fake = zerohead_fake_agent::binary_path();
+    let fake = fake.to_str().unwrap();
+
+    let all = harness(&home, &user, &["status"]);
+    assert!(all.status.success(), "{}", said(&all));
+    let all = said(&all);
+    for label in ["Claude Code", "Codex", "Cursor", "OpenCode", "Pi"] {
+        assert!(all.contains(label), "{label} missing:\n{all}");
+    }
+    assert!(!all.contains("is connected"), "{all}");
+    assert!(all.contains("not installed"), "{all}");
+
+    let missing = harness(&home, &user, &["connect", "claude"]);
+    assert!(!missing.status.success());
+    assert!(
+        said(&missing).contains("was not found"),
+        "{}",
+        said(&missing)
+    );
+    let not_a_tool = harness(&home, &user, &["connect", "http"]);
+    assert!(!not_a_tool.status.success());
+    assert!(said(&not_a_tool).contains("not an agent tool"));
+
+    let connected = harness(&home, &user, &["connect", "claude_code", "--path", fake]);
+    assert!(connected.status.success(), "{}", said(&connected));
+    let connected = said(&connected);
+    assert!(connected.contains("fake-agent 1.0.0"), "{connected}");
+    assert!(
+        connected.contains("Claude Code is connected"),
+        "{connected}"
+    );
+    assert!(
+        Store::open(&home)
+            .unwrap()
+            .harness_connection(zerohead_core::AdapterKind::ClaudeCode)
+            .unwrap()
+            .is_some()
+    );
+    let one = said(&harness(&home, &user, &["status", "claude"]));
+    assert!(one.contains("connected") && one.contains(fake), "{one}");
+
+    let gone = harness(&home, &user, &["disconnect", "claude"]);
+    assert!(gone.status.success(), "{}", said(&gone));
+    assert!(said(&gone).contains("start no new run"));
+    assert!(
+        Store::open(&home)
+            .unwrap()
+            .harness_connection(zerohead_core::AdapterKind::ClaudeCode)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn harness_connect_adds_cursors_entry_under_the_users_home_and_disconnect_removes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (home, user) = (dir.path().join("data"), dir.path().join("user"));
+    std::fs::create_dir_all(&user).unwrap();
+    let fake = zerohead_fake_agent::binary_path();
+    let fake = fake.to_str().unwrap();
+    let settings = user.join(".cursor/mcp.json");
+
+    let connected = harness(&home, &user, &["connect", "cursor", "--path", fake]);
+    assert!(connected.status.success(), "{}", said(&connected));
+    assert!(said(&connected).contains("mcp.json"));
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(text.contains("${env:ZEROHEAD_MCP_TOKEN}"), "{text}");
+    let gone = harness(&home, &user, &["disconnect", "cursor"]);
+    assert!(gone.status.success(), "{}", said(&gone));
+    let text = std::fs::read_to_string(&settings).unwrap();
+    assert!(!text.contains("zerohead"), "{text}");
+}

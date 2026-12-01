@@ -11,7 +11,9 @@ use crate::ids::DeviceId;
 /// an older computer apart. 1: `server` in `auth.login` and `connect.status`, the
 /// `device_refused` close reason, and batches for relay sessions. 2: the seen mark on runs
 /// (`seen_at`, `runs.mark_seen`, `run.updated`) and `runs.list {unseen_failed}`. 3: `costs.by_task`.
-pub const API_LEVEL: u32 = 3;
+/// 4: `harness.*`, the list of agent harnesses and their connection; an agent whose harness is
+/// not connected starts no run.
+pub const API_LEVEL: u32 = 4;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

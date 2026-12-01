@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { mergeRunLogEntries, queryKeys } from "./events";
 import { fetchHealth } from "./http";
 import { useApi } from "./provider";
-import { hasSeenMark, hasTaskCosts } from "./serverInfo";
+import { hasHarnesses, hasSeenMark, hasTaskCosts } from "./serverInfo";
 import { isApiError } from "./types";
 import type {
   Agent,
@@ -47,6 +47,9 @@ import type {
   CostGroup,
   CostSummaryRow,
   DeviceId,
+  HarnessConnectParams,
+  HarnessInfo,
+  HarnessParams,
   TaskCostRow,
   MemoryApproveParams,
   MemoryChangeDiffResult,
@@ -1141,6 +1144,74 @@ export function useClearUsageWindow() {
       void queryClient.invalidateQueries({ queryKey: queryKeys.usageWindows() });
     },
   });
+}
+
+// Agent tools (harnesses)
+
+/**
+ * The agent tools of the computer. Only asked of a computer that has them (HARNESS_API_LEVEL);
+ * `data` is undefined on an older one. While an install runs, the list is asked every second so
+ * its output streams in.
+ */
+export function useHarnesses() {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  const supported = hasHarnesses(connection.server);
+  return useQuery<HarnessInfo[]>({
+    queryKey: queryKeys.harnesses(),
+    queryFn: async () => (await client.rpc("harness.list")).harnesses,
+    enabled: connected && supported,
+    refetchInterval: (query) =>
+      query.state.data?.some((h) => h.install.run?.state === "running") ? 1_000 : false,
+  });
+}
+
+function useHarnessMutation<P>(call: (params: P) => Promise<HarnessInfo>) {
+  const queryClient = useQueryClient();
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.harnesses() });
+    // Whether agents wait changes with a connection.
+    void queryClient.invalidateQueries({ queryKey: ["agents"] });
+  };
+  return useMutation({
+    mutationFn: call,
+    onSuccess: (harness) => {
+      queryClient.setQueryData<HarnessInfo[]>(queryKeys.harnesses(), (prev) =>
+        prev?.map((h) => (h.harness === harness.harness ? harness : h)),
+      );
+      refresh();
+    },
+    onError: refresh,
+  });
+}
+
+/** Runs the program's `--version` and sign-in status. Changes nothing. */
+export function useCheckHarness() {
+  const { client } = useApi();
+  return useHarnessMutation<HarnessConnectParams>(
+    async (params) => (await client.rpc("harness.check", params)).harness,
+  );
+}
+
+export function useConnectHarness() {
+  const { client } = useApi();
+  return useHarnessMutation<HarnessConnectParams>(
+    async (params) => (await client.rpc("harness.connect", params)).harness,
+  );
+}
+
+export function useDisconnectHarness() {
+  const { client } = useApi();
+  return useHarnessMutation<HarnessParams>(
+    async (params) => (await client.rpc("harness.disconnect", params)).harness,
+  );
+}
+
+export function useInstallHarness() {
+  const { client } = useApi();
+  return useHarnessMutation<HarnessParams>(
+    async (params) => (await client.rpc("harness.install", params)).harness,
+  );
 }
 
 // Connectors

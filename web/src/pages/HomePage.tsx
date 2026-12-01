@@ -41,6 +41,7 @@ import {
 } from "../lib/agentsState";
 import { formatErrorMessage } from "../lib/errors";
 import { utcMonthStart } from "../lib/governance";
+import { AGENT_TOOLS_PATH, nameList } from "../lib/harness";
 import { formatProposalAuthor } from "../lib/memory";
 import { latestStep } from "../lib/whatHappened";
 import { formatMoneyE7, sumE7 } from "../lib/money";
@@ -139,6 +140,26 @@ export function HomePage() {
             <button type="button" className={main} onClick={() => setDialog({ type: "budget", scope: "company" })}>
               Raise budget
             </button>
+          </Slip>
+        );
+      }
+      case "tool_not_connected": {
+        const { tool, agents } = item;
+        const names = nameList(agents.map((agent) => agent.name));
+        return (
+          <Slip
+            say={
+              <>
+                <b>{tool.label}</b> is not connected.
+              </>
+            }
+            meta={`${names} ${agents.length === 1 ? "waits" : "wait"} for it and will not start a run. ${
+              tool.state === "not_installed" ? "Install it first, then connect it." : "Connect it to let them work."
+            }`}
+          >
+            <Link to={AGENT_TOOLS_PATH} className={main}>
+              Open Agent tools
+            </Link>
           </Slip>
         );
       }

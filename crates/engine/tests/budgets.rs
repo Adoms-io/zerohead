@@ -122,6 +122,7 @@ fn engine_on(store: Arc<Store>, scripted: &Arc<Scripted>) -> Engine {
             mcp_url: Some("http://127.0.0.1:9/mcp".into()),
             max_runs: 4,
             runs_per_hour: 100,
+            require_connected_harness: false,
             adapters: Arc::new(move |_| Ok(adapter.clone() as Arc<dyn AgentAdapter>)),
             ..EngineConfig::default()
         },

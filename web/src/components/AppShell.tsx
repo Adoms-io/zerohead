@@ -18,9 +18,10 @@ import {
   useTasks,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { Agent, Company, Run } from "../api/types";
+import type { Agent, Company, HarnessInfo, Run } from "../api/types";
 import { agentLine, type AgentsStateResult } from "../lib/agentsState";
 import { pendingByAgent, totalCosts } from "../lib/governance";
+import { waitingFor } from "../lib/harness";
 import { formatMoneyE7 } from "../lib/money";
 import {
   dismissPwaUpdate,
@@ -92,6 +93,7 @@ function useAgentRows(
   pending: ReturnType<typeof pendingByAgent>,
   taskTitle: (id: string | null) => string | null,
   now: number,
+  harnesses: readonly HarnessInfo[] | undefined,
 ): AgentRowData[] {
   return useMemo(() => {
     const runningBy = new Map<string, Run>();
@@ -107,10 +109,11 @@ function useAgentRows(
           taskTitle: taskTitle(runningRun?.task_id ?? null),
           pendingApprovals: pending.get(agent.id) ?? 0,
           now,
+          waitingFor: agent.status === "active" ? waitingFor(agent, harnesses) : null,
         }),
       };
     });
-  }, [agents, result, pending, taskTitle, now]);
+  }, [agents, result, pending, taskTitle, now, harnesses]);
 }
 
 export function AppShell({ companies }: { companies: Company[] }) {
@@ -139,7 +142,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
     return (id: string | null) => (id ? (byId.get(id) ?? null) : null);
   }, [tasks]);
   const pending = useMemo(() => pendingByAgent(state.approvals), [state.approvals]);
-  const rows = useAgentRows(state.agents, result, pending, taskTitle, now);
+  const rows = useAgentRows(state.agents, result, pending, taskTitle, now, state.harnesses);
 
   const needsCount = result?.needs.length ?? 0;
   const anyRunning = (result?.running.length ?? 0) > 0;
