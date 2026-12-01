@@ -47,7 +47,7 @@ Contributing that shows a build command (`cargo`, `pnpm`, `git clone`, `rustup`)
 | `server/routes/` | `search.json` (the search data), `sitemap.xml`, `robots.txt`, all written as files at build time |
 | `public/` | `install.sh` (the install command, served at `/install.sh` only with the switch on), `home-needs.png` (the designed Home), `favicon.svg`, `og.png`, `_redirects` (`/docs` to Install, and the pages that moved), `.assetsignore` (keeps Nuxt's `200.html` fallback from being served) |
 | `worker/download.js` | The Worker: answers `/download/*` from the R2 bucket `zerohead-downloads`, and nothing else |
-| `scripts/` | `links.mjs`, `check.mjs` (starts `wrangler dev --local` for the build and stops it by its process group), `csp.mjs` (writes the Content-Security-Policy; `csp.test.mjs` tests it), `assets.mjs`, `download.test.mjs` (the Worker against a stand-in bucket) |
+| `scripts/` | `live.sh` (checks that the live site serves the build on disk; the deploy workflow runs it), `links.mjs`, `check.mjs` (starts `wrangler dev --local` for the build and stops it by its process group), `csp.mjs` (writes the Content-Security-Policy; `csp.test.mjs` tests it), `assets.mjs`, `download.test.mjs` (the Worker against a stand-in bucket) |
 | `wrangler.jsonc` | The Cloudflare Workers deployment: the static files of `.output/public`, the Worker for `/download/*` only (`assets.run_worker_first`), and the bucket binding `DOWNLOADS` |
 
 ## Settings
@@ -202,7 +202,19 @@ If Studio cannot run there, the fallback in `plan/07` §5 is Decap CMS.
 ## Deploying
 
 The site is deployed to Cloudflare Workers (`wrangler.jsonc`): static assets plus the download
-Worker, with `pnpm --dir site generate` and then `wrangler deploy` from `site/`. The first deploy
+Worker, with `pnpm --dir site generate` and then `wrangler deploy` from `site/`.
+
+**From GitHub.** `.github/workflows/deploy-site.yml` builds and checks the site in a job that has no
+secret, then deploys that build from a second job, the only one with the Cloudflare token, which
+installs Wrangler alone and runs no other package's code. It then runs `scripts/live.sh`, which
+waits until the live site serves the build it just made (the policy header holds hashes only that
+build has), checks `/install.sh` against the installer switch, and asks the download Worker. The release workflow calls it after
+each release, so the site describes the release; its "Run workflow" button, from `main`, deploys a
+change to the site alone. It needs the owner's secrets `CLOUDFLARE_API_TOKEN` (Cloudflare's template
+"Edit Cloudflare Workers", limited to the account and the zone) and `CLOUDFLARE_ACCOUNT_ID`, and does
+nothing without them. Once the repository is public, set the repository variable `SITE_REPO_URL`.
+
+**By hand,** from `site/` with the owner's own wrangler sign-in: the same two commands. The first deploy
 with the Worker binds the R2 bucket `zerohead-downloads`, which must exist in the same account (it
 does, private; it holds the releases since 0.1.0).
 
@@ -221,8 +233,9 @@ is true of the build and not of the live site, and the Content-Security-Policy a
 (see "The Content-Security-Policy").
 
 - The Connect service is never deployed from an agent session.
-- An agent may deploy the website (`site/` only) when the owner asks for that deploy. A later deploy
-  needs a new ask, unless the owner has said to keep the site in step with `main`.
+- The release workflow and the `Deploy website` button deploy the website once the owner has added
+  the two Cloudflare secrets. An agent may also deploy it (`site/` only) from its session when the
+  owner asks for that deploy; a later deploy needs a new ask.
 - The agent uses the access the owner has set up and never runs `wrangler login`.
 - Build with `NUXT_PUBLIC_REPO_URL` set only when that repository is public. While it is empty the
   site says the source is not public yet.
