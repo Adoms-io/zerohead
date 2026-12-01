@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::RunEvent;
 use crate::claude_stream::{content_text, decimal_to_e7, json_number};
 use crate::process::StreamParser;
-use crate::summary::one_line;
+use crate::summary::{one_line, tool_input};
 
 #[derive(Debug, Default)]
 pub struct Parser {
@@ -157,14 +157,7 @@ impl Parser {
         if let Some(id) = message["toolCallId"].as_str() {
             self.tools.insert(id.to_owned(), name.clone());
         }
-        let args = &message["args"];
-        let summary = if args.is_null() {
-            String::new()
-        } else if let Some(text) = args.as_str() {
-            one_line(text)
-        } else {
-            one_line(&args.to_string())
-        };
+        let summary = tool_input(&name, &message["args"]);
         vec![RunEvent::ToolCall { name, summary }]
     }
 
@@ -396,7 +389,7 @@ mod tests {
             [
                 RunEvent::ToolCall {
                     name: "bash".into(),
-                    summary: r#"{"command":"ls -la"}"#.into(),
+                    summary: "ls -la".into(),
                 },
                 RunEvent::ToolResult {
                     name: "bash".into(),
@@ -507,5 +500,33 @@ mod tests {
             }]
         );
         assert_eq!(parser.result_text().as_deref(), Some("Hello!"));
+    }
+
+    #[test]
+    fn a_tool_call_says_its_file_or_command() {
+        let mut parser = Parser::default();
+        let mut summaries = Vec::new();
+        for line in [
+            r#"{"type":"tool_execution_start","toolCallId":"1","toolName":"read","args":{"path":"src/a.rs"}}"#,
+            r#"{"type":"tool_execution_start","toolCallId":"2","toolName":"write","args":{"path":"src/b.rs","content":"x"}}"#,
+            r#"{"type":"tool_execution_start","toolCallId":"3","toolName":"bash","args":{"command":"cargo test"}}"#,
+        ] {
+            for event in parser.line(line) {
+                if let RunEvent::ToolCall { summary, .. } = event {
+                    summaries.push(summary);
+                }
+            }
+        }
+        assert_eq!(summaries, ["src/a.rs", "src/b.rs", "cargo test"]);
+    }
+
+    #[test]
+    fn the_web_app_reads_what_this_parser_says_of_the_fixtures() {
+        for (name, file) in [
+            ("pi-tool", "docs-example-tool.jsonl"),
+            ("pi-pieces", "docs-example-message-update.jsonl"),
+        ] {
+            crate::summary::check_events_json(name, &parse_fixture(file).0);
+        }
     }
 }

@@ -120,6 +120,20 @@ pub struct CostSummaryRow {
     pub unpriced_output_tokens: i64,
 }
 
+/// What one task has cost so far, over all its runs (`costs.by_task`). A task with no usage
+/// report at all has no row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TaskCostRow {
+    pub task_id: TaskId,
+    /// The priced spend of its runs, added up. `None` when no run of the task reported a price:
+    /// an unknown price is never $0.
+    pub cost_e7: Option<i64>,
+    /// Some usage of the task has no price: a report without one (Codex, Cursor), or a run
+    /// that ended without any report and was charged an estimate.
+    pub unpriced: bool,
+}
+
 /// Spend that could not be recorded for a company. While it is set no run starts in that company.
 /// Only the owner clears it (`budgets.acknowledge_fault`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -241,6 +255,19 @@ pub struct CostsSummaryParams {
 #[ts(export)]
 pub struct CostsSummaryResult {
     pub rows: Vec<CostSummaryRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CostsByTaskParams {
+    pub company_id: CompanyId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct CostsByTaskResult {
+    /// One row per task that has any usage, in task ID order. Every month, not only this one.
+    pub rows: Vec<TaskCostRow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -11,7 +11,9 @@ export interface TaskCommentsProps {
   agentsById: Map<AgentId, Agent>;
   loading?: boolean;
   submitting?: boolean;
-  onAddComment: (body: string) => Promise<void> | void;
+  /** The task's page writes from its docked box, so it asks for the list only. */
+  listOnly?: boolean;
+  onAddComment?: (body: string) => Promise<void> | void;
 }
 
 export function TaskComments({
@@ -19,6 +21,7 @@ export function TaskComments({
   agentsById,
   loading = false,
   submitting = false,
+  listOnly = false,
   onAddComment,
 }: TaskCommentsProps) {
   const [body, setBody] = useState("");
@@ -33,7 +36,7 @@ export function TaskComments({
     }
     setError(null);
     try {
-      await onAddComment(trimmed);
+      await onAddComment?.(trimmed);
       setBody("");
     } catch (err) {
       setError(formatErrorMessage(err, "Could not post comment."));
@@ -94,15 +97,9 @@ export function TaskComments({
                         aria-hidden="true"
                       />
                     ) : isAgent ? (
-                      <Bot
-                        className="h-3.5 w-3.5 text-[var(--accent)]"
-                        aria-hidden="true"
-                      />
+                      <Bot className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
                     ) : (
-                      <User
-                        className="h-3.5 w-3.5 text-[var(--text-muted)]"
-                        aria-hidden="true"
-                      />
+                      <User className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
                     )}
                     {actorLabel}
                   </span>
@@ -123,35 +120,37 @@ export function TaskComments({
         </ul>
       )}
 
-      <form onSubmit={handleSubmit} className="space-y-2 pt-1">
-        <label htmlFor="task-comment-input" className="sr-only">
-          Add a comment
-        </label>
-        <Textarea
-          id="task-comment-input"
-          rows={3}
-          placeholder="Add a comment… (Ctrl+Enter to send)"
-          value={body}
-          onChange={(e) => setBody(e.target.value)}
-          onKeyDown={handleKeyDown}
-          readOnly={submitting}
-          aria-busy={submitting}
-        />
-        {error ? (
-          <p role="alert" className="text-xs text-[var(--danger)]">
-            {error}
-          </p>
-        ) : null}
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs text-[var(--text-muted)]">
-            Commenting wakes the assigned agent
-          </span>
-          <Button type="submit" variant="primary" size="sm" disabled={submitting}>
-            <Send className="h-3.5 w-3.5" aria-hidden="true" />
-            {submitting ? "Sending…" : "Comment"}
-          </Button>
-        </div>
-      </form>
+      {listOnly ? null : (
+        <form onSubmit={handleSubmit} className="space-y-2 pt-1">
+          <label htmlFor="task-comment-input" className="sr-only">
+            Add a comment
+          </label>
+          <Textarea
+            id="task-comment-input"
+            rows={3}
+            placeholder="Add a comment… (Ctrl+Enter to send)"
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            onKeyDown={handleKeyDown}
+            readOnly={submitting}
+            aria-busy={submitting}
+          />
+          {error ? (
+            <p role="alert" className="text-xs text-[var(--danger)]">
+              {error}
+            </p>
+          ) : null}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-[var(--text-muted)]">
+              Commenting wakes the assigned agent
+            </span>
+            <Button type="submit" variant="primary" size="sm" disabled={submitting}>
+              <Send className="h-3.5 w-3.5" aria-hidden="true" />
+              {submitting ? "Sending…" : "Comment"}
+            </Button>
+          </div>
+        </form>
+      )}
     </section>
   );
 }

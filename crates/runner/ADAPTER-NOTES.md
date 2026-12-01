@@ -14,6 +14,12 @@ Captured on this machine for parser authors. Versions below are the installed CL
 - Codex runs used `--ephemeral` and `--ignore-user-config`, so they did not load `~/.codex/config.toml` and did not write a resumable session file (help text). Auth still uses `CODEX_HOME`.
 - Redacted absolute home paths in the Claude JSONL to `<redacted-home>`. Codex streams had none. Session ids are unchanged.
 
+## What a tool call's `summary` holds
+
+A `tool_call` event's `summary` is what the app's "What happened" turns into a sentence (`plan/07` §3), so it holds the one argument that says what the call does, on one line (cut at 300 characters): the file (`file_path`, `filePath`, `path`, `notebook_path`), the command, the pattern or query, the address, a sub-agent's description, and for zerohead's own tools the page, the query, the status or the title. `summary::tool_input` does this for Claude Code, OpenCode, Pi and Cursor, and for Codex's MCP calls; Codex's `command_execution` keeps its command, its `web_search` its query, and a `file_change` lists the paths of its changes. A tool the table does not know, or a known one without its argument, keeps the whole input as one line, as before. Secrets configured on the agent are still replaced in every summary before it is stored. Tool results keep their own summary of the output; the app never says it.
+
+The parsers' output for the captured and documented fixtures is stored as JSON in `web/src/lib/fixtures/events/`, and a test in each parser (`the_web_app_reads_what_this_parser_says_of_the_fixtures`) fails when a file is out of date; `ZEROHEAD_UPDATE_FIXTURES=1 cargo test -p zerohead-runner` rewrites them. The app's tests say those events in words.
+
 ## Proxy settings of the child
 
 Every child process an adapter starts (Claude Code, Codex, OpenCode, Cursor, Pi and `process`) inherits the server's environment, including `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY`, so the agent's own traffic to its model provider still uses the owner's proxy. Because the agent calls zerohead's `/mcp` on loopback with the per-run token, `platform::command` sets `NO_PROXY` and `no_proxy` to whatever the server's `NO_PROXY` and `no_proxy` list plus `127.0.0.1`, `localhost` and `::1` (each once), so that request is never proxied. The agent's `env` setting is applied after this, so an owner can replace `NO_PROXY` on purpose. Proven with the fake agent for all six adapters that start a program; whether each real CLI honours `NO_PROXY` is its own behaviour and is unverified.

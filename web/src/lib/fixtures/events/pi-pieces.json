@@ -1,0 +1,12 @@
+[
+  {
+    "type": "text",
+    "text": "Hello "
+  },
+  {
+    "type": "usage",
+    "input_tokens": 100,
+    "output_tokens": 1,
+    "cost_e7": 0
+  }
+]

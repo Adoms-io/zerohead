@@ -12,6 +12,7 @@ import {
 import { useApi } from "../api/provider";
 import {
   isApiError,
+  type AdapterKind,
   type Agent,
   type Approval,
   type Budget,
@@ -21,10 +22,7 @@ import {
   type Task,
 } from "../api/types";
 import { AgentFace } from "../components/AgentFace";
-import { ApprovalDecision } from "../components/ApprovalDecision";
-import { ExternalActionCard } from "../components/connectors/ExternalActionCard";
-import { SafeMarkdown } from "../components/memory/SafeMarkdown";
-import { latestStep } from "../components/RunLogView";
+import { ApproveSheet, taskLabel } from "../components/ApproveSheet";
 import { Sheet } from "../components/Sheet";
 import { BudgetForm } from "../components/spending/BudgetForm";
 import { TaskCreateForm } from "../components/TaskCreateForm";
@@ -44,6 +42,7 @@ import {
 import { formatErrorMessage } from "../lib/errors";
 import { utcMonthStart } from "../lib/governance";
 import { formatProposalAuthor } from "../lib/memory";
+import { latestStep } from "../lib/whatHappened";
 import { formatMoneyE7, sumE7 } from "../lib/money";
 import { useAgentsState } from "../lib/useAgentsState";
 import { useNow, useThisMonth } from "../lib/useNow";
@@ -55,10 +54,6 @@ type Dialog =
   | { type: "acknowledge"; fault: SpendFault }
   | { type: "task"; title: string }
   | null;
-
-function taskLabel(task: Task | undefined): string | null {
-  return task ? `Task ${task.number}, ${task.title}` : null;
-}
 
 /**
  * Home: the inbox. One sentence says the agents' state, then what needs the owner (at most three
@@ -306,6 +301,7 @@ export function HomePage() {
                     companyId={companyId}
                     run={run}
                     name={nameOf(run.agent_id)}
+                    adapter={agentsById.get(run.agent_id)?.adapter ?? null}
                     taskTitle={run.task_id ? (tasksById.get(run.task_id)?.title ?? null) : null}
                     now={now}
                   />
@@ -457,17 +453,20 @@ function RunningRow({
   companyId,
   run,
   name,
+  adapter,
   taskTitle,
   now,
 }: {
   companyId: CompanyId;
   run: Run;
   name: string;
+  adapter: AdapterKind | null;
   taskTitle: string | null;
   now: number;
 }) {
   const log = useRunLog(companyId, run.id);
-  const step = latestStep(log.data);
+  // The same words as the task's page ("What happened"), so both say the same thing.
+  const step = latestStep(log.data, { adapter });
   return (
     <li className="run-row">
       <AgentFace name={name} ring="working" />
@@ -551,71 +550,6 @@ function FinishedRow({
         </Link>
       </div>
     </li>
-  );
-}
-
-function ApproveSheet({
-  companyId,
-  approval,
-  agentName,
-  task,
-  now,
-  onClose,
-  onDecided,
-}: {
-  companyId: CompanyId;
-  approval: Approval;
-  agentName: string;
-  task: Task | undefined;
-  now: number;
-  onClose: () => void;
-  /** The decision was saved; the message is the one the approval's own page shows. */
-  onDecided: (message: string) => void;
-}) {
-  const [stale, setStale] = useState<string | null>(null);
-  return (
-    <Sheet
-      open
-      onOpenChange={(open) => {
-        if (!open) onClose();
-      }}
-      title="Approve this request?"
-      description={`${agentName} asked ${agoWords(approval.created_at, now)}.`}
-    >
-      <div className="space-y-4">
-        {stale ? <InlineAlert className="text-sm">{stale}</InlineAlert> : null}
-        <div className="space-y-2">
-          <p className="text-sm font-semibold break-words text-[var(--text)]">{approval.title}</p>
-          {taskLabel(task) ? (
-            <p className="text-xs text-[var(--text-muted)]">{taskLabel(task)}</p>
-          ) : null}
-          {approval.external ? (
-            <ExternalActionCard approval={approval} />
-          ) : approval.details.trim() ? (
-            <SafeMarkdown content={approval.details} />
-          ) : (
-            <p className="text-sm text-[var(--text-muted)]">The agent gave no details.</p>
-          )}
-          <Link
-            to={`/approvals/${approval.id}`}
-            onClick={onClose}
-            className="inline-flex min-h-11 items-center text-sm underline underline-offset-2 sm:min-h-0"
-          >
-            Open the approval
-          </Link>
-        </div>
-        {stale ? null : (
-          <ApprovalDecision
-            companyId={companyId}
-            approval={approval}
-            agentName={agentName}
-            initialChoice="approved"
-            onDecided={onDecided}
-            onStale={setStale}
-          />
-        )}
-      </div>
-    </Sheet>
   );
 }
 

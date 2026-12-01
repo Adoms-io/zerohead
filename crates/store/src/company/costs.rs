@@ -2,12 +2,12 @@
 
 use rusqlite::{TransactionBehavior, params};
 use zerohead_core::{
-    AdapterKind, AgentId, CostGroup, CostId, CostSummaryRow, RunId, enum_str, now_ms,
+    AdapterKind, AgentId, CostGroup, CostId, CostSummaryRow, RunId, TaskCostRow, enum_str, now_ms,
 };
 
 use super::CompanyDb;
 use crate::Result;
-use crate::db::get_opt_id;
+use crate::db::{get_id, get_opt_id};
 
 /// One `Usage` event to store. A null `cost_e7` is unpriced.
 pub struct NewCost<'a> {
@@ -119,6 +119,31 @@ impl CompanyDb {
             spend_e7,
             unsettled_runs,
         })
+    }
+
+    /// What each task has cost, over all its runs and all time: the priced rows added up, and
+    /// whether any usage of the task has no price (a report without one, or an estimate charged
+    /// to a run that ended without a report). A task with no cost row has no row here, and a
+    /// task with no priced row has `cost_e7: None`, never 0.
+    pub fn task_costs(&self) -> Result<Vec<TaskCostRow>> {
+        let conn = self.conn();
+        let mut statement = conn.prepare(
+            "SELECT runs.task_id,
+                    SUM(CASE WHEN costs.estimate = 0 THEN costs.cost_e7 END),
+                    MAX(costs.estimate = 1 OR costs.cost_e7 IS NULL)
+             FROM costs JOIN runs ON runs.id = costs.run_id
+             WHERE runs.task_id IS NOT NULL
+             GROUP BY runs.task_id
+             ORDER BY runs.task_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok(TaskCostRow {
+                task_id: get_id(row, "task_id")?,
+                cost_e7: row.get(1)?,
+                unpriced: row.get::<_, i64>(2)? != 0,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// `to` is exclusive. Priced cost and unpriced tokens stay in separate columns.

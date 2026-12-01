@@ -1,0 +1,420 @@
+/*
+ * The Tasks list and one task's page (plan/07 §3), after plan/07-mockups/app.html. Plain classes,
+ * tokens only (design/tokens.css); the shell, Home and the shared pieces (.col, .say, .sub,
+ * .slip, .btn, .write) are in shell.css.
+ */
+
+/* A state dot: a ring for "nothing yet", water for what runs, amber for what waits on the owner. */
+.dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 7px;
+  border: 1.5px solid var(--text-muted);
+  border-radius: 50%;
+  vertical-align: 1px;
+}
+.dot[data-tone="alive"] {
+  border: 0;
+  background: var(--water);
+}
+.dot[data-tone="you"] {
+  border: 0;
+  background: var(--light);
+}
+.you-text {
+  color: var(--light);
+}
+.alert-icon {
+  /* The reset makes every svg a block; this one sits in a line of words. */
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  margin-right: 6px;
+  vertical-align: -2px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+}
+
+/* ---------- the list ---------- */
+.filters {
+  margin-top: 18px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.filter {
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 11px;
+  border-radius: var(--rounded-control);
+  font-size: 13.5px;
+  color: var(--text-secondary);
+}
+.filter:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.filter[aria-current="true"] {
+  background: var(--current);
+  color: var(--text);
+  font-weight: 600;
+}
+.filter-count {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.filter-count[data-you="true"] {
+  color: var(--light);
+}
+
+.more-filters {
+  margin-top: 6px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.more-filters > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 0 11px;
+  border-radius: var(--rounded-control);
+  cursor: pointer;
+  list-style: none;
+}
+.more-filters > summary::-webkit-details-marker {
+  display: none;
+}
+.more-filters > summary:hover {
+  color: var(--text-secondary);
+  background: var(--hover);
+}
+.more-filters-body {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 4px 2px;
+}
+.more-filters-body label {
+  display: grid;
+  gap: 3px;
+  font-size: 12.5px;
+}
+.more-filters-body select {
+  height: 34px;
+  min-width: 160px;
+  padding: 0 8px;
+  border: 1px solid var(--field-line);
+  border-radius: var(--rounded-control);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+}
+
+.task-list {
+  margin-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.task-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--line);
+  color: inherit;
+}
+.task-row:hover {
+  background: var(--hover);
+}
+.task-main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  line-height: 1.35;
+}
+.task-title {
+  font-size: 14.5px;
+  font-weight: 550;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.task-sub {
+  font-size: 13px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.task-state {
+  flex: none;
+  min-width: 158px;
+  max-width: 210px;
+  font-size: 13px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+.task-state[data-tone="you"] {
+  color: var(--light);
+}
+.task-cost {
+  flex: none;
+  min-width: 52px;
+  text-align: right;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+/* ---------- one task ---------- */
+.crumb {
+  margin-bottom: 4px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.crumb a:hover {
+  color: var(--text-secondary);
+  text-decoration: underline;
+}
+.meta-row {
+  margin-top: 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 16px;
+  font-size: 13.5px;
+  color: var(--text-secondary);
+}
+.who {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text);
+  font-weight: 600;
+}
+.face-sm {
+  width: 22px;
+  height: 22px;
+  font-size: 11px;
+}
+.cmd {
+  margin-top: 10px;
+  padding: 9px 11px;
+  border-radius: 6px;
+  background: var(--page);
+  font: 13px/1.5 var(--font-code);
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  transition: background-color 0.5s var(--ease);
+}
+.slip-tall {
+  align-items: flex-start;
+}
+.slip-tall .slip-acts {
+  padding-top: 2px;
+}
+.task-note {
+  margin-top: 12px;
+  font-size: 14px;
+  color: var(--text-secondary);
+}
+
+.steps {
+  border-top: 1px solid var(--line);
+}
+.step {
+  display: flex;
+  gap: 14px;
+  padding: 9px 2px;
+  border-bottom: 1px solid var(--line);
+  font-size: 14.5px;
+  line-height: 1.45;
+}
+.when {
+  flex: none;
+  min-width: 38px;
+  padding-top: 1px;
+  font-size: 13px;
+  white-space: nowrap;
+  color: var(--text-muted);
+}
+.steps[data-wide="true"] .when {
+  min-width: 92px;
+}
+.step-body {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.step-body b {
+  font-weight: 650;
+}
+.step-body code {
+  font: 13px var(--font-code);
+  color: var(--text-secondary);
+}
+.step-body a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.step[data-tone="you"] .step-body {
+  color: var(--light);
+}
+.step-full {
+  display: block;
+  margin-top: 4px;
+  white-space: pre-wrap;
+  color: var(--text-secondary);
+}
+.link-btn {
+  margin-left: 8px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text-muted);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.link-btn:hover {
+  color: var(--text-secondary);
+}
+.raw {
+  margin-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 20px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.raw a,
+.raw button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.raw a:hover,
+.raw button:hover {
+  color: var(--text-secondary);
+}
+.raw-panel {
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text-secondary);
+}
+.raw-panel code {
+  font: 13px var(--font-code);
+}
+.raw-panel a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.task-details {
+  margin-top: 28px;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+}
+.task-details > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
+  margin-top: 4px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-muted);
+  list-style: none;
+}
+.task-details > summary::-webkit-details-marker {
+  display: none;
+}
+.task-details > summary:hover {
+  color: var(--text-secondary);
+}
+.task-details-body {
+  display: grid;
+  gap: 20px;
+  padding: 8px 0 8px;
+}
+
+.dock-note {
+  margin-top: 6px;
+  padding: 0 4px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+.dock-note[role="alert"] {
+  color: var(--text);
+}
+
+@media (max-width: 900px) {
+  .task-state {
+    min-width: 120px;
+  }
+}
+
+@media (max-width: 599.98px) {
+  .task-cost {
+    display: none;
+  }
+  .task-state {
+    min-width: 0;
+    max-width: 38%;
+  }
+  .task-row {
+    min-height: 52px;
+  }
+  .filter {
+    height: 44px;
+    padding: 0 8px;
+  }
+  .more-filters > summary,
+  .task-details > summary {
+    min-height: 44px;
+  }
+  .raw a,
+  .raw button {
+    min-height: 44px;
+  }
+  .link-btn {
+    min-height: 44px;
+  }
+  .step {
+    gap: 10px;
+  }
+  .steps[data-wide="true"] .when {
+    min-width: 70px;
+  }
+  .more-filters-body select {
+    height: 44px;
+    min-width: 0;
+    width: 100%;
+  }
+  .more-filters-body label {
+    flex: 1 1 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cmd {
+    transition: none;
+  }
+}
+
+/* The sentence under the steps has no line of its own: the last step's line is above it. */
+.steps + .home-note {
+  border-top: 0;
+}

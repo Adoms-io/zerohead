@@ -1,0 +1,285 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it } from "vitest";
+import type { Agent, AgentHold, Approval, Run, Task, TaskCostRow } from "../api/types";
+import { ADA, NEVER_ANSWERED, RpcFailure, renderInShell, type RpcHandlers } from "../test/harness";
+import { TasksPage } from "./TasksPage";
+
+const ROUTES = [
+  { path: "tasks", element: <TasksPage /> },
+  { path: "tasks/:taskId", element: <div>One task</div> },
+];
+
+const NOW = Date.now();
+const BO: Agent = { ...ADA, id: "agent-2", name: "Bo", title: "Designer" };
+
+function task(number: number, title: string, extra: Partial<Task> = {}): Task {
+  return {
+    id: `task-${number}`,
+    number,
+    title,
+    description: "",
+    status: "todo",
+    kind: "work",
+    priority: "medium",
+    project_id: null,
+    assignee_agent_id: ADA.id,
+    parent_task_id: null,
+    created_by: "user",
+    checkout_run_id: null,
+    blocked_by: [],
+    status_version: 1,
+    created_at: NOW - 3_600_000,
+    updated_at: NOW - 600_000 - number,
+    ...extra,
+  };
+}
+
+function run(id: string, taskId: string, status: Run["status"], extra: Partial<Run> = {}): Run {
+  return {
+    id,
+    agent_id: ADA.id,
+    task_id: taskId,
+    status,
+    started_at: NOW - 180_000,
+    finished_at: status === "running" ? null : NOW - 60_000,
+    exit_code: null,
+    error: null,
+    session_id: null,
+    result_text: null,
+    input_tokens: null,
+    output_tokens: null,
+    cost_e7: null,
+    created_at: NOW - 180_000,
+    updated_at: NOW - 60_000,
+    ...extra,
+  };
+}
+
+function approval(id: string, taskId: string): Approval {
+  return {
+    id,
+    kind: "risky_step",
+    title: "Run the migration",
+    details: "It changes the database.",
+    agent_id: ADA.id,
+    run_id: "run-0",
+    task_id: taskId,
+    blocked_task: false,
+    status: "pending",
+    decided_by: null,
+    decided_at: null,
+    reason: null,
+    created_at: NOW - 240_000,
+    updated_at: NOW - 240_000,
+  };
+}
+
+const WAITING = task(14, "Fix the login redirect");
+const FAILED = task(15, "Answer the refund question", { status: "in_progress" });
+const RUNNING = task(16, "Compare competitor pricing", { status: "in_progress" });
+const NOBODY = task(17, "Write the December changelog", { assignee_agent_id: null });
+const DONE = task(18, "Update the pricing page", { status: "done" });
+
+const COSTS: TaskCostRow[] = [
+  { task_id: "task-18", cost_e7: 4_200_000, unpriced: false },
+  { task_id: "task-16", cost_e7: 380_000, unpriced: true },
+  { task_id: "task-15", cost_e7: null, unpriced: true },
+];
+
+const FULL: RpcHandlers = {
+  "agents.list": () => ({ agents: [ADA, BO] }),
+  "tasks.list": () => ({ tasks: [WAITING, FAILED, RUNNING, NOBODY, DONE] }),
+  "approvals.list": () => ({ approvals: [approval("ap-1", "task-14")] }),
+  "runs.list": (p) => ({
+    runs: p.unseen_failed
+      ? [run("run-f", "task-15", "failed")]
+      : [run("run-r", "task-16", "running"), run("run-f", "task-15", "failed")],
+  }),
+  "costs.by_task": () => ({ rows: COSTS }),
+  "projects.list": () => ({
+    projects: [{ id: "proj-1", name: "Website", path: "/work/site", environment: "local", created_at: 1, updated_at: 1 }],
+  }),
+};
+
+afterEach(() => {
+  window.localStorage.clear();
+});
+
+async function tasks(handlers: RpcHandlers = FULL, entry = "/tasks", serverApiLevel?: number) {
+  return renderInShell({
+    entry,
+    routes: ROUTES,
+    handlers,
+    ...(serverApiLevel !== undefined ? { serverApiLevel } : {}),
+  });
+}
+
+const title = () => screen.getByRole("heading", { level: 1 });
+const rows = () => within(screen.getByRole("main")).queryAllByRole("link", { name: /Task \d+/ });
+const rowOf = (name: RegExp) => within(screen.getByRole("main")).getByRole("link", { name });
+
+describe("Tasks", () => {
+  it("says there are no tasks yet, in a sentence, and the box to write one is there", async () => {
+    await tasks({});
+    await waitFor(() => expect(title()).toHaveTextContent("No tasks yet."));
+    expect(screen.getByText("Write one below and give it to an agent.")).toBeInTheDocument();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByLabelText("New task")).toBeInTheDocument();
+  });
+
+  it("says what is happening while it loads", async () => {
+    await tasks({ "tasks.list": () => NEVER_ANSWERED });
+    expect(title()).toHaveTextContent("One moment.");
+    expect(screen.getByText("Loading your tasks.")).toBeInTheDocument();
+    expect(rows()).toHaveLength(0);
+  });
+
+  it("says when it could not load", async () => {
+    await tasks({
+      "tasks.list": () => {
+        throw new RpcFailure("internal", "the database is locked");
+      },
+    });
+    expect(await screen.findByText("the database is locked")).toBeInTheDocument();
+  });
+
+  it("titles the list with what waits on the owner, and lists what waits first", async () => {
+    await tasks();
+    await waitFor(() => expect(title()).toHaveTextContent("Two tasks wait on you."));
+    expect(title().querySelector("u")).toHaveTextContent("Two tasks");
+    // Four open and one running; "finished today" counts a done task of this device's day.
+    expect(screen.getByText(/Four open, one running/)).toBeInTheDocument();
+    // Open (the default): the two that wait, then the one that runs, then the rest.
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    expect(rows().map((r) => r.textContent)).toEqual([
+      expect.stringContaining("Fix the login redirect"),
+      expect.stringContaining("Answer the refund question"),
+      expect.stringContaining("Compare competitor pricing"),
+      expect.stringContaining("Write the December changelog"),
+    ]);
+  });
+
+  it("says each state in words, with the agent, the project and the cost", async () => {
+    await tasks();
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    const waiting = rowOf(/Fix the login redirect/);
+    expect(waiting).toHaveTextContent("Task 14. Ada.");
+    expect(waiting).toHaveTextContent("Waiting on you");
+    expect(waiting).toHaveAttribute("href", "/tasks/task-14");
+    // A failed run not yet opened is amber "Failed".
+    expect(rowOf(/Answer the refund question/)).toHaveTextContent("Failed");
+    // A run going says how long; its cost is priced, and some usage is not.
+    const running = rowOf(/Compare competitor pricing/);
+    expect(running).toHaveTextContent("Running, 3 min");
+    expect(within(running).getByLabelText("$0.038 so far, and some usage has no price")).toHaveTextContent("$0.038+");
+    expect(rowOf(/Write the December changelog/)).toHaveTextContent("Nobody yet.");
+    expect(rowOf(/Write the December changelog/)).toHaveTextContent("Needs an agent");
+    // No usage report at all: no cost, and never $0.
+    expect(rowOf(/Write the December changelog/)).not.toHaveTextContent("$");
+    // Usage with no price at all says so.
+    expect(rowOf(/Answer the refund question/)).toHaveTextContent("No price");
+  });
+
+  it("keeps the filter in the address, and each filter shows what it names", async () => {
+    const user = userEvent.setup();
+    const { router } = await tasks();
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    const filters = screen.getByRole("navigation", { name: "Show tasks" });
+    expect(within(filters).getByRole("link", { name: /^Open/ })).toHaveAttribute("aria-current", "true");
+
+    await user.click(within(filters).getByRole("link", { name: /^Waiting on you/ }));
+    expect(router.state.location.search).toBe("?show=waiting");
+    await waitFor(() => expect(rows()).toHaveLength(2));
+    expect(within(filters).getByRole("link", { name: /^Waiting on you/ })).toHaveAttribute("aria-current", "true");
+
+    await user.click(within(filters).getByRole("link", { name: "Finished" }));
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    expect(rowOf(/Update the pricing page/)).toHaveTextContent("Finished 10 minutes ago");
+    expect(rowOf(/Update the pricing page/)).toHaveTextContent("$0.42");
+
+    await user.click(within(filters).getByRole("link", { name: "All" }));
+    await waitFor(() => expect(rows()).toHaveLength(5));
+
+    // Back keeps the choice before it.
+    await router.navigate(-1);
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    expect(router.state.location.search).toBe("?show=finished");
+  });
+
+  it("opens on the filter the address names, and says when nothing is in it", async () => {
+    await tasks({ ...FULL, "approvals.list": () => ({ approvals: [] }), "runs.list": () => ({ runs: [] }) }, "/tasks?show=waiting");
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Nothing waits on you."));
+    expect(rows()).toHaveLength(0);
+  });
+
+  it("is quiet about waiting when the computer has no seen mark: only approvals count", async () => {
+    await tasks(FULL, "/tasks?show=waiting", 1);
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    expect(rowOf(/Fix the login redirect/)).toBeInTheDocument();
+  });
+
+  it("asks for the costs in one call, and not at all of a computer that cannot say", async () => {
+    const asked: string[] = [];
+    const handlers: RpcHandlers = {
+      ...FULL,
+      "costs.by_task": () => {
+        asked.push("by_task");
+        return { rows: COSTS };
+      },
+    };
+    await tasks(handlers);
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    expect(asked).toEqual(["by_task"]);
+    document.body.innerHTML = "";
+
+    const old: string[] = [];
+    await tasks(
+      {
+        ...FULL,
+        "costs.by_task": () => {
+          old.push("by_task");
+          return { rows: COSTS };
+        },
+      },
+      "/tasks",
+      2,
+    );
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    expect(old).toEqual([]);
+    expect(screen.queryByText("$0.38")).toBeNull();
+  });
+
+  it("narrows by agent and project under More filters, and lets the filters go", async () => {
+    const user = userEvent.setup();
+    await tasks();
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    await user.click(screen.getByText("More filters"));
+    await user.selectOptions(screen.getByLabelText("Filter by assignee"), "__unassigned__");
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    expect(rowOf(/Write the December changelog/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Clear filters" }));
+    await waitFor(() => expect(rows()).toHaveLength(4));
+  });
+
+  it("says an agent's hold on its task, in amber words", async () => {
+    const hold = { type: "budget_reached", scope: "agent" } as AgentHold;
+    await tasks({
+      ...FULL,
+      "agents.list": () => ({ agents: [{ ...ADA, holds: [hold] }] }),
+      "approvals.list": () => ({ approvals: [] }),
+      "runs.list": () => ({ runs: [] }),
+    });
+    await waitFor(() => expect(rowOf(/Write the December changelog/)).toBeInTheDocument());
+    expect(rowOf(/Fix the login redirect/)).toHaveTextContent("Held, budget used up");
+  });
+
+  it("gives a task from the box at the bottom: the form asks for the rest", async () => {
+    const user = userEvent.setup();
+    await tasks({ ...FULL });
+    await waitFor(() => expect(rows()).toHaveLength(4));
+    await user.type(screen.getByLabelText("New task"), "Check the footer");
+    await user.click(screen.getByRole("button", { name: "Create the task" }));
+    expect(await screen.findByLabelText("Title")).toHaveValue("Check the footer");
+  });
+});

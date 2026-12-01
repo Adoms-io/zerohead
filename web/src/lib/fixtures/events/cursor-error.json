@@ -1,0 +1,10 @@
+[
+  {
+    "type": "session",
+    "id": "s-err"
+  },
+  {
+    "type": "text",
+    "text": "Starting"
+  }
+]

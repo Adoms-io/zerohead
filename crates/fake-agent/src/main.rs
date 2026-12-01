@@ -20,8 +20,8 @@
 //!   `total_cost_usd` taken from `ZEROHEAD_FAKE_COST_USD` (default `1.00`) as raw decimal text.
 //!   Codex streams have no price field, so that path reports unpriced usage.
 //! - `ask_approval`: call `approval_request` for the task named in the prompt (`Task ID: <id>`),
-//!   kind `plan`, title from `ZEROHEAD_FAKE_APPROVAL_TITLE` (default `Approve this task`), then
-//!   end.
+//!   kind `plan`, title from `ZEROHEAD_FAKE_APPROVAL_TITLE` (default `Approve this task`), details
+//!   from `ZEROHEAD_FAKE_APPROVAL_DETAILS` (default: a sentence naming the task), then end.
 //! - `use_connector`: through the run's MCP server, list the tools, call one connector tool (the
 //!   first whose name starts with `x_`, or the one named by `ZEROHEAD_FAKE_CONNECTOR_TOOL`) with
 //!   fixed arguments (`{"text": "hello from the fake agent"}`, or the JSON in
@@ -501,7 +501,12 @@ fn try_ask_approval(format: Format, args: &[String], prompt: &str) -> Result<(),
         "approval_request",
         json!({
             "title": title,
-            "details": format!("The fake agent is asking the owner to approve task {task_id}."),
+            "details": std::env::var("ZEROHEAD_FAKE_APPROVAL_DETAILS")
+                .ok()
+                .filter(|details| !details.trim().is_empty())
+                .unwrap_or_else(|| {
+                    format!("The fake agent is asking the owner to approve task {task_id}.")
+                }),
             "kind": "plan",
             "task_id": task_id,
         }),

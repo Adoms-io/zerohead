@@ -1,0 +1,50 @@
+[
+  {
+    "type": "session",
+    "id": "s-mcp"
+  },
+  {
+    "type": "tool_call",
+    "name": "mcp__zerohead__task_comment",
+    "summary": "{\"body\":\"Done\",\"task_id\":\"t1\"}"
+  },
+  {
+    "type": "tool_result",
+    "name": "mcp__zerohead__task_comment",
+    "ok": true,
+    "summary": "comment saved"
+  },
+  {
+    "type": "tool_call",
+    "name": "shell",
+    "summary": "rm -rf /"
+  },
+  {
+    "type": "tool_result",
+    "name": "shell",
+    "ok": false,
+    "summary": "{\"reason\":\"not allowed\"}"
+  },
+  {
+    "type": "tool_call",
+    "name": "write",
+    "summary": "/etc/x"
+  },
+  {
+    "type": "tool_result",
+    "name": "write",
+    "ok": false,
+    "summary": "denied"
+  },
+  {
+    "type": "tool_call",
+    "name": "lookup",
+    "summary": "{\"q\":1}"
+  },
+  {
+    "type": "tool_result",
+    "name": "lookup",
+    "ok": true,
+    "summary": "found"
+  }
+]

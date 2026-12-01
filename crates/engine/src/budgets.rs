@@ -8,6 +8,7 @@ use zerohead_core::{
     Actor, Agent, AgentHold, AgentId, Budget, BudgetId, BudgetIncident, BudgetIncidentKind,
     BudgetScope, BudgetsSetParams, CompanyId, CostSummaryRow, CostsSummaryParams,
     DEFAULT_RESERVATION_E7, Event, IncidentId, RunId, SPEND_FAULT_HOLD_REASON, SpendFault,
+    TaskCostRow,
 };
 use zerohead_store::{BudgetPosition, CompanyDb, NewCost, NewEstimate};
 
@@ -281,6 +282,11 @@ impl Engine {
             .store
             .company(company_id)?
             .cost_summary(from, to, params.group_by)?)
+    }
+
+    /// What each task has cost so far (`costs.by_task`).
+    pub fn task_costs(&self, company_id: &CompanyId) -> Result<Vec<TaskCostRow>> {
+        Ok(self.inner.store.company(company_id)?.task_costs()?)
     }
 
     /// Each applicable budget, its position and what it says about starting one more run for `agent_id`.

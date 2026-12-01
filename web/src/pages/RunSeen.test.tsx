@@ -1,7 +1,6 @@
 import { act, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
-import type { Run, RunLogEntry } from "../api/types";
-import { latestStep } from "../components/RunLogView";
+import type { Run } from "../api/types";
 import { ADA, RpcFailure, renderInShell } from "../test/harness";
 import { RunDetailPage } from "./RunDetailPage";
 import { TaskDetailPage } from "./TaskDetailPage";
@@ -203,27 +202,5 @@ describe("the seen mark", () => {
     });
     await new Promise((r) => setTimeout(r, 100));
     expect(marks()).toBe(1);
-  });
-});
-
-describe("the latest step of a run", () => {
-  const entry = (seq: number, event: RunLogEntry["event"]): RunLogEntry => ({ seq, at: seq, event });
-
-  it("is the last thing the agent did, in one line, never raw process data", () => {
-    expect(latestStep(undefined)).toBe("Working");
-    expect(latestStep([entry(1, { type: "started", pid: 7 })])).toBe("Working");
-    expect(
-      latestStep([
-        entry(1, { type: "text", text: "Looking at\n  the tests" }),
-        entry(2, { type: "usage", input_tokens: 1, output_tokens: 1, cost_e7: null }),
-        entry(3, { type: "stderr", line: "noise" }),
-      ]),
-    ).toBe("Looking at the tests");
-    expect(
-      latestStep([
-        entry(1, { type: "text", text: "First" }),
-        entry(2, { type: "tool_call", name: "mcp__zerohead__memory_read", summary: "" }),
-      ]),
-    ).toBe("Tool call: memory_read");
   });
 });

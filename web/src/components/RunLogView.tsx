@@ -54,24 +54,6 @@ export function summarizeEntry(entry: RunLogEntry): string {
   }
 }
 
-/** The kinds of log line that say what the agent itself is doing (not pid, session or usage). */
-const STEP_TYPES = new Set(["text", "tool_call", "tool_result"]);
-
-/**
- * The run's latest step as one line of text, the way the log summarises it, for Home. Lines
- * that are raw process data (pid, session, usage, stderr) are skipped; with nothing left it
- * reads "Working".
- */
-export function latestStep(entries: readonly RunLogEntry[] | undefined): string {
-  for (let i = (entries?.length ?? 0) - 1; i >= 0; i -= 1) {
-    const entry = entries![i]!;
-    if (!STEP_TYPES.has(entry.event.type)) continue;
-    const line = summarizeEntry(entry).replace(/\s+/g, " ").trim();
-    if (line) return line;
-  }
-  return "Working";
-}
-
 function prefersReducedMotion(): boolean {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
     return false;

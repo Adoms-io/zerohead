@@ -1,0 +1,280 @@
+import { expect, test, type Locator, type Page } from "@playwright/test";
+import { FAKE_AGENT_BIN, startZeroheadServer, type RunningServer } from "./server";
+import {
+  DARK_PAGES,
+  LIGHT_PAGES,
+  assertScreenLayout,
+  ensureScreenshotDirs,
+  openSection,
+  rpc,
+  saveScreenshot,
+  watchPage,
+} from "./helpers";
+
+// The Tasks list and one task's page against the real server and the fake agent: a list with a
+// task that runs, one that waits on an approval, one that finished and one that failed, and
+// the page of each saying what happened in sentences. Screenshots go to e2e/screenshots (and to
+// ZEROHEAD_E2E_SCREENSHOT_COPY_DIR when it is set), in both themes.
+
+const SIZES = [
+  { name: "desktop", width: 1280, height: 800, isPhone: false },
+  { name: "phone", width: 360, height: 780, isPhone: true },
+] as const;
+type Size = (typeof SIZES)[number];
+
+async function pairAndCreateCompany(page: Page, server: RunningServer, name: string) {
+  await page.goto(`${server.baseUrl}/pair#code=${server.pairingCode}`);
+  await expect(page.getByText("Create your first company")).toBeVisible();
+  await page.getByLabel("Company name").fill(name);
+  await page.getByRole("button", { name: "Create company" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "All quiet." })).toBeVisible();
+}
+
+/** Light, then dark, screenshots of what is on screen, with the layout checked in each. */
+async function shoot(page: Page, size: Size, name: string) {
+  await page.emulateMedia({ colorScheme: "light", reducedMotion: "reduce" });
+  await expect(page.locator("body")).toHaveCSS("background-color", LIGHT_PAGES);
+  await assertScreenLayout(page, `${size.name}-${name}-light`, size);
+  await saveScreenshot(page, `${name}-${size.name}-light.png`);
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  await expect(page.locator("body")).toHaveCSS("background-color", DARK_PAGES);
+  await assertScreenLayout(page, `${size.name}-${name}-dark`, size);
+  await saveScreenshot(page, `${name}-${size.name}-dark.png`);
+  await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
+}
+
+const main = (page: Page) => page.getByRole("main");
+
+/**
+ * Presses Tab `count` times from the focused element and says what got the focus each time, in
+ * order, with whether a focus ring could be seen (the element's own outline, or its wrapper's,
+ * as the box at the bottom draws it).
+ */
+async function tabThrough(page: Page, count: number) {
+  const seen: { name: string; ring: boolean }[] = [];
+  for (let i = 0; i < count; i += 1) {
+    await page.keyboard.press("Tab");
+    seen.push(
+      await page.evaluate(() => {
+        const el = document.activeElement as HTMLElement | null;
+        if (!el) return { name: "nothing", ring: false };
+        const shown = (node: Element | null) => {
+          if (!node) return false;
+          const s = getComputedStyle(node);
+          return s.outlineStyle !== "none" && parseFloat(s.outlineWidth) > 0;
+        };
+        const label =
+          el.getAttribute("aria-label") ||
+          (el.tagName === "INPUT" ? (el as HTMLInputElement).placeholder : "") ||
+          el.innerText ||
+          el.tagName;
+        return { name: label.replace(/\s+/g, " ").trim(), ring: shown(el) || shown(el.closest(".write")) };
+      }),
+    );
+  }
+  return seen;
+}
+const happened = (page: Page): Locator => page.getByRole("region", { name: "What happened" });
+const row = (page: Page, title: string): Locator =>
+  main(page).getByRole("link", { name: new RegExp(title) });
+
+/** Opens a task from the list: All shows it whether it is open or finished. */
+async function openTask(page: Page, size: Size, title: string) {
+  await openSection(page, size.isPhone, "Tasks");
+  await main(page).getByRole("link", { name: "All", exact: true }).click();
+  await row(page, title).click();
+  await expect(page.getByRole("heading", { level: 1, name: title })).toBeVisible();
+}
+
+for (const size of SIZES) {
+  test(`Tasks and one task say what is going on in words, at ${size.name}`, async ({ browser }) => {
+    test.setTimeout(300_000);
+    ensureScreenshotDirs();
+    let server: RunningServer | null = null;
+    const context = await browser.newContext({
+      viewport: { width: size.width, height: size.height },
+      colorScheme: "light",
+    });
+    const page = await context.newPage();
+    const watch = watchPage(page);
+    try {
+      server = await startZeroheadServer({
+        env: {
+          ZEROHEAD_FAKE_LINES: "100",
+          ZEROHEAD_FAKE_LINES_PER_SECOND: "2",
+          ZEROHEAD_FAKE_APPROVAL_TITLE: "Run the database migration",
+          ZEROHEAD_FAKE_APPROVAL_DETAILS:
+            "It adds an expiry time to sessions, which is what stops the loop. It changes the production database, so it needs your approval.\n\n```\nsqlx migrate run --source migrations/ --database-url $PRODUCTION_DB\n```",
+        },
+      });
+      watch.setAllowedHost(new URL(server.baseUrl).host);
+      await pairAndCreateCompany(page, server, "Acme Robotics");
+
+      // Four agents, each run by the fake agent in a different way, and their tasks.
+      const { companies } = await rpc<{ companies: { id: string }[] }>(page, "companies.list");
+      const company_id = companies[0]!.id;
+      const { project } = await rpc<{ project: { id: string } }>(page, "projects.create", {
+        company_id,
+        name: "Website",
+        path: server.projectDir,
+      });
+      const agent = async (name: string, title: string, scenario: string) =>
+        (
+          await rpc<{ agent: { id: string } }>(page, "agents.create", {
+            company_id,
+            name,
+            title,
+            adapter: "claude_code",
+            adapter_config: { command: FAKE_AGENT_BIN, env: { ZEROHEAD_FAKE_SCENARIO: scenario } },
+          })
+        ).agent.id;
+      const ada = await agent("Ada", "Engineer", "busy_log");
+      const bo = await agent("Bo", "Designer", "ask_approval");
+      const cy = await agent("Cy", "Researcher", "complete_task");
+      const dee = await agent("Dee", "Support", "fail");
+      const task = (title: string, extra: Record<string, unknown> = {}) =>
+        rpc(page, "tasks.create", { company_id, title, project_id: project.id, ...extra });
+
+      await task("Tidy the invoice email", { assignee_agent_id: cy });
+      await task("Answer the refund question from Marta", { assignee_agent_id: dee });
+      await task("Migrate the database", { assignee_agent_id: bo, priority: "high" });
+      await task("Write the December changelog", { project_id: undefined });
+      await task("Fix the login redirect", {
+        assignee_agent_id: ada,
+        description: "The login redirect loops when the session cookie has expired. Fix it and add a test.",
+      });
+
+      // ---- The list ----
+      await openSection(page, size.isPhone, "Tasks");
+      const title = page.getByRole("heading", { level: 1 });
+      await expect(row(page, "Migrate the database")).toContainText("Waiting on you", { timeout: 60_000 });
+      await expect(row(page, "Answer the refund question from Marta")).toContainText("Failed", { timeout: 60_000 });
+      await expect(row(page, "Fix the login redirect")).toContainText("Running", { timeout: 60_000 });
+      // The finished one is not "open": it is on the Finished filter, below.
+      await expect(main(page).getByRole("link", { name: /Tidy the invoice email/ })).toHaveCount(0);
+      await expect(row(page, "Write the December changelog")).toContainText("Needs an agent");
+      // The title says the state of the list, in words; two things wait on the owner.
+      await expect(title).toHaveText("Two tasks wait on you.");
+      await expect(main(page)).toContainText("Four open, one running");
+      // No usage reported: no cost, and never $0.
+      await expect(row(page, "Write the December changelog")).not.toContainText("$");
+      await expect(main(page).getByRole("link", { name: /^Open/ })).toBeVisible();
+      await shoot(page, size, "tasks-open");
+
+      // Keyboard: the filters, More filters, then each row, in order, each with a focus ring.
+      await main(page).getByRole("link", { name: /^Open/ }).focus();
+      const walk = await tabThrough(page, 8);
+      expect(walk.map((o) => o.name.replace(/\s*\d+$/, ""))).toEqual([
+        "Waiting on you",
+        "Finished",
+        "All",
+        "More filters",
+        expect.stringContaining("Migrate the database"),
+        expect.stringContaining("Answer the refund question"),
+        expect.stringContaining("Fix the login redirect"),
+        expect.stringContaining("Write the December changelog"),
+      ]);
+      expect(walk.filter((o) => !o.ring)).toEqual([]);
+
+      // The filter lives in the address: reload and Back keep it.
+      await main(page).getByRole("link", { name: /^Waiting on you/ }).click();
+      await expect(page).toHaveURL(/show=waiting/);
+      await expect(main(page).locator(".task-row")).toHaveCount(2);
+      await shoot(page, size, "tasks-waiting");
+      await page.reload();
+      await expect(main(page).locator(".task-row")).toHaveCount(2);
+      await main(page).getByRole("link", { name: "Finished" }).click();
+      await expect(page).toHaveURL(/show=finished/);
+      await expect(main(page).locator(".task-row")).toHaveCount(1);
+      // A task's cost is the priced spend of its runs: the fake agent's price.
+      await expect(row(page, "Tidy the invoice email")).toContainText("Finished");
+      await expect(row(page, "Tidy the invoice email")).toContainText("$0.0123");
+      await shoot(page, size, "tasks-finished");
+      await main(page).getByRole("link", { name: "All", exact: true }).click();
+      await expect(main(page).locator(".task-row")).toHaveCount(5);
+      await shoot(page, size, "tasks-all");
+      await page.goBack();
+      await expect(page).toHaveURL(/show=finished/);
+      await main(page).getByRole("link", { name: /^Open/ }).click();
+
+      // ---- One task: running ----
+      await row(page, "Fix the login redirect").click();
+      await expect(page.getByRole("heading", { level: 1, name: "Fix the login redirect" })).toBeVisible();
+      await expect(happened(page)).toContainText("You wrote: The login redirect loops");
+      await expect(happened(page)).toContainText("Ada started working.");
+      await expect(happened(page).getByText(/busy line \d+/).first()).toBeVisible({ timeout: 30_000 });
+      await expect(happened(page).locator('[data-tone="live"]')).toContainText("Working.");
+      await expect(main(page)).toContainText("Running");
+      // No raw event names, JSON or process lines in the sentences.
+      await expect(happened(page)).not.toContainText(/\bpid\b|\busage\b|stderr|"type"|Session [0-9a-f-]{8}/i);
+      await shoot(page, size, "task-running");
+
+      // The raw log is one click away.
+      await page.getByRole("link", { name: "Show the raw log" }).click();
+      await expect(page).toHaveURL(/\/runs\//);
+      await expect(page.getByText("Run live log", { exact: false }).or(page.getByRole("log"))).toBeVisible();
+      await page.goBack();
+
+      // ---- Waiting on an approval ----
+      await openTask(page, size, "Migrate the database");
+      const card = page.getByRole("region", { name: "Waiting on you" });
+      await expect(card).toContainText("Bo asks: Run the database migration.");
+      await expect(card).toContainText("It adds an expiry time to sessions, which is what stops the loop.");
+      await expect(card.locator("pre")).toContainText("sqlx migrate run --source migrations/");
+      await expect(happened(page)).toContainText("Waiting for you.");
+      await shoot(page, size, "task-needs");
+
+      // Keyboard: from the crumb, Tab reaches the card's buttons, the raw log, Details, then the
+      // box at the bottom, in that order, each with a focus ring.
+      await main(page).getByRole("link", { name: "Tasks", exact: true }).focus();
+      const order = await tabThrough(page, 7);
+      expect(order.map((o) => o.name)).toEqual([
+        "Approve",
+        "Look first",
+        "Show the raw log",
+        "Handoff",
+        "Details",
+        "Write to Bo about this task",
+        "Send to Bo",
+      ]);
+      expect(order.filter((o) => !o.ring).map((o) => o.name)).toEqual([]);
+      // Approve opens the confirmation; nothing is decided by the card.
+      await card.getByRole("button", { name: "Approve" }).click();
+      const dialog = page.getByRole("dialog", { name: "Approve this request?" });
+      await expect(dialog.getByRole("button", { name: "Confirm approval" })).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(dialog).toBeHidden();
+      await expect(card).toBeVisible();
+      await expect(card.getByRole("link", { name: "Look first" })).toHaveAttribute("href", /\/approvals\//);
+
+      // ---- Finished ----
+      await openTask(page, size, "Tidy the invoice email");
+      await expect(happened(page)).toContainText("Finished.");
+      await expect(happened(page)).toContainText("Cost $0.0123.");
+      await expect(happened(page)).toContainText("Cy commented: Done by the fake agent.");
+      await expect(happened(page)).toContainText("Set the task to done.");
+      await shoot(page, size, "task-finished");
+
+      // ---- Failed ----
+      await openTask(page, size, "Answer the refund question from Marta");
+      await expect(happened(page)).toContainText("Failed.");
+      await shoot(page, size, "task-failed");
+
+      // ---- Writing to the agent, from the box at the bottom ----
+      await page.getByLabel("Write to Dee about this task").fill("Please try once more.");
+      await page.getByRole("button", { name: "Send to Dee" }).click();
+      await expect(happened(page)).toContainText("You wrote: Please try once more.");
+
+      // ---- The running task ends: its page says how, in a sentence ----
+      await openTask(page, size, "Fix the login redirect");
+      await expect(happened(page)).toContainText("Finished.", { timeout: 150_000 });
+      await expect(happened(page).locator('[data-tone="live"]')).toHaveCount(0);
+
+      watch.assertClean();
+    } finally {
+      await context.close();
+      await server?.stop();
+      server?.cleanup();
+    }
+  });
+}

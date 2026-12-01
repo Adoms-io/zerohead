@@ -146,7 +146,7 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
       sockets[0]!.triggerOpen();
     });
 
-    const commentBox = await screen.findByLabelText("Add a comment");
+    const commentBox = await screen.findByLabelText("Write a comment on this task");
     await user.type(commentBox, "Half-written comment draft");
     expect(commentBox).toHaveValue("Half-written comment draft");
 
@@ -157,7 +157,7 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
 
     expect(screen.getByText(/Connection lost\. Reconnecting/i)).toBeInTheDocument();
     // Comment box MUST STILL BE MOUNTED with the user's draft text!
-    expect(screen.getByLabelText("Add a comment")).toHaveValue(
+    expect(screen.getByLabelText("Write a comment on this task")).toHaveValue(
       "Half-written comment draft",
     );
 
@@ -166,7 +166,7 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
       expect(sockets.length).toBeGreaterThanOrEqual(2);
     });
     expect(screen.getByText(/Reconnecting to zerohead/i)).toBeInTheDocument();
-    expect(screen.getByLabelText("Add a comment")).toHaveValue(
+    expect(screen.getByLabelText("Write a comment on this task")).toHaveValue(
       "Half-written comment draft",
     );
 
@@ -178,7 +178,7 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
     await waitFor(() => {
       expect(screen.queryByText(/Reconnecting/i)).not.toBeInTheDocument();
     });
-    expect(screen.getByLabelText("Add a comment")).toHaveValue(
+    expect(screen.getByLabelText("Write a comment on this task")).toHaveValue(
       "Half-written comment draft",
     );
   });
@@ -298,8 +298,10 @@ describe("App resilience: reconnects, company switch, resume, and revocation", (
     });
     await screen.findByText("Alpha task");
 
-    await user.click(screen.getByRole("button", { name: "New task" }));
-    await user.type(screen.getByLabelText("Title"), "Wired via hook");
+    // The box at the bottom hands its words to the form, which asks for the rest.
+    await user.type(screen.getByLabelText("New task"), "Wired via hook");
+    await user.click(screen.getByRole("button", { name: "Create the task" }));
+    expect(await screen.findByLabelText("Title")).toHaveValue("Wired via hook");
     await user.click(screen.getByRole("button", { name: "Create task" }));
 
     await waitFor(() => {

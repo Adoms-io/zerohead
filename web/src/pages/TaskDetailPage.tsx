@@ -1,32 +1,34 @@
 import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { Link, useParams } from "react-router";
-import { ArrowLeft, ArrowUpRight, BookOpen, Save } from "lucide-react";
+import { AlertTriangle, ArrowLeft, CornerDownLeft, Save } from "lucide-react";
 import {
   useAddTaskComment,
   useAgents,
+  useApprovals,
+  useConnectors,
   useCreateTask,
+  useMarkFailedRunsSeen,
   useMemoryPages,
   useProjects,
   useRunAgentNow,
-  useMarkFailedRunsSeen,
+  useRunLogs,
   useRuns,
   useTask,
   useTaskComments,
+  useTaskCosts,
   useTasks,
   useUpdateTask,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { Agent, TaskId } from "../api/types";
-import { TaskStatusBadge } from "../components/Badges";
+import type { Agent, Approval, TaskId } from "../api/types";
+import { AgentFace } from "../components/AgentFace";
+import { ApproveSheet } from "../components/ApproveSheet";
 import { Sheet } from "../components/Sheet";
 import { TaskComments } from "../components/TaskComments";
 import { TaskCreateForm } from "../components/TaskCreateForm";
 import { TaskBlockersCard } from "../components/task/TaskBlockersCard";
-import {
-  TaskMetadataCard,
-  type TaskPatchFields,
-} from "../components/task/TaskMetadataCard";
+import { TaskMetadataCard, type TaskPatchFields } from "../components/task/TaskMetadataCard";
 import { TaskRunsCard } from "../components/task/TaskRunsCard";
 import { TaskSubtasksCard } from "../components/task/TaskSubtasksCard";
 import {
@@ -40,10 +42,79 @@ import {
   OfflineState,
   Textarea,
 } from "../components/ui";
+import { asSentence, clockTime } from "../lib/agentsState";
+import { approvalAsk } from "../lib/approvals";
 import { formatErrorMessage } from "../lib/errors";
 import { getSubtreeIds } from "../lib/format";
 import { memoryPageHref } from "../lib/memory";
+import { taskCostWords, taskState } from "../lib/tasks";
+import { useNow } from "../lib/useNow";
+import { whatHappened, type Part, type Step } from "../lib/whatHappened";
 
+/** At most this many of a task's newest runs are read for "What happened"; older ones show only how they began and ended. */
+const RUNS_READ = 20;
+
+function Parts({ parts }: { parts: readonly Part[] }) {
+  return (
+    <>
+      {parts.map((part, i) => {
+        switch (part.kind) {
+          case "strong":
+            return <b key={i}>{part.text}</b>;
+          case "code":
+            return <code key={i}>{part.text}</code>;
+          case "page":
+            return (
+              <Link key={i} to={memoryPageHref(part.path)}>
+                {part.title}
+              </Link>
+            );
+          default:
+            return <span key={i}>{part.text}</span>;
+        }
+      })}
+    </>
+  );
+}
+
+function StepRow({
+  step,
+  now,
+  open,
+  onToggle,
+}: {
+  step: Step;
+  now: number;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <li className="step" data-tone={step.tone}>
+      <span className="when">{step.at === null ? "now" : clockTime(step.at, now)}</span>
+      <span className="step-body">
+        {step.tone === "live" ? <span className="dot" data-tone="alive" aria-hidden="true" /> : null}
+        {step.tone === "you" ? <span className="dot" data-tone="you" aria-hidden="true" /> : null}
+        {step.tone === "failed" ? <AlertTriangle className="alert-icon" aria-hidden="true" /> : null}
+        {step.full && open ? (
+          <span className="step-full">{step.full}</span>
+        ) : (
+          <Parts parts={step.parts} />
+        )}
+        {step.full ? (
+          <button type="button" className="link-btn" aria-expanded={open} onClick={onToggle}>
+            {open ? "Show less" : "Show all"}
+          </button>
+        ) : null}
+      </span>
+    </li>
+  );
+}
+
+/**
+ * One task: its title, who has it and in what state, the approval it waits on, what happened in
+ * plain sentences (from the runs' structured events), and the box to write to the agent. Every
+ * other control of the task lives under Details.
+ */
 export function TaskDetailPage() {
   const { taskId } = useParams<{ taskId: string }>();
   const { activeCompanyId, connection, reconnectNow } = useApi();
@@ -53,13 +124,14 @@ export function TaskDetailPage() {
   const agentsQuery = useAgents(activeCompanyId);
   const projectsQuery = useProjects(activeCompanyId);
   const commentsQuery = useTaskComments(activeCompanyId, taskId ?? null);
-  const runsQuery = useRuns(
-    activeCompanyId,
-    taskId ? { task_id: taskId } : undefined,
-  );
-  const handoffsQuery = useMemoryPages(activeCompanyId, "handoffs");
+  const runsQuery = useRuns(activeCompanyId, taskId ? { task_id: taskId } : undefined);
+  const approvalsQuery = useApprovals(activeCompanyId, "all");
+  const pagesQuery = useMemoryPages(activeCompanyId);
+  const connectorsQuery = useConnectors(activeCompanyId);
+  const costsQuery = useTaskCosts(activeCompanyId);
   // Opening a task is opening its runs: a failed one no longer needs the owner.
   useMarkFailedRunsSeen(activeCompanyId, runsQuery.data);
+  const now = useNow(true, 30_000);
 
   const updateTask = useUpdateTask();
   const createTask = useCreateTask();
@@ -71,6 +143,12 @@ export function TaskDetailPage() {
   const agents = agentsQuery.data ?? [];
   const projects = projectsQuery.data ?? [];
   const runs = runsQuery.data ?? [];
+  // Newest first, as the server sends them; the oldest are not read.
+  const readRuns = runs.slice(0, RUNS_READ);
+  const logs = useRunLogs(
+    activeCompanyId,
+    readRuns.map((r) => r.id),
+  );
 
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
@@ -78,12 +156,23 @@ export function TaskDetailPage() {
   const [saveError, setSaveError] = useState<string | null>(null);
   const [runNotice, setRunNotice] = useState<string | null>(null);
   const [subtaskOpen, setSubtaskOpen] = useState(false);
+  const [approving, setApproving] = useState<Approval | null>(null);
+  const [decided, setDecided] = useState<string | null>(null);
+  const [panel, setPanel] = useState<"files" | "pages" | null>(null);
+  const [openSteps, setOpenSteps] = useState<ReadonlySet<string>>(new Set());
+  const [draft, setDraft] = useState("");
+  const [dockError, setDockError] = useState<string | null>(null);
 
   // Reset local editor state when navigating to a different task
   useEffect(() => {
     setDirtyText(false);
     setSaveError(null);
     setRunNotice(null);
+    setDecided(null);
+    setPanel(null);
+    setOpenSteps(new Set());
+    setDraft("");
+    setDockError(null);
   }, [taskId]);
 
   useEffect(() => {
@@ -93,14 +182,8 @@ export function TaskDetailPage() {
     }
   }, [task, dirtyText]);
 
-  const agentsById = useMemo(
-    () => new Map(agents.map((a) => [a.id, a])),
-    [agents],
-  );
-  const tasksById = useMemo(
-    () => new Map(allTasks.map((t) => [t.id, t])),
-    [allTasks],
-  );
+  const agentsById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
+  const tasksById = useMemo(() => new Map(allTasks.map((t) => [t.id, t])), [allTasks]);
 
   if (taskQuery.isLoading) {
     return <LoadingState label="Loading task…" />;
@@ -140,28 +223,63 @@ export function TaskDetailPage() {
     );
   }
 
+  const companyId = activeCompanyId;
   const descendants = getSubtreeIds(allTasks, task.id, (t) => t.parent_task_id);
   const parentCandidates = allTasks.filter((t) => !descendants.has(t.id));
-  const parentTask = task.parent_task_id
-    ? tasksById.get(task.parent_task_id) ?? null
-    : null;
+  const parentTask = task.parent_task_id ? (tasksById.get(task.parent_task_id) ?? null) : null;
   const subtasks = allTasks.filter((t) => t.parent_task_id === task.id);
   const blockerCandidates = allTasks.filter(
     (t) => t.id !== task.id && !task.blocked_by.includes(t.id),
   );
-  const assignee = task.assignee_agent_id
-    ? agentsById.get(task.assignee_agent_id) ?? null
-    : null;
+  const assignee = task.assignee_agent_id ? (agentsById.get(task.assignee_agent_id) ?? null) : null;
+  const project = task.project_id ? (projects.find((p) => p.id === task.project_id) ?? null) : null;
   const handoffPath = `handoffs/task-${task.number}.md`;
-  const hasHandoff = (handoffsQuery.data ?? []).some((p) => p.path === handoffPath);
+  const pageList = pagesQuery.data ?? [];
+  const hasHandoff = pageList.some((p) => p.path === handoffPath);
+  const pageTitles = new Map(pageList.map((p) => [p.path, p.title]));
+  const taskApprovals = (approvalsQuery.data ?? []).filter((a) => a.task_id === task.id);
+  const pending = taskApprovals.filter((a) => a.status === "pending");
+  const nameOf = (id: string) => agentsById.get(id)?.name ?? "An agent";
+  const cost = taskCostWords(costsQuery.data?.find((row) => row.task_id === task.id));
+
+  const stateOf = taskState(task, {
+    agent: assignee,
+    approval: pending.length > 0,
+    failedUnseen: runs.some((r) => r.status === "failed" && r.seen_at == null),
+    runs,
+    now,
+  });
+
+  const history = whatHappened({
+    task,
+    comments: commentsQuery.data ?? [],
+    runs: readRuns.map((run, i) => ({
+      run,
+      agentName: nameOf(run.agent_id),
+      adapter: agentsById.get(run.agent_id)?.adapter ?? null,
+      entries: logs[i]?.data,
+    })),
+    approvals: taskApprovals,
+    nameOf: (actor) => (actor.startsWith("agent:") ? nameOf(actor.slice("agent:".length)) : actor),
+    context: {
+      connectors: (connectorsQuery.data ?? []).map((c) => ({ slug: c.slug, name: c.name })),
+      pageTitle: (path) => pageTitles.get(path),
+      projectPath: project?.path ?? null,
+    },
+    now,
+  });
+  const wide = history.steps.some(
+    (s) => s.at !== null && new Date(s.at).toDateString() !== new Date(now).toDateString(),
+  );
+  const latestRun = runs[0] ?? null;
 
   async function patch(changes: TaskPatchFields): Promise<boolean> {
-    if (!activeCompanyId || !task) return false;
+    if (!task) return false;
     setSaveError(null);
     setRunNotice(null);
     try {
       await updateTask.mutateAsync({
-        company_id: activeCompanyId,
+        company_id: companyId,
         task_id: task.id,
         ...changes,
       });
@@ -190,12 +308,12 @@ export function TaskDetailPage() {
   }
 
   async function handleRunAssignee(agent: Agent) {
-    if (!activeCompanyId || !task) return;
+    if (!task) return;
     setSaveError(null);
     setRunNotice(null);
     try {
       await runAgentNow.mutateAsync({
-        company_id: activeCompanyId,
+        company_id: companyId,
         agent_id: agent.id,
         task_id: task.id,
       });
@@ -205,172 +323,312 @@ export function TaskDetailPage() {
     }
   }
 
+  /** The docked box: a comment on the task, through the same method the comment form used. */
+  async function send(e: FormEvent) {
+    e.preventDefault();
+    if (addComment.isPending || !task) return;
+    const body = draft.trim();
+    if (!body) {
+      setDockError("Write something before sending.");
+      return;
+    }
+    setDockError(null);
+    try {
+      await addComment.mutateAsync({ company_id: companyId, task_id: task.id, body });
+      setDraft("");
+    } catch (err) {
+      setDockError(formatErrorMessage(err, "Could not send that."));
+    }
+  }
+
+  const toggleStep = (key: string) =>
+    setOpenSteps((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  const togglePanel = (which: "files" | "pages") => setPanel((p) => (p === which ? null : which));
+  const files = history.changedFiles;
+  const pagesRead = history.pagesRead;
+  const writeLabel = assignee ? `Write to ${assignee.name} about this task` : "Write a comment on this task";
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Link
-          to="/tasks"
-          className="inline-flex min-h-10 items-center gap-1.5 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          Tasks
-        </Link>
-        <div className="flex items-center gap-2">
-          <span className="font-mono text-xs text-[var(--text-muted)] tabular-nums">
-            #{task.number}
-          </span>
-          <TaskStatusBadge status={task.status} />
-        </div>
-      </div>
+    <div className="home task-page">
+      <div className="home-body">
+        <div className="col">
+          <header>
+            <p className="crumb">
+              <Link to="/tasks">Tasks</Link> / {task.number}
+            </p>
+            <h1 className="say">{task.title}</h1>
+            <p className="meta-row">
+              <span className="who">
+                {assignee ? <AgentFace name={assignee.name} ring={stateOf.ring} small /> : null}
+                {assignee ? assignee.name : "Nobody yet"}
+              </span>
+              <span className={stateOf.tone === "you" ? "you-text" : undefined}>
+                {stateOf.alert ? (
+                  <AlertTriangle className="alert-icon" aria-hidden="true" />
+                ) : (
+                  <span
+                    className="dot"
+                    data-tone={stateOf.tone === "plain" ? undefined : stateOf.tone}
+                    aria-hidden="true"
+                  />
+                )}
+                {stateOf.text}
+              </span>
+              {project ? <span>{project.name}</span> : null}
+              {cost ? <span>{cost.long}</span> : null}
+            </p>
+            {decided ? (
+              <p className="task-note" role="status" data-testid="task-decided">
+                {decided}
+              </p>
+            ) : null}
+            {runNotice ? <InlineAlert tone="success" className="mt-3">{runNotice}</InlineAlert> : null}
+            {saveError ? <InlineAlert className="mt-3">{saveError}</InlineAlert> : null}
+          </header>
 
-      {task.checkout_run_id ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--accent-soft)] px-3.5 py-2.5 text-sm">
-          <div className="flex items-center gap-2 text-[var(--accent-text)]">
-            <span className="h-2 w-2 shrink-0 rounded-full bg-[var(--water)] animate-pulse-dot" />
-            <span className="font-medium">
-              An agent run is currently working on this task
-            </span>
-          </div>
-          <Link
-            to={`/runs/${task.checkout_run_id}`}
-            className="inline-flex items-center gap-1 font-medium text-[var(--accent-text)] underline underline-offset-2"
-          >
-            View live log
-            <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-          </Link>
-        </div>
-      ) : null}
+          {pending.length > 0 ? (
+            <section aria-label="Waiting on you">
+              <ul className="slips">
+                {pending.map((approval, index) => {
+                  const ask = approvalAsk(approval);
+                  return (
+                    <li key={approval.id}>
+                      <div className="slip slip-tall">
+                        <div className="slip-body">
+                          <p className="slip-say">
+                            <b>{nameOf(approval.agent_id)}</b> asks: {asSentence(approval.title)}
+                          </p>
+                          <p className="slip-meta">{ask.reason}</p>
+                          {ask.command ? <pre className="cmd">{ask.command}</pre> : null}
+                        </div>
+                        <div className="slip-acts">
+                          <button
+                            type="button"
+                            className={index === 0 ? "btn btn-main" : "btn"}
+                            onClick={() => setApproving(approval)}
+                          >
+                            Approve
+                          </button>
+                          <Link to={`/approvals/${approval.id}`} className="btn btn-plain">
+                            Look first
+                          </Link>
+                        </div>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          ) : null}
 
-      {hasHandoff ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3.5 py-2.5 text-sm">
-          <div className="flex items-center gap-2 text-[var(--text-secondary)]">
-            <BookOpen
-              className="h-4 w-4 shrink-0 text-[var(--accent)]"
-              aria-hidden="true"
-            />
-            <span>Run handoff available in company memory</span>
-          </div>
-          <Link
-            to={memoryPageHref(handoffPath)}
-            className="inline-flex min-h-11 sm:min-h-9 items-center gap-1 font-medium text-[var(--accent-text)] underline underline-offset-2"
-          >
-            Handoff
-            <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-          </Link>
-        </div>
-      ) : null}
-
-      {runNotice ? <InlineAlert tone="success">{runNotice}</InlineAlert> : null}
-      {saveError ? <InlineAlert>{saveError}</InlineAlert> : null}
-
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-3">
-        {/* Main column: title/description, subtasks, blockers, comments */}
-        <div className="space-y-5 lg:col-span-2">
-          <Card className="p-4">
-            <form onSubmit={handleSaveText} className="space-y-3">
-              <Field label="Title" htmlFor="task-detail-title">
-                <Input
-                  id="task-detail-title"
-                  value={title}
-                  onChange={(e) => {
-                    setTitle(e.target.value);
-                    setDirtyText(true);
-                  }}
+          <section aria-labelledby="what-happened">
+            <h2 className="label" id="what-happened">
+              What happened
+            </h2>
+            <ol className="steps" data-wide={wide || undefined}>
+              {history.steps.map((step) => (
+                <StepRow
+                  key={step.key}
+                  step={step}
+                  now={now}
+                  open={openSteps.has(step.key)}
+                  onToggle={() => toggleStep(step.key)}
                 />
-              </Field>
-
-              <Field label="Description" htmlFor="task-detail-description">
-                <Textarea
-                  id="task-detail-description"
-                  rows={5}
-                  placeholder="Add details, context or acceptance criteria…"
-                  value={description}
-                  onChange={(e) => {
-                    setDescription(e.target.value);
-                    setDirtyText(true);
-                  }}
-                />
-              </Field>
-
-              {dirtyText ? (
-                <div className="flex justify-end gap-2">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      setTitle(task.title);
-                      setDescription(task.description);
-                      setDirtyText(false);
-                      setSaveError(null);
-                    }}
-                  >
-                    Discard
-                  </Button>
-                  <Button
-                    type="submit"
-                    size="sm"
-                    variant="primary"
-                    disabled={updateTask.isPending}
-                  >
-                    <Save className="h-3.5 w-3.5" aria-hidden="true" />
-                    {updateTask.isPending ? "Saving…" : "Save changes"}
-                  </Button>
-                </div>
+              ))}
+            </ol>
+            {!runsQuery.isLoading && runs.length === 0 ? (
+              <p className="home-note">No run has worked on this task yet.</p>
+            ) : null}
+            <div className="raw">
+              {latestRun ? <Link to={`/runs/${latestRun.id}`}>Show the raw log</Link> : null}
+              {files.length > 0 ? (
+                <button
+                  type="button"
+                  aria-expanded={panel === "files"}
+                  aria-controls="task-files"
+                  onClick={() => togglePanel("files")}
+                >
+                  {files.length} {files.length === 1 ? "file" : "files"} changed
+                </button>
               ) : null}
-            </form>
-          </Card>
+              {pagesRead.length > 0 ? (
+                <button
+                  type="button"
+                  aria-expanded={panel === "pages"}
+                  aria-controls="task-pages"
+                  onClick={() => togglePanel("pages")}
+                >
+                  {pagesRead.length} memory {pagesRead.length === 1 ? "page" : "pages"} read
+                </button>
+              ) : null}
+              {hasHandoff ? <Link to={memoryPageHref(handoffPath)}>Handoff</Link> : null}
+            </div>
+            {panel === "files" ? (
+              <ul className="raw-panel" id="task-files">
+                {files.map((file) => (
+                  <li key={file}>
+                    <code>{file}</code>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            {panel === "pages" ? (
+              <ul className="raw-panel" id="task-pages">
+                {pagesRead.map((page) => (
+                  <li key={page.path}>
+                    <Link to={memoryPageHref(page.path)}>{page.title}</Link>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </section>
 
-          <TaskSubtasksCard
-            parentTask={parentTask}
-            subtasks={subtasks}
-            onOpenAddSubtask={() => setSubtaskOpen(true)}
-          />
+          <details className="task-details">
+            <summary>Details</summary>
+            <div className="task-details-body">
+              <Card className="p-4">
+                <form onSubmit={handleSaveText} className="space-y-3">
+                  <Field label="Title" htmlFor="task-detail-title">
+                    <Input
+                      id="task-detail-title"
+                      value={title}
+                      onChange={(e) => {
+                        setTitle(e.target.value);
+                        setDirtyText(true);
+                      }}
+                    />
+                  </Field>
 
-          <TaskBlockersCard
-            task={task}
-            tasksById={tasksById}
-            blockerCandidates={blockerCandidates}
-            disabled={updateTask.isPending}
-            onUpdateBlockers={handleUpdateBlockers}
-          />
+                  <Field label="Description" htmlFor="task-detail-description">
+                    <Textarea
+                      id="task-detail-description"
+                      rows={5}
+                      placeholder="Add details, context or acceptance criteria…"
+                      value={description}
+                      onChange={(e) => {
+                        setDescription(e.target.value);
+                        setDirtyText(true);
+                      }}
+                    />
+                  </Field>
 
-          <Card className="p-4">
-            <TaskComments
-              comments={commentsQuery.data ?? []}
-              agentsById={agentsById}
-              loading={commentsQuery.isLoading}
-              submitting={addComment.isPending}
-              onAddComment={async (body) => {
-                await addComment.mutateAsync({
-                  company_id: activeCompanyId,
-                  task_id: task.id,
-                  body,
-                });
-              }}
-            />
-          </Card>
-        </div>
+                  {dirtyText ? (
+                    <div className="flex justify-end gap-2">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => {
+                          setTitle(task.title);
+                          setDescription(task.description);
+                          setDirtyText(false);
+                          setSaveError(null);
+                        }}
+                      >
+                        Discard
+                      </Button>
+                      <Button type="submit" size="sm" variant="primary" disabled={updateTask.isPending}>
+                        <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                        {updateTask.isPending ? "Saving…" : "Save changes"}
+                      </Button>
+                    </div>
+                  ) : null}
+                </form>
+              </Card>
 
-        {/* Right column: metadata + runs */}
-        <div className="space-y-5">
-          <TaskMetadataCard
-            task={task}
-            agents={agents}
-            projects={projects}
-            parentCandidates={parentCandidates}
-            assignee={assignee}
-            runningNow={runAgentNow.isPending}
-            onPatch={patch}
-            onRunAssignee={handleRunAssignee}
-          />
+              <TaskMetadataCard
+                task={task}
+                agents={agents}
+                projects={projects}
+                parentCandidates={parentCandidates}
+                assignee={assignee}
+                runningNow={runAgentNow.isPending}
+                onPatch={patch}
+                onRunAssignee={handleRunAssignee}
+              />
 
-          <TaskRunsCard
-            runs={runs}
-            agentsById={agentsById}
-            loading={runsQuery.isLoading}
-          />
+              <TaskSubtasksCard
+                parentTask={parentTask}
+                subtasks={subtasks}
+                onOpenAddSubtask={() => setSubtaskOpen(true)}
+              />
+
+              <TaskBlockersCard
+                task={task}
+                tasksById={tasksById}
+                blockerCandidates={blockerCandidates}
+                disabled={updateTask.isPending}
+                onUpdateBlockers={handleUpdateBlockers}
+              />
+
+              <Card className="p-4">
+                <TaskComments
+                  comments={commentsQuery.data ?? []}
+                  agentsById={agentsById}
+                  loading={commentsQuery.isLoading}
+                  listOnly
+                />
+              </Card>
+
+              <TaskRunsCard runs={runs} agentsById={agentsById} loading={runsQuery.isLoading} />
+            </div>
+          </details>
         </div>
       </div>
+
+      <div className="home-dock">
+        <div className="col">
+          <form className="write" onSubmit={(e) => void send(e)}>
+            <label className="sr-only" htmlFor="task-write">
+              {writeLabel}
+            </label>
+            <input
+              id="task-write"
+              type="text"
+              placeholder={writeLabel}
+              autoComplete="off"
+              value={draft}
+              readOnly={addComment.isPending}
+              aria-busy={addComment.isPending}
+              onChange={(e) => setDraft(e.target.value)}
+            />
+            <button
+              type="submit"
+              className="icon-btn"
+              aria-label={assignee ? `Send to ${assignee.name}` : "Send the comment"}
+              disabled={addComment.isPending}
+            >
+              <CornerDownLeft className="icon" aria-hidden="true" />
+            </button>
+          </form>
+          {dockError ? (
+            <p className="dock-note" role="alert">
+              {dockError}
+            </p>
+          ) : assignee ? (
+            <p className="dock-note">Sending this wakes {assignee.name}.</p>
+          ) : null}
+        </div>
+      </div>
+
+      {approving ? (
+        <ApproveSheet
+          companyId={companyId}
+          approval={approving}
+          agentName={nameOf(approving.agent_id)}
+          task={task}
+          now={now}
+          onClose={() => setApproving(null)}
+          onDecided={(message) => {
+            setDecided(message);
+            setApproving(null);
+          }}
+        />
+      ) : null}
 
       <Sheet
         open={subtaskOpen}
@@ -378,7 +636,7 @@ export function TaskDetailPage() {
         title={`New subtask of #${task.number}`}
       >
         <TaskCreateForm
-          companyId={activeCompanyId}
+          companyId={companyId}
           agents={agents}
           projects={projects}
           tasks={allTasks}
