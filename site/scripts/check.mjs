@@ -3,10 +3,14 @@
 //
 //   node scripts/check.mjs [screenshot folder]
 //
-// Serves .output/public as the Cloudflare deployment would (scripts/serve.mjs) and, in dark and light:
+// Serves .output/public as Cloudflare would, headers included (`wrangler dev --local`, which reads
+// wrangler.jsonc, _redirects and the _headers that `pnpm generate` wrote) and, in dark and light:
 // - opens the home page and two docs pages, follows a link, opens search (Ctrl K), types, follows a
 //   result, closes it with Escape, presses a copy button and opens the phone menu; fails on any
-//   request to another address, any same-origin request that fails, and any console error;
+//   request to another address, any same-origin request that fails, any console error and any
+//   Content-Security-Policy violation (a securitypolicyviolation event); checks every page that
+//   answers has the policy header, the one _headers holds, and that the policy blocks an inline
+//   script it has no hash for;
 // - checks the three fonts loaded from the site itself (the code font where code is shown);
 // - checks every colour on screen (search open too) is one of the design tokens;
 // - tabs through the home page and a docs page: every link and button is reached, with a ring;
@@ -28,16 +32,38 @@
 import { mkdir, readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
+import { spawn } from 'node:child_process'
+import { createServer } from 'node:net'
 import { chromium } from 'playwright'
-import { serve } from './serve.mjs'
 
 // The only colours allowed on screen: the values of the custom properties design/tokens.css declares.
 const tokenNames = [...new Set([...(await readFile('node_modules/@zerohead/design/tokens.css', 'utf8'))
   .matchAll(/(--[\w-]+)\s*:/g)].map(m => m[1]))]
 const shots = process.argv[2]
 if (shots) await mkdir(shots, { recursive: true })
-const { server, url } = await serve('.output/public')
+
+// wrangler dev --local in its own process group, stopped by that group's id (never by name).
+const freePort = () => new Promise((resolve, reject) => {
+  const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)) })
+  s.on('error', reject)
+})
+const port = await freePort()
+const wrangler = spawn('node_modules/.bin/wrangler', ['dev', '--local', '--ip', '127.0.0.1', '--port', String(port)], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
+let wranglerLog = ''
+wrangler.stdout.on('data', d => { wranglerLog += d })
+wrangler.stderr.on('data', d => { wranglerLog += d })
+const stopWrangler = () => { try { process.kill(-wrangler.pid) } catch {} }
+process.on('exit', stopWrangler)
+const url = `http://127.0.0.1:${port}`
+for (let i = 0; ; i++) {
+  if (i === 120) { stopWrangler(); console.error(`wrangler dev did not answer:\n${wranglerLog}`); process.exit(1) }
+  if (await fetch(url + '/favicon.svg').then(r => r.ok, () => false)) break
+  await new Promise(r => setTimeout(r, 500))
+}
 const origin = new URL(url).origin
+const headersFile = await readFile('.output/public/_headers', 'utf8')
+const expectedPolicy = (headersFile.match(/^\s*Content-Security-Policy:\s*(.+)$/m) ?? [])[1]
+if (!expectedPolicy) { stopWrangler(); console.error('.output/public/_headers has no Content-Security-Policy (pnpm generate writes it)'); process.exit(1) }
 const browser = await chromium.launch()
 const failures = []
 const fail = msg => failures.push(msg)
@@ -142,11 +168,14 @@ const installer = indexHtml.includes(COMMAND) ? 'on' : 'off'
   }
 }
 
+// Set while the policy probe breaks the policy on purpose (its console error is expected).
+const expectViolation = { on: false }
+
 async function open(scheme, viewport = { width: 1440, height: 900 }, extra = {}) {
   const context = await browser.newContext({ colorScheme: scheme, viewport, ...extra })
   const page = await context.newPage()
   const label = `${scheme} ${viewport.width}`
-  page.on('console', m => m.type() === 'error' && !page.url().includes('/no-such-page') && fail(`[${label}] console error on ${page.url()}: ${m.text()}`))
+  page.on('console', m => m.type() === 'error' && !page.url().includes('/no-such-page') && !expectViolation.on && fail(`[${label}] console error on ${page.url()}: ${m.text()}`))
   page.on('pageerror', e => fail(`[${label}] page error on ${page.url()}: ${e.message}`))
   page.on('request', r => {
     const u = new URL(r.url())
@@ -155,6 +184,18 @@ async function open(scheme, viewport = { width: 1440, height: 900 }, extra = {})
   })
   page.on('response', r => {
     if (r.status() >= 400 && !r.url().includes('/no-such-page')) fail(`[${label}] ${r.status()} for ${r.url()}`)
+    // Every page the site answers, the 404 page included, carries the policy.
+    if (new URL(r.url()).origin === origin && (r.headers()['content-type'] ?? '').startsWith('text/html')
+      && r.headers()['content-security-policy'] !== expectedPolicy) {
+      fail(`[${label}] ${r.status()} for ${r.url()} has the wrong Content-Security-Policy: ${r.headers()['content-security-policy']}`)
+    }
+  })
+  // Any violation fails (the probe below sets __cspExpect while it breaks the policy on purpose).
+  await context.exposeFunction('__cspViolation', d => fail(`[${label}] Content-Security-Policy violation on ${page.url()}: ${d}`))
+  await context.addInitScript(() => {
+    document.addEventListener('securitypolicyviolation', (e) => {
+      if (!window.__cspExpect) window.__cspViolation(`${e.violatedDirective} blocked ${e.blockedURI}`)
+    })
   })
   // A prefetch the browser drops when the page changes is not a failure.
   page.on('requestfailed', r => r.failure()?.errorText !== 'net::ERR_ABORTED' && fail(`[${label}] request failed: ${r.url()} (${r.failure()?.errorText})`))
@@ -325,6 +366,25 @@ for (const scheme of ['dark', 'light']) {
     await page.waitForURL(url + '/docs/agents/codex')
     await page.getByRole('heading', { level: 1, name: 'Codex' }).waitFor()
     await colours(page, `${scheme} codex`)
+    await page.locator('.tree a', { hasText: 'Cursor' }).click()
+    await page.waitForURL(url + '/docs/agents/cursor')
+    await page.getByRole('heading', { level: 1, name: 'Cursor' }).waitFor()
+
+    // The policy is enforced: an inline script it has no hash for does not run.
+    await page.goto(url + '/', { waitUntil: 'networkidle' })
+    expectViolation.on = true
+    const probe = await page.evaluate(async () => {
+      window.__cspExpect = true
+      const blocked = new Promise(resolve => document.addEventListener('securitypolicyviolation', () => resolve(true), { once: true }))
+      const script = document.createElement('script')
+      script.textContent = 'window.__cspRan = true'
+      document.head.append(script)
+      const sawViolation = await Promise.race([blocked, new Promise(r => setTimeout(() => r(false), 1000))])
+      window.__cspExpect = false
+      return { ran: window.__cspRan === true, sawViolation }
+    })
+    expectViolation.on = false
+    if (probe.ran || !probe.sawViolation) fail(`${scheme}: the policy did not block an inline script (ran ${probe.ran}, violation seen ${probe.sawViolation})`)
 
     // /docs opens Install; an unknown address answers 404 with the 404 page.
     await page.goto(url + '/docs', { waitUntil: 'networkidle' })
@@ -388,7 +448,7 @@ for (const scheme of ['dark', 'light']) {
 }
 
 await browser.close()
-server.close()
+stopWrangler()
 if (failures.length) {
   console.error([...new Set(failures)].join('\n'))
   console.error(`\n${new Set(failures).size} failure(s).`)

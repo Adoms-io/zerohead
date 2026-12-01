@@ -127,11 +127,11 @@ Written on 2026-11-30, after pull requests #12 to #19 were merged into `main` an
 **The website**
 
 11. The website is deployed with the installer switch off: it says "The installer for Linux is coming", shows no command, and `/download/*` answers from the empty bucket. `www.zerohead.app` and `zerohead.dev` serve nothing; a redirect needs a rule in the owner's Cloudflare account or a small Worker.
-12. Cloudflare adds its analytics script to the live pages. Only the owner can turn that zone setting off; the site's own rule is to load nothing from another address.
+12. Cloudflare adds its analytics script to the live pages. Decided on 2026-12-01: kept. The site's Content-Security-Policy allows that one script (and `connect-src 'self'` for its reports); the build itself still loads nothing from another address. Done.
 13. Publishing the source. The old git history names the system zerohead was designed after, so a fresh public repository made from the current files is the clean way. Then build with `NUXT_PUBLIC_REPO_URL` set and deploy.
 14. Editing online with Nuxt Studio needs a GitHub OAuth app that only the owner can create.
-15. The docs have no page for the Cursor agent, and they still name the Team screen "Agents" (two pages).
-16. A Content-Security-Policy for the site.
+15. Done: the docs have a page for the Cursor agent, and the screen names match the app (Team, and More for the screens under it). Live with the next deploy.
+16. Done: a Content-Security-Policy for the site, written after each build with a hash for every inline script (`site/scripts/csp.mjs`). Live with the next deploy.
 
 **Agents, systems and Connect**
 

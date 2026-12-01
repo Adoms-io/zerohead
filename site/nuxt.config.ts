@@ -86,6 +86,13 @@ export default defineNuxtConfig({
   },
 
   nitro: {
+    hooks: {
+      // The Lucide icons are rendered with an empty style="" attribute. A Content-Security-Policy
+      // blocks any style attribute, empty ones included (scripts/csp.mjs), and it does nothing.
+      'prerender:generate': (route) => {
+        if (route.fileName?.endsWith('.html') && route.contents) route.contents = route.contents.replaceAll(' style=""', '')
+      }
+    },
     prerender: {
       crawlLinks: true,
       failOnError: true,
