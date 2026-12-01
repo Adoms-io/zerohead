@@ -61,8 +61,9 @@ Both are read when the site is built (`pnpm generate`), from the environment.
 
 ## The installer switch
 
-`ready:` in `content/installer.yml` decides whether the site offers the install command. It is
-`false` until the first release is in the download bucket. While it is false, the home page and the
+`ready:` in `content/installer.yml` decides whether the site offers the install command. It was
+`false` until the first release was in the download bucket, and it is `true` since version 0.1.0
+(2026-12-01). While it is false, the home page and the
 Install page say "The installer for Linux is coming" with no command, and the build does not contain
 `public/install.sh` (a hook in `nuxt.config.ts` removes it). Turn it on only when
 `https://zerohead.app/download/latest/linux-x86_64` answers with a release: set `ready: true`,
@@ -203,7 +204,7 @@ If Studio cannot run there, the fallback in `plan/07` §5 is Decap CMS.
 The site is deployed to Cloudflare Workers (`wrangler.jsonc`): static assets plus the download
 Worker, with `pnpm --dir site generate` and then `wrangler deploy` from `site/`. The first deploy
 with the Worker binds the R2 bucket `zerohead-downloads`, which must exist in the same account (it
-does, private and empty until the first release).
+does, private; it holds the releases since 0.1.0).
 
 It is live at `https://zerohead.app` (first deployed on 2026-11-30, with `NUXT_PUBLIC_REPO_URL` empty).
 `wrangler.jsonc` names that domain, and with a domain named the `workers.dev` address is off.

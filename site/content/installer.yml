@@ -3,4 +3,4 @@
 # first release is in the download bucket (https://zerohead.app/download/latest/linux-x86_64
 # answers), then build and deploy. installer.ts reads this line; content.config.ts and
 # nuxt.config.ts use it.
-ready: false
+ready: true

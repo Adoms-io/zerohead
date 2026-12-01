@@ -38,7 +38,7 @@ curl -fsSL https://zerohead.app/install.sh | sh
 
 It installs the `zerohead` program for your user in `~/.local/bin`, starts it in the background as your own service (`systemd --user`), and prints the address, `http://localhost:4747`, and a link to pair your browser. Open the link, then create a company, add an agent, create a task and assign it to the agent. Run the command again to update; add `-s -- --uninstall` after `sh` to remove it (your data is kept). macOS and Windows are coming.
 
-**Not published yet.** The installer, the release build and the download address are built and tested on one machine, but no release is in the download bucket yet, so the command above does not work today. The website shows it only once the switch in [`site/content/installer.yml`](site/content/installer.yml) is turned on, after the first release is uploaded.
+**First release: 0.1.0, on 2026-12-01.** The release workflow built it and uploaded it, and the download was checked from outside: the checksum matches, and the program is static and serves the web app. The install script has run end to end in tests, on one machine (Ubuntu under WSL 2) and on GitHub's runner, against a local copy of the release. The command above has not yet been run on a clean machine, and other distributions, ARM and machines without `systemd` are untried.
 
 You also need git, which company memory uses, and at least one agent's command-line tool, installed and signed in. Claude Code is the best-tested. The docs: [Install](https://zerohead.app/docs/get-started/install).
 
