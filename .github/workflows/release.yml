@@ -25,18 +25,16 @@
 # Make the token in the Cloudflare dashboard (R2, Manage API tokens, Create API token) with the
 # permission "Object Read & Write", applied to the bucket zerohead-downloads only. Nothing else.
 #
-# A re-run never replaces a published file. When releases/<version>/ is already in the bucket (a
-# run that stopped between the two uploads, or a tag pushed again), it uploads nothing there: if
-# latest/linux-x86_64 does not name that version (or a later one) yet, it writes that small file
-# from the checksum published in the bucket and uploads only it; otherwise it stops and says the
-# version is published.
+# Nothing published is ever replaced, and the installer is never moved back to an older version
+# (scripts/release-upload.sh has the rules, scripts/test-release-upload.sh tests them). Running a
+# release again is safe: "Re-run all jobs" and "Re-run failed jobs" both finish one that stopped
+# halfway, and upload nothing that is there already. A release that failed for a real fault is
+# fixed in main and released as the next version; the tag of the failed one stays, with nothing
+# published under it.
 #
-# When a release fails: "Re-run failed jobs" finishes one that was only interrupted. One that
-# failed for a real fault is fixed in main and released as the next version; the tag of the failed
-# one stays, with nothing published under it.
-#
-# The actions are pinned to commits (their tag in a comment), because this workflow holds the
-# upload credentials.
+# The job that holds the bucket's keys runs no build and no dependency code: the release is built
+# and tested in one job, handed over as an artifact, and uploaded by another that runs only
+# scripts/release-upload.sh. The actions are pinned to commits (their tag in a comment).
 name: Release
 
 on:
@@ -61,6 +59,7 @@ jobs:
   plan:
     name: Is there a version to release?
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write # pushes the version tag
     outputs:
@@ -79,10 +78,11 @@ jobs:
     needs: plan
     if: needs.plan.outputs.release == 'true'
     runs-on: ubuntu-latest
-    outputs:
-      sha256: ${{ steps.upload.outputs.sha256 }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # The same Rust as ci.yml and rust-toolchain.toml.
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-30
@@ -111,6 +111,38 @@ jobs:
       - name: Install test
         run: scripts/test-install.sh dist
 
+      - name: The built version is the planned one
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          [ "$(sed -n 's/^version=//p' dist/latest/linux-x86_64)" = "$VERSION" ]
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job that holds the bucket's keys. It runs our upload script on the files the job
+  # above built and tested, and nothing else.
+  publish:
+    name: Upload
+    needs: [plan, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      sha256: ${{ steps.upload.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-dist
+          path: dist
+
       - name: Upload
         id: upload
         env:
@@ -118,61 +150,14 @@ jobs:
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
-          # R2 does not need the checksums newer AWS CLIs add to every request.
-          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
-          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
-        run: |
-          if [ -z "$R2_ACCOUNT_ID" ] || [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
-            echo "::error::the R2 secrets are not set (see the top of .github/workflows/release.yml)"
-            exit 1
-          fi
-          endpoint="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
-          bucket=s3://zerohead-downloads
-          version="$VERSION"
-          file="$(sed -n 's/^file=//p' dist/latest/linux-x86_64)"
-          if [ "$(sed -n 's/^version=//p' dist/latest/linux-x86_64)" != "$version" ]; then
-            echo "::error::the build is not version $version"
-            exit 1
-          fi
-          s3() { aws s3 --endpoint-url "$endpoint" "$@"; }
-          if aws s3api head-object --endpoint-url "$endpoint" --bucket zerohead-downloads \
-              --key "releases/$version/$file" >/dev/null 2>&1; then
-            # Published before: never replace it. Finish a run that stopped before latest/, unless
-            # latest/ already names this version or a later one.
-            # No latest/ yet is the case this is for: it must not end the step.
-            current="$(s3 cp "$bucket/latest/linux-x86_64" - 2>/dev/null | sed -n 's/^version=//p' || true)"
-            if [ "$current" = "$version" ]; then
-              echo "::error::$version is already published (releases/$version and latest/linux-x86_64)"
-              exit 1
-            fi
-            if [ -n "$current" ] && [ "$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n 1)" = "$current" ]; then
-              echo "::error::latest/linux-x86_64 names $current, later than $version; nothing uploaded"
-              exit 1
-            fi
-            sum="$(s3 cp "$bucket/releases/$version/$file.sha256" - | cut -d' ' -f1)"
-            case "$sum" in
-              "" | *[!0-9a-f]*) echo "::error::releases/$version has no readable checksum"; exit 1 ;;
-            esac
-            printf 'version=%s\nfile=%s\nsha256=%s\n' "$version" "$file" "$sum" >latest-from-bucket
-            s3 cp latest-from-bucket "$bucket/latest/linux-x86_64" \
-              --cache-control "public, max-age=300" --content-type "text/plain; charset=utf-8"
-            echo "sha256=$sum" >>"$GITHUB_OUTPUT"
-            echo "releases/$version was already uploaded; latest/linux-x86_64 now names it"
-            exit 0
-          fi
-          s3 cp --recursive "dist/releases/$version/" "$bucket/releases/$version/" \
-            --cache-control "public, max-age=31536000, immutable"
-          # Last, so latest/ never names a file that is not there yet.
-          s3 cp dist/latest/linux-x86_64 "$bucket/latest/linux-x86_64" \
-            --cache-control "public, max-age=300" --content-type "text/plain; charset=utf-8"
-          echo "sha256=$(sed -n 's/^sha256=//p' dist/latest/linux-x86_64)" >>"$GITHUB_OUTPUT"
+        run: scripts/release-upload.sh dist "$VERSION"
 
   # The record on GitHub: what changed since the last release, how to install, and the checksum.
   # The files themselves live in the bucket, not here.
   notes:
     name: GitHub release
-    needs: [plan, linux]
+    needs: [plan, publish]
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     permissions:
       contents: write # creates the release
@@ -182,7 +167,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
           VERSION: ${{ needs.plan.outputs.version }}
-          SHA256: ${{ needs.linux.outputs.sha256 }}
+          SHA256: ${{ needs.publish.outputs.sha256 }}
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "The release $TAG exists already."
@@ -200,7 +185,7 @@ jobs:
   # with a notice, until the owner has added the two Cloudflare secrets (deploy-site.yml).
   site:
     name: Website
-    needs: [plan, linux]
+    needs: [plan, publish]
     uses: ./.github/workflows/deploy-site.yml
     with:
       optional: true

@@ -41,14 +41,19 @@ tagged() { [ "$(git ls-remote origin "refs/tags/$1^{}" | cut -f1)" = "$(git rev-
 expect "main with a new version releases" refs/heads/main 0 "release=true"
 if tagged v0.1.0; then echo "PASS and tags that commit on the remote"; else echo "FAIL the remote has no v0.1.0 at this commit"; failures=$((failures + 1)); fi
 if grep -q '^tag=v0.1.0$' "$tmp/out" && grep -q '^version=0.1.0$' "$tmp/out"; then echo "PASS and writes the outputs"; else echo "FAIL outputs: $(tr '\n' ' ' <"$tmp/out")"; failures=$((failures + 1)); fi
-expect "main with a tagged version does nothing" refs/heads/main 0 "release=false"
+expect "the same commit again is a re-run, and releases" refs/heads/main 0 "release=true"
+git commit -q --allow-empty -m "other work"
+expect "a later commit with the same version does nothing" refs/heads/main 0 "release=false"
+if tagged v0.1.0; then echo "FAIL the tag moved to the later commit"; failures=$((failures + 1)); else echo "PASS and the tag stays where it was"; fi
 version 0.1.1
 expect "main after a bump releases the new version" refs/heads/main 0 "tag=v0.1.1"
 expect "a pushed tag that is the version releases" refs/tags/v0.1.1 0 "release=true"
 expect "a pushed tag that is not the version is refused" refs/tags/v9.9.9 1 "is not v0.1.1"
 expect "another branch is refused" refs/heads/feature 1 "from main or from a version tag"
 version "0.1.2; echo x"
-expect "a version with other characters is refused" refs/heads/main 1 "no usable version"
+expect "a version with other characters is refused" refs/heads/main 1 "must be three numbers"
+version 0.2.0-rc.1
+expect "a pre-release version is refused" refs/heads/main 1 "must be three numbers"
 version 0.1.3
 git remote set-url origin "$tmp/no-such-remote.git"
 expect "a remote that cannot be asked is an error, not a release" refs/heads/main 1 "could not ask the remote"

@@ -204,9 +204,11 @@ If Studio cannot run there, the fallback in `plan/07` §5 is Decap CMS.
 The site is deployed to Cloudflare Workers (`wrangler.jsonc`): static assets plus the download
 Worker, with `pnpm --dir site generate` and then `wrangler deploy` from `site/`.
 
-**From GitHub.** `.github/workflows/deploy-site.yml` does exactly that, then runs `scripts/live.sh`, which
+**From GitHub.** `.github/workflows/deploy-site.yml` builds and checks the site in a job that has no
+secret, then deploys that build from a second job, the only one with the Cloudflare token, which
+installs Wrangler alone and runs no other package's code. It then runs `scripts/live.sh`, which
 waits until the live site serves the build it just made (the policy header holds hashes only that
-build has) and checks `/install.sh` against the installer switch. The release workflow calls it after
+build has), checks `/install.sh` against the installer switch, and asks the download Worker. The release workflow calls it after
 each release, so the site describes the release; its "Run workflow" button, from `main`, deploys a
 change to the site alone. It needs the owner's secrets `CLOUDFLARE_API_TOKEN` (Cloudflare's template
 "Edit Cloudflare Workers", limited to the account and the zone) and `CLOUDFLARE_ACCOUNT_ID`, and does

@@ -6,20 +6,24 @@
 #
 # It reads the version in Cargo.toml and what started the run (GITHUB_REF, GITHUB_SHA):
 #
-#   a push to main      the version has no tag yet: it tags this commit `v<version>` and says
-#                       release=true. The version is tagged already: release=false, nothing happens.
-#   a pushed tag `v…`   the tag must be the version in Cargo.toml: release=true.
-#   anything else       an error. Releases come from main or from a version tag.
+#   a push to main      The version has no tag yet: it tags this commit `v<version>` and says
+#                       release=true. The tag is on this very commit: a re-run of a release, so
+#                       release=true again. The tag is on another commit: release=false, nothing
+#                       happens (the version did not change).
+#   a pushed tag `v…`   The tag must be the version in Cargo.toml: release=true.
+#   anything else       An error. Releases come from main or from a version tag.
 #
-# So a release is made by merging a change of `version` in Cargo.toml into main. It prints
-# version=, tag= and release= lines, and appends them to $GITHUB_OUTPUT when that is set.
+# So a release is made by merging a change of `version` in Cargo.toml into main. A version is
+# three numbers (0.1.1): the installer has no notion of a pre-release. It prints version=, tag=
+# and release= lines, and appends them to $GITHUB_OUTPUT when that is set.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
 version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-case "$version" in
-  "" | *[!0-9A-Za-z.+-]*) echo "::error::no usable version in Cargo.toml: '$version'" >&2; exit 1 ;;
-esac
+if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "::error::the version in Cargo.toml must be three numbers such as 0.1.1, not '$version'" >&2
+  exit 1
+fi
 tag="v$version"
 ref="${GITHUB_REF:?GITHUB_REF is not set}"
 
@@ -32,17 +36,25 @@ case "$ref" in
     release=true
     ;;
   refs/heads/main)
+    sha="${GITHUB_SHA:?GITHUB_SHA is not set}"
     # Ask the remote, not the local clone: a shallow checkout has no tags. Exit code 2 means
     # "no such tag"; anything else is a failed question, which must not look like a missing tag.
     found=0
     git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1 || found=$?
     case "$found" in
       0)
-        echo "Version $version is tagged already. Nothing to release."
-        release=false
+        # The commit the tag is on: the peeled line of an annotated tag, else the tag's own line.
+        target="$(git ls-remote --tags origin "refs/tags/$tag^{}" | cut -f1)"
+        [ -n "$target" ] || target="$(git ls-remote --tags origin "refs/tags/$tag" | cut -f1)"
+        if [ "$target" = "$sha" ]; then
+          echo "This commit is $tag already: the release is run again."
+          release=true
+        else
+          echo "Version $version is tagged already, on another commit. Nothing to release."
+          release=false
+        fi
         ;;
       2)
-        sha="${GITHUB_SHA:?GITHUB_SHA is not set}"
         git -c user.name="zerohead release" -c user.email="release@zerohead.invalid" \
           tag -a "$tag" -m "zerohead $version" "$sha"
         git push origin "refs/tags/$tag"

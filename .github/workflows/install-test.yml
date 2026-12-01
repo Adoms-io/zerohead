@@ -1,15 +1,16 @@
 name: Install test
 
 # Runs site/public/install.sh end to end (scripts/test-install.sh) against a debug build of zerohead,
-# on pull requests that change the installer, the service code, the release scripts or these
-# workflows. Nothing else runs it, to spend few runner minutes: a cold run takes about 6 minutes
+# on pull requests that change the installer, the service code, the release scripts or any
+# workflow. Nothing else runs it, to spend few runner minutes: a cold run takes about 6 minutes
 # (most of it compiling zerohead), about 3 with the Rust cache. The runner has no user service
 # manager, so this covers every download and checksum case, every prefix of the script, the
 # install, the update to a second release (with wget and shasum) and the uninstall, and the
 # "start it yourself" path. The release workflow runs the same test against the release build.
 # It also runs the release check (scripts/serves-web-app.sh) on the debug build, which has no web
-# app inside: the check must refuse it. And it tests the script that decides whether the release
-# workflow has a version to publish (scripts/test-release-plan.sh).
+# app inside: the check must refuse it. And it tests the two scripts the release workflow
+# relies on (scripts/test-release-plan.sh, scripts/test-release-upload.sh) and lints every
+# workflow file, because the release and deploy workflows cannot be run before a real release.
 on:
   pull_request:
     paths:
@@ -19,13 +20,13 @@ on:
       - "scripts/serves-web-app.sh"
       - "scripts/release-plan.sh"
       - "scripts/test-release-plan.sh"
+      - "scripts/release-upload.sh"
+      - "scripts/test-release-upload.sh"
       - "site/scripts/live.sh"
       - "crates/cli/**"
       - "crates/runner/src/platform/**"
       - "crates/server/build.rs"
-      - ".github/workflows/install-test.yml"
-      - ".github/workflows/release.yml"
-      - ".github/workflows/deploy-site.yml"
+      - ".github/workflows/**"
 
 concurrency:
   group: install-test-${{ github.ref }}
@@ -57,8 +58,22 @@ jobs:
       - name: The release plan
         run: scripts/test-release-plan.sh
 
+      # What may be uploaded, replaced or moved back, against a stand-in bucket in a folder.
+      - name: The release upload rules
+        run: scripts/test-release-upload.sh
+
       - name: The deploy check parses
         run: bash -n site/scripts/live.sh
+
+      # The release and deploy workflows cannot run before a real release, so their files are at
+      # least checked for mistakes in expressions, contexts and references between jobs. The
+      # linter is one program, fetched at a fixed version and checked against its SHA-256.
+      - name: The workflow files are valid
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/actionlint.tar.gz" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color -shellcheck= -pyflakes=
 
       - name: Build zerohead
         run: cargo build -p zerohead
