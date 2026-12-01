@@ -3992,7 +3992,7 @@ dependencies = [
 
 [[package]]
 name = "zerohead"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4013,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "zerohead-connectors"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -4038,7 +4038,7 @@ dependencies = [
 
 [[package]]
 name = "zerohead-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4050,7 +4050,7 @@ dependencies = [
 
 [[package]]
 name = "zerohead-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "rusqlite",
@@ -4069,7 +4069,7 @@ dependencies = [
 
 [[package]]
 name = "zerohead-fake-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "ureq",
@@ -4115,7 +4115,7 @@ dependencies = [
 
 [[package]]
 name = "zerohead-runner"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -4137,7 +4137,7 @@ dependencies = [
 
 [[package]]
 name = "zerohead-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm 0.11.1",
  "async-trait",
@@ -4176,7 +4176,7 @@ dependencies = [
 
 [[package]]
 name = "zerohead-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "getrandom 0.4.3",
  "rusqlite",

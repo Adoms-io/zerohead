@@ -124,7 +124,7 @@ Written on 2026-11-30, after pull requests #12 to #19 were merged into `main` an
 
 **The redesign (`plan/07`)**
 
-7. Done on 2026-12-01: step 3, Tasks and one task, with "What happened" written from the run's structured events. It is in `main` and not yet in a release: version 0.1.0 was tagged before it. The website's docs still describe the old Tasks screen (two pages say to select **New task**, which step 3 replaced by the box at the bottom); they change with the release that carries step 3.
+7. Done on 2026-12-01: step 3, Tasks and one task, with "What happened" written from the run's structured events. It is released in 0.1.1, the first release made by the release workflow from a version change, together with the two docs pages that described the old Tasks screen and the home page's sentence about plain-sentence histories.
 8. Step 4: Team and Memory. The owner approved the drawings of Team, one agent, Memory and one page on 2026-12-01 ("approved for now"), and they are in `plan/07-mockups/`. Building them is step 4, not started. The Claude Design canvas does not have them yet.
 9. Step 5: the other screens (Runs, Projects, Spending, Connectors, Activity, Settings), the phone layout and search.
 10. Later, noted only: the Assistants section (`plan/07` §10).
