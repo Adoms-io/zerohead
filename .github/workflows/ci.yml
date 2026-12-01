@@ -1,9 +1,14 @@
 name: CI
 
+# Fast checks only: format, lint, types and builds, on Linux. The tests are not run here; they
+# run on the developer's machine before a pull request is opened (AGENTS.md, "Commands": cargo
+# test, pnpm test, the browser tests), because on GitHub they took up to 15 minutes a pull
+# request. Windows and macOS are linted from Linux (scripts/cross-lint.sh, locally). The full
+# test run on all three systems is one click away: the "Tests" workflow (tests.yml).
+#
 # Changes that only touch Markdown files don't run CI, except DESIGN.md: the design check
-# compares its values with design/tokens.css. The web job runs on every change, design/ included.
-# The website has its own workflow (site.yml): nothing under site/ runs this one. A change under
-# design/ runs both.
+# compares its values with design/tokens.css. The website has its own workflow (site.yml):
+# nothing under site/ runs this one.
 on:
   pull_request:
     paths:
@@ -31,13 +36,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+  rust:
+    name: Rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
 
@@ -51,36 +53,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Format
-        if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all --check
 
       # A release builds with --locked. Without this, a change of version or of a dependency that
       # forgot Cargo.lock would pass here and fail only when the release is made.
       - name: The lockfile is up to date
-        if: matrix.os == 'ubuntu-latest'
         run: cargo metadata --locked --format-version 1 >/dev/null
 
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      # Release builds put the web app inside the program (feature embedded-web). Compile and lint
-      # that, and ask the router for the app, with a two-file stand-in for web/dist.
-      - name: The web app inside the program (embedded-web)
-        if: matrix.os == 'ubuntu-latest'
+      # Release builds put the web app inside the program (feature embedded-web).
+      - name: Clippy with the web app inside the program (embedded-web)
         env:
           ZEROHEAD_EMBED_WEB_DIR: ${{ github.workspace }}/crates/server/tests/web-fixture
-        run: |
-          cargo clippy -p zerohead --features embedded-web --all-targets -- -D warnings
-          cargo test -p zerohead-server --features embedded-web --test api embedded_web_app
+        run: cargo clippy -p zerohead --features embedded-web --all-targets -- -D warnings
 
-      # Every test runs even after one fails, so one run shows every failure on a system.
-      - name: Test
-        run: cargo test --workspace --no-fail-fast
-
-      # The core tests write the TypeScript types. Regenerating them from nothing must give
-      # exactly what is committed: no changed, missing or left-over file.
+      # The TypeScript types are written by zerohead-core's ts-rs exports. Writing them from
+      # nothing must give exactly what is committed.
       - name: Generated TypeScript types are up to date
-        if: matrix.os == 'ubuntu-latest'
         run: |
           rm -rf web/src/api/generated
           cargo test -p zerohead-core
@@ -91,9 +82,19 @@ jobs:
             exit 1
           fi
 
+      # The release and deploy workflows run only for real, so their files are at least checked
+      # for mistakes. The linter is one program at a fixed version, checked against its SHA-256.
+      - name: The workflow files are valid
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/actionlint.tar.gz" https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -color -shellcheck= -pyflakes=
+
   web:
     name: Web
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: web
@@ -116,9 +117,6 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
-      - name: Test
-        run: pnpm test
-
       - name: Build
         run: pnpm build
 
@@ -128,6 +126,7 @@ jobs:
   design:
     name: Design package
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
 
@@ -135,13 +134,15 @@ jobs:
         with:
           node-version: 24
 
-      # No dependencies: DESIGN.md against design/tokens.css, and contrast in every theme and state.
+      # No dependencies, a few seconds: DESIGN.md against design/tokens.css, and contrast in
+      # every theme and state.
       - name: Check
         run: node --test design/scripts/check.mjs
 
   connect:
     name: Connect service
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: connect
@@ -163,6 +164,3 @@ jobs:
 
       - name: Typecheck
         run: pnpm typecheck
-
-      - name: Test
-        run: pnpm test
