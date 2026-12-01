@@ -77,6 +77,8 @@ export interface ApprovalAsk {
   reason: string;
   /** The exact command or arguments, shown in the code font; null when there is none. */
   command: string | null;
+  /** More code blocks in the details than the one shown: the card says so. */
+  moreBlocks: number;
 }
 
 /** Markdown marks removed, so a heading or a list item reads as a sentence. */
@@ -109,11 +111,13 @@ export function approvalAsk(approval: {
     return {
       reason: `It calls ${approval.external.tool} on ${approval.external.connector_name}.`,
       command: approval.external.arguments_summary.trim() || null,
+      moreBlocks: 0,
     };
   }
   const fence = /```[^\n]*\n([\s\S]*?)```/.exec(approval.details);
   const command = fence ? fence[1]!.trim() || null : null;
+  const blocks = approval.details.match(/```[^\n]*\n[\s\S]*?```/g)?.length ?? 0;
   const rest = fence ? approval.details.replace(fence[0], " ") : approval.details;
   const reason = firstSentence(plainText(rest));
-  return { reason: reason || "The agent gave no details.", command };
+  return { reason: reason || "The agent gave no details.", command, moreBlocks: Math.max(0, blocks - 1) };
 }

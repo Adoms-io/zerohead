@@ -48,23 +48,36 @@ const finished = (
   ...extra,
 });
 
-function said(events: readonly unknown[], context: SayContext = {}, live = false): string[] {
-  return describeRun(log(events), context, { live }).steps.map(stepText);
+/** Every call gets its (successful) result right after it, unless the log already has one there. */
+function answered(events: readonly unknown[]): unknown[] {
+  const out: unknown[] = [];
+  (events as RunEvent[]).forEach((event, i) => {
+    out.push(event);
+    const next = (events as RunEvent[])[i + 1];
+    if (event.type === "tool_call" && !(next?.type === "tool_result" && next.name === event.name)) {
+      out.push(result(event.name));
+    }
+  });
+  return out;
+}
+
+function said(events: readonly unknown[], context: SayContext = {}, live = false, raw = false): string[] {
+  return describeRun(log(raw ? events : answered(events)), context, { live }).steps.map(stepText);
 }
 
 describe("one fixture per adapter, said in words", () => {
   it("Claude Code: a command, then its message", () => {
-    expect(said(claudeTool as unknown[])).toEqual(["Ran echo hi.", "done"]);
-    expect(said(claudeText as unknown[])).toEqual(["ok"]);
+    expect(said(claudeTool as unknown[], {}, false, true)).toEqual(["Ran echo hi.", "done"]);
+    expect(said(claudeText as unknown[], {}, false, true)).toEqual(["ok"]);
   });
 
   it("Codex: its shell wrapper is not said", () => {
     // `/usr/bin/zsh -lc 'echo hi'` is what Codex runs; the owner reads "echo hi".
-    expect(said(codexTool as unknown[])).toEqual(["Ran echo hi.", "done"]);
+    expect(said(codexTool as unknown[], {}, false, true)).toEqual(["Ran echo hi.", "done"]);
   });
 
   it("Cursor: a documented run reads a file, then writes one", () => {
-    expect(said(cursorDocs as unknown[])).toEqual([
+    expect(said(cursorDocs as unknown[], {}, false, true)).toEqual([
       "I'll read the README.md file",
       "Read README.md.",
       "Based on the README, I'll create a summary",
@@ -74,7 +87,7 @@ describe("one fixture per adapter, said in words", () => {
   });
 
   it("Cursor: zerohead's tool, a refused command, a refused write, and a function it cannot say", () => {
-    expect(said(cursorMcp as unknown[])).toEqual([
+    expect(said(cursorMcp as unknown[], {}, false, true)).toEqual([
       "Commented on the task.",
       "Ran rm -rf /. It did not work.",
       "Changed /etc/x. It did not work.",
@@ -83,16 +96,16 @@ describe("one fixture per adapter, said in words", () => {
 
   it("Cursor: lines that were kept as text because no parser knew them are not messages", () => {
     // JSON of an event nobody knows is never a message; a plain line is.
-    expect(said(cursorUnknown as unknown[])).toEqual(["not json at all {"]);
+    expect(said(cursorUnknown as unknown[], {}, false, true)).toEqual(["not json at all {"]);
   });
 
   it("Pi: a tool call, and text that comes in pieces is one message", () => {
-    expect(said(piTool as unknown[])).toEqual(["Ran ls -la."]);
-    expect(said(piPieces as unknown[])).toEqual(["Hello"]);
+    expect(said(piTool as unknown[], {}, false, true)).toEqual(["Ran ls -la."]);
+    expect(said(piPieces as unknown[], {}, false, true)).toEqual(["Hello"]);
     const pieces = [text("Found "), { type: "usage", input_tokens: 1, output_tokens: 1, cost_e7: null }, text("the cause"), text(" of it.")];
-    expect(said(pieces, { adapter: "pi" })).toEqual(["Found the cause of it."]);
+    expect(said(pieces, { adapter: "pi" }, false, true)).toEqual(["Found the cause of it."]);
     // Another adapter's messages are each their own.
-    expect(said(pieces, { adapter: "claude_code" })).toEqual(["Found", "the cause", "of it."]);
+    expect(said(pieces, { adapter: "claude_code" }, false, true)).toEqual(["Found", "the cause", "of it."]);
   });
 
   it("a script agent: lines of one go are one message, and a blank line is nothing", () => {
@@ -174,6 +187,48 @@ describe("tools, in words", () => {
     expect(line).toBe("Ran find . -name '*.rs' …");
   });
 
+  it("says tests and builds only for a command that is one", () => {
+    const line = (command: string) => said([call("Bash", command)])[0];
+    // The words only appear inside an argument, a message or a file name.
+    expect(line('git commit -m "make the logo bigger"')).toBe('Ran git commit -m "make …');
+    expect(line("echo tsc is great")).toBe("Ran echo tsc is great.");
+    expect(line("cat jest.config.js")).toBe("Ran cat jest.config.js.");
+    expect(line("grep -rn pytest docs/")).toBe("Ran grep -rn pytest docs/.");
+    // The real ones.
+    expect(line("cargo test")).toBe("Ran the tests.");
+    expect(line("cargo test -p zerohead-server -- --nocapture")).toBe("Ran the tests.");
+    expect(line("pnpm --dir web test")).toBe("Ran the tests.");
+    expect(line("cd web && pnpm test")).toBe("Ran the tests.");
+    expect(line("FOO=1 pytest -k x")).toBe("Ran the tests.");
+    expect(line("time cargo test | tail -5")).toBe("Ran the tests.");
+    expect(line("/usr/bin/zsh -lc 'cd app && npm run test:unit'")).toBe("Ran the tests.");
+    expect(line("make")).toBe("Built the project.");
+    expect(line("make build")).toBe("Built the project.");
+    expect(line("cargo build --release")).toBe("Built the project.");
+    expect(line("pnpm --dir web build")).toBe("Built the project.");
+    expect(line("cd site && npm run build")).toBe("Built the project.");
+    expect(line("tsc -p .")).toBe("Built the project.");
+    expect(line("tsc --noEmit")).toBe("Ran tsc --noEmit.");
+    // Other make targets and tools are just commands.
+    expect(line("make clean")).toBe("Ran make clean.");
+    expect(line("ls tests/")).toBe("Ran ls tests/.");
+  });
+
+  it("shows no value that looks like a secret in a command", () => {
+    const line = (command: string) => said([call("Bash", command)])[0]!;
+    expect(line("export STRIPE_KEY=sk_live_abc123")).toBe("Ran export STRIPE_KEY=…");
+    expect(line("API_TOKEN=abc123 ./deploy.sh")).toBe("Ran API_TOKEN=… ./deploy.sh.");
+    expect(line("curl --token abc123 https://x.test")).toBe("Ran curl --token … https://x.test.");
+    expect(line("curl --password=abc123 https://x.test")).toBe("Ran curl --password=… https://x.test.");
+    expect(line("tool --api-key abc123")).toBe("Ran tool --api-key …");
+    expect(line("mysql -u root -p hunter2")).toBe("Ran mysql -u root -p …");
+    expect(line('curl -H "Authorization: Bearer abc123" x')).not.toContain("abc123");
+    expect(line("echo Bearer abc123 ok")).not.toContain("abc123");
+    for (const command of ["export STRIPE_KEY=sk_live_abc123", "curl --token abc123 https://x.test"]) {
+      expect(line(command)).not.toMatch(/sk_live|abc123/);
+    }
+  });
+
   it("makes a path short", () => {
     expect(shortPath("/work/site/src/a.rs", "/work/site")).toBe("src/a.rs");
     expect(shortPath("/home/ada/code/site/src/a.rs")).toBe("code/site/src/a.rs".split("/").slice(-3).join("/"));
@@ -199,17 +254,73 @@ describe("folding", () => {
       result("Grep"),
       call("Grep", "y"),
       result("Grep"),
+      call("Glob", "*.md"),
+      result("Glob"),
+      call("Glob", "*.md"),
+      result("Glob"),
     ];
     expect(said(events)).toEqual([
       "Read 3 files: a.rs, b.rs, c.rs.",
       "Changed 2 files: a.rs, b.rs.",
-      "Searched the code for x 2 times.",
+      "Searched the code for x.",
+      "Searched the code for y.",
+      "Searched the code for *.md 2 times.",
+    ]);
+  });
+
+  it("never says different arguments as the first one repeated", () => {
+    const ok = (name: string, summary: string) => [call(name, summary), result(name)];
+    expect(
+      said([
+        ...ok("Grep", "foo"),
+        ...ok("Grep", "bar"),
+        ...ok("Grep", "baz"),
+        ...ok("mcp__zerohead__memory_search", "refund"),
+        ...ok("mcp__zerohead__memory_search", "invoice"),
+        ...ok("WebSearch", "a"),
+        ...ok("WebSearch", "b"),
+        ...ok("mcp__zerohead__task_set_status", "in_progress"),
+        ...ok("mcp__zerohead__task_set_status", "done"),
+        ...ok("mcp__zerohead__approval_run", "ap-1"),
+        ...ok("mcp__zerohead__approval_run", "ap-2"),
+      ]),
+    ).toEqual([
+      "Searched the code for foo.",
+      "Searched the code for bar.",
+      "Searched the code for baz.",
+      "Searched the memory for refund.",
+      "Searched the memory for invoice.",
+      "Searched the web for a.",
+      "Searched the web for b.",
+      "Set the task to in progress.",
+      "Set the task to done.",
+      "Ran the action you approved.",
+      "Ran the action you approved.",
+    ]);
+  });
+
+  it("lists tasks created, as it lists files, and counts the rest", () => {
+    const ok = (title: string) => [call("mcp__zerohead__task_create", title), result("mcp__zerohead__task_create")];
+    expect(said([...ok("Fix login"), ...ok("Write docs"), ...ok("Ship it")])).toEqual([
+      "Created 3 tasks: Fix login, Write docs, Ship it.",
+    ]);
+    expect(said(["a", "b", "c", "d", "e"].flatMap(ok))).toEqual(["Created 5 tasks: a, b, c and 2 more."]);
+  });
+
+  it("equal calls fold with a count, other kinds in a row do not", () => {
+    const ok = (name: string, summary: string) => [call(name, summary), result(name)];
+    expect(said([...ok("WebFetch", "https://a.test/x"), ...ok("WebFetch", "https://a.test/x")])).toEqual([
+      "Read the web page a.test 2 times.",
+    ]);
+    expect(said([...ok("WebFetch", "https://a.test/x"), ...ok("WebFetch", "https://b.test/y")])).toEqual([
+      "Read the web page a.test.",
+      "Read the web page b.test.",
     ]);
   });
 
   it("names no more than three files", () => {
     const events = ["a", "b", "c", "d"].flatMap((name) => [call("Edit", `${name}.rs`), result("Edit")]);
-    expect(said(events)).toEqual(["Changed 4 files."]);
+    expect(said(events)).toEqual(["Changed 4 files: a.rs, b.rs, c.rs and 1 more."]);
   });
 
   it("does not fold what a message or another kind comes between", () => {
@@ -226,7 +337,12 @@ describe("folding", () => {
 
   it("memory pages are named as links", () => {
     const run = describeRun(
-      log([call("mcp__zerohead__memory_read", "knowledge/a.md"), call("mcp__zerohead__memory_read", "decisions/b-c.md")]),
+      log(
+        answered([
+          call("mcp__zerohead__memory_read", "knowledge/a.md"),
+          call("mcp__zerohead__memory_read", "decisions/b-c.md"),
+        ]),
+      ),
       { pageTitle: (path) => (path === "knowledge/a.md" ? "Alpha" : undefined) },
     );
     expect(stepText(run.steps[0]!)).toBe("Read 2 memory pages: Alpha, B c.");
@@ -234,6 +350,41 @@ describe("folding", () => {
       { path: "knowledge/a.md", title: "Alpha" },
       { path: "decisions/b-c.md", title: "B c" },
     ]);
+  });
+});
+
+describe("a call that was never answered", () => {
+  it("is not said as done, and is not a changed file or a page read, in a run that ended inside it", () => {
+    const events = [
+      call("Edit", "src/a.rs"),
+      result("Edit"),
+      call("Edit", "src/b.rs"),
+      call("mcp__zerohead__memory_read", "knowledge/x.md"),
+    ];
+    const run = describeRun(log(events), {}, { live: false });
+    expect(run.steps.map(stepText)).toEqual([
+      "Changed src/a.rs.",
+      "Started changing src/b.rs. It did not finish.",
+      "Started reading the memory page X. It did not finish.",
+    ]);
+    expect(run.changed).toEqual(["src/a.rs"]);
+    expect(run.pages).toEqual([]);
+    expect(run.steps[1]!.tone).toBe("plain");
+    expect(said([call("Bash", "cargo test")], {}, false, true)).toEqual(["Started running the tests. It did not finish."]);
+  });
+
+  it("in the middle of a live run is said the same way, and the last call is the live step", () => {
+    const events = [call("Edit", "src/a.rs"), call("Read", "src/b.rs"), result("Read"), call("Bash", "cargo test")];
+    const run = describeRun(log(events), {}, { live: true });
+    expect(run.steps.map(stepText)).toEqual(["Started changing src/a.rs. It did not finish.", "Read src/b.rs."]);
+    expect(run.pending && stepText(run.pending)).toBe("Running the tests.");
+    expect(run.changed).toEqual([]);
+  });
+
+  it("is not folded with calls that were answered", () => {
+    const events = [call("Read", "a.rs"), result("Read"), call("Read", "b.rs"), call("Read", "c.rs"), result("Read")];
+    // The results pair with the first calls without a result, in order: a and b are answered.
+    expect(said(events, {}, false, true)).toEqual(["Read 2 files: a.rs, b.rs.", "Started reading c.rs. It did not finish."]);
   });
 });
 
@@ -461,7 +612,7 @@ describe("a task's history", () => {
       return { text: stepText(steps[steps.length - 1]!), tone: steps[steps.length - 1]!.tone };
     };
     expect(last("failed", "exited with code 1: no space left")).toEqual({
-      text: "Failed. Exited with code 1: no space left. It will not be retried automatically.",
+      text: "Failed. Exited with code 1. It will not be retried automatically.",
       tone: "failed",
     });
     expect(last("failed", null)).toEqual({
@@ -477,6 +628,42 @@ describe("a task's history", () => {
       tone: "failed",
     });
     expect(last("timed_out", null).text).toBe("Timed out. It will not be retried automatically.");
+  });
+
+  it("says only the exit code of a failed run; the output behind it is behind Show all", () => {
+    const error = "exited with code 1: error[E0308]: mismatched types\n  --> src/a.rs:4:9";
+    const { steps } = history({
+      runs: [{ run: { ...RUN, status: "failed", error }, agentName: "Ada", adapter: "claude_code", entries: undefined }],
+    });
+    const end = steps[steps.length - 1]!;
+    expect(stepText(end)).toBe("Failed. Exited with code 1. It will not be retried automatically.");
+    expect(end.full).toContain("E0308");
+    expect(end.full).toContain("src/a.rs:4:9");
+    expect(end.full?.startsWith("Failed. Exited with code 1: error[E0308]")).toBe(true);
+    // zerohead's own sentences are said whole.
+    const own = history({
+      runs: [
+        {
+          run: { ...RUN, status: "failed", error: "the program `claude` was not found; install it or set the agent's command" },
+          agentName: "Ada",
+          adapter: "claude_code",
+          entries: undefined,
+        },
+      ],
+    }).steps;
+    expect(stepText(own[own.length - 1]!)).toBe(
+      "Failed. The program `claude` was not found; install it or set the agent's command. It will not be retried automatically.",
+    );
+    expect(own[own.length - 1]!.full).toBeUndefined();
+    // The other forms the runner builds from output.
+    const signal = history({
+      runs: [{ run: { ...RUN, status: "failed", error: "killed by a signal: Segmentation fault" }, agentName: "A", adapter: null, entries: undefined }],
+    }).steps;
+    expect(stepText(signal[signal.length - 1]!)).toBe("Failed. Killed by a signal. It will not be retried automatically.");
+    const early = history({
+      runs: [{ run: { ...RUN, status: "failed", error: "the agent exited before it finished: Error: no API key" }, agentName: "A", adapter: null, entries: undefined }],
+    }).steps;
+    expect(stepText(early[early.length - 1]!)).toBe("Failed. The agent exited before it finished. It will not be retried automatically.");
   });
 
   it("does not say twice what the engine's own note on a failed run says", () => {
@@ -624,7 +811,7 @@ describe("a task's history", () => {
           run: RUN,
           agentName: "Ada",
           adapter: "claude_code",
-          entries: log([call("mcp__zerohead__memory_read", "knowledge/login-flow.md")]),
+          entries: log(answered([call("mcp__zerohead__memory_read", "knowledge/login-flow.md")])),
         },
       ],
     });

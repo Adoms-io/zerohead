@@ -201,7 +201,10 @@ export function AppShell({ companies }: { companies: Company[] }) {
           ? "Signing in to zerohead… Cached data may be out of date."
           : "Disconnected from the zerohead server. Cached data may be out of date.";
 
+  // The screens drawn after the mockup (Home, Tasks, one task) fill the working area themselves,
+  // with their box docked at its bottom; the others still sit in a padded container.
   const isHome = location.pathname === "/";
+  const drawn = isHome || location.pathname === "/tasks" || location.pathname.startsWith("/tasks/");
   const openTasks = tasks ? tasks.filter((t) => OPEN_TASK(t.status)).length : null;
 
   const navItems = [
@@ -361,7 +364,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
           ) : null}
 
           <main id="content" tabIndex={-1} className="main-area">
-            {isHome ? (
+            {drawn ? (
               <Outlet key={activeCompanyId ?? "none"} />
             ) : (
               <div className="page-wrap">

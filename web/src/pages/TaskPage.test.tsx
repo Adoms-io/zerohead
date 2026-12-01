@@ -1,9 +1,16 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Approval, Run, RunEvent, RunLogEntry, Task, TaskComment } from "../api/types";
 import { ADA, NEVER_ANSWERED, renderInShell, type RpcHandlers } from "../test/harness";
+import { whatHappened } from "../lib/whatHappened";
 import { TaskDetailPage } from "./TaskDetailPage";
+
+// Counts how often the history is described (a streamed event may, typing in the box may not).
+vi.mock("../lib/whatHappened", async (original) => {
+  const real = await original<typeof import("../lib/whatHappened")>();
+  return { ...real, whatHappened: vi.fn(real.whatHappened) };
+});
 
 const ROUTES = [
   { path: "tasks/:taskId", element: <TaskDetailPage /> },
@@ -240,8 +247,12 @@ describe("One task", () => {
       }),
     });
     await screen.findByText(
-      "Failed. Exited with code 1: no space left on device. It will not be retried automatically.",
+      "Failed. Exited with code 1. It will not be retried automatically.",
     );
+    // The output behind the code is a click away, never on the line.
+    expect(happened()).not.toHaveTextContent("no space left");
+    await userEvent.click(within(happened()).getByRole("button", { name: "Show all" }));
+    expect(happened()).toHaveTextContent("no space left on device");
     expect(happened()).toHaveTextContent("Built the project. It did not work.");
     await waitFor(() => expect(seen).toBe(1));
   });
@@ -264,6 +275,7 @@ describe("One task", () => {
     expect(card).toHaveTextContent("It adds an expiry time to sessions, which is what stops the loop.");
     expect(card.querySelector("pre")).toHaveTextContent("sqlx migrate run --source migrations/");
     expect(within(card).getByRole("link", { name: "Look first" })).toHaveAttribute("href", "/approvals/ap-1");
+    expect(card).not.toHaveTextContent("more in the details");
     expect(screen.getByRole("main").querySelector(".meta-row")).toHaveTextContent("Waiting on you");
     // The approval is said once in "What happened", with its answer to come.
     await waitFor(() =>
@@ -274,6 +286,59 @@ describe("One task", () => {
     await user.click(within(card).getByRole("button", { name: "Approve" }));
     const dialog = await screen.findByRole("dialog", { name: "Approve this request?" });
     expect(within(dialog).getByRole("button", { name: "Confirm approval" })).toBeInTheDocument();
+  });
+
+  it("shows the card of a pending approval that is older than the newest 200 approvals", async () => {
+    const newer = Array.from({ length: 200 }, (_, i) =>
+      approval({ id: `ap-new-${i}`, task_id: "task-99", status: "approved", decided_at: NOW, created_at: NOW - i }),
+    );
+    const { calls } = await page({
+      // `all` is the newest 200; the pending list is every pending one.
+      "approvals.list": (p) => ({ approvals: p.status === "pending" ? [approval({ created_at: 5 })] : newer }),
+    });
+    const card = await screen.findByRole("region", { name: "Waiting on you" });
+    expect(card).toHaveTextContent("Ada asks: Run the database migration.");
+    expect(screen.getByRole("main").querySelector(".meta-row")).toHaveTextContent("Waiting on you");
+    await waitFor(() => expect(happened()).toHaveTextContent("Waiting for you."));
+    expect(calls.some((c) => c.method === "approvals.list" && c.params.status === "pending")).toBe(true);
+  });
+
+  it("does not call a failed run not yet opened when the computer has no seen mark", async () => {
+    const failed = run("run-1", "failed", { error: "exited with code 1" });
+    const { calls } = await page(
+      { "runs.list": () => ({ runs: [failed] }), "runs.log": () => ({ entries: [] }) },
+      1,
+    );
+    await screen.findByRole("heading", { level: 1, name: "Fix the login redirect" });
+    const meta = screen.getByRole("main").querySelector(".meta-row")!;
+    await waitFor(() => expect(meta).toHaveTextContent("Last run failed"));
+    expect(meta.querySelector(".you-text")).toBeNull();
+    expect(calls.some((c) => c.method === "runs.mark_seen")).toBe(false);
+  });
+
+  it("says when the details hold more code blocks than the card shows", async () => {
+    await page({
+      "approvals.list": () => ({
+        approvals: [approval({ details: "Two steps.\n\n```\nfirst\n```\n\n```\nsecond\n```\n\n```\nthird\n```" })],
+      }),
+    });
+    const card = await screen.findByRole("region", { name: "Waiting on you" });
+    expect(card.querySelector("pre")).toHaveTextContent("first");
+    expect(card).toHaveTextContent("and 2 more in the details");
+  });
+
+  it("describes the history again only when what it reads changes, not on every render", async () => {
+    const user = userEvent.setup();
+    await page({
+      "runs.list": () => ({ runs: [run("run-1", "succeeded")] }),
+      "runs.log": () => ({ entries: entries([{ type: "text", text: "Found it." }]) }),
+    });
+    await within(await screen.findByRole("region", { name: "What happened" })).findByText("Found it.");
+    await new Promise((r) => setTimeout(r, 50));
+    const calls = () => vi.mocked(whatHappened).mock.calls.length;
+    const before = calls();
+    await user.type(screen.getByLabelText("Write to Ada about this task"), "typing here");
+    expect(calls()).toBe(before);
   });
 
   it("decides nothing by itself", async () => {
@@ -304,6 +369,114 @@ describe("One task", () => {
     await waitFor(() => expect(sent).toEqual([expect.objectContaining({ task_id: "task-14", body: "Please add a test." })]));
     await waitFor(() => expect(box).toHaveValue(""));
     expect(calls.filter((c) => c.method === "agents.run_now")).toHaveLength(0);
+  });
+
+  describe("the box that writes to the agent", () => {
+    const sends = () => {
+      const sent: string[] = [];
+      const handler = (p: Record<string, unknown>) => {
+        sent.push(String(p.body));
+        return { comment: { id: `c-${sent.length}`, task_id: TASK.id, author: "user", body: String(p.body), created_at: NOW } };
+      };
+      return { sent, handler };
+    };
+    const box = () => screen.getByLabelText("Write to Ada about this task");
+    const withPointer = (coarse: boolean) =>
+      vi.stubGlobal("matchMedia", (query: string) => ({
+        matches: coarse && query.includes("pointer: coarse"),
+        media: query,
+        addEventListener: () => undefined,
+        removeEventListener: () => undefined,
+        addListener: () => undefined,
+        removeListener: () => undefined,
+        onchange: null,
+        dispatchEvent: () => false,
+      }));
+    afterEach(() => vi.unstubAllGlobals());
+
+    it("is a box that grows with its text, one row to begin with", async () => {
+      await page();
+      const el = await screen.findByLabelText("Write to Ada about this task");
+      expect(el.tagName).toBe("TEXTAREA");
+      expect(el).toHaveAttribute("rows", "1");
+      expect(el).not.toHaveAttribute("style");
+    });
+
+    it("with a keyboard, Enter sends and Shift+Enter starts a new line", async () => {
+      const user = userEvent.setup();
+      withPointer(false);
+      const { sent, handler } = sends();
+      await page({ "tasks.comment": handler });
+      await screen.findByLabelText("Write to Ada about this task");
+      await user.type(box(), "First line{Shift>}{Enter}{/Shift}second line");
+      expect(sent).toEqual([]);
+      expect(box()).toHaveValue("First line\nsecond line");
+      await user.type(box(), "{Enter}");
+      await waitFor(() => expect(sent).toEqual(["First line\nsecond line"]));
+      await waitFor(() => expect(box()).toHaveValue(""));
+    });
+
+    it("sends nothing while a text composition is going", async () => {
+      withPointer(false);
+      const { sent, handler } = sends();
+      await page({ "tasks.comment": handler });
+      const el = await screen.findByLabelText("Write to Ada about this task");
+      fireEvent.change(el, { target: { value: "こんにちは" } });
+      fireEvent.keyDown(el, { key: "Enter", isComposing: true });
+      fireEvent.keyDown(el, { key: "Enter", keyCode: 229 });
+      await new Promise((r) => setTimeout(r, 30));
+      expect(sent).toEqual([]);
+      expect(el).toHaveValue("こんにちは");
+    });
+
+    it("on a touch screen Enter starts a new line and only the button sends", async () => {
+      const user = userEvent.setup();
+      withPointer(true);
+      const { sent, handler } = sends();
+      await page({ "tasks.comment": handler });
+      await screen.findByLabelText("Write to Ada about this task");
+      await user.type(box(), "one{Enter}two");
+      expect(sent).toEqual([]);
+      expect(box()).toHaveValue("one\ntwo");
+      await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+      await waitFor(() => expect(sent).toEqual(["one\ntwo"]));
+    });
+
+    it("never sends an empty or whitespace-only text", async () => {
+      const user = userEvent.setup();
+      withPointer(false);
+      const { sent, handler } = sends();
+      await page({ "tasks.comment": handler });
+      await screen.findByLabelText("Write to Ada about this task");
+      await user.type(box(), "   ");
+      await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+      expect(screen.getByRole("alert")).toHaveTextContent("Write something before sending.");
+      await user.type(box(), "{Enter}");
+      await user.type(box(), "{Shift>}{Enter}{/Shift}");
+      await user.type(box(), "{Enter}");
+      expect(sent).toEqual([]);
+    });
+
+    it("refuses a second send while one is going, and keeps what was written", async () => {
+      const user = userEvent.setup();
+      withPointer(false);
+      const bodies: string[] = [];
+      await page({
+        "tasks.comment": (p) => {
+          bodies.push(String(p.body));
+          return NEVER_ANSWERED;
+        },
+      });
+      await screen.findByLabelText("Write to Ada about this task");
+      await user.type(box(), "Please add a test.");
+      await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+      await user.click(screen.getByRole("button", { name: "Send to Ada" }));
+      await user.type(box(), "{Enter}");
+      await new Promise((r) => setTimeout(r, 30));
+      expect(bodies).toEqual(["Please add a test."]);
+      expect(box()).toHaveValue("Please add a test.");
+      expect(screen.getByText("Sending this wakes Ada.")).toBeInTheDocument();
+    });
   });
 
   it("keeps every other control under Details", async () => {

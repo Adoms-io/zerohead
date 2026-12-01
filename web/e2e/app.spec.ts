@@ -318,10 +318,14 @@ for (const vp of VIEWPORTS) {
       // Dark theme screenshot of tasks list (verify dark surfaces settled, not mid-transition)
       await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
       await expect(page.locator(".write")).toHaveCSS("background-color", DARK_RAISED);
+      // The status filter, under "More filters", is a field of the old kind: its surface follows the theme.
+      await page.getByRole("main").getByText("More filters").click();
+      await expect(page.getByLabel("Filter by status")).toHaveCSS("background-color", DARK_RAISED);
       await assertScreenLayout(page, `${vp.name}-tasks-dark`, vp);
       await saveScreenshot(page, `${vp.name}-tasks-dark.png`);
       await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
       await expect(page.locator(".write")).toHaveCSS("background-color", LIGHT_RAISED);
+      await expect(page.getByLabel("Filter by status")).toHaveCSS("background-color", LIGHT_RAISED);
 
       // 6. Visit Task Detail: verify fake agent comment, post a user comment, check light + dark screenshots
       await page.getByRole("main").getByRole("link", { name: /Ship the walking skeleton/ }).click();
@@ -351,10 +355,14 @@ for (const vp of VIEWPORTS) {
 
       await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
       await expect(page.locator(".write")).toHaveCSS("background-color", DARK_RAISED);
+      // The fields under Details are of the old kind and keep their own check in both themes.
+      await page.locator("main summary", { hasText: "Details" }).click();
+      await expect(page.locator("#task-detail-title")).toHaveCSS("background-color", DARK_RAISED);
       await assertScreenLayout(page, `${vp.name}-task-detail-dark`, vp);
       await saveScreenshot(page, `${vp.name}-task-detail-dark.png`);
       await page.emulateMedia({ colorScheme: "light", reducedMotion: "no-preference" });
       await expect(page.locator(".write")).toHaveCSS("background-color", LIGHT_RAISED);
+      await expect(page.locator("#task-detail-title")).toHaveCSS("background-color", LIGHT_RAISED);
 
       // 7. Visit Run Detail directly from the task's Runs card and verify streamed log
       await page.locator('main a[href^="/runs/"]').first().click();

@@ -246,23 +246,166 @@ function unwrapShell(command: string): string {
   return wrapped ? wrapped[2]! : command.trim();
 }
 
-const TESTS =
-  /\b(cargo (?:nextest|test)|(?:npm|pnpm|yarn|bun)(?: --?\w+(?:[ =]\S+)?)* (?:run )?test|pytest|go test|vitest|jest|mocha|rspec|phpunit|dotnet test|mvn test|gradle test|make test)\b/;
-const BUILDS =
-  /\b(cargo build|(?:npm|pnpm|yarn|bun)(?: --?\w+(?:[ =]\S+)?)* (?:run )?build|go build|vite build|tsc|gradle build|mvn (?:package|compile)|dotnet build|make)\b/;
-
 type CommandClass = "tests" | "build" | "other";
 
-function commandClass(command: string): CommandClass {
+/** Splits a command line into its commands (at `&&`, `||`, `;`, `|` and new lines outside quotes) and words. */
+function commandSegments(command: string): string[][] {
+  const segments: string[][] = [[]];
+  let word = "";
+  let quote: string | null = null;
+  const endWord = () => {
+    if (word) segments[segments.length - 1]!.push(word);
+    word = "";
+  };
+  const endSegment = () => {
+    endWord();
+    segments.push([]);
+  };
   const text = unwrapShell(command);
-  if (TESTS.test(text)) return "tests";
-  if (BUILDS.test(text)) return "build";
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quote) {
+      if (ch === quote) quote = null;
+      else word += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "&" || ch === "|") {
+      if (text[i + 1] === ch) i += 1;
+      endSegment();
+    } else if (ch === ";" || ch === "\n") {
+      endSegment();
+    } else if (/\s/.test(ch)) {
+      endWord();
+    } else {
+      word += ch;
+    }
+  }
+  endWord();
+  return segments.filter((tokens) => tokens.length > 0);
+}
+
+const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+/** Words that only start another command. */
+const WRAPPERS = new Set(["time", "sudo", "env", "nohup", "command", "exec"]);
+/** Package-manager options that take a value as the next word. */
+const VALUE_OPTIONS = new Set(["--dir", "-C", "--filter", "-F", "--prefix", "--cwd", "--workspace", "-w"]);
+const TEST_TOOLS = new Set(["pytest", "py.test", "vitest", "jest", "mocha", "rspec", "phpunit", "ava"]);
+
+/** The words that are not options. An option in `VALUE_OPTIONS` takes the next word with it. */
+function positional(tokens: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]!;
+    if (tok.startsWith("-") || tok.startsWith("+")) {
+      if (VALUE_OPTIONS.has(tok)) i += 1;
+      continue;
+    }
+    out.push(tok);
+  }
+  return out;
+}
+
+function scriptClass(script: string | undefined): CommandClass {
+  if (!script) return "other";
+  if (/^(test|t)(:|$)/.test(script)) return "tests";
+  if (/^build(:|$)/.test(script)) return "build";
   return "other";
 }
 
-/** The command's first words, enough to tell it apart. */
+/** What one command is, from its own command word (and sub-command), never from its arguments' text. */
+function segmentClass(tokens: readonly string[]): CommandClass {
+  let at = 0;
+  while (at < tokens.length && (ASSIGNMENT.test(tokens[at]!) || WRAPPERS.has(tokens[at]!))) at += 1;
+  const [word, ...rest] = tokens.slice(at);
+  if (!word) return "other";
+  const name = word.split("/").pop()!;
+  const pos = positional(rest);
+  switch (name) {
+    case "cargo": {
+      const sub = positional(rest.filter((t) => !t.startsWith("+")))[0];
+      return sub === "test" || sub === "nextest" || sub === "t" ? "tests" : sub === "build" || sub === "b" ? "build" : "other";
+    }
+    case "npm":
+    case "pnpm":
+    case "yarn":
+    case "bun": {
+      const first = pos[0];
+      if (first === "run" || first === "run-script") return scriptClass(pos[1]);
+      if (first === "exec" || first === "dlx") return TEST_TOOLS.has(pos[1] ?? "") ? "tests" : "other";
+      return scriptClass(first);
+    }
+    case "npx":
+    case "bunx":
+    case "pnpx":
+      return TEST_TOOLS.has(pos[0] ?? "") ? "tests" : "other";
+    case "python":
+    case "python3": {
+      const m = rest.indexOf("-m");
+      const module = m >= 0 ? rest[m + 1] : undefined;
+      return module === "pytest" || module === "unittest" ? "tests" : "other";
+    }
+    case "go":
+    case "dotnet":
+      return pos[0] === "test" ? "tests" : pos[0] === "build" ? "build" : "other";
+    case "mvn":
+      return pos[0] === "test" ? "tests" : pos[0] === "package" || pos[0] === "compile" ? "build" : "other";
+    case "gradle":
+    case "gradlew":
+      return pos[0] === "test" ? "tests" : pos[0] === "build" || pos[0] === "assemble" ? "build" : "other";
+    case "make":
+      return pos[0] === undefined || pos[0] === "build" || pos[0] === "all"
+        ? "build"
+        : pos[0] === "test" || pos[0] === "check"
+          ? "tests"
+          : "other";
+    case "tsc":
+      return rest.includes("--noEmit") ? "other" : "build";
+    case "vite":
+    case "webpack":
+      return name === "webpack" || pos[0] === "build" ? "build" : "other";
+    case "cmake":
+      return rest.includes("--build") ? "build" : "other";
+    default:
+      return TEST_TOOLS.has(name) ? "tests" : "other";
+  }
+}
+
+/** A command is a test or a build only when one of its commands is: tests win. */
+function commandClass(command: string): CommandClass {
+  const classes = commandSegments(command).map(segmentClass);
+  return classes.includes("tests") ? "tests" : classes.includes("build") ? "build" : "other";
+}
+
+const SECRET_OPTION = /^--?(token|password|passwd|secret|api[-_]?key|apikey|auth|access[-_]?token|p)$/i;
+
+/** The words of a command with what looks like a secret value cut out: an assignment keeps its name, and a value after a secret option or `Bearer` is hidden. */
+function hideSecrets(words: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < words.length; i += 1) {
+    const word = words[i]!;
+    const assigned = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(word);
+    const option = /^(--?[A-Za-z][A-Za-z-]*)=/.exec(word);
+    if (assigned) {
+      out.push(`${assigned[1]}=…`);
+    } else if (option && SECRET_OPTION.test(option[1]!)) {
+      out.push(`${option[1]}=…`);
+    } else if (/^bearer$/i.test(word) || SECRET_OPTION.test(word)) {
+      out.push(word);
+      const next = words[i + 1];
+      if (next !== undefined && (!next.startsWith("-") || /^bearer$/i.test(word))) {
+        out.push("…");
+        i += 1;
+      }
+    } else {
+      out.push(word);
+    }
+  }
+  return out;
+}
+
+/** The command's first words, enough to tell it apart, with nothing that looks like a secret. */
 function firstWords(command: string): string {
-  const parts = unwrapShell(command).split(/\s+/).filter(Boolean);
+  const parts = hideSecrets(unwrapShell(command).split(/\s+/).filter(Boolean));
   const head = parts.slice(0, 4).join(" ");
   return shorten(parts.length > 4 ? `${head} …` : head, 48);
 }
@@ -386,12 +529,20 @@ function say(action: Action, tense: Tense, context: SayContext): Part[] {
   }
 }
 
-/** What makes two calls "of one kind" for folding. */
+/** Kinds that read better as a list: the files changed, the tasks created. */
+const LIST_KINDS: ReadonlySet<Kind> = new Set(["read_file", "change_file", "memory_read", "memory_write", "task_create"]);
+
+/**
+ * What makes two calls "the same thing" for folding. A list kind folds with its own kind, and the
+ * rest only with equal calls (same argument), so different arguments are never said as the first
+ * one repeated. Commands fold by what they are (tests, a build, other).
+ */
 function foldKey(action: Action): string {
   const { tool } = action;
   if (tool.kind === "command") return `command:${commandClass(action.summary)}`;
   if (tool.kind === "connector" || tool.kind === "mcp") return `${tool.kind}:${tool.server}:${tool.words}`;
-  return tool.kind;
+  if (LIST_KINDS.has(tool.kind)) return tool.kind;
+  return `${tool.kind}:${action.summary.trim()}`;
 }
 
 function listed(prefix: string, names: Part[]): Part[] {
@@ -403,50 +554,46 @@ function listed(prefix: string, names: Part[]): Part[] {
   return out;
 }
 
-/** Several calls of one kind in a row, said once with a count. */
+/** Up to three names, then "and N more". */
+function listedWithRest(prefix: string, names: Part[]): Part[] {
+  const shown = names.slice(0, FEW_NAMES);
+  const out = listed(prefix, shown);
+  return names.length > shown.length ? [...out, t(` and ${names.length - shown.length} more`)] : out;
+}
+
+/** Several calls that are the same thing in a row, said once with a count. */
 function sayFolded(group: Action[], context: SayContext): Part[] {
   const first = group[0]!;
-  // The same file or page read twice is one thing, said once.
-  const unique = [...new Map(group.map((a) => [a.summary.trim(), a])).values()];
-  if (unique.length === 1 && !["command", "connector", "mcp", "search_code"].includes(first.tool.kind)) {
-    return say(first, "past", context);
-  }
   const n = group.length;
-  const nu = unique.length;
-  const few = nu <= FEW_NAMES;
-  switch (first.tool.kind) {
-    case "read_file":
-      return few
-        ? listed(`Read ${nu} files: `, unique.map((a) => code(pathOf(a, context) ?? "a file")))
-        : [t(`Read ${nu} files`)];
-    case "change_file":
-      return few
-        ? listed(`Changed ${nu} files: `, unique.map((a) => code(pathOf(a, context) ?? "a file")))
-        : [t(`Changed ${nu} files`)];
-    case "memory_read":
-      return few
-        ? listed(`Read ${nu} memory pages: `, unique.map((a) => pageOf(a, context)))
-        : [t(`Read ${nu} memory pages`)];
-    case "memory_write":
-      return few
-        ? listed(`Wrote ${nu} memory pages: `, unique.map((a) => pageOf(a, context)))
-        : [t(`Wrote ${nu} memory pages`)];
-    case "web_fetch":
-      return [t(`Read ${nu} web pages`)];
-    case "subagent":
-      return [t(`Started ${n} helpers`)];
-    case "command": {
-      // Every call in the group is of one class (see foldKey).
-      const kind = commandClass(first.summary);
-      return kind === "tests"
-        ? [t(`Ran the tests ${n} times`)]
-        : kind === "build"
-          ? [t(`Built the project ${n} times`)]
-          : [t(`Ran ${n} commands`)];
+  if (LIST_KINDS.has(first.tool.kind)) {
+    // The same file or page twice is one thing, said once.
+    const unique = [...new Map(group.map((a) => [a.summary.trim(), a])).values()];
+    const nu = unique.length;
+    if (nu === 1) return say(first, "past", context);
+    switch (first.tool.kind) {
+      case "read_file":
+        return listedWithRest(`Read ${nu} files: `, unique.map((a) => code(pathOf(a, context) ?? "a file")));
+      case "change_file":
+        return listedWithRest(`Changed ${nu} files: `, unique.map((a) => code(pathOf(a, context) ?? "a file")));
+      case "memory_read":
+        return listedWithRest(`Read ${nu} memory pages: `, unique.map((a) => pageOf(a, context)));
+      case "memory_write":
+        return listedWithRest(`Wrote ${nu} memory pages: `, unique.map((a) => pageOf(a, context)));
+      default:
+        return listedWithRest(`Created ${nu} tasks: `, unique.map((a) => t(shorten(a.summary.trim() || "a task", 40))));
     }
-    default:
-      return [...say(first, "past", context), t(` ${n} times`)];
   }
+  if (first.tool.kind === "command") {
+    // Every call in the group is of one class (see foldKey).
+    const kind = commandClass(first.summary);
+    return kind === "tests"
+      ? [t(`Ran the tests ${n} times`)]
+      : kind === "build"
+        ? [t(`Built the project ${n} times`)]
+        : [t(`Ran ${n} commands`)];
+  }
+  // Equal calls (same argument): the call, with how many times.
+  return [...say(first, "past", context), t(` ${n} times`)];
 }
 
 // ---- Events into rows --------------------------------------------------------
@@ -619,7 +766,9 @@ export function describeRun(
     }
     // Fold the calls of one kind that follow, when none of them failed or is still going.
     const group: Action[] = [action];
-    const settled = (a: Action) => a.ok !== false && !(options.live && a.ok === null);
+    // Only calls that were answered and went well fold. A failed one, and one that never got an
+    // answer, are said by themselves.
+    const settled = (a: Action) => a.ok === true;
     if (settled(action)) {
       let next = index + 1;
       while (next < items.length) {
@@ -634,7 +783,8 @@ export function describeRun(
       index += 1;
     }
     for (const a of group) {
-      if (a.ok === false) continue;
+      // Only a call that was answered and went well counts as a file changed or a page read.
+      if (a.ok !== true) continue;
       if (a.tool.kind === "change_file") {
         const names = a.raw === "file_change" && a.summary.includes(", ") ? a.summary.split(", ") : [a.summary];
         for (const name of names) {
@@ -647,16 +797,27 @@ export function describeRun(
         if (!pages.has(path)) pages.set(path, { path, title: context.pageTitle?.(path) ?? titleFromPath(path) });
       }
     }
-    const failed = group.length === 1 && group[0]!.ok === false;
-    const parts =
-      group.length === 1
-        ? say(group[0]!, "past", context)
-        : sayFolded(group, context);
+    const only = group.length === 1 ? group[0]! : null;
+    const failed = only?.ok === false;
+    const unanswered = only?.ok === null;
+    let parts: Part[];
+    if (unanswered) {
+      // Said as started, not as done: "Started changing src/a.rs. It did not finish."
+      const now = say(only!, "now", context);
+      const head = now[0]!;
+      const started: Part =
+        head.kind === "text" ? t(`Started ${head.text.charAt(0).toLowerCase()}${head.text.slice(1)}`) : head;
+      parts = [started, ...now.slice(1)];
+    } else {
+      parts = only ? say(only, "past", context) : sayFolded(group, context);
+    }
     steps.push({
       key: `${prefix}${action.seq}`,
       at: action.at,
       tone: failed ? "failed" : "plain",
-      parts: ended(failed ? [...ended(parts), t(" It did not work.")] : parts),
+      parts: ended(
+        failed ? [...ended(parts), t(" It did not work.")] : unanswered ? [...ended(parts), t(" It did not finish.")] : parts,
+      ),
     });
   }
   return { steps, pending, changed, pages: [...pages.values()], end, endAt, saidSomething };
@@ -744,15 +905,23 @@ function endStep(
     case "succeeded":
       return { step: { key, at, tone: "plain", parts: [t(`Finished.${cost}`)] }, message };
     case "failed": {
-      const reason = error ? asSentence(error.replace(/\s+/g, " ").trim()) : "";
-      const text = `${reason ? `Failed. ${reason.charAt(0).toUpperCase()}${reason.slice(1)}` : "Failed."} ${NOT_RETRIED}`;
+      // The runner's "exited with code 1: <its last lines of output>" says only the code on the
+      // line; the output is behind "Show all". zerohead's own sentences are said whole.
+      const clean = error ? error.trim() : "";
+      const fromOutput = /^(exited with code -?\d+|killed by a signal|the agent exited before it finished): ([\s\S]+)$/.exec(clean);
+      const cap1 = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
+      const sentence = (text: string) => cap1(asSentence(text.replace(/\s+/g, " ").trim()));
+      const line = fromOutput ? `Failed. ${cap1(fromOutput[1]!)}.` : clean ? `Failed. ${sentence(clean)}` : "Failed.";
+      const text = `${line} ${NOT_RETRIED}`;
+      const whole = fromOutput ? `Failed. ${cap1(clean.replace(/\s+$/, ""))}. ${NOT_RETRIED}` : null;
+      const shown = shorten(text, 220);
       return {
         step: {
           key,
           at,
           tone: "failed",
-          parts: [t(shorten(text, 220))],
-          ...(text.length > 220 ? { full: text } : {}),
+          parts: [t(shown)],
+          ...(whole ? { full: whole } : shown !== text ? { full: text } : {}),
         },
         message,
       };

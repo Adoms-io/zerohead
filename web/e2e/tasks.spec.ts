@@ -65,7 +65,7 @@ async function tabThrough(page: Page, count: number) {
         };
         const label =
           el.getAttribute("aria-label") ||
-          (el.tagName === "INPUT" ? (el as HTMLInputElement).placeholder : "") ||
+          ((el as HTMLInputElement | HTMLTextAreaElement).placeholder ?? "") ||
           el.innerText ||
           el.tagName;
         return { name: label.replace(/\s+/g, " ").trim(), ring: shown(el) || shown(el.closest(".write")) };
@@ -278,3 +278,79 @@ for (const size of SIZES) {
     }
   });
 }
+
+// The box that writes stays at the bottom of the working area, as on Home, and the screens start
+// where Home does.
+test("Tasks and one task dock their box at the bottom and start where Home does", async ({ browser }) => {
+  test.setTimeout(120_000);
+  let server: RunningServer | null = null;
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "light" });
+  const page = await context.newPage();
+  const watch = watchPage(page);
+  try {
+    server = await startZeroheadServer();
+    watch.setAllowedHost(new URL(server.baseUrl).host);
+    await pairAndCreateCompany(page, server, "Acme Robotics");
+    const { companies } = await rpc<{ companies: { id: string }[] }>(page, "companies.list");
+    const company_id = companies[0]!.id;
+    const { task } = await rpc<{ task: { id: string } }>(page, "tasks.create", { company_id, title: "Short task" });
+    const { task: long } = await rpc<{ task: { id: string } }>(page, "tasks.create", { company_id, title: "Long task" });
+
+    const top = async (selector: string) =>
+      page.locator(selector).first().evaluate((el) => Math.round(el.getBoundingClientRect().top));
+    const dockedAtTheBottom = async (label: string) => {
+      const box = await page.locator("main .write").first().evaluate((el) => {
+        const r = el.getBoundingClientRect();
+        return { top: r.top, bottom: r.bottom, vh: window.innerHeight };
+      });
+      expect(box.bottom, `${label}: the box is docked`).toBeGreaterThan(box.vh - 40);
+      expect(box.bottom, `${label}: the box is in view`).toBeLessThanOrEqual(box.vh);
+    };
+
+    await openSection(page, false, "Home");
+    await expect(page).toHaveURL(/\/$/);
+    await expect(main(page).getByRole("heading", { level: 1 })).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const homeTop = await top("main .col > header");
+    await dockedAtTheBottom("Home");
+
+    await openSection(page, false, "Tasks");
+    await expect(page).toHaveURL(/\/tasks$/);
+    await expect(main(page).locator("#tasks-new-task")).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    await expect.poll(() => top("main .col > header")).toBe(homeTop);
+    await dockedAtTheBottom("Tasks");
+
+    await page.goto(`${server.baseUrl}/tasks/${task.id}`);
+    await expect(main(page).getByRole("heading", { level: 1, name: "Short task" })).toBeVisible();
+    await expect.poll(() => top("main .col > header")).toBe(homeTop);
+    await dockedAtTheBottom("one task");
+
+    // A long history scrolls under the box, which stays in view without scrolling.
+    for (let i = 0; i < 60; i += 1) {
+      await rpc(page, "tasks.comment", { company_id, task_id: long.id, body: `Comment number ${i}` });
+    }
+    await page.goto(`${server.baseUrl}/tasks/${long.id}`);
+    await expect(happened(page)).toContainText("Comment number 59");
+    expect(await page.evaluate(() => document.documentElement.scrollHeight)).toBeGreaterThan(900);
+    expect(await page.evaluate(() => window.scrollY)).toBe(0);
+    await dockedAtTheBottom("a long task");
+
+    // A phone: the box sits above the bottom bar.
+    await page.setViewportSize({ width: 360, height: 780 });
+    await page.goto(`${server.baseUrl}/tasks/${task.id}`);
+    await expect(main(page).getByRole("heading", { level: 1, name: "Short task" })).toBeVisible();
+    const phone = await page.evaluate(() => {
+      const box = document.querySelector("main .write")!.getBoundingClientRect();
+      const bar = document.querySelector('nav[aria-label="Primary navigation"]')!.getBoundingClientRect();
+      return { boxBottom: box.bottom, barTop: bar.top };
+    });
+    expect(phone.boxBottom).toBeLessThanOrEqual(phone.barTop);
+    expect(phone.barTop - phone.boxBottom).toBeLessThan(40);
+    watch.assertClean();
+  } finally {
+    await context.close();
+    await server?.stop();
+    server?.cleanup();
+  }
+});

@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
-import type { FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent, KeyboardEvent, ReactNode } from "react";
 import { Link, useParams } from "react-router";
 import { AlertTriangle, ArrowLeft, CornerDownLeft, Save } from "lucide-react";
 import {
@@ -49,10 +49,22 @@ import { getSubtreeIds } from "../lib/format";
 import { memoryPageHref } from "../lib/memory";
 import { taskCostWords, taskState } from "../lib/tasks";
 import { useNow } from "../lib/useNow";
+import { hasSeenMark } from "../api/serverInfo";
 import { whatHappened, type Part, type Step } from "../lib/whatHappened";
 
 /** At most this many of a task's newest runs are read for "What happened"; older ones show only how they began and ended. */
 const RUNS_READ = 20;
+
+/** The working area's column, for a task that is loading or cannot be shown. */
+function Frame({ children }: { children: ReactNode }) {
+  return (
+    <div className="home">
+      <div className="home-body">
+        <div className="col">{children}</div>
+      </div>
+    </div>
+  );
+}
 
 function Parts({ parts }: { parts: readonly Part[] }) {
   return (
@@ -125,7 +137,10 @@ export function TaskDetailPage() {
   const projectsQuery = useProjects(activeCompanyId);
   const commentsQuery = useTaskComments(activeCompanyId, taskId ?? null);
   const runsQuery = useRuns(activeCompanyId, taskId ? { task_id: taskId } : undefined);
-  const approvalsQuery = useApprovals(activeCompanyId, "all");
+  // The card and the state come from the pending approvals (every one of them); the newest 200
+  // of all approvals only add the history rows.
+  const approvalsPending = useApprovals(activeCompanyId, "pending");
+  const approvalsAll = useApprovals(activeCompanyId, "all");
   const pagesQuery = useMemoryPages(activeCompanyId);
   const connectorsQuery = useConnectors(activeCompanyId);
   const costsQuery = useTaskCosts(activeCompanyId);
@@ -162,6 +177,7 @@ export function TaskDetailPage() {
   const [openSteps, setOpenSteps] = useState<ReadonlySet<string>>(new Set());
   const [draft, setDraft] = useState("");
   const [dockError, setDockError] = useState<string | null>(null);
+  const sending = useRef(false);
 
   // Reset local editor state when navigating to a different task
   useEffect(() => {
@@ -184,42 +200,87 @@ export function TaskDetailPage() {
 
   const agentsById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
   const tasksById = useMemo(() => new Map(allTasks.map((t) => [t.id, t])), [allTasks]);
+  const seenMark = hasSeenMark(connection.server);
+  const taskApprovals = useMemo(() => {
+    const byId = new Map<string, Approval>();
+    for (const a of approvalsAll.data ?? []) if (a.task_id === taskId) byId.set(a.id, a);
+    for (const a of approvalsPending.data ?? []) if (a.task_id === taskId) byId.set(a.id, a);
+    return [...byId.values()].sort((a, b) => a.created_at - b.created_at);
+  }, [approvalsAll.data, approvalsPending.data, taskId]);
+  const pageList = pagesQuery.data;
+  const project = task?.project_id ? (projects.find((p) => p.id === task.project_id) ?? null) : null;
+
+  // What happened is described again only when what it reads changes (a streamed event changes a
+  // log's update time), not on every render.
+  const logStamp = logs.map((l) => l.dataUpdatedAt).join(",");
+  const history = useMemo(() => {
+    if (!task) return null;
+    const names = (id: string) => agentsById.get(id)?.name ?? "An agent";
+    const titles = new Map((pageList ?? []).map((p) => [p.path, p.title]));
+    return whatHappened({
+      task,
+      comments: commentsQuery.data ?? [],
+      runs: readRuns.map((run, i) => ({
+        run,
+        agentName: names(run.agent_id),
+        adapter: agentsById.get(run.agent_id)?.adapter ?? null,
+        entries: logs[i]?.data,
+      })),
+      approvals: taskApprovals,
+      nameOf: (actor) => (actor.startsWith("agent:") ? names(actor.slice("agent:".length)) : actor),
+      context: {
+        connectors: (connectorsQuery.data ?? []).map((c) => ({ slug: c.slug, name: c.name })),
+        pageTitle: (path) => titles.get(path),
+        projectPath: project?.path ?? null,
+      },
+      now: Date.now(),
+    });
+    // The logs themselves are read through `logStamp`.
+  }, [task, commentsQuery.data, runsQuery.data, logStamp, taskApprovals, agentsById, connectorsQuery.data, pageList, project?.path]);
 
   if (taskQuery.isLoading) {
-    return <LoadingState label="Loading task…" />;
+    return (
+      <Frame>
+        <LoadingState label="Loading task…" />
+      </Frame>
+    );
   }
 
   if (!task && !taskQuery.isError && connection.state !== "connected") {
     return (
-      <div className="space-y-4">
-        <Link
-          to="/tasks"
-          className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          Back to tasks
-        </Link>
-        <OfflineState resource="this task" onReconnect={reconnectNow} />
-      </div>
+      <Frame>
+        <div className="space-y-4">
+          <Link
+            to="/tasks"
+            className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
+          >
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            Back to tasks
+          </Link>
+          <OfflineState resource="this task" onReconnect={reconnectNow} />
+        </div>
+      </Frame>
     );
   }
 
   if (taskQuery.isError || !task || !activeCompanyId) {
     return (
-      <div className="space-y-4">
-        <Link
-          to="/tasks"
-          className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          Back to tasks
-        </Link>
-        <ErrorState
-          title="Could not load task"
-          message={formatErrorMessage(taskQuery.error, "This task may not exist.")}
-          onRetry={() => void taskQuery.refetch()}
-        />
-      </div>
+      <Frame>
+        <div className="space-y-4">
+          <Link
+            to="/tasks"
+            className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
+          >
+            <ArrowLeft className="h-4 w-4" aria-hidden="true" />
+            Back to tasks
+          </Link>
+          <ErrorState
+            title="Could not load task"
+            message={formatErrorMessage(taskQuery.error, "This task may not exist.")}
+            onRetry={() => void taskQuery.refetch()}
+          />
+        </div>
+      </Frame>
     );
   }
 
@@ -232,12 +293,8 @@ export function TaskDetailPage() {
     (t) => t.id !== task.id && !task.blocked_by.includes(t.id),
   );
   const assignee = task.assignee_agent_id ? (agentsById.get(task.assignee_agent_id) ?? null) : null;
-  const project = task.project_id ? (projects.find((p) => p.id === task.project_id) ?? null) : null;
   const handoffPath = `handoffs/task-${task.number}.md`;
-  const pageList = pagesQuery.data ?? [];
-  const hasHandoff = pageList.some((p) => p.path === handoffPath);
-  const pageTitles = new Map(pageList.map((p) => [p.path, p.title]));
-  const taskApprovals = (approvalsQuery.data ?? []).filter((a) => a.task_id === task.id);
+  const hasHandoff = (pageList ?? []).some((p) => p.path === handoffPath);
   const pending = taskApprovals.filter((a) => a.status === "pending");
   const nameOf = (id: string) => agentsById.get(id)?.name ?? "An agent";
   const cost = taskCostWords(costsQuery.data?.find((row) => row.task_id === task.id));
@@ -245,30 +302,14 @@ export function TaskDetailPage() {
   const stateOf = taskState(task, {
     agent: assignee,
     approval: pending.length > 0,
-    failedUnseen: runs.some((r) => r.status === "failed" && r.seen_at == null),
+    // Only a computer that has the seen mark can say a failed run was not opened (as the list does).
+    failedUnseen: seenMark && runs.some((r) => r.status === "failed" && r.seen_at == null),
     runs,
     now,
   });
 
-  const history = whatHappened({
-    task,
-    comments: commentsQuery.data ?? [],
-    runs: readRuns.map((run, i) => ({
-      run,
-      agentName: nameOf(run.agent_id),
-      adapter: agentsById.get(run.agent_id)?.adapter ?? null,
-      entries: logs[i]?.data,
-    })),
-    approvals: taskApprovals,
-    nameOf: (actor) => (actor.startsWith("agent:") ? nameOf(actor.slice("agent:".length)) : actor),
-    context: {
-      connectors: (connectorsQuery.data ?? []).map((c) => ({ slug: c.slug, name: c.name })),
-      pageTitle: (path) => pageTitles.get(path),
-      projectPath: project?.path ?? null,
-    },
-    now,
-  });
-  const wide = history.steps.some(
+  const steps = history?.steps ?? [];
+  const wide = steps.some(
     (s) => s.at !== null && new Date(s.at).toDateString() !== new Date(now).toDateString(),
   );
   const latestRun = runs[0] ?? null;
@@ -324,21 +365,37 @@ export function TaskDetailPage() {
   }
 
   /** The docked box: a comment on the task, through the same method the comment form used. */
-  async function send(e: FormEvent) {
+  async function send(e: { preventDefault: () => void }) {
     e.preventDefault();
-    if (addComment.isPending || !task) return;
+    // A second send while one is going is refused, even in the same moment.
+    if (sending.current || addComment.isPending || !task) return;
     const body = draft.trim();
     if (!body) {
       setDockError("Write something before sending.");
       return;
     }
     setDockError(null);
+    sending.current = true;
     try {
       await addComment.mutateAsync({ company_id: companyId, task_id: task.id, body });
       setDraft("");
     } catch (err) {
       setDockError(formatErrorMessage(err, "Could not send that."));
+    } finally {
+      sending.current = false;
     }
+  }
+
+  /**
+   * With a keyboard Enter sends and Shift+Enter starts a new line; on a touch screen Enter always
+   * starts a new line and only the button sends; nothing is sent while a text composition is
+   * going (an input method's Enter picks a candidate).
+   */
+  function onWriteKey(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (window.matchMedia?.("(pointer: coarse)").matches) return;
+    e.preventDefault();
+    void send(e);
   }
 
   const toggleStep = (key: string) =>
@@ -349,8 +406,8 @@ export function TaskDetailPage() {
       return next;
     });
   const togglePanel = (which: "files" | "pages") => setPanel((p) => (p === which ? null : which));
-  const files = history.changedFiles;
-  const pagesRead = history.pagesRead;
+  const files = history?.changedFiles ?? [];
+  const pagesRead = history?.pagesRead ?? [];
   const writeLabel = assignee ? `Write to ${assignee.name} about this task` : "Write a comment on this task";
 
   return (
@@ -405,6 +462,9 @@ export function TaskDetailPage() {
                           </p>
                           <p className="slip-meta">{ask.reason}</p>
                           {ask.command ? <pre className="cmd">{ask.command}</pre> : null}
+                          {ask.moreBlocks > 0 ? (
+                            <p className="slip-meta">and {ask.moreBlocks} more in the details</p>
+                          ) : null}
                         </div>
                         <div className="slip-acts">
                           <button
@@ -431,7 +491,7 @@ export function TaskDetailPage() {
               What happened
             </h2>
             <ol className="steps" data-wide={wide || undefined}>
-              {history.steps.map((step) => (
+              {steps.map((step) => (
                 <StepRow
                   key={step.key}
                   step={step}
@@ -582,19 +642,27 @@ export function TaskDetailPage() {
 
       <div className="home-dock">
         <div className="col">
+          {dockError ? (
+            <p className="dock-note" role="alert">
+              {dockError}
+            </p>
+          ) : assignee ? (
+            <p className="dock-note">Sending this wakes {assignee.name}.</p>
+          ) : null}
           <form className="write" onSubmit={(e) => void send(e)}>
             <label className="sr-only" htmlFor="task-write">
               {writeLabel}
             </label>
-            <input
+            <textarea
               id="task-write"
-              type="text"
+              rows={1}
               placeholder={writeLabel}
               autoComplete="off"
               value={draft}
               readOnly={addComment.isPending}
               aria-busy={addComment.isPending}
               onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={onWriteKey}
             />
             <button
               type="submit"
@@ -605,13 +673,6 @@ export function TaskDetailPage() {
               <CornerDownLeft className="icon" aria-hidden="true" />
             </button>
           </form>
-          {dockError ? (
-            <p className="dock-note" role="alert">
-              {dockError}
-            </p>
-          ) : assignee ? (
-            <p className="dock-note">Sending this wakes {assignee.name}.</p>
-          ) : null}
         </div>
       </div>
 

@@ -597,7 +597,8 @@
   outline: 2px solid var(--text);
   outline-offset: 1px;
 }
-.write input {
+.write input,
+.write textarea {
   flex: 1;
   min-width: 0;
   appearance: none;
@@ -610,12 +611,23 @@
   caret-color: var(--text);
   outline: 0;
 }
-.write input:focus-visible {
+.write input:focus-visible,
+.write textarea:focus-visible {
   outline: 0;
 }
-.write input::placeholder {
+.write input::placeholder,
+.write textarea::placeholder {
   color: var(--text-muted);
   opacity: 1;
+}
+/* The box that writes to an agent grows with its text, up to a height, then scrolls. Where the
+   browser cannot size it by its text it stays one row and scrolls. */
+.write textarea {
+  resize: none;
+  field-sizing: content;
+  max-height: 9rem;
+  line-height: 1.4;
+  overflow-y: auto;
 }
 .icon-btn {
   flex: none;
