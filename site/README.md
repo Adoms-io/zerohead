@@ -109,10 +109,10 @@ integrity="sha512-…" data-cf-beacon='{…}' crossorigin="anonymous">`, the las
 only script Cloudflare adds. The build itself loads
 nothing from another address, and `pnpm --dir site check` keeps proving that, because the beacon is not in
 the build. `pnpm --dir site check` loads a stand-in with that address shape (and one with another path of
-the same host, which must be blocked), so the path match is proved in a real browser. Not seen on
-Cloudflare itself: that the beacon runs under this policy on the live site, and that its reports reach
-`/cdn-cgi/rum` (the Web Analytics FAQ says `connect-src 'self'` covers automatic setup). Look at the live
-page's console after the next deploy.
+the same host, which must be blocked), so the path match is proved in a real browser. Seen on the live
+site on 2026-12-01, after the deploy, in Chromium: no page reports a policy violation, the beacon answers 200
+and its report to `/cdn-cgi/rum` answers 204 (the Web Analytics FAQ says `connect-src 'self'` covers
+automatic setup).
 
 The header is served by `pnpm --dir site preview` and `pnpm --dir site check`. It is **not** served by
 `pnpm --dir site dev` (Nuxt's dev server, which serves no `_headers` file and loads Nuxt Studio) or by a
