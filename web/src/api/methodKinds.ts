@@ -44,6 +44,10 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "push.test",
   "connect.refuse",
   "connect.allow",
+  // Connect and Disconnect change what zerohead adds to a tool; Install runs the vendor's installer.
+  "harness.connect",
+  "harness.disconnect",
+  "harness.install",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -82,6 +86,10 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "connectors.calls",
   "push.public_key",
   "connect.status",
+  "harness.list",
+  "harness.waiting",
+  // Runs the program's --version and its sign-in status; changes nothing.
+  "harness.check",
 ]);
 
 export function isMutatingMethod(method: string): boolean {

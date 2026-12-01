@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from "react";
 import { mergeRunLogEntries, queryKeys } from "./events";
 import { fetchHealth } from "./http";
 import { useApi } from "./provider";
-import { hasSeenMark, hasTaskCosts } from "./serverInfo";
+import { hasHarnesses, hasSeenMark, hasTaskCosts } from "./serverInfo";
 import { isApiError } from "./types";
 import type {
   Agent,
@@ -47,6 +47,11 @@ import type {
   CostGroup,
   CostSummaryRow,
   DeviceId,
+  HarnessConnectParams,
+  HarnessInfo,
+  HarnessInstallParams,
+  HarnessParams,
+  HarnessWaiting,
   TaskCostRow,
   MemoryApproveParams,
   MemoryChangeDiffResult,
@@ -1140,6 +1145,90 @@ export function useClearUsageWindow() {
     onError: () => {
       void queryClient.invalidateQueries({ queryKey: queryKeys.usageWindows() });
     },
+  });
+}
+
+// Agent tools (harnesses)
+
+/**
+ * The agent tools of the computer. Only asked of a computer that has them (HARNESS_API_LEVEL);
+ * `data` is undefined on an older one. While an install runs, the list is asked every second so
+ * its output streams in.
+ */
+export function useHarnesses() {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  const supported = hasHarnesses(connection.server);
+  return useQuery<HarnessInfo[]>({
+    queryKey: queryKeys.harnesses(),
+    queryFn: async () => (await client.rpc("harness.list")).harnesses,
+    enabled: connected && supported,
+    refetchInterval: (query) =>
+      query.state.data?.some((h) => h.install.run?.state === "running") ? 1_000 : false,
+  });
+}
+
+/** What a connect, a disconnect or an install answered: the tool's row, and a notice in words. */
+export interface HarnessAnswer {
+  harness: HarnessInfo;
+  notice?: string | null;
+}
+
+function useHarnessMutation<P>(call: (params: P) => Promise<HarnessAnswer>) {
+  const queryClient = useQueryClient();
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: queryKeys.harnesses() });
+    void queryClient.invalidateQueries({ queryKey: ["harness-waiting"] });
+    // Whether agents wait changes with a connection.
+    void queryClient.invalidateQueries({ queryKey: ["agents"] });
+  };
+  return useMutation({
+    mutationFn: call,
+    onSuccess: (answer) => {
+      queryClient.setQueryData<HarnessInfo[]>(queryKeys.harnesses(), (prev) =>
+        prev?.map((h) => (h.harness === answer.harness.harness ? answer.harness : h)),
+      );
+      refresh();
+    },
+    onError: refresh,
+  });
+}
+
+/** Runs the program's `--version` and sign-in status. Changes nothing. */
+export function useCheckHarness() {
+  const { client } = useApi();
+  return useHarnessMutation<HarnessConnectParams>((params) => client.rpc("harness.check", params));
+}
+
+export function useConnectHarness() {
+  const { client } = useApi();
+  return useHarnessMutation<HarnessConnectParams>((params) => client.rpc("harness.connect", params));
+}
+
+export function useDisconnectHarness() {
+  const { client } = useApi();
+  return useHarnessMutation<HarnessParams>((params) => client.rpc("harness.disconnect", params));
+}
+
+/** `confirm` is the exact command the owner was shown; the computer refuses an install without it. */
+export function useInstallHarness() {
+  const { client } = useApi();
+  return useHarnessMutation<HarnessInstallParams>((params) => client.rpc("harness.install", params));
+}
+
+/**
+ * How many runs wait for each agent whose tool is not connected (Home's card). Asked only of a
+ * computer that has agent tools, and only while some tool of this company's agents is not
+ * connected; it is asked again every 15 seconds then.
+ */
+export function useHarnessWaiting(companyId: CompanyId | null, enabled: boolean) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<HarnessWaiting[]>({
+    queryKey: companyId ? queryKeys.harnessWaiting(companyId) : ["harness-waiting", "none"],
+    queryFn: async () => (await client.rpc("harness.waiting", { company_id: companyId! })).agents,
+    enabled: Boolean(companyId) && connected && enabled && hasHarnesses(connection.server),
+    refetchInterval: 15_000,
   });
 }
 

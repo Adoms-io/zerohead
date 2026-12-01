@@ -48,6 +48,11 @@ fn config_with(dir: &tempfile::TempDir, run_timeout: Duration) -> Config {
             ..EngineConfig::default()
         },
         push: Some(Arc::new(NoPush)),
+        harness: zerohead_server::harness::HarnessOptions {
+            home: Some(dir.path().join("home")),
+            search: Some(Vec::new()),
+            ..Default::default()
+        },
     }
 }
 
@@ -57,7 +62,9 @@ async fn held_server(limits: Limits) -> (TestServer, UnboundedReceiver<RunSpec>)
     let mut config = config(&dir);
     let specs = HoldingAdapter::install(&mut config);
     let server = Server::start_with_limits(config, limits).await.unwrap();
-    (TestServer { server, dir }, specs)
+    let server = TestServer { server, dir };
+    server.connect_harnesses().await;
+    (server, specs)
 }
 
 /// A server that runs the fake agent for real.
@@ -70,7 +77,9 @@ async fn live_server_with(limits: Limits, run_timeout: Duration) -> TestServer {
     let server = Server::start_with_limits(config_with(&dir, run_timeout), limits)
         .await
         .unwrap();
-    TestServer { server, dir }
+    let server = TestServer { server, dir };
+    server.connect_harnesses().await;
+    server
 }
 
 fn quick() -> Limits {

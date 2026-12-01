@@ -20,6 +20,18 @@ export const SEEN_MARK_API_LEVEL = 2;
  */
 export const TASK_COSTS_API_LEVEL = 3;
 
+/**
+ * From this level the computer has `harness.*`: which agent tools (Claude Code, Codex, ...) are
+ * installed and connected, and it starts no run for an agent whose tool is not connected. Below
+ * it the app shows no Agent tools screen and never says an agent waits for a connection.
+ */
+export const HARNESS_API_LEVEL = 4;
+
+/** Whether the computer has the agent tools list and the connection rule. */
+export function hasHarnesses(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= HARNESS_API_LEVEL;
+}
+
 /** Whether the computer can say what each task has cost. */
 export function hasTaskCosts(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= TASK_COSTS_API_LEVEL;

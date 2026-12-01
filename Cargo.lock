@@ -4005,6 +4005,7 @@ dependencies = [
  "ureq",
  "zerohead-core",
  "zerohead-engine",
+ "zerohead-fake-agent",
  "zerohead-link",
  "zerohead-runner",
  "zerohead-server",

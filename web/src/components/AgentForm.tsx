@@ -27,6 +27,7 @@ import {
 import { UnavailableSettings } from "./agent/AgentSettingsView";
 import { SecretListEditor } from "./agent/SecretListEditor";
 import { ConfirmDialog } from "./memory/ConfirmDialog";
+import { ToolNotice } from "./ToolNotice";
 import { useUnsavedGuard } from "./UnsavedGuard";
 import { Button, Field, InlineAlert, Input, Select, Textarea, Ticked } from "./ui";
 
@@ -431,6 +432,8 @@ export function AgentForm({
             ))}
           </Select>
         </Field>
+
+        <ToolNotice adapter={adapter} who={name.trim() || "This agent"} />
 
         {spec ? (
           <>

@@ -161,6 +161,8 @@ fn harness_with(mode: Mode, configure: impl FnOnce(&mut EngineConfig)) -> Harnes
     let adapter = stub.clone();
     let mut config = EngineConfig {
         mcp_url: Some("http://127.0.0.1:9/mcp".into()),
+        // These tests drive scripted adapters; the gate has tests of its own.
+        require_connected_harness: false,
         adapters: Arc::new(move |_| Ok(adapter.clone() as Arc<dyn AgentAdapter>)),
         ..EngineConfig::default()
     };
@@ -1644,6 +1646,7 @@ async fn prompt_includes_memory_summary_and_handoff_and_omits_them_when_empty() 
     let company = store.create_company("Acme").unwrap();
     let db = store.company(&company.id).unwrap();
     let engine = Engine::new(store.clone(), EngineConfig::default());
+    connect_fake_claude(&store);
 
     let ada = db
         .create_agent(NewAgent {
@@ -1757,6 +1760,7 @@ async fn prompt_quotes_untrusted_memory_headings_and_handoff_body_after_instruct
     let company = store.create_company("Acme").unwrap();
     let db = store.company(&company.id).unwrap();
     let engine = Engine::new(store.clone(), EngineConfig::default());
+    connect_fake_claude(&store);
 
     let ada = db
         .create_agent(NewAgent {
@@ -2048,4 +2052,102 @@ async fn low_trust_runs_write_no_handoff_or_proposal_and_multiline_titles_collap
         "agent name/title must collapse onto one line without control chars:\n{}",
         handoff.content
     );
+}
+
+/// The owner connecting Claude Code, with the stand-in program.
+fn connect_fake_claude(store: &Store) {
+    store
+        .set_harness_connection(&zerohead_core::HarnessConnection {
+            harness: AdapterKind::ClaudeCode,
+            path: zerohead_fake_agent::binary_path()
+                .to_string_lossy()
+                .into_owned(),
+            version: "fake".into(),
+            connected_at: 1,
+            settings_file: None,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_unconnected_harness_starts_no_run_and_connecting_it_lets_the_wakeup_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let company = store.create_company("Acme").unwrap();
+    let db = store.company(&company.id).unwrap();
+    // The real adapters, the gate on: the defaults.
+    let engine = Engine::new(store.clone(), EngineConfig::default());
+    let ada = db
+        .create_agent(NewAgent {
+            name: "Ada".into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: json!({
+                "command": zerohead_fake_agent::binary_path(),
+                "env": {"ZEROHEAD_FAKE_SCENARIO": "text_only"}
+            }),
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+        })
+        .unwrap();
+    let task = engine
+        .create_task(&company.id, new_task("Work", Some(&ada), Actor::User))
+        .unwrap();
+
+    // Run now says why it cannot, in words, and starts nothing.
+    let refusal = engine
+        .run_now(&company.id, &ada.id, Some(&task.id))
+        .unwrap_err()
+        .to_string();
+    assert!(refusal.contains("Connect Claude Code first"), "{refusal}");
+    // The assignment's wake-up waits; passes come and go and no run is made, failed or retried.
+    for _ in 0..3 {
+        engine.tick().await.unwrap();
+    }
+    assert_eq!(db.pending_wakeups().unwrap().len(), 1);
+    assert!(db.list_runs(&RunFilter::default(), 50).unwrap().is_empty());
+
+    // The owner connects: the same wake-up runs once.
+    connect_fake_claude(&store);
+    engine.tick().await.unwrap();
+    for _ in 0..200 {
+        let runs = db.list_runs(&RunFilter::default(), 50).unwrap();
+        if runs.len() == 1 && runs[0].finished_at.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let runs = db.list_runs(&RunFilter::default(), 50).unwrap();
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].status, zerohead_core::RunStatus::Succeeded);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn agents_without_a_harness_are_not_held_and_a_disconnect_stops_the_next_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let company = store.create_company("Acme").unwrap();
+    let db = store.company(&company.id).unwrap();
+    let engine = Engine::new(store.clone(), EngineConfig::default());
+    for kind in [AdapterKind::Http, AdapterKind::Process] {
+        assert_eq!(engine.harness_block(kind).unwrap(), None, "{kind:?}");
+    }
+    assert!(engine.harness_block(AdapterKind::Codex).unwrap().is_some());
+    connect_fake_claude(&store);
+    assert_eq!(engine.harness_block(AdapterKind::ClaudeCode).unwrap(), None);
+    store
+        .delete_harness_connection(AdapterKind::ClaudeCode)
+        .unwrap();
+    let words = engine
+        .harness_block(AdapterKind::ClaudeCode)
+        .unwrap()
+        .unwrap();
+    assert!(
+        words.contains("Claude Code") && words.contains("Agent tools"),
+        "{words}"
+    );
+    drop(db);
 }

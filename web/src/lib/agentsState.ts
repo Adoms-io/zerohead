@@ -3,11 +3,14 @@ import type {
   Approval,
   Budget,
   BudgetsListResult,
+  HarnessInfo,
+  HarnessWaiting,
   MemoryProposal,
   Run,
   SpendFault,
   Task,
 } from "../api/types";
+import { unconnectedTools } from "./harness";
 
 /**
  * The agents' state of one company (plan/07 §2). When several apply, the first wins:
@@ -20,6 +23,15 @@ export type AgentsState = "stopped" | "needs" | "working" | "quiet";
 export type NeedItem =
   | { kind: "spend_fault"; key: string; fault: SpendFault }
   | { kind: "company_budget"; key: string; budget: Budget | null }
+  /** An agent tool that active agents use is not connected: they start no run until it is. */
+  | {
+      kind: "tool_not_connected";
+      key: string;
+      tool: HarnessInfo;
+      agents: Agent[];
+      /** Wake-ups waiting, by agent ID. */
+      runs: Record<string, number>;
+    }
   | { kind: "approval"; key: string; approval: Approval }
   | { kind: "held_agent"; key: string; agent: Agent }
   | { kind: "proposal"; key: string; proposal: MemoryProposal }
@@ -36,6 +48,10 @@ export interface AgentsStateInput {
   unseenFailed: readonly Run[];
   /** The company's latest runs (`runs.list`), kept current by the run events. */
   runs: readonly Run[];
+  /** The agent tools of the computer; left out on a computer that has none. */
+  harnesses?: readonly HarnessInfo[] | undefined;
+  /** How many wake-ups wait for each agent whose tool is not connected. */
+  harnessWaiting?: readonly HarnessWaiting[] | undefined;
 }
 
 export interface AgentsStateResult {
@@ -92,6 +108,17 @@ export function computeAgentsState(input: AgentsStateInput): AgentsStateResult {
       kind: "company_budget",
       key: "company_budget",
       budget: budgets.budgets.find((b) => b.scope === "company") ?? null,
+    });
+  }
+  for (const { harness, agents: waiting } of unconnectedTools(agents, input.harnesses)) {
+    const runs: Record<string, number> = {};
+    for (const row of input.harnessWaiting ?? []) runs[row.agent_id] = row.runs;
+    needs.push({
+      kind: "tool_not_connected",
+      key: `tool:${harness.harness}`,
+      tool: harness,
+      agents: waiting,
+      runs,
     });
   }
   const approvals = input.approvals
@@ -264,10 +291,13 @@ export function agentLine(
     taskTitle: string | null;
     pendingApprovals: number;
     now: number;
+    /** The agent's tool, when it is not connected. */
+    waitingFor?: HarnessInfo | null;
   },
 ): AgentLine {
   const you = (text: string): AgentLine => ({ text, needsYou: true, ring: "you" });
   const plain = (text: string): AgentLine => ({ text, needsYou: false, ring: null });
+  if (context.waitingFor) return you(`${context.waitingFor.label} is not connected`);
   if (heldBySpendFault(agent)) return you("Held until you acknowledge");
   if (heldByCompanyBudget(agent)) return you("Held, company budget used up");
   if (heldByOwnBudget(agent)) return you("Held, budget used up");

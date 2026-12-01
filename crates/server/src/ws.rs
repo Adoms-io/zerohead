@@ -213,12 +213,15 @@ pub(crate) async fn serve<T: Transport>(
                 }
                 if let Some(device) = session.device.clone()
                     && let Ok(request) = serde_json::from_str::<Request>(text.as_str())
-                    && request.method == "connectors.test"
+                    && matches!(
+                        request.method.as_str(),
+                        "connectors.test" | "harness.check" | "harness.connect"
+                    )
                 {
                     let Some(slot) = TestSlot::take(&tests_running) else {
                         let busy = zerohead_core::Response::failure(
                             request.id,
-                            RpcError::conflict("this device already has connection tests running; wait for one to finish"),
+                            RpcError::conflict("this device already has checks or tests running; wait for one to finish"),
                         );
                         if send(transport, &busy).await.is_err() {
                             return Ended::Gone;
@@ -230,7 +233,7 @@ pub(crate) async fn serve<T: Transport>(
                     tokio::spawn(async move {
                         // The slot is given back when this task ends, however it ends.
                         let _slot = slot;
-                        let response = run_test(&state, &device, request, &cancel).await;
+                        let response = run_slow(&state, &device, request, &cancel).await;
                         let _ = answers.send(response);
                     });
                     continue;
@@ -346,6 +349,68 @@ async fn device_exists(state: &AppState, device: &DeviceId) -> bool {
 async fn send(transport: &mut impl Transport, message: &impl Serialize) -> Result<(), ()> {
     let text = serde_json::to_string(message).map_err(drop)?;
     transport.send_text(text).await
+}
+
+/// A request that waits on something outside (an outside server, or a program being run for its
+/// version), answered when it has or its limits are up.
+async fn run_slow(
+    state: &AppState,
+    device: &DeviceId,
+    request: Request,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> zerohead_core::Response {
+    match request.method.as_str() {
+        "connectors.test" => run_test(state, device, request, cancel).await,
+        _ => run_harness(state, device, request, cancel).await,
+    }
+}
+
+/// `harness.check` and `harness.connect`: each runs the program's `--version` and a sign-in
+/// command, so the connection serves other requests meanwhile.
+async fn run_harness(
+    state: &AppState,
+    device: &DeviceId,
+    request: Request,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> zerohead_core::Response {
+    let id = request.id.clone();
+    let method = request.method.clone();
+    let outcome = async {
+        let p: zerohead_core::rpc::HarnessConnectParams = params(
+            request
+                .params
+                .unwrap_or_else(|| Value::Object(Default::default())),
+        )?;
+        let (checked, device) = (state.clone(), device.clone());
+        blocking(move || {
+            // A device revoked a moment ago may still have its connection open.
+            if !checked.store.device_exists(&device)? {
+                return Err(RpcError::unauthenticated("this device was revoked").into());
+            }
+            Ok(())
+        })
+        .await?;
+        let work = async {
+            if method == "harness.connect" {
+                state.harnesses.connect(p.harness, p.path.as_deref()).await
+            } else {
+                state.harnesses.check(p.harness, p.path.as_deref()).await
+            }
+        };
+        let harness = tokio::select! {
+            result = work => result?,
+            () = cancel.cancelled() => return Err(RpcError::internal("the connection closed").into()),
+        };
+        rpc::result(zerohead_core::rpc::HarnessResult {
+            harness,
+            notice: None,
+        })
+    }
+    .await;
+    match outcome {
+        Ok(result) => zerohead_core::Response::success(id, result),
+        Err(Failure(error)) => zerohead_core::Response::failure(id, error),
+    }
 }
 
 /// One `connectors.test` request, answered when the outside server has or the limits are up.
