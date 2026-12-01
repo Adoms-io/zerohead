@@ -42,7 +42,7 @@ describe("Remote access in the app the computer serves", () => {
   it("not linked: explains that linking starts on the command line, with the exact command", async () => {
     await mountLocal({ ...CONNECT_STATUS, linked: false, account: null, service_url: null, computer_id: null, relay: "not_linked", devices: [] });
     expect(await screen.findByText(/not linked to zerohead Connect/)).toBeInTheDocument();
-    expect(screen.getByLabelText("Link command")).toHaveTextContent("zerohead connect --url <address>");
+    expect(screen.getByLabelText("Link command")).toHaveTextContent(/^zerohead connect$/);
     expect(screen.getByRole("button", { name: /Copy: Link command/ })).toBeInTheDocument();
     expect(screen.getByText(/Replace <address> with the address of your Connect service/)).toBeInTheDocument();
   });
