@@ -49,10 +49,11 @@ The redesign in `plan/07` is under way: step 1, the shared `design/` package (to
 web app switched to it in both themes, and the theme choice in Settings; step 2, the app shell (sidebar with the
 agents and the running line, More, the phone's strip and bottom bar), the agents' state with its page tint, and
 the new Home (the default screen); and step 6, the website with its docs (`site/`, Nuxt), built as static files
-and deployed at `https://zerohead.app` with the words for a private source (2026-11-30). zerohead installs on Linux
-(2026-11-30, built, not published): a static release build with the web app inside, `zerohead service install` (a
-`systemd --user` unit), `site/public/install.sh`, the release workflow and the site's `/download/*` Worker; the site
-offers the command only once `site/content/installer.yml` says `ready: true`, after the first release is uploaded.
+and deployed at `https://zerohead.app` with the words for a private source (2026-11-30). zerohead installs on Linux:
+version 0.1.0 was published on 2026-12-01 by the release workflow, a static release build with the web app inside, in
+the R2 bucket behind the site's `/download/*` Worker. The site offers the install command (`site/public/install.sh`;
+`site/content/installer.yml` says `ready: true`), which installs the program and makes it a `systemd --user` unit
+(`zerohead service install`). The command has not yet been run on a clean machine.
 Users install; build steps are for contributors (the site's Contributing group). Next: step 3 (Tasks and one task),
 and everything not yet verified live (`plan/06-build-log.md`).
 

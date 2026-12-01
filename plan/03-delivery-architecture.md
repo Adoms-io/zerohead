@@ -55,7 +55,7 @@ WSL stays useful as a place for agents to run (see below), not as the server's h
 |---|---|
 | Windows | A signed per-user MSI (no admin) and `winget install zerohead`. Needs a code-signing certificate, because SmartScreen warns users about unsigned downloads. |
 | macOS | A signed and notarized package, plus Homebrew. |
-| Linux | A `curl \| sh` script; distro packages later. **Built (2026-11-30), not published yet.** |
+| Linux | A `curl \| sh` script; distro packages later. **Published: version 0.1.0 on 2026-12-01.** |
 
 Every installer ends the same way: it starts the server and sends the user to `http://localhost:<port>`, where setup finishes in the browser.
 
