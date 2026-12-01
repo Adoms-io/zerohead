@@ -801,13 +801,16 @@ export function describeRun(
     const failed = only?.ok === false;
     const unanswered = only?.ok === null;
     let parts: Part[];
+    // In a run that is still going, the answer may simply not have come yet (calls made side by
+    // side), so the call is said as going on. Once the run is over it never finished.
+    const abandoned = unanswered && !options.live;
     if (unanswered) {
-      // Said as started, not as done: "Started changing src/a.rs. It did not finish."
       const now = say(only!, "now", context);
       const head = now[0]!;
+      // Said as started, not as done: "Started changing src/a.rs. It did not finish."
       const started: Part =
         head.kind === "text" ? t(`Started ${head.text.charAt(0).toLowerCase()}${head.text.slice(1)}`) : head;
-      parts = [started, ...now.slice(1)];
+      parts = abandoned ? [started, ...now.slice(1)] : now;
     } else {
       parts = only ? say(only, "past", context) : sayFolded(group, context);
     }
@@ -816,7 +819,7 @@ export function describeRun(
       at: action.at,
       tone: failed ? "failed" : "plain",
       parts: ended(
-        failed ? [...ended(parts), t(" It did not work.")] : unanswered ? [...ended(parts), t(" It did not finish.")] : parts,
+        failed ? [...ended(parts), t(" It did not work.")] : abandoned ? [...ended(parts), t(" It did not finish.")] : parts,
       ),
     });
   }

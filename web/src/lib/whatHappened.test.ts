@@ -373,10 +373,11 @@ describe("a call that was never answered", () => {
     expect(said([call("Bash", "cargo test")], {}, false, true)).toEqual(["Started running the tests. It did not finish."]);
   });
 
-  it("in the middle of a live run is said the same way, and the last call is the live step", () => {
+  it("in the middle of a live run is said as still going, and the last call is the live step", () => {
+    // Calls made side by side: the answer to the first may simply not have come yet.
     const events = [call("Edit", "src/a.rs"), call("Read", "src/b.rs"), result("Read"), call("Bash", "cargo test")];
     const run = describeRun(log(events), {}, { live: true });
-    expect(run.steps.map(stepText)).toEqual(["Started changing src/a.rs. It did not finish.", "Read src/b.rs."]);
+    expect(run.steps.map(stepText)).toEqual(["Changing src/a.rs.", "Read src/b.rs."]);
     expect(run.pending && stepText(run.pending)).toBe("Running the tests.");
     expect(run.changed).toEqual([]);
   });
