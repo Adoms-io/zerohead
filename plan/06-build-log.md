@@ -165,6 +165,7 @@ GitGuardian reports findings on #7, #8 and #9: 40 places, 21 distinct lines. Eac
 
 - **Made-up values in tests** that check that secrets do not leak: `crates/runner/tests/http_adapter.rs`, `crates/server/tests/agent_settings.rs`, `crates/server/tests/connectors.rs`, `web/src/pages/Connectors.test.tsx` and `web/e2e/connectors.spec.ts`.
 - **The Connect protocol's test vectors** (`connect/protocol/vectors/` and `connect/scripts/generate-vectors.ts`): two private keys derived from fixed input bytes that are written in the same files, and example access passes signed with a key that exists only in the vectors. These keys appear nowhere else in the code and protect nothing.
+- **On #25 (2026-12-01), two more incidents, six places,** all in `web/src/lib/whatHappened.test.ts`: the made-up commands of the test that checks that a secret-looking value in a command is hidden (`--token`, `--password=`, `-p`). The test now puts its made-up value together when it runs, so no line of the current file is flagged. The two incidents stay in the dashboard for the earlier commits.
 
 The findings are closed in GitGuardian's dashboard, not in the code: mark these incidents as test credentials, and add `connect/protocol/vectors/` to its excluded paths.
 
