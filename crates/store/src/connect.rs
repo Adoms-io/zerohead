@@ -205,6 +205,31 @@ impl Store {
         Ok(Some(connect_device_id))
     }
 
+    /// Forgets a Connect device altogether: its pinned key, its refusal and its entry in the list.
+    /// For a device the service has deleted (a paired one the owner removed), whose credential no
+    /// longer works anywhere, so there is nothing left to refuse. Returns the removed list entry.
+    pub fn forget_connect_device(&self, connect_device_id: &str) -> Result<Option<DeviceId>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let removed: Option<String> = tx
+            .query_row(
+                "SELECT id FROM devices WHERE connect_device_id = ?1",
+                [connect_device_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        tx.execute(
+            "DELETE FROM devices WHERE connect_device_id = ?1",
+            [connect_device_id],
+        )?;
+        tx.execute(
+            "DELETE FROM connect_devices WHERE connect_device_id = ?1",
+            [connect_device_id],
+        )?;
+        tx.commit()?;
+        Ok(removed.map(DeviceId::from))
+    }
+
     /// Lifts a refusal. `false` if this computer has no record of the device.
     pub fn allow_connect_device(&self, connect_device_id: &str) -> Result<bool> {
         let changed = self.conn().execute(

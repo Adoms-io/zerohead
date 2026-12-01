@@ -1,0 +1,190 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it } from "vitest";
+import { ApiProvider } from "../api/provider";
+import { ZeroheadClient } from "../api/ws";
+import { FakeWebSocket, SAMPLE_DEVICE, type SentFrame } from "../test/fakeSocket";
+import { PairDeviceCard } from "./PairDeviceCard";
+
+const NOT_LINKED = {
+  linked: false,
+  service_url: null,
+  computer_id: null,
+  account: null,
+  relay: "not_linked" as const,
+  detail: null,
+  retry_at: null,
+  devices: [],
+  pairing: null,
+};
+const LINKED = {
+  ...NOT_LINKED,
+  linked: true,
+  service_url: "https://connect.test",
+  computer_id: "computer-1",
+  account: { user_id: "u1", email: "owner@example.com", name: "Owner" },
+  relay: "online" as const,
+};
+const SERVER = { version: "0.1.0", api_level: 4, min_app_level: 1 };
+/** Made up here, at run time: no line of this file looks like a real password. */
+const PASSWORD = `pw-${"x".repeat(4)}-${6_001_234}`;
+const CODE = "K7QM3-XWD9P";
+
+interface World {
+  status: unknown;
+  server: unknown;
+  handler?: (frame: SentFrame, socket: FakeWebSocket) => boolean;
+}
+
+async function mount(world: World) {
+  window.localStorage.setItem("zerohead.device_token", "tok-1");
+  const sockets: FakeWebSocket[] = [];
+  const client = new ZeroheadClient({
+    createSocket: () => {
+      const ws = new FakeWebSocket();
+      ws.onSend = (frame, socket) => {
+        if (world.handler?.(frame, socket)) return;
+        if (frame.method === "auth.login") {
+          return socket.replyOk(frame.id, { device: SAMPLE_DEVICE, server: world.server });
+        }
+        if (frame.method === "connect.status") {
+          return socket.replyOk(frame.id, {
+            status: world.status,
+            server: world.server,
+            default_service_url: "https://connect.test",
+          });
+        }
+        socket.replyOk(frame.id, {});
+      };
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  render(
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <ApiProvider client={client}>
+        <PairDeviceCard />
+      </ApiProvider>
+    </QueryClientProvider>,
+  );
+  await act(async () => {
+    sockets[0]!.triggerOpen();
+  });
+  return sockets;
+}
+
+afterEach(() => window.localStorage.clear());
+
+describe("Pair a device, in the app the computer serves", () => {
+  it("not linked: asks for an account first, sends the password once and empties the field", async () => {
+    const world: World = { status: NOT_LINKED, server: SERVER };
+    const sent: SentFrame[] = [];
+    world.handler = (frame, socket) => {
+      if (frame.method !== "connect.account") return false;
+      sent.push(frame);
+      world.status = LINKED;
+      socket.replyOk(frame.id, { status: LINKED });
+      return true;
+    };
+    await mount(world);
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("Email"), "owner@example.com");
+    await user.type(screen.getByLabelText("Password"), PASSWORD);
+    await user.click(screen.getByRole("button", { name: /Create account and continue/ }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]!.params).toMatchObject({ mode: "sign_up", email: "owner@example.com", password: PASSWORD });
+    // Linked now: the form is gone and the offer to pair is there. The password is nowhere on screen.
+    expect(await screen.findByRole("button", { name: "Pair a device" })).toBeInTheDocument();
+    expect(document.body.textContent).not.toContain(PASSWORD);
+    expect(window.localStorage.getItem("zerohead.device_token")).toBe("tok-1");
+    expect(JSON.stringify(Object.entries(window.localStorage))).not.toContain(PASSWORD);
+  });
+
+  it("a refused sign-in says why in the computer's words and empties the password, keeping the email", async () => {
+    const world: World = {
+      status: NOT_LINKED,
+      server: SERVER,
+      handler: (frame, socket) => {
+        if (frame.method !== "connect.account") return false;
+        socket.replyError(frame.id, "invalid", "The email or the password is wrong.");
+        return true;
+      },
+    };
+    await mount(world);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("tab", { name: "Sign in" }));
+    await user.type(screen.getByLabelText("Email"), "owner@example.com");
+    await user.type(screen.getByLabelText("Password"), PASSWORD);
+    await user.click(screen.getByRole("button", { name: /Sign in and continue/ }));
+    expect(await screen.findByText("The email or the password is wrong.")).toBeInTheDocument();
+    expect(screen.getByLabelText("Password")).toHaveValue("");
+    expect(screen.getByLabelText("Email")).toHaveValue("owner@example.com");
+  });
+
+  it("linked: shows the code once with the address and a link, then says who paired and when they connect", async () => {
+    const waiting = { ...LINKED, pairing: { phase: "waiting", expires_at: Date.now() + 600_000, device_name: null, connect_device_id: null, } };
+    const world: World = {
+      status: LINKED,
+      server: SERVER,
+      handler: (frame, socket) => {
+        if (frame.method !== "connect.pair_start") return false;
+        world.status = waiting;
+        socket.replyOk(frame.id, {
+          code: CODE,
+          expires_at: waiting.pairing.expires_at,
+          service_url: "https://connect.test",
+          link_url: `https://connect.test/#code=${CODE}`,
+          status: waiting,
+        });
+        return true;
+      },
+    };
+    const sockets = await mount(world);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "Pair a device" }));
+    expect(await screen.findByTestId("pair-code-value")).toHaveTextContent(CODE);
+    expect(screen.getByText("connect.test", { selector: "strong" })).toBeInTheDocument();
+    expect(screen.getByLabelText("Pairing link")).toHaveTextContent(`https://connect.test/#code=${CODE}`);
+    expect(screen.getByText(/Waiting for the device/)).toBeInTheDocument();
+
+    // A device uses the code: the computer says so in its status.
+    const paired = { ...LINKED, pairing: { ...waiting.pairing, phase: "paired", device_name: "Chrome on Mac", connect_device_id: "cd-1" }, devices: [] as unknown[] };
+    act(() => sockets[0]!.triggerMessage({ event: "connect.changed", seq: 5, data: { status: paired } }));
+    const done = await screen.findByTestId("pair-done");
+    expect(done).toHaveTextContent("Paired: Chrome on Mac");
+    expect(done).toHaveTextContent("waiting for it to connect");
+    // The code is gone from the screen.
+    expect(document.body.textContent).not.toContain(CODE);
+
+    const connected = {
+      ...paired,
+      devices: [{ connect_device_id: "cd-1", device_id: "d1", name: "Chrome on Mac", refused: false, sessions: 1, first_seen_at: 1, last_seen_at: 2 }],
+    };
+    act(() => sockets[0]!.triggerMessage({ event: "connect.changed", seq: 6, data: { status: connected } }));
+    await waitFor(() => expect(screen.getByTestId("pair-done")).toHaveTextContent("connected now"));
+  });
+
+  it("a code that ran out is not shown, and a new one can be asked for; the service's refusal is told", async () => {
+    const expired = { ...LINKED, pairing: { phase: "expired", expires_at: 1, device_name: null, connect_device_id: null, } };
+    const world: World = {
+      status: expired,
+      server: SERVER,
+      handler: (frame, socket) => {
+        if (frame.method !== "connect.pair_start") return false;
+        socket.replyError(frame.id, "conflict", "This computer already has the most devices it can pair. Remove one first.");
+        return true;
+      },
+    };
+    await mount(world);
+    expect(await screen.findByText("The code ran out. Get a new one.")).toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "New code" }));
+    expect(await screen.findByText(/most devices it can pair/)).toBeInTheDocument();
+  });
+
+  it("an older computer is told to update, and is offered nothing it cannot do", async () => {
+    await mount({ status: NOT_LINKED, server: { version: "0.1.0", api_level: 3, min_app_level: 1 } });
+    expect(await screen.findByText(/cannot show a pairing code/)).toBeInTheDocument();
+    expect(screen.queryByLabelText("Password")).toBeNull();
+  });
+});

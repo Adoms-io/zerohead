@@ -20,6 +20,9 @@ import {
   type AccountInfo,
   type ComputerRecord,
   type DeviceRecord,
+  type HostedComputer,
+  type HostedDevice,
+  type PairedSession,
 } from "./service";
 import { ComputersScreen, DeviceScreen, HostedFrame, SignInScreen, accountErrorMessage } from "./screens";
 
@@ -49,7 +52,9 @@ type Phase =
   | { kind: "signed_out" }
   | { kind: "device"; account: AccountInfo }
   | { kind: "computers"; account: AccountInfo; device: DeviceRecord }
-  | { kind: "open"; account: AccountInfo; device: DeviceRecord; computer: ComputerRecord };
+  | { kind: "open"; account: AccountInfo; device: DeviceRecord; computer: ComputerRecord }
+  /** A device paired with a code: no account, one computer, nothing to choose. */
+  | { kind: "open"; account: null; device: HostedDevice; computer: HostedComputer };
 
 /** This browser's registration: the device whose public key is the one in this browser's storage. */
 async function findOwnDevice(client: DeviceClient): Promise<DeviceRecord | null> {
@@ -58,6 +63,17 @@ async function findOwnDevice(client: DeviceClient): Promise<DeviceRecord | null>
 }
 
 const router = createBrowserRouter(appRoutes);
+
+/** The app for a device paired with a code: straight to its computer. */
+function openPaired(paired: PairedSession): Phase {
+  writeLastComputer(paired.computer.id);
+  return {
+    kind: "open",
+    account: null,
+    device: { id: paired.device.id, name: paired.device.name },
+    computer: { id: paired.computer.id, name: paired.computer.name },
+  };
+}
 
 /**
  * The browser's push subscription goes when the device is forgotten, and when the account signs
@@ -92,6 +108,9 @@ export default function HostedApp() {
   const generation = useRef(0);
   const deviceIdRef = useRef<string | null>(null);
   deviceIdRef.current = phase.kind === "computers" || phase.kind === "open" ? phase.device.id : null;
+  /** A device paired with a code has no account to sign out of; it forgets itself instead. */
+  const pairedRef = useRef(false);
+  pairedRef.current = phase.kind === "open" && phase.account === null;
 
   const load = useCallback(async () => {
     const mine = ++generation.current;
@@ -101,7 +120,10 @@ export default function HostedApp() {
       const account = await getAccount();
       if (mine !== generation.current) return;
       if (!account) {
-        setPhase({ kind: "signed_out" });
+        // A browser paired with a code is its device's own: no account, one computer.
+        const paired = await deviceClient.pairedSession();
+        if (mine !== generation.current) return;
+        setPhase(paired ? openPaired(paired) : { kind: "signed_out" });
         return;
       }
       const device = await findOwnDevice(deviceClient);
@@ -134,7 +156,7 @@ export default function HostedApp() {
   const forget = useCallback(
     async (deviceId: string | null) => {
       await dropBrowserPushSubscription();
-      await forgetDeviceAtService(deviceId);
+      await forgetDeviceAtService(deviceId, pairedRef.current);
       deviceClientRef.current = createDeviceClient();
       queryClient.clear();
       writeLastComputer(null);
@@ -175,7 +197,12 @@ export default function HostedApp() {
         </HostedFrame>
       );
     case "signed_out":
-      return <SignInScreen onDone={() => void load()} />;
+      return (
+        <SignInScreen
+          onDone={() => void load()}
+          pairing={{ deviceClient, onPaired: (paired) => setPhase(openPaired(paired)) }}
+        />
+      );
     case "device":
       return (
         <DeviceScreen
@@ -207,6 +234,8 @@ export default function HostedApp() {
           deviceClient={deviceClient}
           signOut={signOut}
           switchComputer={() => {
+            // A device paired with a code has one computer and nothing to choose.
+            if (phase.account === null) return;
             setAutoOpen(false);
             queryClient.clear();
             setPhase({ kind: "computers", account: phase.account, device: phase.device });
@@ -233,9 +262,9 @@ function Connected({
   forgetDevice,
   refresh,
 }: {
-  account: AccountInfo;
-  device: DeviceRecord;
-  computer: ComputerRecord;
+  account: AccountInfo | null;
+  device: HostedDevice;
+  computer: HostedComputer;
   deviceClient: DeviceClient;
   signOut: () => Promise<void>;
   switchComputer: () => void;

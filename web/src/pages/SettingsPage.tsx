@@ -13,6 +13,7 @@ import { useApi } from "../api/provider";
 import type { Device } from "../api/types";
 import { ConnectionPill } from "../components/Badges";
 import { NotificationsCard } from "../components/NotificationsCard";
+import { PairDeviceCard } from "../components/PairDeviceCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
 import { ThemeCard } from "../components/ThemeCard";
 import { useHosted } from "../hosted/context";
@@ -176,22 +177,27 @@ export function SettingsPage() {
         {hosted ? (
           <div className="space-y-2.5 border-t border-[var(--border)] pt-3">
             <p className="text-xs text-[var(--text-muted)]">
-              Signed in as {hosted.account.user.email}. Signing out ends the account session at the
-              service; this device and its key stay, so signing in again reuses them.
+              {hosted.account
+                ? `Signed in as ${hosted.account.user.email}. Signing out ends the account session at the service; this device and its key stay, so signing in again reuses them.`
+                : `Paired with a code. This device reaches ${hosted.computer.name} only, and has no account.`}
             </p>
             {sessionError ? <InlineAlert>{sessionError}</InlineAlert> : null}
             <div className="flex flex-wrap gap-2">
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => void hosted.signOut().catch((err: unknown) => setSessionError(formatErrorMessage(err, "Could not sign out.")))}
-              >
-                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                Sign out
-              </Button>
-              <Button size="sm" variant="secondary" onClick={hosted.switchComputer}>
-                Choose another computer
-              </Button>
+              {hosted.account ? (
+                <>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => void hosted.signOut().catch((err: unknown) => setSessionError(formatErrorMessage(err, "Could not sign out.")))}
+                  >
+                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                    Sign out
+                  </Button>
+                  <Button size="sm" variant="secondary" onClick={hosted.switchComputer}>
+                    Choose another computer
+                  </Button>
+                </>
+              ) : null}
               {confirmForget ? (
                 <>
                   <Button size="sm" variant="ghost" onClick={() => setConfirmForget(false)}>
@@ -217,8 +223,9 @@ export function SettingsPage() {
             </div>
             {confirmForget ? (
               <p className="text-xs text-[var(--text-secondary)]">
-                This removes the key from this browser and the device from your account. To use
-                this browser again, register it again.
+                {hosted.account
+                  ? "This removes the key from this browser and the device from your account. To use this browser again, register it again."
+                  : "This removes the key from this browser and the device from your computer. To use this browser again, pair it again with a new code."}
               </p>
             ) : null}
           </div>
@@ -228,6 +235,8 @@ export function SettingsPage() {
       <ThemeCard />
 
       <NotificationsCard />
+
+      {hosted ? null : <PairDeviceCard />}
 
       <RemoteAccessCard />
 

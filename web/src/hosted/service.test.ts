@@ -100,3 +100,18 @@ describe("forgetting a device", () => {
     expect(storage.deleted).toBe(1);
   });
 });
+
+describe("forgetting a device paired with a code", () => {
+  it("removes it with its own credential, not an account's route, then deletes the key", async () => {
+    const spy = respond(200, { removed: true });
+    await forgetDevice("dev-p", true);
+    expect(spy.mock.calls.map(([url, init]) => `${init?.method} ${url}`)).toEqual(["DELETE /v1/devices/me"]);
+    expect(storage.deleted).toBe(1);
+  });
+
+  it("deletes the key even when the service no longer knows the device", async () => {
+    respond(401, { error: { code: "unauthenticated", message: "no" } });
+    await forgetDevice("dev-p", true);
+    expect(storage.deleted).toBe(1);
+  });
+});

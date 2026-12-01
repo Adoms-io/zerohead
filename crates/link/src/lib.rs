@@ -23,8 +23,9 @@ pub use crypto::{
 };
 pub use framing::{CloseFrame, Frame, FrameType};
 pub use http::{
-    account_info, list_account_devices, poll_device_login, register_computer, send_push, sign_out,
-    start_device_login, unlink_computer, unlink_this_computer,
+    account_info, cancel_pairing_code, create_pairing_code, list_account_devices, pairing_status,
+    poll_device_login, register_computer, remove_paired_device, send_push, sign_in_with_password,
+    sign_out, sign_up_with_password, start_device_login, unlink_computer, unlink_this_computer,
 };
 pub use relay::{
     CloseDone, DEVICE_REFUSED, Link, LinkStatus, Session, SessionCloser, SessionParts, Urgency,
@@ -88,6 +89,11 @@ pub enum LinkError {
     Rejected,
     #[error("computer limit reached")]
     PlanLimit,
+    /// The service refused with a reason that is worth telling the owner. The text is the
+    /// service's own error code (`INVALID_EMAIL_OR_PASSWORD`, `rate_limited`,
+    /// `too_many_paired_devices`, ...), never anything the owner typed.
+    #[error("the service refused: {0}")]
+    Refused(String),
     #[error("invalid Connect response")]
     InvalidResponse,
     #[error("invalid Connect configuration")]
@@ -314,6 +320,53 @@ pub struct AccountInfo {
 pub struct RegisteredDevice {
     pub id: String,
     pub name: String,
+}
+
+/// A pairing code a computer asked for, to be shown to the owner (PROTOCOL.md §10.1).
+///
+/// # Secret handling
+///
+/// The code is a secret for ten minutes: whoever enters it first becomes a device of this
+/// computer. Serializing this type writes it in plaintext, [`fmt::Debug`] redacts it, and
+/// [`Drop`] zeroizes it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PairingCode {
+    pub id: String,
+    /// `ABCDE-FGHJK`.
+    pub code: String,
+    /// Unix milliseconds.
+    pub expires_at: i64,
+}
+impl fmt::Debug for PairingCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairingCode")
+            .field("id", &self.id)
+            .field("code", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+impl Drop for PairingCode {
+    fn drop(&mut self) {
+        self.code.zeroize();
+    }
+}
+
+/// What became of a pairing code (`GET /v1/computers/me/pairing-codes/:id`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingProgress {
+    pub status: PairingOutcome,
+    pub expires_at: i64,
+    /// The device that used the code, once one has.
+    pub device: Option<RegisteredDevice>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingOutcome {
+    Pending,
+    Redeemed,
+    Expired,
 }
 
 pub fn generate_computer_keys() -> ComputerKeys {

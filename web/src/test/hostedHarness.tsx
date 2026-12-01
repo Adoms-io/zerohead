@@ -61,16 +61,7 @@ export function hostedSession(overrides: Partial<HostedSession> = {}): HostedSes
       usage: { computers: 1, devices: 1 },
     },
     device: HOSTED_DEVICE,
-    computer: {
-      id: "computer-1",
-      user_id: "u1",
-      name: "Studio Mac",
-      public_key: "pk",
-      created_at: 1,
-      updated_at: 1,
-      last_seen_at: null,
-      online: true,
-    },
+    computer: { id: "computer-1", name: "Studio Mac" },
     pushServer: {
       publicKey: async () => "BAEC_w",
       subscribe: async () => undefined,

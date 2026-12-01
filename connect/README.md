@@ -2,7 +2,7 @@
 
 The hosted **zerohead Connect** service: accounts (Better Auth on Cloudflare D1), offline-verifiable ES256 access passes (JWKS), an end-to-end encrypted WebSocket relay (Cloudflare Durable Objects with WebSocket hibernation), and an RFC 8291/8292 Web Push relay.
 
-See [PROTOCOL.md](./PROTOCOL.md) for the full wire specification (HTTP routes, RFC 8628 device-code flow, WebSocket binary framing, access-pass verification, HPKE E2EE, and Web Push).
+See [PROTOCOL.md](./PROTOCOL.md) for the full wire specification (HTTP routes, RFC 8628 device-code flow, WebSocket binary framing, access-pass verification, HPKE E2EE, Web Push, and pairing by code).
 
 ---
 
@@ -43,6 +43,19 @@ See [PROTOCOL.md](./PROTOCOL.md) for the full wire specification (HTTP routes, R
    pnpm run dev
    ```
    The service listens on `http://127.0.0.1:8787`. Open it for the app, or visit `/health`, `/.well-known/jwks.json`, `/v1/push/vapid-public-key`, or `/device`.
+
+---
+
+## Pairing by code
+
+A linked computer shows a short code (Settings → Pair a device in the app it serves). A person types it at this service on another device and that device becomes a device of that computer, with no account and no sign-in (PROTOCOL.md §10, revision 2). The pieces here:
+
+- `migrations/0003_pairing.sql`: `computer_id` and `credential_hash` on `devices` (a paired device is a device row that belongs to one computer), the `pairing_codes` table (codes stored only as keyed hashes) and `pairing_attempts` (failed tries per address and across the service). **Deploying this needs the migration applied to the production D1 database before the new Worker serves**: every `devices` query now selects `computer_id`, so the Worker without the migration would break the account flow too. The deploy workflow's token needs the D1 permission for that. This change deploys nothing.
+- `src/db/pairing.ts`: making, using and checking codes, the device credential (`zhd_...`, stored only as a SHA-256 hash), and the limits. `src/app.ts`: the routes, and how a paired device is told from an account (the credential in `Authorization: Bearer`, or, in a browser, the `HttpOnly` cookie the redeem call sets).
+- A device credential is for one device of one computer: its own access pass and relay socket, its own push subscription, and `DELETE /v1/devices/me`. Every account route answers it with `401`, and so does every computer route.
+- Optional variables (defaults are right for production): `PAIRING_ATTEMPTS_PER_ADDRESS` (10 wrong tries per address in 10 minutes), `PAIRING_ATTEMPTS_GLOBAL` (3000 across the service), `PAIRED_DEVICES_PER_COMPUTER` (8). The tests lower the last two.
+- The address limits use `CF-Connecting-IP`, which Cloudflare sets. Behind anything else every client counts as one address.
+- Tests: `test/pairing.test.ts` (the flow, a wrong, used, expired and malformed code answered the same way, the limits, a device that cannot see an account or another computer, a removed device kept out), `test/device/pairing.test.ts`, and the pairing stage of the end-to-end run (below).
 
 ---
 
@@ -141,6 +154,21 @@ Both clients reach the service through a recording proxy (`scripts/interop-proxy
 | Throughout | Violations are collected in the test process (they survive page loads, on every page, `/device` included); no console error or warning in any page or in the service worker, no Content-Security-Policy violation, no request to any address but the service's, every app response with the policy and headers, and the right cache header. |
 
 Screenshots of every screen and state are written to `connect/interop-screenshots/` (git-ignored) and, if `ZEROHEAD_E2E_SCREENSHOT_COPY_DIR` is set, to that folder too. `ZEROHEAD_INTEROP_PASS=phone` (or `desktop`) runs one size; run the stage alone with `node node_modules/tsx/dist/cli.mjs scripts/interop-browser.ts` from `connect/`.
+
+### The pairing stage
+
+`scripts/interop-pairing.ts` runs after the browser stage (or alone: `pnpm --dir connect exec tsx scripts/interop-pairing.ts` from the repository root, or `node node_modules/tsx/dist/cli.mjs scripts/interop-pairing.ts` from `connect/`), with its own service, computer and two browsers. It builds both apps (`pnpm --dir web build` and `build:hosted`), starts a `zerohead serve` that is not linked and is offered the local service as its Connect service (`ZEROHEAD_CONNECT_URL`), and walks the flow at 360×740 and 1280×800:
+
+| Check | How |
+|---|---|
+| Pair a device, on the computer | The owner's browser, a paired device of the local app, opens Settings → Pair a device, creates an account there, and a code appears. The password reached the service once, from the server, with no `Origin` header (PROTOCOL.md §3.1); it is not on the page, in the page's storage, in the link file, in the server's log or in `connect status`. |
+| The other device | A second browser with nothing of the owner's opens the service: "Enter your pairing code" is first, sign-in below it. It types the code (lower case, no hyphen) and a name and is in the computer's app, with no call to an account route, the credential in an `HttpOnly`, `SameSite=Strict` cookie the page cannot read and not in any body. |
+| The loop | The computer's screen says "Paired: Chrome on Mac", then "connected now", and lists the device in Remote access, with the code gone from the screen. |
+| Coming back | The device reloads and opens with no code; its Settings say it was paired with a code and offer no account actions. No console problem and no Content-Security-Policy violation. |
+| Refused, allowed, removed | Refused on the computer, the device is turned away, and still is after a reload; allowed, it is in again. Removed on the computer, the service deletes it and the device has to pair again. |
+| Guessing | A wrong code is told in words; ten wrong ones from one address and the next is held off with `429`. Each browser speaks for an address of its own (`CF-Connecting-IP`), so one browser's guesses do not hold up another. |
+
+Screenshots go to `connect/interop-screenshots/` as `pair-code-<phone|desktop>-<screen>.png` (and to `ZEROHEAD_E2E_SCREENSHOT_COPY_DIR`).
 
 ### What it does not prove
 

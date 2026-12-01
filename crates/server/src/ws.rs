@@ -445,6 +445,21 @@ async fn handle(
             session.subscriptions.remove(&company_id);
             rpc::result(Empty {})
         }
+        // The owner's Connect calls that wait on the service.
+        "connect.account"
+        | "connect.pair_start"
+        | "connect.pair_cancel"
+        | "connect.remove_device" => {
+            let checked = state.clone();
+            blocking(move || {
+                if !checked.store.device_exists(&device)? {
+                    return Err(RpcError::unauthenticated("this device was revoked").into());
+                }
+                Ok(())
+            })
+            .await?;
+            crate::connect::pairing::dispatch(&state, &method, raw).await
+        }
         _ => {
             blocking(move || {
                 // A device revoked a moment ago may still have its socket open.

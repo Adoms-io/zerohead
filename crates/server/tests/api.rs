@@ -575,6 +575,7 @@ async fn every_method_in_the_design_is_implemented() {
                 | "push.public_key"
                 | "push.unsubscribe"
                 | "connect.status"
+                | "connect.pair_cancel"
         );
         match client.call(method, json!({})).await {
             Ok(_) => assert!(
@@ -598,7 +599,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 71);
+    assert_eq!(METHODS.len(), 75);
     server.stop().await;
 }
 

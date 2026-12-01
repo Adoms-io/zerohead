@@ -1,4 +1,6 @@
-# zerohead Connect Protocol Specification (v1)
+# zerohead Connect Protocol Specification (v1, revision 2)
+
+Revision 2 adds pairing by code (§10). It only adds: a client written for revision 1 keeps working unchanged (§11).
 
 This document specifies the complete wire protocol for **zerohead Connect**: the hosted account service, WebSocket relay, offline-verifiable access passes, end-to-end encryption (E2EE), and Web Push relay.
 
@@ -30,7 +32,7 @@ It is the single contract for:
     }
   }
   ```
-  `details` is omitted when not applicable. Common error codes: `invalid_json` (400), `invalid_request` (400), `invalid_public_key` (400), `invalid_push_endpoint` (400), `unauthenticated` (401), `invalid_origin` (403), `plan_limit_exceeded` (403), `device_not_registered` (403), `computer_not_found` (404), `device_not_found` (404), `push_subscription_not_found` (404), `method_not_allowed` (405), `push_subscription_gone` (410), `upgrade_required` (426), `push_delivery_failed` (502), `internal_error` (500).
+  `details` is omitted when not applicable. Common error codes: `invalid_json` (400), `invalid_request` (400), `invalid_public_key` (400), `invalid_push_endpoint` (400), `unauthenticated` (401), `invalid_origin` (403), `invalid_pairing_code` (400), `plan_limit_exceeded` (403), `device_not_registered` (403), `computer_not_found` (404), `device_not_found` (404), `pairing_not_found` (404), `push_subscription_not_found` (404), `method_not_allowed` (405), `too_many_paired_devices` (403), `rate_limited` (429), `push_subscription_gone` (410), `upgrade_required` (426), `push_delivery_failed` (502), `internal_error` (500).
 
 ---
 
@@ -39,8 +41,9 @@ It is the single contract for:
 | Auth Type | How it is sent | Who uses it |
 |---|---|---|
 | **Account Session** | Better Auth session cookie (`Cookie`) **or** `Authorization: Bearer <session_token>` | Browser/phone PWA; computer during initial linking right after device-code flow |
-| **Computer Credential** | `Authorization: Bearer <credential>` (prefix `zhc_`, returned once by `POST /v1/computers`) | Computer for relay socket, `GET` and `DELETE /v1/computers/me`, `GET /v1/computers/me/devices`, and `POST /v1/push/send` |
-| **Public (none)** | No credentials required | `GET /health`, `GET /.well-known/jwks.json`, `GET /v1/push/vapid-public-key`, `GET /device`, sign-up/sign-in/device-code initiation |
+| **Computer Credential** | `Authorization: Bearer <credential>` (prefix `zhc_`, returned once by `POST /v1/computers`) | Computer for relay socket, `GET` and `DELETE /v1/computers/me`, `GET /v1/computers/me/devices`, `POST /v1/push/send`, and the pairing routes of §10.1 |
+| **Device Credential** | `Authorization: Bearer <credential>` (prefix `zhd_`, returned once by `POST /v1/pairing/redeem`), or, in a browser, the `HttpOnly` cookie `zh_device` (`__Host-zh_device` over https) that the same call sets | A device paired to one computer with a code (§10): the access pass and relay socket for that computer, its own push subscription, `GET /v1/pairing/session` and `DELETE /v1/devices/me`. Nothing else: never an account route, never another computer |
+| **Public (none)** | No credentials required | `GET /health`, `POST /v1/pairing/redeem`, `GET /v1/pairing/session`, `GET /.well-known/jwks.json`, `GET /v1/push/vapid-public-key`, `GET /device`, sign-up/sign-in/device-code initiation |
 
 **Important:** Better Auth's session-JWT endpoint (`/api/auth/token`) is disabled and Better Auth's JWT plugin is not mounted. Account session tokens are opaque Better Auth tokens and can never be verified as access passes.
 
@@ -284,7 +287,7 @@ Allowed `client_id` values: `"zerohead-cli"`, `"zerohead-server"`.
 
 #### `GET /v1/computers/me/devices`
 - **Auth:** Computer Credential
-- **Response `200`:** `{"devices": [{"id": "uuid", "name": "Alice's iPhone"}]}`: every device registered to the computer's account, oldest first.
+- **Response `200`:** `{"devices": [{"id": "uuid", "name": "Alice's iPhone"}]}`: every device registered to the computer's account, oldest first, and the devices paired to this computer with a code (§10). A device paired to another computer of the account is not listed.
 - **Errors:** `401 unauthenticated`.
 - **Why it exists:** the access pass names a device by ID only, and the computer shows the owner each device under the name it was registered with. The computer calls it after it has accepted a session, never to decide whether to accept one.
 
@@ -329,16 +332,18 @@ Allowed `client_id` values: `"zerohead-cli"`, `"zerohead-server"`.
       "name": "Alice's iPhone",
       "public_key": "<normalized base64url>",
       "public_key_hash": "<43-char base64url SHA-256>",
+      "computer_id": null,
       "created_at": 1764350000000,
       "updated_at": 1764350000000
     }
   }
   ```
+  `computer_id` (revision 2) is `null` for a device registered from an account session. It names a computer only for a device paired with a code (§10), which `POST /v1/devices` never creates.
 - **Errors:** `400 invalid_request` / `invalid_public_key`, `401 unauthenticated`, `403 plan_limit_exceeded`.
 
 #### `GET /v1/devices`
 - **Auth:** Account Session
-- **Response `200`:** `{"devices": [ ... ]}`
+- **Response `200`:** `{"devices": [ ... ]}`: the account's own devices. A device paired to a computer with a code (§10) is not listed and does not count against `max_devices`.
 
 #### `DELETE /v1/devices/:deviceId`
 - **Auth:** Account Session (must own `deviceId`)
@@ -349,7 +354,7 @@ Allowed `client_id` values: `"zerohead-cli"`, `"zerohead-server"`.
 ### 4.5 Access Passes
 
 #### `POST /v1/computers/:computerId/access-pass`
-- **Auth:** Account Session (must own both `computerId` and `device_id`)
+- **Auth:** Account Session (must own both `computerId` and `device_id`), **or** the Device Credential of the device named by `device_id` (§10), which is accepted for that device's own computer only
 - **Request:** `{"device_id": "uuid"}`
 - **Response `200`** (`Cache-Control: no-store`):
   ```json
@@ -361,7 +366,9 @@ Allowed `client_id` values: `"zerohead-cli"`, `"zerohead-server"`.
     "device_id": "uuid"
   }
   ```
-- **Errors:** `400 invalid_request`, `401 unauthenticated`, `404 computer_not_found`, `404 device_not_found`.
+- **Errors:** `400 invalid_request`, `401 unauthenticated`, `404 computer_not_found`, `404 device_not_found`. A device paired to one computer (§10) gets `404` for any other computer, and an account session gets `404 device_not_found` when it asks for a pass for that device on another computer.
+
+The pass is the same for a paired device as for any other: `sub` is the user ID of the account that owns the computer, so the computer verifies it exactly as in §5.2, with no new rule.
 
 ---
 
@@ -454,8 +461,8 @@ One Cloudflare Durable Object (`ComputerRelay`) is instantiated per `computer_id
 
 - **URL:** `GET /v1/relay/device/:computerId?device_id=<device_id>` (WebSocket upgrade, `wss://...`)
   - Non-browser clients may alternatively pass `X-Zerohead-Device-Id: <device_id>`.
-- **Auth:** Account Session (`Cookie` or `Authorization: Bearer <session_token>`).
-- **Authorization checks:** The Worker verifies that both `:computerId` and `device_id` exist and belong to the authenticated account.
+- **Auth:** Account Session (`Cookie` or `Authorization: Bearer <session_token>`), or the Device Credential of the device named by `device_id` (`Authorization: Bearer zhd_...`, or the device cookie in a browser; §10).
+- **Authorization checks:** The Worker verifies that both `:computerId` and `device_id` exist and belong to the authenticated account. A device paired with a code (§10) is accepted for its own computer only (`404 computer_not_found` for any other).
 - **Errors before upgrade:** `400 invalid_request`, `401 unauthenticated`, `403 invalid_origin` (§3.1), `403 device_not_registered`, `404 computer_not_found`, `426 upgrade_required`.
 - **Presence & `conn_id` allocation on connect:**
   - If the computer is **offline**, the relay completes the upgrade and immediately closes the device socket with close code **`4002`** (`computer_offline`). (Completing the upgrade ensures browser `WebSocket` clients receive the exact code and reason in `onclose`.)
@@ -752,11 +759,11 @@ To prevent SSRF and outbound-proxy abuse, Connect accepts a push subscription `e
 
 1. Device fetches Connect's VAPID public key via `GET /v1/push/vapid-public-key` and passes it as `applicationServerKey` to `PushManager.subscribe({ userVisibleOnly: true, applicationServerKey })`.
 2. Device registers only the resulting `subscription.endpoint` URL with Connect:
-   - **`PUT /v1/devices/:deviceId/push-subscription`** (Account Session)
+   - **`PUT /v1/devices/:deviceId/push-subscription`** (Account Session, or the Device Credential of `deviceId`)
    - Request: `{"endpoint": "https://fcm.googleapis.com/fcm/send/..."}`
    - Response `200`: `{"device_id": "uuid", "endpoint": "https://...", "updated_at": 1764350000000}`.
    - Errors: `400 invalid_push_endpoint`, `401 unauthenticated`, `404 device_not_found`.
-3. Device may remove its subscription via **`DELETE /v1/devices/:deviceId/push-subscription`** (Account Session) -> `200 {"removed": true, "device_id": "uuid"}`.
+3. Device may remove its subscription via **`DELETE /v1/devices/:deviceId/push-subscription`** (Account Session, or the Device Credential of `deviceId`) -> `200 {"removed": true, "device_id": "uuid"}`.
 4. Device sends its `(endpoint, p256dh, auth)` keys to the computer over the E2EE WebSocket channel so the computer can encrypt RFC 8291 payloads itself.
 
 ### 8.2 Sending a Push Notification (Computer → Connect → Push Service)
@@ -775,7 +782,7 @@ To prevent SSRF and outbound-proxy abuse, Connect accepts a push subscription `e
   - `ttl`: integer seconds `0..2419200` (defaults to `86400` if omitted).
   - `urgency`: `"very-low" | "low" | "normal" | "high"` (defaults to `"normal"` if omitted).
 - **Server action:**
-  1. Verifies `device_id` has a push subscription belonging to the computer's account (`user_id`).
+  1. Verifies `device_id` has a push subscription belonging to the computer's account (`user_id`), and that the device is not paired (§10) to another computer.
   2. **Re-validates** the stored `endpoint` against the push-service allowlist (§8.1). If the stored endpoint is not allowed, refuses immediately with `400 invalid_push_endpoint` without signing VAPID or making any outbound request.
   3. Signs an RFC 8292 VAPID JWT (`alg: "ES256"`, `typ: "JWT"`, `aud: origin(endpoint)`, `exp: now + 43200`, `sub: VAPID_SUBJECT`) using Connect's VAPID P-256 private key.
   4. Sends `POST <endpoint>` with `redirect: "manual"` (redirects are NEVER followed) and headers:
@@ -863,3 +870,116 @@ The device reports the code and reason of every close, its own or the peer's, an
 | `1006` | The socket dropped, could not be opened in time, or refused a write, or the service refused the upgrade (§9.3) |
 
 Codes `4001`, `1002`, `1003` and `1009` are sent to the computer or by the relay in answer to a misbehaving client; a correct device does not normally receive them, and reports them like any other code if it does.
+
+---
+
+## 10. Pairing by Code (revision 2)
+
+A computer that is linked can show a short code. Another device enters it at the service and becomes a device of that computer, with no account on the device and no sign-in. It is the same device as any other from the computer's side (the same access pass, the same relay socket, the same end-to-end encryption and the computer's own refusal list, §7.3); only how it is registered and how it proves who it is differ.
+
+The flow:
+
+1. The computer asks for a code (§10.1) and shows it with the service's address.
+2. The person opens the service in a browser on the other device, enters the code, and the page sends it with the device's public key (§10.2).
+3. The service answers with a **device credential**. The device is now a device of that computer. It keeps the credential, and with it fetches an access pass for that computer whenever it wants (§4.5), until it or the computer removes it.
+4. The computer asks the service what became of its code (§10.1) and shows who paired. The device reaches it through the relay like any device.
+
+### 10.1 The computer's side (Computer Credential)
+
+#### `POST /v1/computers/me/pairing-codes`
+- **Response `201`** (`Cache-Control: no-store`):
+  ```json
+  { "pairing": { "id": "uuid", "code": "ABCDE-FGHJK", "expires_at": 1764350600000 } }
+  ```
+  The code is shown to the computer here and never again; the service keeps only a keyed hash of it. A new code makes the computer's earlier unused codes stop working, so a computer has one live code. A code lives 10 minutes and works once.
+- **Errors:** `401 unauthenticated`; `403 too_many_paired_devices` when the computer already has its limit of paired devices (default 8); `429 rate_limited` after 10 codes in an hour.
+
+#### `GET /v1/computers/me/pairing-codes/:pairingId`
+- **Response `200`:**
+  ```json
+  {
+    "pairing": {
+      "id": "uuid",
+      "status": "pending",
+      "expires_at": 1764350600000,
+      "redeemed_at": null,
+      "device": null
+    }
+  }
+  ```
+  `status` is `pending`, `redeemed` or `expired`. When `redeemed`, `device` is `{"id": "uuid", "name": "Chrome on Mac"}` (`null` if the device was removed since).
+- **Errors:** `401 unauthenticated`, `404 pairing_not_found` (also for another computer's code).
+
+#### `DELETE /v1/computers/me/pairing-codes/:pairingId`
+- Cancels an unused code. **Response `200`:** `{"cancelled": true}` (`false` when there was nothing to cancel).
+
+#### `DELETE /v1/computers/me/devices/:deviceId`
+- Removes a device paired to this computer: the device row and its credential go at once, and its relay sockets close with `4004` (`device_removed`). **Response `200`:** `{"removed": true, "device_id": "uuid"}`.
+- **Errors:** `401 unauthenticated`, `404 device_not_found` for any device that is not paired to this computer (an account device or another computer's device is not the computer's to remove).
+
+### 10.2 The device's side (public)
+
+#### `POST /v1/pairing/redeem`
+- **Auth:** none. Like every `/v1/*` route it is refused with `403 invalid_origin` when it carries an `Origin` other than the service's (§3.1 rule 3), so a page on another site cannot pair a browser.
+- **Request:**
+  ```json
+  { "code": "ABCDE-FGHJK", "name": "Chrome on Mac", "public_key": "<base64url 65-byte P-256 ECDH key, as §4.4>" }
+  ```
+  The code is read without case, spaces or hyphens. `name` is 1–100 characters; `public_key` is validated as in §4.4. These two are checked before the code, so a bad key never says anything about a code.
+- **Response `201`** (`Cache-Control: no-store`):
+  ```json
+  {
+    "device": { "id": "uuid", "name": "Chrome on Mac", "public_key": "...", "public_key_hash": "...", "computer_id": "uuid", "created_at": 1764350000000, "updated_at": 1764350000000 },
+    "computer": { "id": "uuid", "name": "Desk", "public_key": "<base64url>", "last_seen_at": 1764350000000, "online": true },
+    "credential": "zhd_<43-char random base64url>"
+  }
+  ```
+  The **credential** is returned once and stored only as a SHA-256 hash. A request that looks like it comes from a browser (it carries `Origin`, a Fetch Metadata header or a cookie, as in §3.1) is not given it: the service sets the `HttpOnly` cookie instead, `__Host-zh_device=zhd_...; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=31536000` (`zh_device`, without `Secure` and the prefix, on a service at `http://`), and the page's scripts never see it. Any other client keeps `credential`.
+- **Errors:**
+  - `400 invalid_pairing_code`: the code is wrong, used, expired, malformed, or its computer was unlinked. **One answer for all of them**: nothing tells which, or that any code exists.
+  - `400 invalid_request` / `invalid_public_key`, `403 invalid_origin`.
+  - `403 too_many_paired_devices`: the code was right, but the computer is full. The code is not used up.
+  - `429 rate_limited` with a `Retry-After` header (seconds) and `details.retry_after_s`: see §10.4. A code is not tried while the answer is `429`, so a right code is not used up by it either.
+
+#### `GET /v1/pairing/session`
+- **Auth:** the Device Credential, if there is one. **Always `200`** (`Cache-Control: no-store`), so a page that is not paired makes no failed request: `{"paired": null}`, or `{"paired": {"device": {...}, "computer": {...}}}` shaped as above. A browser whose cookie no longer means anything (the device was removed) is told to drop it.
+
+#### `DELETE /v1/devices/me`
+- **Auth:** Device Credential. A paired device removes itself, as the computer can (§10.1): the row, its credential, its push subscription, and its relay sockets (`4004`). The cookie is cleared. **Response `200`:** `{"removed": true, "device_id": "uuid"}`. Registered before `/v1/devices/:deviceId`; an account session takes the latter.
+
+### 10.3 What a device credential is, and is not
+
+It names **one device of one computer**. With it, and only it:
+
+- `POST /v1/computers/:computerId/access-pass` and `GET /v1/relay/device/:computerId` for that computer and that device (§4.5, §6.2). For any other computer, including another computer of the same account, the answer is `404`.
+- `PUT` and `DELETE /v1/devices/:deviceId/push-subscription` for that device (§8.1).
+- `GET /v1/pairing/session` and `DELETE /v1/devices/me`.
+
+It is **never** an account session and never a computer credential: every route that takes an account session (`/v1/me`, `/v1/computers`, `/v1/devices`, `/api/auth/*`, ...) and every route that takes a computer credential answers `401`. It has no account name and no password, and nothing in it identifies a person.
+
+The credential does not expire. It stops working when the device is removed (by the device, by the computer, or by an account session `DELETE /v1/devices/:deviceId`), when the computer is unlinked (the device is deleted with it), or when the computer refuses the device locally (§7.3, which the service does not see and cannot override).
+
+A device paired with a code is a device of the computer's account (`user_id` is the account that owns the computer, so the pass verifies as in §5.2). It does not count against `max_devices`; a computer may have at most `PAIRED_DEVICES_PER_COMPUTER` (8) of them.
+
+### 10.4 Guessing
+
+A code is 10 characters from a 31-character alphabet without `0 1 I L O` (31^10, about 8 × 10^14, 49.5 bits), live for 10 minutes, and good once.
+
+- **Per address:** an address may make 10 wrong attempts in 10 minutes. The 11th and every one after, wrong or right, are answered `429` until the window ends. The address is the `CF-Connecting-IP` the platform reports, stored only as a keyed hash.
+- **Across the service:** all addresses together may make 3000 wrong attempts in 10 minutes (`PAIRING_ATTEMPTS_GLOBAL`), so a swarm of addresses does not multiply the rate. At most 3000 guesses against 8 × 10^14 per window, with a handful of codes live, is far below any chance worth the name; the cost is that a swarm that burns the whole budget can hold pairing off for the rest of the window (it cannot pair anything).
+- **Per code:** a wrong guess is not tied to a code (a wrong code is no code), so no count can be kept per code. A code is instead used up by its first right use, replaced by the computer's next code, and gone after 10 minutes; one computer may ask for 10 codes an hour.
+- Codes are stored under HMAC-SHA-256 keyed with a service secret, so a copy of the database cannot be searched for them; credentials, being 256 random bits, as SHA-256. Comparisons of stored hashes are constant-time. No log line carries a code, a credential or an address; the service logs events with the computer, pairing and device IDs only.
+
+### 10.5 What this does not protect against
+
+- **Anyone who sees the code in its ten minutes and enters it first** becomes a device of that computer. The computer's pairing screen shows the name of the device that used the code, so a surprise is visible at once, and the owner can refuse or remove it. A code that is read out loud or sent in a message should be treated as the key it is.
+- **A link that carries the code** (`<CONNECT_URL>/#code=ABCDE-FGHJK`) only fills the code in; the page uses it when the person presses a button, never on load. The code is in the fragment, not the query: a browser never sends a fragment to the service, so the code is in no request and no log there. The page takes it out of the address once it is used. A person who is sent such a link by someone else should not use it.
+- The service is trusted for the computer's public key at first use, as in §7.7 (a pairing makes no difference to that).
+- A stolen credential (the cookie of a browser that is not locked, for instance) is a device of that computer until it is removed. It still needs the device's private key to open a channel (§7.7): the key is non-extractable and stays in the browser.
+
+---
+
+## 11. Revisions
+
+- **Revision 1:** the protocol as of §1–§9: accounts, device-code linking, devices registered from an account session, access passes, the relay, end-to-end encryption, Web Push.
+- **Revision 2:** pairing by code (§10). Only additions: the Device Credential, the routes of §10, a `computer_id` field on device records (always `null` for a device an account session registered), the codes `invalid_pairing_code`, `pairing_not_found`, `too_many_paired_devices` and `rate_limited`, and the device cookie. Nothing a revision-1 client sends or reads changes: it ignores `computer_id`, never meets a credential, and `GET /v1/devices` and plan counts are what they were for its devices. The service reports no revision number; a client finds out by calling the route (a service without it answers `404`). The computer's `API_LEVEL` 4 (the server's own, not this protocol's) is what tells an app that the computer can show a code.

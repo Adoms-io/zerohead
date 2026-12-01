@@ -452,6 +452,7 @@ mod tests {
             detail: None,
             retry_at: None,
             devices: vec![],
+            pairing: None,
         }
     }
 

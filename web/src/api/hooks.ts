@@ -124,6 +124,75 @@ export function useSetConnectDeviceAllowed() {
   });
 }
 
+/** The Connect service this computer offers to link to, and what it can do (`connect.status`). */
+export function useConnectOffer() {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery({
+    queryKey: [...queryKeys.connectStatus(), "offer"] as const,
+    queryFn: async () => (await client.rpc("connect.status")).default_service_url ?? null,
+    enabled: connected,
+    staleTime: Infinity,
+  });
+}
+
+/**
+ * Signs in (or up) at the Connect service for the owner and links this computer. The password is
+ * in the one request and nowhere else: not in the cache, not in a log, and the caller clears it.
+ */
+export function useConnectAccount() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: {
+      mode: "sign_in" | "sign_up";
+      email: string;
+      password: string;
+      name?: string;
+    }) => (await client.rpc("connect.account", input)).status,
+    onSuccess: (status: ConnectStatus) => {
+      queryClient.setQueryData(queryKeys.connectStatus(), status);
+    },
+  });
+}
+
+/** A new pairing code. The answer is the only place the code is. */
+export function usePairStart() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async () => await client.rpc("connect.pair_start"),
+    onSuccess: (answer) => {
+      queryClient.setQueryData(queryKeys.connectStatus(), answer.status);
+    },
+  });
+}
+
+export function usePairCancel() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async () => (await client.rpc("connect.pair_cancel")).status,
+    onSuccess: (status: ConnectStatus) => {
+      queryClient.setQueryData(queryKeys.connectStatus(), status);
+    },
+  });
+}
+
+/** Removes a Connect device for good: refused here, and deleted at the service if it was paired with a code. */
+export function useRemoveConnectDevice() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (connectDeviceId: string) =>
+      (await client.rpc("connect.remove_device", { connect_device_id: connectDeviceId })).status,
+    onSuccess: (status: ConnectStatus) => {
+      queryClient.setQueryData(queryKeys.connectStatus(), status);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.devices() });
+    },
+  });
+}
+
 export function useDevices() {
   const { client } = useApi();
   const connected = useIsConnected();

@@ -44,6 +44,11 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "push.test",
   "connect.refuse",
   "connect.allow",
+  // Signing in sends a password, and a code is made once: neither is sent again by itself.
+  "connect.account",
+  "connect.pair_start",
+  "connect.pair_cancel",
+  "connect.remove_device",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([

@@ -27,6 +27,7 @@ import {
   type AccountInfo,
   type ComputerRecord,
   type DeviceRecord,
+  type PairedSession,
 } from "./service";
 
 /** What the service says when a sign-in or sign-up is refused, in words. */
@@ -44,6 +45,12 @@ export function accountErrorMessage(error: unknown): string {
         return "That password is too long (at most 128 characters).";
       case "INVALID_EMAIL":
         return "That does not look like an email address.";
+      case "invalid_pairing_code":
+        return "That code is not right, or it ran out. Check it, or ask your computer for a new one.";
+      case "rate_limited":
+        return "Too many wrong codes. Wait a few minutes and try again.";
+      case "too_many_paired_devices":
+        return "This computer already has the most devices it can pair. Remove one on the computer first.";
       case "MISSING_OR_NULL_ORIGIN":
       case "INVALID_ORIGIN":
       case "CROSS_SITE_NAVIGATION_LOGIN_BLOCKED":
@@ -105,7 +112,124 @@ export function HostedFrame({
 // ---------------------------------------------------------------------------------------------
 // Sign in, create account
 
-export function SignInScreen({ onDone, notice }: { onDone: () => void; notice?: string | null }) {
+/** What the page needs to pair a device with a code. */
+export interface PairingProps {
+  deviceClient: DeviceClient;
+  onPaired: (paired: PairedSession) => void;
+}
+
+/**
+ * The code in the address fragment (`/#code=ABCDE-FGHJK`), only to fill the field in: it is never
+ * used by itself. A fragment, not a query, so the browser never sends it to the service.
+ */
+function codeFromAddress(): string {
+  try {
+    return new URLSearchParams(window.location.hash.replace(/^#/, "")).get("code")?.slice(0, 32) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+/** Where the person types the code their computer shows. No account, no sign-in. */
+export function PairByCodeCard({ deviceClient, onPaired }: PairingProps) {
+  const [code, setCode] = useState(codeFromAddress);
+  const [name, setName] = useState(() => getDefaultDeviceName());
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!code.trim()) {
+      setError("Type the code your computer shows.");
+      return;
+    }
+    if (!name.trim()) {
+      setError("Give this device a name, so you can tell it apart on your computer.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      const paired = await deviceClient.pair(code.trim(), name.trim());
+      try {
+        // The code was for this once; it does not stay in the address.
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      } catch {
+        // Not a page that can change its address.
+      }
+      onPaired(paired);
+    } catch (err) {
+      setError(accountErrorMessage(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Card className="space-y-4 p-5" data-testid="pair-by-code">
+      <div className="space-y-1">
+        <h2 className="text-base font-semibold text-[var(--text)]">Enter your pairing code</h2>
+        <p className="text-sm text-[var(--text-secondary)]">
+          On your computer, open zerohead, go to Settings and press Pair a device. Type the code it
+          shows. No account is needed.
+        </p>
+      </div>
+      <form onSubmit={(event) => void submit(event)} className="space-y-4">
+        <Field label="Pairing code" htmlFor="pairing-code">
+          <Input
+            id="pairing-code"
+            name="pairing-code"
+            value={code}
+            onChange={(event) => setCode(event.target.value)}
+            autoComplete="off"
+            autoCapitalize="characters"
+            autoCorrect="off"
+            spellCheck={false}
+            maxLength={32}
+            placeholder="ABCDE-FGHJK"
+            className="font-mono text-base tracking-wider uppercase"
+            disabled={busy}
+          />
+        </Field>
+        <Field
+          label="Name of this device"
+          htmlFor="pairing-device-name"
+          hint="Your computer shows it, so you can recognise or refuse this device."
+        >
+          <Input
+            id="pairing-device-name"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            maxLength={100}
+            disabled={busy}
+          />
+        </Field>
+        {error ? <InlineAlert>{error}</InlineAlert> : null}
+        <Button type="submit" variant="primary" className="w-full" disabled={busy}>
+          {busy ? (
+            <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+          ) : (
+            <KeyRound className="h-4 w-4" aria-hidden="true" />
+          )}
+          Pair this device
+        </Button>
+      </form>
+      <p className="text-xs text-[var(--text-muted)]">
+        Pair only with a computer of yours. This browser keeps a key that never leaves it, and can
+        be removed on your computer at any time.
+      </p>
+    </Card>
+  );
+}
+
+export function SignInScreen({
+  onDone,
+  notice,
+  pairing,
+}: {
+  onDone: () => void;
+  notice?: string | null;
+  pairing?: PairingProps;
+}) {
   const [mode, setMode] = useState<"in" | "up">("in");
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
@@ -133,6 +257,12 @@ export function SignInScreen({ onDone, notice }: { onDone: () => void; notice?: 
 
   return (
     <HostedFrame title="zerohead" subtitle="Reach your computer from anywhere">
+      {pairing ? (
+        <>
+          <PairByCodeCard {...pairing} />
+          <p className="text-center text-xs text-[var(--text-muted)]">Or sign in to your account</p>
+        </>
+      ) : null}
       <Card className="space-y-4 p-5">
         <div role="tablist" aria-label="Account" className="grid grid-cols-2 gap-1 rounded-lg bg-[var(--surface-subtle)] p-1">
           {(

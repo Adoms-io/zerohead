@@ -56,6 +56,7 @@ impl TestServer {
                 ..EngineConfig::default()
             },
             push: Some(Arc::new(NoPush)),
+            connect_url: None,
         };
         configure(&mut config);
         let server = Server::start(config).await.unwrap();
