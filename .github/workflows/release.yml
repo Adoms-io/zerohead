@@ -1,9 +1,18 @@
-# Builds the Linux release on a version tag (`v0.1.0`, matching `version` in Cargo.toml), runs the
-# install test against it, and uploads it to the download bucket `zerohead-downloads`, which the
-# website serves at https://zerohead.app/download/<path> (site/worker/download.js). Layout:
+# Publishes a release of zerohead.
+#
+# A release is made by merging a change of `version` in Cargo.toml into main. This workflow then
+# tags that commit `v<version>`, builds the Linux release, runs the release check and the install
+# test against it, uploads it to the download bucket `zerohead-downloads` (which the website serves
+# at https://zerohead.app/download/<path>, site/worker/download.js), writes the GitHub release with
+# its notes, and deploys the website from the same commit (deploy-site.yml; only when its two
+# Cloudflare secrets are set). Pushing the tag `v<version>` by hand still does the same.
 #
 #   releases/<version>/zerohead-<version>-linux-x86_64.tar.gz(.sha256)   never replaced
 #   latest/linux-x86_64                                                  uploaded last
+#
+# It runs on every push to main that changes Cargo.toml and does nothing when the version in it is
+# tagged already (scripts/release-plan.sh decides), so only a new version publishes. It never runs
+# on pull requests.
 #
 # It cannot upload until the owner adds three repository secrets (GitHub: Settings, Secrets and
 # variables, Actions, New repository secret):
@@ -22,15 +31,20 @@
 # from the checksum published in the bucket and uploads only it; otherwise it stops and says the
 # version is published.
 #
+# When a release fails: "Re-run failed jobs" finishes one that was only interrupted. One that
+# failed for a real fault is fixed in main and released as the next version; the tag of the failed
+# one stays, with nothing published under it.
+#
 # The actions are pinned to commits (their tag in a comment), because this workflow holds the
 # upload credentials.
-#
-# It never runs on pull requests: only a pushed tag starts it.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+    branches: [main]
+    # Only for pushes to main; a pushed tag always runs.
+    paths: ["Cargo.toml"]
 
 # One release at a time, and never cancelled halfway through an upload.
 concurrency:
@@ -44,19 +58,31 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  linux:
-    name: Linux x86_64
+  plan:
+    name: Is there a version to release?
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # pushes the version tag
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: The tag is the version in Cargo.toml
-        run: |
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
-          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::the tag $GITHUB_REF_NAME is not v$version, the version in Cargo.toml"
-            exit 1
-          fi
+      - name: The version in Cargo.toml, and whether it is tagged
+        id: plan
+        run: scripts/release-plan.sh
+
+  linux:
+    name: Linux x86_64
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      sha256: ${{ steps.upload.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # The same Rust as ci.yml and rust-toolchain.toml.
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master on 2026-11-30
@@ -78,15 +104,17 @@ jobs:
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
 
+      # Also checks that the program is static, runs, and serves the web app inside it.
       - name: Build the release
         run: scripts/release-linux.sh dist
 
-      # Without a user service manager on the runner, this checks the "start it yourself" path.
       - name: Install test
         run: scripts/test-install.sh dist
 
       - name: Upload
+        id: upload
         env:
+          VERSION: ${{ needs.plan.outputs.version }}
           R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -101,8 +129,12 @@ jobs:
           fi
           endpoint="https://$R2_ACCOUNT_ID.r2.cloudflarestorage.com"
           bucket=s3://zerohead-downloads
-          version="${GITHUB_REF_NAME#v}"
+          version="$VERSION"
           file="$(sed -n 's/^file=//p' dist/latest/linux-x86_64)"
+          if [ "$(sed -n 's/^version=//p' dist/latest/linux-x86_64)" != "$version" ]; then
+            echo "::error::the build is not version $version"
+            exit 1
+          fi
           s3() { aws s3 --endpoint-url "$endpoint" "$@"; }
           if aws s3api head-object --endpoint-url "$endpoint" --bucket zerohead-downloads \
               --key "releases/$version/$file" >/dev/null 2>&1; then
@@ -125,6 +157,7 @@ jobs:
             printf 'version=%s\nfile=%s\nsha256=%s\n' "$version" "$file" "$sum" >latest-from-bucket
             s3 cp latest-from-bucket "$bucket/latest/linux-x86_64" \
               --cache-control "public, max-age=300" --content-type "text/plain; charset=utf-8"
+            echo "sha256=$sum" >>"$GITHUB_OUTPUT"
             echo "releases/$version was already uploaded; latest/linux-x86_64 now names it"
             exit 0
           fi
@@ -133,3 +166,44 @@ jobs:
           # Last, so latest/ never names a file that is not there yet.
           s3 cp dist/latest/linux-x86_64 "$bucket/latest/linux-x86_64" \
             --cache-control "public, max-age=300" --content-type "text/plain; charset=utf-8"
+          echo "sha256=$(sed -n 's/^sha256=//p' dist/latest/linux-x86_64)" >>"$GITHUB_OUTPUT"
+
+  # The record on GitHub: what changed since the last release, how to install, and the checksum.
+  # The files themselves live in the bucket, not here.
+  notes:
+    name: GitHub release
+    needs: [plan, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # creates the release
+    steps:
+      - name: Write the release, unless it exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          SHA256: ${{ needs.linux.outputs.sha256 }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "The release $TAG exists already."
+            exit 0
+          fi
+          {
+            printf 'Install or update on Linux:\n\n```sh\ncurl -fsSL https://zerohead.app/install.sh | sh\n```\n\n'
+            printf 'The archive: https://zerohead.app/download/releases/%s/zerohead-%s-linux-x86_64.tar.gz\n\n' "$VERSION" "$VERSION"
+            printf 'Its SHA-256: `%s`\n' "$SHA256"
+          } >notes.md
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "zerohead $VERSION" --notes-file notes.md --generate-notes
+
+  # The website describes the release, so it is deployed from the same commit. It does nothing,
+  # with a notice, until the owner has added the two Cloudflare secrets (deploy-site.yml).
+  site:
+    name: Website
+    needs: [plan, linux]
+    uses: ./.github/workflows/deploy-site.yml
+    with:
+      optional: true
+    secrets:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

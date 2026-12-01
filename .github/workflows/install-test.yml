@@ -8,7 +8,8 @@ name: Install test
 # install, the update to a second release (with wget and shasum) and the uninstall, and the
 # "start it yourself" path. The release workflow runs the same test against the release build.
 # It also runs the release check (scripts/serves-web-app.sh) on the debug build, which has no web
-# app inside: the check must refuse it.
+# app inside: the check must refuse it. And it tests the script that decides whether the release
+# workflow has a version to publish (scripts/test-release-plan.sh).
 on:
   pull_request:
     paths:
@@ -16,11 +17,15 @@ on:
       - "scripts/test-install.sh"
       - "scripts/release-linux.sh"
       - "scripts/serves-web-app.sh"
+      - "scripts/release-plan.sh"
+      - "scripts/test-release-plan.sh"
+      - "site/scripts/live.sh"
       - "crates/cli/**"
       - "crates/runner/src/platform/**"
       - "crates/server/build.rs"
       - ".github/workflows/install-test.yml"
       - ".github/workflows/release.yml"
+      - ".github/workflows/deploy-site.yml"
 
 concurrency:
   group: install-test-${{ github.ref }}
@@ -46,6 +51,14 @@ jobs:
           toolchain: 1.98.1
 
       - uses: Swatinem/rust-cache@v2
+
+      # The release workflow asks this script whether there is a version to publish. It runs
+      # against a throwaway repository; no tag is made here.
+      - name: The release plan
+        run: scripts/test-release-plan.sh
+
+      - name: The deploy check parses
+        run: bash -n site/scripts/live.sh
 
       - name: Build zerohead
         run: cargo build -p zerohead

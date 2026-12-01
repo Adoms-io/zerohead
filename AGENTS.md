@@ -97,9 +97,10 @@ yet verified live (`plan/06-build-log.md`).
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
 | `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux; the `embedded-web` feature (clippy and a router test, with `crates/server/tests/web-fixture`) on Linux; the web app's checks and both of its builds; the design package's check; the Connect service's checks. Changes that only touch Markdown files or `site/` don't run it, except `DESIGN.md` |
 | `.github/workflows/site.yml` | CI for the website: install, typecheck, static build (which also writes the Content-Security-Policy), link check, the tests of the download Worker and of the policy script, and `sh -n` of `install.sh`. Runs for changes under `site/` (Markdown included), `design/` and the file itself |
-| `.github/workflows/release.yml` | On a `v<version>` tag only (never a pull request): builds the Linux release, runs the install test, uploads to the R2 bucket; a re-run never replaces a published file. Actions pinned to commits. Needs the secrets `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (top of the file) |
-| `.github/workflows/install-test.yml` | On pull requests that touch the installer, the service code, the release scripts or these workflows: a debug build, the release check refusing that build (it has no web app inside), and `scripts/test-install.sh --program` (a few minutes) |
-| `scripts/` | Developer scripts. `cross-lint.sh` lints the workspace for macOS and Windows from Linux; `release-linux.sh` builds the Linux release into a folder; `serves-web-app.sh` checks that a program serves the web app built into it, and the release script runs it before packing; `test-install.sh` runs `install.sh` against the release |
+| `.github/workflows/release.yml` | Publishes a release when a change of `version` in `Cargo.toml` reaches `main`: it tags that commit `v<version>` itself (`scripts/release-plan.sh`; a version tag pushed by hand does the same; never a pull request), builds the Linux release, runs the install test, uploads to the R2 bucket, writes the GitHub release with its notes, and calls `deploy-site.yml`. A re-run never replaces a published file. Actions pinned to commits. Needs the secrets `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (top of the file) |
+| `.github/workflows/deploy-site.yml` | Builds the website from its commit, deploys it, and checks that the live site serves that build (`site/scripts/live.sh`). Called by the release workflow, and run by its "Run workflow" button from `main` for a change to the site alone. It does nothing until the owner adds the secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`; the repository variable `SITE_REPO_URL` is the source's address once it is public. Actions pinned to commits |
+| `.github/workflows/install-test.yml` | On pull requests that touch the installer, the service code, the release scripts or these workflows: the test of the release plan (`scripts/test-release-plan.sh`), a debug build, the release check refusing that build (it has no web app inside), and `scripts/test-install.sh --program` (a few minutes) |
+| `scripts/` | Developer scripts. `cross-lint.sh` lints the workspace for macOS and Windows from Linux; `release-linux.sh` builds the Linux release into a folder; `serves-web-app.sh` checks that a program serves the web app built into it, and the release script runs it before packing; `test-install.sh` runs `install.sh` against the release; `release-plan.sh` tells the release workflow whether the version in `Cargo.toml` is new, and tags it (`test-release-plan.sh` tests it against a throwaway repository) |
 
 ## Stack
 
@@ -202,6 +203,7 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Website: preview | `pnpm --dir site preview` after `generate` (wrangler dev, local only; serves the headers too) |
 | Website: browser checks | `pnpm --dir site check [screenshot folder]` after `generate` (Playwright's Chromium, against the build served by `wrangler dev --local` with its headers): no request to another address, no console error, no Content-Security-Policy violation, the header on every page, tokens only, keyboard, search, 404, 360 px. Not part of CI |
 | Linux release (uploads nothing) | `scripts/release-linux.sh <folder>`: the web app, then `cargo build --release -p zerohead --features embedded-web --target x86_64-unknown-linux-musl`, checked (static, runs, serves the web app: `scripts/serves-web-app.sh <program>`), and packed as in the bucket. Needs `rustup target add x86_64-unknown-linux-musl` and `musl-gcc` (`musl-tools`) or `CC_x86_64_unknown_linux_musl` |
+| Make a release | Only when the owner asks. In a pull request of its own: change `version` in `Cargo.toml`, run `cargo update --workspace` (it brings `Cargo.lock` in step; CI fails without it), commit both. Merging it publishes: the release workflow tags, builds, uploads, writes the GitHub release and deploys the website |
 | Install test | `scripts/test-install.sh <folder>`, or `--program target/debug/zerohead` (packs that program itself): `install.sh` end to end in a temporary home, a free port and a test unit in runtime mode; cleans up and checks it did. About a minute. Never point it at your own install |
 | Website: unit tests | `pnpm --dir site test` (no browser; `check` runs it too): the download Worker and the Content-Security-Policy script |
 | Web browser test | `pnpm --dir web e2e` (Playwright). Not part of CI. Build first: `pnpm --dir web build` and `cargo build -p zerohead -p zerohead-fake-agent` (the specs only build the binaries when they are missing, so a stale server would be used). `connectors.spec.ts` starts the stand-in MCP server (builds the `standin` example); `home.spec.ts` walks Home through its four states with the fake agent and saves the screenshots; `tasks.spec.ts` seeds a company through the protocol (`rpc` in `e2e/helpers.ts`: four agents, each the fake agent in a different scenario set by the agent's own `env`) and walks Tasks and one task (running, waiting on an approval, finished, failed) in both themes. Open screens with `openSection` (`e2e/helpers.ts`): Home, Tasks, Team and Memory are links, the rest are under More |
@@ -211,15 +213,17 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 - Connect tests in Rust use `zerohead_link::testing` (feature `test-support`): a stand-in service on
   loopback that issues real access passes. Nothing contacts a real service.
 - **Deploying:** the Connect service is never deployed from an agent session. The **website** (`site/`
-  only) may be deployed by an agent when the owner asks for that deploy; a later deploy needs a new ask,
-  unless the owner has said to keep the site in step with `main`. The agent uses the access the owner has
+  only) is deployed by the release workflow with each release, and by the `Deploy website` workflow's button
+  from `main`, once the owner has added its two Cloudflare secrets (`.github/workflows/deploy-site.yml`); adding
+  them is the owner's word that the site is deployed from there. An agent may also deploy it from its session
+  when the owner asks for that deploy; a later deploy needs a new ask. The agent uses the access the owner has
   set up and never runs `wrangler login`. Deploy with `NUXT_PUBLIC_REPO_URL` set only when that repository
   is public. `site/wrangler.jsonc` may name the site's own domain once the owner has named it; it never
   holds an account id or a secret. The agent changes nothing else in the owner's Cloudflare account.
-- **Releases:** only `.github/workflows/release.yml` uploads to the R2 bucket `zerohead-downloads`, on a version tag
-  the owner (or the lead, when asked) pushes. An agent never writes to the bucket (`wrangler r2 object put` only with
-  `--local`). The site's installer switch (`site/content/installer.yml`) is turned on only after the first release is
-  in the bucket, and then the site is deployed as above.
+- **Releases:** only `.github/workflows/release.yml` uploads to the R2 bucket `zerohead-downloads`. **A change of
+  `version` in `Cargo.toml` that reaches `main` publishes a release**, so change it only in a release pull request
+  the owner asked for, and never as part of other work. An agent never writes to the bucket (`wrangler r2 object
+  put` only with `--local`) and never pushes a version tag unless the owner asks.
 - Agents never create, change, start or stop the owner's own `zerohead` service, never write to the real
   `~/.local/bin` or `~/.config/systemd`, and never use port 4747 in tests: `scripts/test-install.sh` shows how.
 - Colours in `site/` come only from the tokens, as in `web/`; `pnpm --dir site check` fails on any other
