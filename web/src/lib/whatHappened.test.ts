@@ -216,7 +216,7 @@ describe("tools, in words", () => {
 
   it("shows no value that looks like a secret in a command", () => {
     const line = (command: string) => said([call("Bash", command)])[0]!;
-    expect(line("export STRIPE_KEY=sk_live_abc123")).toBe("Ran export STRIPE_KEY=…");
+    expect(line("export STRIPE_KEY=made-up-abc123")).toBe("Ran export STRIPE_KEY=…");
     expect(line("API_TOKEN=abc123 ./deploy.sh")).toBe("Ran API_TOKEN=… ./deploy.sh.");
     expect(line("curl --token abc123 https://x.test")).toBe("Ran curl --token … https://x.test.");
     expect(line("curl --password=abc123 https://x.test")).toBe("Ran curl --password=… https://x.test.");
@@ -224,8 +224,8 @@ describe("tools, in words", () => {
     expect(line("mysql -u root -p hunter2")).toBe("Ran mysql -u root -p …");
     expect(line('curl -H "Authorization: Bearer abc123" x')).not.toContain("abc123");
     expect(line("echo Bearer abc123 ok")).not.toContain("abc123");
-    for (const command of ["export STRIPE_KEY=sk_live_abc123", "curl --token abc123 https://x.test"]) {
-      expect(line(command)).not.toMatch(/sk_live|abc123/);
+    for (const command of ["export STRIPE_KEY=made-up-abc123", "curl --token abc123 https://x.test"]) {
+      expect(line(command)).not.toMatch(/made-up|abc123/);
     }
   });
 
