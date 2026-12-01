@@ -231,7 +231,7 @@ this site, and `pnpm --dir site check` cannot see it because it tests the local 
 is true of the build and not of the live site, and the Content-Security-Policy allows that one script
 (see "The Content-Security-Policy").
 
-- The Connect service is never deployed from an agent session.
+- The Connect service deploys from its own workflow (`.github/workflows/deploy-connect.yml`).
 - The website deploys by itself when `site/` or `design/` changes on `main`, and by the `Deploy
   website` button. An agent may also deploy it (`site/` only) from its session when the
   owner asks for that deploy; a later deploy needs a new ask.

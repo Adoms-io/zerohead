@@ -142,7 +142,7 @@ Written on 2026-11-30, after pull requests #12 to #19 were merged into `main` an
 
 17. The Cursor agent has never run against a real Cursor (question 18). One run of the `real_cursor` test settles four assumptions. It spends the subscription, so only when the owner asks.
 18. macOS and Windows: the background service, the installers and code signing (the owner deferred signing and said Linux first).
-19. Connect is not deployed, its address is not chosen, and it needs a security review before anyone relies on it (questions 6 and 7).
+19. Connect is deployed at `https://connect.zerohead.app` since 2026-12-01, at the owner's word ("Give me the whole setup basically, to get this production ready"), and the owner's computer is linked. Sign-up is open to anyone (the owner's decision). It redeploys from `.github/workflows/deploy-connect.yml`. Still open: a security review of its encryption by a person (question 6), and a real phone.
 20. The Slack and Google Workspace connectors wait for OAuth sign-in.
 
 ## Not verified live
@@ -188,7 +188,7 @@ None of these block the build; each has a default in place.
 4. **Licences of build tools.** Three dependencies are not MIT, Apache or BSD: `lightningcss` (MPL-2.0) and `caniuse-lite` (CC-BY-4.0), both pulled in by Tailwind and Vite at build time, and `unicode-ident` (Unicode-3.0) in Rust. None of their code is copied into this repository. Acceptable?
 5. **CI cost.** Every push to a pull request runs the tests on three systems, and GitHub bills Windows and macOS minutes at a multiple on private repositories. Keep all three on every push, or run Windows and macOS only before merging?
 6. **Connect needs a security review** before anyone relies on it. Who does it?
-7. Still open from `plan/03`: paid tiers and domain names. The hosted app is tied to its address once it is installed on a phone (decision 53), so the address has to be chosen before the first user.
+7. Still open from `plan/03`: paid tiers and domain names. The hosted app is tied to its address once it is installed on a phone (decision 53), so the address has to be chosen before the first user. Chosen on 2026-12-01: `https://connect.zerohead.app`.
 8. **Pi sign-in** (decision 31). Is signing Pi agents in with API keys only acceptable, or do you need zerohead to use a `pi auth login` sign-in?
 9. **Connectors scope** (decision 32). Is a gateway with presets the right first version, or do you want Slack as a way to talk to agents, OAuth sign-in, or local (`stdio`) servers sooner (decision 51)?
 10. **Budgets that only warn** (decision 38). With "stop at the limit" off, a budget never holds a run. Is that what you want, or should it still hold a run that would overshoot by a wide margin?
