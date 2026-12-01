@@ -6,12 +6,12 @@
   "scripts": {
     "dev": "nuxt dev",
     "build": "nuxt build",
-    "generate": "nuxt generate",
+    "generate": "nuxt generate && node scripts/csp.mjs",
     "preview": "wrangler dev --local --port 8788",
     "typecheck": "nuxt typecheck",
     "links": "node scripts/links.mjs",
-    "check": "node --test scripts/download.test.mjs && node scripts/check.mjs",
-    "test": "node --test scripts/download.test.mjs",
+    "check": "node --test scripts/*.test.mjs && node scripts/check.mjs",
+    "test": "node --test scripts/*.test.mjs",
     "assets": "node scripts/assets.mjs",
     "postinstall": "nuxt prepare"
   },

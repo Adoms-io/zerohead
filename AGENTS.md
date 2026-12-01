@@ -49,10 +49,11 @@ The redesign in `plan/07` is under way: step 1, the shared `design/` package (to
 web app switched to it in both themes, and the theme choice in Settings; step 2, the app shell (sidebar with the
 agents and the running line, More, the phone's strip and bottom bar), the agents' state with its page tint, and
 the new Home (the default screen); and step 6, the website with its docs (`site/`, Nuxt), built as static files
-and deployed at `https://zerohead.app` with the words for a private source (2026-11-30). zerohead installs on Linux
-(2026-11-30, built, not published): a static release build with the web app inside, `zerohead service install` (a
-`systemd --user` unit), `site/public/install.sh`, the release workflow and the site's `/download/*` Worker; the site
-offers the command only once `site/content/installer.yml` says `ready: true`, after the first release is uploaded.
+and deployed at `https://zerohead.app` with the words for a private source (2026-11-30). zerohead installs on Linux:
+version 0.1.0 was published on 2026-12-01 by the release workflow, a static release build with the web app inside, in
+the R2 bucket behind the site's `/download/*` Worker. The site offers the install command (`site/public/install.sh`;
+`site/content/installer.yml` says `ready: true`), which installs the program and makes it a `systemd --user` unit
+(`zerohead service install`). The command has not yet been run on a clean machine.
 Users install; build steps are for contributors (the site's Contributing group). Step 3 is in (2026-12-01): the Tasks
 list and one task's page, redrawn, with "What happened" said in plain sentences from each run's events
 (`web/src/lib/whatHappened.ts`), the cost of each task from one call (`costs.by_task`, API level 3), and the parsers'
@@ -81,7 +82,7 @@ yet verified live (`plan/06-build-log.md`).
 | `connect/` | The hosted Connect service (TypeScript, Cloudflare Workers): accounts, relay, access passes, push relay. `connect/PROTOCOL.md` is the wire contract; `connect/README.md` |
 | `connect/device/` | The device library a browser uses to reach a computer through the relay. `connect/device/README.md` |
 | `design/` | `@zerohead/design`: `DESIGN.md` as CSS, no build step. `tokens.css` (colours of both themes and the four agents' states, fonts, corners, spacing; also the names the app used before), `fonts.css` with `fonts/` (Newsreader, Figtree, IBM Plex Mono as `woff2`, licences in `fonts/LICENSES/`), `tailwind.css` (an `@theme inline` map), `scripts/check.mjs` (values against `DESIGN.md`, what the app's old names point at, and contrast on every surface of every state, plain and under the current-item fill). `web/` links it (`link:../design`) |
-| `site/` | The public website and its docs: Nuxt 4 with Nuxt UI and Nuxt Content, generated as static files (`site/.output/public`), plus `site/worker/download.js`, the only Worker code, which serves `/download/*` from the R2 bucket `zerohead-downloads`. `site/public/install.sh` is the Linux install command (served only with the installer switch on); `site/content/installer.yml` is that switch, `site/content/install/` its two sets of words. `site/content/home.yml` holds the home page's shared words and `site/content/source/` the words that depend on whether the source is public (`private.yml` or `public.yml`, only one loaded per build), `site/content/docs/` the docs (each folder a group, titled in `.navigation.yml`). Links `design/` (`link:../design`). `site/wrangler.jsonc` is its Cloudflare Workers static-assets deployment. `site/README.md` |
+| `site/` | The public website and its docs: Nuxt 4 with Nuxt UI and Nuxt Content, generated as static files (`site/.output/public`), plus `site/worker/download.js`, the only Worker code, which serves `/download/*` from the R2 bucket `zerohead-downloads`. `site/public/install.sh` is the Linux install command (served only with the installer switch on); `site/content/installer.yml` is that switch, `site/content/install/` its two sets of words. `site/content/home.yml` holds the home page's shared words and `site/content/source/` the words that depend on whether the source is public (`private.yml` or `public.yml`, only one loaded per build), `site/content/docs/` the docs (each folder a group, titled in `.navigation.yml`). Links `design/` (`link:../design`). `site/wrangler.jsonc` is its Cloudflare Workers static-assets deployment. `site/scripts/csp.mjs` writes the Content-Security-Policy (`_headers`) after each build. `site/README.md` |
 | `web/` | The React app. `web/src/api/generated/` is generated from `crates/core` and is never edited by hand. `web/public/push-sw.js` is the Web Push and notification-tap code, imported by the generated service worker (`importScripts` in `web/vite.config.ts`) |
 | `web/src/components/AppShell.tsx`, `web/src/pages/HomePage.tsx` | The shell (sidebar, running line, agent faces, More menu, setup steps, phone strip and bottom bar) and Home. Their CSS is `web/src/styles/shell.css`, plain classes after `plan/07-mockups/app.html`, tokens only |
 | `web/src/lib/whatHappened.ts` | Events into sentences (`plan/07` §3): `describeRun` (one run's log), `whatHappened` (a task's whole history: the request, comments, each run, approvals, the live step) and `latestStep` (Home's one line; it moved here from `RunLogView.tsx`). Pure; the tool table and the words are there, the evidence per adapter in `plan/07`. Its tests read `web/src/lib/fixtures/events/*.json`, which a Rust test in each parser keeps equal to what the parser says of its fixtures (`ZEROHEAD_UPDATE_FIXTURES=1 cargo test -p zerohead-runner` rewrites them) |
@@ -94,10 +95,10 @@ yet verified live (`plan/06-build-log.md`).
 | `crates/runner/tests/fixtures/` | Captured CLI output the stream parsers are tested against |
 | `.cargo/config.toml` | Where and how the TypeScript types are generated |
 | `.github/workflows/ci.yml` | CI: clippy and tests on Windows, macOS and Linux; format and generated-types checks on Linux; the `embedded-web` feature (clippy and a router test, with `crates/server/tests/web-fixture`) on Linux; the web app's checks and both of its builds; the design package's check; the Connect service's checks. Changes that only touch Markdown files or `site/` don't run it, except `DESIGN.md` |
-| `.github/workflows/site.yml` | CI for the website: install, typecheck, static build, link check, the download Worker's test and `sh -n` of `install.sh`. Runs for changes under `site/` (Markdown included), `design/` and the file itself |
+| `.github/workflows/site.yml` | CI for the website: install, typecheck, static build (which also writes the Content-Security-Policy), link check, the tests of the download Worker and of the policy script, and `sh -n` of `install.sh`. Runs for changes under `site/` (Markdown included), `design/` and the file itself |
 | `.github/workflows/release.yml` | On a `v<version>` tag only (never a pull request): builds the Linux release, runs the install test, uploads to the R2 bucket; a re-run never replaces a published file. Actions pinned to commits. Needs the secrets `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` (top of the file) |
-| `.github/workflows/install-test.yml` | On pull requests that touch the installer, the service code, the release scripts or these workflows: a debug build and `scripts/test-install.sh --program` (a few minutes) |
-| `scripts/` | Developer scripts. `cross-lint.sh` lints the workspace for macOS and Windows from Linux; `release-linux.sh` builds the Linux release into a folder; `test-install.sh` runs `install.sh` against it |
+| `.github/workflows/install-test.yml` | On pull requests that touch the installer, the service code, the release scripts or these workflows: a debug build, the release check refusing that build (it has no web app inside), and `scripts/test-install.sh --program` (a few minutes) |
+| `scripts/` | Developer scripts. `cross-lint.sh` lints the workspace for macOS and Windows from Linux; `release-linux.sh` builds the Linux release into a folder; `serves-web-app.sh` checks that a program serves the web app built into it, and the release script runs it before packing; `test-install.sh` runs `install.sh` against the release |
 
 ## Stack
 
@@ -130,8 +131,17 @@ website with its docs (`site/`).
 - **Website:** Nuxt 4 + Nuxt UI + Nuxt Content in `site/`, generated as static files and hosted on
   Cloudflare Workers static assets. Colours, fonts and corners only from `design/`, bridged to Nuxt UI's
   `--ui-*` variables in `site/app/assets/css/main.css`; dark by default, light when the system asks (no
-  switch). Icons from the installed Lucide set (`@iconify-json/lucide`), never the Iconify service. The page
-  loads nothing from another address. The editor is Nuxt Studio, loaded only by `pnpm --dir site dev` (or a
+  switch). Icons from the installed Lucide set (`@iconify-json/lucide`), never the Iconify service. The built
+  page loads nothing from another address, and `pnpm --dir site check` proves it. Every page, the 404 page
+  included, is served with a Content-Security-Policy (`default-src 'self'`, no `'unsafe-inline'`, no
+  `'unsafe-eval'`, no wildcard): `pnpm --dir site generate` runs `site/scripts/csp.mjs` after `nuxt generate`,
+  which hashes every inline script and style element of the generated pages and writes the header into
+  `.output/public/_headers` (a page with an inline event handler, `javascript:` address or style attribute
+  fails the build). The one script from another address on the live site is Cloudflare's analytics beacon
+  (`static.cloudflareinsights.com/beacon.min.js`), which the owner's zone setting adds and the owner decided
+  on 2026-12-01 to keep; the policy allows that script and `connect-src 'self'` for its reports, and nothing
+  else (`site/README.md`, "The Content-Security-Policy"). `nuxt dev` and `STUDIO=1` builds are not served
+  with the header. The editor is Nuxt Studio, loaded only by `pnpm --dir site dev` (or a
   build with `STUDIO=1`); online editing is not set up (`site/README.md`). Two build-time settings:
   `NUXT_PUBLIC_SITE_URL` (default `https://zerohead.app`) and `NUXT_PUBLIC_REPO_URL` (empty, the default: the
   "not public yet" words of `site/content/source/private.yml`, a notice on every docs page, no GitHub links and
@@ -187,12 +197,12 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Design check | `pnpm --dir design check` (no install needed): every colour, corner and spacing value of `DESIGN.md` against `design/tokens.css`, the old names' targets, and contrast in both themes and all four agents' states; it prints the lowest ratios (`DESIGN.md`'s "Measured contrast"). Change both files together |
 | Web build | `pnpm --dir web build` (outputs `web/dist`); `pnpm --dir web build:hosted` builds the hosted app (outputs `web/dist-hosted`, which the Connect worker serves) |
 | Website: develop | `pnpm --dir site install --frozen-lockfile`, then `pnpm --dir site dev` (http://localhost:3000; Nuxt Studio's **Edit this page** writes to `site/content/`) |
-| Website: check | `pnpm --dir site typecheck`, then `pnpm --dir site generate && pnpm --dir site links` (every internal link of the build) |
-| Website: preview | `pnpm --dir site preview` after `generate` (wrangler dev, local only) |
-| Website: browser checks | `pnpm --dir site check [screenshot folder]` after `generate` (Playwright's Chromium): no request to another address, no console error, tokens only, keyboard, search, 404, 360 px. Not part of CI |
-| Linux release (uploads nothing) | `scripts/release-linux.sh <folder>`: the web app, then `cargo build --release -p zerohead --features embedded-web --target x86_64-unknown-linux-musl`, packed as in the bucket. Needs `rustup target add x86_64-unknown-linux-musl` and `musl-gcc` (`musl-tools`) or `CC_x86_64_unknown_linux_musl` |
+| Website: check | `pnpm --dir site typecheck`, then `pnpm --dir site generate` (also writes `_headers`, the Content-Security-Policy) `&& pnpm --dir site links` (every internal link of the build) |
+| Website: preview | `pnpm --dir site preview` after `generate` (wrangler dev, local only; serves the headers too) |
+| Website: browser checks | `pnpm --dir site check [screenshot folder]` after `generate` (Playwright's Chromium, against the build served by `wrangler dev --local` with its headers): no request to another address, no console error, no Content-Security-Policy violation, the header on every page, tokens only, keyboard, search, 404, 360 px. Not part of CI |
+| Linux release (uploads nothing) | `scripts/release-linux.sh <folder>`: the web app, then `cargo build --release -p zerohead --features embedded-web --target x86_64-unknown-linux-musl`, checked (static, runs, serves the web app: `scripts/serves-web-app.sh <program>`), and packed as in the bucket. Needs `rustup target add x86_64-unknown-linux-musl` and `musl-gcc` (`musl-tools`) or `CC_x86_64_unknown_linux_musl` |
 | Install test | `scripts/test-install.sh <folder>`, or `--program target/debug/zerohead` (packs that program itself): `install.sh` end to end in a temporary home, a free port and a test unit in runtime mode; cleans up and checks it did. About a minute. Never point it at your own install |
-| Website: download Worker test | `pnpm --dir site test` (no browser; `check` runs it too) |
+| Website: unit tests | `pnpm --dir site test` (no browser; `check` runs it too): the download Worker and the Content-Security-Policy script |
 | Web browser test | `pnpm --dir web e2e` (Playwright). Not part of CI. Build first: `pnpm --dir web build` and `cargo build -p zerohead -p zerohead-fake-agent` (the specs only build the binaries when they are missing, so a stale server would be used). `connectors.spec.ts` starts the stand-in MCP server (builds the `standin` example); `home.spec.ts` walks Home through its four states with the fake agent and saves the screenshots; `tasks.spec.ts` seeds a company through the protocol (`rpc` in `e2e/helpers.ts`: four agents, each the fake agent in a different scenario set by the agent's own `env`) and walks Tasks and one task (running, waiting on an approval, finished, failed) in both themes. Open screens with `openSection` (`e2e/helpers.ts`): Home, Tasks, Team and Memory are links, the rest are under More |
 | Real-agent smoke | `ZEROHEAD_REAL_AGENTS=1 cargo test -p zerohead-server --test real_agents -- --ignored --nocapture real_claude` (and `real_codex`, `real_cursor`; the last adds the `zerohead` entry to the real `~/.cursor/mcp.json`). Ignored unless that variable is set. Each run spends the subscription. Never run these in CI, and never run them unless the owner asks |
 
