@@ -1,11 +1,11 @@
 # Publishes a release of zerohead.
 #
 # A release is made by merging a change of `version` in Cargo.toml into main. This workflow then
-# tags that commit `v<version>`, builds the Linux release, runs the release check and the install
-# test against it, uploads it to the download bucket `zerohead-downloads` (which the website serves
-# at https://zerohead.app/download/<path>, site/worker/download.js), writes the GitHub release with
-# its notes, and deploys the website from the same commit (deploy-site.yml; only when its two
-# Cloudflare secrets are set). Pushing the tag `v<version>` by hand still does the same.
+# tags that commit `v<version>`, builds the Linux release (which checks that the program runs and
+# serves its web app), uploads it to the download bucket `zerohead-downloads` (which the website
+# serves at https://zerohead.app/download/<path>, site/worker/download.js), and writes the GitHub
+# release with its notes. Pushing the tag `v<version>` by hand still does the same. The website is
+# not deployed here: deploy-site.yml deploys it whenever site/ or design/ changes on main.
 #
 #   releases/<version>/zerohead-<version>-linux-x86_64.tar.gz(.sha256)   never replaced
 #   latest/linux-x86_64                                                  uploaded last
@@ -33,7 +33,7 @@
 # published under it.
 #
 # The job that holds the bucket's keys runs no build and no dependency code: the release is built
-# and tested in one job, handed over as an artifact, and uploaded by another that runs only
+# in one job, handed over as an artifact, and uploaded by another that runs only
 # scripts/release-upload.sh. The actions are pinned to commits (their tag in a comment).
 name: Release
 
@@ -104,12 +104,11 @@ jobs:
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
 
-      # Also checks that the program is static, runs, and serves the web app inside it.
+      # Also checks, in a few seconds, that the program is static, runs, and serves the web app
+      # inside it: a broken program is never uploaded. The install test is not run here (the
+      # "Tests" workflow has it).
       - name: Build the release
         run: scripts/release-linux.sh dist
-
-      - name: Install test
-        run: scripts/test-install.sh dist
 
       - name: The built version is the planned one
         env:
@@ -180,15 +179,3 @@ jobs:
           } >notes.md
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "zerohead $VERSION" --notes-file notes.md --generate-notes
-
-  # The website describes the release, so it is deployed from the same commit. It does nothing,
-  # with a notice, until the owner has added the two Cloudflare secrets (deploy-site.yml).
-  site:
-    name: Website
-    needs: [plan, publish]
-    uses: ./.github/workflows/deploy-site.yml
-    with:
-      optional: true
-    secrets:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
