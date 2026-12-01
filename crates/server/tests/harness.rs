@@ -413,6 +413,7 @@ mod unix {
         InstallPlan {
             shown: command.to_owned(),
             argv: ["sh", "-c", command].map(str::to_owned).to_vec(),
+            env: Vec::new(),
         }
     }
 
@@ -461,7 +462,10 @@ mod unix {
         assert!(!done.exists());
 
         let started = client
-            .ok("harness.install", json!({"harness": "codex"}))
+            .ok(
+                "harness.install",
+                json!({"harness": "codex", "confirm": good}),
+            )
             .await;
         assert!(started["harness"]["install"]["run"].is_object());
         let run = wait_install(&mut client, "codex").await;
@@ -476,7 +480,12 @@ mod unix {
         let list = client.ok("harness.list", json!({})).await;
         assert_ne!(row(&list, "codex")["state"], "connected");
 
-        let started = client.ok("harness.install", json!({"harness": "pi"})).await;
+        let started = client
+            .ok(
+                "harness.install",
+                json!({"harness": "pi", "confirm": "echo no space left >&2; exit 7"}),
+            )
+            .await;
         assert!(started["harness"]["install"]["run"].is_object());
         let run = wait_install(&mut client, "pi").await;
         assert_eq!(run["state"], "failed");

@@ -90,8 +90,8 @@ for (const size of SIZES) {
       await expect(page.getByRole("heading", { level: 1 })).toHaveText("One thing needs you.");
       await expect(page.getByRole("region", { name: "Running now" })).toHaveCount(0);
 
-      // The list: nothing is installed (the server's PATH has no agent tool), and the install
-      // command is shown before anything runs.
+      // The list: one quiet row per tool. Nothing is installed (the server's PATH has no agent
+      // tool), and nothing but the row shows until Details or Install is pressed.
       await main.getByRole("link", { name: "Open Agent tools" }).click();
       await expect(page.getByRole("heading", { level: 1, name: "Agent tools" })).toBeVisible();
       for (const name of ["claude_code", "codex", "cursor", "opencode", "pi"]) {
@@ -99,19 +99,27 @@ for (const size of SIZES) {
       }
       const claude = page.getByTestId("tool-claude_code");
       await expect(claude.getByTestId("tool-state")).toHaveText("Not installed");
+      await expect(claude.getByLabel("Claude Code install command", { exact: true })).toBeHidden();
+      await shoot(page, size, "agent-tools-list");
+
+      // Install shows the vendor's exact command first; it is not run.
+      await claude.getByRole("button", { name: "Install Claude Code" }).click();
       await expect(claude.getByLabel("Claude Code install command", { exact: true })).toContainText(
         "curl -fsSL https://claude.ai/install.sh | bash",
       );
       await expect(claude.getByText(/the vendor's own installer/)).toBeVisible();
-      await shoot(page, size, "agent-tools-list");
+      await expect(claude.getByRole("button", { name: "Run the installer" })).toBeVisible();
+      await shoot(page, size, "agent-tools-install");
+      await claude.getByRole("button", { name: "Cancel" }).click();
 
-      // Connect the program found by its path.
-      await claude.getByLabel(/Its full path/).fill(FAKE_AGENT_BIN);
+      // Connect the program found by its path (under Details, which the Install press opened).
+      await claude.getByLabel(/Give its full path/).fill(FAKE_AGENT_BIN);
       await claude.getByRole("button", { name: "Connect", exact: true }).click();
-      await expect(claude.getByTestId("tool-state")).toHaveText("Connected");
-      await expect(claude.getByText("fake-agent 1.0.0 (stand-in)")).toBeVisible();
-      await expect(claude.getByText("Signed in")).toBeVisible();
+      await expect(claude.getByTestId("tool-state")).toHaveText(
+        "Connected · fake-agent 1.0.0 (stand-in) · signed in",
+      );
       await expect(claude.getByText(/adds nothing to Claude Code's own settings/)).toBeVisible();
+      await claude.getByText("Details", { exact: true }).click();
       await shoot(page, size, "agent-tools-connected");
 
       // The waiting task runs now, and finishes.
@@ -121,13 +129,15 @@ for (const size of SIZES) {
         "Ada worked on Ship the thing",
       );
 
-      // Disconnect asks first and says what stops.
+      // Disconnect asks first and says what stops. The program stays where it is, so the row says
+      // "Installed, not connected" and Connect is offered again.
       await page.goto(`${server.baseUrl}/settings/agent-tools`);
       const again = page.getByTestId("tool-claude_code");
-      await again.getByRole("button", { name: "Disconnect", exact: true }).click();
+      await again.getByRole("button", { name: "Disconnect Claude Code" }).click();
       await expect(again.getByText(/start no new run until you connect it again/)).toBeVisible();
       await again.getByRole("button", { name: "Disconnect Claude Code" }).click();
-      await expect(again.getByTestId("tool-state")).toHaveText("Not installed");
+      await expect(again.getByTestId("tool-state")).toHaveText("Installed, not connected");
+      await expect(again.getByRole("button", { name: "Connect Claude Code" })).toBeVisible();
       await openSection(page, size.isPhone, "Home");
       await expect(page.getByRole("heading", { level: 1 })).toHaveText("One thing needs you.");
 

@@ -599,7 +599,7 @@ async fn every_method_in_the_design_is_implemented() {
             }
         }
     }
-    assert_eq!(METHODS.len(), 76);
+    assert_eq!(METHODS.len(), 77);
     server.stop().await;
 }
 

@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
-import { ArrowLeft, Check, CircleDashed, Download, Plug, RefreshCw, Unplug } from "lucide-react";
 import {
   useCheckHarness,
   useConnectHarness,
@@ -12,83 +11,94 @@ import { useApi } from "../api/provider";
 import { hasHarnesses } from "../api/serverInfo";
 import type { HarnessInfo } from "../api/types";
 import { CopyCommand } from "../components/CopyCommand";
-import {
-  Button,
-  Card,
-  EmptyState,
-  ErrorState,
-  InlineAlert,
-  Input,
-  LoadingState,
-  OfflineState,
-  PageHeader,
-} from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
-import { signInAdvice, signInWords, stateWords } from "../lib/harness";
+import { signInAdvice, toolLine } from "../lib/harness";
 
 /**
  * The agent tools: Claude Code, Codex, Cursor, OpenCode and Pi, each installed and connected on
- * purpose. Only a connected tool runs agents. Connect checks that the program runs and records
- * it; where a tool has its own settings file, zerohead adds one visible entry there and
- * Disconnect removes exactly that.
+ * purpose. Only a connected tool runs agents. One quiet row per tool, with one main action; the
+ * rest (where it is, the install command, the path field, the install log) is under Details.
  */
 export function AgentToolsPage() {
   const { connection, reconnectNow } = useApi();
   const supported = hasHarnesses(connection.server);
   const query = useHarnesses();
-  const loading = supported && query.isLoading;
   const offline =
     supported && query.data === undefined && !query.isError && connection.state !== "connected";
 
+  let body;
+  if (!supported && connection.server) {
+    body = (
+      <p className="home-note">
+        This computer&apos;s zerohead is older than this app. Update zerohead on the computer to see and
+        connect your agent tools. Until then its agents run as they did.
+      </p>
+    );
+  } else if (query.isError) {
+    body = (
+      <p className="home-note" role="alert">
+        {formatErrorMessage(query.error, "Could not load the agent tools.")}{" "}
+        <button type="button" className="btn btn-plain" onClick={() => void query.refetch()}>
+          Try again
+        </button>
+      </p>
+    );
+  } else if (offline) {
+    body = (
+      <p className="home-note" role="status">
+        Not connected to zerohead, so the agent tools cannot be shown.{" "}
+        <button type="button" className="btn btn-plain" onClick={reconnectNow}>
+          Reconnect
+        </button>
+      </p>
+    );
+  } else if (query.data === undefined) {
+    body = (
+      <p className="home-note" role="status">
+        Looking for your agent tools…
+      </p>
+    );
+  } else {
+    body = (
+      <ul className="tool-list">
+        {query.data.map((info) => (
+          <ToolRow key={info.harness} info={info} />
+        ))}
+      </ul>
+    );
+  }
+
   return (
-    <div className="space-y-5" data-testid="agent-tools">
-      <PageHeader
-        title="Agent tools"
-        subtitle="Claude Code, Codex and the others run your agents. Only a tool you connect runs them."
-        actions={
-          <Link
-            to="/settings"
-            className="inline-flex min-h-11 items-center gap-1.5 text-sm text-[var(--text-secondary)] hover:text-[var(--text)] sm:min-h-9"
-          >
-            <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-            Settings
-          </Link>
-        }
-      />
-      {!supported && connection.server ? (
-        <EmptyState
-          title="This computer's zerohead is older than this app"
-          description="Update zerohead on the computer to see and connect your agent tools. Until then its agents run as they did."
-        />
-      ) : loading ? (
-        <LoadingState label="Looking for your agent tools…" />
-      ) : offline ? (
-        <OfflineState resource="agent tools" onReconnect={reconnectNow} />
-      ) : query.isError ? (
-        <ErrorState
-          message={formatErrorMessage(query.error, "Could not load the agent tools.")}
-          onRetry={() => void query.refetch()}
-        />
-      ) : (
-        <ul className="space-y-3">
-          {(query.data ?? []).map((info) => (
-            <li key={info.harness}>
-              <ToolCard info={info} />
-            </li>
-          ))}
-        </ul>
-      )}
+    <div className="home tools-page" data-testid="agent-tools">
+      <div className="home-body">
+        <div className="col">
+          <header>
+            <h1 className="say">Agent tools</h1>
+            <p className="sub">
+              Claude Code, Codex and the others run your agents. Only a tool you connect runs them.{" "}
+              <Link to="/settings" className="underline underline-offset-2">
+                Settings
+              </Link>
+            </p>
+          </header>
+          {body}
+        </div>
+      </div>
     </div>
   );
 }
 
-function ToolCard({ info }: { info: HarnessInfo }) {
+type Step = "install" | "disconnect" | null;
+
+function ToolRow({ info }: { info: HarnessInfo }) {
   const check = useCheckHarness();
   const connect = useConnectHarness();
   const disconnect = useDisconnectHarness();
   const install = useInstallHarness();
   const [error, setError] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState<"install" | "disconnect" | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [step, setStep] = useState<Step>(null);
+  const [open, setOpen] = useState(false);
   const [path, setPath] = useState("");
   const checked = useRef(false);
 
@@ -107,269 +117,273 @@ function ToolCard({ info }: { info: HarnessInfo }) {
   const run = info.install.run ?? null;
   const installing = run?.state === "running";
   const connected = info.state === "connected";
+  const lostAfterInstall = info.state === "not_installed" && run?.state === "succeeded";
+  // The details open themselves for what needs a look: an install, a failure, a lost program.
+  const showDetails = open || installing || run?.state === "failed" || lostAfterInstall || step !== null;
 
-  async function act(work: () => Promise<unknown>) {
+  async function act<T>(work: () => Promise<T>, then?: (answer: T) => void) {
     setError(null);
+    setNotice(null);
     try {
-      await work();
+      const answer = await work();
+      then?.(answer);
     } catch (err) {
       setError(formatErrorMessage(err, "That did not work."));
     }
+  }
+
+  const connectNow = () =>
+    act(() => connect.mutateAsync({ harness: info.harness }));
+  const runInstaller = () => {
+    setStep(null);
+    void act(() => install.mutateAsync({ harness: info.harness, confirm: info.install.command }));
+  };
+
+  // The one main action of the row.
+  let action: React.ReactNode = null;
+  if (installing) {
+    action = null;
+  } else if (connected) {
+    action =
+      step === "disconnect" ? null : (
+        <button
+          type="button"
+          className="btn btn-plain"
+          disabled={busy}
+          onClick={() => setStep("disconnect")}
+          aria-label={`Disconnect ${info.label}`}
+        >
+          Disconnect
+        </button>
+      );
+  } else if (present) {
+    action = (
+      <button
+        type="button"
+        className="btn btn-main"
+        disabled={busy}
+        onClick={() => void connectNow()}
+        aria-label={`Connect ${info.label}`}
+      >
+        {connect.isPending ? "Connecting…" : "Connect"}
+      </button>
+    );
+  } else if (info.install.supported && !lostAfterInstall) {
+    action = (
+      <button
+        type="button"
+        className="btn"
+        disabled={busy}
+        onClick={() => setStep("install")}
+        aria-label={`Install ${info.label}`}
+      >
+        {run?.state === "failed" ? "Try again" : "Install"}
+      </button>
+    );
   }
 
   const advice = signInAdvice(info);
   const problem = info.check?.problem ?? null;
 
   return (
-    <Card className="space-y-3 p-4" data-testid={`tool-${info.harness}`} aria-label={info.label}>
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
-          {connected && !info.missing ? (
-            <Check className="h-4 w-4 text-[var(--success)]" aria-hidden="true" />
-          ) : (
-            <CircleDashed className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
-          )}
-          {info.label}
-        </h2>
-        <span className="text-xs text-[var(--text-secondary)]" data-testid="tool-state">
-          {stateWords(info)}
+    <li className="tool-row" data-testid={`tool-${info.harness}`} aria-label={info.label}>
+      <div className="tool-line">
+        <span className="tool-main">
+          <span className="tool-name">{info.label}</span>
+          <span className="tool-state" data-testid="tool-state">
+            {toolLine(info)}
+          </span>
         </span>
+        <span className="tool-act">{action}</span>
       </div>
 
-      {present ? (
-        <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-3">
-          <div className="min-w-0">
-            <dt className="text-xs text-[var(--text-muted)]">Where it is</dt>
-            <dd className="mt-0.5 break-all font-mono text-xs text-[var(--text)]">{info.path}</dd>
-          </div>
-          <div className="min-w-0">
-            <dt className="text-xs text-[var(--text-muted)]">Version</dt>
-            <dd className="mt-0.5 break-words font-mono text-xs text-[var(--text)]">
-              {info.version ?? (check.isPending ? "Looking…" : "Not checked")}
-            </dd>
-          </div>
-          <div className="min-w-0">
-            <dt className="text-xs text-[var(--text-muted)]">Sign-in</dt>
-            <dd className="mt-0.5 text-xs text-[var(--text)]">
-              {info.check ? signInWords(info.check.sign_in) : "Not checked"}
-            </dd>
-          </div>
-        </dl>
+      {step === "disconnect" ? (
+        <div className="tool-ask">
+          <p>
+            Agents that use {info.label} will start no new run until you connect it again. A run that is
+            going finishes.
+          </p>
+          <span className="tool-asks">
+            <button type="button" className="btn btn-plain" onClick={() => setStep(null)}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => {
+                setStep(null);
+                void act(
+                  () => disconnect.mutateAsync({ harness: info.harness }),
+                  (answer) => setNotice(answer.notice ?? null),
+                );
+              }}
+              aria-label={`Disconnect ${info.label}`}
+            >
+              Disconnect {info.label}
+            </button>
+          </span>
+        </div>
       ) : null}
 
-      {problem ? <InlineAlert tone="warning">{problem}</InlineAlert> : null}
-      {advice ? <p className="text-xs text-[var(--text-secondary)]">{advice}</p> : null}
-      {info.check?.note && info.check.sign_in === "unknown" ? (
-        <p className="text-xs text-[var(--text-muted)]">{info.check.note}</p>
+      {notice ? (
+        <p className="tool-note" role="status">
+          {notice}
+        </p>
       ) : null}
-      {info.missing ? (
-        <InlineAlert tone="warning">
-          The program is no longer at {info.path}. Agents that use {info.label} cannot start a run.
-          Install it again, or disconnect it and connect it from its new place.
-        </InlineAlert>
-      ) : null}
-
-      {connected ? (
-        <p className="text-xs text-[var(--text-muted)]">
-          {info.settings_file ? (
-            <>
-              zerohead added one entry, <code className="font-mono">zerohead</code>, to{" "}
-              <code className="break-all font-mono">{info.settings_file}</code>. It holds no secret.
-              Disconnect removes it and nothing else.
-            </>
-          ) : (
-            <>
-              zerohead adds nothing to {info.label}&apos;s own settings. It gives {info.label} its
-              tools for each run.
-            </>
-          )}
+      {error ? (
+        <p className="tool-note" role="alert">
+          {error}
         </p>
       ) : null}
 
-      {!present && !installing && run?.state !== "failed" ? (
-        <div className="space-y-2.5 border-t border-[var(--border)] pt-3">
-          {info.install.supported ? (
-            <>
-              <p className="text-xs text-[var(--text-secondary)]">
-                {info.label} is not on this computer. zerohead can install it with{" "}
-                <a
-                  className="underline"
-                  href={info.install.vendor_url}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  the vendor&apos;s own installer
-                </a>
-                . This is the command it runs, for you only, without sudo:
-              </p>
-              <CopyCommand command={info.install.command} label={`${info.label} install command`} />
-              {confirm === "install" ? (
-                <div className="space-y-2">
-                  <p className="text-xs text-[var(--text)]">
-                    This runs the vendor&apos;s script on this computer. zerohead does not check it.
-                  </p>
-                  <div className="flex flex-wrap gap-2">
-                    <Button size="sm" variant="ghost" onClick={() => setConfirm(null)}>
-                      Cancel
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      disabled={busy}
-                      onClick={() => {
-                        setConfirm(null);
-                        void act(() => install.mutateAsync({ harness: info.harness }));
-                      }}
-                    >
-                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                      Run the installer
-                    </Button>
-                  </div>
-                </div>
-              ) : (
-                <Button size="sm" variant="secondary" disabled={busy} onClick={() => setConfirm("install")}>
-                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                  Install {info.label}
-                </Button>
-              )}
-            </>
-          ) : (
-            <p className="text-xs text-[var(--text-secondary)]">
-              zerohead cannot install {info.label} on this computer. Follow{" "}
-              <a
-                className="underline"
-                href={info.install.vendor_url}
-                target="_blank"
-                rel="noreferrer"
-              >
-                the vendor&apos;s steps
-              </a>
-              , then connect it here.
-            </p>
-          )}
-          <form
-            className="flex flex-col gap-2 sm:flex-row sm:items-end"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void act(() => connect.mutateAsync({ harness: info.harness, path: path.trim() }));
-            }}
-          >
-            <label className="min-w-0 flex-1 text-xs text-[var(--text-muted)]">
-              Installed somewhere zerohead did not look? Its full path:
-              <Input
-                className="mt-1 font-mono text-xs"
-                value={path}
-                onChange={(event) => setPath(event.target.value)}
-                placeholder={`/home/you/bin/${info.program}`}
-                spellCheck={false}
-                autoComplete="off"
-              />
-            </label>
-            <Button size="sm" variant="secondary" type="submit" disabled={busy || path.trim() === ""}>
-              <Plug className="h-3.5 w-3.5" aria-hidden="true" />
-              Connect
-            </Button>
-          </form>
-        </div>
-      ) : null}
-
-      {run ? (
-        <div className="space-y-2 border-t border-[var(--border)] pt-3" data-testid="install-run">
-          <p className="text-xs text-[var(--text-secondary)]" role="status">
-            {run.state === "running"
-              ? `Installing ${info.label}…`
-              : run.state === "succeeded"
-                ? `${info.label} was installed. Press Connect to use it.`
-                : `The install of ${info.label} failed.`}
-          </p>
-          {run.error ? <InlineAlert>{run.error}</InlineAlert> : null}
-          <pre
-            className="max-h-56 overflow-auto rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-2.5 font-mono text-xs whitespace-pre-wrap break-all text-[var(--text-secondary)]"
-            aria-label={`${info.label} installer output`}
-          >
-            {run.output.join("\n")}
-          </pre>
-          {run.state === "failed" ? (
-            <Button size="sm" variant="secondary" disabled={busy} onClick={() => setConfirm("install")}>
-              Try again
-            </Button>
+      <details
+        className="tool-details"
+        open={showDetails}
+        onToggle={(event) => setOpen((event.currentTarget as HTMLDetailsElement).open)}
+      >
+        <summary>Details</summary>
+        <div className="tool-body">
+          {present ? (
+            <dl className="tool-facts">
+              <div>
+                <dt>Where it is</dt>
+                <dd className="tool-path">{info.path}</dd>
+              </div>
+              <div>
+                <dt>Version</dt>
+                <dd>{info.version ?? (check.isPending ? "Looking…" : "Not checked")}</dd>
+              </div>
+              <div>
+                <dt>Sign-in</dt>
+                <dd>
+                  {info.check
+                    ? info.check.sign_in === "signed_in"
+                      ? "Signed in"
+                      : info.check.sign_in === "not_signed_in"
+                        ? "Not signed in"
+                        : "Not known"
+                    : "Not checked"}
+                </dd>
+              </div>
+            </dl>
           ) : null}
-          {run.state === "failed" && confirm === "install" ? (
-            <div className="flex flex-wrap gap-2">
-              <Button size="sm" variant="ghost" onClick={() => setConfirm(null)}>
-                Cancel
-              </Button>
-              <Button
-                size="sm"
-                variant="primary"
-                disabled={busy}
-                onClick={() => {
-                  setConfirm(null);
-                  void act(() => install.mutateAsync({ harness: info.harness }));
+          {problem ? <p className="tool-note">{problem}</p> : null}
+          {advice ? <p className="tool-note">{advice}</p> : null}
+          {info.check?.note && info.check.sign_in === "unknown" ? (
+            <p className="tool-note">{info.check.note}</p>
+          ) : null}
+          {info.missing ? (
+            <p className="tool-note">
+              The program is no longer at {info.path}. Agents that use {info.label} cannot start a run.
+              Install it again, or disconnect it and connect it from its new place.
+            </p>
+          ) : null}
+          {connected ? (
+            <p className="tool-note">
+              {info.settings_file ? (
+                <>
+                  zerohead added one entry, <code>zerohead</code>, to <code>{info.settings_file}</code>.
+                  It holds no secret. While {info.label} is connected, zerohead puts it back before each
+                  run. Disconnect removes it and nothing else.
+                </>
+              ) : (
+                <>
+                  zerohead adds nothing to {info.label}&apos;s own settings. It gives {info.label} its
+                  tools for each run.
+                </>
+              )}
+            </p>
+          ) : null}
+
+          {!present ? (
+            <>
+              {info.install.supported ? (
+                <>
+                  <p className="tool-note">
+                    zerohead can install {info.label} with{" "}
+                    <a href={info.install.vendor_url} target="_blank" rel="noreferrer">
+                      the vendor&apos;s own installer
+                    </a>
+                    . This is the command it runs, for you only, without sudo:
+                  </p>
+                  <CopyCommand command={info.install.command} label={`${info.label} install command`} />
+                  {step === "install" ? (
+                    <div className="tool-ask">
+                      <p>This runs the vendor&apos;s script on this computer. zerohead does not check it.</p>
+                      <span className="tool-asks">
+                        <button type="button" className="btn btn-plain" onClick={() => setStep(null)}>
+                          Cancel
+                        </button>
+                        <button type="button" className="btn btn-main" disabled={busy} onClick={runInstaller}>
+                          Run the installer
+                        </button>
+                      </span>
+                    </div>
+                  ) : null}
+                </>
+              ) : (
+                <p className="tool-note">
+                  zerohead cannot install {info.label} on this computer. Follow{" "}
+                  <a href={info.install.vendor_url} target="_blank" rel="noreferrer">
+                    the vendor&apos;s steps
+                  </a>
+                  , then connect it here.
+                </p>
+              )}
+              <form
+                className="tool-path-form"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void act(() => connect.mutateAsync({ harness: info.harness, path: path.trim() }));
                 }}
               >
-                Run the installer
-              </Button>
+                <label>
+                  Installed somewhere else? Give its full path.
+                  <input
+                    className="tool-field"
+                    value={path}
+                    onChange={(event) => setPath(event.target.value)}
+                    placeholder={`/home/you/bin/${info.program}`}
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                </label>
+                <button type="submit" className="btn" disabled={busy || path.trim() === ""}>
+                  Connect
+                </button>
+              </form>
+            </>
+          ) : null}
+
+          {run ? (
+            <div data-testid="install-run">
+              <p className="tool-note" role="status">
+                {run.state === "running"
+                  ? `Installing ${info.label}…`
+                  : run.state === "succeeded"
+                    ? `The installer of ${info.label} finished.`
+                    : `The install of ${info.label} failed.`}
+              </p>
+              {run.error ? <p className="tool-note">{run.error}</p> : null}
+              <pre className="tool-log" aria-label={`${info.label} installer output`}>
+                {run.output.join("\n")}
+              </pre>
             </div>
           ) : null}
-        </div>
-      ) : null}
 
-      {present && !installing ? (
-        <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-3">
-          {connected ? (
-            confirm === "disconnect" ? (
-              <>
-                <p className="w-full text-xs text-[var(--text)]">
-                  Agents that use {info.label} will start no new run until you connect it again. A
-                  run that is going finishes.
-                </p>
-                <Button size="sm" variant="ghost" onClick={() => setConfirm(null)}>
-                  Cancel
-                </Button>
-                <Button
-                  size="sm"
-                  variant="danger"
-                  disabled={busy}
-                  onClick={() => {
-                    setConfirm(null);
-                    void act(() => disconnect.mutateAsync({ harness: info.harness }));
-                  }}
-                >
-                  <Unplug className="h-3.5 w-3.5" aria-hidden="true" />
-                  Disconnect {info.label}
-                </Button>
-              </>
-            ) : (
-              <Button size="sm" variant="secondary" disabled={busy} onClick={() => setConfirm("disconnect")}>
-                <Unplug className="h-3.5 w-3.5" aria-hidden="true" />
-                Disconnect
-              </Button>
-            )
-          ) : (
-            <Button
-              size="sm"
-              variant="primary"
+          {present ? (
+            <button
+              type="button"
+              className="btn btn-plain tool-check"
               disabled={busy}
-              onClick={() => void act(() => connect.mutateAsync({ harness: info.harness }))}
+              onClick={() => void act(() => check.mutateAsync({ harness: info.harness }))}
             >
-              <Plug className="h-3.5 w-3.5" aria-hidden="true" />
-              {connect.isPending ? "Connecting…" : `Connect ${info.label}`}
-            </Button>
-          )}
-          <Button
-            size="sm"
-            variant="ghost"
-            disabled={busy}
-            onClick={() => void act(() => check.mutateAsync({ harness: info.harness }))}
-          >
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-            {check.isPending ? "Checking…" : "Check again"}
-          </Button>
+              {check.isPending ? "Checking…" : "Check again"}
+            </button>
+          ) : null}
         </div>
-      ) : null}
-
-      {error ? <InlineAlert>{error}</InlineAlert> : null}
-    </Card>
+      </details>
+    </li>
   );
 }

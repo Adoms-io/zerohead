@@ -98,11 +98,14 @@ pub fn connect(home: &Path, kind: AdapterKind, path: Option<&str>) -> Result<()>
 
 pub fn disconnect(home: &Path, kind: AdapterKind) -> Result<()> {
     let tools = harnesses(home)?;
-    let info = tools.disconnect(kind).or_else(fail)?;
-    println!(
-        "{} is disconnected. Agents that use it start no new run until you connect it again.",
-        info.label
-    );
+    let (info, notice) = tools.disconnect(kind).or_else(fail)?;
+    match notice {
+        Some(notice) => println!("{notice}"),
+        None => println!(
+            "{} is disconnected. Agents that use it start no new run until you connect it again.",
+            info.label
+        ),
+    }
     Ok(())
 }
 

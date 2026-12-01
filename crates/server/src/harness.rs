@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use zerohead_core::rpc::HarnessWaiting;
 use zerohead_core::{
     AdapterKind, HarnessCheck, HarnessConnection, HarnessInfo, HarnessInstall, HarnessInstallRun,
     HarnessState, InstallState, RpcError, now_ms,
@@ -97,16 +98,14 @@ impl Harnesses {
                 Some(connection.path.clone()),
                 !Path::new(&connection.path).exists(),
             ),
-            None => {
-                match harness::locate(kind, None, home.as_deref(), self.options.search.as_deref()) {
-                    Ok(Some(found)) => (
-                        HarnessState::NotConnected,
-                        Some(found.to_string_lossy().into_owned()),
-                        false,
-                    ),
-                    _ => (HarnessState::NotInstalled, None, false),
-                }
-            }
+            None => match self.found(kind, home.as_deref())? {
+                Some(found) => (
+                    HarnessState::NotConnected,
+                    Some(found.to_string_lossy().into_owned()),
+                    false,
+                ),
+                None => (HarnessState::NotInstalled, None, false),
+            },
         };
         let plan = self.plan(kind);
         Ok(HarnessInfo {
@@ -134,6 +133,21 @@ impl Harnesses {
         })
     }
 
+    /// The program of a harness that is not connected, if it is on this computer: found on
+    /// `PATH` or where the vendor's installer puts it, else the one the owner connected last
+    /// (typed by its path) when it is still there.
+    fn found(&self, kind: AdapterKind, home: Option<&Path>) -> Outcome<Option<PathBuf>> {
+        if let Ok(Some(found)) = harness::locate(kind, None, home, self.options.search.as_deref()) {
+            return Ok(Some(found));
+        }
+        Ok(self
+            .store
+            .remembered_harness_path(kind)
+            .map_err(internal)?
+            .map(PathBuf::from)
+            .filter(|path| path.is_file()))
+    }
+
     /// The program to look at: the one named, the connected one, or the one found.
     fn program(&self, kind: AdapterKind, named: Option<&str>) -> Outcome<PathBuf> {
         let spec = Self::spec(kind)?;
@@ -141,6 +155,12 @@ impl Harnesses {
         let named = named.or(connected
             .as_ref()
             .map(|connection| connection.path.as_str()));
+        if named.is_none()
+            && connected.is_none()
+            && let Some(found) = self.found(kind, self.home().as_deref())?
+        {
+            return Ok(found);
+        }
         match harness::locate(
             kind,
             named,
@@ -172,6 +192,12 @@ impl Harnesses {
     /// step fails.
     pub async fn connect(&self, kind: AdapterKind, named: Option<&str>) -> Outcome<HarnessInfo> {
         let spec = Self::spec(kind)?;
+        if self.installing(kind) {
+            return Err(RpcError::conflict(format!(
+                "{} is being installed. Connect it when the install is done.",
+                spec.label
+            )));
+        }
         let program = self.program(kind, named)?;
         let found = harness::check(kind, &program).await;
         lock(&self.checks).insert(kind, found.clone());
@@ -203,30 +229,133 @@ impl Harnesses {
                 settings_file,
             })
             .map_err(internal)?;
-        self.info(kind)
-    }
-
-    /// Disconnects a harness: removes exactly what Connect added to its settings, then forgets
-    /// the connection. A run that is already going is not stopped; no new one starts.
-    pub fn disconnect(&self, kind: AdapterKind) -> Outcome<HarnessInfo> {
-        Self::spec(kind)?;
-        if let Some(connection) = self.store.harness_connection(kind).map_err(internal)? {
-            if connection.settings_file.is_some() {
-                let home = self.home().ok_or_else(|| {
-                    RpcError::invalid(
-                        "zerohead could not find the home folder to remove its entry from",
-                    )
-                })?;
-                harness::remove_settings_entry(kind, &home).map_err(RpcError::invalid)?;
-            }
-            self.store
-                .delete_harness_connection(kind)
-                .map_err(internal)?;
+        self.store
+            .remember_harness_path(kind, &program.to_string_lossy())
+            .map_err(internal)?;
+        // Wake-ups that waited more than a week for this connection are not run now; newer ones
+        // run as they would have.
+        if let Err(error) = self.drop_stale_wakeups(kind, now_ms()) {
+            tracing::error!(%error.message, "could not drop old wake-ups after a connect");
         }
         self.info(kind)
     }
 
-    /// What an install of `kind` would run, or why it cannot be started.
+    /// Whether this harness's installer is running now.
+    fn installing(&self, kind: AdapterKind) -> bool {
+        lock(&self.installs)
+            .get(&kind)
+            .is_some_and(|run| run.state == InstallState::Running)
+    }
+
+    /// Disconnects a harness. The connection is forgotten first, so the owner can always stop
+    /// agents from using it; then exactly what Connect added to its settings is removed. When
+    /// that cannot be done, the answer says what was left, where and why. A run that is already
+    /// going is not stopped; no new one starts.
+    pub fn disconnect(&self, kind: AdapterKind) -> Outcome<(HarnessInfo, Option<String>)> {
+        let spec = Self::spec(kind)?;
+        let mut notice = None;
+        if let Some(connection) = self.store.harness_connection(kind).map_err(internal)? {
+            self.store
+                .delete_harness_connection(kind)
+                .map_err(internal)?;
+            if let Some(file) = &connection.settings_file {
+                let removed = match self.home() {
+                    Some(home) => harness::remove_settings_entry(kind, &home),
+                    None => Err("zerohead could not find the home folder".to_owned()),
+                };
+                if let Err(why) = removed {
+                    notice = Some(format!(
+                        "{} is disconnected. zerohead left its entry in {file} because {}; remove it yourself.",
+                        spec.label,
+                        why.trim_end_matches('.')
+                    ));
+                }
+            }
+        }
+        Ok((self.info(kind)?, notice))
+    }
+
+    /// Drops the pending wake-ups of this harness's agents that were made more than seven days
+    /// before `now`, in every company, and says so in each company's activity log. Returns how
+    /// many. A wake-up that old is not what the owner means to start by pressing Connect.
+    pub fn drop_stale_wakeups(&self, kind: AdapterKind, now: i64) -> Outcome<usize> {
+        const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+        let mut dropped = 0;
+        for company in self.store.list_companies().map_err(internal)? {
+            let db = self.store.company(&company.id).map_err(internal)?;
+            let agents = db.list_agents().map_err(internal)?;
+            for wakeup in db.pending_wakeups().map_err(internal)? {
+                let Some(agent) = agents
+                    .iter()
+                    .find(|agent| agent.id == wakeup.agent_id && agent.adapter == kind)
+                else {
+                    continue;
+                };
+                if now - wakeup.created_at <= WEEK_MS {
+                    continue;
+                }
+                db.drop_wakeup(&wakeup.id).map_err(internal)?;
+                db.add_activity(
+                    &zerohead_core::Actor::System,
+                    "wakeup.dropped",
+                    "agent",
+                    agent.id.as_str(),
+                    serde_json::json!({
+                        "reason": format!(
+                            "It waited more than 7 days for {} to be connected.",
+                            spec_label(kind)
+                        ),
+                        "task_id": wakeup.task_id,
+                    }),
+                )
+                .map_err(internal)?;
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
+    }
+
+    /// The agents of a company whose harness is not connected, with how many wake-ups wait for
+    /// each.
+    pub fn waiting(&self, company_id: &zerohead_core::CompanyId) -> Outcome<Vec<HarnessWaiting>> {
+        let db = self
+            .store
+            .company(company_id)
+            .map_err(|error| match error {
+                zerohead_store::StoreError::NotFound(what) => RpcError::not_found(what),
+                other => internal(other),
+            })?;
+        let connected: Vec<AdapterKind> = self
+            .store
+            .list_harness_connections()
+            .map_err(internal)?
+            .into_iter()
+            .map(|connection| connection.harness)
+            .collect();
+        let agents = db.list_agents().map_err(internal)?;
+        let wakeups = db.pending_wakeups().map_err(internal)?;
+        let mut out = Vec::new();
+        for agent in agents {
+            if !harness::is_harness(agent.adapter) || connected.contains(&agent.adapter) {
+                continue;
+            }
+            let runs = wakeups
+                .iter()
+                .filter(|wakeup| wakeup.agent_id == agent.id)
+                .count() as u32;
+            if runs > 0 {
+                out.push(HarnessWaiting {
+                    agent_id: agent.id,
+                    harness: agent.adapter,
+                    runs,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// What an install of `kind` would run, or why it cannot be started (not counting an install
+    /// that is already running, which is checked where the run is recorded).
     fn install_plan(&self, kind: AdapterKind) -> Outcome<InstallPlan> {
         let spec = Self::spec(kind)?;
         let plan = self.plan(kind).ok_or_else(|| {
@@ -235,15 +364,6 @@ impl Harnesses {
                 spec.label, spec.vendor_url
             ))
         })?;
-        if lock(&self.installs)
-            .get(&kind)
-            .is_some_and(|run| run.state == InstallState::Running)
-        {
-            return Err(RpcError::conflict(format!(
-                "{} is being installed already.",
-                spec.label
-            )));
-        }
         if self
             .store
             .harness_connection(kind)
@@ -275,19 +395,45 @@ impl Harnesses {
 
     /// Starts the vendor's installer in the background; its output is in [`HarnessInfo`]'s
     /// `install.run`, and it never starts an agent run.
-    pub fn start_install(self: &Arc<Self>, kind: AdapterKind) -> Outcome<HarnessInfo> {
+    ///
+    /// `confirm` must be the exact command that will run (the app sends it from the second
+    /// press only); anything else is refused and nothing runs.
+    pub fn start_install(
+        self: &Arc<Self>,
+        kind: AdapterKind,
+        confirm: Option<&str>,
+    ) -> Outcome<HarnessInfo> {
         let plan = self.install_plan(kind)?;
-        let started_at = now_ms();
-        lock(&self.installs).insert(
-            kind,
-            HarnessInstallRun {
-                state: InstallState::Running,
-                output: vec![format!("$ {}", plan.shown)],
-                started_at,
-                finished_at: None,
-                error: None,
-            },
-        );
+        if confirm != Some(plan.shown.as_str()) {
+            return Err(RpcError::invalid(format!(
+                "to install {}, confirm the command it runs: send it as `confirm`: {}",
+                Self::spec(kind)?.label,
+                plan.shown
+            )));
+        }
+        {
+            // Checked and recorded under one lock, so two starts cannot both run.
+            let mut runs = lock(&self.installs);
+            if runs
+                .get(&kind)
+                .is_some_and(|run| run.state == InstallState::Running)
+            {
+                return Err(RpcError::conflict(format!(
+                    "{} is being installed already.",
+                    Self::spec(kind)?.label
+                )));
+            }
+            runs.insert(
+                kind,
+                HarnessInstallRun {
+                    state: InstallState::Running,
+                    output: vec![format!("$ {}", plan.shown)],
+                    started_at: now_ms(),
+                    finished_at: None,
+                    error: None,
+                },
+            );
+        }
         let this = self.clone();
         tokio::runtime::Handle::current().spawn(async move {
             let writer = this.clone();
@@ -333,4 +479,8 @@ pub fn state_words(info: &HarnessInfo) -> &'static str {
         HarnessState::Connected if info.missing => "connected, but the program is gone",
         HarnessState::Connected => "connected",
     }
+}
+
+fn spec_label(kind: AdapterKind) -> &'static str {
+    harness::spec(kind).map_or("the agent tool", |spec| spec.label)
 }

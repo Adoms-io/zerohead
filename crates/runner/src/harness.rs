@@ -27,6 +27,9 @@ pub const HARNESSES: [AdapterKind; 5] = [
 /// How long `--version` and a sign-in status command may take.
 const CHECK_TIME: Duration = Duration::from_secs(15);
 
+/// How long a sign-in status command may take: a stuck one must not hold a check for long.
+const SIGN_IN_TIME: Duration = Duration::from_secs(5);
+
 /// How long an installer may run.
 const INSTALL_TIME: Duration = Duration::from_secs(15 * 60);
 
@@ -45,6 +48,10 @@ pub struct Spec {
     pub install: &'static str,
     /// The arguments of the sign-in status command, or none where there is no such command.
     pub sign_in: &'static [&'static str],
+    /// Variables the installer is started with: the switch its script reads to skip questions,
+    /// where it has one. Found by reading the script (Codex's `CODEX_NON_INTERACTIVE`); the
+    /// scripts of Claude Code, OpenCode and Pi have none, and Cursor's could not be read.
+    pub install_env: &'static [(&'static str, &'static str)],
     /// Folders under the home folder the vendor's installer uses, which a service's `PATH` often
     /// lacks.
     pub homes: &'static [&'static str],
@@ -61,6 +68,7 @@ pub fn spec(kind: AdapterKind) -> Option<&'static Spec> {
         vendor_url: "https://code.claude.com/docs/en/setup",
         install: "curl -fsSL https://claude.ai/install.sh | bash",
         sign_in: &["auth", "status"],
+        install_env: &[],
         homes: &[".local/bin", ".claude/local"],
     };
     const CODEX: Spec = Spec {
@@ -69,6 +77,7 @@ pub fn spec(kind: AdapterKind) -> Option<&'static Spec> {
         vendor_url: "https://github.com/openai/codex",
         install: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
         sign_in: &["login", "status"],
+        install_env: &[("CODEX_NON_INTERACTIVE", "1")],
         homes: &[".local/bin", ".codex/bin"],
     };
     const CURSOR: Spec = Spec {
@@ -77,6 +86,7 @@ pub fn spec(kind: AdapterKind) -> Option<&'static Spec> {
         vendor_url: "https://cursor.com/docs/cli/overview",
         install: "curl -fsS https://cursor.com/install | bash",
         sign_in: &["status"],
+        install_env: &[],
         homes: &[".local/bin", ".cursor/bin"],
     };
     const OPENCODE: Spec = Spec {
@@ -85,6 +95,7 @@ pub fn spec(kind: AdapterKind) -> Option<&'static Spec> {
         vendor_url: "https://opencode.ai/docs/",
         install: "curl -fsSL https://opencode.ai/v2/install | bash",
         sign_in: &[],
+        install_env: &[],
         homes: &[".local/bin", ".opencode/bin"],
     };
     const PI: Spec = Spec {
@@ -93,6 +104,7 @@ pub fn spec(kind: AdapterKind) -> Option<&'static Spec> {
         vendor_url: "https://github.com/earendil-works/pi",
         install: "curl -fsSL https://pi.dev/install.sh | bash",
         sign_in: &[],
+        install_env: &[],
         homes: &[".local/bin", ".pi/bin"],
     };
     match kind {
@@ -111,6 +123,9 @@ pub fn spec(kind: AdapterKind) -> Option<&'static Spec> {
 pub struct InstallPlan {
     pub shown: String,
     pub argv: Vec<String>,
+    /// Variables the installer is started with, for the switches a vendor's script reads to skip
+    /// its questions (never anything secret).
+    pub env: Vec<(String, String)>,
 }
 
 /// The vendor's installer for `kind`, or `None` where zerohead does not run one (the vendors'
@@ -126,6 +141,11 @@ pub fn install_plan(kind: AdapterKind) -> Option<InstallPlan> {
         argv: ["bash", "-o", "pipefail", "-c", spec.install]
             .map(str::to_owned)
             .to_vec(),
+        env: spec
+            .install_env
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
     })
 }
 
@@ -226,6 +246,8 @@ fn failed(problem: &str, checked_at: i64) -> HarnessCheck {
     }
 }
 
+const COULD_NOT_TELL: &str = "zerohead could not tell whether you are signed in.";
+
 async fn sign_in(spec: &Spec, program: &Path) -> (SignIn, Option<String>) {
     if spec.sign_in.is_empty() {
         return (
@@ -236,57 +258,50 @@ async fn sign_in(spec: &Spec, program: &Path) -> (SignIn, Option<String>) {
             )),
         );
     }
-    let Ok(ran) = capture(program, spec.sign_in, &[], CHECK_TIME).await else {
-        return (SignIn::Unknown, None);
+    let Ok(ran) = capture(program, spec.sign_in, &[], SIGN_IN_TIME).await else {
+        return (SignIn::Unknown, Some(COULD_NOT_TELL.to_owned()));
     };
-    let text = format!("{} {}", ran.stdout, ran.stderr);
-    let note = first_line(&ran.stdout).or_else(|| first_line(&ran.stderr));
-    (read_sign_in(ran.status.success(), &text), note)
+    match read_sign_in(&ran.stdout, &ran.stderr) {
+        SignIn::Unknown => (SignIn::Unknown, Some(COULD_NOT_TELL.to_owned())),
+        known => (
+            known,
+            first_line(&ran.stdout).or_else(|| first_line(&ran.stderr)),
+        ),
+    }
 }
 
-/// What a status command's exit and words say. A command the program does not know, or words
-/// that say neither, are `Unknown`: zerohead does not guess.
-fn read_sign_in(success: bool, text: &str) -> SignIn {
-    let text = text.to_ascii_lowercase();
-    let unknown_command = [
-        "unknown command",
-        "unrecognized",
-        "unexpected argument",
-        "unknown option",
-        "invalid command",
-    ]
-    .iter()
-    .any(|phrase| text.contains(phrase));
-    if unknown_command {
-        return SignIn::Unknown;
-    }
-    let says_out = [
-        "not logged in",
-        "not signed in",
-        "not authenticated",
-        "logged out",
-        "\"loggedin\": false",
-        "\"loggedin\":false",
-    ]
-    .iter()
-    .any(|phrase| text.contains(phrase));
-    if says_out {
+/// What a status command's words say. Only a clear phrase, or the JSON Claude Code documents
+/// (`"loggedIn": true|false`), counts. An exit code alone does not: a crash, a missing network
+/// or a command the program does not know are all "not known", and zerohead says so rather than
+/// telling the owner to sign in.
+fn read_sign_in(stdout: &str, stderr: &str) -> SignIn {
+    let text = format!("{stdout} {stderr}").to_ascii_lowercase();
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let says = |phrases: &[&str]| phrases.iter().any(|phrase| text.contains(phrase));
+    if compact.contains("\"loggedin\":false")
+        || says(&[
+            "not logged in",
+            "not signed in",
+            "not authenticated",
+            "logged out",
+            "no credentials",
+        ])
+    {
         return SignIn::NotSignedIn;
     }
-    let says_in = [
-        "logged in",
-        "signed in",
-        "authenticated",
-        "\"loggedin\": true",
-        "\"loggedin\":true",
-    ]
-    .iter()
-    .any(|phrase| text.contains(phrase));
-    match (success, says_in) {
-        (true, _) => SignIn::SignedIn,
-        (false, true) => SignIn::SignedIn,
-        (false, false) => SignIn::NotSignedIn,
+    if compact.contains("\"loggedin\":true")
+        || says(&[
+            "logged in as",
+            "logged in using",
+            "logged in with",
+            "signed in as",
+            "signed in with",
+            "authenticated as",
+        ])
+    {
+        return SignIn::SignedIn;
     }
+    SignIn::Unknown
 }
 
 fn first_line(text: &str) -> Option<String> {
@@ -375,9 +390,19 @@ pub async fn run_install(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    command.envs(plan.env.iter().map(|(name, value)| (name, value)));
+    // Never with sudo: a vendor script that offers it is told not to.
+    command.env_remove("CLAUDE_INSTALL_ALLOW_SUDO");
     if let Some(home) = home {
         command.env("HOME", home);
     }
+    // A fresh folder of its own to work in, removed when the install ends, so the script never
+    // runs (or leaves anything) in the folder the server happens to be in.
+    let work = tempfile::Builder::new()
+        .prefix("zerohead-install-")
+        .tempdir()
+        .map_err(|error| format!("zerohead could not make a folder for the installer: {error}"))?;
+    command.current_dir(work.path());
     let mut child = platform::spawn(command)
         .map_err(|error| format!("the installer did not start: {error}"))?;
     let line = std::sync::Arc::new(line);
@@ -510,27 +535,47 @@ mod tests {
     }
 
     #[test]
-    fn sign_in_is_read_from_words_and_never_guessed() {
-        assert_eq!(read_sign_in(true, "{\"loggedIn\": true}"), SignIn::SignedIn);
+    fn sign_in_is_read_from_a_clear_phrase_or_the_documented_json_and_nothing_else() {
+        let read = |out: &str| read_sign_in(out, "");
+        assert_eq!(read("{\"loggedIn\": true}"), SignIn::SignedIn);
+        assert_eq!(read("{ \"loggedIn\" : false }"), SignIn::NotSignedIn);
+        assert_eq!(read("Logged in using ChatGPT"), SignIn::SignedIn);
+        assert_eq!(read("Logged in as unrecognized-user"), SignIn::SignedIn);
+        assert_eq!(read("Not logged in"), SignIn::NotSignedIn);
         assert_eq!(
-            read_sign_in(true, "Logged in using ChatGPT"),
-            SignIn::SignedIn
-        );
-        assert_eq!(read_sign_in(false, "Not logged in"), SignIn::NotSignedIn);
-        assert_eq!(read_sign_in(true, "Not logged in"), SignIn::NotSignedIn);
-        assert_eq!(
-            read_sign_in(false, "{\"loggedIn\": false}"),
+            read_sign_in("", "error: not signed in"),
             SignIn::NotSignedIn
         );
-        assert_eq!(read_sign_in(false, ""), SignIn::NotSignedIn);
-        assert_eq!(
-            read_sign_in(false, "error: unrecognized subcommand 'auth'"),
-            SignIn::Unknown
-        );
-        assert_eq!(
-            read_sign_in(false, "unknown command: status"),
-            SignIn::Unknown
-        );
+        // Anything else is not known: a crash, an offline machine, a command it lacks, or silence.
+        for said in [
+            "",
+            "error: unrecognized subcommand 'auth'",
+            "unknown command: status",
+            "network unreachable",
+            "panic: something broke",
+            "ok",
+        ] {
+            assert_eq!(read(said), SignIn::Unknown, "{said:?}");
+        }
+    }
+
+    #[test]
+    fn only_codex_has_an_install_switch_and_no_installer_may_use_sudo() {
+        for kind in HARNESSES {
+            let spec = spec(kind).unwrap();
+            let plan = install_plan(kind);
+            if cfg!(unix) {
+                let plan = plan.unwrap();
+                assert_eq!(plan.env.is_empty(), kind != AdapterKind::Codex, "{kind:?}");
+                assert!(!spec.install.contains("sudo"));
+            }
+        }
+        if cfg!(unix) {
+            assert_eq!(
+                install_plan(AdapterKind::Codex).unwrap().env,
+                [("CODEX_NON_INTERACTIVE".to_owned(), "1".to_owned())]
+            );
+        }
     }
 
     #[test]

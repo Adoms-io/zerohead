@@ -6,6 +6,8 @@ import {
   nameList,
   signInAdvice,
   stateWords,
+  toolLine,
+  waitingWords,
   unconnectedTools,
   waitingFor,
 } from "./harness";
@@ -76,5 +78,48 @@ describe("agent tools", () => {
     });
     expect(signInAdvice(signedOut)).toContain("Open codex once");
     expect(signInAdvice(tool({ harness: "codex" }))).toBeNull();
+  });
+
+  it("says how many runs wait, by agent", () => {
+    const ada = { id: "a", name: "Ada" };
+    const bo = { id: "b", name: "Bo" };
+    expect(waitingWords("Claude Code", [ada], {})).toBe("Ada waits for it and will not start a run.");
+    expect(waitingWords("Claude Code", [ada, bo], {})).toBe(
+      "Ada and Bo wait for it and will not start a run.",
+    );
+    expect(waitingWords("Claude Code", [ada], { a: 3 })).toMatch(
+      /^Ada has 3 runs waiting for Claude Code\./,
+    );
+    expect(waitingWords("Claude Code", [ada, bo], { a: 1, b: 2 })).toMatch(
+      /^Ada has 1 run and Bo has 2 runs waiting for Claude Code\./,
+    );
+  });
+
+  it("puts a tool's state in one line", () => {
+    const connected = tool({
+      harness: "claude_code",
+      state: "connected",
+      version: "2.1.4",
+      check: { sign_in: "signed_in", checked_at: 1, version: "2.1.4" } as HarnessInfo["check"],
+    });
+    expect(toolLine(connected)).toBe("Connected · 2.1.4 · signed in");
+    expect(toolLine({ ...connected, check: { sign_in: "unknown" } as HarnessInfo["check"] })).toBe(
+      "Connected · 2.1.4",
+    );
+    expect(toolLine(tool({ harness: "codex", state: "not_connected" }))).toBe("Installed, not connected");
+    expect(toolLine(tool({ harness: "pi" }))).toBe("Not installed");
+    const ran = (state: "running" | "succeeded" | "failed") =>
+      tool({
+        harness: "pi",
+        install: {
+          supported: true,
+          command: "x",
+          vendor_url: "https://v.test",
+          run: { state, output: [], started_at: 1 },
+        },
+      });
+    expect(toolLine(ran("running"))).toBe("Installing…");
+    expect(toolLine(ran("succeeded"))).toMatch(/could not find it\. Give its full path/);
+    expect(toolLine(ran("failed"))).toMatch(/install failed/);
   });
 });

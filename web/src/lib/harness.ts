@@ -79,6 +79,53 @@ export function stateWords(info: HarnessInfo): string {
   return info.state === "not_connected" ? "Installed, not connected" : "Not installed";
 }
 
+/**
+ * What Home says under "Claude Code is not connected": who waits and how many runs. With a
+ * count: "Ada has 3 runs waiting for Claude Code." Without one: "Ada waits for it and will not
+ * start a run."
+ */
+export function waitingWords(
+  label: string,
+  agents: readonly Pick<Agent, "id" | "name">[],
+  runs: Readonly<Record<string, number>>,
+): string {
+  const counted = agents.filter((agent) => (runs[agent.id] ?? 0) > 0);
+  if (counted.length === 0) {
+    return `${nameList(agents.map((a) => a.name))} ${agents.length === 1 ? "waits" : "wait"} for it and will not start a run.`;
+  }
+  const parts = counted.map((agent) => {
+    const n = runs[agent.id] ?? 0;
+    return `${agent.name} has ${n} ${n === 1 ? "run" : "runs"}`;
+  });
+  return `${parts.length === 1 ? parts[0] : nameList(parts)} waiting for ${label}. They start when you connect it; runs older than 7 days are dropped then.`;
+}
+
+/**
+ * The line under a tool's name: "Connected · 2.1.4 · signed in", "Installed, not connected",
+ * "Not installed". An install in progress, one that failed, and one that finished but left no
+ * program zerohead can find say so.
+ */
+export function toolLine(info: HarnessInfo): string {
+  const run = info.install.run;
+  if (run?.state === "running") return "Installing…";
+  if (info.state === "not_installed") {
+    if (run?.state === "succeeded") {
+      return "Installed, but zerohead could not find it. Give its full path.";
+    }
+    if (run?.state === "failed") return "Not installed. The install failed.";
+    return "Not installed";
+  }
+  if (info.state === "connected") {
+    if (info.missing) return "Connected, but the program is gone";
+    const parts = ["Connected"];
+    if (info.version) parts.push(info.version);
+    if (info.check?.sign_in === "signed_in") parts.push("signed in");
+    if (info.check?.sign_in === "not_signed_in") parts.push("not signed in");
+    return parts.join(" · ");
+  }
+  return "Installed, not connected";
+}
+
 export function signInWords(signIn: SignIn): string {
   switch (signIn) {
     case "signed_in":

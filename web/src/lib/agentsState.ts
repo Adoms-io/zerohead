@@ -4,6 +4,7 @@ import type {
   Budget,
   BudgetsListResult,
   HarnessInfo,
+  HarnessWaiting,
   MemoryProposal,
   Run,
   SpendFault,
@@ -23,7 +24,14 @@ export type NeedItem =
   | { kind: "spend_fault"; key: string; fault: SpendFault }
   | { kind: "company_budget"; key: string; budget: Budget | null }
   /** An agent tool that active agents use is not connected: they start no run until it is. */
-  | { kind: "tool_not_connected"; key: string; tool: HarnessInfo; agents: Agent[] }
+  | {
+      kind: "tool_not_connected";
+      key: string;
+      tool: HarnessInfo;
+      agents: Agent[];
+      /** Wake-ups waiting, by agent ID. */
+      runs: Record<string, number>;
+    }
   | { kind: "approval"; key: string; approval: Approval }
   | { kind: "held_agent"; key: string; agent: Agent }
   | { kind: "proposal"; key: string; proposal: MemoryProposal }
@@ -42,6 +50,8 @@ export interface AgentsStateInput {
   runs: readonly Run[];
   /** The agent tools of the computer; left out on a computer that has none. */
   harnesses?: readonly HarnessInfo[] | undefined;
+  /** How many wake-ups wait for each agent whose tool is not connected. */
+  harnessWaiting?: readonly HarnessWaiting[] | undefined;
 }
 
 export interface AgentsStateResult {
@@ -101,7 +111,15 @@ export function computeAgentsState(input: AgentsStateInput): AgentsStateResult {
     });
   }
   for (const { harness, agents: waiting } of unconnectedTools(agents, input.harnesses)) {
-    needs.push({ kind: "tool_not_connected", key: `tool:${harness.harness}`, tool: harness, agents: waiting });
+    const runs: Record<string, number> = {};
+    for (const row of input.harnessWaiting ?? []) runs[row.agent_id] = row.runs;
+    needs.push({
+      kind: "tool_not_connected",
+      key: `tool:${harness.harness}`,
+      tool: harness,
+      agents: waiting,
+      runs,
+    });
   }
   const approvals = input.approvals
     .filter((a) => a.status === "pending")

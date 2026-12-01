@@ -207,7 +207,11 @@ export function AppShell({ companies }: { companies: Company[] }) {
   // The screens drawn after the mockup (Home, Tasks, one task) fill the working area themselves,
   // with their box docked at its bottom; the others still sit in a padded container.
   const isHome = location.pathname === "/";
-  const drawn = isHome || location.pathname === "/tasks" || location.pathname.startsWith("/tasks/");
+  const drawn =
+    isHome ||
+    location.pathname === "/tasks" ||
+    location.pathname.startsWith("/tasks/") ||
+    location.pathname === "/settings/agent-tools";
   const openTasks = tasks ? tasks.filter((t) => OPEN_TASK(t.status)).length : null;
 
   const navItems = [

@@ -2,7 +2,7 @@
 import type { AdapterKind } from "./AdapterKind";
 
 /**
- * `harness.disconnect` and `harness.install`: one harness. Only `claude_code`, `codex`,
+ * `harness.disconnect`: one harness. Only `claude_code`, `codex`,
  * `opencode`, `cursor` and `pi` are harnesses.
  */
 export type HarnessParams = { harness: AdapterKind, };

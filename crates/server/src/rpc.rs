@@ -220,10 +220,9 @@ pub(crate) fn dispatch(
         "connect.refuse" => call(raw, |p| crate::connect::refuse(state, p)),
         "connect.allow" => call(raw, |p| crate::connect::allow(state, p)),
         "harness.list" => call(raw, |_: Empty| harnesses_list(state)),
-        "harness.check" => call(raw, |p| harness_check(state, p)),
-        "harness.connect" => call(raw, |p| harness_connect(state, p)),
         "harness.disconnect" => call(raw, |p| harness_disconnect(state, p)),
         "harness.install" => call(raw, |p| harness_install(state, p)),
+        "harness.waiting" => call(raw, |p| harness_waiting(state, p)),
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -526,29 +525,26 @@ fn harnesses_list(state: &AppState) -> Outcome<HarnessesResult> {
     })
 }
 
-/// These run a program for a moment (`--version`), on a blocking thread, so the async call is
-/// waited for here.
-fn harness_check(state: &AppState, p: HarnessConnectParams) -> Outcome<HarnessResult> {
-    let harness = tokio::runtime::Handle::current()
-        .block_on(state.harnesses.check(p.harness, p.path.as_deref()))?;
-    Ok(HarnessResult { harness })
-}
-
-fn harness_connect(state: &AppState, p: HarnessConnectParams) -> Outcome<HarnessResult> {
-    let harness = tokio::runtime::Handle::current()
-        .block_on(state.harnesses.connect(p.harness, p.path.as_deref()))?;
-    Ok(HarnessResult { harness })
-}
+// `harness.check` and `harness.connect` run a program for a moment, so they are answered on a
+// task of their own (`ws.rs`), like `connectors.test`, and are not dispatched here.
 
 fn harness_disconnect(state: &AppState, p: HarnessParams) -> Outcome<HarnessResult> {
+    let (harness, notice) = state.harnesses.disconnect(p.harness)?;
+    Ok(HarnessResult { harness, notice })
+}
+
+fn harness_install(state: &AppState, p: HarnessInstallParams) -> Outcome<HarnessResult> {
     Ok(HarnessResult {
-        harness: state.harnesses.disconnect(p.harness)?,
+        harness: state
+            .harnesses
+            .start_install(p.harness, p.confirm.as_deref())?,
+        notice: None,
     })
 }
 
-fn harness_install(state: &AppState, p: HarnessParams) -> Outcome<HarnessResult> {
-    Ok(HarnessResult {
-        harness: state.harnesses.start_install(p.harness)?,
+fn harness_waiting(state: &AppState, p: HarnessWaitingParams) -> Outcome<HarnessWaitingResult> {
+    Ok(HarnessWaitingResult {
+        agents: state.harnesses.waiting(&p.company_id)?,
     })
 }
 

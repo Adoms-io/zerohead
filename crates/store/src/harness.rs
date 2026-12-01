@@ -49,6 +49,27 @@ impl Store {
         Ok(())
     }
 
+    /// Remembers the program the owner connected, for after a Disconnect.
+    pub fn remember_harness_path(&self, harness: AdapterKind, path: &str) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO harness_paths (harness, path) VALUES (?1, ?2)
+             ON CONFLICT (harness) DO UPDATE SET path = excluded.path",
+            params![enum_str(&harness), path],
+        )?;
+        Ok(())
+    }
+
+    pub fn remembered_harness_path(&self, harness: AdapterKind) -> Result<Option<String>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT path FROM harness_paths WHERE harness = ?1",
+                [enum_str(&harness)],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     /// Forgets the connection. `false` when there was none.
     pub fn delete_harness_connection(&self, harness: AdapterKind) -> Result<bool> {
         let deleted = self.conn().execute(
@@ -96,5 +117,28 @@ mod tests {
         assert_eq!(store.list_harness_connections().unwrap(), [connection]);
         assert!(store.delete_harness_connection(AdapterKind::Codex).unwrap());
         assert!(!store.delete_harness_connection(AdapterKind::Codex).unwrap());
+    }
+
+    #[test]
+    fn the_last_path_is_remembered_and_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store.remembered_harness_path(AdapterKind::Pi).unwrap(),
+            None
+        );
+        store
+            .remember_harness_path(AdapterKind::Pi, "/a/pi")
+            .unwrap();
+        store
+            .remember_harness_path(AdapterKind::Pi, "/b/pi")
+            .unwrap();
+        assert_eq!(
+            store
+                .remembered_harness_path(AdapterKind::Pi)
+                .unwrap()
+                .as_deref(),
+            Some("/b/pi")
+        );
     }
 }

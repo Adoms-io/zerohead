@@ -98,7 +98,7 @@ fn probe(args: &[String]) -> Option<ExitCode> {
             Some(ExitCode::SUCCESS)
         }
         ["auth" | "login", "status"] | ["status"] => {
-            println!("Logged in (stand-in)");
+            println!("Logged in as stand-in");
             Some(ExitCode::SUCCESS)
         }
         _ => None,
