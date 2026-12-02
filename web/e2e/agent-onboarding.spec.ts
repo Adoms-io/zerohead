@@ -119,7 +119,7 @@ for (const vp of VIEWPORTS) {
       await expect(dialog.getByRole("heading", { name: "Meet Bo" })).toBeVisible();
       await expect(dialog.getByTestId("onboard-progress")).toHaveAttribute("data-progress", "done");
       await expect(
-        dialog.getByText("It is reading your company's memory and writing its own instructions."),
+        dialog.getByText("It starts by reading your company's memory and writing its own instructions."),
       ).toBeVisible();
       await expect(dialog.locator(".face[data-ring='working']")).toBeVisible();
       await expect(dialog.getByRole("button", { name: "Done" })).toBeVisible();
