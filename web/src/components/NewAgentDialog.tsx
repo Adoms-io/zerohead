@@ -1,5 +1,5 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { X } from "lucide-react";
+import { Check, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type FormEvent,
+  type KeyboardEvent,
 } from "react";
 import { Link, useNavigate } from "react-router";
 import type {
@@ -19,6 +20,7 @@ import type {
 } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
 import { AGENT_TOOLS_PATH, isHarnessAdapter, toolLine } from "../lib/harness";
+import { ToolIcon } from "./agent/toolIcons";
 import { AgentFace } from "./AgentFace";
 import { useUnsavedGuard } from "./UnsavedGuard";
 
@@ -195,6 +197,7 @@ function NewAgentDialogBody({
   const [error, setError] = useState<string | null>(null);
 
   const activePaneRef = useRef<HTMLDivElement>(null);
+  const toolGridRef = useRef<HTMLDivElement>(null);
   const seqRef = useRef(0);
   const stepTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
@@ -210,6 +213,17 @@ function NewAgentDialogBody({
     };
   }, []);
 
+  // If reduced motion turns on mid-transition, drop any outgoing layer at once.
+  useEffect(() => {
+    if (!reducedMotion) return;
+    if (stepTimerRef.current !== null) {
+      window.clearTimeout(stepTimerRef.current);
+      stepTimerRef.current = null;
+    }
+    setLeaving(null);
+    setStepDir("none");
+  }, [reducedMotion]);
+
   // Clamp step index if the step list shrinks while open (e.g., harnesses finish loading with 1 tool).
   const safeIndex = Math.min(stepIndex, steps.length - 1);
   const step = steps[safeIndex]!;
@@ -223,6 +237,11 @@ function NewAgentDialogBody({
       : connectedTools.some((h) => h.harness === selectedTool)
         ? selectedTool
         : (connectedTools[0]?.harness ?? null);
+
+  const selectedToolInfo = useMemo(
+    () => connectedTools.find((h) => h.harness === chosenAdapter) ?? null,
+    [connectedTools, chosenAdapter],
+  );
 
   const dirty =
     createdAgent === null &&
@@ -240,13 +259,23 @@ function NewAgentDialogBody({
       pane.querySelector<HTMLInputElement>("#onboard-agent-name")?.focus();
       return;
     }
-    if (activeView === "tool" || activeView === "manager") {
+    if (activeView === "tool") {
+      const checked = pane.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]');
+      if (checked) {
+        checked.focus();
+        return;
+      }
+      const firstControl = pane.querySelector<HTMLElement>('[role="radio"], a[href]');
+      firstControl?.focus();
+      return;
+    }
+    if (activeView === "manager") {
       const checked = pane.querySelector<HTMLInputElement>('input[type="radio"]:checked');
       if (checked) {
         checked.focus();
         return;
       }
-      const firstInput = pane.querySelector<HTMLElement>('input[type="radio"], a[href]');
+      const firstInput = pane.querySelector<HTMLElement>('input[type="radio"]');
       firstInput?.focus();
       return;
     }
@@ -314,6 +343,36 @@ function NewAgentDialogBody({
     pickTimerRef.current = window.setTimeout(() => {
       setPickedKey((cur) => (cur === key ? null : cur));
     }, PICK_SETTLE_MS);
+  }
+
+  function selectTool(harness: AdapterKind) {
+    setSelectedTool(harness);
+    markPicked(`tool:${harness}`);
+    setError(null);
+  }
+
+  function handleToolCardKeyDown(e: KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (submitting || connectedTools.length === 0) return;
+    let nextIndex: number | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      nextIndex = (index + 1) % connectedTools.length;
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      nextIndex = (index - 1 + connectedTools.length) % connectedTools.length;
+    } else if (e.key === "Home") {
+      nextIndex = 0;
+    } else if (e.key === "End") {
+      nextIndex = connectedTools.length - 1;
+    } else if (e.key === " " || e.key === "Enter") {
+      e.preventDefault();
+      selectTool(connectedTools[index]!.harness);
+      return;
+    }
+    if (nextIndex === null) return;
+    e.preventDefault();
+    const nextTool = connectedTools[nextIndex]!;
+    selectTool(nextTool.harness);
+    const cards = toolGridRef.current?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+    cards?.[nextIndex]?.focus();
   }
 
   function handleMoreSettings() {
@@ -532,7 +591,7 @@ function NewAgentDialogBody({
                       data-step-dir={stepDir !== "none" ? stepDir : undefined}
                     >
                       <div className="onboard-head">
-                        <Dialog.Title className="onboard-title">
+                        <Dialog.Title id="onboard-step-title" className="onboard-title">
                           {STEP_TITLES[step]}
                         </Dialog.Title>
                         <Dialog.Description className="onboard-subtitle">
@@ -600,42 +659,51 @@ function NewAgentDialogBody({
                             </Link>
                           </div>
                         ) : (
-                          <fieldset className="onboard-choices">
-                            <legend className="sr-only">Connected agent tools</legend>
-                            {connectedTools.map((tool) => {
-                              const selected = chosenAdapter === tool.harness;
-                              const key = `tool:${tool.harness}`;
-                              return (
-                                <label
-                                  key={tool.harness}
-                                  className="onboard-choice"
-                                  data-selected={selected ? "true" : undefined}
-                                  data-picked={pickedKey === key ? "true" : undefined}
-                                >
-                                  <input
-                                    type="radio"
-                                    name="onboard-tool"
-                                    className="onboard-radio"
-                                    value={tool.harness}
-                                    checked={selected}
-                                    onChange={() => {
-                                      setSelectedTool(tool.harness);
-                                      markPicked(key);
-                                      setError(null);
-                                    }}
+                          <div className="onboard-tool-section">
+                            <div
+                              ref={toolGridRef}
+                              role="radiogroup"
+                              aria-labelledby="onboard-step-title"
+                              className="onboard-tool-grid"
+                            >
+                              {connectedTools.map((tool, index) => {
+                                const selected = chosenAdapter === tool.harness;
+                                const key = `tool:${tool.harness}`;
+                                return (
+                                  <button
+                                    key={tool.harness}
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={selected}
+                                    tabIndex={selected || (!chosenAdapter && index === 0) ? 0 : -1}
+                                    className="onboard-tool-card"
+                                    data-selected={selected ? "true" : undefined}
+                                    data-picked={pickedKey === key ? "true" : undefined}
+                                    onClick={() => selectTool(tool.harness)}
+                                    onKeyDown={(e) => handleToolCardKeyDown(e, index)}
                                     disabled={submitting}
-                                  />
-                                  <span className="onboard-dot" aria-hidden="true" />
-                                  <span className="onboard-choice-body">
-                                    <span className="onboard-choice-name">{tool.label}</span>
-                                    <span className="onboard-choice-meta">
-                                      {toolLine(tool)}
+                                  >
+                                    <span className="onboard-tool-check" aria-hidden="true">
+                                      <Check className="h-3.5 w-3.5" strokeWidth={2.25} />
                                     </span>
-                                  </span>
-                                </label>
-                              );
-                            })}
-                          </fieldset>
+                                    <ToolIcon
+                                      harness={tool.harness}
+                                      className="onboard-tool-icon"
+                                    />
+                                    <span className="onboard-tool-name">{tool.label}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            {selectedToolInfo ? (
+                              <p
+                                className="onboard-tool-status"
+                                data-testid="onboard-tool-status"
+                              >
+                                {toolLine(selectedToolInfo)}
+                              </p>
+                            ) : null}
+                          </div>
                         )
                       ) : null}
 

@@ -99,17 +99,43 @@ describe("NewAgentDialog and agent onboarding", () => {
     await user.type(within(dialog).getByLabelText("What it does"), "Writes backend tests");
     await user.click(within(dialog).getByRole("button", { name: "Next" }));
 
-    // Step 2: only connected CLI tools, no HTTP or process.
+    // Step 2: square icon cards in an accessible radiogroup (no HTTP or process, no radio inputs).
     expect(within(dialog).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
     expect(within(dialog).getByText("2 of 3")).toBeInTheDocument();
     expect(within(dialog).getByTestId("onboard-progress")).toHaveAttribute("data-progress", "2/3");
-    expect(within(dialog).getByRole("radio", { name: /Claude Code/ })).toBeInTheDocument();
-    expect(within(dialog).getByRole("radio", { name: /Codex/ })).toBeInTheDocument();
-    expect(within(dialog).queryByText("Cursor")).toBeNull();
-    expect(within(dialog).queryByText("HTTP")).toBeNull();
-    expect(within(dialog).queryByText("Process")).toBeNull();
+    const group = within(dialog).getByRole("radiogroup", { name: "Which tool runs it?" });
+    expect(group.querySelector('input[type="radio"]')).toBeNull();
+    const claudeCard = within(group).getByRole("radio", { name: "Claude Code" });
+    const codexCard = within(group).getByRole("radio", { name: "Codex" });
+    expect(claudeCard).toHaveAttribute("aria-checked", "true");
+    expect(claudeCard).toHaveAttribute("data-selected", "true");
+    expect(codexCard).toHaveAttribute("aria-checked", "false");
+    expect(claudeCard.querySelector("svg[aria-hidden='true']")).not.toBeNull();
+    expect(within(group).queryByText("Cursor")).toBeNull();
+    expect(within(group).queryByText("HTTP")).toBeNull();
+    expect(within(group).queryByText("Process")).toBeNull();
+    // Description line sits below the grid for the selected tool only, not inside the card.
+    expect(claudeCard.textContent).toBe("Claude Code");
+    expect(within(dialog).getByTestId("onboard-tool-status")).toHaveTextContent(/Connected/);
 
-    await user.click(within(dialog).getByRole("radio", { name: /Codex/ }));
+    // Arrow keys move the selection and focus; Space and Enter pick a card.
+    claudeCard.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(codexCard).toHaveAttribute("aria-checked", "true");
+    expect(codexCard).toHaveAttribute("data-selected", "true");
+    expect(codexCard).toHaveFocus();
+    await user.keyboard("{ArrowLeft}");
+    expect(claudeCard).toHaveAttribute("aria-checked", "true");
+    expect(claudeCard).toHaveFocus();
+    await user.keyboard("{ArrowDown}");
+    expect(codexCard).toHaveAttribute("aria-checked", "true");
+    await user.keyboard(" ");
+    expect(codexCard).toHaveAttribute("aria-checked", "true");
+    await user.keyboard("{Enter}");
+    expect(codexCard).toHaveAttribute("aria-checked", "true");
+    // Pressing Enter on the card picks it and does not skip past step 2.
+    expect(within(dialog).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
+
     await user.click(within(dialog).getByRole("button", { name: "Next" }));
 
     // Step 3: reports to, defaulting to the first root (Ada).

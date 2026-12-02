@@ -11,6 +11,7 @@ import { useApi } from "../api/provider";
 import { hasHarnesses } from "../api/serverInfo";
 import type { HarnessInfo } from "../api/types";
 import { CopyCommand } from "../components/CopyCommand";
+import { ToolIcon } from "../components/agent/toolIcons";
 import { formatErrorMessage } from "../lib/errors";
 import { signInAdvice, toolLine } from "../lib/harness";
 
@@ -189,7 +190,10 @@ function ToolRow({ info }: { info: HarnessInfo }) {
     <li className="tool-row" data-testid={`tool-${info.harness}`} aria-label={info.label}>
       <div className="tool-line">
         <span className="tool-main">
-          <span className="tool-name">{info.label}</span>
+          <span className="tool-name">
+            <ToolIcon harness={info.harness} className="tool-row-icon" />
+            {info.label}
+          </span>
           <span className="tool-state" data-testid="tool-state">
             {toolLine(info)}
           </span>

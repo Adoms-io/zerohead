@@ -340,7 +340,117 @@
   outline-offset: 1px;
 }
 
-/* ---------- Tool & manager choice cards ---------- */
+/* ---------- Square tool icon cards (Step 2) ---------- */
+
+.onboard-tool-section {
+  display: grid;
+  gap: 14px;
+}
+
+.onboard-tool-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, 112px);
+  gap: 12px;
+}
+
+.onboard-tool-card {
+  position: relative;
+  width: 112px;
+  height: 112px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 14px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  background: var(--raised);
+  color: var(--text);
+  text-align: center;
+  cursor: pointer;
+  transition:
+    transform var(--motion-fast),
+    border-color var(--motion-fast),
+    background-color var(--motion-fast);
+}
+
+.onboard-tool-card:hover,
+.onboard-tool-card:focus-visible {
+  border-color: var(--field-line);
+  transform: translateY(-1px);
+}
+
+.onboard-tool-card:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.onboard-tool-card[data-selected="true"] {
+  border-color: var(--text);
+  background: var(--current);
+}
+
+.onboard-tool-card[data-picked="true"] {
+  animation: onboard-card-settle var(--motion-fast) both;
+}
+
+.onboard-tool-card:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.onboard-tool-check {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  color: var(--text);
+  opacity: 0;
+  transform: scale(0.85);
+  transition: opacity var(--motion-fast), transform var(--motion-fast);
+}
+
+.onboard-tool-card[data-selected="true"] .onboard-tool-check {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.onboard-tool-icon {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  color: var(--text-secondary);
+  transition: color var(--motion-fast);
+}
+
+.onboard-tool-card[data-selected="true"] .onboard-tool-icon {
+  color: var(--text);
+}
+
+.onboard-tool-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.onboard-tool-status {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+/* ---------- Manager choice cards (Step 3) ---------- */
 
 .onboard-choices {
   display: grid;
@@ -631,6 +741,23 @@
     min-height: 68px;
     padding: 14px 16px;
   }
+  .onboard-tool-grid {
+    grid-template-columns: repeat(auto-fill, 100px);
+    gap: 10px;
+  }
+  .onboard-tool-card {
+    width: 100px;
+    height: 100px;
+    padding: 12px 8px;
+    gap: 8px;
+  }
+  .onboard-tool-icon {
+    width: 26px;
+    height: 26px;
+  }
+  .onboard-tool-name {
+    font-size: 13px;
+  }
   .onboard-foot-bar {
     padding: 10px 16px max(12px, env(safe-area-inset-bottom));
   }
@@ -654,6 +781,10 @@
   .onboard-pane,
   .onboard-choice,
   .onboard-choice[data-picked="true"],
+  .onboard-tool-card,
+  .onboard-tool-card[data-picked="true"],
+  .onboard-tool-check,
+  .onboard-tool-icon,
   .onboard-progress-fill,
   .onboard-close,
   .onboard-input,
@@ -666,8 +797,13 @@
     transition: none !important;
   }
   .onboard-choice:hover,
-  .onboard-choice:has(:focus-visible) {
+  .onboard-choice:has(:focus-visible),
+  .onboard-tool-card:hover,
+  .onboard-tool-card:focus-visible {
     transform: none;
+  }
+  .onboard-pane[data-step-phase="out"] {
+    display: none;
   }
 }
 
@@ -675,6 +811,9 @@
 .onboard-screen[data-reduced-motion="true"] .onboard-col,
 .onboard-screen[data-reduced-motion="true"] .onboard-pane,
 .onboard-screen[data-reduced-motion="true"] .onboard-choice,
+.onboard-screen[data-reduced-motion="true"] .onboard-tool-card,
+.onboard-screen[data-reduced-motion="true"] .onboard-tool-check,
+.onboard-screen[data-reduced-motion="true"] .onboard-tool-icon,
 .onboard-screen[data-reduced-motion="true"] .onboard-progress-fill,
 .onboard-screen[data-reduced-motion="true"] .onboard-close,
 .onboard-screen[data-reduced-motion="true"] .onboard-input,
@@ -688,6 +827,12 @@
 }
 
 .onboard-screen[data-reduced-motion="true"] .onboard-choice:hover,
-.onboard-screen[data-reduced-motion="true"] .onboard-choice:has(:focus-visible) {
+.onboard-screen[data-reduced-motion="true"] .onboard-choice:has(:focus-visible),
+.onboard-screen[data-reduced-motion="true"] .onboard-tool-card:hover,
+.onboard-screen[data-reduced-motion="true"] .onboard-tool-card:focus-visible {
   transform: none;
+}
+
+.onboard-screen[data-reduced-motion="true"] .onboard-pane[data-step-phase="out"] {
+  display: none;
 }

@@ -88,13 +88,20 @@ for (const vp of VIEWPORTS) {
       await dialog.getByLabel("What it does").fill("Builds and tests backend services");
       await shoot(page, vp, "onboard-step-1");
 
-      // Step 2: Which tool runs it?
+      // Step 2: Which tool runs it? (5 connected tools as square icon cards).
       await dialog.getByRole("button", { name: "Next" }).click();
       await expect(dialog.getByRole("heading", { name: "Which tool runs it?" })).toBeVisible();
       await expect(dialog.getByText("2 of 3")).toBeVisible();
       await expect(dialog.getByTestId("onboard-progress")).toHaveAttribute("data-progress", "2/3");
-      await expect(dialog.getByRole("radio", { name: /Claude Code/ })).toBeChecked();
-      await shoot(page, vp, "onboard-step-2");
+      const toolGroup = dialog.getByRole("radiogroup", { name: "Which tool runs it?" });
+      await expect(toolGroup.getByRole("radio")).toHaveCount(5);
+      const claudeCard = toolGroup.getByRole("radio", { name: "Claude Code" });
+      await expect(claudeCard).toHaveAttribute("aria-checked", "true");
+      const cardBox = await claudeCard.boundingBox();
+      expect(cardBox).not.toBeNull();
+      expect(Math.round(cardBox!.width)).toBe(Math.round(cardBox!.height));
+      await expect(dialog.getByTestId("onboard-tool-status")).toContainText(/Connected/);
+      await shoot(page, vp, "onboard-step-2-five");
 
       // Step 3: Who does it report to?
       await dialog.getByRole("button", { name: "Next" }).click();
@@ -145,6 +152,55 @@ for (const vp of VIEWPORTS) {
       await expect(
         page.getByRole("main").getByText("Get to know the company and write your instructions"),
       ).toBeVisible({ timeout: 30_000 });
+
+      // Check reused icons on Settings -> Agent tools.
+      await page.goto(`${server.baseUrl}/settings/agent-tools`);
+      await expect(page.getByTestId("agent-tools")).toBeVisible();
+      await expect(page.getByTestId("tool-claude_code").locator("svg")).toBeVisible();
+      await shoot(page, vp, "onboard-agent-tools");
+
+      // Disconnect OpenCode and Pi -> 3 tools connected on Step 2.
+      await rpc(page, "harness.disconnect", { harness: "opencode" });
+      await rpc(page, "harness.disconnect", { harness: "pi" });
+      await page.goto(`${server.baseUrl}/agents`);
+      await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "New agent" }).click();
+      const threeDialog = page.getByRole("dialog");
+      await threeDialog.getByLabel("Name").fill("Cy");
+      await threeDialog.getByLabel("What it does").fill("Reviews pull requests");
+      await threeDialog.getByRole("button", { name: "Next" }).click();
+      await expect(threeDialog.getByRole("heading", { name: "Which tool runs it?" })).toBeVisible();
+      await expect(
+        threeDialog.getByRole("radiogroup", { name: "Which tool runs it?" }).getByRole("radio"),
+      ).toHaveCount(3);
+      await shoot(page, vp, "onboard-step-2-three");
+      await threeDialog.getByRole("button", { name: "Cancel" }).click();
+      await page
+        .getByRole("dialog", { name: "Discard unsaved changes?" })
+        .getByRole("button", { name: "Discard changes" })
+        .click();
+      await expect(threeDialog).toBeHidden();
+
+      // Disconnect Cursor and Codex -> 1 tool connected skips Step 2 automatically.
+      await rpc(page, "harness.disconnect", { harness: "cursor" });
+      await rpc(page, "harness.disconnect", { harness: "codex" });
+      await page.reload();
+      await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "New agent" }).click();
+      const oneDialog = page.getByRole("dialog");
+      await expect(oneDialog.getByText("1 of 2")).toBeVisible();
+      await oneDialog.getByLabel("Name").fill("Di");
+      await oneDialog.getByLabel("What it does").fill("Keeps docs current");
+      await oneDialog.getByRole("button", { name: "Next" }).click();
+      await expect(oneDialog.getByRole("heading", { name: "Who does it report to?" })).toBeVisible();
+      await expect(oneDialog.getByText("2 of 2")).toBeVisible();
+      await shoot(page, vp, "onboard-step-2-one-skipped");
+      await oneDialog.getByRole("button", { name: "Cancel" }).click();
+      await page
+        .getByRole("dialog", { name: "Discard unsaved changes?" })
+        .getByRole("button", { name: "Discard changes" })
+        .click();
+      await expect(oneDialog).toBeHidden();
 
       watch.assertClean();
     } finally {
@@ -209,13 +265,13 @@ test("records a short desktop video of the full-screen New agent flow", async ({
     await dialog.getByLabel("What it does").fill("Builds and tests backend services");
     await page.waitForTimeout(350);
 
-    // Step 1 -> Step 2 (forward slide + progress bar growth).
+    // Step 1 -> Step 2 (forward slide + progress bar growth + square icon cards).
     await dialog.getByRole("button", { name: "Next" }).click();
     await expect(dialog.getByRole("heading", { name: "Which tool runs it?" })).toBeVisible();
     await page.waitForTimeout(450);
 
     // Pick another card to show hover lift and settle, then go Back and Next again.
-    await dialog.getByRole("radio", { name: /Codex/ }).click({ force: true });
+    await dialog.getByRole("radio", { name: "Cursor" }).click();
     await page.waitForTimeout(350);
     await dialog.getByRole("button", { name: "Back" }).click();
     await expect(dialog.getByRole("heading", { name: "What should it do?" })).toBeVisible();
@@ -223,7 +279,7 @@ test("records a short desktop video of the full-screen New agent flow", async ({
     await dialog.getByRole("button", { name: "Next" }).click();
     await expect(dialog.getByRole("heading", { name: "Which tool runs it?" })).toBeVisible();
     await page.waitForTimeout(350);
-    await dialog.getByRole("radio", { name: /Claude Code/ }).click({ force: true });
+    await dialog.getByRole("radio", { name: "Claude Code" }).click();
     await page.waitForTimeout(350);
 
     // Step 2 -> Step 3.
