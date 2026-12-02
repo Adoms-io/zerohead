@@ -842,6 +842,8 @@ mod tests {
             hold_reason: None,
             holds: Vec::new(),
             instructions: String::new(),
+            instructions_author: None,
+            instructions_updated_at: None,
             created_at: 1_000_000,
             updated_at: 1_000_000,
         };

@@ -56,6 +56,7 @@ for (const size of SIZES) {
       // An agent whose tool is not connected.
       await openSection(page, size.isPhone, "Team");
       await page.getByRole("button", { name: "New agent" }).click();
+      await page.getByRole("button", { name: "More settings" }).click();
       await page.getByLabel("Name").fill("Ada");
       await page.getByLabel("Title").fill("Engineer");
       await page.getByLabel("Adapter").selectOption("claude_code");

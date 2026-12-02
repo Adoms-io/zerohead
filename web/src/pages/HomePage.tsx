@@ -99,7 +99,10 @@ export function HomePage() {
   } else if (state.agents.length === 0) {
     sub = (
       <>
-        You have no agents yet. Add one on <Link to="/agents" className="underline underline-offset-2">Team</Link>,
+        You have no agents yet. Add one on{" "}
+        <Link to="/agents" state={{ openNewAgent: true }} className="underline underline-offset-2">
+          Team
+        </Link>,
         then give it a task.
       </>
     );

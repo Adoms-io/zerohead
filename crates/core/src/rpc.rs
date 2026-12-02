@@ -416,6 +416,10 @@ pub struct AgentsCreateParams {
     pub heartbeat_interval_s: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// When true, create an introduction task assigned to the new agent and wake it once so it
+    /// can read company memory and write its own instructions. Defaults to false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introduce: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]

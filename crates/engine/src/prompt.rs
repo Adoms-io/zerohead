@@ -259,6 +259,8 @@ blockers cannot be set to done.
 current task. Stop and wait after you call it; you are run again when they decide.
 - approval_run: run a call to an outside tool that the owner approved, by the approval's ID \
 from these instructions.
+- set_my_instructions: write your own instructions (and optionally update your title). Only \
+allowed during your introduction task.
 
 Using company memory:
 - Search memory before starting work.
@@ -296,6 +298,8 @@ mod tests {
             hold_reason: None,
             holds: Vec::new(),
             instructions: "Write tests first.".into(),
+            instructions_author: None,
+            instructions_updated_at: None,
             created_at: 0,
             updated_at: 0,
         }

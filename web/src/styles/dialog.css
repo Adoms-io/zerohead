@@ -1,0 +1,329 @@
+/*
+ * Centred dialog and the step-by-step New agent flow.
+ * Tokens only (DESIGN.md: flat stone, water and light; no shadows, gradients or inline styles).
+ */
+
+.cdialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: var(--overlay);
+}
+
+.cdialog {
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 50;
+  width: min(calc(100vw - 24px), 480px);
+  max-height: min(90dvh, 720px);
+  display: flex;
+  flex-direction: column;
+  background: var(--page);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  overflow: hidden;
+  outline: none;
+}
+
+.cdialog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 20px 20px 0;
+}
+
+.cdialog-head-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.cdialog-title {
+  margin: 0;
+  font-family: var(--font-title);
+  font-weight: 400;
+  font-size: 26px;
+  line-height: 1.15;
+  letter-spacing: -0.015em;
+  color: var(--text);
+  text-wrap: balance;
+}
+
+.cdialog-step {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.cdialog-close {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  margin: -4px -6px 0 0;
+  border: 0;
+  border-radius: var(--rounded-control);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.cdialog-close:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.cdialog-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 18px 20px 20px;
+}
+
+/* ---------- New agent onboarding steps ---------- */
+
+.onboard-form {
+  display: grid;
+  gap: 16px;
+}
+
+.onboard-fields {
+  display: grid;
+  gap: 14px;
+}
+
+.onboard-field {
+  display: grid;
+  gap: 6px;
+}
+
+.onboard-label {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.onboard-input {
+  width: 100%;
+  height: 42px;
+  padding: 0 12px;
+  border: 1px solid var(--field-line);
+  border-radius: var(--rounded-input);
+  background: var(--raised);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+}
+
+.onboard-input::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+
+.onboard-input:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
+}
+
+.onboard-choices {
+  display: grid;
+  gap: 8px;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.onboard-choice {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 56px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-card);
+  background: var(--raised);
+  cursor: pointer;
+}
+
+.onboard-choice:hover {
+  border-color: var(--field-line);
+}
+
+.onboard-choice[data-selected="true"] {
+  border-color: var(--text);
+  background: var(--current);
+}
+
+.onboard-choice:has(:focus-visible) {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+.onboard-radio {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.onboard-dot {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 1.5px solid var(--field-line);
+}
+
+.onboard-choice[data-selected="true"] .onboard-dot {
+  border-color: var(--text);
+}
+
+.onboard-choice[data-selected="true"] .onboard-dot::after {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text);
+}
+
+.onboard-choice-body {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 2px;
+}
+
+.onboard-choice-name {
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.onboard-choice-meta {
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
+.onboard-empty {
+  display: grid;
+  justify-items: start;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: var(--rounded-card);
+  background: var(--raised);
+}
+
+.onboard-empty-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.onboard-note {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.onboard-error {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--rounded-control);
+  background: var(--raised);
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.onboard-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.onboard-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.onboard-more {
+  display: inline-flex;
+  align-items: center;
+  min-height: 34px;
+  padding: 0 2px;
+  border: 0;
+  border-radius: var(--rounded-control);
+  background: transparent;
+  font-size: 13px;
+  color: var(--text-muted);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.onboard-more:hover {
+  color: var(--text);
+}
+
+.cdialog .btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.cdialog .btn:disabled:hover {
+  background: transparent;
+}
+
+.cdialog .btn-main:disabled:hover {
+  background: var(--action);
+  border-color: var(--action);
+}
+
+@media (max-width: 599.98px) {
+  .cdialog {
+    width: calc(100vw - 20px);
+  }
+  .cdialog-head {
+    padding: 16px 16px 0;
+  }
+  .cdialog-title {
+    font-size: 24px;
+  }
+  .cdialog-body {
+    padding: 14px 16px 16px;
+  }
+  .cdialog-close {
+    width: 44px;
+    height: 44px;
+  }
+  .onboard-input {
+    height: 44px;
+  }
+  .onboard-more {
+    min-height: 44px;
+  }
+}
