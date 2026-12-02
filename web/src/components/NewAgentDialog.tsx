@@ -543,7 +543,7 @@ function NewAgentDialogBody({
                         Meet {createdAgent.name}
                       </Dialog.Title>
                       <Dialog.Description className="onboard-subtitle">
-                        It is reading your company&apos;s memory and writing its own instructions.
+                        It starts by reading your company&apos;s memory and writing its own instructions.
                       </Dialog.Description>
                     </div>
                     <div className="onboard-meet-actions">

@@ -167,7 +167,7 @@ describe("NewAgentDialog and agent onboarding", () => {
     expect(await within(dialog).findByRole("heading", { name: "Meet Cy" })).toBeInTheDocument();
     expect(within(dialog).getByTestId("onboard-progress")).toHaveAttribute("data-progress", "done");
     expect(
-      within(dialog).getByText("It is reading your company's memory and writing its own instructions."),
+      within(dialog).getByText("It starts by reading your company's memory and writing its own instructions."),
     ).toBeInTheDocument();
     expect(dialog.querySelector(".face[data-ring='working']")).not.toBeNull();
     expect(within(dialog).getByRole("button", { name: "Done" })).toBeInTheDocument();

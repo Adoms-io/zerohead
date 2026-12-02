@@ -256,15 +256,28 @@ impl CompanyDb {
         let actor = Actor::Agent(agent_id.clone());
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let intro_task_id: Option<String> = tx
+        let (intro_task_id, author): (Option<String>, Option<String>) = tx
             .query_row(
-                "SELECT intro_task_id FROM agents WHERE id = ?1",
+                "SELECT intro_task_id, instructions_author FROM agents WHERE id = ?1",
                 [agent_id.as_str()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?
             .ok_or_else(|| StoreError::NotFound(format!("agent {agent_id}")))?;
         if intro_task_id.as_deref() != Some(run_task_id.as_str()) {
+            return Ok(None);
+        }
+        // Once the owner has written the instructions they are the owner's: a later run on the
+        // introduction task (a comment wakes it) must not overwrite them. A closed task is over.
+        if author.is_some_and(|author| author != actor.to_string()) {
+            return Ok(None);
+        }
+        let open: bool = tx.query_row(
+            "SELECT status NOT IN ('done', 'cancelled') FROM tasks WHERE id = ?1",
+            [run_task_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if !open {
             return Ok(None);
         }
         tx.execute(
@@ -582,6 +595,50 @@ pub(crate) mod tests {
         assert_eq!(agent.instructions, "Existing");
         assert_eq!(agent.instructions_author, None);
         assert_eq!(agent.instructions_updated_at, None);
+    }
+
+    #[test]
+    fn the_agent_cannot_write_its_instructions_after_the_owner_has_or_once_the_task_is_closed() {
+        let (_dir, db) = company_db();
+        let (agent, task) = db
+            .create_agent_with_introduction(new_agent("Ada", None), "Intro", "Read memory.")
+            .unwrap();
+        let run = RunId::from("run".to_owned());
+        let write = |text: &str| {
+            db.set_agent_instructions_from_tool(&agent.id, &task.id, &run, text, None)
+                .unwrap()
+        };
+        assert!(
+            write("First draft").is_some(),
+            "its own draft, twice, is fine"
+        );
+        assert!(write("Second draft").is_some());
+
+        db.conn()
+            .execute(
+                "UPDATE agents SET instructions = 'Owner text', instructions_author = ?2 WHERE id = ?1",
+                params![agent.id.as_str(), Actor::User.to_string()],
+            )
+            .unwrap();
+        assert!(write("Overwrite").is_none(), "the owner's text is kept");
+        assert_eq!(db.get_agent(&agent.id).unwrap().instructions, "Owner text");
+
+        db.conn()
+            .execute(
+                "UPDATE agents SET instructions_author = NULL WHERE id = ?1",
+                [agent.id.as_str()],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE tasks SET status = 'done' WHERE id = ?1",
+                [task.id.as_str()],
+            )
+            .unwrap();
+        assert!(
+            write("After the end").is_none(),
+            "a closed introduction is over"
+        );
     }
 
     #[test]

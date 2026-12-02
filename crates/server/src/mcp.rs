@@ -415,7 +415,13 @@ const MAX_INSTRUCTIONS_CHARS: usize = 8000;
 
 fn has_disallowed_control_chars(text: &str) -> bool {
     text.chars()
-        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+        .any(|ch| (ch.is_control() && ch != '\n' && ch != '\t') || is_format_char(ch))
+}
+
+/// Invisible characters that reorder or hide text (bidirectional overrides and isolates, zero
+/// width characters), which `char::is_control` does not cover.
+fn is_format_char(ch: char) -> bool {
+    matches!(ch, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }
 
 /// The agent behind a tool call.
@@ -753,11 +759,11 @@ impl Caller<'_> {
         }
         let title = match args.title {
             Some(raw_title) => {
-                if has_disallowed_control_chars(&raw_title) {
-                    return Err(
-                        "title must not contain control characters other than newline and tab"
-                            .into(),
-                    );
+                if raw_title
+                    .chars()
+                    .any(|ch| ch.is_control() || is_format_char(ch))
+                {
+                    return Err("title must be one line with no control characters".into());
                 }
                 let trimmed = raw_title.trim();
                 if trimmed.is_empty() {
@@ -785,7 +791,9 @@ impl Caller<'_> {
             .map_err(|error| error.to_string())?;
         let Some(agent) = updated else {
             return Err(
-                "set_my_instructions can only be used during your introduction task".into(),
+                "set_my_instructions can only be used during your open introduction task, and \
+                 not after the owner has written your instructions"
+                    .into(),
             );
         };
         self.state
