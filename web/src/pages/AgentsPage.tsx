@@ -256,9 +256,7 @@ export function AgentsPage() {
             agents={agents}
             harnesses={tools.data}
             submitting={createAgent.isPending}
-            onCreate={async (params) => {
-              await createAgent.mutateAsync(params);
-            }}
+            onCreate={(params) => createAgent.mutateAsync(params)}
             onMoreSettings={() => setCreateMode("sheet")}
           />
           <Sheet

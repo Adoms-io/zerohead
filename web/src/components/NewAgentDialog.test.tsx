@@ -71,12 +71,13 @@ describe("NewAgentDialog and agent onboarding", () => {
       adapter: "codex",
     };
 
-    await renderInShell({
+    const { router } = await renderInShell({
       entry: "/agents",
       routes: ROUTES,
       serverApiLevel: 6,
       handlers: {
         "agents.list": () => ({ agents: [ADA, BO] }),
+        "agents.get": () => ({ agent: created }),
         "harness.list": () => ({ harnesses: TWO_CONNECTED }),
         "agents.create": (params) => {
           sent.push(params);
@@ -87,9 +88,12 @@ describe("NewAgentDialog and agent onboarding", () => {
 
     await user.click(await screen.findByRole("button", { name: "New agent" }));
     const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveAttribute("data-fullscreen", "true");
     expect(within(dialog).getByRole("heading", { name: "What should it do?" })).toBeInTheDocument();
     expect(within(dialog).getByText("1 of 3")).toBeInTheDocument();
+    expect(within(dialog).getByTestId("onboard-progress")).toHaveAttribute("data-progress", "1/3");
     expect(within(dialog).getByRole("button", { name: "More settings" })).toBeInTheDocument();
+    expect(within(dialog).getByLabelText("Name")).toHaveFocus();
 
     await user.type(within(dialog).getByLabelText("Name"), "Cy");
     await user.type(within(dialog).getByLabelText("What it does"), "Writes backend tests");
@@ -98,6 +102,7 @@ describe("NewAgentDialog and agent onboarding", () => {
     // Step 2: only connected CLI tools, no HTTP or process.
     expect(within(dialog).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
     expect(within(dialog).getByText("2 of 3")).toBeInTheDocument();
+    expect(within(dialog).getByTestId("onboard-progress")).toHaveAttribute("data-progress", "2/3");
     expect(within(dialog).getByRole("radio", { name: /Claude Code/ })).toBeInTheDocument();
     expect(within(dialog).getByRole("radio", { name: /Codex/ })).toBeInTheDocument();
     expect(within(dialog).queryByText("Cursor")).toBeNull();
@@ -110,6 +115,7 @@ describe("NewAgentDialog and agent onboarding", () => {
     // Step 3: reports to, defaulting to the first root (Ada).
     expect(within(dialog).getByRole("heading", { name: "Who does it report to?" })).toBeInTheDocument();
     expect(within(dialog).getByText("3 of 3")).toBeInTheDocument();
+    expect(within(dialog).getByTestId("onboard-progress")).toHaveAttribute("data-progress", "3/3");
     expect(within(dialog).getByRole("radio", { name: /Ada/ })).toBeChecked();
     expect(within(dialog).getByRole("radio", { name: /Bo/ })).not.toBeChecked();
     expect(
@@ -130,7 +136,19 @@ describe("NewAgentDialog and agent onboarding", () => {
     expect("adapter_config" in sent[0]!).toBe(false);
     expect("heartbeat_interval_s" in sent[0]!).toBe(false);
     expect("instructions" in sent[0]!).toBe(false);
+
+    // Meet screen after Create: working face, plain line, Open Cy and Done.
+    expect(await within(dialog).findByRole("heading", { name: "Meet Cy" })).toBeInTheDocument();
+    expect(within(dialog).getByTestId("onboard-progress")).toHaveAttribute("data-progress", "done");
+    expect(
+      within(dialog).getByText("It is reading your company's memory and writing its own instructions."),
+    ).toBeInTheDocument();
+    expect(dialog.querySelector(".face[data-ring='working']")).not.toBeNull();
+    expect(within(dialog).getByRole("button", { name: "Done" })).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole("button", { name: "Open Cy" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() => expect(router.state.location.pathname).toBe("/agents/agent-3"));
   });
 
   it("skips step 2 when exactly one tool is connected and skips step 3 when there are no agents", async () => {
@@ -172,6 +190,49 @@ describe("NewAgentDialog and agent onboarding", () => {
       trust: "trusted",
       introduce: true,
     });
+    expect(await within(dialog).findByRole("heading", { name: "Meet Ada" })).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  it("marks reduced motion on the flow and switches steps at once under prefers-reduced-motion", async () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as typeof window.matchMedia;
+    try {
+      const user = userEvent.setup();
+      await renderInShell({
+        entry: "/agents",
+        routes: ROUTES,
+        serverApiLevel: 6,
+        handlers: {
+          "agents.list": () => ({ agents: [ADA] }),
+          "harness.list": () => ({ harnesses: TWO_CONNECTED }),
+        },
+      });
+
+      await user.click(await screen.findByRole("button", { name: "New agent" }));
+      const dialog = await screen.findByRole("dialog");
+      expect(dialog).toHaveAttribute("data-reduced-motion", "true");
+
+      await user.type(within(dialog).getByLabelText("Name"), "Cy");
+      await user.type(within(dialog).getByLabelText("What it does"), "Writes tests");
+      await user.click(within(dialog).getByRole("button", { name: "Next" }));
+
+      expect(within(dialog).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
+      // No outgoing transition layer when reduced motion is active.
+      expect(dialog.querySelector("[data-step-phase='out']")).toBeNull();
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
   });
 
   it("skips only step 2 when one tool is connected and agents already exist", async () => {

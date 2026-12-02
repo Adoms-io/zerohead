@@ -1,123 +1,333 @@
 /*
- * Centred dialog and the step-by-step New agent flow.
- * Tokens only (DESIGN.md: flat stone, water and light; no shadows, gradients or inline styles).
+ * Full-screen New agent onboarding flow and its micro-animations.
+ * Tokens only (DESIGN.md: flat stone, water and light; narrow motion exception for this flow).
+ * No inline styles and no runtime-injected styles (hosted CSP).
  */
 
-.cdialog-overlay {
+.onboard-screen {
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
   position: fixed;
   inset: 0;
   z-index: 50;
-  background: var(--overlay);
-}
-
-.cdialog {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  z-index: 50;
-  width: min(calc(100vw - 24px), 480px);
-  max-height: min(90dvh, 720px);
+  width: 100vw;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   background: var(--page);
   color: var(--text);
-  border: 1px solid var(--line);
-  border-radius: var(--rounded-card);
-  overflow: hidden;
+  font-size: 14.5px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
   outline: none;
+  overflow: hidden;
+  animation: onboard-screen-in var(--motion-base) both;
 }
 
-.cdialog-head {
+.onboard-screen[data-motion-state="closing"] {
+  pointer-events: none;
+  animation: onboard-screen-out var(--motion-fast) both;
+}
+
+.onboard-screen[data-motion-state="closing"] .onboard-col {
+  animation: onboard-col-out var(--motion-fast) both;
+}
+
+@keyframes onboard-screen-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes onboard-screen-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes onboard-col-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes onboard-col-out {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+}
+
+/* ---------- Quiet top bar and progress line ---------- */
+
+.onboard-top {
+  flex: none;
   display: flex;
-  align-items: flex-start;
+  flex-direction: column;
+  background: var(--page);
+}
+
+.onboard-top-inner {
+  display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 20px 20px 0;
+  width: 100%;
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 14px 24px;
 }
 
-.cdialog-head-text {
-  min-width: 0;
-  flex: 1;
-}
-
-.cdialog-title {
+.onboard-step-label {
   margin: 0;
-  font-family: var(--font-title);
-  font-weight: 400;
-  font-size: 26px;
-  line-height: 1.15;
-  letter-spacing: -0.015em;
-  color: var(--text);
-  text-wrap: balance;
-}
-
-.cdialog-step {
-  margin: 4px 0 0;
   font-size: 13px;
+  font-weight: 500;
   line-height: 1.4;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
 
-.cdialog-close {
+.onboard-close {
   flex: none;
   display: inline-grid;
   place-items: center;
   width: 34px;
   height: 34px;
-  margin: -4px -6px 0 0;
+  margin-right: -6px;
   border: 0;
   border-radius: var(--rounded-control);
   background: transparent;
   color: var(--text-muted);
   cursor: pointer;
+  transition: background-color var(--motion-fast), color var(--motion-fast);
 }
 
-.cdialog-close:hover {
+.onboard-close:hover {
   background: var(--hover);
   color: var(--text);
 }
 
-.cdialog-body {
-  flex: 1;
-  overflow-y: auto;
-  padding: 18px 20px 20px;
+.onboard-close:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
 }
 
-/* ---------- New agent onboarding steps ---------- */
+.onboard-progress {
+  position: relative;
+  width: 100%;
+  height: 2px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.onboard-progress-fill {
+  width: 100%;
+  height: 100%;
+  background: var(--text);
+  transform-origin: left center;
+  transform: scaleX(0);
+  transition: transform var(--motion-base), background-color var(--motion-base);
+}
+
+.onboard-progress-fill[data-progress="1/3"] {
+  transform: scaleX(0.3333);
+}
+
+.onboard-progress-fill[data-progress="2/3"] {
+  transform: scaleX(0.6667);
+}
+
+.onboard-progress-fill[data-progress="3/3"] {
+  transform: scaleX(1);
+}
+
+.onboard-progress-fill[data-progress="1/2"] {
+  transform: scaleX(0.5);
+}
+
+.onboard-progress-fill[data-progress="2/2"] {
+  transform: scaleX(1);
+}
+
+.onboard-progress-fill[data-progress="1/1"] {
+  transform: scaleX(1);
+}
+
+.onboard-progress-fill[data-progress="done"] {
+  transform: scaleX(1);
+  background: var(--water);
+}
+
+/* ---------- Centred question column ---------- */
 
 .onboard-form {
-  display: grid;
-  gap: 16px;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
+
+.onboard-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 40px 24px 32px;
+}
+
+.onboard-col {
+  width: 100%;
+  max-width: 560px;
+  margin: auto;
+  padding: 12px 0;
+  animation: onboard-col-in var(--motion-base) both;
+}
+
+.onboard-stage {
+  position: relative;
+  display: grid;
+}
+
+.onboard-pane {
+  grid-area: 1 / 1;
+  display: grid;
+  gap: 28px;
+  min-width: 0;
+}
+
+.onboard-pane[data-step-phase="in"][data-step-dir="forward"] {
+  animation: onboard-step-in-forward var(--motion-base) both;
+}
+
+.onboard-pane[data-step-phase="in"][data-step-dir="back"] {
+  animation: onboard-step-in-back var(--motion-base) both;
+}
+
+.onboard-pane[data-step-phase="out"] {
+  pointer-events: none;
+  user-select: none;
+}
+
+.onboard-pane[data-step-phase="out"][data-step-dir="forward"] {
+  animation: onboard-step-out-forward var(--motion-base) both;
+}
+
+.onboard-pane[data-step-phase="out"][data-step-dir="back"] {
+  animation: onboard-step-out-back var(--motion-base) both;
+}
+
+@keyframes onboard-step-in-forward {
+  from {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes onboard-step-out-forward {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(-16px);
+  }
+}
+
+@keyframes onboard-step-in-back {
+  from {
+    opacity: 0;
+    transform: translateX(-16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes onboard-step-out-back {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(16px);
+  }
+}
+
+.onboard-head {
+  display: grid;
+  gap: 10px;
+}
+
+.onboard-title {
+  margin: 0;
+  font-family: var(--font-title);
+  font-weight: 400;
+  font-size: clamp(30px, 4.5vw, 38px);
+  line-height: 1.12;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  text-wrap: balance;
+}
+
+.onboard-subtitle {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+/* ---------- Form fields ---------- */
 
 .onboard-fields {
   display: grid;
-  gap: 14px;
+  gap: 20px;
 }
 
 .onboard-field {
   display: grid;
-  gap: 6px;
+  gap: 8px;
 }
 
 .onboard-label {
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 500;
   color: var(--text-secondary);
 }
 
 .onboard-input {
   width: 100%;
-  height: 42px;
-  padding: 0 12px;
+  height: 48px;
+  padding: 0 14px;
   border: 1px solid var(--field-line);
   border-radius: var(--rounded-input);
   background: var(--raised);
   color: var(--text);
   font: inherit;
   font-size: 16px;
+  transition: border-color var(--motion-fast), background-color var(--motion-fast);
 }
 
 .onboard-input::placeholder {
@@ -130,9 +340,11 @@
   outline-offset: 1px;
 }
 
+/* ---------- Tool & manager choice cards ---------- */
+
 .onboard-choices {
   display: grid;
-  gap: 8px;
+  gap: 10px;
   border: 0;
   margin: 0;
   padding: 0;
@@ -142,22 +354,41 @@
   position: relative;
   display: flex;
   align-items: center;
-  gap: 12px;
-  min-height: 56px;
-  padding: 12px 14px;
+  gap: 14px;
+  min-height: 74px;
+  padding: 16px 18px;
   border: 1px solid var(--line);
   border-radius: var(--rounded-card);
   background: var(--raised);
   cursor: pointer;
+  transition:
+    transform var(--motion-fast),
+    border-color var(--motion-fast),
+    background-color var(--motion-fast);
 }
 
-.onboard-choice:hover {
+.onboard-choice:hover,
+.onboard-choice:has(:focus-visible) {
   border-color: var(--field-line);
+  transform: translateY(-1px);
 }
 
 .onboard-choice[data-selected="true"] {
   border-color: var(--text);
   background: var(--current);
+}
+
+.onboard-choice[data-picked="true"] {
+  animation: onboard-card-settle var(--motion-fast) both;
+}
+
+@keyframes onboard-card-settle {
+  0% {
+    transform: scale(0.992);
+  }
+  100% {
+    transform: scale(1);
+  }
 }
 
 .onboard-choice:has(:focus-visible) {
@@ -179,10 +410,11 @@
   flex: none;
   display: grid;
   place-items: center;
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   border-radius: 50%;
   border: 1.5px solid var(--field-line);
+  transition: border-color var(--motion-fast);
 }
 
 .onboard-choice[data-selected="true"] .onboard-dot {
@@ -191,8 +423,8 @@
 
 .onboard-choice[data-selected="true"] .onboard-dot::after {
   content: "";
-  width: 8px;
-  height: 8px;
+  width: 9px;
+  height: 9px;
   border-radius: 50%;
   background: var(--text);
 }
@@ -201,11 +433,11 @@
   min-width: 0;
   flex: 1;
   display: grid;
-  gap: 2px;
+  gap: 3px;
 }
 
 .onboard-choice-name {
-  font-size: 14.5px;
+  font-size: 15.5px;
   font-weight: 600;
   line-height: 1.35;
   color: var(--text);
@@ -213,7 +445,7 @@
 }
 
 .onboard-choice-meta {
-  font-size: 13px;
+  font-size: 13.5px;
   line-height: 1.4;
   color: var(--text-muted);
   overflow-wrap: anywhere;
@@ -222,29 +454,30 @@
 .onboard-empty {
   display: grid;
   justify-items: start;
-  gap: 12px;
-  padding: 14px 16px;
+  gap: 14px;
+  padding: 18px 20px;
+  border: 1px solid var(--line);
   border-radius: var(--rounded-card);
   background: var(--raised);
 }
 
 .onboard-empty-text {
   margin: 0;
-  font-size: 14px;
+  font-size: 14.5px;
   line-height: 1.5;
   color: var(--text-secondary);
 }
 
 .onboard-note {
   margin: 0;
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: 13.5px;
+  line-height: 1.5;
   color: var(--text-muted);
 }
 
 .onboard-error {
-  margin: 0;
-  padding: 10px 12px;
+  margin: 16px 0 0;
+  padding: 11px 14px;
   border: 1px solid var(--line);
   border-radius: var(--rounded-control);
   background: var(--raised);
@@ -253,14 +486,24 @@
   color: var(--text);
 }
 
+/* ---------- Bottom bar (reachable above mobile keyboard) ---------- */
+
+.onboard-foot-bar {
+  flex: none;
+  border-top: 1px solid var(--line);
+  background: var(--page);
+  padding: 14px 24px max(14px, env(safe-area-inset-bottom));
+}
+
 .onboard-foot {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding-top: 12px;
-  border-top: 1px solid var(--line);
+  width: 100%;
+  max-width: 560px;
+  margin: 0 auto;
 }
 
 .onboard-foot-actions {
@@ -273,57 +516,178 @@
 .onboard-more {
   display: inline-flex;
   align-items: center;
-  min-height: 34px;
+  min-height: 36px;
   padding: 0 2px;
   border: 0;
   border-radius: var(--rounded-control);
   background: transparent;
-  font-size: 13px;
+  font-size: 13.5px;
   color: var(--text-muted);
   text-decoration: underline;
   text-underline-offset: 3px;
   cursor: pointer;
+  transition: color var(--motion-fast);
 }
 
 .onboard-more:hover {
   color: var(--text);
 }
 
-.cdialog .btn:disabled {
+.onboard-screen .btn {
+  height: 38px;
+  padding: 0 16px;
+  font-size: 14px;
+}
+
+.onboard-screen .btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
 
-.cdialog .btn:disabled:hover {
+.onboard-screen .btn:disabled:hover {
   background: transparent;
 }
 
-.cdialog .btn-main:disabled:hover {
+.onboard-screen .btn-main:disabled:hover {
   background: var(--action);
   border-color: var(--action);
 }
 
+/* ---------- Meet <name> screen ---------- */
+
+.onboard-meet {
+  display: grid;
+  justify-items: start;
+  gap: 24px;
+}
+
+.onboard-meet-face {
+  padding: 4px;
+  animation: onboard-meet-in var(--motion-base) both;
+}
+
+.onboard-meet-face .face {
+  --ring-gap: var(--page);
+  width: 56px;
+  height: 56px;
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.onboard-meet-text {
+  display: grid;
+  gap: 10px;
+  animation: onboard-meet-in var(--motion-base) 90ms both;
+}
+
+.onboard-meet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding-top: 4px;
+  animation: onboard-meet-in var(--motion-base) 150ms both;
+}
+
+@keyframes onboard-meet-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ---------- Small screens (360 px phones) ---------- */
+
 @media (max-width: 599.98px) {
-  .cdialog {
-    width: calc(100vw - 20px);
+  .onboard-top-inner {
+    padding: 8px 16px;
   }
-  .cdialog-head {
-    padding: 16px 16px 0;
-  }
-  .cdialog-title {
-    font-size: 24px;
-  }
-  .cdialog-body {
-    padding: 14px 16px 16px;
-  }
-  .cdialog-close {
+  .onboard-close {
     width: 44px;
     height: 44px;
+    margin-right: -8px;
+  }
+  .onboard-scroll {
+    padding: 20px 16px 20px;
+  }
+  .onboard-col {
+    margin: 0 auto;
+    padding: 4px 0 8px;
+  }
+  .onboard-pane {
+    gap: 22px;
+  }
+  .onboard-title {
+    font-size: 28px;
   }
   .onboard-input {
-    height: 44px;
+    height: 48px;
+  }
+  .onboard-choice {
+    min-height: 68px;
+    padding: 14px 16px;
+  }
+  .onboard-foot-bar {
+    padding: 10px 16px max(12px, env(safe-area-inset-bottom));
   }
   .onboard-more {
     min-height: 44px;
   }
+  .onboard-screen .btn {
+    height: 44px;
+    min-width: 44px;
+    padding: 0 16px;
+  }
+}
+
+/* ---------- Reduced motion ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  .onboard-screen,
+  .onboard-screen[data-motion-state="closing"],
+  .onboard-col,
+  .onboard-screen[data-motion-state="closing"] .onboard-col,
+  .onboard-pane,
+  .onboard-choice,
+  .onboard-choice[data-picked="true"],
+  .onboard-progress-fill,
+  .onboard-close,
+  .onboard-input,
+  .onboard-dot,
+  .onboard-more,
+  .onboard-meet-face,
+  .onboard-meet-text,
+  .onboard-meet-actions {
+    animation: none !important;
+    transition: none !important;
+  }
+  .onboard-choice:hover,
+  .onboard-choice:has(:focus-visible) {
+    transform: none;
+  }
+}
+
+.onboard-screen[data-reduced-motion="true"],
+.onboard-screen[data-reduced-motion="true"] .onboard-col,
+.onboard-screen[data-reduced-motion="true"] .onboard-pane,
+.onboard-screen[data-reduced-motion="true"] .onboard-choice,
+.onboard-screen[data-reduced-motion="true"] .onboard-progress-fill,
+.onboard-screen[data-reduced-motion="true"] .onboard-close,
+.onboard-screen[data-reduced-motion="true"] .onboard-input,
+.onboard-screen[data-reduced-motion="true"] .onboard-dot,
+.onboard-screen[data-reduced-motion="true"] .onboard-more,
+.onboard-screen[data-reduced-motion="true"] .onboard-meet-face,
+.onboard-screen[data-reduced-motion="true"] .onboard-meet-text,
+.onboard-screen[data-reduced-motion="true"] .onboard-meet-actions {
+  animation: none !important;
+  transition: none !important;
+}
+
+.onboard-screen[data-reduced-motion="true"] .onboard-choice:hover,
+.onboard-screen[data-reduced-motion="true"] .onboard-choice:has(:focus-visible) {
+  transform: none;
 }

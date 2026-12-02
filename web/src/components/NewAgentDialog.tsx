@@ -1,5 +1,14 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
-import { Link } from "react-router";
+import * as Dialog from "@radix-ui/react-dialog";
+import { X } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
+import { Link, useNavigate } from "react-router";
 import type {
   AdapterKind,
   Agent,
@@ -10,10 +19,11 @@ import type {
 } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
 import { AGENT_TOOLS_PATH, isHarnessAdapter, toolLine } from "../lib/harness";
-import { CenterDialog } from "./CenterDialog";
+import { AgentFace } from "./AgentFace";
 import { useUnsavedGuard } from "./UnsavedGuard";
 
 type StepId = "role" | "tool" | "manager";
+type StepDir = "none" | "forward" | "back";
 
 const STEP_TITLES: Record<StepId, string> = {
   role: "What should it do?",
@@ -21,7 +31,41 @@ const STEP_TITLES: Record<StepId, string> = {
   manager: "Who does it report to?",
 };
 
+const STEP_SUBTITLES: Record<StepId, string> = {
+  role: "Give it a name and one line so you and the team know what to hand it.",
+  tool: "Each run uses the command-line tool you connected on this computer.",
+  manager: "It can see tasks assigned to itself and anyone below it in the tree.",
+};
+
 const MAX_TITLE_CHARS = 200;
+const STEP_TRANSITION_MS = 220;
+const CLOSE_TRANSITION_MS = 150;
+const PICK_SETTLE_MS = 160;
+
+/** Follows prefers-reduced-motion so CSS and step transitions stop together. */
+function useReducedMotion(): boolean {
+  const [reduced, setReduced] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    setReduced(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setReduced(e.matches);
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    return undefined;
+  }, []);
+
+  return reduced;
+}
 
 /** Orders agents in org-tree order (roots first, then their reports). */
 function orderAgentsTree(agents: readonly Agent[]): Agent[] {
@@ -57,7 +101,7 @@ export interface NewAgentDialogProps {
   agents: Agent[];
   harnesses: HarnessInfo[] | undefined;
   submitting: boolean;
-  onCreate: (params: AgentsCreateParams) => Promise<void>;
+  onCreate: (params: AgentsCreateParams) => Promise<Agent>;
   onMoreSettings: () => void;
 }
 
@@ -91,8 +135,14 @@ interface BodyProps {
   agents: Agent[];
   harnesses: HarnessInfo[] | undefined;
   submitting: boolean;
-  onCreate: (params: AgentsCreateParams) => Promise<void>;
+  onCreate: (params: AgentsCreateParams) => Promise<Agent>;
   onMoreSettings: () => void;
+}
+
+interface LeavingStep {
+  step: StepId;
+  dir: "forward" | "back";
+  seq: number;
 }
 
 function NewAgentDialogBody({
@@ -104,7 +154,9 @@ function NewAgentDialogBody({
   onCreate,
   onMoreSettings,
 }: BodyProps) {
+  const navigate = useNavigate();
   const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
+  const reducedMotion = useReducedMotion();
 
   const connectedTools = useMemo(
     () =>
@@ -128,6 +180,12 @@ function NewAgentDialogBody({
   }, [harnesses, connectedTools.length, orderedAgents.length]);
 
   const [stepIndex, setStepIndex] = useState(0);
+  const [stepDir, setStepDir] = useState<StepDir>("none");
+  const [leaving, setLeaving] = useState<LeavingStep | null>(null);
+  const [closing, setClosing] = useState(false);
+  const [pickedKey, setPickedKey] = useState<string | null>(null);
+  const [createdAgent, setCreatedAgent] = useState<Agent | null>(null);
+
   const [name, setName] = useState("");
   const [roleSentence, setRoleSentence] = useState("");
   const [selectedTool, setSelectedTool] = useState<AdapterKind | null>(
@@ -136,10 +194,27 @@ function NewAgentDialogBody({
   const [reportsTo, setReportsTo] = useState<string>(firstRootId);
   const [error, setError] = useState<string | null>(null);
 
+  const activePaneRef = useRef<HTMLDivElement>(null);
+  const seqRef = useRef(0);
+  const stepTimerRef = useRef<number | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const pickTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(false);
+
+  // Clear pending timers on unmount.
+  useEffect(() => {
+    return () => {
+      if (stepTimerRef.current !== null) window.clearTimeout(stepTimerRef.current);
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+      if (pickTimerRef.current !== null) window.clearTimeout(pickTimerRef.current);
+    };
+  }, []);
+
   // Clamp step index if the step list shrinks while open (e.g., harnesses finish loading with 1 tool).
   const safeIndex = Math.min(stepIndex, steps.length - 1);
   const step = steps[safeIndex]!;
   const isLastStep = safeIndex === steps.length - 1;
+  const activeView = createdAgent ? "meet" : step;
 
   // Resolve the chosen adapter: the sole connected tool when skipped, else the selected one.
   const chosenAdapter: AdapterKind | null =
@@ -149,20 +224,96 @@ function NewAgentDialogBody({
         ? selectedTool
         : (connectedTools[0]?.harness ?? null);
 
-  const dirty = name.trim().length > 0 || roleSentence.trim().length > 0;
+  const dirty =
+    createdAgent === null &&
+    (name.trim().length > 0 || roleSentence.trim().length > 0);
 
   useEffect(() => {
     setUnsavedGuard(dirty);
     return () => setUnsavedGuard(false);
   }, [dirty, setUnsavedGuard]);
 
-  function requestClose() {
-    if (submitting) return;
-    if (dirty) {
-      confirmLeave(onClose);
-    } else {
-      onClose();
+  const focusActiveStep = useCallback(() => {
+    const pane = activePaneRef.current;
+    if (!pane) return;
+    if (activeView === "role") {
+      pane.querySelector<HTMLInputElement>("#onboard-agent-name")?.focus();
+      return;
     }
+    if (activeView === "tool" || activeView === "manager") {
+      const checked = pane.querySelector<HTMLInputElement>('input[type="radio"]:checked');
+      if (checked) {
+        checked.focus();
+        return;
+      }
+      const firstInput = pane.querySelector<HTMLElement>('input[type="radio"], a[href]');
+      firstInput?.focus();
+      return;
+    }
+    pane.querySelector<HTMLButtonElement>("button")?.focus();
+  }, [activeView]);
+
+  // Move focus to the first control whenever the active step changes (initial focus is handled by onOpenAutoFocus).
+  useEffect(() => {
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      return;
+    }
+    focusActiveStep();
+  }, [activeView, focusActiveStep]);
+
+  const finishClose = useCallback(() => {
+    if (closing) return;
+    setUnsavedGuard(false);
+    if (reducedMotion) {
+      onClose();
+      return;
+    }
+    setClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      onClose();
+    }, CLOSE_TRANSITION_MS);
+  }, [closing, onClose, reducedMotion, setUnsavedGuard]);
+
+  function requestClose() {
+    if (submitting || closing) return;
+    if (dirty) {
+      confirmLeave(finishClose);
+    } else {
+      finishClose();
+    }
+  }
+
+  function transitionTo(nextIndex: number, dir: "forward" | "back") {
+    if (stepTimerRef.current !== null) {
+      window.clearTimeout(stepTimerRef.current);
+      stepTimerRef.current = null;
+    }
+    if (reducedMotion) {
+      setLeaving(null);
+      setStepDir("none");
+      setStepIndex(nextIndex);
+      return;
+    }
+    seqRef.current += 1;
+    const seq = seqRef.current;
+    setLeaving({ step, dir, seq });
+    setStepDir(dir);
+    setStepIndex(nextIndex);
+    stepTimerRef.current = window.setTimeout(() => {
+      setLeaving((cur) => (cur && cur.seq === seq ? null : cur));
+    }, STEP_TRANSITION_MS);
+  }
+
+  function markPicked(key: string) {
+    if (reducedMotion) return;
+    if (pickTimerRef.current !== null) {
+      window.clearTimeout(pickTimerRef.current);
+    }
+    setPickedKey(key);
+    pickTimerRef.current = window.setTimeout(() => {
+      setPickedKey((cur) => (cur === key ? null : cur));
+    }, PICK_SETTLE_MS);
   }
 
   function handleMoreSettings() {
@@ -173,6 +324,13 @@ function NewAgentDialogBody({
   function handleGoToTools() {
     setUnsavedGuard(false);
     onClose();
+  }
+
+  function handleOpenAgent() {
+    if (!createdAgent) return;
+    setUnsavedGuard(false);
+    onClose();
+    void navigate(`/agents/${createdAgent.id}`);
   }
 
   const noToolAvailable =
@@ -186,7 +344,7 @@ function NewAgentDialogBody({
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (submitting) return;
+    if (submitting || closing || createdAgent) return;
 
     if (step === "role") {
       if (!name.trim()) {
@@ -202,7 +360,7 @@ function NewAgentDialogBody({
     if (!isLastStep) {
       if (step === "tool" && noToolAvailable) return;
       setError(null);
-      setStepIndex(safeIndex + 1);
+      transitionTo(safeIndex + 1, "forward");
       return;
     }
 
@@ -210,7 +368,7 @@ function NewAgentDialogBody({
 
     setError(null);
     try {
-      await onCreate({
+      const agent = await onCreate({
         company_id: companyId,
         name: name.trim(),
         title: roleSentence.trim(),
@@ -220,224 +378,393 @@ function NewAgentDialogBody({
         introduce: true,
       });
       setUnsavedGuard(false);
-      onClose();
+      if (stepTimerRef.current !== null) {
+        window.clearTimeout(stepTimerRef.current);
+        stepTimerRef.current = null;
+      }
+      if (!reducedMotion) {
+        seqRef.current += 1;
+        const seq = seqRef.current;
+        setLeaving({ step, dir: "forward", seq });
+        setStepDir("forward");
+        stepTimerRef.current = window.setTimeout(() => {
+          setLeaving((cur) => (cur && cur.seq === seq ? null : cur));
+        }, STEP_TRANSITION_MS);
+      } else {
+        setLeaving(null);
+        setStepDir("none");
+      }
+      setCreatedAgent(agent);
     } catch (err) {
       setError(formatErrorMessage(err, "Could not create agent."));
     }
   }
 
+  const progressValue = createdAgent ? "done" : `${safeIndex + 1}/${steps.length}`;
+  const stepLabel = createdAgent ? "Ready" : `${safeIndex + 1} of ${steps.length}`;
+
+  function renderLeavingPreview(prev: StepId) {
+    return (
+      <div className="onboard-head">
+        <p className="onboard-title">{STEP_TITLES[prev]}</p>
+        <p className="onboard-subtitle">{STEP_SUBTITLES[prev]}</p>
+      </div>
+    );
+  }
+
   return (
-    <CenterDialog
+    <Dialog.Root
       open
       onOpenChange={(next) => {
         if (!next) requestClose();
       }}
-      title={STEP_TITLES[step]}
-      stepLabel={`${safeIndex + 1} of ${steps.length}`}
     >
-      <form className="onboard-form" onSubmit={handleSubmit} noValidate>
-        {step === "role" ? (
-          <div className="onboard-fields">
-            <div className="onboard-field">
-              <label htmlFor="onboard-agent-name" className="onboard-label">
-                Name
-              </label>
-              <input
-                id="onboard-agent-name"
-                className="onboard-input"
-                type="text"
-                placeholder="Ada"
-                value={name}
-                onChange={(e) => {
-                  setName(e.target.value);
-                  setError(null);
-                }}
-                disabled={submitting}
-                required
-                autoFocus
+      <Dialog.Portal>
+        <Dialog.Content
+          className="onboard-screen"
+          data-fullscreen="true"
+          data-motion-state={closing ? "closing" : "open"}
+          data-reduced-motion={reducedMotion ? "true" : undefined}
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            focusActiveStep();
+          }}
+        >
+          <header className="onboard-top">
+            <div className="onboard-top-inner">
+              <p className="onboard-step-label">{stepLabel}</p>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  aria-label="Close"
+                  className="onboard-close"
+                  disabled={submitting || closing}
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </Dialog.Close>
+            </div>
+            <div className="onboard-progress" aria-hidden="true">
+              <div
+                className="onboard-progress-fill"
+                data-testid="onboard-progress"
+                data-progress={progressValue}
               />
             </div>
+          </header>
 
-            <div className="onboard-field">
-              <label htmlFor="onboard-agent-title" className="onboard-label">
-                What it does
-              </label>
-              <input
-                id="onboard-agent-title"
-                className="onboard-input"
-                type="text"
-                placeholder="Builds and tests changes in the main repo"
-                maxLength={MAX_TITLE_CHARS}
-                value={roleSentence}
-                onChange={(e) => {
-                  setRoleSentence(e.target.value);
-                  setError(null);
-                }}
-                disabled={submitting}
-                required
-              />
-            </div>
-          </div>
-        ) : null}
+          {createdAgent ? (
+            <div className="onboard-scroll">
+              <div className="onboard-col">
+                <div className="onboard-stage">
+                  {leaving ? (
+                    <div
+                      key={`out-${leaving.seq}`}
+                      className="onboard-pane"
+                      data-step-phase="out"
+                      data-step-dir={leaving.dir}
+                      aria-hidden="true"
+                    >
+                      {renderLeavingPreview(leaving.step)}
+                    </div>
+                  ) : null}
 
-        {step === "tool" ? (
-          harnesses === undefined ? (
-            <p className="onboard-note">Checking connected agent tools…</p>
-          ) : connectedTools.length === 0 ? (
-            <div className="onboard-empty">
-              <p className="onboard-empty-text">
-                No agent tool is connected yet. Connect one first so this agent can run.
-              </p>
-              <Link to={AGENT_TOOLS_PATH} className="btn" onClick={handleGoToTools}>
-                Open Agent tools
-              </Link>
+                  <div
+                    ref={activePaneRef}
+                    key="in-meet"
+                    className="onboard-pane onboard-meet"
+                    data-step-phase={stepDir !== "none" ? "in" : undefined}
+                    data-step-dir={stepDir !== "none" ? stepDir : undefined}
+                  >
+                    <div className="onboard-meet-face">
+                      <AgentFace name={createdAgent.name} ring="working" />
+                    </div>
+                    <div className="onboard-meet-text">
+                      <Dialog.Title className="onboard-title">
+                        Meet {createdAgent.name}
+                      </Dialog.Title>
+                      <Dialog.Description className="onboard-subtitle">
+                        It is reading your company&apos;s memory and writing its own instructions.
+                      </Dialog.Description>
+                    </div>
+                    <div className="onboard-meet-actions">
+                      <button
+                        type="button"
+                        className="btn btn-main"
+                        onClick={handleOpenAgent}
+                      >
+                        Open {createdAgent.name}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={finishClose}
+                      >
+                        Done
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
             </div>
           ) : (
-            <fieldset className="onboard-choices">
-              <legend className="sr-only">Connected agent tools</legend>
-              {connectedTools.map((tool) => {
-                const selected = chosenAdapter === tool.harness;
-                return (
-                  <label
-                    key={tool.harness}
-                    className="onboard-choice"
-                    data-selected={selected ? "true" : undefined}
-                  >
-                    <input
-                      type="radio"
-                      name="onboard-tool"
-                      className="onboard-radio"
-                      value={tool.harness}
-                      checked={selected}
-                      onChange={() => {
-                        setSelectedTool(tool.harness);
+            <form className="onboard-form" onSubmit={handleSubmit} noValidate>
+              <div className="onboard-scroll">
+                <div className="onboard-col">
+                  <div className="onboard-stage">
+                    {leaving ? (
+                      <div
+                        key={`out-${leaving.seq}`}
+                        className="onboard-pane"
+                        data-step-phase="out"
+                        data-step-dir={leaving.dir}
+                        aria-hidden="true"
+                      >
+                        {renderLeavingPreview(leaving.step)}
+                      </div>
+                    ) : null}
+
+                    <div
+                      ref={activePaneRef}
+                      key={`in-${step}`}
+                      className="onboard-pane"
+                      data-step-phase={stepDir !== "none" ? "in" : undefined}
+                      data-step-dir={stepDir !== "none" ? stepDir : undefined}
+                    >
+                      <div className="onboard-head">
+                        <Dialog.Title className="onboard-title">
+                          {STEP_TITLES[step]}
+                        </Dialog.Title>
+                        <Dialog.Description className="onboard-subtitle">
+                          {STEP_SUBTITLES[step]}
+                        </Dialog.Description>
+                      </div>
+
+                      {step === "role" ? (
+                        <div className="onboard-fields">
+                          <div className="onboard-field">
+                            <label htmlFor="onboard-agent-name" className="onboard-label">
+                              Name
+                            </label>
+                            <input
+                              id="onboard-agent-name"
+                              className="onboard-input"
+                              type="text"
+                              placeholder="Ada"
+                              value={name}
+                              onChange={(e) => {
+                                setName(e.target.value);
+                                setError(null);
+                              }}
+                              disabled={submitting}
+                              required
+                            />
+                          </div>
+
+                          <div className="onboard-field">
+                            <label htmlFor="onboard-agent-title" className="onboard-label">
+                              What it does
+                            </label>
+                            <input
+                              id="onboard-agent-title"
+                              className="onboard-input"
+                              type="text"
+                              placeholder="Builds and tests changes in the main repo"
+                              maxLength={MAX_TITLE_CHARS}
+                              value={roleSentence}
+                              onChange={(e) => {
+                                setRoleSentence(e.target.value);
+                                setError(null);
+                              }}
+                              disabled={submitting}
+                              required
+                            />
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {step === "tool" ? (
+                        harnesses === undefined ? (
+                          <p className="onboard-note">Checking connected agent tools…</p>
+                        ) : connectedTools.length === 0 ? (
+                          <div className="onboard-empty">
+                            <p className="onboard-empty-text">
+                              No agent tool is connected yet. Connect one first so this agent can run.
+                            </p>
+                            <Link
+                              to={AGENT_TOOLS_PATH}
+                              className="btn"
+                              onClick={handleGoToTools}
+                            >
+                              Open Agent tools
+                            </Link>
+                          </div>
+                        ) : (
+                          <fieldset className="onboard-choices">
+                            <legend className="sr-only">Connected agent tools</legend>
+                            {connectedTools.map((tool) => {
+                              const selected = chosenAdapter === tool.harness;
+                              const key = `tool:${tool.harness}`;
+                              return (
+                                <label
+                                  key={tool.harness}
+                                  className="onboard-choice"
+                                  data-selected={selected ? "true" : undefined}
+                                  data-picked={pickedKey === key ? "true" : undefined}
+                                >
+                                  <input
+                                    type="radio"
+                                    name="onboard-tool"
+                                    className="onboard-radio"
+                                    value={tool.harness}
+                                    checked={selected}
+                                    onChange={() => {
+                                      setSelectedTool(tool.harness);
+                                      markPicked(key);
+                                      setError(null);
+                                    }}
+                                    disabled={submitting}
+                                  />
+                                  <span className="onboard-dot" aria-hidden="true" />
+                                  <span className="onboard-choice-body">
+                                    <span className="onboard-choice-name">{tool.label}</span>
+                                    <span className="onboard-choice-meta">
+                                      {toolLine(tool)}
+                                    </span>
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </fieldset>
+                        )
+                      ) : null}
+
+                      {step === "manager" ? (
+                        <fieldset className="onboard-choices">
+                          <legend className="sr-only">Manager</legend>
+                          {orderedAgents.map((agent) => {
+                            const selected = reportsTo === agent.id;
+                            const key = `manager:${agent.id}`;
+                            return (
+                              <label
+                                key={agent.id}
+                                className="onboard-choice"
+                                data-selected={selected ? "true" : undefined}
+                                data-picked={pickedKey === key ? "true" : undefined}
+                              >
+                                <input
+                                  type="radio"
+                                  name="onboard-manager"
+                                  className="onboard-radio"
+                                  value={agent.id}
+                                  checked={selected}
+                                  onChange={() => {
+                                    setReportsTo(agent.id);
+                                    markPicked(key);
+                                    setError(null);
+                                  }}
+                                  disabled={submitting}
+                                />
+                                <span className="onboard-dot" aria-hidden="true" />
+                                <span className="onboard-choice-body">
+                                  <span className="onboard-choice-name">{agent.name}</span>
+                                  <span className="onboard-choice-meta">{agent.title}</span>
+                                </span>
+                              </label>
+                            );
+                          })}
+                          <label
+                            className="onboard-choice"
+                            data-selected={reportsTo === "" ? "true" : undefined}
+                            data-picked={pickedKey === "manager:" ? "true" : undefined}
+                          >
+                            <input
+                              type="radio"
+                              name="onboard-manager"
+                              className="onboard-radio"
+                              value=""
+                              checked={reportsTo === ""}
+                              onChange={() => {
+                                setReportsTo("");
+                                markPicked("manager:");
+                                setError(null);
+                              }}
+                              disabled={submitting}
+                            />
+                            <span className="onboard-dot" aria-hidden="true" />
+                            <span className="onboard-choice-body">
+                              <span className="onboard-choice-name">No manager</span>
+                              <span className="onboard-choice-meta">Top of the org</span>
+                            </span>
+                          </label>
+                        </fieldset>
+                      ) : null}
+
+                      {isLastStep && !noToolAvailable ? (
+                        <p className="onboard-note">
+                          It starts by reading your company&apos;s memory and writing its own
+                          instructions.
+                        </p>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {error ? (
+                    <p role="alert" className="onboard-error">
+                      {error}
+                    </p>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="onboard-foot-bar">
+                <div className="onboard-foot">
+                  {safeIndex === 0 ? (
+                    <button
+                      type="button"
+                      className="onboard-more"
+                      onClick={handleMoreSettings}
+                      disabled={submitting}
+                    >
+                      More settings
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
                         setError(null);
+                        transitionTo(safeIndex - 1, "back");
                       }}
                       disabled={submitting}
-                    />
-                    <span className="onboard-dot" aria-hidden="true" />
-                    <span className="onboard-choice-body">
-                      <span className="onboard-choice-name">{tool.label}</span>
-                      <span className="onboard-choice-meta">{toolLine(tool)}</span>
-                    </span>
-                  </label>
-                );
-              })}
-            </fieldset>
-          )
-        ) : null}
+                    >
+                      Back
+                    </button>
+                  )}
 
-        {step === "manager" ? (
-          <fieldset className="onboard-choices">
-            <legend className="sr-only">Manager</legend>
-            {orderedAgents.map((agent) => {
-              const selected = reportsTo === agent.id;
-              return (
-                <label
-                  key={agent.id}
-                  className="onboard-choice"
-                  data-selected={selected ? "true" : undefined}
-                >
-                  <input
-                    type="radio"
-                    name="onboard-manager"
-                    className="onboard-radio"
-                    value={agent.id}
-                    checked={selected}
-                    onChange={() => {
-                      setReportsTo(agent.id);
-                      setError(null);
-                    }}
-                    disabled={submitting}
-                  />
-                  <span className="onboard-dot" aria-hidden="true" />
-                  <span className="onboard-choice-body">
-                    <span className="onboard-choice-name">{agent.name}</span>
-                    <span className="onboard-choice-meta">{agent.title}</span>
-                  </span>
-                </label>
-              );
-            })}
-            <label
-              className="onboard-choice"
-              data-selected={reportsTo === "" ? "true" : undefined}
-            >
-              <input
-                type="radio"
-                name="onboard-manager"
-                className="onboard-radio"
-                value=""
-                checked={reportsTo === ""}
-                onChange={() => {
-                  setReportsTo("");
-                  setError(null);
-                }}
-                disabled={submitting}
-              />
-              <span className="onboard-dot" aria-hidden="true" />
-              <span className="onboard-choice-body">
-                <span className="onboard-choice-name">No manager</span>
-                <span className="onboard-choice-meta">Top of the org</span>
-              </span>
-            </label>
-          </fieldset>
-        ) : null}
-
-        {isLastStep && !noToolAvailable ? (
-          <p className="onboard-note">
-            It starts by reading your company&apos;s memory and writing its own instructions.
-          </p>
-        ) : null}
-
-        {error ? (
-          <p role="alert" className="onboard-error">
-            {error}
-          </p>
-        ) : null}
-
-        <div className="onboard-foot">
-          {safeIndex === 0 ? (
-            <button
-              type="button"
-              className="onboard-more"
-              onClick={handleMoreSettings}
-              disabled={submitting}
-            >
-              More settings
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn"
-              onClick={() => {
-                setError(null);
-                setStepIndex(safeIndex - 1);
-              }}
-              disabled={submitting}
-            >
-              Back
-            </button>
+                  <div className="onboard-foot-actions">
+                    <button
+                      type="button"
+                      className="btn btn-plain"
+                      onClick={requestClose}
+                      disabled={submitting}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="btn btn-main"
+                      disabled={submitting || !canProceed}
+                    >
+                      {isLastStep ? (submitting ? "Creating…" : "Create") : "Next"}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </form>
           )}
-
-          <div className="onboard-foot-actions">
-            <button
-              type="button"
-              className="btn btn-plain"
-              onClick={requestClose}
-              disabled={submitting}
-            >
-              Cancel
-            </button>
-            <button
-              type="submit"
-              className="btn btn-main"
-              disabled={submitting || !canProceed}
-            >
-              {isLastStep ? (submitting ? "Creating…" : "Create") : "Next"}
-            </button>
-          </div>
-        </div>
-      </form>
-    </CenterDialog>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

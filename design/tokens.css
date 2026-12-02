@@ -160,6 +160,9 @@
   --space-xl: 44px;
   --sidebar-width: 232px;
   --column-width: 760px;
+
+  --motion-fast: 150ms cubic-bezier(0.16, 1, 0.3, 1);
+  --motion-base: 220ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 /*
