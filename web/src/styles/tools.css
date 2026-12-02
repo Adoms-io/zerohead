@@ -23,9 +23,18 @@
   line-height: 1.35;
 }
 .tool-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   font-size: 14.5px;
   font-weight: 550;
   color: var(--text);
+}
+.tool-row-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--text-secondary);
 }
 .tool-state {
   font-size: 13px;

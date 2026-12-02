@@ -70,6 +70,7 @@ async function openNewAgent(page: Page, vp: Viewport) {
   await openSection(page, vp.isPhone, "Agents");
   await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
   await page.getByRole("button", { name: "New agent" }).click();
+  await page.getByRole("button", { name: "More settings" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
 }
 
@@ -184,6 +185,7 @@ for (const vp of VIEWPORTS) {
 
       // 2b. A Cursor agent that runs the fake agent in Cursor's format, with an API key.
       await page.getByRole("button", { name: "New agent" }).first().click();
+      await page.getByRole("button", { name: "More settings" }).click();
       await dialog.getByLabel("Name", { exact: true }).fill("Cura");
       await dialog.getByLabel("Title").fill("Cursor engineer");
       await dialog.getByLabel("Adapter", { exact: true }).selectOption("cursor");
@@ -202,6 +204,7 @@ for (const vp of VIEWPORTS) {
 
       // 3. An http agent against the loopback server, with one header.
       await page.getByRole("button", { name: "New agent" }).first().click();
+      await page.getByRole("button", { name: "More settings" }).click();
       await dialog.getByLabel("Name", { exact: true }).fill("Web");
       await dialog.getByLabel("Title").fill("Remote agent");
       await dialog.getByLabel("Adapter", { exact: true }).selectOption("http");

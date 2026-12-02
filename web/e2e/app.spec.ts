@@ -284,6 +284,7 @@ for (const vp of VIEWPORTS) {
       await openSection(page, vp.isPhone, "Agents");
       await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
       await page.getByRole("button", { name: "New agent" }).click();
+      await page.getByRole("button", { name: "More settings" }).click();
       await page.getByLabel("Name").fill("Ada");
       await page.getByLabel("Title").fill("Staff Engineer");
       await page.getByLabel("Adapter").selectOption("claude_code");
@@ -776,6 +777,7 @@ for (const vp of VIEWPORTS) {
       // 2. Trusted agent run with write_memory adds a page and a handoff, both appearing live
       await openSection(page, vp.isPhone, "Agents");
       await page.getByRole("button", { name: "New agent" }).click();
+      await page.getByRole("button", { name: "More settings" }).click();
       await page.getByLabel("Name").fill("Ada");
       await page.getByLabel("Title").fill("Staff Engineer");
       await page.getByLabel("Adapter").selectOption("claude_code");
@@ -873,6 +875,7 @@ for (const vp of VIEWPORTS) {
       // 4. Low-trust agent run produces a proposal, badge shows it, and owner approves it
       await openSection(page, vp.isPhone, "Agents");
       await page.getByRole("button", { name: "New agent" }).click();
+      await page.getByRole("button", { name: "More settings" }).click();
       await page.getByLabel("Name").fill("Junior");
       await page.getByLabel("Title").fill("Apprentice");
       await page.getByLabel("Adapter").selectOption("claude_code");

@@ -136,6 +136,7 @@ export type Kind =
   | "task_create"
   | "approval_request"
   | "approval_run"
+  | "set_my_instructions"
   | "connector"
   | "mcp";
 
@@ -160,6 +161,7 @@ const ZEROHEAD_TOOLS: Record<string, Kind> = {
   memory_write: "memory_write",
   approval_request: "approval_request",
   approval_run: "approval_run",
+  set_my_instructions: "set_my_instructions",
 };
 
 /**
@@ -518,6 +520,8 @@ function say(action: Action, tense: Tense, context: SayContext): Part[] {
       ];
     case "approval_run":
       return [t(`${verb("Ran", "Running")} the action you approved`)];
+    case "set_my_instructions":
+      return [t(`${verb("Wrote", "Writing")} its instructions`)];
     case "connector":
       return [
         t(

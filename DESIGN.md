@@ -98,6 +98,9 @@ spacing:
   xl: "44px"
   sidebar: "232px"
   column: "760px"
+motion:
+  fast: "150ms cubic-bezier(0.16, 1, 0.3, 1)"
+  base: "220ms cubic-bezier(0.16, 1, 0.3, 1)"
 components:
   button-main:
     backgroundColor: "{colors.action}"
@@ -173,7 +176,7 @@ There are two themes. **Dark** is the default and the one the pictures show; **l
 
 **The one-colour rule.** Amber means "this needs you" and nothing else. If something is not waiting on the owner, it is not amber.
 
-**Water moves, stone never does.** Only things tied to a running agent move. Every animation stops under reduced motion, and the state is still said in words.
+**Water moves, stone never does.** Only things tied to a running agent move. Narrow exception: the New agent flow may use short transitions (`--motion-fast`, `--motion-base`) that only follow the owner's own action. Every animation stops under reduced motion, and the state is still said in words.
 
 **No red and no green.** A failed run the owner has not opened yet needs them, so it says "Failed" in amber; once opened (the run, or its task) it says "Failed" in plain text with an alert icon (`plan/07` §2). Finished things are plain text. A destructive action is an outline button with a confirmation, not a red one.
 

@@ -99,7 +99,12 @@ export function SetupSheet({
                     Not now
                   </button>
                 ) : null}
-                <Link to={step.to} className="btn" onClick={() => onOpenChange(false)}>
+                <Link
+                  to={step.to}
+                  state={step.key === "agent" ? { openNewAgent: true } : undefined}
+                  className="btn"
+                  onClick={() => onOpenChange(false)}
+                >
                   {step.key === "notifications" ? "Open Settings" : "Go"}
                 </Link>
               </span>

@@ -9,4 +9,9 @@ export type AgentsCreateParams = { company_id: CompanyId, name: string, title: s
 /**
  * Defaults to `trusted`.
  */
-trust?: AgentTrust, heartbeat_interval_s?: number, instructions?: string, };
+trust?: AgentTrust, heartbeat_interval_s?: number, instructions?: string, 
+/**
+ * When true, create an introduction task assigned to the new agent and wake it once so it
+ * can read company memory and write its own instructions. Defaults to false.
+ */
+introduce?: boolean, };

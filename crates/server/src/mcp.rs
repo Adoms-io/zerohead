@@ -161,7 +161,7 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const TOOLS: [Tool; 11] = [
+const TOOLS: [Tool; 12] = [
     Tool {
         name: "task_get",
         description: "Read a task with its comments and blockers. Only tasks assigned to you \
@@ -236,6 +236,13 @@ const TOOLS: [Tool; 11] = [
         properties: r#"{"approval_id": {"type": "string"}}"#,
         required: &["approval_id"],
     },
+    Tool {
+        name: "set_my_instructions",
+        description: "Write your own instructions (and optionally update your title). Only allowed \
+                      during your introduction task.",
+        properties: r#"{"instructions": {"type": "string"}, "title": {"type": "string"}}"#,
+        required: &["instructions"],
+    },
 ];
 
 fn tool_list() -> Vec<Value> {
@@ -287,6 +294,7 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
         "memory_read" => parse(arguments).and_then(|args| caller.memory_read(args)),
         "memory_write" => parse(arguments).and_then(|args| caller.memory_write(args)),
         "approval_request" => parse(arguments).and_then(|args| caller.approval_request(args)),
+        "set_my_instructions" => parse(arguments).and_then(|args| caller.set_my_instructions(args)),
         _ => Err(format!("unknown tool `{name}`")),
     };
 
@@ -305,7 +313,11 @@ fn call_tool(state: &AppState, context: &RunContext, name: &str, arguments: Valu
     let committed_with_mutation = outcome.is_ok()
         && matches!(
             name,
-            "task_comment" | "task_set_status" | "task_create" | "approval_request"
+            "task_comment"
+                | "task_set_status"
+                | "task_create"
+                | "approval_request"
+                | "set_my_instructions"
         );
     if !committed_with_mutation
         && let Err(error) = db.add_activity(
@@ -391,6 +403,25 @@ struct ApprovalRequestArgs {
     details: String,
     kind: Option<String>,
     task_id: Option<TaskId>,
+}
+
+#[derive(Deserialize)]
+struct SetMyInstructionsArgs {
+    instructions: String,
+    title: Option<String>,
+}
+
+const MAX_INSTRUCTIONS_CHARS: usize = 8000;
+
+fn has_disallowed_control_chars(text: &str) -> bool {
+    text.chars()
+        .any(|ch| (ch.is_control() && ch != '\n' && ch != '\t') || is_format_char(ch))
+}
+
+/// Invisible characters that reorder or hide text (bidirectional overrides and isolates, zero
+/// width characters), which `char::is_control` does not cover.
+fn is_format_char(ch: char) -> bool {
+    matches!(ch, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
 }
 
 /// The agent behind a tool call.
@@ -702,6 +733,74 @@ impl Caller<'_> {
             }
         }
     }
+
+    /// Sets `instructions` (and optionally `title`) on the calling agent only, and only while this
+    /// run is working on that agent's introduction task.
+    fn set_my_instructions(&self, args: SetMyInstructionsArgs) -> ToolOutcome {
+        let Some(run_task_id) = &self.context.task_id else {
+            return Err(
+                "set_my_instructions can only be used during your introduction task".into(),
+            );
+        };
+        if has_disallowed_control_chars(&args.instructions) {
+            return Err(
+                "instructions must not contain control characters other than newline and tab"
+                    .into(),
+            );
+        }
+        let instructions = args.instructions.trim();
+        if instructions.is_empty() {
+            return Err("instructions must not be empty".into());
+        }
+        if args.instructions.chars().count() > MAX_INSTRUCTIONS_CHARS {
+            return Err(format!(
+                "instructions must be at most {MAX_INSTRUCTIONS_CHARS} characters"
+            ));
+        }
+        let title = match args.title {
+            Some(raw_title) => {
+                if raw_title
+                    .chars()
+                    .any(|ch| ch.is_control() || is_format_char(ch))
+                {
+                    return Err("title must be one line with no control characters".into());
+                }
+                let trimmed = raw_title.trim();
+                if trimmed.is_empty() {
+                    return Err("title must not be empty".into());
+                }
+                if trimmed.chars().count() > crate::rpc::MAX_AGENT_TITLE_CHARS {
+                    return Err(format!(
+                        "title must be at most {} characters",
+                        crate::rpc::MAX_AGENT_TITLE_CHARS
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        let updated = self
+            .db
+            .set_agent_instructions_from_tool(
+                &self.context.agent_id,
+                run_task_id,
+                &self.context.run_id,
+                instructions,
+                title.as_deref(),
+            )
+            .map_err(|error| error.to_string())?;
+        let Some(agent) = updated else {
+            return Err(
+                "set_my_instructions can only be used during your open introduction task, and \
+                 not after the owner has written your instructions"
+                    .into(),
+            );
+        };
+        self.state
+            .engine
+            .publish(&self.context.company_id, Event::AgentUpdated { agent });
+        Ok("Your instructions have been updated.".into())
+    }
 }
 
 /// Checks whether a validated memory path targets the engine-owned `handoffs/` folder,
@@ -788,6 +887,7 @@ mod tests {
                 "memory_write",
                 "approval_request",
                 "approval_run",
+                "set_my_instructions",
             ]
         );
         for tool in &tools {

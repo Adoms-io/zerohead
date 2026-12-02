@@ -21,6 +21,19 @@ export const SEEN_MARK_API_LEVEL = 2;
 export const TASK_COSTS_API_LEVEL = 3;
 
 /**
+ * From this level the computer supports agent onboarding: `agents.create {introduce: true}`
+ * creates an introduction task and wakes the new agent once, `Agent` carries who last wrote its
+ * instructions, and the agent can call `set_my_instructions`. Below it the app keeps the full
+ * new-agent sheet.
+ */
+export const ONBOARD_API_LEVEL = 6;
+
+/** Whether the computer supports the step-by-step new-agent dialog and introduction run. */
+export function hasAgentOnboarding(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= ONBOARD_API_LEVEL;
+}
+
+/**
  * From this level the computer can link itself to Connect from the app and show a pairing code
  * (`connect.account`, `connect.pair_start`, `connect.pair_cancel`, `connect.remove_device`).
  * Below it the app says to update the computer, and the command line still links it.

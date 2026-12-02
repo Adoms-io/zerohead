@@ -70,6 +70,7 @@ describe("agent settings screens", () => {
     const user = userEvent.setup();
     await renderInShell({ entry: "/agents", routes: ROUTES, handlers: handlers([]) });
     await user.click(await screen.findByRole("button", { name: "New agent" }));
+    await user.click(await screen.findByRole("button", { name: "More settings" }));
     await user.type(await screen.findByLabelText("Name"), "Half done");
     await user.click(screen.getByRole("button", { name: "Add variable" }));
     await user.type(screen.getByLabelText("Variable name 1"), "API_KEY");
@@ -92,6 +93,7 @@ describe("agent settings screens", () => {
 
     // A form with nothing typed closes freely.
     await user.click(screen.getByRole("button", { name: "New agent" }));
+    await user.click(await screen.findByRole("button", { name: "More settings" }));
     await screen.findByLabelText("Name");
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByLabelText("Name")).toBeNull());
@@ -152,6 +154,7 @@ describe("agent settings screens", () => {
       }),
     });
     await user.click(await screen.findByRole("button", { name: "New agent" }));
+    await user.click(await screen.findByRole("button", { name: "More settings" }));
     await user.type(await screen.findByLabelText("Name"), "Proc");
     await user.type(screen.getByLabelText("Title"), "Runner");
     await user.selectOptions(screen.getByLabelText("Adapter"), "process");

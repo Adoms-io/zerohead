@@ -442,7 +442,7 @@ fn update_task_inner(tx: &Transaction<'_>, id: &TaskId, patch: TaskPatch) -> Res
     Ok((before, after))
 }
 
-fn insert_activity(
+pub(super) fn insert_activity(
     conn: &Connection,
     actor: &Actor,
     action: &str,
@@ -467,7 +467,7 @@ fn insert_activity(
     Ok(())
 }
 
-fn insert_wakeup(
+pub(super) fn insert_wakeup(
     conn: &Connection,
     agent_id: &AgentId,
     task_id: Option<&TaskId>,
@@ -497,7 +497,7 @@ pub(super) fn checkout(conn: &Connection, id: &TaskId, run_id: &RunId) -> rusqli
     Ok(updated == 1)
 }
 
-fn get_task(conn: &Connection, id: &TaskId) -> Result<Task> {
+pub(super) fn get_task(conn: &Connection, id: &TaskId) -> Result<Task> {
     select_tasks(conn, "WHERE id = ?1", params![id.as_str()])?
         .pop()
         .ok_or_else(|| StoreError::NotFound(format!("task {id}")))

@@ -15,7 +15,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use zerohead_core::{
     Activity, ActivityId, Actor, AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, Project,
-    ProjectId, enum_str, now_ms,
+    ProjectId, RunId, Task, TaskId, TaskKind, TaskPriority, TaskStatus, WakeReason, enum_str,
+    now_ms,
 };
 
 use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
@@ -36,6 +37,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0006_budgets_approvals.sql"),
     include_str!("../../migrations/company/0007_connectors.sql"),
     include_str!("../../migrations/company/0008_run_seen.sql"),
+    include_str!("../../migrations/company/0009_agent_onboarding.sql"),
 ];
 
 pub struct CompanyDb {
@@ -118,10 +120,16 @@ impl CompanyDb {
     pub fn create_agent(&self, new: NewAgent) -> Result<Agent> {
         let id = AgentId::new();
         let now = now_ms();
+        let (author, updated_at) = if new.instructions.is_empty() {
+            (None, None)
+        } else {
+            (Some(Actor::User.to_string()), Some(now))
+        };
         self.conn().execute(
             "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
-                 heartbeat_interval_s, instructions, created_at, updated_at, heartbeat_set_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10)",
+                 heartbeat_interval_s, instructions, instructions_author, instructions_updated_at,
+                 created_at, updated_at, heartbeat_set_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?12)",
             params![
                 id.as_str(),
                 new.name,
@@ -132,10 +140,181 @@ impl CompanyDb {
                 enum_str(&new.trust),
                 new.heartbeat_interval_s,
                 new.instructions,
+                author,
+                updated_at,
                 now,
             ],
         )?;
         self.get_agent(&id)
+    }
+
+    /// Creates the agent, its introduction task (assigned to it and marked on `agents.intro_task_id`),
+    /// both activity rows, and one assignment wakeup in a single transaction.
+    pub fn create_agent_with_introduction(
+        &self,
+        new: NewAgent,
+        intro_title: &str,
+        intro_description: &str,
+    ) -> Result<(Agent, Task)> {
+        let agent_id = AgentId::new();
+        let task_id = TaskId::new();
+        let now = now_ms();
+        let (author, instr_updated_at) = if new.instructions.is_empty() {
+            (None, None)
+        } else {
+            (Some(Actor::User.to_string()), Some(now))
+        };
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
+                 heartbeat_interval_s, instructions, instructions_author, instructions_updated_at,
+                 created_at, updated_at, heartbeat_set_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?12)",
+            params![
+                agent_id.as_str(),
+                new.name,
+                new.title,
+                new.reports_to.as_ref().map(AgentId::as_str),
+                enum_str(&new.adapter),
+                new.adapter_config.to_string(),
+                enum_str(&new.trust),
+                new.heartbeat_interval_s,
+                new.instructions,
+                author,
+                instr_updated_at,
+                now,
+            ],
+        )?;
+        tasks::insert_activity(
+            &tx,
+            &Actor::User,
+            "agent.created",
+            "agent",
+            agent_id.as_str(),
+            serde_json::json!({}),
+            now,
+        )?;
+        tx.execute(
+            "INSERT INTO tasks (id, number, title, description, status, kind, priority,
+                 project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at)
+             VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
+                 NULL, ?7, NULL, ?8, ?9, ?9)",
+            params![
+                task_id.as_str(),
+                intro_title,
+                intro_description,
+                enum_str(&TaskStatus::Todo),
+                enum_str(&TaskKind::Work),
+                enum_str(&TaskPriority::Medium),
+                agent_id.as_str(),
+                Actor::User.to_string(),
+                now,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE agents SET intro_task_id = ?2 WHERE id = ?1",
+            params![agent_id.as_str(), task_id.as_str()],
+        )?;
+        tasks::insert_activity(
+            &tx,
+            &Actor::User,
+            "task.created",
+            "task",
+            task_id.as_str(),
+            serde_json::json!({"title": intro_title, "assignee_agent_id": agent_id}),
+            now,
+        )?;
+        tasks::insert_wakeup(&tx, &agent_id, Some(&task_id), WakeReason::Assignment, now)?;
+        let agent = tx
+            .query_row(
+                "SELECT * FROM agents WHERE id = ?1",
+                [agent_id.as_str()],
+                agent_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("agent {agent_id}")))?;
+        let task = tasks::get_task(&tx, &task_id)?;
+        tx.commit()?;
+        Ok((agent, task))
+    }
+
+    /// Sets `instructions` (and optionally `title`) on the calling agent only, and only when
+    /// `run_task_id` matches the agent's recorded `intro_task_id`. Records the `tool.set_my_instructions`
+    /// activity entry with the agent as actor in the same transaction.
+    ///
+    /// Returns `Ok(None)` when the run is not about this agent's introduction task.
+    pub fn set_agent_instructions_from_tool(
+        &self,
+        agent_id: &AgentId,
+        run_task_id: &TaskId,
+        run_id: &RunId,
+        instructions: &str,
+        title: Option<&str>,
+    ) -> Result<Option<Agent>> {
+        let now = now_ms();
+        let actor = Actor::Agent(agent_id.clone());
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (intro_task_id, author): (Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT intro_task_id, instructions_author FROM agents WHERE id = ?1",
+                [agent_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("agent {agent_id}")))?;
+        if intro_task_id.as_deref() != Some(run_task_id.as_str()) {
+            return Ok(None);
+        }
+        // Once the owner has written the instructions they are the owner's: a later run on the
+        // introduction task (a comment wakes it) must not overwrite them. A closed task is over.
+        if author.is_some_and(|author| author != actor.to_string()) {
+            return Ok(None);
+        }
+        let open: bool = tx.query_row(
+            "SELECT status NOT IN ('done', 'cancelled') FROM tasks WHERE id = ?1",
+            [run_task_id.as_str()],
+            |row| row.get(0),
+        )?;
+        if !open {
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE agents
+             SET instructions = ?2,
+                 title = COALESCE(?3, title),
+                 instructions_author = ?4,
+                 instructions_updated_at = ?5,
+                 updated_at = ?5
+             WHERE id = ?1",
+            params![
+                agent_id.as_str(),
+                instructions,
+                title,
+                actor.to_string(),
+                now
+            ],
+        )?;
+        tasks::insert_activity(
+            &tx,
+            &actor,
+            "tool.set_my_instructions",
+            "agent",
+            agent_id.as_str(),
+            serde_json::json!({"run_id": run_id, "ok": true, "error": null}),
+            now,
+        )?;
+        let agent = tx
+            .query_row(
+                "SELECT * FROM agents WHERE id = ?1",
+                [agent_id.as_str()],
+                agent_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("agent {agent_id}")))?;
+        tx.commit()?;
+        Ok(Some(agent))
     }
 
     pub fn list_agents(&self) -> Result<Vec<Agent>> {
@@ -161,8 +340,9 @@ impl CompanyDb {
         self.conn().execute(
             "UPDATE agents SET name = ?2, title = ?3, reports_to = ?4, adapter = ?5,
                  adapter_config = ?6, status = ?7, trust = ?8, heartbeat_interval_s = ?9,
-                 instructions = ?10, updated_at = ?11,
-                 heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?9 THEN ?11 ELSE heartbeat_set_at END
+                 instructions = ?10, instructions_author = ?11, instructions_updated_at = ?12,
+                 updated_at = ?13,
+                 heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?9 THEN ?13 ELSE heartbeat_set_at END
              WHERE id = ?1",
             params![
                 agent.id.as_str(),
@@ -175,6 +355,8 @@ impl CompanyDb {
                 enum_str(&agent.trust),
                 agent.heartbeat_interval_s,
                 agent.instructions,
+                agent.instructions_author.as_ref().map(ToString::to_string),
+                agent.instructions_updated_at,
                 now_ms(),
             ],
         )?;
@@ -285,6 +467,13 @@ fn get_actor(row: &Row<'_>, column: &str) -> rusqlite::Result<Actor> {
     text.parse().map_err(|_| bad_value(column, &text))
 }
 
+/// Reads an optional actor column such as `instructions_author`.
+fn get_opt_actor(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<Actor>> {
+    let text: Option<String> = row.get(column)?;
+    text.map(|value| value.parse().map_err(|_| bad_value(column, &value)))
+        .transpose()
+}
+
 fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
         id: get_id(row, "id")?,
@@ -315,6 +504,8 @@ fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         hold_reason: row.get("hold_reason")?,
         holds,
         instructions: row.get("instructions")?,
+        instructions_author: get_opt_actor(row, "instructions_author")?,
+        instructions_updated_at: row.get("instructions_updated_at")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -384,6 +575,70 @@ pub(crate) mod tests {
         assert_eq!(seen("no_finish_time"), Some(700), "else its last update");
         assert_eq!(seen("running"), None);
         assert_eq!(seen("queued"), None);
+    }
+
+    #[test]
+    fn upgrading_to_onboarding_migration_keeps_existing_agents_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("company.sqlite");
+        let conn = db::open(&path, &MIGRATIONS[..8]).unwrap();
+        conn.execute(
+            "INSERT INTO agents (id, name, title, adapter, instructions, created_at, updated_at)
+             VALUES ('a', 'Ada', 'Engineer', 'claude_code', 'Existing', 1, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = CompanyDb::open(dir.path()).unwrap();
+        let agent = db.get_agent(&AgentId::from("a")).unwrap();
+        assert_eq!(agent.instructions, "Existing");
+        assert_eq!(agent.instructions_author, None);
+        assert_eq!(agent.instructions_updated_at, None);
+    }
+
+    #[test]
+    fn the_agent_cannot_write_its_instructions_after_the_owner_has_or_once_the_task_is_closed() {
+        let (_dir, db) = company_db();
+        let (agent, task) = db
+            .create_agent_with_introduction(new_agent("Ada", None), "Intro", "Read memory.")
+            .unwrap();
+        let run = RunId::from("run".to_owned());
+        let write = |text: &str| {
+            db.set_agent_instructions_from_tool(&agent.id, &task.id, &run, text, None)
+                .unwrap()
+        };
+        assert!(
+            write("First draft").is_some(),
+            "its own draft, twice, is fine"
+        );
+        assert!(write("Second draft").is_some());
+
+        db.conn()
+            .execute(
+                "UPDATE agents SET instructions = 'Owner text', instructions_author = ?2 WHERE id = ?1",
+                params![agent.id.as_str(), Actor::User.to_string()],
+            )
+            .unwrap();
+        assert!(write("Overwrite").is_none(), "the owner's text is kept");
+        assert_eq!(db.get_agent(&agent.id).unwrap().instructions, "Owner text");
+
+        db.conn()
+            .execute(
+                "UPDATE agents SET instructions_author = NULL WHERE id = ?1",
+                [agent.id.as_str()],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "UPDATE tasks SET status = 'done' WHERE id = ?1",
+                [task.id.as_str()],
+            )
+            .unwrap();
+        assert!(
+            write("After the end").is_none(),
+            "a closed introduction is over"
+        );
     }
 
     #[test]
