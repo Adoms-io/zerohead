@@ -199,6 +199,7 @@ pub(crate) async fn serve<T: Transport>(
     let mut checked_at: Option<tokio::time::Instant> = None;
     let mut events = state.engine.subscribe();
     let mut install_events = state.connect.subscribe();
+    let mut remote_lists = state.connect.subscribe_remotes();
     let mut revoked = state.revoked.subscribe();
     let login_deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
     let login_timeout = tokio::time::sleep_until(login_deadline);
@@ -305,6 +306,30 @@ pub(crate) async fn serve<T: Transport>(
                 }
                 // The status is a snapshot: a connection that fell behind gets the latest one
                 // next, and is not closed for it.
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return Ended::ServerStopping,
+            },
+            event = remote_lists.recv() => match event {
+                Ok(remotes) => {
+                    // A relay session manages nothing on this computer, and neither does a
+                    // socket that has not logged in.
+                    if session.remote {
+                        continue;
+                    }
+                    let Some(device) = &session.device else { continue };
+                    if !still_there(state, device, &mut checked_at).await {
+                        return Ended::Revoked;
+                    }
+                    session.seq += 1;
+                    let frame = InstallEventFrame {
+                        seq: session.seq,
+                        event: InstallEvent::RemotesChanged { remotes },
+                    };
+                    if send(transport, &frame).await.is_err() {
+                        return Ended::Gone;
+                    }
+                }
+                // The next snapshot is the whole list, so falling behind does not close.
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => return Ended::ServerStopping,
             },
@@ -538,6 +563,17 @@ async fn handle(
             })
             .await?;
             crate::connect::pairing::dispatch(&state, &method, raw, session.remote).await
+        }
+        "remotes.list" | "remotes.add_by_code" | "remotes.rename" | "remotes.remove" => {
+            let checked = state.clone();
+            blocking(move || {
+                if !checked.store.device_exists(&device)? {
+                    return Err(RpcError::unauthenticated("this device was revoked").into());
+                }
+                Ok(())
+            })
+            .await?;
+            crate::connect::remotes::dispatch(&state, &method, raw, session.remote).await
         }
         _ => {
             blocking(move || {

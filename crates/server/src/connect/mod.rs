@@ -25,8 +25,8 @@ use std::time::Duration;
 use tokio::sync::{Notify, broadcast, mpsc};
 use zerohead_core::rpc::{ConnectDeviceParams, ConnectStatusResult};
 use zerohead_core::{
-    ConnectAccount, ConnectDevice, ConnectStatus, DeviceId, PushSubscription, RelayState, RpcError,
-    now_ms,
+    ConnectAccount, ConnectDevice, ConnectStatus, DeviceId, PushSubscription, RelayState,
+    RemoteComputer, RpcError, now_ms,
 };
 use zerohead_link::{
     ComputerLink, ConnectConfig, DevicePins, Link, LinkStatus, PushKeys, PushOutcome, Session,
@@ -88,6 +88,10 @@ pub(crate) struct Connect {
     linking: tokio::sync::Mutex<()>,
     store: Arc<Store>,
     events: broadcast::Sender<ConnectStatus>,
+    /// Full snapshots of remembered computers. Sent only to local signed-in connections.
+    remote_events: broadcast::Sender<Vec<RemoteComputer>>,
+    /// One add, rename, or remove at a time, so two of them cannot both redeem and both save.
+    remotes_gate: tokio::sync::Mutex<()>,
     /// Refused Connect device IDs, read by the link as sockets open. The database is the truth;
     /// this copy is refreshed from it every [`RECONCILE_EVERY`].
     refused: Arc<Mutex<HashSet<String>>>,
@@ -106,6 +110,8 @@ impl Connect {
             linking: tokio::sync::Mutex::new(()),
             store,
             events: broadcast::channel(64).0,
+            remote_events: broadcast::channel(64).0,
+            remotes_gate: tokio::sync::Mutex::new(()),
             refused: Arc::new(Mutex::new(HashSet::new())),
             inner: Mutex::new(Inner {
                 service_url: None,
@@ -137,6 +143,17 @@ impl Connect {
     /// `connect.changed` events, for every signed-in connection.
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<ConnectStatus> {
         self.events.subscribe()
+    }
+
+    /// `remotes.changed` snapshots. The socket sends one only to a local signed-in connection.
+    pub(crate) fn subscribe_remotes(&self) -> broadcast::Receiver<Vec<RemoteComputer>> {
+        self.remote_events.subscribe()
+    }
+
+    /// Replaces what every local signed-in connection is showing. A lagged receiver keeps going:
+    /// the next snapshot is the whole list.
+    pub(crate) fn publish_remotes(&self, remotes: Vec<RemoteComputer>) {
+        let _ = self.remote_events.send(remotes);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {

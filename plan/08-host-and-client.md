@@ -201,6 +201,13 @@ All `remotes.*` methods run only on a **local, unbound** `/ws` connection (`!ses
 - `RemoteBinding { id: RemoteId, name: String, connect_device_id: String }`
 - `InstallEvent::RemotesChanged { remotes: Vec<RemoteComputer> }` (`"remotes.changed"`), sent to local unbound `/ws` connections only.
 
+**Decisions while building M4:**
+
+- The other computer's id arrives only in the redeem response, so a duplicate `computer_id` is noticed after redeem and before the file is saved. The new paired device is deleted best-effort and the answer is `conflict` ("That computer is already in this list. Remove it first."). The local list is unchanged. A successful redeem does consume the code; Connect does not offer a way to learn the computer first.
+- The name stored for the list is the trimmed `name` argument when it is 1–100 characters, otherwise the service's computer name, otherwise "Another computer". The device name sent to `POST /v1/pairing/redeem` is this computer's `local_name`.
+- `remotes.remove` deletes the paired device best-effort and always removes the local row. Closing a proxied `/ws` for that remote waits until the proxy exists (M5). A failed save after a successful delete leaves the row, so a retry can delete again (`401` is success).
+- `remotes.changed` is a second broadcast of the whole list, not a change to the `connect.changed` channel. A lagged receiver keeps the socket; the next event is a full snapshot. It is sent only when the connection is signed in and is not itself remote.
+
 ### 6.2 `API_LEVEL` 7 and older computers
 
 - Bump `API_LEVEL` in `crates/core/src/connect.rs` from `6` to **`7`** (`MIN_APP_LEVEL` stays `1`).

@@ -13,8 +13,6 @@ use zerohead_core::{RemoteComputer, RemoteId};
 use zeroize::{Zeroize, Zeroizing};
 
 const FILE: &str = "connect-remotes.json";
-/// The mutators write through this name. Until they land, only the store tests call [`save`].
-#[allow(dead_code)]
 const TEMPORARY: &str = "connect-remotes.json.tmp";
 
 /// One remembered computer, including the secrets a client must not see.
@@ -107,9 +105,6 @@ pub(crate) fn load(home: &Path) -> Result<Vec<StoredRemote>, String> {
 }
 
 /// Writes the list, replacing any other one.
-///
-/// The mutators are the callers. The store tests call it already; the library build does not yet.
-#[allow(dead_code)]
 pub(crate) fn save(home: &Path, remotes: &[StoredRemote]) -> std::io::Result<()> {
     std::fs::create_dir_all(home)?;
     let temporary = home.join(TEMPORARY);
