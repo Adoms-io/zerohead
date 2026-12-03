@@ -6,14 +6,19 @@ use std::collections::HashMap;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use zerohead_core::connect::ServerInfo;
 use zerohead_core::governance::{
-    AgentHold, Approval, ApprovalStatus, Budget, BudgetScope, BudgetsListResult, CostSummaryRow,
-    SpendFault,
+    AgentHold, Approval, ApprovalStatus, ApprovalsDecideParams, Budget, BudgetScope,
+    BudgetsAcknowledgeFaultParams, BudgetsListResult, BudgetsSetParams, CostSummaryRow, SpendFault,
 };
 use zerohead_core::harness::{HarnessInfo, HarnessState};
-use zerohead_core::rpc::HarnessWaiting;
+use zerohead_core::rpc::{CompaniesCreateParams, HarnessWaiting, TasksCreateParams};
 use zerohead_core::{
-    AdapterKind, Agent, AgentId, AgentStatus, Company, CompanyId, Event, EventFrame,
-    MemoryPageInfo, MemoryProposal, Run, RunEvent, RunId, RunLogEntry, RunStatus, Task,
+    AdapterKind, Agent, AgentId, AgentStatus, Company, CompanyId, ErrorCode, Event, EventFrame,
+    MemoryPageInfo, MemoryProposal, Project, Run, RunEvent, RunId, RunLogEntry, RunStatus, Task,
+};
+
+use crate::actions::{
+    AcknowledgeDialog, ApproveDialog, BudgetDialog, Dialog, DialogOutcome, FirstCompanyForm,
+    TaskCreateDialog,
 };
 
 pub const NEEDS_SHOWN: usize = 3;
@@ -193,6 +198,7 @@ pub struct CompanyData {
     pub runs: Vec<Run>,
     pub unseen_failed: Vec<Run>,
     pub tasks: Vec<Task>,
+    pub projects: Vec<Project>,
     pub memory_pages: Vec<MemoryPageInfo>,
     pub costs: Option<Vec<CostSummaryRow>>,
     pub harness_waiting: Vec<HarnessWaiting>,
@@ -214,6 +220,7 @@ impl Default for CompanyData {
             runs: Vec::new(),
             unseen_failed: Vec::new(),
             tasks: Vec::new(),
+            projects: Vec::new(),
             memory_pages: Vec::new(),
             costs: None,
             harness_waiting: Vec::new(),
@@ -225,6 +232,7 @@ impl Default for CompanyData {
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub computer_label: String,
+    pub device_name: Option<String>,
     pub server_info: Option<ServerInfo>,
     pub connection: ConnectionStatus,
     pub companies: Vec<Company>,
@@ -232,6 +240,10 @@ pub struct AppState {
     pub company_data: CompanyData,
     pub harnesses: Option<Vec<HarnessInfo>>,
     pub screen: Screen,
+    pub first_company: FirstCompanyForm,
+    pub dialog: Option<Dialog>,
+    pub selected_need: usize,
+    pub status_notice: Option<String>,
     pub more_open: bool,
     pub more_index: usize,
     pub company_picker_open: bool,
@@ -249,6 +261,27 @@ pub enum KeyAction {
     Quit,
     Refresh,
     SwitchCompany(CompanyId),
+    CreateCompany(CompaniesCreateParams),
+    DecideApproval(ApprovalsDecideParams),
+    AcknowledgeFault(BudgetsAcknowledgeFaultParams),
+    SetBudget(BudgetsSetParams),
+    CreateTask(TasksCreateParams),
+}
+
+#[derive(Debug, Clone)]
+pub enum ActionResult {
+    CreateCompany(Result<Company, String>),
+    DecideApproval(Result<Approval, (Option<ErrorCode>, String)>),
+    AcknowledgeFault(Result<(), (Option<ErrorCode>, String)>),
+    SetBudget(Result<Budget, String>),
+    CreateTask(Result<Task, String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionPostEffect {
+    None,
+    SubscribeAndLoad(CompanyId),
+    RefreshCompanySummary,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,6 +295,7 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             computer_label: "This computer".into(),
+            device_name: None,
             server_info: None,
             connection: ConnectionStatus::Connecting,
             companies: Vec::new(),
@@ -269,6 +303,10 @@ impl Default for AppState {
             company_data: CompanyData::default(),
             harnesses: None,
             screen: Screen::Home,
+            first_company: FirstCompanyForm::default(),
+            dialog: None,
+            selected_need: 0,
+            status_notice: None,
             more_open: false,
             more_index: 0,
             company_picker_open: false,
@@ -1042,6 +1080,113 @@ fn describe_command_live(cmd: &str) -> String {
 // ---- AppState methods ------------------------------------------------------
 
 impl AppState {
+    pub fn is_first_company(&self) -> bool {
+        matches!(self.connection, ConnectionStatus::Connected) && self.companies.is_empty()
+    }
+
+    pub fn apply_action_result(&mut self, result: ActionResult) -> ActionPostEffect {
+        match result {
+            ActionResult::CreateCompany(Ok(company)) => {
+                let id = company.id.clone();
+                self.first_company = FirstCompanyForm::default();
+                upsert_by_id(&mut self.companies, company, |c| &c.id, false);
+                self.active_company_id = Some(id.clone());
+                self.company_data = CompanyData::default();
+                self.screen = Screen::Home;
+                self.scroll = 0;
+                self.selected_need = 0;
+                self.status_notice = None;
+                ActionPostEffect::SubscribeAndLoad(id)
+            }
+            ActionResult::CreateCompany(Err(msg)) => {
+                self.first_company.fail(msg);
+                ActionPostEffect::None
+            }
+            ActionResult::DecideApproval(Ok(approval)) => {
+                let notice = match &self.dialog {
+                    Some(Dialog::Approve(d)) => Some(d.decided_message()),
+                    _ => None,
+                };
+                self.dialog = None;
+                self.company_data
+                    .approvals
+                    .retain(|existing| existing.id != approval.id);
+                self.status_notice = notice;
+                self.clamp_selected_need();
+                ActionPostEffect::None
+            }
+            ActionResult::DecideApproval(Err((code, msg))) => {
+                if let Some(Dialog::Approve(d)) = self.dialog.as_mut() {
+                    d.fail(code, &msg);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::AcknowledgeFault(Ok(())) => {
+                self.dialog = None;
+                self.company_data.budgets.fault = None;
+                self.status_notice = Some("Spend fault acknowledged. Runs can start again.".into());
+                self.clamp_selected_need();
+                ActionPostEffect::RefreshCompanySummary
+            }
+            ActionResult::AcknowledgeFault(Err((code, msg))) => {
+                if let Some(Dialog::AcknowledgeFault(d)) = self.dialog.as_mut() {
+                    d.fail(code, &msg);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::SetBudget(Ok(budget)) => {
+                let subject = match &self.dialog {
+                    Some(Dialog::Budget(d)) => d.subject.clone(),
+                    _ => "the company".into(),
+                };
+                self.dialog = None;
+                upsert_by_id(
+                    &mut self.company_data.budgets.budgets,
+                    budget.clone(),
+                    |b| &b.id,
+                    false,
+                );
+                self.status_notice = Some(format!(
+                    "Saved monthly budget of {} for {subject}.",
+                    format_money_e7(budget.limit_e7)
+                ));
+                self.clamp_selected_need();
+                ActionPostEffect::RefreshCompanySummary
+            }
+            ActionResult::SetBudget(Err(msg)) => {
+                if let Some(Dialog::Budget(d)) = self.dialog.as_mut() {
+                    d.fail(&msg);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::CreateTask(Ok(task)) => {
+                self.dialog = None;
+                let notice = format!("Created task #{}: {}.", task.number, task.title);
+                upsert_by_id(&mut self.company_data.tasks, task, |t| &t.id, false);
+                self.status_notice = Some(notice);
+                ActionPostEffect::None
+            }
+            ActionResult::CreateTask(Err(msg)) => {
+                if let Some(Dialog::CreateTask(d)) = self.dialog.as_mut() {
+                    d.fail(&msg);
+                }
+                ActionPostEffect::None
+            }
+        }
+    }
+
+    pub fn clamp_selected_need(&mut self) {
+        let len = self
+            .agents_state()
+            .map(|res| visible_needs(&res.needs, self.show_all_needs).len())
+            .unwrap_or(0);
+        if len == 0 {
+            self.selected_need = 0;
+        } else if self.selected_need >= len {
+            self.selected_need = len - 1;
+        }
+    }
+
     pub fn agents_state(&self) -> Option<AgentsStateResult> {
         if self.active_company_id.is_none() || !self.company_data.loaded {
             return None;
@@ -1110,6 +1255,29 @@ impl AppState {
             return KeyAction::Quit;
         }
 
+        // First company screen owns all input until a company exists.
+        if self.is_first_company() {
+            return match self.first_company.handle_key(key) {
+                Some(params) => KeyAction::CreateCompany(params),
+                None => KeyAction::None,
+            };
+        }
+
+        // Active modal dialog owns all input (except Ctrl-C above).
+        if let Some(dialog) = self.dialog.as_mut() {
+            return match dialog.handle_key(key) {
+                DialogOutcome::None => KeyAction::None,
+                DialogOutcome::Close => {
+                    self.dialog = None;
+                    KeyAction::None
+                }
+                DialogOutcome::DecideApproval(params) => KeyAction::DecideApproval(params),
+                DialogOutcome::AcknowledgeFault(params) => KeyAction::AcknowledgeFault(params),
+                DialogOutcome::SetBudget(params) => KeyAction::SetBudget(params),
+                DialogOutcome::CreateTask(params) => KeyAction::CreateTask(params),
+            };
+        }
+
         // Help overlay intercepts everything except Esc / ? / q.
         if self.help_open {
             match key.code {
@@ -1172,6 +1340,7 @@ impl AppState {
                     self.screen = Screen::MORE[self.more_index];
                     self.more_open = false;
                     self.scroll = 0;
+                    self.status_notice = None;
                 }
                 KeyCode::Char('q') => return KeyAction::Quit,
                 code => {
@@ -1179,10 +1348,71 @@ impl AppState {
                         self.screen = screen;
                         self.more_open = false;
                         self.scroll = 0;
+                        self.status_notice = None;
                     }
                 }
             }
             return KeyAction::None;
+        }
+
+        // Home-specific actions (M2). None of these send an RPC directly: every mutating
+        // action opens a confirmation or form dialog first.
+        if self.screen == Screen::Home {
+            match key.code {
+                KeyCode::Esc => {
+                    self.status_notice = None;
+                    return KeyAction::None;
+                }
+                KeyCode::Char('a') => {
+                    self.open_approve_dialog();
+                    return KeyAction::None;
+                }
+                KeyCode::Char('b') => {
+                    self.open_budget_dialog();
+                    return KeyAction::None;
+                }
+                KeyCode::Char('K') => {
+                    self.open_acknowledge_dialog();
+                    return KeyAction::None;
+                }
+                KeyCode::Char('n') => {
+                    self.open_create_task_dialog();
+                    return KeyAction::None;
+                }
+                KeyCode::Enter => {
+                    self.activate_selected_need();
+                    return KeyAction::None;
+                }
+                KeyCode::Char('e') => {
+                    self.show_all_needs = !self.show_all_needs;
+                    self.clamp_selected_need();
+                    return KeyAction::None;
+                }
+                KeyCode::Char('J') => {
+                    self.scroll = self.scroll.saturating_add(1);
+                    return KeyAction::None;
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    let count = self.visible_need_count();
+                    if count > 0 && self.selected_need + 1 < count {
+                        self.selected_need += 1;
+                    } else {
+                        self.scroll = self.scroll.saturating_add(1);
+                    }
+                    return KeyAction::None;
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if self.scroll > 0 {
+                        self.scroll = self.scroll.saturating_sub(1);
+                    } else if self.selected_need > 0 {
+                        self.selected_need -= 1;
+                    } else if key.code == KeyCode::Char('k') && self.first_need_is_spend_fault() {
+                        self.open_acknowledge_dialog();
+                    }
+                    return KeyAction::None;
+                }
+                _ => {}
+            }
         }
 
         match key.code {
@@ -1206,10 +1436,6 @@ impl AppState {
                 }
                 KeyAction::None
             }
-            KeyCode::Char('e') if self.screen == Screen::Home => {
-                self.show_all_needs = !self.show_all_needs;
-                KeyAction::None
-            }
             KeyCode::Char('r') => KeyAction::Refresh,
             KeyCode::Char('j') | KeyCode::Down => {
                 self.scroll = self.scroll.saturating_add(1);
@@ -1229,14 +1455,196 @@ impl AppState {
             }
             KeyCode::Home => {
                 self.scroll = 0;
+                self.selected_need = 0;
                 KeyAction::None
             }
             code => {
                 if let Some(screen) = screen_for_shortcut(code) {
+                    if self.screen != screen {
+                        self.status_notice = None;
+                    }
                     self.screen = screen;
                     self.scroll = 0;
                 }
                 KeyAction::None
+            }
+        }
+    }
+
+    fn visible_need_count(&self) -> usize {
+        self.agents_state()
+            .map(|res| visible_needs(&res.needs, self.show_all_needs).len())
+            .unwrap_or(0)
+    }
+
+    fn first_need_is_spend_fault(&self) -> bool {
+        self.agents_state()
+            .is_some_and(|res| matches!(res.needs.first(), Some(NeedItem::SpendFault { .. })))
+    }
+
+    fn selected_visible_need(&self) -> Option<NeedItem> {
+        let res = self.agents_state()?;
+        let shown = visible_needs(&res.needs, self.show_all_needs);
+        let idx = self.selected_need.min(shown.len().saturating_sub(1));
+        shown.get(idx).cloned()
+    }
+
+    fn open_approve_for(&mut self, approval: Approval) {
+        let Some(company_id) = self.active_company_id.clone() else {
+            return;
+        };
+        let agent_name = self
+            .company_data
+            .agents
+            .iter()
+            .find(|a| a.id == approval.agent_id)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "An agent".into());
+        let task = approval
+            .task_id
+            .as_ref()
+            .and_then(|tid| self.company_data.tasks.iter().find(|t| &t.id == tid));
+        self.dialog = Some(Dialog::Approve(Box::new(ApproveDialog::new(
+            company_id, approval, agent_name, task,
+        ))));
+    }
+
+    fn open_approve_dialog(&mut self) {
+        if let Some(NeedItem::Approval { approval }) = self.selected_visible_need() {
+            self.open_approve_for(approval);
+            return;
+        }
+        let Some(res) = self.agents_state() else {
+            return;
+        };
+        if let Some(NeedItem::Approval { approval }) = res
+            .needs
+            .into_iter()
+            .find(|item| matches!(item, NeedItem::Approval { .. }))
+        {
+            self.open_approve_for(approval);
+        }
+    }
+
+    fn open_acknowledge_dialog(&mut self) {
+        let Some(company_id) = self.active_company_id.clone() else {
+            return;
+        };
+        let Some(res) = self.agents_state() else {
+            return;
+        };
+        if let Some(NeedItem::SpendFault { fault }) = res
+            .needs
+            .into_iter()
+            .find(|item| matches!(item, NeedItem::SpendFault { .. }))
+        {
+            self.dialog = Some(Dialog::AcknowledgeFault(AcknowledgeDialog::new(
+                company_id, fault,
+            )));
+        }
+    }
+
+    fn open_budget_for(&mut self, scope: BudgetScope, agent: Option<&Agent>) {
+        let Some(company_id) = self.active_company_id.clone() else {
+            return;
+        };
+        let existing = match (scope, agent) {
+            (BudgetScope::Company, _) => self
+                .company_data
+                .budgets
+                .budgets
+                .iter()
+                .find(|b| b.scope == BudgetScope::Company),
+            (BudgetScope::Agent, Some(a)) => self
+                .company_data
+                .budgets
+                .budgets
+                .iter()
+                .find(|b| b.scope == BudgetScope::Agent && b.agent_id.as_ref() == Some(&a.id)),
+            _ => None,
+        };
+        self.dialog = Some(Dialog::Budget(BudgetDialog::new(
+            company_id, scope, agent, existing,
+        )));
+    }
+
+    fn open_budget_dialog(&mut self) {
+        match self.selected_visible_need() {
+            Some(NeedItem::CompanyBudget { .. }) => {
+                self.open_budget_for(BudgetScope::Company, None);
+                return;
+            }
+            Some(NeedItem::HeldAgent { agent }) => {
+                self.open_budget_for(BudgetScope::Agent, Some(&agent));
+                return;
+            }
+            _ => {}
+        }
+        let Some(res) = self.agents_state() else {
+            return;
+        };
+        for item in res.needs {
+            match item {
+                NeedItem::CompanyBudget { .. } => {
+                    self.open_budget_for(BudgetScope::Company, None);
+                    return;
+                }
+                NeedItem::HeldAgent { agent } => {
+                    self.open_budget_for(BudgetScope::Agent, Some(&agent));
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn open_create_task_dialog(&mut self) {
+        let Some(company_id) = self.active_company_id.clone() else {
+            return;
+        };
+        self.dialog = Some(Dialog::CreateTask(TaskCreateDialog::new(
+            company_id,
+            &self.company_data.agents,
+            &self.company_data.projects,
+        )));
+    }
+
+    fn activate_selected_need(&mut self) {
+        let Some(item) = self.selected_visible_need() else {
+            return;
+        };
+        match item {
+            NeedItem::SpendFault { fault } => {
+                if let Some(company_id) = self.active_company_id.clone() {
+                    self.dialog = Some(Dialog::AcknowledgeFault(AcknowledgeDialog::new(
+                        company_id, fault,
+                    )));
+                }
+            }
+            NeedItem::CompanyBudget { .. } => {
+                self.open_budget_for(BudgetScope::Company, None);
+            }
+            NeedItem::HeldAgent { agent } => {
+                self.open_budget_for(BudgetScope::Agent, Some(&agent));
+            }
+            NeedItem::Approval { approval } => {
+                self.open_approve_for(approval);
+            }
+            NeedItem::ToolNotConnected { .. } => {
+                self.screen = Screen::Settings;
+                self.scroll = 0;
+                self.status_notice = None;
+            }
+            NeedItem::Proposal { .. } => {
+                self.screen = Screen::Memory;
+                self.scroll = 0;
+                self.status_notice = None;
+            }
+            NeedItem::FailedRun { .. } => {
+                // Navigates to Runs placeholder (M4 builds Run detail). Never calls runs.mark_seen.
+                self.screen = Screen::Runs;
+                self.scroll = 0;
+                self.status_notice = None;
             }
         }
     }
@@ -1267,6 +1675,15 @@ impl AppState {
             }
             Event::TaskCreated { task } | Event::TaskUpdated { task } => {
                 upsert_by_id(&mut self.company_data.tasks, task.clone(), |t| &t.id, false);
+                EventSideEffect::None
+            }
+            Event::ProjectCreated { project } | Event::ProjectUpdated { project } => {
+                upsert_by_id(
+                    &mut self.company_data.projects,
+                    project.clone(),
+                    |p| &p.id,
+                    false,
+                );
                 EventSideEffect::None
             }
             Event::RunStarted { run } => {
@@ -1773,5 +2190,152 @@ mod tests {
         app.apply_event(&failed);
         assert_eq!(app.agents_state().unwrap().state, AgentsState::Needs);
         assert_eq!(app.company_data.unseen_failed.len(), 1);
+    }
+
+    #[test]
+    fn first_company_screen_handles_input_and_transitions_on_create() {
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            companies: vec![],
+            ..AppState::default()
+        };
+        assert!(app.is_first_company());
+
+        // Typing 'q' into FirstCompany must NOT quit; it types 'q' into the company name.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert_eq!(app.first_company.name, "q");
+
+        // Ctrl-C always quits.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            KeyAction::Quit
+        );
+
+        app.first_company.name = "Acme".into();
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            KeyAction::CreateCompany(CompaniesCreateParams {
+                name: "Acme".into(),
+            })
+        );
+        // Repeated Enter while submitting does not send again.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+
+        let created = Company {
+            id: CompanyId::from("c1"),
+            name: "Acme".into(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        assert_eq!(
+            app.apply_action_result(ActionResult::CreateCompany(Ok(created.clone()))),
+            ActionPostEffect::SubscribeAndLoad(CompanyId::from("c1"))
+        );
+        assert!(!app.is_first_company());
+        assert_eq!(app.active_company_id, Some(CompanyId::from("c1")));
+    }
+
+    #[test]
+    fn home_action_keys_open_dialogs_without_deciding_and_confirm_once() {
+        let company_id = CompanyId::from("c1");
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            vec![AgentHold::BudgetReached {
+                budget_id: BudgetId::from("b1"),
+                scope: BudgetScope::Agent,
+            }],
+        );
+        let approval = make_approval("ap1", "a1", "Deploy release");
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            companies: vec![Company {
+                id: company_id.clone(),
+                name: "Acme".into(),
+                created_at: 1,
+                updated_at: 1,
+            }],
+            active_company_id: Some(company_id.clone()),
+            company_data: CompanyData {
+                loaded: true,
+                agents: vec![ada],
+                approvals: vec![approval.clone()],
+                budgets: BudgetsListResult {
+                    budgets: vec![Budget {
+                        id: BudgetId::from("b1"),
+                        scope: BudgetScope::Agent,
+                        agent_id: Some(AgentId::from("a1")),
+                        limit_e7: 100_000_000,
+                        warn_percent: 80,
+                        hard_stop: true,
+                        reservation_e7: 5_000_000,
+                        created_at: 0,
+                        updated_at: 0,
+                    }],
+                    fault: Some(SpendFault {
+                        raised_at: 10,
+                        run_id: None,
+                        detail: "db locked".into(),
+                    }),
+                },
+                ..CompanyData::default()
+            },
+            ..AppState::default()
+        };
+
+        // Pressing 'a' opens Approve confirmation dialog — never sends approvals.decide immediately.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert!(matches!(app.dialog, Some(Dialog::Approve(_))));
+        // Esc closes without deciding.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert!(app.dialog.is_none());
+
+        // SpendFault is at index 0: pressing 'k' opens Acknowledge confirmation dialog.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert!(matches!(app.dialog, Some(Dialog::AcknowledgeFault(_))));
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+
+        // Pressing 'b' opens Raise budget dialog for held agent Ada.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        match &app.dialog {
+            Some(Dialog::Budget(b)) => assert_eq!(b.subject, "Ada"),
+            other => panic!("expected Budget dialog, got {other:?}"),
+        }
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+
+        // Pressing 'n' opens Create task dialog.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert!(matches!(app.dialog, Some(Dialog::CreateTask(_))));
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::None
+        );
     }
 }

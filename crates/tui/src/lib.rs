@@ -1,5 +1,6 @@
 //! Terminal user interface for zerohead (`plan/09-terminal-ui.md`).
 
+pub mod actions;
 pub mod auth;
 pub mod client;
 pub mod state;
@@ -16,7 +17,9 @@ use thiserror::Error;
 use zerohead_core::{Event, RpcError, now_ms};
 
 use crate::client::{RpcClient, ServerMessage};
-use crate::state::{AppState, ConnectionStatus, EventSideEffect, KeyAction};
+use crate::state::{
+    ActionPostEffect, ActionResult, AppState, ConnectionStatus, EventSideEffect, KeyAction,
+};
 use crate::theme::ColorMode;
 
 #[derive(Debug, Error)]
@@ -67,6 +70,7 @@ pub async fn run(options: TuiOptions) -> Result<(), TuiError> {
     let harnesses = client.load_harnesses(api_level).await?;
 
     let mut app = AppState {
+        device_name: Some(login.device.name),
         server_info: login.server,
         connection: ConnectionStatus::Connected,
         companies,
@@ -112,6 +116,7 @@ async fn event_loop(
     let mut input = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel::<ActionResult>();
 
     loop {
         terminal.draw(|frame| ui::render(frame, app, now_ms(), mode))?;
@@ -120,6 +125,21 @@ async fn event_loop(
             _ = tick.tick() => {
                 if !app.reduce_motion {
                     app.running_line_tick = app.running_line_tick.wrapping_add(1);
+                }
+            }
+            maybe_action = action_rx.recv() => {
+                if let Some(result) = maybe_action {
+                    match app.apply_action_result(result) {
+                        ActionPostEffect::None => {}
+                        ActionPostEffect::SubscribeAndLoad(company_id) => {
+                            if client.subscribe_company(&company_id).await.is_ok() {
+                                refresh_active_company(client, app, api_level).await;
+                            }
+                        }
+                        ActionPostEffect::RefreshCompanySummary => {
+                            refresh_active_company(client, app, api_level).await;
+                        }
+                    }
                 }
             }
             maybe_event = input.next() => {
@@ -142,10 +162,61 @@ async fn event_loop(
                             app.active_company_id = Some(next_id.clone());
                             app.company_data = Default::default();
                             app.scroll = 0;
+                            app.selected_need = 0;
                             app.show_all_needs = false;
+                            app.status_notice = None;
                             if client.subscribe_company(&next_id).await.is_ok() {
                                 refresh_active_company(client, app, api_level).await;
                             }
+                        }
+                        KeyAction::CreateCompany(params) => {
+                            let c = client.clone();
+                            let tx = action_tx.clone();
+                            tokio::spawn(async move {
+                                let res = c
+                                    .create_company(&params)
+                                    .await
+                                    .map_err(format_tui_error);
+                                let _ = tx.send(ActionResult::CreateCompany(res));
+                            });
+                        }
+                        KeyAction::DecideApproval(params) => {
+                            let c = client.clone();
+                            let tx = action_tx.clone();
+                            tokio::spawn(async move {
+                                let res = c
+                                    .decide_approval(&params)
+                                    .await
+                                    .map_err(rpc_code_and_message);
+                                let _ = tx.send(ActionResult::DecideApproval(res));
+                            });
+                        }
+                        KeyAction::AcknowledgeFault(params) => {
+                            let c = client.clone();
+                            let tx = action_tx.clone();
+                            tokio::spawn(async move {
+                                let res = c
+                                    .acknowledge_spend_fault(&params)
+                                    .await
+                                    .map_err(rpc_code_and_message);
+                                let _ = tx.send(ActionResult::AcknowledgeFault(res));
+                            });
+                        }
+                        KeyAction::SetBudget(params) => {
+                            let c = client.clone();
+                            let tx = action_tx.clone();
+                            tokio::spawn(async move {
+                                let res = c.set_budget(&params).await.map_err(format_tui_error);
+                                let _ = tx.send(ActionResult::SetBudget(res));
+                            });
+                        }
+                        KeyAction::CreateTask(params) => {
+                            let c = client.clone();
+                            let tx = action_tx.clone();
+                            tokio::spawn(async move {
+                                let res = c.create_task(&params).await.map_err(format_tui_error);
+                                let _ = tx.send(ActionResult::CreateTask(res));
+                            });
                         }
                     }
                 }
@@ -193,5 +264,19 @@ async fn refresh_active_company(client: &RpcClient, app: &mut AppState, api_leve
             .await
     {
         app.company_data = snapshot;
+    }
+}
+
+fn format_tui_error(err: TuiError) -> String {
+    match err {
+        TuiError::Rpc { error, .. } => error.message,
+        other => other.to_string(),
+    }
+}
+
+fn rpc_code_and_message(err: TuiError) -> (Option<zerohead_core::ErrorCode>, String) {
+    match err {
+        TuiError::Rpc { error, .. } => (Some(error.code), error.message),
+        other => (None, other.to_string()),
     }
 }

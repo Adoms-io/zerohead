@@ -14,20 +14,22 @@ use serde_json::Value;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use zerohead_core::governance::{
-    ApprovalStatus, ApprovalsListParams, ApprovalsListResult, BudgetsListParams, BudgetsListResult,
-    CostGroup, CostsSummaryParams, CostsSummaryResult,
+    Approval, ApprovalResult, ApprovalStatus, ApprovalsDecideParams, ApprovalsListParams,
+    ApprovalsListResult, Budget, BudgetResult, BudgetsAcknowledgeFaultParams, BudgetsListParams,
+    BudgetsListResult, BudgetsSetParams, CostGroup, CostsSummaryParams, CostsSummaryResult,
 };
 use zerohead_core::harness::HarnessInfo;
 use zerohead_core::rpc::{
-    AgentsListParams, AgentsListResult, AuthLoginParams, AuthLoginResult, CompaniesListResult,
-    Empty, EventsSubscribeParams, EventsUnsubscribeParams, HarnessWaitingParams,
-    HarnessWaitingResult, HarnessesResult, MemoryListParams, MemoryListResult,
-    MemoryProposalsParams, MemoryProposalsResult, RunsListParams, RunsListResult, RunsLogParams,
-    RunsLogResult, TasksListParams, TasksListResult,
+    AgentsListParams, AgentsListResult, AuthLoginParams, AuthLoginResult, CompaniesCreateParams,
+    CompaniesListResult, CompanyResult, Empty, EventsSubscribeParams, EventsUnsubscribeParams,
+    HarnessWaitingParams, HarnessWaitingResult, HarnessesResult, MemoryListParams,
+    MemoryListResult, MemoryProposalsParams, MemoryProposalsResult, ProjectsListParams,
+    ProjectsListResult, RunsListParams, RunsListResult, RunsLogParams, RunsLogResult, TaskResult,
+    TasksCreateParams, TasksListParams, TasksListResult,
 };
 use zerohead_core::{
     Company, CompanyId, ErrorCode, EventFrame, InstallEventFrame, Request, Response, RunId,
-    RunLogEntry, RunStatus,
+    RunLogEntry, RunStatus, Task,
 };
 
 use crate::TuiError;
@@ -186,6 +188,40 @@ impl RpcClient {
         Ok(result.companies)
     }
 
+    pub async fn create_company(
+        &self,
+        params: &CompaniesCreateParams,
+    ) -> Result<Company, TuiError> {
+        let result: CompanyResult = self.call("companies.create", params).await?;
+        Ok(result.company)
+    }
+
+    pub async fn decide_approval(
+        &self,
+        params: &ApprovalsDecideParams,
+    ) -> Result<Approval, TuiError> {
+        let result: ApprovalResult = self.call("approvals.decide", params).await?;
+        Ok(result.approval)
+    }
+
+    pub async fn acknowledge_spend_fault(
+        &self,
+        params: &BudgetsAcknowledgeFaultParams,
+    ) -> Result<(), TuiError> {
+        let _: Empty = self.call("budgets.acknowledge_fault", params).await?;
+        Ok(())
+    }
+
+    pub async fn set_budget(&self, params: &BudgetsSetParams) -> Result<Budget, TuiError> {
+        let result: BudgetResult = self.call("budgets.set", params).await?;
+        Ok(result.budget)
+    }
+
+    pub async fn create_task(&self, params: &TasksCreateParams) -> Result<Task, TuiError> {
+        let result: TaskResult = self.call("tasks.create", params).await?;
+        Ok(result.task)
+    }
+
     pub async fn load_harnesses(
         &self,
         api_level: u32,
@@ -284,6 +320,9 @@ impl RpcClient {
             assignee_agent_id: None,
             project_id: None,
         };
+        let projects_params = ProjectsListParams {
+            company_id: company_id.clone(),
+        };
         let pages_params = MemoryListParams {
             company_id: company_id.clone(),
             folder: None,
@@ -295,13 +334,14 @@ impl RpcClient {
             group_by: CostGroup::Agent,
         };
 
-        let (agents, approvals, proposals, budgets, runs, tasks, pages, costs) = tokio::join!(
+        let (agents, approvals, proposals, budgets, runs, tasks, projects, pages, costs) = tokio::join!(
             self.call::<_, AgentsListResult>("agents.list", &agents_params),
             self.call::<_, ApprovalsListResult>("approvals.list", &approvals_params),
             self.call::<_, MemoryProposalsResult>("memory.proposals", &proposals_params),
             self.call::<_, BudgetsListResult>("budgets.list", &budgets_params),
             self.call::<_, RunsListResult>("runs.list", &runs_params),
             self.call::<_, TasksListResult>("tasks.list", &tasks_params),
+            self.call::<_, ProjectsListResult>("projects.list", &projects_params),
             self.call::<_, MemoryListResult>("memory.list", &pages_params),
             self.call::<_, CostsSummaryResult>("costs.summary", &costs_params),
         );
@@ -328,6 +368,9 @@ impl RpcClient {
         }
         if let Ok(res) = tasks {
             data.tasks = res.tasks;
+        }
+        if let Ok(res) = projects {
+            data.projects = res.projects;
         }
         if let Ok(res) = pages {
             data.memory_pages = res.pages;

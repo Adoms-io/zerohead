@@ -5,13 +5,21 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use zerohead_core::governance::{
+    ApprovalDecision, ApprovalStatus, ApprovalsGetParams, BudgetScope, BudgetsListParams,
+    BudgetsListResult, BudgetsSetParams, SpendFault,
+};
 use zerohead_core::rpc::{AgentsCreateParams, CompaniesCreateParams, TasksCreateParams};
 use zerohead_core::{AdapterKind, AgentTrust, TaskKind, TaskPriority};
 use zerohead_engine::EngineConfig;
 use zerohead_server::{Config, PushMessage, PushTransport, Server};
+use zerohead_tui::actions::{ApproveFocus, BudgetFocus, ConfirmFocus, Dialog, TaskCreateFocus};
 use zerohead_tui::auth;
 use zerohead_tui::client::{RpcClient, ServerMessage};
-use zerohead_tui::state::{AgentsState, AppState, ConnectionStatus};
+use zerohead_tui::state::{
+    ActionPostEffect, ActionResult, AgentsState, AppState, ConnectionStatus, KeyAction, StoppedBy,
+};
 
 struct NoPush;
 
@@ -186,6 +194,274 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
         .await
         .unwrap();
     assert_eq!(reloaded.unseen_failed.len(), 1);
+
+    server.shutdown().await;
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn type_into(app: &mut AppState, text: &str) {
+    for ch in text.chars() {
+        assert_eq!(app.handle_key(key(KeyCode::Char(ch))), KeyAction::None);
+    }
+}
+
+#[tokio::test]
+async fn tui_m2_first_company_and_home_actions_work_against_real_server() {
+    let (dir, server) = start_test_server().await;
+    let home = dir.path().join("data");
+    let addr = server.address();
+
+    let (client, login, mut events) = RpcClient::connect_local(&home, addr).await.unwrap();
+    let api_level = login.server.as_ref().map(|s| s.api_level).unwrap_or(0);
+    let harnesses = client.load_harnesses(api_level).await.unwrap();
+
+    let mut app = AppState {
+        device_name: Some(login.device.name),
+        server_info: login.server,
+        connection: ConnectionStatus::Connected,
+        companies: client.load_companies().await.unwrap(),
+        harnesses,
+        ..AppState::default()
+    };
+
+    // 1. First company screen -> companies.create (once, with in-flight repeat guard).
+    assert!(app.is_first_company());
+    type_into(&mut app, "Acme");
+    let create_company_params = match app.handle_key(key(KeyCode::Enter)) {
+        KeyAction::CreateCompany(p) => p,
+        other => panic!("expected CreateCompany, got {other:?}"),
+    };
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+
+    let created_company = client.create_company(&create_company_params).await.unwrap();
+    let company_id = created_company.id.clone();
+    assert_eq!(
+        app.apply_action_result(ActionResult::CreateCompany(Ok(created_company))),
+        ActionPostEffect::SubscribeAndLoad(company_id.clone())
+    );
+    assert!(!app.is_first_company());
+    client.subscribe_company(&company_id).await.unwrap();
+
+    // Seed one fake agent that asks for approval when woken on a task.
+    let fake = zerohead_fake_agent::binary_path();
+    let _agent: zerohead_core::rpc::AgentResult = client
+        .call(
+            "agents.create",
+            &AgentsCreateParams {
+                company_id: company_id.clone(),
+                name: "Ada".into(),
+                title: "Engineer".into(),
+                reports_to: None,
+                adapter: AdapterKind::ClaudeCode,
+                adapter_config: Some(serde_json::json!({
+                    "command": fake.to_str().unwrap(),
+                    "env": {
+                        "ZEROHEAD_FAKE_SCENARIO": "ask_approval",
+                        "ZEROHEAD_FAKE_APPROVAL_TITLE": "Deploy schema update"
+                    },
+                })),
+                trust: Some(AgentTrust::Trusted),
+                heartbeat_interval_s: None,
+                instructions: None,
+                introduce: Some(false),
+            },
+        )
+        .await
+        .unwrap();
+
+    app.company_data = client
+        .load_company_snapshot(&company_id, api_level, app.harnesses.as_deref())
+        .await
+        .unwrap();
+
+    // 2. Create task form -> tasks.create (once, assigned to Ada so she asks for approval).
+    assert_eq!(app.handle_key(key(KeyCode::Char('n'))), KeyAction::None);
+    assert!(matches!(app.dialog, Some(Dialog::CreateTask(_))));
+    type_into(&mut app, "Ship auth migration");
+    if let Some(Dialog::CreateTask(d)) = app.dialog.as_mut() {
+        d.focus = TaskCreateFocus::Assignee;
+    }
+    assert_eq!(app.handle_key(key(KeyCode::Right)), KeyAction::None);
+    if let Some(Dialog::CreateTask(d)) = app.dialog.as_mut() {
+        d.focus = TaskCreateFocus::Submit;
+    }
+    let create_task_params = match app.handle_key(key(KeyCode::Enter)) {
+        KeyAction::CreateTask(p) => p,
+        other => panic!("expected CreateTask, got {other:?}"),
+    };
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+
+    let created_task = client.create_task(&create_task_params).await.unwrap();
+    assert_eq!(created_task.title, "Ship auth migration");
+    app.apply_action_result(ActionResult::CreateTask(Ok(created_task)));
+    assert!(app.dialog.is_none());
+
+    // Wait for the fake agent's pending approval via live WS events.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if !app.company_data.approvals.is_empty() {
+            break;
+        }
+        let msg = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("timed out waiting for approval event")
+            .expect("event channel closed");
+        if let ServerMessage::Event(frame) = msg {
+            app.apply_event(&frame);
+        }
+    }
+    assert_eq!(app.agents_state().unwrap().state, AgentsState::Needs);
+
+    // 3. Approve confirmation -> approvals.decide (never on 'a', only on explicit confirm).
+    assert_eq!(app.handle_key(key(KeyCode::Char('a'))), KeyAction::None);
+    assert!(matches!(app.dialog, Some(Dialog::Approve(_))));
+    type_into(&mut app, "Ship it");
+    // Enter in Reason must not submit.
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+    if let Some(Dialog::Approve(d)) = app.dialog.as_mut() {
+        d.focus = ApproveFocus::Confirm;
+    }
+    let decide_params = match app.handle_key(key(KeyCode::Enter)) {
+        KeyAction::DecideApproval(p) => p,
+        other => panic!("expected DecideApproval, got {other:?}"),
+    };
+    assert_eq!(decide_params.decision, ApprovalDecision::Approved);
+    assert_eq!(decide_params.reason.as_deref(), Some("Ship it"));
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+
+    let decided = client.decide_approval(&decide_params).await.unwrap();
+    let approval_id = decided.id.clone();
+    app.apply_action_result(ActionResult::DecideApproval(Ok(decided)));
+    assert!(app.dialog.is_none());
+    assert_eq!(
+        app.status_notice.as_deref(),
+        Some("Approved. Ada will run again once, and is shown your reason.")
+    );
+    let stored_approval: zerohead_core::governance::ApprovalResult = client
+        .call(
+            "approvals.get",
+            &ApprovalsGetParams {
+                company_id: company_id.clone(),
+                approval_id,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored_approval.approval.status, ApprovalStatus::Approved);
+    assert_eq!(stored_approval.approval.reason.as_deref(), Some("Ship it"));
+
+    // 4. Acknowledge spend fault confirmation -> budgets.acknowledge_fault.
+    let fault = SpendFault {
+        raised_at: 100_000,
+        run_id: None,
+        detail: "simulated write error".into(),
+    };
+    server
+        .store()
+        .company(&company_id)
+        .unwrap()
+        .raise_spend_fault(&fault)
+        .unwrap();
+    app.company_data = client
+        .load_company_snapshot(&company_id, api_level, app.harnesses.as_deref())
+        .await
+        .unwrap();
+    assert_eq!(
+        app.agents_state().unwrap().stopped_by,
+        Some(StoppedBy::SpendFault)
+    );
+
+    assert_eq!(app.handle_key(key(KeyCode::Char('k'))), KeyAction::None);
+    match &app.dialog {
+        Some(Dialog::AcknowledgeFault(d)) => assert_eq!(d.focus, ConfirmFocus::Cancel),
+        other => panic!("expected AcknowledgeFault dialog, got {other:?}"),
+    }
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
+    let ack_params = match app.handle_key(key(KeyCode::Enter)) {
+        KeyAction::AcknowledgeFault(p) => p,
+        other => panic!("expected AcknowledgeFault, got {other:?}"),
+    };
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+
+    client.acknowledge_spend_fault(&ack_params).await.unwrap();
+    assert_eq!(
+        app.apply_action_result(ActionResult::AcknowledgeFault(Ok(()))),
+        ActionPostEffect::RefreshCompanySummary
+    );
+    app.company_data = client
+        .load_company_snapshot(&company_id, api_level, app.harnesses.as_deref())
+        .await
+        .unwrap();
+    assert!(app.company_data.budgets.fault.is_none());
+
+    // 5. Raise budget form -> budgets.set (clears company budget hold).
+    let _tight: zerohead_core::governance::BudgetResult = client
+        .call(
+            "budgets.set",
+            &BudgetsSetParams {
+                company_id: company_id.clone(),
+                scope: BudgetScope::Company,
+                agent_id: None,
+                limit_e7: 0,
+                warn_percent: Some(80),
+                hard_stop: Some(true),
+                reservation_e7: Some(5_000_000),
+            },
+        )
+        .await
+        .unwrap();
+    app.company_data = client
+        .load_company_snapshot(&company_id, api_level, app.harnesses.as_deref())
+        .await
+        .unwrap();
+    assert_eq!(
+        app.agents_state().unwrap().stopped_by,
+        Some(StoppedBy::CompanyBudget)
+    );
+
+    assert_eq!(app.handle_key(key(KeyCode::Char('b'))), KeyAction::None);
+    assert!(matches!(app.dialog, Some(Dialog::Budget(_))));
+    assert_eq!(
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+        KeyAction::None
+    );
+    type_into(&mut app, "50.00");
+    if let Some(Dialog::Budget(d)) = app.dialog.as_mut() {
+        d.focus = BudgetFocus::Save;
+    }
+    let budget_params = match app.handle_key(key(KeyCode::Enter)) {
+        KeyAction::SetBudget(p) => p,
+        other => panic!("expected SetBudget, got {other:?}"),
+    };
+    assert_eq!(budget_params.limit_e7, 500_000_000);
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+
+    let saved_budget = client.set_budget(&budget_params).await.unwrap();
+    assert_eq!(
+        app.apply_action_result(ActionResult::SetBudget(Ok(saved_budget))),
+        ActionPostEffect::RefreshCompanySummary
+    );
+    let budgets_now: BudgetsListResult = client
+        .call(
+            "budgets.list",
+            &BudgetsListParams {
+                company_id: company_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(budgets_now.fault.is_none());
+    assert_eq!(budgets_now.budgets.len(), 1);
+    assert_eq!(budgets_now.budgets[0].limit_e7, 500_000_000);
+
+    app.company_data = client
+        .load_company_snapshot(&company_id, api_level, app.harnesses.as_deref())
+        .await
+        .unwrap();
+    assert!(app.agents_state().unwrap().stopped_by.is_none());
 
     server.shutdown().await;
 }

@@ -7,10 +7,15 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
-use zerohead_core::governance::{Budget, BudgetScope};
+use zerohead_core::governance::{ApprovalDecision, Budget, BudgetScope};
 use zerohead_core::harness::HarnessState;
 use zerohead_core::{AgentId, Run, RunStatus, Task};
 
+use crate::actions::{
+    AcknowledgeDialog, ApproveDialog, ApproveFocus, BudgetDialog, BudgetFocus, ConfirmFocus,
+    Dialog, TaskCreateDialog, TaskCreateFocus, task_kind_label, task_priority_label,
+    task_status_label,
+};
 use crate::state::{
     AgentLineContext, AgentsState, AgentsStateResult, AppState, ConnectionStatus, FaceRing,
     NEEDS_SHOWN, NeedItem, Screen, agent_line, ago_words, as_sentence, finished_today,
@@ -51,6 +56,13 @@ pub fn render(frame: &mut Frame, app: &AppState, now_ms: i64, mode: ColorMode) {
     let body_area = vertical[0];
     let keybar_area = vertical[1];
 
+    // No sidebar until a company exists (`plan/09` §4).
+    if app.is_first_company() {
+        render_first_company(frame, body_area, app, &palette);
+        render_first_company_keybar(frame, keybar_area, &palette);
+        return;
+    }
+
     if body_area.width < SIDEBAR_MIN_WIDTH {
         render_narrow(
             frame,
@@ -79,9 +91,11 @@ pub fn render(frame: &mut Frame, app: &AppState, now_ms: i64, mode: ColorMode) {
         render_main(frame, cols[2], app, agents_state.as_ref(), now_ms, &palette);
     }
 
-    render_keybar(frame, keybar_area, app, &palette);
+    render_keybar(frame, keybar_area, app, agents_state.as_ref(), &palette);
 
-    if app.more_open {
+    if let Some(dialog) = app.dialog.as_ref() {
+        render_dialog(frame, area, dialog, now_ms, &palette);
+    } else if app.more_open {
         render_more_overlay(frame, area, app, &palette);
     } else if app.company_picker_open {
         render_company_picker(frame, area, app, &palette);
@@ -633,6 +647,13 @@ fn render_home(
                 Style::default().fg(palette.text_secondary),
             )));
 
+            if let Some(notice) = app.status_notice.as_deref() {
+                lines.push(Line::from(Span::styled(
+                    notice.to_owned(),
+                    Style::default().fg(palette.text),
+                )));
+            }
+
             if app.company_data.partial_error {
                 lines.push(Line::from(Span::styled(
                     "Part of this could not be loaded, so it may be incomplete. Press r to try again.",
@@ -644,10 +665,12 @@ fn render_home(
             if !res.needs.is_empty() {
                 lines.push(Line::raw(""));
                 let shown = visible_needs(&res.needs, app.show_all_needs);
-                for item in shown {
+                let selected_idx = app.selected_need.min(shown.len().saturating_sub(1));
+                for (idx, item) in shown.iter().enumerate() {
                     push_need_card(
                         &mut lines,
                         item,
+                        idx == selected_idx,
                         app,
                         &name_of,
                         &tasks_by_id,
@@ -733,22 +756,43 @@ fn render_home(
                     }
                 }
             }
+
+            // Docked task prompt line (mirrors HomePage's "Write a task for your company").
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::styled(
+                    "[n] ",
+                    Style::default()
+                        .fg(palette.text)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    "Write a task for your company",
+                    Style::default().fg(palette.text_secondary),
+                ),
+            ]));
         }
     }
 
     render_scrolled(frame, area, lines, app.scroll, palette);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_need_card(
     lines: &mut Vec<Line<'static>>,
     item: &NeedItem,
+    selected: bool,
     app: &AppState,
     name_of: &impl Fn(&AgentId) -> String,
     tasks_by_id: &HashMap<&str, &Task>,
     now_ms: i64,
     palette: &Palette,
 ) {
-    let card_bg = palette.raised_bg;
+    let card_bg = if selected && !palette.is_plain {
+        palette.current_bg
+    } else {
+        palette.raised_bg
+    };
     let strong = Style::default()
         .fg(palette.text)
         .bg(card_bg)
@@ -756,16 +800,34 @@ fn push_need_card(
     let body = Style::default().fg(palette.text).bg(card_bg);
     let meta = Style::default().fg(palette.text_secondary).bg(card_bg);
     let amber = amber_text_style(palette).bg(card_bg);
-    let lead = Span::styled(" ", body);
+    let lead_first = if selected {
+        Span::styled(
+            "▸ ",
+            Style::default()
+                .fg(palette.text)
+                .bg(card_bg)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled("  ", body)
+    };
+    let lead = Span::styled("  ", body);
+    let action_style = if selected {
+        nav_style(palette, true)
+    } else {
+        Style::default().fg(palette.text_secondary).bg(card_bg)
+    };
 
+    let action_hint: &'static str;
     match item {
         NeedItem::SpendFault { .. } => {
+            action_hint = "[k] Acknowledge";
             lines.push(Line::from(vec![
-                lead.clone(),
+                lead_first,
                 Span::styled("Spend could not be recorded.", strong),
             ]));
             lines.push(Line::from(vec![
-                lead,
+                lead.clone(),
                 Span::styled(
                     "No run starts until you acknowledge it. The missing spend is not reconstructed.",
                     meta,
@@ -773,29 +835,31 @@ fn push_need_card(
             ]));
         }
         NeedItem::CompanyBudget { .. } => {
+            action_hint = "[b] Raise budget";
             let reset = next_month_reset_utc(now_ms);
             lines.push(Line::from(vec![
-                lead.clone(),
+                lead_first,
                 Span::styled("Raise the monthly budget to start again.", strong),
             ]));
             lines.push(Line::from(vec![
-                lead,
+                lead.clone(),
                 Span::styled(format!("Or wait: it resets on {reset}."), meta),
             ]));
         }
         NeedItem::ToolNotConnected { tool, agents, runs } => {
+            action_hint = "[Enter] Open Settings";
             let extra = if tool.state == HarnessState::NotInstalled {
                 " Install it first, then connect it."
             } else {
                 ""
             };
             lines.push(Line::from(vec![
-                lead.clone(),
+                lead_first,
                 Span::styled(tool.label.clone(), strong),
                 Span::styled(" is not connected.", body),
             ]));
             lines.push(Line::from(vec![
-                lead,
+                lead.clone(),
                 Span::styled(
                     format!("{}{extra}", waiting_words(&tool.label, agents, runs)),
                     meta,
@@ -803,6 +867,7 @@ fn push_need_card(
             ]));
         }
         NeedItem::Approval { approval } => {
+            action_hint = "[a] Approve";
             let where_text = if let Some(ext) = &approval.external {
                 format!("Calls {} on {}. ", ext.tool, ext.connector_name)
             } else if let Some(task) = approval
@@ -810,17 +875,17 @@ fn push_need_card(
                 .as_ref()
                 .and_then(|id| tasks_by_id.get(id.as_str()))
             {
-                format!("Task #{}: {}. ", task.number, task.title)
+                format!("Task {}, {}. ", task.number, task.title)
             } else {
                 String::new()
             };
             lines.push(Line::from(vec![
-                lead.clone(),
+                lead_first,
                 Span::styled(name_of(&approval.agent_id), strong),
                 Span::styled(format!(" asks: {}", as_sentence(&approval.title)), body),
             ]));
             lines.push(Line::from(vec![
-                lead,
+                lead.clone(),
                 Span::styled(
                     format!(
                         "{where_text}Asked {}.",
@@ -831,6 +896,7 @@ fn push_need_card(
             ]));
         }
         NeedItem::HeldAgent { agent } => {
+            action_hint = "[b] Raise budget";
             let budget: Option<&Budget> =
                 app.company_data.budgets.budgets.iter().find(|b| {
                     b.scope == BudgetScope::Agent && b.agent_id.as_ref() == Some(&agent.id)
@@ -852,12 +918,12 @@ fn push_need_card(
                 _ => String::new(),
             };
             lines.push(Line::from(vec![
-                lead.clone(),
+                lead_first,
                 Span::styled(agent.name.clone(), strong),
                 Span::styled(" has used up its budget and is held.", body),
             ]));
             lines.push(Line::from(vec![
-                lead,
+                lead.clone(),
                 Span::styled(
                     format!(
                         "{amounts}No new run starts for it until you raise its budget or the month ends."
@@ -867,9 +933,10 @@ fn push_need_card(
             ]));
         }
         NeedItem::Proposal { proposal } => {
+            action_hint = "[Enter] Open Memory";
             let author = &proposal.author.name;
             lines.push(Line::from(vec![
-                lead.clone(),
+                lead_first,
                 Span::styled(author.clone(), strong),
                 Span::styled(
                     format!(" wrote a memory page, {}.", proposal_title(proposal)),
@@ -877,11 +944,12 @@ fn push_need_card(
                 ),
             ]));
             lines.push(Line::from(vec![
-                lead,
+                lead.clone(),
                 Span::styled("It waits for your review before agents can read it.", meta),
             ]));
         }
         NeedItem::FailedRun { run } => {
+            action_hint = "[Enter] Open Runs";
             let task_part = run
                 .task_id
                 .as_ref()
@@ -889,12 +957,12 @@ fn push_need_card(
                 .map(|t| format!(" on {}", t.title))
                 .unwrap_or_default();
             lines.push(Line::from(vec![
-                lead.clone(),
+                lead_first,
                 Span::styled(name_of(&run.agent_id), strong),
                 Span::styled(format!("'s run{task_part} failed."), body),
             ]));
             lines.push(Line::from(vec![
-                lead,
+                lead.clone(),
                 Span::styled("Failed", amber),
                 Span::styled(
                     format!(
@@ -906,6 +974,10 @@ fn push_need_card(
             ]));
         }
     }
+    lines.push(Line::from(vec![
+        lead,
+        Span::styled(action_hint, action_style),
+    ]));
     lines.push(Line::raw(""));
 }
 
@@ -989,14 +1061,840 @@ fn render_scrolled(
     frame.render_widget(p, area);
 }
 
-fn render_keybar(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
-    let mut text = String::from("1-4 Nav  m More  j/k Scroll  r Refresh  ? Help  q Quit");
-    if app.companies.len() > 1 {
-        text.insert_str(17, "c Company  ");
+fn render_first_company(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
+    let card_w = area.width.saturating_sub(4).min(58);
+    let card_h = area.height.saturating_sub(2).min(15);
+    let container = centered_rect(card_w, card_h, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1)])
+        .split(container);
+
+    let connected_as = match app.device_name.as_deref() {
+        Some(name) if !name.trim().is_empty() => format!("Connected as {name}"),
+        _ => "Connected".into(),
+    };
+    let brand_lines = vec![
+        Line::from(vec![
+            Span::styled("/\\ ", Style::default().fg(palette.text_secondary)),
+            Span::styled("· ", Style::default().fg(palette.text_muted)),
+            Span::styled(
+                "Welcome to zerohead",
+                Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(Span::styled(
+            connected_as,
+            Style::default().fg(palette.text_muted),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(brand_lines).style(Style::default().bg(palette.page_bg)),
+        rows[0],
+    );
+
+    let block = Block::default()
+        .title(" Create your first company ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.line))
+        .style(Style::default().bg(palette.raised_bg).fg(palette.text));
+    let inner = block.inner(rows[1]);
+    frame.render_widget(block, rows[1]);
+
+    let form = &app.first_company;
+    let padded = Rect::new(
+        inner.x.saturating_add(1),
+        inner.y.saturating_add(1),
+        inner.width.saturating_sub(2),
+        inner.height.saturating_sub(1),
+    );
+    if padded.width == 0 || padded.height == 0 {
+        return;
     }
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Organise your agents, tasks, projects and runs under one roof.",
+            Style::default().fg(palette.text_secondary),
+        )),
+        Line::raw(""),
+        Line::from(Span::styled(
+            "Company name",
+            Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD),
+        )),
+        input_line(&form.name, "Acme Labs", !form.submitting, palette),
+    ];
+    if let Some(err) = form.error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!("▲ {err}"),
+            Style::default().fg(palette.text),
+        )));
+    }
+    lines.push(Line::raw(""));
+    let btn_label = if form.submitting {
+        " Creating… "
+    } else {
+        " Create company "
+    };
+    lines.push(Line::from(Span::styled(
+        format!("▸ [{btn_label}]"),
+        nav_style(palette, true),
+    )));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(palette.raised_bg))
+            .wrap(Wrap { trim: false }),
+        padded,
+    );
+}
+
+fn render_first_company_keybar(frame: &mut Frame, area: Rect, palette: &Palette) {
+    let text = "Enter Create company  Ctrl-U Clear  Ctrl-C Quit";
+    let bar = Paragraph::new(truncate(text, area.width as usize))
+        .style(Style::default().bg(palette.side_bg).fg(palette.text_muted));
+    frame.render_widget(bar, area);
+}
+
+fn render_keybar(
+    frame: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    result: Option<&AgentsStateResult>,
+    palette: &Palette,
+) {
+    let text = if app.dialog.is_some() {
+        "Tab/↑↓ Move  ←→/Space Toggle  Enter Confirm/Next  Esc Cancel  Ctrl-C Quit".to_owned()
+    } else if app.screen == Screen::Home {
+        let mut parts = vec!["1-4 Nav"];
+        if result.is_some_and(|r| {
+            r.needs
+                .iter()
+                .any(|n| matches!(n, NeedItem::SpendFault { .. }))
+        }) {
+            parts.push("k Acknowledge");
+        }
+        if result.is_some_and(|r| {
+            r.needs
+                .iter()
+                .any(|n| matches!(n, NeedItem::Approval { .. }))
+        }) {
+            parts.push("a Approve");
+        }
+        if result.is_some_and(|r| {
+            r.needs.iter().any(|n| {
+                matches!(
+                    n,
+                    NeedItem::CompanyBudget { .. } | NeedItem::HeldAgent { .. }
+                )
+            })
+        }) {
+            parts.push("b Budget");
+        }
+        parts.push("n Task");
+        parts.push("m More");
+        if app.companies.len() > 1 {
+            parts.push("c Company");
+        }
+        parts.push("? Help");
+        parts.push("q Quit");
+        parts.join("  ")
+    } else {
+        let mut parts = vec!["1-4 Nav", "m More"];
+        if app.companies.len() > 1 {
+            parts.push("c Company");
+        }
+        parts.extend(["j/k Scroll", "r Refresh", "? Help", "q Quit"]);
+        parts.join("  ")
+    };
     let bar = Paragraph::new(truncate(&text, area.width as usize))
         .style(Style::default().bg(palette.side_bg).fg(palette.text_muted));
     frame.render_widget(bar, area);
+}
+
+fn render_dialog(frame: &mut Frame, area: Rect, dialog: &Dialog, now_ms: i64, palette: &Palette) {
+    match dialog {
+        Dialog::Approve(d) => render_approve_dialog(frame, area, d, now_ms, palette),
+        Dialog::AcknowledgeFault(d) => render_acknowledge_dialog(frame, area, d, palette),
+        Dialog::Budget(d) => render_budget_dialog(frame, area, d, palette),
+        Dialog::CreateTask(d) => render_task_create_dialog(frame, area, d, palette),
+    }
+}
+
+fn render_approve_dialog(
+    frame: &mut Frame,
+    area: Rect,
+    dialog: &ApproveDialog,
+    now_ms: i64,
+    palette: &Palette,
+) {
+    let w = area.width.saturating_sub(4).min(68);
+    let h = area.height.saturating_sub(2).min(17);
+    let popup = centered_rect(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(" Approve this request? ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.line))
+        .style(Style::default().bg(palette.raised_bg).fg(palette.text));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let padded = inset(inner);
+    if padded.width == 0 || padded.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = vec![
+        Line::from(Span::styled(
+            format!(
+                "{} asked {}.",
+                dialog.agent_name,
+                ago_words(dialog.approval.created_at, now_ms)
+            ),
+            Style::default().fg(palette.text_secondary),
+        )),
+        Line::from(Span::styled(
+            dialog.approval.title.clone(),
+            Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+
+    if let Some(task_label) = dialog.task_label.as_deref() {
+        lines.push(Line::from(Span::styled(
+            task_label.to_owned(),
+            Style::default().fg(palette.text_muted),
+        )));
+    }
+
+    if let Some(ext) = dialog.approval.external.as_ref() {
+        lines.push(Line::from(Span::styled(
+            format!("Calls {} on {}.", ext.tool, ext.connector_name),
+            Style::default().fg(palette.text_secondary),
+        )));
+        let summary = ext.arguments_summary.trim();
+        if !summary.is_empty() {
+            lines.push(Line::from(Span::styled(
+                truncate(summary, (padded.width as usize).saturating_mul(2)),
+                Style::default().fg(palette.text),
+            )));
+        }
+    } else {
+        let details = dialog.approval.details.trim();
+        if details.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "The agent gave no details.",
+                Style::default().fg(palette.text_muted),
+            )));
+        } else {
+            let compact: String = details
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(Line::from(Span::styled(
+                truncate(&compact, (padded.width as usize).saturating_mul(2)),
+                Style::default().fg(palette.text_secondary),
+            )));
+        }
+    }
+
+    lines.push(Line::raw(""));
+
+    if let Some(stale) = dialog.stale.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!("▲ {stale}"),
+            Style::default().fg(palette.text),
+        )));
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            "Press Esc to close.",
+            Style::default().fg(palette.text_muted),
+        )));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "Reason (optional)  ",
+                Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{} sees this next run", dialog.agent_name),
+                Style::default().fg(palette.text_muted),
+            ),
+        ]));
+        lines.push(input_line(
+            &dialog.reason,
+            "Add a note for the agent",
+            dialog.focus == ApproveFocus::Reason && !dialog.submitting,
+            palette,
+        ));
+
+        let approve_active = dialog.decision == ApprovalDecision::Approved;
+        let dec_focused = dialog.focus == ApproveFocus::Decision;
+        let approve_tag = if approve_active {
+            "[● Approve]"
+        } else {
+            "[  Approve]"
+        };
+        let reject_tag = if !approve_active {
+            "[● Reject]"
+        } else {
+            "[  Reject]"
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                if dec_focused {
+                    "▸ Decision: "
+                } else {
+                    "  Decision: "
+                },
+                if dec_focused {
+                    nav_style(palette, true)
+                } else {
+                    Style::default().fg(palette.text_secondary)
+                },
+            ),
+            Span::styled(
+                approve_tag,
+                if dec_focused && approve_active {
+                    nav_style(palette, true)
+                } else if approve_active {
+                    Style::default()
+                        .fg(palette.text)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(palette.text_muted)
+                },
+            ),
+            Span::raw("  "),
+            Span::styled(
+                reject_tag,
+                if dec_focused && !approve_active {
+                    nav_style(palette, true)
+                } else if !approve_active {
+                    Style::default()
+                        .fg(palette.text)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(palette.text_muted)
+                },
+            ),
+        ]));
+
+        let verb = if approve_active { "Approve" } else { "Reject" };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{verb} this request? {} will be woken once and told your decision.",
+                dialog.agent_name
+            ),
+            Style::default().fg(palette.text_secondary),
+        )));
+
+        if let Some(err) = dialog.error.as_deref() {
+            lines.push(Line::from(Span::styled(
+                format!("▲ {err}"),
+                Style::default().fg(palette.text),
+            )));
+        }
+
+        lines.push(Line::raw(""));
+        let confirm_label = if dialog.submitting {
+            "Saving…"
+        } else if approve_active {
+            "Confirm approval"
+        } else {
+            "Confirm rejection"
+        };
+        lines.push(Line::from(vec![
+            button_span(
+                confirm_label,
+                dialog.focus == ApproveFocus::Confirm && !dialog.submitting,
+                palette,
+            ),
+            Span::raw("   "),
+            button_span(
+                "Cancel",
+                dialog.focus == ApproveFocus::Cancel && !dialog.submitting,
+                palette,
+            ),
+        ]));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(palette.raised_bg))
+            .wrap(Wrap { trim: false }),
+        padded,
+    );
+}
+
+fn render_acknowledge_dialog(
+    frame: &mut Frame,
+    area: Rect,
+    dialog: &AcknowledgeDialog,
+    palette: &Palette,
+) {
+    let w = area.width.saturating_sub(4).min(68);
+    let h = area.height.saturating_sub(2).min(13);
+    let popup = centered_rect(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(" Acknowledge the spend fault? ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.line))
+        .style(Style::default().bg(palette.raised_bg).fg(palette.text));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let padded = inset(inner);
+    if padded.width == 0 || padded.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = vec![Line::from(Span::styled(
+        "Spend could not be recorded for this company, so no run can start. Acknowledging lets runs start again. The spend that was not recorded is not reconstructed and stays missing from this month's total. Raising a budget does not clear this.",
+        Style::default().fg(palette.text_secondary),
+    ))];
+
+    if !dialog.fault.detail.trim().is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled("Detail: ", Style::default().fg(palette.text_muted)),
+            Span::styled(
+                dialog.fault.detail.clone(),
+                Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    }
+
+    if let Some(err) = dialog.error.as_deref() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            format!("▲ {err}"),
+            Style::default().fg(palette.text),
+        )));
+    }
+
+    lines.push(Line::raw(""));
+    let confirm_label = if dialog.submitting {
+        "Acknowledging…"
+    } else {
+        "Confirm acknowledge"
+    };
+    lines.push(Line::from(vec![
+        button_span(
+            "Cancel",
+            dialog.focus == ConfirmFocus::Cancel && !dialog.submitting,
+            palette,
+        ),
+        Span::raw("   "),
+        button_span(
+            confirm_label,
+            dialog.focus == ConfirmFocus::Confirm && !dialog.submitting,
+            palette,
+        ),
+    ]));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(palette.raised_bg))
+            .wrap(Wrap { trim: false }),
+        padded,
+    );
+}
+
+fn render_budget_dialog(frame: &mut Frame, area: Rect, dialog: &BudgetDialog, palette: &Palette) {
+    let w = area.width.saturating_sub(4).min(68);
+    let h = area.height.saturating_sub(2).min(19);
+    let popup = centered_rect(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let title = format!(" {} ", dialog.title());
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.line))
+        .style(Style::default().bg(palette.raised_bg).fg(palette.text));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let padded = inset(inner);
+    if padded.width == 0 || padded.height == 0 {
+        return;
+    }
+
+    let now_part = dialog
+        .existing_limit_e7
+        .map(|e7| format!(" Now: {} a month.", format_money_e7(e7)))
+        .unwrap_or_default();
+    let mut lines: Vec<Line<'static>> = vec![Line::from(Span::styled(
+        format!(
+            "Monthly limit for {}. Months start at 00:00 UTC.{now_part}",
+            dialog.subject
+        ),
+        Style::default().fg(palette.text_secondary),
+    ))];
+
+    if let Some(err) = dialog.form_error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!("▲ {err}"),
+            Style::default().fg(palette.text),
+        )));
+    }
+    lines.push(Line::raw(""));
+
+    // Limit
+    lines.push(Line::from(Span::styled(
+        "Monthly limit (dollars)",
+        Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(input_line(
+        &dialog.limit,
+        "25.00",
+        dialog.focus == BudgetFocus::Limit && !dialog.submitting,
+        palette,
+    ));
+    if let Some(err) = dialog.limit_error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!("  ▲ {err}"),
+            Style::default().fg(palette.text),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  Only priced usage counts.",
+            Style::default().fg(palette.text_muted),
+        )));
+    }
+
+    // Warn percent
+    lines.push(Line::from(Span::styled(
+        "Warn at (percent of the limit)",
+        Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(input_line(
+        &dialog.warn,
+        "80",
+        dialog.focus == BudgetFocus::Warn && !dialog.submitting,
+        palette,
+    ));
+    if let Some(err) = dialog.warn_error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!("  ▲ {err}"),
+            Style::default().fg(palette.text),
+        )));
+    }
+
+    // Hard stop checkbox
+    let check = if dialog.hard_stop { "[x]" } else { "[ ]" };
+    let hs_focused = dialog.focus == BudgetFocus::HardStop && !dialog.submitting;
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{}{check} Stop runs when the limit is reached",
+            if hs_focused { "▸ " } else { "  " }
+        ),
+        if hs_focused {
+            nav_style(palette, true)
+        } else {
+            Style::default().fg(palette.text)
+        },
+    )));
+
+    // Reservation
+    lines.push(Line::from(Span::styled(
+        "Held back per run (dollars)",
+        Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(input_line(
+        &dialog.reservation,
+        "0.50",
+        dialog.focus == BudgetFocus::Reservation && !dialog.submitting,
+        palette,
+    ));
+    if let Some(err) = dialog.reservation_error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!("  ▲ {err}"),
+            Style::default().fg(palette.text),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  Safety margin per run, not a charge.",
+            Style::default().fg(palette.text_muted),
+        )));
+    }
+
+    lines.push(Line::raw(""));
+    let save_label = if dialog.submitting {
+        "Saving…"
+    } else if dialog.existing_limit_e7.is_some() {
+        "Save budget"
+    } else {
+        "Set budget"
+    };
+    lines.push(Line::from(vec![
+        button_span(
+            save_label,
+            dialog.focus == BudgetFocus::Save && !dialog.submitting,
+            palette,
+        ),
+        Span::raw("   "),
+        button_span(
+            "Cancel",
+            dialog.focus == BudgetFocus::Cancel && !dialog.submitting,
+            palette,
+        ),
+    ]));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(palette.raised_bg))
+            .wrap(Wrap { trim: false }),
+        padded,
+    );
+}
+
+fn render_task_create_dialog(
+    frame: &mut Frame,
+    area: Rect,
+    dialog: &TaskCreateDialog,
+    palette: &Palette,
+) {
+    let w = area.width.saturating_sub(4).min(70);
+    let h = area.height.saturating_sub(2).min(19);
+    let popup = centered_rect(w, h, area);
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .title(" New task ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.line))
+        .style(Style::default().bg(palette.raised_bg).fg(palette.text));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let padded = inset(inner);
+    if padded.width == 0 || padded.height == 0 {
+        return;
+    }
+
+    let mut lines: Vec<Line<'static>> = vec![Line::from(Span::styled(
+        "Pick the agent and the project. Assigning an active agent starts a run.",
+        Style::default().fg(palette.text_secondary),
+    ))];
+    if let Some(err) = dialog.form_error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!("▲ {err}"),
+            Style::default().fg(palette.text),
+        )));
+    }
+    lines.push(Line::raw(""));
+
+    lines.push(Line::from(Span::styled(
+        "Title",
+        Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(input_line(
+        &dialog.title,
+        "Implement API health check",
+        dialog.focus == TaskCreateFocus::Title && !dialog.submitting,
+        palette,
+    ));
+    if let Some(err) = dialog.title_error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!("  ▲ {err}"),
+            Style::default().fg(palette.text),
+        )));
+    }
+
+    lines.push(Line::from(Span::styled(
+        "Description (optional)",
+        Style::default()
+            .fg(palette.text)
+            .add_modifier(Modifier::BOLD),
+    )));
+    lines.push(input_line(
+        &dialog.description,
+        "Context, acceptance criteria, links…",
+        dialog.focus == TaskCreateFocus::Description && !dialog.submitting,
+        palette,
+    ));
+
+    lines.push(selector_line(
+        "Status",
+        task_status_label(dialog.status),
+        dialog.focus == TaskCreateFocus::Status && !dialog.submitting,
+        palette,
+    ));
+    lines.push(selector_line(
+        "Priority",
+        task_priority_label(dialog.priority),
+        dialog.focus == TaskCreateFocus::Priority && !dialog.submitting,
+        palette,
+    ));
+    lines.push(selector_line(
+        "Kind",
+        task_kind_label(dialog.kind),
+        dialog.focus == TaskCreateFocus::Kind && !dialog.submitting,
+        palette,
+    ));
+    lines.push(selector_line(
+        "Assignee",
+        dialog.selected_assignee_label(),
+        dialog.focus == TaskCreateFocus::Assignee && !dialog.submitting,
+        palette,
+    ));
+    lines.push(Line::from(Span::styled(
+        "  Assigning an active agent wakes it up.",
+        Style::default().fg(palette.text_muted),
+    )));
+    lines.push(selector_line(
+        "Project",
+        dialog.selected_project_label(),
+        dialog.focus == TaskCreateFocus::Project && !dialog.submitting,
+        palette,
+    ));
+
+    lines.push(Line::raw(""));
+    let create_label = if dialog.submitting {
+        "Creating…"
+    } else {
+        "Create task"
+    };
+    lines.push(Line::from(vec![
+        button_span(
+            create_label,
+            dialog.focus == TaskCreateFocus::Submit && !dialog.submitting,
+            palette,
+        ),
+        Span::raw("   "),
+        button_span(
+            "Cancel",
+            dialog.focus == TaskCreateFocus::Cancel && !dialog.submitting,
+            palette,
+        ),
+    ]));
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(palette.raised_bg))
+            .wrap(Wrap { trim: false }),
+        padded,
+    );
+}
+
+fn inset(inner: Rect) -> Rect {
+    Rect::new(
+        inner.x.saturating_add(1),
+        inner.y,
+        inner.width.saturating_sub(2),
+        inner.height,
+    )
+}
+
+fn input_line(value: &str, placeholder: &str, focused: bool, palette: &Palette) -> Line<'static> {
+    let prefix = if focused { "▸ " } else { "  " };
+    if value.is_empty() {
+        let cursor = if focused { "_" } else { "" };
+        Line::from(vec![
+            Span::styled(
+                prefix,
+                if focused {
+                    nav_style(palette, true)
+                } else {
+                    Style::default().fg(palette.text_muted)
+                },
+            ),
+            Span::styled(
+                format!("{cursor}{placeholder}"),
+                if focused {
+                    Style::default()
+                        .fg(palette.text_muted)
+                        .bg(if palette.is_plain {
+                            ratatui::style::Color::Reset
+                        } else {
+                            palette.current_bg
+                        })
+                } else {
+                    Style::default().fg(palette.text_muted)
+                },
+            ),
+        ])
+    } else {
+        let cursor = if focused { "_" } else { "" };
+        Line::from(vec![
+            Span::styled(
+                prefix,
+                if focused {
+                    nav_style(palette, true)
+                } else {
+                    Style::default().fg(palette.text_muted)
+                },
+            ),
+            Span::styled(
+                format!("{value}{cursor}"),
+                if focused {
+                    nav_style(palette, true)
+                } else {
+                    Style::default().fg(palette.text)
+                },
+            ),
+        ])
+    }
+}
+
+fn selector_line(label: &str, value: &str, focused: bool, palette: &Palette) -> Line<'static> {
+    let prefix = if focused { "▸ " } else { "  " };
+    let val_style = if focused {
+        nav_style(palette, true)
+    } else {
+        Style::default().fg(palette.text)
+    };
+    Line::from(vec![
+        Span::styled(
+            format!("{prefix}{label:<10} "),
+            if focused {
+                Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(palette.text_secondary)
+            },
+        ),
+        Span::styled(format!("◄ {value} ►"), val_style),
+    ])
+}
+
+fn button_span(label: &str, focused: bool, palette: &Palette) -> Span<'static> {
+    if focused {
+        Span::styled(format!("▸ [ {label} ]"), nav_style(palette, true))
+    } else {
+        Span::styled(
+            format!("  [ {label} ]"),
+            Style::default().fg(palette.text_secondary),
+        )
+    }
 }
 
 fn render_more_overlay(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
@@ -1070,7 +1968,7 @@ fn render_company_picker(frame: &mut Frame, area: Rect, app: &AppState, palette:
 }
 
 fn render_help_overlay(frame: &mut Frame, area: Rect, palette: &Palette) {
-    let popup = centered_rect(54, 14, area);
+    let popup = centered_rect(58, 17, area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .title(" Keys ")
@@ -1084,9 +1982,11 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, palette: &Palette) {
         Line::from("1 / 2 / 3 / 4   Home, Tasks, Team, Memory"),
         Line::from("m               More (Runs, Projects, Spending, ...)"),
         Line::from("5..0 ,          Jump directly to a More screen"),
+        Line::from("a / b / k / n   Home: Approve, Budget, Ack fault, New task"),
+        Line::from("Enter           Home: open or act on selected card"),
         Line::from("e               Expand / collapse Home needs"),
         Line::from("c               Switch company"),
-        Line::from("j / k  ↑ / ↓    Scroll"),
+        Line::from("j / k  ↑ / ↓    Select Home card or scroll"),
         Line::from("r               Refresh from server"),
         Line::from("? / Esc         Toggle or close help"),
         Line::from("q / Ctrl-C      Quit"),
@@ -1346,5 +2246,213 @@ mod tests {
             .unwrap();
         let text = buffer_text(&tiny);
         assert!(text.contains("Terminal too small"), "{text}");
+    }
+
+    fn maybe_write_snapshot(name: &str, text: &str) {
+        if let Some(dir) = std::env::var_os("ZEROHEAD_WRITE_TUI_SNAPSHOTS") {
+            let dir_path = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir_path).unwrap();
+            std::fs::write(dir_path.join(name), text).unwrap();
+        }
+    }
+
+    fn render_text(app: &AppState, width: u16, height: u16, mode: ColorMode) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| render(frame, app, 190_000, mode))
+            .unwrap();
+        buffer_text(&terminal)
+    }
+
+    #[test]
+    fn renders_first_company_without_sidebar_at_80x24_and_120x40() {
+        let mut app = AppState {
+            device_name: Some("Terminal (devbox)".into()),
+            connection: ConnectionStatus::Connected,
+            companies: vec![],
+            ..AppState::default()
+        };
+        app.first_company.name = "Acme Labs".into();
+
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("first-company-{w}x{h}.txt"), &text);
+            assert!(text.contains("Welcome to zerohead"), "{w}x{h}:\n{text}");
+            assert!(
+                text.contains("Create your first company"),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(text.contains("Acme Labs"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Create company"), "{w}x{h}:\n{text}");
+            // Must NOT show the sidebar before a company exists.
+            assert!(!text.contains("2 Tasks"), "{w}x{h}:\n{text}");
+            assert!(!text.contains("m More"), "{w}x{h}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn renders_home_and_all_m2_dialogs_at_80x24_and_120x40() {
+        use crate::actions::{
+            AcknowledgeDialog, ApproveDialog, BudgetDialog, Dialog, TaskCreateDialog,
+        };
+        use zerohead_core::governance::{Budget, SpendFault};
+        use zerohead_core::{BudgetId, Project, ProjectId, TaskKind, TaskPriority, TaskStatus};
+
+        let mut home = sample_app();
+        home.company_data.tasks.push(Task {
+            id: zerohead_core::TaskId::from("t1"),
+            number: 14,
+            title: "Apply auth schema update".into(),
+            description: String::new(),
+            status: TaskStatus::Blocked,
+            kind: TaskKind::Work,
+            priority: TaskPriority::High,
+            project_id: None,
+            assignee_agent_id: Some(AgentId::from("a1")),
+            checkout_run_id: None,
+            parent_task_id: None,
+            blocked_by: vec![],
+            status_version: 1,
+            created_by: zerohead_core::Actor::User,
+            created_at: 1_000,
+            updated_at: 1_000,
+        });
+        home.company_data.approvals[0].task_id = Some(zerohead_core::TaskId::from("t1"));
+        home.company_data.approvals[0].details =
+            "Runs migration 0042 to add the sessions index.".into();
+
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&home, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("home-{w}x{h}.txt"), &text);
+            assert!(text.contains("[a] Approve"), "{w}x{h}:\n{text}");
+            assert!(
+                text.contains("Write a task for your company"),
+                "{w}x{h}:\n{text}"
+            );
+        }
+
+        // Approve confirmation dialog
+        let mut approve_app = home.clone();
+        approve_app.dialog = Some(Dialog::Approve(Box::new(ApproveDialog::new(
+            CompanyId::from("c1"),
+            home.company_data.approvals[0].clone(),
+            "Ada".into(),
+            home.company_data.tasks.first(),
+        ))));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&approve_app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("approve-dialog-{w}x{h}.txt"), &text);
+            assert!(text.contains("Approve this request?"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Run database migration"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Confirm approval"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Cancel"), "{w}x{h}:\n{text}");
+        }
+
+        // Acknowledge spend fault confirmation dialog
+        let fault = SpendFault {
+            raised_at: 100_000,
+            run_id: None,
+            detail: "database disk image is full".into(),
+        };
+        let mut fault_app = home.clone();
+        fault_app.company_data.budgets.fault = Some(fault.clone());
+        fault_app.dialog = Some(Dialog::AcknowledgeFault(AcknowledgeDialog::new(
+            CompanyId::from("c1"),
+            fault,
+        )));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&fault_app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("acknowledge-fault-dialog-{w}x{h}.txt"), &text);
+            assert!(
+                text.contains("Acknowledge the spend fault?"),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(
+                text.contains("database disk image is full"),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(text.contains("Confirm acknowledge"), "{w}x{h}:\n{text}");
+        }
+
+        // Raise budget dialog
+        let budget = Budget {
+            id: BudgetId::from("b1"),
+            scope: BudgetScope::Company,
+            agent_id: None,
+            limit_e7: 500_000_000,
+            warn_percent: 80,
+            hard_stop: true,
+            reservation_e7: 5_000_000,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let mut budget_app = home.clone();
+        budget_app.dialog = Some(Dialog::Budget(BudgetDialog::new(
+            CompanyId::from("c1"),
+            BudgetScope::Company,
+            None,
+            Some(&budget),
+        )));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&budget_app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("raise-budget-dialog-{w}x{h}.txt"), &text);
+            assert!(
+                text.contains("Raise the company budget"),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(text.contains("Monthly limit (dollars)"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Save budget"), "{w}x{h}:\n{text}");
+        }
+
+        // Create task dialog
+        let project = Project {
+            id: ProjectId::from("p1"),
+            name: "API server".into(),
+            path: "/srv/api".into(),
+            environment: "local".into(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let mut task_app = home.clone();
+        let mut task_dialog =
+            TaskCreateDialog::new(CompanyId::from("c1"), &home.company_data.agents, &[project]);
+        task_dialog.title = "Add health endpoint".into();
+        task_dialog.assignee_index = 1;
+        task_dialog.project_index = 1;
+        task_app.dialog = Some(Dialog::CreateTask(task_dialog));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&task_app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("create-task-dialog-{w}x{h}.txt"), &text);
+            assert!(text.contains("New task"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Add health endpoint"), "{w}x{h}:\n{text}");
+            assert!(
+                text.contains("Assigning an active agent wakes it up."),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(text.contains("Create task"), "{w}x{h}:\n{text}");
+        }
+
+        // Plain (NO_COLOR) mode must keep every cell on Color::Reset across all M2 views too.
+        let mut first_co = AppState {
+            device_name: Some("Terminal".into()),
+            connection: ConnectionStatus::Connected,
+            companies: vec![],
+            ..AppState::default()
+        };
+        first_co.first_company.name = "Acme".into();
+        for view in [&first_co, &approve_app, &fault_app, &budget_app, &task_app] {
+            let mut plain = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            plain
+                .draw(|frame| render(frame, view, 190_000, ColorMode::Plain))
+                .unwrap();
+            let buf = plain.backend().buffer();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    let cell = &buf[(x, y)];
+                    assert_eq!(cell.fg, ratatui::style::Color::Reset, "fg at ({x},{y})");
+                    assert_eq!(cell.bg, ratatui::style::Color::Reset, "bg at ({x},{y})");
+                }
+            }
+        }
     }
 }

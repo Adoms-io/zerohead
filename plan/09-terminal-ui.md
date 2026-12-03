@@ -4,7 +4,7 @@ Design and milestone plan for zerohead's terminal UI (`zerohead tui`): every scr
 
 ## 1. Library
 
-**Choice:** `ratatui` `0.30.2` (MIT) with `crossterm` `0.29.0` (MIT), using `crossterm`'s `event-stream` feature for async key/resize events alongside `tokio`.
+**Choice:** `ratatui` `0.30.2` (MIT, `default-features = false, features = ["crossterm"]` so unused `termwiz` / `termina` backends and `ratatui-macros` are excluded from `Cargo.lock`) with `crossterm` `0.29.0` (MIT, `event-stream` feature for async key/resize events alongside `tokio`).
 
 - **Why:** `ratatui` + `crossterm` is the standard Rust terminal stack, works natively on Linux, macOS and Windows with no C dependencies, ships `TestBackend` for deterministic headless rendering tests, and supports `unsafe_code = "deny"` in our crate (`ratatui::init()` / `ratatui::restore()` handle raw mode, alternate screen and panic cleanup without unsafe code in `zerohead-tui`).
 - **Licences:** `ratatui` (`0.30.2`) and `crossterm` (`0.29.0`) are both MIT. Every transitive dependency they add is permissive (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0), matching `plan/05` §2.
@@ -126,8 +126,8 @@ Stone, water and light — quiet, dark, flat, with no red, green or blue.
 
 Each milestone lands as one commit with unit, `TestBackend` rendering, and (where protocol calls are added) local-server integration tests:
 
-- **M1 (this milestone):** `plan/09-terminal-ui.md`, `crates/tui`, `zerohead tui`, local auto-sign-in (`tui-device.json`), shell navigation (`Home` + `More` + company switcher + help + `Not built yet.` placeholders for other screens), live `/ws` event updates, read-only **Home** matching `agentsState.ts`, tests at `80×24` and `120×40`, and `AGENTS.md` updates.
-- **M2 — Home actions & First company:** Interactive Home cards (Approve confirmation modal, Acknowledge spend fault confirmation, Raise budget form, Create task form) and `FirstCompany` screen.
+- **M1 (done):** `plan/09-terminal-ui.md`, `crates/tui`, `zerohead tui`, local auto-sign-in (`tui-device.json`), shell navigation (`Home` + `More` + company switcher + help + `Not built yet.` placeholders for other screens), live `/ws` event updates, read-only **Home** matching `agentsState.ts`, tests at `80×24` and `120×40`, and `AGENTS.md` updates.
+- **M2 — Home actions & First company (done):** Trimmed `ratatui` features to `crossterm` only, interactive Home cards (Approve confirmation modal, Acknowledge spend fault confirmation, Raise budget form, Create task form) with in-flight repeat guards, and the sidebar-free `FirstCompany` screen.
 - **M3 — Tasks & Task detail:** Tasks list with filters and `costs.by_task`, Task detail with shared Rust "What happened" sentence formatter, comment box with wake warning, Details editor, and `runs.mark_seen` on open.
 - **M4 — Runs & Approvals:** Runs list, Run detail with live log stream, raw-log toggle, Cancel confirmation, `runs.mark_seen` on open; Approvals list and detail with two-step confirmation.
 - **M5 — Team & Projects:** Org tree, Agent detail, step-by-step Create agent (and full form), edit/pause/Run now, Projects list & create/edit.
@@ -135,7 +135,9 @@ Each milestone lands as one commit with unit, `TestBackend` rendering, and (wher
 - **M7 — Spending, Connectors & Activity:** Budgets, incidents, costs, usage windows + Clear; Connectors list/presets/detail/test/grants/calls; Activity feed.
 - **M8 — Settings, Agent tools & multi-computer hook:** Connection & devices (revoke), Connect status & pairing, Agent tools (check/install/connect/disconnect), and integration with the parallel multi-computer switching feature.
 
-## 9. Decisions made in M1
+## 9. Decisions made
+
+### M1
 
 1. **Auto-pair via `Store` + `POST /api/pair`:** Rather than calling `Store::add_device` directly, `zerohead tui` creates a 60-second pairing code in `instance.sqlite` and redeems it over `POST http://<addr>/api/pair`. This proves `<addr>` and `<data dir>` belong to the same install and uses the server's normal pairing path.
 2. **Credential file `<data dir>/tui-device.json` (mode `0600`):** Stored beside `connect-link.json` in `<data dir>` using the same atomic temporary-file pattern, so each `--home` keeps its own credential and tests never touch the owner's real data directory.
@@ -143,3 +145,15 @@ Each milestone lands as one commit with unit, `TestBackend` rendering, and (wher
 4. **Dark palette only in the terminal:** `DESIGN.md`'s dark stone/water/light palette is used in TrueColor and 256-colour modes, with `NO_COLOR` / `TERM=dumb` falling back to `Color::Reset` + text weight and glyphs. A light terminal theme is deferred unless requested.
 5. **Read-only Home in M1:** All four agents' states, needs cards (with `e` to expand beyond 3), Running now with plain-language latest step, and Finished today render live; interactive actions on Home wait for M2 so M1 stays small and focused.
 6. **Direct key shortcuts + `m` More menu:** `1`–`4` match the four main sidebar sections (`Home`, `Tasks`, `Team`, `Memory`), and `m` opens the More menu (`5`–`0`, `,`) while those keys also work directly for fast SSH navigation.
+
+### M2
+
+7. **Minimal `ratatui` features (`crossterm` only):** Switching `ratatui` to `default-features = false, features = ["crossterm"]` removes `ratatui-termina`, `ratatui-termwiz`, `termina`, `termwiz`, `ratatui-macros` and their transitive dependencies (`Cargo.lock` dropped from 512 to 455 packages, `-57`). We do not use underline colours, calendar widgets or `ratatui-macros`.
+8. **Resolving `k` on Home between navigation and Acknowledge spend fault:** `SpendFault` is always index 0 in `needs` when active. Pressing `k` on Home first scrolls up if `scroll > 0`, then moves selection up if `selected_need > 0`, and when already at index 0 (`scroll == 0`) with a `SpendFault` card opens the Acknowledge confirmation dialog; `K` (Shift-K) opens it from any card, and `Enter` on the card also opens it. This keeps vim-style `j`/`k` navigation unbroken while honouring `k` for Acknowledge spend fault.
+9. **Confirmation safety against double-tap or held keys:**
+   - `ApproveDialog` opens with focus on `Reason`, and `Enter` in `Reason` intentionally does neither submit nor jump to `Confirm`. The owner must explicitly move focus (`Tab`/`↓`) to `Confirm approval` (or `Confirm rejection`) and press `Enter` once.
+   - `AcknowledgeDialog` opens with focus on `Cancel`, so an accidental `Enter` closes harmlessly; moving to `Confirm acknowledge` and pressing `Enter` sends `budgets.acknowledge_fault` once.
+   - All mutating forms (`FirstCompanyForm`, `ApproveDialog`, `AcknowledgeDialog`, `BudgetDialog`, `TaskCreateDialog`) set `submitting = true` synchronously when emitting a `KeyAction` and ignore all further keys (except `Ctrl-C`) until the background RPC finishes.
+10. **Raise budget form scope on Home:** `b` targets the selected `CompanyBudget` or `HeldAgent` card (or the first such card in `needs`), supporting all four `BudgetForm` fields (`limit`, `warn_percent`, `hard_stop`, `reservation`) with integer-only `parse_dollars_to_e7` validation matching `web/src/lib/money.ts`. Destructive budget removal (`budgets.delete`) stays in M7 (Spending) rather than Home's Raise budget modal.
+11. **Create task form fields on Home:** `n` opens `TaskCreateDialog` with Title, Description, Status, Priority, Kind, Assignee (default `Unassigned`, with `"Assigning an active agent wakes it up."` hint) and Project (loaded via `projects.list` in `load_company_snapshot`). Parent-task and `blocked_by` pickers wait for M3 (Tasks).
+12. **Async action dispatch in `event_loop`:** Mutating RPCs run in a spawned task that sends `ActionResult` back to `event_loop` over an `mpsc` channel, so `"Saving…"` / `"Creating…"` / `"Acknowledging…"` renders immediately, live WebSocket events keep flowing, and the synchronous `submitting` guard drops any held or repeated key presses while a call is in flight.
