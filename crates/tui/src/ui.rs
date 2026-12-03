@@ -13,8 +13,8 @@ use zerohead_core::{AgentId, Run, RunStatus, Task};
 
 use crate::actions::{
     AcknowledgeDialog, ApproveDialog, ApproveFocus, BudgetDialog, BudgetFocus, ConfirmFocus,
-    Dialog, TaskCreateDialog, TaskCreateFocus, task_kind_label, task_priority_label,
-    task_status_label,
+    Dialog, EXTERNAL_ONCE_ONLY, TaskCreateDialog, TaskCreateFocus, task_kind_label,
+    task_priority_label, task_status_label,
 };
 use crate::state::{
     AgentLineContext, AgentsState, AgentsStateResult, AppState, ConnectionStatus, FaceRing,
@@ -496,6 +496,10 @@ fn render_main(
 
     if app.screen == Screen::Tasks {
         crate::screens::render_tasks(frame, inner, app, now_ms, palette);
+        return;
+    }
+    if app.screen == Screen::Runs || app.screen == Screen::Approvals {
+        crate::follow_ui::render(frame, inner, app, palette);
         return;
     }
     if app.screen != Screen::Home {
@@ -1208,6 +1212,11 @@ fn render_keybar(
         parts.push("r Refresh".into());
         parts.push("q Quit".into());
         parts.join("  ")
+    } else if app.screen == Screen::Runs || app.screen == Screen::Approvals {
+        let mut parts = vec![crate::follow_ui::keybar(app)];
+        parts.push("r Refresh".into());
+        parts.push("q Quit".into());
+        parts.join("  ")
     } else {
         let mut parts = vec!["1-4 Nav", "m More"];
         if app.companies.len() > 1 {
@@ -1229,9 +1238,6 @@ fn render_dialog(frame: &mut Frame, area: Rect, dialog: &Dialog, now_ms: i64, pa
         Dialog::CreateTask(d) => render_task_create_dialog(frame, area, d, palette),
     }
 }
-
-/// The once-only sentence from the app's external-action card. Pinned with Confirm.
-const EXTERNAL_ONCE_ONLY: &str = "Approving lets this one call run, once, with exactly these arguments. A call with any other arguments needs a new approval.";
 
 /// One source row per visual row, so `body_scroll` moves through a long summary
 /// instead of jumping past a single wrapped line.
@@ -2839,6 +2845,159 @@ mod tests {
             assert!(text.contains("Fix it and add a test."), "{w}x{h}:\n{text}");
             assert!(text.contains("[Save]"), "{w}x{h}:\n{text}");
             assert!(text.contains("Cancel"), "{w}x{h}:\n{text}");
+            assert_water_is_not_text(&app, w, h);
+        }
+    }
+
+    #[test]
+    fn renders_runs_and_approvals_at_80x24_and_120x40() {
+        use zerohead_core::connectors::ExternalAction;
+        use zerohead_core::{Actor, ConnectorId, Task, TaskId, TaskKind, TaskPriority, TaskStatus};
+
+        use crate::actions::ApproveDialog;
+        use crate::follow::CancelConfirm;
+
+        let mut app = sample_app();
+        app.company_data.loaded = true;
+        let task_id = TaskId::from("t-login");
+        app.company_data.tasks.push(Task {
+            id: task_id.clone(),
+            number: 7,
+            title: "Fix the login redirect".into(),
+            description: String::new(),
+            status: TaskStatus::InProgress,
+            kind: TaskKind::Work,
+            priority: TaskPriority::Medium,
+            project_id: None,
+            assignee_agent_id: Some(AgentId::from("a1")),
+            checkout_run_id: None,
+            parent_task_id: None,
+            blocked_by: vec![],
+            status_version: 1,
+            created_by: Actor::User,
+            created_at: 1_000,
+            updated_at: 1_000,
+        });
+        let mut failed = app.company_data.runs[0].clone();
+        failed.id = RunId::from("r-fail");
+        failed.status = RunStatus::Failed;
+        failed.task_id = Some(task_id);
+        failed.started_at = Some(20_000);
+        failed.finished_at = Some(30_000);
+        failed.error = None;
+        failed.created_at = 20_000;
+        app.company_data.runs.push(failed);
+        app.company_data.approvals[0].external = Some(ExternalAction {
+            connector_id: ConnectorId::from("conn-1"),
+            connector_name: "GitHub".into(),
+            tool: "create_issue".into(),
+            exposed_name: "create_issue".into(),
+            arguments_summary: "title: Fix the login redirect".into(),
+            arguments_digest: "digest".into(),
+            used_at: None,
+            expires_at: None,
+        });
+
+        app.screen = Screen::Runs;
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("runs-{w}x{h}.txt"), &text);
+            assert!(text.contains("Runs"), "{w}x{h}:\n{text}");
+            assert!(text.contains("2 recent runs"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Running"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Failed"), "{w}x{h}:\n{text}");
+            assert!(
+                text.contains("#7 Fix the login redirect"),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(text.contains("General wakeup"), "{w}x{h}:\n{text}");
+            assert!(text.contains("f Status"), "{w}x{h}:\n{text}");
+            assert_water_is_not_text(&app, w, h);
+        }
+
+        app.follow.open_run = Some("r-fail".into());
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("run-{w}x{h}.txt"), &text);
+            assert!(text.contains("Ada"), "{w}x{h}:\n{text}");
+            assert!(text.contains("started working."), "{w}x{h}:\n{text}");
+            assert!(
+                text.contains("Failed. It will not be retried automatically."),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(text.contains("g Raw log"), "{w}x{h}:\n{text}");
+            assert!(!text.contains("x Cancel run"), "{w}x{h}:\n{text}");
+            assert_water_is_not_text(&app, w, h);
+        }
+
+        app.follow.open_run = Some("r2".into());
+        app.follow.cancel = Some(CancelConfirm {
+            run_id: RunId::from("r2"),
+            focus_confirm: false,
+            submitting: false,
+            held: false,
+            error: None,
+        });
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("run-cancel-{w}x{h}.txt"), &text);
+            assert!(text.contains("Cancel this run?"), "{w}x{h}:\n{text}");
+            assert!(
+                text.contains("This stops the run. It will not start again on its own."),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(text.contains("[Go back]"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Cancel run"), "{w}x{h}:\n{text}");
+            assert_water_is_not_text(&app, w, h);
+        }
+
+        app.follow.cancel = None;
+        app.follow.open_run = None;
+        app.screen = Screen::Approvals;
+        app.company_data.decided = Some(vec![]);
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("approvals-{w}x{h}.txt"), &text);
+            assert!(text.contains("Waiting for you"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Run database migration"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Nothing decided yet."), "{w}x{h}:\n{text}");
+            assert!(text.contains("are kept here."), "{w}x{h}:\n{text}");
+            assert!(text.contains("a Approve"), "{w}x{h}:\n{text}");
+            assert_water_is_not_text(&app, w, h);
+        }
+
+        app.follow.open_approval = Some("ap1".into());
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("approval-{w}x{h}.txt"), &text);
+            assert!(text.contains("Run database migration"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Waiting for you"), "{w}x{h}:\n{text}");
+            assert!(text.contains("create_issue"), "{w}x{h}:\n{text}");
+            assert!(
+                text.contains("title: Fix the login redirect"),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(
+                text.contains("Approving lets this one call run, once"),
+                "{w}x{h}:\n{text}"
+            );
+            assert_water_is_not_text(&app, w, h);
+        }
+
+        let approval = app.company_data.approvals[0].clone();
+        let company_id = app.active_company_id.clone().unwrap();
+        app.dialog = Some(crate::actions::Dialog::Approve(Box::new(
+            ApproveDialog::new(company_id, approval, "Ada".into(), None),
+        )));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("approval-dialog-{w}x{h}.txt"), &text);
+            assert!(text.contains("Run database migration"), "{w}x{h}:\n{text}");
+            assert!(
+                text.contains("Approving lets this one call run, once"),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(text.contains("Confirm"), "{w}x{h}:\n{text}");
             assert_water_is_not_text(&app, w, h);
         }
     }

@@ -5,10 +5,10 @@ use std::collections::{HashMap, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use jiff::tz::TimeZone;
-use zerohead_core::governance::ApprovalStatus;
+use zerohead_core::governance::{ApprovalStatus, ApprovalsListParams};
 use zerohead_core::rpc::{
-    AgentsRunNowParams, RunsMarkSeenParams, TasksCommentParams, TasksCommentsParams,
-    TasksUpdateParams,
+    AgentsRunNowParams, RunsCancelParams, RunsMarkSeenParams, TasksCommentParams,
+    TasksCommentsParams, TasksUpdateParams,
 };
 use zerohead_core::{
     Agent, AgentId, Approval, ApprovalId, CompanyId, Project, ProjectId, Run, RunId, RunLogEntry,
@@ -174,6 +174,8 @@ pub enum Call {
         company_id: CompanyId,
         run_id: RunId,
     },
+    Cancel(RunsCancelParams),
+    LoadApprovals(ApprovalsListParams),
 }
 
 #[derive(Debug, Clone)]
@@ -182,7 +184,11 @@ pub enum Effect {
     ClearNotice,
     Calls(Vec<Call>),
     OpenApprove(ApprovalId),
-    OpenCreate { parent: Option<TaskId> },
+    /// The approval's own screen. `a` still opens the confirmation.
+    Look(ApprovalId),
+    OpenCreate {
+        parent: Option<TaskId>,
+    },
 }
 
 pub fn on_key(browse: &mut Browse, key: KeyEvent, view: &View<'_>) -> Option<Effect> {
@@ -310,6 +316,35 @@ pub fn comments_loaded(
             browse.comments_failed.insert(id);
         }
     }
+}
+
+/// One `runs.mark_seen` for an unseen failed run, at API level 2 or more.
+/// The same sets cover opening the task and opening the run, so the second open sends nothing.
+pub fn queue_mark_seen(
+    browse: &mut Browse,
+    company_id: &CompanyId,
+    api_level: u32,
+    connected: bool,
+    run: &Run,
+) -> Option<Call> {
+    if !connected || api_level < SEEN_MARK_API_LEVEL {
+        return None;
+    }
+    if run.status != RunStatus::Failed || run.seen_at.is_some() {
+        return None;
+    }
+    let id = run.id.to_string();
+    if browse.seen_settled.contains(&id)
+        || browse.seen_inflight.contains(&id)
+        || browse.seen_failed.contains(&id)
+    {
+        return None;
+    }
+    browse.seen_inflight.insert(id);
+    Some(Call::MarkSeen(RunsMarkSeenParams {
+        company_id: company_id.clone(),
+        run_id: run.id.clone(),
+    }))
 }
 
 /// `settled` is true for success and for a refusal that is not `internal` or a timeout.
@@ -478,7 +513,8 @@ fn detail_key(browse: &mut Browse, key: KeyEvent, view: &View<'_>) -> Option<Eff
         | KeyCode::Up
         | KeyCode::PageDown
         | KeyCode::PageUp => None,
-        KeyCode::Char('a') | KeyCode::Char('l') => Some(open_approval(browse, view)),
+        KeyCode::Char('a') => Some(open_approval(browse, view)),
+        KeyCode::Char('l') => Some(look_at_approval(browse, view)),
         KeyCode::Char('g') => {
             browse.raw_log = !browse.raw_log;
             Some(Effect::Handled)
@@ -532,6 +568,13 @@ fn open_approval(browse: &Browse, view: &View<'_>) -> Effect {
     Effect::OpenApprove(approval.id.clone())
 }
 
+fn look_at_approval(browse: &Browse, view: &View<'_>) -> Effect {
+    match open_approval(browse, view) {
+        Effect::OpenApprove(id) => Effect::Look(id),
+        other => other,
+    }
+}
+
 fn loads_for_open(browse: &mut Browse, view: &View<'_>, task_id: &TaskId) -> Vec<Call> {
     let mut calls = Vec::new();
     let id = task_id.to_string();
@@ -556,20 +599,11 @@ fn loads_for_open(browse: &mut Browse, view: &View<'_>, task_id: &TaskId) -> Vec
             run_id: run.id.clone(),
         });
     }
-    if view.connected && view.api_level >= SEEN_MARK_API_LEVEL {
-        for run in failed_unseen(view, task_id) {
-            let id = run.id.to_string();
-            if browse.seen_settled.contains(&id)
-                || browse.seen_inflight.contains(&id)
-                || browse.seen_failed.contains(&id)
-            {
-                continue;
-            }
-            browse.seen_inflight.insert(id);
-            calls.push(Call::MarkSeen(RunsMarkSeenParams {
-                company_id: view.company_id.clone(),
-                run_id: run.id.clone(),
-            }));
+    for run in failed_unseen(view, task_id) {
+        if let Some(call) =
+            queue_mark_seen(browse, view.company_id, view.api_level, view.connected, run)
+        {
+            calls.push(call);
         }
     }
     calls
@@ -1284,6 +1318,44 @@ mod tests {
             .iter()
             .filter(|call| matches!(call, Call::MarkSeen(_)))
             .count()
+    }
+
+    #[test]
+    fn look_goes_to_the_approval_and_approve_still_opens_the_dialog() {
+        let login = task("t1", 1, "Login redirect", 20);
+        let world = world(vec![login], vec![], vec![]);
+        let approval = Approval {
+            id: ApprovalId::from("ap1"),
+            kind: "action".into(),
+            title: "Run the migration".into(),
+            details: String::new(),
+            agent_id: AgentId::from("ada"),
+            run_id: RunId::from("r1"),
+            task_id: Some(TaskId::from("t1")),
+            blocked_task: false,
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decided_at: None,
+            reason: None,
+            external: None,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let approvals = [approval];
+        let mut view = world.view(2);
+        view.approvals = &approvals;
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        let look = press(&mut browse, KeyCode::Char('l'), &view);
+        assert!(
+            matches!(look, Some(Effect::Look(_))),
+            "l opens the approval, got {look:?}"
+        );
+        let approve = press(&mut browse, KeyCode::Char('a'), &view);
+        assert!(
+            matches!(approve, Some(Effect::OpenApprove(_))),
+            "a still opens the confirmation, got {approve:?}"
+        );
     }
 
     #[test]

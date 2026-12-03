@@ -6,13 +6,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use zerohead_core::RunId;
 use zerohead_core::governance::{
-    ApprovalDecision, ApprovalStatus, ApprovalsGetParams, BudgetScope, BudgetsListParams,
-    BudgetsListResult, BudgetsSetParams, CostsByTaskParams, CostsByTaskResult, SpendFault,
+    ApprovalDecision, ApprovalStatus, ApprovalsGetParams, ApprovalsListParams, BudgetScope,
+    BudgetsListParams, BudgetsListResult, BudgetsSetParams, CostsByTaskParams, CostsByTaskResult,
+    SpendFault,
 };
 use zerohead_core::rpc::{
-    AgentsCreateParams, CompaniesCreateParams, RunsMarkSeenParams, TasksCommentParams,
-    TasksCreateParams,
+    AgentsCreateParams, CompaniesCreateParams, RunsCancelParams, RunsListParams, RunsListResult,
+    RunsMarkSeenParams, TasksCommentParams, TasksCreateParams,
 };
 use zerohead_core::{AdapterKind, AgentTrust, TaskKind, TaskPriority};
 use zerohead_engine::EngineConfig;
@@ -539,6 +541,60 @@ async fn tui_m2_first_company_and_home_actions_work_against_real_server() {
         .await
         .unwrap();
     assert!(app.agents_state().unwrap().stopped_by.is_none());
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn approvals_list_is_empty_and_cancel_of_a_missing_run_fails() {
+    let (dir, server) = start_test_server().await;
+    let home = dir.path().join("data");
+    let addr = server.address();
+    let (client, _login, _events, _flags) = RpcClient::connect_local(&home, addr).await.unwrap();
+
+    let company: zerohead_core::rpc::CompanyResult = client
+        .call(
+            "companies.create",
+            &CompaniesCreateParams {
+                name: "Acme".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let company_id = company.company.id;
+
+    let approvals = client
+        .load_approvals(&ApprovalsListParams {
+            company_id: company_id.clone(),
+            status: None,
+            limit: None,
+        })
+        .await
+        .unwrap();
+    assert!(approvals.is_empty());
+
+    let cancel = client
+        .cancel_run(&RunsCancelParams {
+            company_id: company_id.clone(),
+            run_id: RunId::from("no-such-run"),
+        })
+        .await;
+    assert!(cancel.is_err());
+
+    let runs: RunsListResult = client
+        .call(
+            "runs.list",
+            &RunsListParams {
+                company_id,
+                agent_id: None,
+                task_id: None,
+                unseen_failed: None,
+                limit: Some(100),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(runs.runs.is_empty());
 
     server.shutdown().await;
 }

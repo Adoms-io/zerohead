@@ -4,6 +4,8 @@ pub mod actions;
 pub mod auth;
 pub mod browse;
 pub mod client;
+pub mod follow;
+pub mod follow_ui;
 pub mod screens;
 pub mod state;
 pub mod tasks_model;
@@ -199,12 +201,10 @@ async fn event_loop(
                             }
                             if let Some(data) = data {
                                 app.company_data = *data;
-                                if app.browse.open_id.is_some() {
-                                    for call in app.reload_open_task() {
-                                        spawn_browse_call(
-                                            &client, call, &action_tx, &note_tx, generation,
-                                        );
-                                    }
+                                for call in app.after_snapshot() {
+                                    spawn_browse_call(
+                                        &client, call, &action_tx, &note_tx, generation,
+                                    );
                                 }
                             }
                         }
@@ -290,6 +290,7 @@ async fn event_loop(
                             app.active_company_id = Some(next_id);
                             app.company_data = CompanyData::default();
                             app.browse = crate::browse::Browse::default();
+                            app.follow = crate::follow::Follow::default();
                             app.scroll = 0;
                             app.selected_need = 0;
                             app.show_all_needs = false;
@@ -570,6 +571,24 @@ fn spawn_browse_call(
                     task_id,
                     result,
                 });
+            });
+        }
+        Call::Cancel(params) => {
+            let company_id = params.company_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.cancel_run(&params).await.map_err(format_tui_error);
+                let _ = tx.send(ActionResult::CancelRun { company_id, result });
+            });
+        }
+        Call::LoadApprovals(params) => {
+            let company_id = params.company_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.load_approvals(&params).await.map_err(|_| ());
+                let _ = tx.send(ActionResult::Approvals { company_id, result });
             });
         }
     }

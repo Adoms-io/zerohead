@@ -25,8 +25,8 @@ use zerohead_core::rpc::{
     CommentResult, CompaniesCreateParams, CompaniesListResult, CompanyResult, Empty,
     EventsSubscribeParams, EventsUnsubscribeParams, HarnessWaitingParams, HarnessWaitingResult,
     HarnessesResult, MemoryListParams, MemoryListResult, MemoryProposalsParams,
-    MemoryProposalsResult, ProjectsListParams, ProjectsListResult, RunResult, RunsListParams,
-    RunsListResult, RunsLogParams, RunsLogResult, RunsMarkSeenParams, TaskResult,
+    MemoryProposalsResult, ProjectsListParams, ProjectsListResult, RunResult, RunsCancelParams,
+    RunsListParams, RunsListResult, RunsLogParams, RunsLogResult, RunsMarkSeenParams, TaskResult,
     TasksCommentParams, TasksCommentsParams, TasksCommentsResult, TasksCreateParams,
     TasksListParams, TasksListResult, TasksUpdateParams,
 };
@@ -283,6 +283,19 @@ impl RpcClient {
     pub async fn mark_seen(&self, params: &RunsMarkSeenParams) -> Result<Run, TuiError> {
         let result: RunResult = self.call("runs.mark_seen", params).await?;
         Ok(result.run)
+    }
+
+    pub async fn cancel_run(&self, params: &RunsCancelParams) -> Result<(), TuiError> {
+        let _: Empty = self.call("runs.cancel", params).await?;
+        Ok(())
+    }
+
+    pub async fn load_approvals(
+        &self,
+        params: &ApprovalsListParams,
+    ) -> Result<Vec<Approval>, TuiError> {
+        let result: ApprovalsListResult = self.call("approvals.list", params).await?;
+        Ok(result.approvals)
     }
 
     pub async fn run_now(&self, params: &AgentsRunNowParams) -> Result<(), TuiError> {

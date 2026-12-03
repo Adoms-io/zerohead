@@ -7,9 +7,9 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use jiff::tz::TimeZone;
 use zerohead_core::connect::{ConnectStatus, InstallEvent, InstallEventFrame, ServerInfo};
 use zerohead_core::governance::{
-    AgentHold, Approval, ApprovalStatus, ApprovalsDecideParams, Budget, BudgetScope,
-    BudgetsAcknowledgeFaultParams, BudgetsListResult, BudgetsSetParams, CostSummaryRow, SpendFault,
-    TaskCostRow,
+    AgentHold, Approval, ApprovalDecision, ApprovalStatus, ApprovalsDecideParams, Budget,
+    BudgetScope, BudgetsAcknowledgeFaultParams, BudgetsListResult, BudgetsSetParams,
+    CostSummaryRow, SpendFault, TaskCostRow,
 };
 use zerohead_core::harness::{HarnessInfo, HarnessState};
 use zerohead_core::rpc::{CompaniesCreateParams, HarnessWaiting, TasksCreateParams};
@@ -20,6 +20,7 @@ use zerohead_core::{
 };
 
 use crate::browse::{self, Call};
+use crate::follow;
 
 use crate::actions::{
     AcknowledgeDialog, ApproveDialog, BudgetDialog, Dialog, DialogOutcome, FirstCompanyForm,
@@ -214,6 +215,10 @@ pub struct CompanyData {
     pub run_logs: HashMap<RunId, Vec<RunLogEntry>>,
     /// False until `projects.list` succeeds. An empty list with this true is "No project".
     pub projects_known: bool,
+    /// One unfiltered `approvals.list`. Kept apart from Home's pending-only list.
+    pub decided: Option<Vec<Approval>>,
+    /// The decided load failed and `decided` is still empty. Not the same as an empty list.
+    pub decided_failed: bool,
 }
 
 impl Default for CompanyData {
@@ -238,6 +243,8 @@ impl Default for CompanyData {
             harness_waiting: Vec::new(),
             run_logs: HashMap::new(),
             projects_known: false,
+            decided: None,
+            decided_failed: false,
         }
     }
 }
@@ -273,6 +280,7 @@ pub struct AppState {
     /// Server API level from login. 0 until `run` stores it, so tests do not mark runs seen.
     pub api_level: u32,
     pub browse: browse::Browse,
+    pub follow: follow::Follow,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,6 +325,14 @@ pub enum ActionResult {
         company_id: CompanyId,
         task_id: TaskId,
         result: Result<Vec<TaskComment>, ()>,
+    },
+    CancelRun {
+        company_id: CompanyId,
+        result: Result<(), String>,
+    },
+    Approvals {
+        company_id: CompanyId,
+        result: Result<Vec<Approval>, ()>,
     },
 }
 
@@ -363,6 +379,7 @@ impl Default for AppState {
             connect_status: None,
             api_level: 0,
             browse: browse::Browse::default(),
+            follow: follow::Follow::default(),
         }
     }
 }
@@ -1370,6 +1387,34 @@ fn first_words(command: &str) -> String {
 
 // ---- AppState methods ------------------------------------------------------
 
+fn calls_action(calls: Vec<Call>) -> KeyAction {
+    if calls.is_empty() {
+        KeyAction::None
+    } else {
+        KeyAction::Calls(calls)
+    }
+}
+
+fn run_view<'a>(
+    company_id: &'a CompanyId,
+    api_level: u32,
+    connected: bool,
+    data: &'a CompanyData,
+) -> follow::RunView<'a> {
+    follow::RunView {
+        company_id,
+        api_level,
+        connected,
+        runs: &data.runs,
+        tasks: &data.tasks,
+        agents: &data.agents,
+        approvals: &data.approvals,
+        decided: data.decided.as_deref(),
+        decided_failed: data.decided_failed,
+        run_logs: &data.run_logs,
+    }
+}
+
 impl AppState {
     pub fn is_first_company(&self) -> bool {
         matches!(self.connection, ConnectionStatus::Connected) && self.companies.is_empty()
@@ -1384,6 +1429,7 @@ impl AppState {
                 self.active_company_id = Some(id.clone());
                 self.company_data = CompanyData::default();
                 self.browse = browse::Browse::default();
+                self.follow = follow::Follow::default();
                 self.screen = Screen::Home;
                 self.scroll = 0;
                 self.selected_need = 0;
@@ -1541,6 +1587,35 @@ impl AppState {
                 }
                 ActionPostEffect::None
             }
+            ActionResult::CancelRun { company_id, result } => {
+                if self.same_company(&company_id) {
+                    match result {
+                        Ok(()) => {
+                            follow::cancel_finished(&mut self.follow, true, String::new());
+                            self.status_notice = Some("Cancelling this run.".into());
+                        }
+                        Err(message) => follow::cancel_finished(&mut self.follow, false, message),
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::Approvals { company_id, result } => {
+                if self.same_company(&company_id) {
+                    self.follow.approvals_inflight = false;
+                    match result {
+                        Ok(list) => {
+                            self.company_data.decided = Some(list);
+                            self.company_data.decided_failed = false;
+                        }
+                        Err(()) => {
+                            if self.company_data.decided.is_none() {
+                                self.company_data.decided_failed = true;
+                            }
+                        }
+                    }
+                }
+                ActionPostEffect::None
+            }
         }
     }
 
@@ -1584,6 +1659,31 @@ impl AppState {
             run_logs: &self.company_data.run_logs,
         };
         browse::reload_open(&mut self.browse, &view)
+    }
+
+    /// Calls to repeat after a snapshot replaces company data.
+    /// A settled seen-mark is not sent again. A failed decided-load can be asked again.
+    pub fn after_snapshot(&mut self) -> Vec<Call> {
+        self.follow.approvals_inflight = false;
+        let mut calls = Vec::new();
+        if self.browse.open_id.is_some() {
+            calls.extend(self.reload_open_task());
+        }
+        if let KeyAction::Calls(more) = self.start_decided_load() {
+            calls.extend(more);
+        }
+        if let (Some(run_id), Some(company_id)) =
+            (self.follow.open_run.clone(), self.active_company_id.clone())
+        {
+            let connected = matches!(self.connection, ConnectionStatus::Connected);
+            let api_level = self.api_level;
+            let extra = {
+                let view = run_view(&company_id, api_level, connected, &self.company_data);
+                follow::reload_open_run(&mut self.browse, &view, &run_id)
+            };
+            calls.extend(extra);
+        }
+        calls
     }
 
     pub fn clamp_selected_need(&mut self) {
@@ -1748,24 +1848,15 @@ impl AppState {
                         .unwrap_or(Screen::MORE.len() - 1);
                 }
                 KeyCode::Enter => {
-                    self.screen = Screen::MORE[self.more_index];
-                    if self.screen != Screen::Tasks {
-                        browse::leave_task(&mut self.browse);
-                    }
+                    let screen = Screen::MORE[self.more_index];
                     self.more_open = false;
-                    self.scroll = 0;
-                    self.status_notice = None;
+                    return self.go_screen(screen);
                 }
                 KeyCode::Char('q') => return KeyAction::Quit,
                 code => {
                     if let Some(screen) = screen_for_shortcut(code) {
-                        if screen != Screen::Tasks {
-                            browse::leave_task(&mut self.browse);
-                        }
-                        self.screen = screen;
                         self.more_open = false;
-                        self.scroll = 0;
-                        self.status_notice = None;
+                        return self.go_screen(screen);
                     }
                 }
             }
@@ -1774,6 +1865,16 @@ impl AppState {
 
         if self.screen == Screen::Tasks
             && let Some(action) = self.tasks_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Runs
+            && let Some(action) = self.runs_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Approvals
+            && let Some(action) = self.approvals_key(key)
         {
             return action;
         }
@@ -1803,8 +1904,7 @@ impl AppState {
                     return KeyAction::None;
                 }
                 KeyCode::Enter => {
-                    self.activate_selected_need();
-                    return KeyAction::None;
+                    return self.activate_selected_need();
                 }
                 KeyCode::Char('e') => {
                     self.show_all_needs = !self.show_all_needs;
@@ -1883,16 +1983,10 @@ impl AppState {
             }
             code => {
                 if let Some(screen) = screen_for_shortcut(code) {
-                    if screen != Screen::Tasks {
-                        browse::leave_task(&mut self.browse);
-                    }
-                    if self.screen != screen {
-                        self.status_notice = None;
-                    }
-                    self.screen = screen;
-                    self.scroll = 0;
+                    self.go_screen(screen)
+                } else {
+                    KeyAction::None
                 }
-                KeyAction::None
             }
         }
     }
@@ -2081,6 +2175,11 @@ impl AppState {
                     KeyAction::Calls(calls)
                 }
             }
+            browse::Effect::Look(id) => {
+                let action = self.go_screen(Screen::Approvals);
+                self.follow.open_approval = Some(id.to_string());
+                action
+            }
             browse::Effect::OpenApprove(id) => {
                 if let Some(approval) = self
                     .company_data
@@ -2100,9 +2199,9 @@ impl AppState {
         })
     }
 
-    fn activate_selected_need(&mut self) {
+    fn activate_selected_need(&mut self) -> KeyAction {
         let Some(item) = self.selected_visible_need() else {
-            return;
+            return KeyAction::None;
         };
         match item {
             NeedItem::SpendFault { fault } => {
@@ -2111,32 +2210,159 @@ impl AppState {
                         company_id, fault,
                     )));
                 }
+                KeyAction::None
             }
             NeedItem::CompanyBudget { .. } => {
                 self.open_budget_for(BudgetScope::Company, None);
+                KeyAction::None
             }
             NeedItem::HeldAgent { agent } => {
                 self.open_budget_for(BudgetScope::Agent, Some(&agent));
+                KeyAction::None
             }
             NeedItem::Approval { approval } => {
                 self.open_approve_for(approval);
+                KeyAction::None
             }
             NeedItem::ToolNotConnected { .. } => {
                 self.screen = Screen::Settings;
                 self.scroll = 0;
                 self.status_notice = None;
+                KeyAction::None
             }
             NeedItem::Proposal { .. } => {
                 self.screen = Screen::Memory;
                 self.scroll = 0;
                 self.status_notice = None;
+                KeyAction::None
             }
-            NeedItem::FailedRun { .. } => {
-                // Navigates to Runs placeholder (M4 builds Run detail). Never calls runs.mark_seen.
+            NeedItem::FailedRun { run } => {
                 self.screen = Screen::Runs;
+                self.follow.open_run = Some(run.id.to_string());
+                self.follow.raw = false;
                 self.scroll = 0;
                 self.status_notice = None;
+                let Some(company_id) = self.active_company_id.clone() else {
+                    return KeyAction::None;
+                };
+                let connected = matches!(self.connection, ConnectionStatus::Connected);
+                let calls = {
+                    let view = run_view(&company_id, self.api_level, connected, &self.company_data);
+                    follow::open_run_calls(&mut self.browse, &view, &run)
+                };
+                calls_action(calls)
             }
+        }
+    }
+
+    fn go_screen(&mut self, screen: Screen) -> KeyAction {
+        if self.screen == Screen::Runs && screen == Screen::Runs {
+            follow::close_run(&mut self.follow, &mut self.browse);
+            self.scroll = 0;
+            return KeyAction::None;
+        }
+        if self.screen == Screen::Approvals && screen == Screen::Approvals {
+            self.follow.open_approval = None;
+            self.scroll = 0;
+            return self.start_decided_load();
+        }
+        if screen != Screen::Tasks {
+            browse::leave_task(&mut self.browse);
+        }
+        if screen != Screen::Runs {
+            follow::close_run(&mut self.follow, &mut self.browse);
+        }
+        if screen != Screen::Approvals {
+            self.follow.open_approval = None;
+        }
+        if self.screen != screen {
+            self.status_notice = None;
+        }
+        self.screen = screen;
+        self.scroll = 0;
+        if screen == Screen::Approvals {
+            self.start_decided_load()
+        } else {
+            KeyAction::None
+        }
+    }
+
+    fn start_decided_load(&mut self) -> KeyAction {
+        if self.screen != Screen::Approvals || self.company_data.decided.is_some() {
+            return KeyAction::None;
+        }
+        if self.company_data.decided_failed || self.follow.approvals_inflight {
+            return KeyAction::None;
+        }
+        let Some(company_id) = self.active_company_id.clone() else {
+            return KeyAction::None;
+        };
+        self.follow.approvals_inflight = true;
+        KeyAction::Calls(vec![follow::load_approvals(&company_id)])
+    }
+
+    fn runs_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let open_before = self.follow.open_run.clone();
+        let connected = matches!(self.connection, ConnectionStatus::Connected);
+        let effect = {
+            let view = run_view(&company_id, self.api_level, connected, &self.company_data);
+            follow::on_runs_key(&mut self.follow, &mut self.browse, key, &view)?
+        };
+        if self.follow.open_run != open_before {
+            self.scroll = 0;
+        }
+        Some(self.map_follow(effect))
+    }
+
+    fn approvals_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let open_before = self.follow.open_approval.clone();
+        let connected = matches!(self.connection, ConnectionStatus::Connected);
+        let effect = {
+            let view = run_view(&company_id, self.api_level, connected, &self.company_data);
+            follow::on_approvals_key(&mut self.follow, key, &view)?
+        };
+        if self.follow.open_approval != open_before {
+            self.scroll = 0;
+        }
+        Some(self.map_follow(effect))
+    }
+
+    fn map_follow(&mut self, effect: follow::Effect) -> KeyAction {
+        match effect {
+            follow::Effect::Handled => KeyAction::None,
+            follow::Effect::ClearNotice => {
+                self.status_notice = None;
+                KeyAction::None
+            }
+            follow::Effect::Calls(calls) => calls_action(calls),
+            follow::Effect::OpenApprove { id, reject } => {
+                self.open_approve_id(&id, reject);
+                KeyAction::None
+            }
+        }
+    }
+
+    fn open_approve_id(&mut self, id: &zerohead_core::ApprovalId, reject: bool) {
+        let approval = self
+            .company_data
+            .approvals
+            .iter()
+            .find(|approval| &approval.id == id)
+            .cloned()
+            .or_else(|| {
+                self.company_data
+                    .decided
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|approval| &approval.id == id).cloned())
+            });
+        let Some(approval) = approval else {
+            return;
+        };
+        self.open_approve_for(approval);
+        if reject && let Some(Dialog::Approve(dialog)) = self.dialog.as_mut() {
+            dialog.decision = ApprovalDecision::Rejected;
         }
     }
 
@@ -2989,5 +3215,156 @@ mod tests {
             app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
             KeyAction::None
         );
+    }
+
+    fn failed_home(api_level: u32) -> AppState {
+        let company_id = CompanyId::from("c1");
+        let failed = make_run("r-fail", "a1", RunStatus::Failed);
+        AppState {
+            connection: ConnectionStatus::Connected,
+            companies: vec![Company {
+                id: company_id.clone(),
+                name: "Acme".into(),
+                created_at: 1,
+                updated_at: 1,
+            }],
+            active_company_id: Some(company_id),
+            api_level,
+            company_data: CompanyData {
+                loaded: true,
+                agents: vec![make_agent("a1", "Ada", vec![])],
+                runs: vec![failed.clone()],
+                unseen_failed: vec![failed],
+                ..CompanyData::default()
+            },
+            ..AppState::default()
+        }
+    }
+
+    #[test]
+    fn opening_a_failed_run_from_home_marks_it_seen_once() {
+        let mut app = failed_home(2);
+        match app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+            KeyAction::Calls(calls) => {
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|call| matches!(call, browse::Call::MarkSeen(_)))
+                        .count(),
+                    1
+                );
+            }
+            other => panic!("expected one mark seen, got {other:?}"),
+        }
+        assert_eq!(app.screen, Screen::Runs);
+        assert_eq!(app.follow.open_run.as_deref(), Some("r-fail"));
+    }
+
+    #[test]
+    fn the_runs_list_does_not_mark_seen() {
+        let mut app = failed_home(2);
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert_eq!(app.screen, Screen::Runs);
+        assert!(app.follow.open_run.is_none());
+    }
+
+    #[test]
+    fn an_older_server_opens_the_failed_run_without_marking_it() {
+        let mut app = failed_home(0);
+        match app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+            KeyAction::Calls(calls) => {
+                assert!(
+                    calls
+                        .iter()
+                        .all(|call| !matches!(call, browse::Call::MarkSeen(_)))
+                );
+            }
+            other => panic!("expected a log load and no mark seen, got {other:?}"),
+        }
+        assert_eq!(app.follow.open_run.as_deref(), Some("r-fail"));
+    }
+
+    #[test]
+    fn pressing_zero_loads_decided_approvals_once() {
+        let mut app = failed_home(2);
+        match app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE)) {
+            KeyAction::Calls(calls) => {
+                assert_eq!(calls.len(), 1);
+                match &calls[0] {
+                    browse::Call::LoadApprovals(params) => assert!(params.status.is_none()),
+                    other => panic!("expected approvals.list, got {other:?}"),
+                }
+            }
+            other => panic!("expected the decided load, got {other:?}"),
+        }
+        assert_eq!(app.screen, Screen::Approvals);
+        assert!(app.follow.approvals_inflight);
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+    }
+
+    #[test]
+    fn reject_and_approve_open_the_dialog_and_do_not_decide() {
+        let mut app = failed_home(2);
+        app.screen = Screen::Approvals;
+        app.company_data.decided = Some(vec![]);
+        app.company_data
+            .approvals
+            .push(make_approval("ap1", "a1", "Run database migration"));
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        match &app.dialog {
+            Some(Dialog::Approve(dialog)) => {
+                assert_eq!(dialog.decision, ApprovalDecision::Rejected);
+            }
+            other => panic!("expected a reject dialog, got {other:?}"),
+        }
+        app.dialog = None;
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        match &app.dialog {
+            Some(Dialog::Approve(dialog)) => {
+                assert_eq!(dialog.decision, ApprovalDecision::Approved);
+            }
+            other => panic!("expected an approve dialog, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failed_decided_load_is_not_an_empty_list() {
+        let company_id = CompanyId::from("c1");
+        let mut app = failed_home(2);
+        app.screen = Screen::Approvals;
+        app.follow.approvals_inflight = true;
+        app.apply_action_result(ActionResult::Approvals {
+            company_id: company_id.clone(),
+            result: Err(()),
+        });
+        assert!(app.company_data.decided.is_none());
+        assert!(app.company_data.decided_failed);
+        assert!(!app.follow.approvals_inflight);
+
+        app.apply_action_result(ActionResult::Approvals {
+            company_id: company_id.clone(),
+            result: Ok(vec![]),
+        });
+        assert_eq!(app.company_data.decided.as_ref().map(Vec::len), Some(0));
+        assert!(!app.company_data.decided_failed);
+
+        app.apply_action_result(ActionResult::Approvals {
+            company_id,
+            result: Err(()),
+        });
+        assert!(app.company_data.decided.is_some());
+        assert!(!app.company_data.decided_failed);
     }
 }

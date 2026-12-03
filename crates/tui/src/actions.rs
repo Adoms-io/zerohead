@@ -254,6 +254,9 @@ impl ApproveFocus {
     }
 }
 
+/// The once-only sentence from the app's external-action card.
+pub(crate) const EXTERNAL_ONCE_ONLY: &str = "Approving lets this one call run, once, with exactly these arguments. A call with any other arguments needs a new approval.";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApproveDialog {
     pub company_id: CompanyId,

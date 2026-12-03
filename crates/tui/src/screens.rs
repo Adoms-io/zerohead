@@ -456,7 +456,7 @@ fn raw_lines(app: &AppState, task: &Task, palette: &Palette) -> Vec<Line<'static
     lines
 }
 
-fn raw_entry(entry: &RunLogEntry) -> String {
+pub(crate) fn raw_entry(entry: &RunLogEntry) -> String {
     let (kind, summary) = match &entry.event {
         RunEvent::Started { pid } => ("started", format!("pid {pid}")),
         RunEvent::Session { id } => ("session", id.clone()),

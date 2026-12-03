@@ -1593,6 +1593,76 @@ fn failed_line(clean: &str) -> (String, Option<String>) {
     }
 }
 
+/// The sentences for one run, in the same order the task page uses for that run.
+pub fn run_page_steps(
+    run: &Run,
+    agent_name: &str,
+    adapter: Option<AdapterKind>,
+    entries: Option<&[RunLogEntry]>,
+) -> Vec<Step> {
+    let input = RunInput {
+        run,
+        agent_name: agent_name.to_owned(),
+        adapter,
+        entries,
+    };
+    let live = matches!(run.status, RunStatus::Running | RunStatus::Queued);
+    let context = SayContext {
+        adapter,
+        ..SayContext::default()
+    };
+    let described = describe_run(
+        entries,
+        &context,
+        &DescribeOptions {
+            live,
+            key_prefix: format!("{}:", run.id),
+            leave_out: vec![Kind::TaskComment, Kind::ApprovalRequest],
+        },
+    );
+    let mut steps = Vec::new();
+    if run.status == RunStatus::Queued {
+        steps.push(Step {
+            key: format!("{}:start", run.id),
+            at: Some(run.created_at),
+            tone: StepTone::Plain,
+            parts: vec![text(format!("{agent_name} is waiting to start."))],
+            full: None,
+        });
+    } else {
+        steps.push(Step {
+            key: format!("{}:start", run.id),
+            at: Some(run.started_at.unwrap_or(run.created_at)),
+            tone: StepTone::Plain,
+            parts: vec![strong(agent_name), text(" started working.")],
+            full: None,
+        });
+    }
+    let ending = if live {
+        None
+    } else {
+        end_step(&input, &described, described.said_something)
+    };
+    let pending = described.pending;
+    steps.extend(described.steps);
+    if let Some((step, message)) = ending {
+        if let Some(message) = message {
+            steps.push(message);
+        }
+        steps.push(step);
+    }
+    if run.status == RunStatus::Running {
+        steps.push(pending.unwrap_or(Step {
+            key: format!("{}:working", run.id),
+            at: None,
+            tone: StepTone::Live,
+            parts: vec![text("Working.")],
+            full: None,
+        }));
+    }
+    steps
+}
+
 pub fn what_happened(input: &WhatHappenedInput<'_>) -> WhatHappened {
     let mut rows: Vec<(Step, u32)> = Vec::new();
     let mut order = 0u32;
@@ -2009,5 +2079,29 @@ mod tests {
             created_at: BASE,
             updated_at: BASE + MIN,
         }
+    }
+
+    #[test]
+    fn run_page_says_working_while_it_runs_and_failed_when_it_stops() {
+        let running = sample_run(RunStatus::Running, None, None);
+        let text = run_page_steps(&running, "Ada", None, None)
+            .iter()
+            .map(step_text)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("Ada started working."), "{text}");
+        assert!(text.contains("Working."), "{text}");
+
+        let failed = sample_run(RunStatus::Failed, None, None);
+        let text = run_page_steps(&failed, "Ada", None, None)
+            .iter()
+            .map(step_text)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("Failed."), "{text}");
+        assert!(
+            text.contains("It will not be retried automatically."),
+            "{text}"
+        );
     }
 }
