@@ -1,8 +1,9 @@
 //! Runs and Approvals. Words match the app. Water is only the running mark.
 
+use jiff::tz::TimeZone;
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use zerohead_core::governance::ApprovalStatus;
@@ -11,18 +12,18 @@ use zerohead_core::{Agent, Approval, Run, RunStatus};
 use crate::actions::EXTERNAL_ONCE_ONLY;
 use crate::follow::{self, CancelConfirm};
 use crate::screens;
-use crate::state::{AppState, ConnectionStatus, Screen};
+use crate::state::{AppState, ConnectionStatus, Screen, clock_time};
 use crate::theme::Palette;
-use crate::what_happened::{self, Part, Step, StepTone};
+use crate::what_happened::{self, ConnectorName, Part, SayContext, Step, StepTone};
 
-pub fn render(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
+pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palette: &Palette) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     if app.screen == Screen::Approvals {
         render_approvals(frame, area, app, palette);
     } else {
-        render_runs(frame, area, app, palette);
+        render_runs(frame, area, app, now_ms, palette);
     }
     if let Some(confirm) = &app.follow.cancel {
         render_cancel(frame, confirm, palette);
@@ -37,23 +38,26 @@ pub fn keybar(app: &AppState) -> String {
         if app.follow.open_run.is_some() {
             let running = open_run(app).is_some_and(|run| run.status == RunStatus::Running);
             if running {
-                "g Raw log  x Cancel run  Esc Back".into()
+                "g Raw log  s All  x Cancel run  Esc Back".into()
             } else {
-                "g Raw log  Esc Back".into()
+                "g Raw log  s All  Esc Back".into()
             }
         } else {
             "f Status  F Agent and task  Enter Open  j/k Move".into()
         }
-    } else if app.follow.open_approval.is_some() {
+    } else if open_approval(app).is_some_and(|approval| approval.status == ApprovalStatus::Pending)
+    {
         "a Approve  d Reject  Esc Back".into()
+    } else if app.follow.open_approval.is_some() {
+        "Esc Back".into()
     } else {
         "a Approve  d Reject  Enter Open  j/k Move".into()
     }
 }
 
-fn render_runs(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
+fn render_runs(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palette: &Palette) {
     if let Some(run) = open_run(app) {
-        render_run(frame, area, app, run, palette);
+        render_run(frame, area, app, run, now_ms, palette);
         return;
     }
     let mut lines = Vec::new();
@@ -98,14 +102,22 @@ fn render_runs(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette)
         return;
     }
     let header = lines.len();
+    let selected_index = app.follow.run_index.min(shown.len() - 1);
     for (index, run) in shown.iter().enumerate() {
-        lines.extend(run_row(app, run, index == app.follow.run_index, palette));
+        lines.extend(run_row(app, run, index == selected_index, palette));
     }
-    let row_at = header + app.follow.run_index.saturating_mul(2);
+    let row_at = header + selected_index.saturating_mul(2);
     paint(frame, area, lines, into_view(row_at, area.height), palette);
 }
 
-fn render_run(frame: &mut Frame, area: Rect, app: &AppState, run: &Run, palette: &Palette) {
+fn render_run(
+    frame: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    run: &Run,
+    now_ms: i64,
+    palette: &Palette,
+) {
     let agent = agent_of(app, &run.agent_id);
     let name = agent.map(|item| item.name.as_str()).unwrap_or("An agent");
     let mut lines = vec![
@@ -131,13 +143,49 @@ fn render_run(frame: &mut Frame, area: Rect, app: &AppState, run: &Run, palette:
         }
     } else {
         let entries = app.company_data.run_logs.get(&run.id).map(Vec::as_slice);
-        let steps =
-            what_happened::run_page_steps(run, name, agent.map(|item| item.adapter), entries);
+        let pages = &app.company_data.memory_pages;
+        let page_title = |path: &str| -> Option<String> {
+            let page = pages.iter().find(|page| page.path == path)?;
+            let title = page.title.trim();
+            (!title.is_empty()).then(|| title.to_owned())
+        };
+        let project_path = run.task_id.as_ref().and_then(|task_id| {
+            let task = app
+                .company_data
+                .tasks
+                .iter()
+                .find(|task| &task.id == task_id)?;
+            app.company_data
+                .projects
+                .iter()
+                .find(|project| Some(&project.id) == task.project_id.as_ref())
+                .map(|project| project.path.clone())
+        });
+        let context = SayContext {
+            adapter: None,
+            connectors: connector_names(app),
+            page_title: Some(&page_title),
+            project_path,
+        };
+        let steps = what_happened::run_page_steps(
+            run,
+            name,
+            agent.map(|item| item.adapter),
+            entries,
+            &context,
+        );
         for step in &steps {
-            lines.push(step_line(step, palette));
+            lines.push(step_line(
+                step,
+                now_ms,
+                &app.local_zone,
+                app.follow.show_full,
+                palette,
+            ));
         }
     }
-    paint(frame, area, lines, app.scroll, palette);
+    let offset = crate::state::log_offset(app, lines.len(), area.height);
+    paint(frame, area, lines, offset, palette);
 }
 
 fn render_cancel(frame: &mut Frame, confirm: &CancelConfirm, palette: &Palette) {
@@ -174,7 +222,7 @@ fn render_cancel(frame: &mut Frame, confirm: &CancelConfirm, palette: &Palette) 
         Span::raw("  "),
         button("Cancel run", confirm.focus_confirm, palette),
     ]));
-    paint(frame, inner, lines, 0, palette);
+    paint_on(frame, inner, lines, 0, palette.raised_bg);
 }
 
 fn render_approvals(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
@@ -271,7 +319,7 @@ fn render_approval(
         bold("Approvals", palette),
         Line::raw(""),
         text_line(approval.kind.clone(), palette),
-        approval_status_line(approval, &name, palette),
+        approval_status_line(app, approval, palette),
         bold(&approval.title, palette),
         text_line(name, palette),
     ];
@@ -301,13 +349,6 @@ fn render_approval(
         lines.push(text_line(approval.details.clone(), palette));
     }
     if approval.status != ApprovalStatus::Pending {
-        lines.push(Line::raw(""));
-        let actor = approval.decided_by.as_deref().unwrap_or("system");
-        let word = status_name(approval.status);
-        lines.push(text_line(
-            format!("{word} by {}.", actor_words(actor, app, approval)),
-            palette,
-        ));
         if let Some(reason) = approval
             .reason
             .as_deref()
@@ -318,7 +359,8 @@ fn render_approval(
             lines.push(muted_line("No reason given.", palette));
         }
     }
-    paint(frame, area, lines, app.scroll, palette);
+    let offset = crate::state::log_offset(app, lines.len(), area.height);
+    paint(frame, area, lines, offset, palette);
 }
 
 fn run_row(app: &AppState, run: &Run, selected: bool, palette: &Palette) -> Vec<Line<'static>> {
@@ -387,7 +429,7 @@ fn approval_line(
         format!(
             "{} by {}  {}  {} · {}{reason}",
             status_name(approval.status),
-            actor_words(actor, app, approval),
+            actor_words(actor, app),
             approval.title,
             name,
             approval.kind
@@ -410,26 +452,17 @@ fn status_line(status: RunStatus, palette: &Palette) -> Line<'static> {
     Line::from(spans)
 }
 
-fn approval_status_line(approval: &Approval, agent_name: &str, palette: &Palette) -> Line<'static> {
+fn approval_status_line(app: &AppState, approval: &Approval, palette: &Palette) -> Line<'static> {
     if approval.status == ApprovalStatus::Pending {
         return Line::from(Span::styled("Waiting for you", amber(palette)));
     }
     let actor = approval.decided_by.as_deref().unwrap_or("system");
-    let who = if actor == "user" {
-        "You".into()
-    } else if actor == "system" {
-        "System".into()
-    } else if let Some(id) = actor.strip_prefix("agent:") {
-        if id == approval.agent_id.as_str() {
-            agent_name.to_owned()
-        } else {
-            format!("Agent {}", short_id(id))
-        }
-    } else {
-        actor.to_owned()
-    };
     text_line(
-        format!("{} by {who}", status_name(approval.status)),
+        format!(
+            "{} by {}",
+            status_name(approval.status),
+            actor_words(actor, app)
+        ),
         palette,
     )
 }
@@ -480,28 +513,48 @@ fn push_choice(
     spans.push(Span::styled(format!("{label} {value}"), style));
 }
 
-fn step_line(step: &Step, palette: &Palette) -> Line<'static> {
-    let mut spans = Vec::new();
+fn step_line(
+    step: &Step,
+    now_ms: i64,
+    zone: &TimeZone,
+    show_full: bool,
+    palette: &Palette,
+) -> Line<'static> {
+    let when = match step.at {
+        Some(ms) => clock_time(ms, now_ms, zone),
+        None => "now".into(),
+    };
+    let mut spans = vec![Span::styled(format!("{when}  "), muted(palette))];
     match step.tone {
         StepTone::Live => spans.push(Span::styled("● ", water(palette))),
         StepTone::Failed => spans.push(Span::styled("▲ ", text_style(palette))),
         StepTone::You | StepTone::Plain => {}
     }
-    for part in &step.parts {
-        let (text, strong) = match part {
-            Part::Strong(text) => (text.clone(), true),
-            Part::Text(text) | Part::Code(text) => (text.clone(), false),
-            Part::Page { title, .. } => (title.clone(), true),
-        };
-        let mut style = if step.tone == StepTone::You {
-            amber(palette)
-        } else {
-            text_style(palette)
-        };
-        if strong {
-            style = style.add_modifier(Modifier::BOLD);
+    let body = if step.tone == StepTone::You {
+        amber(palette)
+    } else {
+        text_style(palette)
+    };
+    if show_full && let Some(full) = step.full.as_ref() {
+        spans.push(Span::styled(full.clone(), body));
+        spans.push(Span::styled(" Show less", muted(palette)));
+    } else {
+        for part in &step.parts {
+            let (text, strong) = match part {
+                Part::Strong(text) => (text.clone(), true),
+                Part::Text(text) | Part::Code(text) => (text.clone(), false),
+                Part::Page { title, .. } => (title.clone(), true),
+            };
+            let style = if strong {
+                body.add_modifier(Modifier::BOLD)
+            } else {
+                body
+            };
+            spans.push(Span::styled(text, style));
         }
-        spans.push(Span::styled(text, style));
+        if step.full.is_some() {
+            spans.push(Span::styled(" Show all", muted(palette)));
+        }
     }
     Line::from(spans)
 }
@@ -515,6 +568,7 @@ fn shown_runs(app: &AppState) -> Vec<&Run> {
         api_level: app.api_level,
         connected: matches!(app.connection, ConnectionStatus::Connected),
         runs: &app.company_data.runs,
+        unseen_failed: &app.company_data.unseen_failed,
         tasks: &app.company_data.tasks,
         agents: &app.company_data.agents,
         approvals: &app.company_data.approvals,
@@ -534,6 +588,7 @@ fn approval_rows(app: &AppState) -> Vec<follow::ApprovalRow<'_>> {
         api_level: app.api_level,
         connected: matches!(app.connection, ConnectionStatus::Connected),
         runs: &app.company_data.runs,
+        unseen_failed: &app.company_data.unseen_failed,
         tasks: &app.company_data.tasks,
         agents: &app.company_data.agents,
         approvals: &app.company_data.approvals,
@@ -549,6 +604,7 @@ fn open_run(app: &AppState) -> Option<&Run> {
     app.company_data
         .runs
         .iter()
+        .chain(app.company_data.unseen_failed.iter())
         .find(|run| run.id.as_str() == id)
 }
 
@@ -591,7 +647,7 @@ fn agent_name(app: &AppState, id: &str) -> String {
         .unwrap_or_else(|| "An agent".into())
 }
 
-fn actor_words(actor: &str, app: &AppState, approval: &Approval) -> String {
+fn actor_words(actor: &str, app: &AppState) -> String {
     if actor == "user" {
         return "You".into();
     }
@@ -599,12 +655,20 @@ fn actor_words(actor: &str, app: &AppState, approval: &Approval) -> String {
         return "System".into();
     }
     if let Some(id) = actor.strip_prefix("agent:") {
-        if id == approval.agent_id.as_str() {
-            return agent_name(app, id);
-        }
-        return format!("Agent {}", short_id(id));
+        return agent_name(app, id);
     }
     actor.to_owned()
+}
+
+fn connector_names(app: &AppState) -> Vec<ConnectorName> {
+    app.company_data
+        .connectors
+        .iter()
+        .map(|item| ConnectorName {
+            slug: item.slug.clone(),
+            name: item.name.clone(),
+        })
+        .collect()
 }
 
 fn status_name(status: ApprovalStatus) -> &'static str {
@@ -697,8 +761,12 @@ fn water(palette: &Palette) -> Style {
 }
 
 fn paint(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, scroll: u16, palette: &Palette) {
+    paint_on(frame, area, lines, scroll, palette.page_bg);
+}
+
+fn paint_on(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, scroll: u16, bg: Color) {
     let paragraph = Paragraph::new(lines)
-        .style(Style::default().bg(palette.page_bg))
+        .style(Style::default().bg(bg))
         .wrap(Wrap { trim: false })
         .scroll((scroll, 0));
     frame.render_widget(paragraph, area);

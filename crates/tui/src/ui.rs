@@ -499,7 +499,7 @@ fn render_main(
         return;
     }
     if app.screen == Screen::Runs || app.screen == Screen::Approvals {
-        crate::follow_ui::render(frame, inner, app, palette);
+        crate::follow_ui::render(frame, inner, app, now_ms, palette);
         return;
     }
     if app.screen != Screen::Home {
@@ -1208,15 +1208,19 @@ fn render_keybar(
         parts.push("q Quit");
         parts.join("  ")
     } else if app.screen == Screen::Tasks {
-        let mut parts = vec![crate::screens::tasks_keybar(app)];
-        parts.push("r Refresh".into());
-        parts.push("q Quit".into());
-        parts.join("  ")
+        let bar = crate::screens::tasks_keybar(app);
+        if app.browse.overlay.is_some() || app.browse.comment_armed {
+            bar
+        } else {
+            format!("{bar}  r Refresh  q Quit")
+        }
     } else if app.screen == Screen::Runs || app.screen == Screen::Approvals {
-        let mut parts = vec![crate::follow_ui::keybar(app)];
-        parts.push("r Refresh".into());
-        parts.push("q Quit".into());
-        parts.join("  ")
+        let bar = crate::follow_ui::keybar(app);
+        if app.follow.cancel.is_some() {
+            bar
+        } else {
+            format!("{bar}  r Refresh  q Quit")
+        }
     } else {
         let mut parts = vec!["1-4 Nav", "m More"];
         if app.companies.len() > 1 {
@@ -2820,9 +2824,9 @@ mod tests {
             description: description.into(),
             status: TaskStatus::InProgress,
             priority: TaskPriority::High,
-            assignee_index: 1,
-            project_index: 0,
-            parent_index: 0,
+            assignee_id: Some(AgentId::from("a1")),
+            project_id: None,
+            parent_id: None,
             blocked_by: vec![],
             blocker_at: 0,
             focus: DetailsFocus::Save,

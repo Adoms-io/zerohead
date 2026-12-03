@@ -33,6 +33,8 @@ pub struct Follow {
     pub run_index: usize,
     pub open_run: Option<String>,
     pub raw: bool,
+    /// One page-wide "Show all" for steps that have a longer text.
+    pub show_full: bool,
     pub cancel: Option<CancelConfirm>,
     pub approval_index: usize,
     pub open_approval: Option<String>,
@@ -67,6 +69,8 @@ pub struct RunView<'a> {
     pub api_level: u32,
     pub connected: bool,
     pub runs: &'a [Run],
+    /// Failed runs older than the newest hundred. Opening one still has to resolve.
+    pub unseen_failed: &'a [Run],
     pub tasks: &'a [Task],
     pub agents: &'a [Agent],
     pub approvals: &'a [Approval],
@@ -97,6 +101,7 @@ pub fn close_run(follow: &mut Follow, browse: &mut Browse) {
         browse.logs_asked.remove(&id);
     }
     follow.raw = false;
+    follow.show_full = false;
     follow.cancel = None;
     browse.seen_failed.clear();
 }
@@ -207,6 +212,14 @@ pub fn on_runs_key(
     key: KeyEvent,
     view: &RunView<'_>,
 ) -> Option<Effect> {
+    if let Some(id) = follow.open_run.clone()
+        && find_run(view, &id).is_none()
+    {
+        follow.open_run = None;
+        follow.raw = false;
+        follow.show_full = false;
+        follow.cancel = None;
+    }
     if follow.cancel.is_some() {
         return Some(cancel_key(follow, key, view));
     }
@@ -218,6 +231,11 @@ pub fn on_runs_key(
 }
 
 pub fn on_approvals_key(follow: &mut Follow, key: KeyEvent, view: &RunView<'_>) -> Option<Effect> {
+    if let Some(id) = follow.open_approval.clone()
+        && find_approval(view, &id).is_none()
+    {
+        follow.open_approval = None;
+    }
     if follow.open_approval.is_some() {
         approval_detail_key(follow, key, view)
     } else {
@@ -243,7 +261,7 @@ pub fn open_run_calls(browse: &mut Browse, view: &RunView<'_>, run: &Run) -> Vec
 }
 
 pub fn reload_open_run(browse: &mut Browse, view: &RunView<'_>, run_id: &str) -> Vec<Call> {
-    let Some(run) = view.runs.iter().find(|run| run.id.as_str() == run_id) else {
+    let Some(run) = find_run(view, run_id) else {
         return Vec::new();
     };
     browse.logs_asked.remove(run_id);
@@ -282,6 +300,8 @@ fn run_list_key(
     key: KeyEvent,
     view: &RunView<'_>,
 ) -> Option<Effect> {
+    let shown_len = runs_shown(follow, view).len();
+    clamp(&mut follow.run_index, shown_len);
     match key.code {
         KeyCode::Char('f') => {
             follow.run_status = (follow.run_status + 1) % STATUSES.len();
@@ -345,12 +365,16 @@ fn run_detail_key(
     view: &RunView<'_>,
 ) -> Option<Effect> {
     match key.code {
-        KeyCode::Esc => {
+        KeyCode::Esc | KeyCode::Backspace => {
             close_run(follow, browse);
             Some(Effect::Handled)
         }
         KeyCode::Char('g') => {
             follow.raw = !follow.raw;
+            Some(Effect::Handled)
+        }
+        KeyCode::Char('s') => {
+            follow.show_full = !follow.show_full;
             Some(Effect::Handled)
         }
         KeyCode::Char('x') => {
@@ -381,6 +405,7 @@ fn open_selected_run(follow: &mut Follow, browse: &mut Browse, view: &RunView<'_
     };
     follow.open_run = Some(run.id.to_string());
     follow.raw = false;
+    follow.show_full = false;
     Effect::Calls(open_run_calls(browse, view, &run))
 }
 
@@ -450,6 +475,7 @@ fn confirm_cancel(follow: &mut Follow, view: &RunView<'_>) -> Effect {
 }
 
 fn approval_list_key(follow: &mut Follow, key: KeyEvent, view: &RunView<'_>) -> Option<Effect> {
+    clamp(&mut follow.approval_index, approval_rows(view).len());
     match key.code {
         KeyCode::Char('j') | KeyCode::Down => {
             let len = approval_rows(view).len();
@@ -480,7 +506,7 @@ fn approval_list_key(follow: &mut Follow, key: KeyEvent, view: &RunView<'_>) -> 
 
 fn approval_detail_key(follow: &mut Follow, key: KeyEvent, view: &RunView<'_>) -> Option<Effect> {
     match key.code {
-        KeyCode::Esc => {
+        KeyCode::Esc | KeyCode::Backspace => {
             follow.open_approval = None;
             Some(Effect::Handled)
         }
@@ -528,7 +554,14 @@ fn decide_open(follow: &Follow, view: &RunView<'_>, reject: bool) -> Effect {
 
 fn current_run<'a>(follow: &Follow, view: &'a RunView<'_>) -> Option<&'a Run> {
     let id = follow.open_run.as_deref()?;
-    view.runs.iter().find(|run| run.id.as_str() == id)
+    find_run(view, id)
+}
+
+fn find_run<'a>(view: &'a RunView<'_>, id: &str) -> Option<&'a Run> {
+    view.runs
+        .iter()
+        .chain(view.unseen_failed.iter())
+        .find(|run| run.id.as_str() == id)
 }
 
 fn status_matches(index: usize, status: RunStatus) -> bool {
@@ -631,6 +664,7 @@ mod tests {
                 api_level: self.api_level,
                 connected: true,
                 runs: &self.runs,
+                unseen_failed: &[],
                 tasks: &self.tasks,
                 agents: &self.agents,
                 approvals: &self.approvals,

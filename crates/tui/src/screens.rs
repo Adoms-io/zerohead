@@ -1,8 +1,9 @@
 //! Tasks list and one task. The sentences come from `what_happened` and `tasks_model`.
 
+use jiff::tz::TimeZone;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use zerohead_core::governance::ApprovalStatus;
@@ -12,10 +13,10 @@ use zerohead_core::{
 
 use crate::actions::{task_priority_label, task_status_label};
 use crate::browse::{self, Browse, DetailsDraft, DetailsFocus, ExtraField, Overlay, RunNowConfirm};
-use crate::state::{AppState, ConnectionStatus, as_sentence};
+use crate::state::{AppState, ConnectionStatus, as_sentence, clock_time};
 use crate::tasks_model::{
-    self, NO_PROJECT, StateTone, TaskFilter, TaskStateFacts, UNASSIGNED, task_cost_words,
-    task_state,
+    self, NO_PROJECT, StateTone, TaskCounts, TaskFilter, TaskStateFacts, UNASSIGNED,
+    task_cost_words, task_state,
 };
 use crate::theme::Palette;
 use crate::what_happened::{
@@ -23,6 +24,7 @@ use crate::what_happened::{
 };
 
 const TASK_COSTS_API_LEVEL: u32 = 3;
+const SEEN_MARK_API_LEVEL: u32 = 2;
 
 pub fn render_tasks(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palette: &Palette) {
     if area.width == 0 || area.height == 0 {
@@ -54,7 +56,7 @@ pub fn tasks_keybar(app: &AppState) -> String {
         return match overlay {
             Overlay::RunNow(_) => "Tab Move  Enter Confirm  Esc Cancel".into(),
             Overlay::Details(_) => {
-                "Tab Move  ←→ Change  Space Blocker  Enter Save  R Run now  Esc Close".into()
+                "Tab Move  ←→ Change  Space Block  Enter Save  R Run  Esc Close".into()
             }
         };
     }
@@ -62,8 +64,10 @@ pub fn tasks_keybar(app: &AppState) -> String {
         if app.browse.comment_armed {
             "Enter Send  Esc Close the box  Type the comment".into()
         } else {
-            "w Comment  d Details  a Approve  l Look  g Log  i Files  n Sub-task  Esc Back".into()
+            "w Comment  d Details  a Approve  g Log  i Files  s All  Esc".into()
         }
+    } else if app.browse.extra.is_active() {
+        "f Filter  F More  n New  j/k  x Clear filters".into()
     } else {
         "f Filter  F More filters  n New task  Enter Open  j/k Move".into()
     }
@@ -117,7 +121,12 @@ fn render_list(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palet
     ));
     lines.push(Line::from(title));
     if !sentence.sub.is_empty() {
-        lines.push(styled(sentence.sub.clone(), muted(palette)));
+        let sub = if view.tasks.is_empty() {
+            "Press n to write one and give it to an agent.".to_owned()
+        } else {
+            sentence.sub.clone()
+        };
+        lines.push(styled(sub, muted(palette)));
     }
     if app.api_level >= TASK_COSTS_API_LEVEL && app.company_data.task_costs.is_none() {
         lines.push(styled("Costs could not be loaded.", muted(palette)));
@@ -126,25 +135,33 @@ fn render_list(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palet
         lines.push(styled(notice.to_owned(), text_style(palette)));
     }
     lines.push(Line::raw(""));
-    lines.push(filter_line(&app.browse, palette));
+    lines.push(filter_line(&app.browse, &board.counts, palette));
     if app.browse.extra_open || app.browse.extra.is_active() {
         lines.push(extra_line(app, palette));
     }
     lines.push(Line::raw(""));
 
     if board.shown.is_empty() {
-        lines.push(styled(app.browse.filter.empty_words(), muted(palette)));
+        if !view.tasks.is_empty() {
+            let words = if app.browse.extra.is_active() && board.narrowed.is_empty() {
+                "No task matches these filters."
+            } else {
+                app.browse.filter.empty_words()
+            };
+            lines.push(styled(words, muted(palette)));
+        }
         paint(frame, area, lines, 0, palette);
         return;
     }
 
     let header = lines.len();
+    let selected_index = app.browse.index.min(board.shown.len() - 1);
     for (index, task) in board.shown.iter().enumerate() {
-        let selected = index == app.browse.index;
+        let selected = index == selected_index;
         lines.extend(task_row(app, task, &board, now_ms, selected, palette));
     }
     let height = area.height as usize;
-    let row_at = header + app.browse.index.saturating_mul(2);
+    let row_at = header + selected_index.saturating_mul(2);
     let scroll = if height > 0 && row_at + 1 >= height {
         u16::try_from(row_at + 2 - height).unwrap_or(u16::MAX)
     } else {
@@ -174,11 +191,7 @@ fn task_row<'a>(
                     approval.status == ApprovalStatus::Pending
                         && approval.task_id.as_ref() == Some(&task.id)
                 }),
-            failed_unseen: app.company_data.unseen_failed.iter().any(|run| {
-                run.task_id.as_ref() == Some(&task.id)
-                    && run.status == RunStatus::Failed
-                    && run.seen_at.is_none()
-            }),
+            failed_unseen: failed_unseen(app, &task.id),
             runs,
             now: now_ms,
         },
@@ -307,14 +320,21 @@ fn render_detail(
     let happened = happened(app, task, now_ms);
     if app.browse.raw_log {
         lines.extend(raw_lines(app, task, palette));
-    } else if happened.steps.is_empty() {
-        lines.push(styled(
-            "No run has worked on this task yet.",
-            muted(palette),
-        ));
     } else {
+        if task_runs(app, task_id).is_empty() {
+            lines.push(styled(
+                "No run has worked on this task yet.",
+                muted(palette),
+            ));
+        }
         for step in &happened.steps {
-            lines.push(step_line(step, palette));
+            lines.push(step_line(
+                step,
+                now_ms,
+                &app.local_zone,
+                app.browse.show_full,
+                palette,
+            ));
         }
     }
     if app.browse.show_files {
@@ -344,7 +364,8 @@ fn render_detail(
             ));
         }
     }
-    paint(frame, rows[0], lines, app.scroll, palette);
+    let offset = crate::state::log_offset(app, lines.len(), rows[0].height);
+    paint(frame, rows[0], lines, offset, palette);
     render_dock(frame, rows[1], app, task, palette);
 }
 
@@ -396,9 +417,18 @@ fn happened(app: &AppState, task: &Task, now_ms: i64) -> what_happened::WhatHapp
         (!title.is_empty()).then(|| title.to_owned())
     };
     let project = project_of(&app.company_data.projects, task.project_id.as_ref());
+    let connectors = app
+        .company_data
+        .connectors
+        .iter()
+        .map(|item| crate::what_happened::ConnectorName {
+            slug: item.slug.clone(),
+            name: item.name.clone(),
+        })
+        .collect();
     let context = SayContext {
         adapter: None,
-        connectors: Vec::new(),
+        connectors,
         page_title: Some(&page_title),
         project_path: project.map(|project| project.path.clone()),
     };
@@ -408,13 +438,17 @@ fn happened(app: &AppState, task: &Task, now_ms: i64) -> what_happened::WhatHapp
         .get(&task.id.to_string())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    let approvals: Vec<&Approval> = app
+    let mut owned_approvals = Vec::new();
+    for approval in app
         .company_data
         .approvals
         .iter()
-        .filter(|approval| approval.task_id.as_ref() == Some(&task.id))
-        .collect();
-    let owned_approvals: Vec<Approval> = approvals.into_iter().cloned().collect();
+        .chain(app.company_data.decided.iter().flatten())
+    {
+        if approval.task_id.as_ref() == Some(&task.id) {
+            owned_approvals.push(approval.clone());
+        }
+    }
     let runs = task_runs(app, &task.id);
     let inputs: Vec<RunInput<'_>> = runs
         .iter()
@@ -499,7 +533,7 @@ fn render_overlay(frame: &mut Frame, app: &AppState, overlay: &Overlay, palette:
 fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palette: &Palette) {
     let area = frame.area();
     let width = area.width.saturating_sub(4).min(68);
-    let height = area.height.saturating_sub(2).min(16);
+    let height = area.height.saturating_sub(2);
     let popup = centered(width, height, area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
@@ -515,75 +549,139 @@ fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palet
     let Some(view) = task_view(app) else {
         return;
     };
-    let assignees = browse::assignee_choices(view.agents);
-    let projects = browse::project_choices(view.projects, view.projects_known);
-    let parents = browse::parent_choices(view.tasks, &draft.task_id);
     let blockers = browse::blocker_candidates(view.tasks, &draft.task_id);
-    let mut lines = vec![
+    let width_cols = usize::from(inner.width);
+    let mut lines = Vec::new();
+    let mut focus_at = None;
+    push_focused(
+        &mut lines,
+        &mut focus_at,
+        false,
         styled(
             "Changes wait until Save. Cycling a field does not call the server.",
             muted(palette),
         ),
-        field_line(
-            "Title",
-            &draft.title,
-            draft.focus == DetailsFocus::Title,
-            palette,
+    );
+    push_field(
+        &mut lines,
+        &mut focus_at,
+        "Title",
+        &draft.title,
+        draft.focus == DetailsFocus::Title,
+        width_cols,
+        palette,
+    );
+    push_field(
+        &mut lines,
+        &mut focus_at,
+        "Description",
+        &draft.description,
+        draft.focus == DetailsFocus::Description,
+        width_cols,
+        palette,
+    );
+    push_field(
+        &mut lines,
+        &mut focus_at,
+        "Status",
+        task_status_label(draft.status),
+        draft.focus == DetailsFocus::Status,
+        width_cols,
+        palette,
+    );
+    push_field(
+        &mut lines,
+        &mut focus_at,
+        "Priority",
+        task_priority_label(draft.priority),
+        draft.focus == DetailsFocus::Priority,
+        width_cols,
+        palette,
+    );
+    push_field(
+        &mut lines,
+        &mut focus_at,
+        "Assignee",
+        &browse::assignee_label(draft.assignee_id.as_ref(), view.agents),
+        draft.focus == DetailsFocus::Assignee,
+        width_cols,
+        palette,
+    );
+    push_field(
+        &mut lines,
+        &mut focus_at,
+        "Project",
+        &browse::project_label(
+            draft.project_id.as_ref(),
+            view.projects,
+            view.projects_known,
         ),
-        field_line(
-            "Description",
-            &draft.description,
-            draft.focus == DetailsFocus::Description,
-            palette,
-        ),
-        field_line(
-            "Status",
-            task_status_label(draft.status),
-            draft.focus == DetailsFocus::Status,
-            palette,
-        ),
-        field_line(
-            "Priority",
-            task_priority_label(draft.priority),
-            draft.focus == DetailsFocus::Priority,
-            palette,
-        ),
-        field_line(
-            "Assignee",
-            choice_label(&assignees, draft.assignee_index),
-            draft.focus == DetailsFocus::Assignee,
-            palette,
-        ),
-        field_line(
-            "Project",
-            choice_label(&projects, draft.project_index),
-            draft.focus == DetailsFocus::Project,
-            palette,
-        ),
-        field_line(
-            "Parent",
-            choice_label(&parents, draft.parent_index),
-            draft.focus == DetailsFocus::Parent,
-            palette,
-        ),
+        draft.focus == DetailsFocus::Project,
+        width_cols,
+        palette,
+    );
+    push_field(
+        &mut lines,
+        &mut focus_at,
+        "Parent",
+        &browse::parent_label(draft.parent_id.as_ref(), view.tasks),
+        draft.focus == DetailsFocus::Parent,
+        width_cols,
+        palette,
+    );
+    push_focused(
+        &mut lines,
+        &mut focus_at,
+        draft.focus == DetailsFocus::Blockers,
         blocker_line(draft, &blockers, palette),
-    ];
-    if let Some(error) = draft.error.as_deref() {
-        lines.push(styled(format!("▲ {error}"), text_style(palette)));
+    );
+    let hint = if let Some(error) = draft.error.as_deref() {
+        styled(format!("▲ {error}"), text_style(palette))
     } else if draft.submitting {
-        lines.push(styled("Saving…", muted(palette)));
+        styled("Saving…", muted(palette))
     } else {
-        lines.push(styled(
+        styled(
             "R runs the saved assignee, after a confirmation.",
             muted(palette),
-        ));
-    }
-    lines.push(Line::from(vec![
+        )
+    };
+    let buttons = Line::from(vec![
         button("Save", draft.focus == DetailsFocus::Save, palette),
         Span::raw("  "),
         button("Cancel", draft.focus == DetailsFocus::Cancel, palette),
-    ]));
-    paint(frame, inner, lines, 0, palette);
+    ]);
+    if inner.height < 3 {
+        lines.push(hint);
+        lines.push(buttons);
+        paint_on(frame, inner, lines, 0, palette.raised_bg);
+        return;
+    }
+    let body = Rect {
+        x: inner.x,
+        y: inner.y,
+        width: inner.width,
+        height: inner.height - 2,
+    };
+    let hint_row = Rect {
+        x: inner.x,
+        y: inner.y + body.height,
+        width: inner.width,
+        height: 1,
+    };
+    let button_row = Rect {
+        x: inner.x,
+        y: hint_row.y + 1,
+        width: inner.width,
+        height: 1,
+    };
+    let body_h = usize::from(body.height);
+    let scroll = match focus_at {
+        Some(at) if at + 1 > body_h => u16::try_from(at + 1 - body_h).unwrap_or(u16::MAX),
+        _ => 0,
+    };
+    paint_on(frame, body, lines, scroll, palette.raised_bg);
+    paint_on(frame, hint_row, vec![hint], 0, palette.raised_bg);
+    paint_on(frame, button_row, vec![buttons], 0, palette.raised_bg);
 }
 
 fn render_run_now(frame: &mut Frame, confirm: &RunNowConfirm, palette: &Palette) {
@@ -620,7 +718,7 @@ fn render_run_now(frame: &mut Frame, confirm: &RunNowConfirm, palette: &Palette)
         Span::raw("  "),
         button("Cancel", !confirm.focus_confirm, palette),
     ]));
-    paint(frame, inner, lines, 0, palette);
+    paint_on(frame, inner, lines, 0, palette.raised_bg);
 }
 
 fn task_view(app: &AppState) -> Option<browse::View<'_>> {
@@ -647,11 +745,7 @@ fn meta_line(app: &AppState, task: &Task, now_ms: i64, palette: &Palette) -> Lin
                 approval.status == ApprovalStatus::Pending
                     && approval.task_id.as_ref() == Some(&task.id)
             }),
-            failed_unseen: app.company_data.unseen_failed.iter().any(|run| {
-                run.task_id.as_ref() == Some(&task.id)
-                    && run.status == RunStatus::Failed
-                    && run.seen_at.is_none()
-            }),
+            failed_unseen: failed_unseen(app, &task.id),
             runs: &runs,
             now: now_ms,
         },
@@ -680,10 +774,14 @@ fn cost_of(app: &AppState, task_id: &TaskId) -> Option<tasks_model::TaskCostWord
     task_cost_words(rows.iter().find(|row| &row.task_id == task_id))
 }
 
-fn filter_line(browse: &Browse, palette: &Palette) -> Line<'static> {
+fn filter_line(browse: &Browse, counts: &TaskCounts, palette: &Palette) -> Line<'static> {
     let mut spans = Vec::new();
     for filter in TaskFilter::ALL {
-        let label = filter.label();
+        let label = match filter {
+            TaskFilter::Open => format!("{} {}", filter.label(), counts.open),
+            TaskFilter::Waiting => format!("{} {}", filter.label(), counts.waiting),
+            _ => filter.label().to_owned(),
+        };
         let style = if filter == browse.filter {
             text_style(palette).add_modifier(Modifier::BOLD | Modifier::REVERSED)
         } else {
@@ -692,7 +790,7 @@ fn filter_line(browse: &Browse, palette: &Palette) -> Line<'static> {
         if !spans.is_empty() {
             spans.push(Span::raw("  "));
         }
-        spans.push(Span::styled(label.to_owned(), style));
+        spans.push(Span::styled(label, style));
     }
     Line::from(spans)
 }
@@ -703,7 +801,7 @@ fn extra_line(app: &AppState, palette: &Palette) -> Line<'static> {
     let agent = if extra.agent.is_empty() {
         "Any".into()
     } else if extra.agent == UNASSIGNED {
-        "Unassigned".into()
+        "Nobody yet".into()
     } else {
         agent_name(&app.company_data.agents, &extra.agent)
     };
@@ -783,31 +881,140 @@ fn state_spans(text: &str, tone: StateTone, alert: bool, palette: &Palette) -> V
     spans
 }
 
-fn step_line(step: &Step, palette: &Palette) -> Line<'static> {
-    let mut spans = Vec::new();
+fn step_line(
+    step: &Step,
+    now_ms: i64,
+    zone: &TimeZone,
+    show_full: bool,
+    palette: &Palette,
+) -> Line<'static> {
+    let when = match step.at {
+        Some(ms) => clock_time(ms, now_ms, zone),
+        None => "now".into(),
+    };
+    let mut spans = vec![Span::styled(format!("{when}  "), muted(palette))];
     match step.tone {
         StepTone::Live => spans.push(Span::styled("● ", water(palette))),
         StepTone::Failed => spans.push(Span::styled("▲ ", text_style(palette))),
         StepTone::You => {}
         StepTone::Plain => {}
     }
-    for part in &step.parts {
-        let (text, strong) = match part {
-            Part::Strong(text) => (text.clone(), true),
-            Part::Text(text) | Part::Code(text) => (text.clone(), false),
-            Part::Page { title, .. } => (title.clone(), true),
-        };
-        let mut style = if step.tone == StepTone::You {
-            amber(palette)
-        } else {
-            text_style(palette)
-        };
-        if strong {
-            style = style.add_modifier(Modifier::BOLD);
+    let body = if step.tone == StepTone::You {
+        amber(palette)
+    } else {
+        text_style(palette)
+    };
+    if show_full && let Some(full) = step.full.as_ref() {
+        spans.push(Span::styled(full.clone(), body));
+        spans.push(Span::styled(" Show less", muted(palette)));
+    } else {
+        for part in &step.parts {
+            let (text, strong) = match part {
+                Part::Strong(text) => (text.clone(), true),
+                Part::Text(text) | Part::Code(text) => (text.clone(), false),
+                Part::Page { title, .. } => (title.clone(), true),
+            };
+            let style = if strong {
+                body.add_modifier(Modifier::BOLD)
+            } else {
+                body
+            };
+            spans.push(Span::styled(text, style));
         }
-        spans.push(Span::styled(text, style));
+        if step.full.is_some() {
+            spans.push(Span::styled(" Show all", muted(palette)));
+        }
     }
     Line::from(spans)
+}
+
+fn failed_unseen(app: &AppState, task_id: &TaskId) -> bool {
+    app.api_level >= SEEN_MARK_API_LEVEL
+        && app.company_data.unseen_failed.iter().any(|run| {
+            run.task_id.as_ref() == Some(task_id)
+                && run.status == RunStatus::Failed
+                && run.seen_at.is_none()
+        })
+}
+
+fn push_focused(
+    lines: &mut Vec<Line<'static>>,
+    focus_at: &mut Option<usize>,
+    focused: bool,
+    line: Line<'static>,
+) {
+    if focused {
+        *focus_at = Some(lines.len());
+    }
+    lines.push(line);
+}
+
+fn push_field(
+    lines: &mut Vec<Line<'static>>,
+    focus_at: &mut Option<usize>,
+    label: &str,
+    value: &str,
+    focused: bool,
+    width: usize,
+    palette: &Palette,
+) {
+    let shown = if value.is_empty() { "—" } else { value };
+    let prefix = format!("{} {label:<12} ", if focused { ">" } else { " " });
+    let budget = width.saturating_sub(prefix.chars().count()).max(8);
+    let continuation = " ".repeat(prefix.chars().count());
+    let mut first = true;
+    for paragraph in shown.split('\n') {
+        let wrapped = wrap_words(paragraph, budget);
+        let pieces: Vec<&str> = if wrapped.is_empty() {
+            vec![""]
+        } else {
+            wrapped.iter().map(String::as_str).collect()
+        };
+        for piece in pieces {
+            let text = if first {
+                first = false;
+                if focused {
+                    focus_at.get_or_insert(lines.len());
+                }
+                format!("{prefix}{piece}")
+            } else {
+                format!("{continuation}{piece}")
+            };
+            lines.push(field_styled(&text, focused, palette));
+        }
+    }
+}
+
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.is_empty() {
+            current.push_str(word);
+        } else if current.chars().count() + 1 + word.chars().count() <= width {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn field_styled(text: &str, focused: bool, palette: &Palette) -> Line<'static> {
+    let style = if focused {
+        text_style(palette).add_modifier(Modifier::REVERSED)
+    } else {
+        text_style(palette)
+    };
+    Line::from(Span::styled(text.to_owned(), style))
 }
 
 fn field_line(label: &str, value: &str, focused: bool, palette: &Palette) -> Line<'static> {
@@ -836,13 +1043,6 @@ fn blocker_line(draft: &DetailsDraft, blockers: &[&Task], palette: &Palette) -> 
         None => "No other tasks".into(),
     };
     field_line("Blockers", &value, focused, palette)
-}
-
-fn choice_label<T>(choices: &[(Option<T>, String)], index: usize) -> &str {
-    choices
-        .get(index)
-        .map(|(_, label)| label.as_str())
-        .unwrap_or("—")
 }
 
 fn button(label: &str, on: bool, palette: &Palette) -> Span<'static> {
@@ -907,8 +1107,12 @@ fn water(palette: &Palette) -> Style {
 }
 
 fn paint(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, scroll: u16, palette: &Palette) {
+    paint_on(frame, area, lines, scroll, palette.page_bg);
+}
+
+fn paint_on(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, scroll: u16, bg: Color) {
     let paragraph = Paragraph::new(lines)
-        .style(Style::default().bg(palette.page_bg))
+        .style(Style::default().bg(bg))
         .wrap(Wrap { trim: false })
         .scroll((scroll, 0));
     frame.render_widget(paragraph, area);

@@ -200,7 +200,15 @@ async fn event_loop(
                                 app.harnesses = harnesses;
                             }
                             if let Some(data) = data {
-                                app.company_data = *data;
+                                let mut data = *data;
+                                let previous = std::mem::take(&mut app.company_data.run_logs);
+                                for (run_id, entries) in previous {
+                                    crate::state::merge_run_log(
+                                        data.run_logs.entry(run_id).or_default(),
+                                        entries,
+                                    );
+                                }
+                                app.company_data = data;
                                 for call in app.after_snapshot() {
                                     spawn_browse_call(
                                         &client, call, &action_tx, &note_tx, generation,
@@ -218,7 +226,8 @@ async fn event_loop(
                         if note_gen == generation
                             && let Some(entries) = entries
                         {
-                            app.company_data.run_logs.insert(run_id, entries);
+                            let log = app.company_data.run_logs.entry(run_id).or_default();
+                            crate::state::merge_run_log(log, entries);
                         }
                     }
                     LoopNote::Reconnect { result } => {

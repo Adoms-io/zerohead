@@ -182,7 +182,7 @@ fn title_from_path(path: &str) -> String {
             }
         })
         .unwrap_or(stem);
-    let words = stem.replace(['-', '_'], " ");
+    let words = collapse_separators(stem);
     let words = words.trim();
     if words.is_empty() {
         path.to_owned()
@@ -259,8 +259,25 @@ fn builtin_kind(name: &str) -> Option<Kind> {
     })
 }
 
+fn collapse_separators(name: &str) -> String {
+    let mut out = String::new();
+    let mut spaced = false;
+    for ch in name.chars() {
+        if ch == '-' || ch == '_' {
+            if !spaced {
+                out.push(' ');
+                spaced = true;
+            }
+        } else {
+            out.push(ch);
+            spaced = false;
+        }
+    }
+    out
+}
+
 fn words_of(name: &str) -> String {
-    name.replace(['_', '-'], " ").trim().to_owned()
+    collapse_separators(name).trim().to_owned()
 }
 
 fn classify(raw_name: &str, context: &SayContext<'_>) -> Option<Tool> {
@@ -333,39 +350,71 @@ fn classify(raw_name: &str, context: &SayContext<'_>) -> Option<Tool> {
     })
 }
 
+/// The first word only. A shell later in the text (`echo /bin/sh -c '…'`) stays as written.
+/// `sh`/`bash`/`zsh`/`dash`/`ksh` match the app. `pwsh` and `powershell` (`-Command` or `-c`)
+/// are unwrapped too, including a Windows path, because that is how those agents run a command.
 fn unwrap_shell(command: &str) -> &str {
     let trimmed = command.trim();
-    let Some(after_name) = trimmed
-        .rsplit_once(['/', '\\'])
-        .map(|(_, name)| name)
-        .or(Some(trimmed))
-    else {
+    let Some(split) = trimmed.find(char::is_whitespace) else {
         return trimmed;
     };
-    let shell = ["bash", "zsh", "dash", "ksh", "sh"]
-        .iter()
-        .find_map(|name| after_name.strip_prefix(name).map(|rest| (*name, rest)));
-    let Some((_, rest)) = shell else {
-        return trimmed;
-    };
-    let rest = rest.trim_start();
+    let token = &trimmed[..split];
+    let rest = trimmed[split..].trim_start();
+    let mut stem = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    if let Some(bare) = stem
+        .strip_suffix(".exe")
+        .or_else(|| stem.strip_suffix(".EXE"))
+    {
+        stem = bare;
+    }
+    let stem = stem.to_ascii_lowercase();
+    if matches!(stem.as_str(), "bash" | "zsh" | "dash" | "ksh" | "sh") {
+        return unwrap_sh_body(trimmed, rest);
+    }
+    if matches!(stem.as_str(), "pwsh" | "powershell") {
+        return unwrap_pwsh_body(trimmed, rest);
+    }
+    trimmed
+}
+
+fn unwrap_sh_body<'a>(trimmed: &'a str, rest: &'a str) -> &'a str {
     let Some(rest) = rest.strip_prefix('-') else {
         return trimmed;
     };
-    let Some(flag_end) = rest.find(|ch: char| ch.is_whitespace()) else {
+    let Some(flag_end) = rest.find(char::is_whitespace) else {
         return trimmed;
     };
     let flags = &rest[..flag_end];
-    if !flags.chars().all(|ch| ch.is_ascii_lowercase()) || !flags.contains('c') {
+    if !flags.ends_with('c') || !flags.chars().all(|ch| ch.is_ascii_lowercase()) {
         return trimmed;
     }
-    let rest = rest[flag_end..].trim_start();
+    unwrap_quoted(trimmed, rest[flag_end..].trim_start())
+}
+
+fn unwrap_pwsh_body<'a>(trimmed: &'a str, rest: &'a str) -> &'a str {
+    let lower = rest.to_ascii_lowercase();
+    let after = if lower.starts_with("-command") {
+        rest["-command".len()..].trim_start()
+    } else if lower.starts_with("-c") {
+        rest["-c".len()..].trim_start()
+    } else {
+        return trimmed;
+    };
+    unwrap_quoted(trimmed, after)
+}
+
+fn unwrap_quoted<'a>(trimmed: &'a str, rest: &'a str) -> &'a str {
     let mut chars = rest.chars();
     let Some(quote) = chars.next().filter(|ch| *ch == '\'' || *ch == '"') else {
         return trimmed;
     };
     let body = chars.as_str();
-    body.strip_suffix(quote).unwrap_or(trimmed)
+    let quote_len = quote.len_utf8();
+    if body.len() >= quote_len && body.ends_with(quote) {
+        &body[..body.len() - quote_len]
+    } else {
+        trimmed
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -624,6 +673,22 @@ fn is_secret_option(flag: &str) -> bool {
     )
 }
 
+fn strip_wrapping_quotes(word: &str) -> &str {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return word;
+    };
+    let Some(last) = word.chars().next_back() else {
+        return word;
+    };
+    if word.chars().count() >= 2 && (first == '\'' || first == '"') && first == last {
+        let start = first.len_utf8();
+        &word[start..word.len() - start]
+    } else {
+        word
+    }
+}
+
 fn assignment_name(word: &str) -> Option<&str> {
     let eq = word.find('=')?;
     let name = &word[..eq];
@@ -667,9 +732,10 @@ fn hide_secrets(words: &[&str]) -> Vec<String> {
     let mut index = 0;
     while index < words.len() {
         let word = words[index];
-        if let Some(name) = assignment_name(word) {
+        let bare = strip_wrapping_quotes(word);
+        if let Some(name) = assignment_name(bare) {
             out.push(format!("{name}=…"));
-        } else if let Some((flag, _)) = option_with_value(word)
+        } else if let Some((flag, _)) = option_with_value(bare)
             && is_secret_option(flag)
         {
             out.push(format!("{flag}=…"));
@@ -1171,13 +1237,13 @@ fn to_items(
                     .iter()
                     .position(|action| action.raw == *name || name.is_empty())
                 {
-                    pending[index].ok = Some(*ok);
-                    if let Some(Item::Action(action)) = items.iter_mut().rev().find(|item| {
-                        matches!(item, Item::Action(action) if action.raw == *name && action.ok.is_none())
+                    let seq = pending[index].seq;
+                    pending.remove(index);
+                    if let Some(Item::Action(action)) = items.iter_mut().find(|item| {
+                        matches!(item, Item::Action(action) if action.seq == seq && action.ok.is_none())
                     }) {
                         action.ok = Some(*ok);
                     }
-                    pending.remove(index);
                     continue;
                 }
                 if let Some(tool) = classify(name, context)
@@ -1345,7 +1411,7 @@ pub fn describe_run(
                 let failed = only.as_ref().is_some_and(|action| action.ok == Some(false));
                 let unanswered = only.as_ref().is_some_and(|action| action.ok.is_none());
                 let abandoned = unanswered && !options.live;
-                let parts = if unanswered {
+                let parts = if abandoned {
                     let now = say(only.as_ref().unwrap(), Tense::Now, context);
                     let mut now = now;
                     if let Some(Part::Text(head)) = now.first_mut() {
@@ -1354,13 +1420,11 @@ pub fn describe_run(
                             *head = format!("Started {}{}", first.to_lowercase(), chars.as_str());
                         }
                     }
-                    if abandoned {
-                        let mut parts = ended(now);
-                        parts.push(text(" It did not finish."));
-                        parts
-                    } else {
-                        now
-                    }
+                    let mut parts = ended(now);
+                    parts.push(text(" It did not finish."));
+                    parts
+                } else if unanswered {
+                    say(only.as_ref().unwrap(), Tense::Now, context)
                 } else if let Some(only) = &only {
                     say(only, Tense::Past, context)
                 } else {
@@ -1533,15 +1597,7 @@ fn end_step(input: &RunInput<'_>, run: &RunSteps, said: bool) -> Option<(Step, O
             full: None,
         },
         RunOutcome::TimedOut => {
-            let seconds = error.as_deref().and_then(|error| {
-                let rest = error.strip_prefix("timed out after ")?;
-                let number = rest.split_whitespace().next()?;
-                let seconds = number.parse::<u64>().ok()?;
-                rest.strip_prefix(number)?
-                    .trim_start()
-                    .starts_with('s')
-                    .then_some(seconds)
-            });
+            let seconds = error.as_deref().and_then(timeout_seconds);
             Step {
                 key: format!("{}:end", record.id),
                 at: Some(at),
@@ -1559,25 +1615,37 @@ fn end_step(input: &RunInput<'_>, run: &RunSteps, said: bool) -> Option<(Step, O
     Some((step, message))
 }
 
-fn failed_line(clean: &str) -> (String, Option<String>) {
-    if let Some(rest) = clean.strip_prefix("exited with code ")
-        && let Some((code, _)) = rest.split_once(':')
-        && code
-            .trim()
-            .chars()
-            .all(|ch| ch == '-' || ch.is_ascii_digit())
-        && !code.trim().is_empty()
-    {
-        let head = format!("Exited with code {}", code.trim());
-        let line = format!("Failed. {head}. {NOT_RETRIED}");
-        let whole = format!("Failed. {}. {NOT_RETRIED}", cap1(clean.trim_end()));
-        return (line, Some(whole));
+fn timeout_seconds(error: &str) -> Option<u64> {
+    let start = error.find("timed out after ")?;
+    let rest = &error[start + "timed out after ".len()..];
+    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
     }
-    for head in ["killed by a signal", "the agent exited before it finished"] {
-        if clean
-            .strip_prefix(head)
-            .is_some_and(|rest| rest.starts_with(':'))
+    let after = rest[digits.len()..].trim_start();
+    if !after.starts_with('s') {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn is_exit_code(code: &str) -> bool {
+    let digits = code.strip_prefix('-').unwrap_or(code);
+    !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_digit())
+}
+
+fn failed_line(clean: &str) -> (String, Option<String>) {
+    if let Some((head, tail)) = clean.split_once(": ")
+        && !tail.is_empty()
+    {
+        if let Some(code) = head.strip_prefix("exited with code ")
+            && is_exit_code(code)
         {
+            let line = format!("Failed. Exited with code {code}. {NOT_RETRIED}");
+            let whole = format!("Failed. {}. {NOT_RETRIED}", cap1(clean.trim_end()));
+            return (line, Some(whole));
+        }
+        if head == "killed by a signal" || head == "the agent exited before it finished" {
             let line = format!("Failed. {}. {NOT_RETRIED}", cap1(head));
             let whole = format!("Failed. {}. {NOT_RETRIED}", cap1(clean.trim_end()));
             return (line, Some(whole));
@@ -1599,6 +1667,7 @@ pub fn run_page_steps(
     agent_name: &str,
     adapter: Option<AdapterKind>,
     entries: Option<&[RunLogEntry]>,
+    context: &SayContext<'_>,
 ) -> Vec<Step> {
     let input = RunInput {
         run,
@@ -1607,13 +1676,12 @@ pub fn run_page_steps(
         entries,
     };
     let live = matches!(run.status, RunStatus::Running | RunStatus::Queued);
-    let context = SayContext {
-        adapter,
-        ..SayContext::default()
-    };
+    let mut context = context.clone();
+    context.adapter = adapter.or(context.adapter);
+    let context = &context;
     let described = describe_run(
         entries,
-        &context,
+        context,
         &DescribeOptions {
             live,
             key_prefix: format!("{}:", run.id),
@@ -2084,7 +2152,7 @@ mod tests {
     #[test]
     fn run_page_says_working_while_it_runs_and_failed_when_it_stops() {
         let running = sample_run(RunStatus::Running, None, None);
-        let text = run_page_steps(&running, "Ada", None, None)
+        let text = run_page_steps(&running, "Ada", None, None, &SayContext::default())
             .iter()
             .map(step_text)
             .collect::<Vec<_>>()
@@ -2093,7 +2161,7 @@ mod tests {
         assert!(text.contains("Working."), "{text}");
 
         let failed = sample_run(RunStatus::Failed, None, None);
-        let text = run_page_steps(&failed, "Ada", None, None)
+        let text = run_page_steps(&failed, "Ada", None, None, &SayContext::default())
             .iter()
             .map(step_text)
             .collect::<Vec<_>>()
@@ -2103,5 +2171,317 @@ mod tests {
             text.contains("It will not be retried automatically."),
             "{text}"
         );
+    }
+
+    fn log_of(events: Vec<RunEvent>) -> Vec<RunLogEntry> {
+        events
+            .into_iter()
+            .enumerate()
+            .map(|(index, event)| entry(u64::try_from(index).unwrap() + 1, event))
+            .collect()
+    }
+
+    fn described(events: Vec<RunEvent>, live: bool) -> RunSteps {
+        let entries = log_of(events);
+        describe_run(
+            Some(&entries),
+            &SayContext::default(),
+            &DescribeOptions {
+                live,
+                ..DescribeOptions::default()
+            },
+        )
+    }
+
+    fn step_lines(steps: &RunSteps) -> Vec<String> {
+        steps.steps.iter().map(step_text).collect()
+    }
+
+    /// A made-up value, joined at run time so no source line looks like a real secret.
+    fn made_up() -> String {
+        ["made", "up", "123"].join("")
+    }
+
+    #[test]
+    fn shell_wrappers_unwrap_before_the_secret_is_hidden() {
+        let value = made_up();
+        let zsh = format!("/usr/bin/zsh -lc 'API_TOKEN={value} ./deploy.sh'");
+        let bash = format!("/bin/bash -c \"API_TOKEN={value} ./deploy.sh\"");
+        let pwsh =
+            format!("C:\\Windows\\System32\\pwsh.exe -Command 'API_TOKEN={value} ./deploy.sh'");
+        for command in [zsh, bash, pwsh] {
+            let lines = said(vec![call("Bash", &command)]);
+            let line = lines.first().map(String::as_str).unwrap_or("");
+            assert!(
+                !line.contains(&value),
+                "secret leaked from {command:?} as {line:?}"
+            );
+            assert!(
+                line.contains("API_TOKEN=…"),
+                "assignment name missing from {line:?}"
+            );
+        }
+        let echo = format!("echo /bin/sh -c 'API_TOKEN={value}'");
+        let lines = said(vec![call("Bash", &echo)]);
+        let line = &lines[0];
+        assert!(!line.contains(&value), "{line}");
+        assert!(
+            line.starts_with("Ran echo "),
+            "a shell that is not the first word must stay a command, got {line}"
+        );
+    }
+
+    #[test]
+    fn a_shell_wrapped_test_command_is_the_tests() {
+        let line = said(vec![call(
+            "Bash",
+            "/usr/bin/zsh -lc 'cd app && npm run test:unit'",
+        )]);
+        assert_eq!(line, vec!["Ran the tests."]);
+    }
+
+    #[test]
+    fn an_empty_tool_result_answers_the_oldest_pending_call() {
+        let steps = described(
+            vec![
+                call("Read", "a.rs"),
+                RunEvent::ToolResult {
+                    name: String::new(),
+                    ok: true,
+                    summary: String::new(),
+                },
+            ],
+            false,
+        );
+        assert_eq!(step_lines(&steps), vec!["Read a.rs."]);
+    }
+
+    #[test]
+    fn parallel_results_pair_with_the_oldest_unanswered_call() {
+        let steps = described(
+            vec![
+                call("Read", "a.rs"),
+                result("Read"),
+                call("Read", "b.rs"),
+                call("Read", "c.rs"),
+                result("Read"),
+            ],
+            false,
+        );
+        assert_eq!(
+            step_lines(&steps),
+            vec![
+                "Read 2 files: a.rs, b.rs.".to_owned(),
+                "Started reading c.rs. It did not finish.".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_live_run_does_not_say_started_for_a_call_still_going() {
+        let steps = described(
+            vec![
+                call("Edit", "src/a.rs"),
+                call("Read", "src/b.rs"),
+                result("Read"),
+                call("Bash", "cargo test"),
+            ],
+            true,
+        );
+        assert_eq!(
+            step_lines(&steps),
+            vec!["Changing src/a.rs.".to_owned(), "Read src/b.rs.".to_owned()]
+        );
+        assert_eq!(
+            steps.pending.as_ref().map(step_text).as_deref(),
+            Some("Running the tests.")
+        );
+        assert!(
+            step_lines(&steps)
+                .iter()
+                .all(|line| !line.contains("Started")),
+            "{:?}",
+            step_lines(&steps)
+        );
+    }
+
+    #[test]
+    fn repeated_separators_in_a_page_title_collapse() {
+        let entries = log_of(vec![
+            call("mcp__zerohead__memory_read", "decisions/b--c.md"),
+            result("mcp__zerohead__memory_read"),
+        ]);
+        let described = describe_run(
+            Some(&entries),
+            &SayContext::default(),
+            &DescribeOptions::default(),
+        );
+        assert_eq!(
+            described
+                .pages
+                .iter()
+                .map(|page| page.title.clone())
+                .collect::<Vec<_>>(),
+            vec!["B c".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_timeout_is_found_anywhere_in_the_error() {
+        let task = sample_task();
+        let run = sample_run(
+            RunStatus::TimedOut,
+            None,
+            Some("worker timed out after 600 s while writing".into()),
+        );
+        let history = what_happened(&WhatHappenedInput {
+            task: &task,
+            comments: &[],
+            runs: vec![RunInput {
+                run: &run,
+                agent_name: "Ada".into(),
+                adapter: None,
+                entries: None,
+            }],
+            approvals: &[],
+            name_of: &|_| "Ada".into(),
+            context: SayContext::default(),
+            now: BASE,
+        });
+        let lines: Vec<_> = history.steps.iter().map(step_text).collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("Timed out after 10 minutes.")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_bare_exit_code_is_said_whole_and_a_colon_needs_a_tail() {
+        let task = sample_task();
+        let bare = sample_run(RunStatus::Failed, None, Some("exited with code 1".into()));
+        let history = what_happened(&WhatHappenedInput {
+            task: &task,
+            comments: &[],
+            runs: vec![RunInput {
+                run: &bare,
+                agent_name: "Ada".into(),
+                adapter: None,
+                entries: None,
+            }],
+            approvals: &[],
+            name_of: &|_| "Ada".into(),
+            context: SayContext::default(),
+            now: BASE,
+        });
+        let end_step = history.steps.last().expect("an ending");
+        let end = step_text(end_step);
+        assert!(
+            end.contains("Exited with code 1."),
+            "a bare exit code is its own sentence, got {end}"
+        );
+        assert!(
+            end_step.full.is_none(),
+            "a bare exit code has no extra text"
+        );
+
+        let signal = sample_run(
+            RunStatus::Failed,
+            None,
+            Some("killed by a signal: Segmentation fault".into()),
+        );
+        let history = what_happened(&WhatHappenedInput {
+            task: &task,
+            comments: &[],
+            runs: vec![RunInput {
+                run: &signal,
+                agent_name: "Ada".into(),
+                adapter: None,
+                entries: None,
+            }],
+            approvals: &[],
+            name_of: &|_| "Ada".into(),
+            context: SayContext::default(),
+            now: BASE,
+        });
+        let end = history.steps.last().unwrap();
+        assert_eq!(
+            step_text(end),
+            "Failed. Killed by a signal. It will not be retried automatically."
+        );
+        assert!(
+            end.full
+                .as_deref()
+                .is_some_and(|full| full.contains("Segmentation"))
+        );
+    }
+
+    fn fixture_events(name: &str) -> Vec<RunEvent> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../web/src/lib/fixtures/events")
+            .join(name);
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{path:?}: {err}"));
+        serde_json::from_str(&text).unwrap_or_else(|err| panic!("{name}: {err}"))
+    }
+
+    #[test]
+    fn fixture_files_are_said_the_same_way_as_the_app() {
+        let codex = said_fixture("codex-tool.json", None);
+        assert_eq!(codex, vec!["Ran echo hi.".to_owned(), "done".to_owned()]);
+        assert_eq!(
+            said_fixture("claude-tool.json", None),
+            vec!["Ran echo hi.".to_owned(), "done".to_owned()]
+        );
+        assert_eq!(
+            said_fixture("claude-text.json", None),
+            vec!["ok".to_owned()]
+        );
+        assert_eq!(
+            said_fixture("cursor-docs.json", None),
+            vec![
+                "I'll read the README.md file".to_owned(),
+                "Read README.md.".to_owned(),
+                "Based on the README, I'll create a summary".to_owned(),
+                "Changed summary.txt.".to_owned(),
+                "Done! I've created the summary in summary.txt".to_owned(),
+            ]
+        );
+        assert_eq!(
+            said_fixture("cursor-mcp.json", None),
+            vec![
+                "Commented on the task.".to_owned(),
+                "Ran rm -rf /. It did not work.".to_owned(),
+                "Changed /etc/x. It did not work.".to_owned(),
+            ]
+        );
+        assert_eq!(
+            said_fixture("cursor-unknown.json", None),
+            vec!["not json at all {".to_owned()]
+        );
+        assert_eq!(
+            said_fixture("pi-tool.json", Some(AdapterKind::Pi)),
+            vec!["Ran ls -la.".to_owned()]
+        );
+        assert_eq!(
+            said_fixture("pi-pieces.json", Some(AdapterKind::Pi)),
+            vec!["Hello".to_owned()]
+        );
+    }
+
+    fn said_fixture(name: &str, adapter: Option<AdapterKind>) -> Vec<String> {
+        let entries = log_of(fixture_events(name));
+        describe_run(
+            Some(&entries),
+            &SayContext {
+                adapter,
+                ..SayContext::default()
+            },
+            &DescribeOptions::default(),
+        )
+        .steps
+        .iter()
+        .map(step_text)
+        .collect()
     }
 }

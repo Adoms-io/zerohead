@@ -13,6 +13,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
+use zerohead_core::connectors::{ConnectorsListParams, ConnectorsListResult};
 use zerohead_core::governance::{
     Approval, ApprovalResult, ApprovalStatus, ApprovalsDecideParams, ApprovalsListParams,
     ApprovalsListResult, Budget, BudgetResult, BudgetsAcknowledgeFaultParams, BudgetsListParams,
@@ -37,7 +38,7 @@ use zerohead_core::{
 
 use crate::TuiError;
 use crate::auth;
-use crate::state::{CompanyData, unconnected_tools};
+use crate::state::{self, CompanyData, ConnectorLabel, unconnected_tools};
 
 const SEEN_MARK_API_LEVEL: u32 = 2;
 const TASK_COSTS_API_LEVEL: u32 = 3;
@@ -515,6 +516,26 @@ impl RpcClient {
             data.harness_waiting = res.agents;
         }
 
+        // Names only. A failure is not an incomplete company and does not wake anything.
+        if let Ok(res) = self
+            .call::<_, ConnectorsListResult>(
+                "connectors.list",
+                &ConnectorsListParams {
+                    company_id: company_id.clone(),
+                },
+            )
+            .await
+        {
+            data.connectors = res
+                .connectors
+                .into_iter()
+                .map(|connector| ConnectorLabel {
+                    slug: connector.slug,
+                    name: connector.name,
+                })
+                .collect();
+        }
+
         // Load logs for currently running runs so Home can show each run's latest step.
         let running_ids: Vec<RunId> = data
             .runs
@@ -524,7 +545,8 @@ impl RpcClient {
             .collect();
         for run_id in running_ids {
             if let Ok(entries) = self.load_run_log(company_id, &run_id).await {
-                data.run_logs.insert(run_id, entries);
+                let log = data.run_logs.entry(run_id).or_default();
+                state::merge_run_log(log, entries);
             }
         }
 

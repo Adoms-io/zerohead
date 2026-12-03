@@ -357,6 +357,7 @@ pub struct TasksSentence {
     pub sub: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TaskCounts {
     pub total: usize,
     pub open: usize,

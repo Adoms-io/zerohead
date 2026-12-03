@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use jiff::tz::TimeZone;
 use zerohead_core::governance::{ApprovalStatus, ApprovalsListParams};
 use zerohead_core::rpc::{
@@ -11,14 +11,14 @@ use zerohead_core::rpc::{
     TasksCommentsParams, TasksUpdateParams,
 };
 use zerohead_core::{
-    Agent, AgentId, Approval, ApprovalId, CompanyId, Project, ProjectId, Run, RunId, RunLogEntry,
-    RunStatus, Task, TaskComment, TaskId, TaskPriority, TaskStatus,
+    Agent, AgentId, AgentStatus, Approval, ApprovalId, CompanyId, Project, ProjectId, Run, RunId,
+    RunLogEntry, RunStatus, Task, TaskComment, TaskId, TaskPriority, TaskStatus,
 };
 
 use crate::tasks_model::{
-    self, ExtraFilters, NO_PROJECT, TaskFilter, TasksSentence, UNASSIGNED, apply_extra_filters,
-    finished_today_count, is_open_task, latest_runs_by_task, sort_tasks, tasks_sentence,
-    waiting_task_ids,
+    ExtraFilters, NO_PROJECT, TaskCounts, TaskFilter, TasksSentence, UNASSIGNED,
+    apply_extra_filters, finished_today_count, is_open_task, latest_runs_by_task, sort_tasks,
+    tasks_sentence, waiting_task_ids,
 };
 
 const STATUSES: [TaskStatus; 7] = [
@@ -84,9 +84,9 @@ pub struct DetailsDraft {
     pub description: String,
     pub status: TaskStatus,
     pub priority: TaskPriority,
-    pub assignee_index: usize,
-    pub project_index: usize,
-    pub parent_index: usize,
+    pub assignee_id: Option<AgentId>,
+    pub project_id: Option<ProjectId>,
+    pub parent_id: Option<TaskId>,
     pub blocked_by: Vec<TaskId>,
     pub blocker_at: usize,
     pub focus: DetailsFocus,
@@ -124,6 +124,8 @@ pub struct Browse {
     pub open_id: Option<String>,
     pub raw_log: bool,
     pub show_files: bool,
+    /// One page-wide "Show all" for steps that have a longer text.
+    pub show_full: bool,
     pub comment_armed: bool,
     pub comment_draft: String,
     pub comment_submitting: bool,
@@ -161,6 +163,7 @@ pub struct TaskBoard<'a> {
     pub waiting: HashSet<String>,
     pub runs_by: HashMap<String, Vec<&'a Run>>,
     pub sentence: TasksSentence,
+    pub counts: TaskCounts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,7 +230,7 @@ pub fn task_board<'a>(
         listed.runs_by,
     );
     let running = running_ids(&runs_by);
-    let counts = tasks_model::TaskCounts {
+    let counts = TaskCounts {
         total: narrowed.len(),
         open: narrowed.iter().filter(|task| is_open_task(task)).count(),
         waiting: narrowed
@@ -246,6 +249,7 @@ pub fn task_board<'a>(
         waiting,
         runs_by,
         sentence: tasks_sentence(&counts),
+        counts,
     }
 }
 
@@ -410,10 +414,30 @@ pub fn project_choices(projects: &[Project], known: bool) -> Vec<(Option<Project
     out
 }
 
+/// The task and every task under it, so a parent picker cannot make a cycle.
+pub fn subtree_ids(tasks: &[Task], root: &TaskId) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    ids.insert(root.to_string());
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for task in tasks {
+            if let Some(parent) = &task.parent_task_id
+                && ids.contains(&parent.to_string())
+                && ids.insert(task.id.to_string())
+            {
+                grew = true;
+            }
+        }
+    }
+    ids
+}
+
 pub fn parent_choices(tasks: &[Task], self_id: &TaskId) -> Vec<(Option<TaskId>, String)> {
+    let blocked = subtree_ids(tasks, self_id);
     let mut out = vec![(None, "No parent".to_owned())];
     for task in tasks {
-        if &task.id == self_id {
+        if blocked.contains(&task.id.to_string()) {
             continue;
         }
         out.push((
@@ -438,6 +462,7 @@ impl Browse {
         self.comment_error = None;
         self.raw_log = false;
         self.show_files = false;
+        self.show_full = false;
         self.overlay = None;
         self.comments_asked.clear();
         self.comments_failed.clear();
@@ -447,6 +472,12 @@ impl Browse {
 }
 
 fn list_key(browse: &mut Browse, key: KeyEvent, view: &View<'_>) -> Option<Effect> {
+    let len = listed(browse, view).shown.len();
+    if len == 0 {
+        browse.index = 0;
+    } else if browse.index >= len {
+        browse.index = len - 1;
+    }
     match key.code {
         KeyCode::Char('f') => {
             browse.filter = browse.filter.next();
@@ -491,6 +522,11 @@ fn list_key(browse: &mut Browse, key: KeyEvent, view: &View<'_>) -> Option<Effec
         }
         KeyCode::Enter => Some(open_selected(browse, view)),
         KeyCode::Char('n') => Some(Effect::OpenCreate { parent: None }),
+        KeyCode::Char('x') if browse.extra.is_active() => {
+            browse.extra = ExtraFilters::default();
+            browse.index = 0;
+            Some(Effect::Handled)
+        }
         KeyCode::Esc if browse.extra_open => {
             browse.extra_open = false;
             Some(Effect::Handled)
@@ -521,6 +557,10 @@ fn detail_key(browse: &mut Browse, key: KeyEvent, view: &View<'_>) -> Option<Eff
         }
         KeyCode::Char('i') => {
             browse.show_files = !browse.show_files;
+            Some(Effect::Handled)
+        }
+        KeyCode::Char('s') => {
+            browse.show_full = !browse.show_full;
             Some(Effect::Handled)
         }
         KeyCode::Char('w') => {
@@ -644,7 +684,15 @@ fn comment_key(browse: &mut Browse, key: KeyEvent, view: &View<'_>) -> Effect {
             browse.comment_draft.pop();
             Effect::Handled
         }
-        KeyCode::Char(ch) => {
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            browse.comment_draft.clear();
+            Effect::Handled
+        }
+        KeyCode::Char(ch)
+            if !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+                && !ch.is_control() =>
+        {
             browse.comment_draft.push(ch);
             Effect::Handled
         }
@@ -691,7 +739,10 @@ fn details_key(
     let editing = matches!(draft.focus, DetailsFocus::Title | DetailsFocus::Description);
     match key.code {
         KeyCode::Esc => Effect::Handled,
-        KeyCode::Backspace if !editing => Effect::Handled,
+        KeyCode::Backspace if !editing => {
+            browse.overlay = Some(Overlay::Details(draft));
+            Effect::Handled
+        }
         KeyCode::Backspace => {
             match draft.focus {
                 DetailsFocus::Title => {
@@ -705,7 +756,21 @@ fn details_key(
             browse.overlay = Some(Overlay::Details(draft));
             Effect::Handled
         }
-        KeyCode::Char(ch) if editing => {
+        KeyCode::Char('u') if editing && key.modifiers.contains(KeyModifiers::CONTROL) => {
+            match draft.focus {
+                DetailsFocus::Title => draft.title.clear(),
+                DetailsFocus::Description => draft.description.clear(),
+                _ => {}
+            }
+            browse.overlay = Some(Overlay::Details(draft));
+            Effect::Handled
+        }
+        KeyCode::Char(ch)
+            if editing
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+                && !ch.is_control() =>
+        {
             match draft.focus {
                 DetailsFocus::Title => draft.title.push(ch),
                 DetailsFocus::Description => draft.description.push(ch),
@@ -721,6 +786,11 @@ fn details_key(
             Effect::OpenCreate {
                 parent: Some(parent),
             }
+        }
+        KeyCode::Enter if draft.focus == DetailsFocus::Description => {
+            draft.description.push('\n');
+            browse.overlay = Some(Overlay::Details(draft));
+            Effect::Handled
         }
         KeyCode::Enter | KeyCode::Char(' ') if draft.focus == DetailsFocus::Save => {
             save_details(browse, draft, view)
@@ -756,7 +826,7 @@ fn save_details(browse: &mut Browse, mut draft: DetailsDraft, view: &View<'_>) -
         return Effect::Handled;
     };
     if draft.title.trim().is_empty() {
-        draft.error = Some("A task needs a title.".into());
+        draft.error = Some("Title must not be empty.".into());
         browse.overlay = Some(Overlay::Details(draft));
         return Effect::Handled;
     }
@@ -783,10 +853,16 @@ fn begin_run_now(browse: &mut Browse, mut draft: DetailsDraft, view: &View<'_>) 
         browse.overlay = Some(Overlay::Details(draft));
         return Effect::Handled;
     };
-    let agent_name = view
-        .agents
-        .iter()
-        .find(|agent| agent.id == agent_id)
+    let agent = view.agents.iter().find(|agent| agent.id == agent_id);
+    if agent.is_some_and(|agent| agent.status == AgentStatus::Paused) {
+        let name = agent
+            .map(|agent| agent.name.clone())
+            .unwrap_or_else(|| "The agent".into());
+        draft.error = Some(format!("{name} is paused"));
+        browse.overlay = Some(Overlay::Details(draft));
+        return Effect::Handled;
+    }
+    let agent_name = agent
         .map(|agent| agent.name.clone())
         .unwrap_or_else(|| "The agent".into());
     let task_id = draft.task_id.clone();
@@ -850,19 +926,16 @@ fn run_now_key(
     }
 }
 
-fn draft_from(task: &Task, view: &View<'_>) -> DetailsDraft {
-    let assignees = assignee_choices(view.agents);
-    let projects = project_choices(view.projects, view.projects_known);
-    let parents = parent_choices(view.tasks, &task.id);
+fn draft_from(task: &Task, _view: &View<'_>) -> DetailsDraft {
     DetailsDraft {
         task_id: task.id.clone(),
         title: task.title.clone(),
         description: task.description.clone(),
         status: task.status,
         priority: task.priority,
-        assignee_index: choice_index(&assignees, task.assignee_agent_id.as_ref()),
-        project_index: choice_index(&projects, task.project_id.as_ref()),
-        parent_index: choice_index(&parents, task.parent_task_id.as_ref()),
+        assignee_id: task.assignee_agent_id.clone(),
+        project_id: task.project_id.clone(),
+        parent_id: task.parent_task_id.clone(),
         blocked_by: task.blocked_by.clone(),
         blocker_at: 0,
         focus: DetailsFocus::Title,
@@ -872,11 +945,60 @@ fn draft_from(task: &Task, view: &View<'_>) -> DetailsDraft {
     }
 }
 
-fn choice_index<T: PartialEq>(choices: &[(Option<T>, String)], current: Option<&T>) -> usize {
-    choices
+fn cycle_choice<T: Clone + PartialEq>(
+    choices: &[(Option<T>, String)],
+    current: Option<&T>,
+    forward: bool,
+) -> Option<T> {
+    if choices.is_empty() {
+        return None;
+    }
+    let pos = choices
         .iter()
         .position(|(id, _)| id.as_ref() == current)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    let next = if forward {
+        (pos + 1) % choices.len()
+    } else {
+        (pos + choices.len() - 1) % choices.len()
+    };
+    choices[next].0.clone()
+}
+
+pub fn assignee_label(id: Option<&AgentId>, agents: &[Agent]) -> String {
+    match id {
+        None => "Unassigned".into(),
+        Some(id) => agents
+            .iter()
+            .find(|agent| &agent.id == id)
+            .map(|agent| agent.name.clone())
+            .unwrap_or_else(|| "An agent".into()),
+    }
+}
+
+pub fn project_label(id: Option<&ProjectId>, projects: &[Project], known: bool) -> String {
+    if !known {
+        return "Projects could not be loaded.".into();
+    }
+    match id {
+        None => "No project".into(),
+        Some(id) => projects
+            .iter()
+            .find(|project| &project.id == id)
+            .map(|project| project.name.clone())
+            .unwrap_or_else(|| "A project".into()),
+    }
+}
+
+pub fn parent_label(id: Option<&TaskId>, tasks: &[Task]) -> String {
+    match id {
+        None => "No parent".into(),
+        Some(id) => tasks
+            .iter()
+            .find(|task| &task.id == id)
+            .map(|task| format!("#{} {}", task.number, task.title))
+            .unwrap_or_else(|| "A task".into()),
+    }
 }
 
 fn diff(draft: &DetailsDraft, view: &View<'_>, task: &Task) -> TasksUpdateParams {
@@ -896,9 +1018,8 @@ fn diff(draft: &DetailsDraft, view: &View<'_>, task: &Task) -> TasksUpdateParams
     if title != task.title {
         params.title = Some(title);
     }
-    let description = draft.description.trim().to_owned();
-    if description != task.description {
-        params.description = Some(description);
+    if draft.description != task.description {
+        params.description = Some(draft.description.clone());
     }
     if draft.status != task.status {
         params.status = Some(draft.status);
@@ -906,25 +1027,14 @@ fn diff(draft: &DetailsDraft, view: &View<'_>, task: &Task) -> TasksUpdateParams
     if draft.priority != task.priority {
         params.priority = Some(draft.priority);
     }
-    let assignee = assignee_choices(view.agents)
-        .get(draft.assignee_index)
-        .and_then(|(id, _)| id.clone());
-    if assignee != task.assignee_agent_id {
-        params.assignee_agent_id = Some(assignee);
+    if draft.assignee_id != task.assignee_agent_id {
+        params.assignee_agent_id = Some(draft.assignee_id.clone());
     }
-    if view.projects_known {
-        let project = project_choices(view.projects, true)
-            .get(draft.project_index)
-            .and_then(|(id, _)| id.clone());
-        if project != task.project_id {
-            params.project_id = Some(project);
-        }
+    if view.projects_known && draft.project_id != task.project_id {
+        params.project_id = Some(draft.project_id.clone());
     }
-    let parent = parent_choices(view.tasks, &task.id)
-        .get(draft.parent_index)
-        .and_then(|(id, _)| id.clone());
-    if parent != task.parent_task_id {
-        params.parent_task_id = Some(parent);
+    if draft.parent_id != task.parent_task_id {
+        params.parent_task_id = Some(draft.parent_id.clone());
     }
     if !same_ids(&draft.blocked_by, &task.blocked_by) {
         params.blocked_by = Some(draft.blocked_by.clone());
@@ -958,17 +1068,17 @@ fn adjust(draft: &mut DetailsDraft, view: &View<'_>, forward: bool) {
             draft.priority = cycle_array(&PRIORITIES, draft.priority, forward);
         }
         DetailsFocus::Assignee => {
-            let len = assignee_choices(view.agents).len().max(1);
-            draft.assignee_index = cycle_index(draft.assignee_index, len, forward);
+            let choices = assignee_choices(view.agents);
+            draft.assignee_id = cycle_choice(&choices, draft.assignee_id.as_ref(), forward);
         }
         DetailsFocus::Project if view.projects_known => {
-            let len = project_choices(view.projects, true).len().max(1);
-            draft.project_index = cycle_index(draft.project_index, len, forward);
+            let choices = project_choices(view.projects, true);
+            draft.project_id = cycle_choice(&choices, draft.project_id.as_ref(), forward);
         }
         DetailsFocus::Project => {}
         DetailsFocus::Parent => {
-            let len = parent_choices(view.tasks, &draft.task_id).len().max(1);
-            draft.parent_index = cycle_index(draft.parent_index, len, forward);
+            let choices = parent_choices(view.tasks, &draft.task_id);
+            draft.parent_id = cycle_choice(&choices, draft.parent_id.as_ref(), forward);
         }
         DetailsFocus::Blockers
         | DetailsFocus::Title
@@ -1113,7 +1223,12 @@ struct Listed<'a> {
 fn listed<'a>(browse: &Browse, view: &View<'a>) -> Listed<'a> {
     let refs: Vec<&Task> = view.tasks.iter().collect();
     let narrowed = apply_extra_filters(&refs, &browse.extra);
-    let waiting = waiting_task_ids(view.approvals, view.unseen_failed);
+    let unseen = if view.api_level >= SEEN_MARK_API_LEVEL {
+        view.unseen_failed
+    } else {
+        &[]
+    };
+    let waiting = waiting_task_ids(view.approvals, unseen);
     let runs_by = latest_runs_by_task(view.runs);
     let running = running_ids(&runs_by);
     let filtered: Vec<&Task> = narrowed
@@ -1430,6 +1545,46 @@ mod tests {
             press(&mut browse, KeyCode::Enter, &view),
             Some(Effect::Handled)
         ));
+    }
+
+    #[test]
+    fn a_failed_comment_does_not_send_again_until_another_key() {
+        let login = task("t1", 1, "Login redirect", 20);
+        let world = world(vec![login], vec![], vec![]);
+        let view = world.view(2);
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('w'), &view);
+        press(&mut browse, KeyCode::Char('h'), &view);
+        press(&mut browse, KeyCode::Char('i'), &view);
+        assert_eq!(calls_of(press(&mut browse, KeyCode::Enter, &view)).len(), 1);
+        comment_finished(&mut browse, Err("The server refused it.".into()));
+        assert_eq!(
+            browse.comment_error.as_deref(),
+            Some("The server refused it.")
+        );
+        assert!(matches!(
+            press(&mut browse, KeyCode::Enter, &view),
+            Some(Effect::Handled)
+        ));
+        press(&mut browse, KeyCode::Char('!'), &view);
+        assert_eq!(calls_of(press(&mut browse, KeyCode::Enter, &view)).len(), 1);
+    }
+
+    #[test]
+    fn a_parent_picker_skips_the_task_and_its_descendants() {
+        let parent = task("p", 1, "Parent", 1);
+        let mut child = task("c", 2, "Child", 1);
+        child.parent_task_id = Some(TaskId::from("p"));
+        let mut grandchild = task("g", 3, "Grandchild", 1);
+        grandchild.parent_task_id = Some(TaskId::from("c"));
+        let other = task("o", 4, "Other", 1);
+        let choices = parent_choices(&[parent, child, grandchild, other], &TaskId::from("p"));
+        let ids: Vec<_> = choices
+            .iter()
+            .filter_map(|(id, _)| id.as_ref().map(|id| id.to_string()))
+            .collect();
+        assert_eq!(ids, vec!["o".to_string()]);
     }
 
     #[test]

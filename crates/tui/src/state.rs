@@ -1,6 +1,7 @@
 //! Pure application state, agents' state rules (`web/src/lib/agentsState.ts`), navigation and
 //! live event reduction. Kept free of IO and drawing so it can be tested directly.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -29,6 +30,42 @@ use crate::actions::{
 
 pub const NEEDS_SHOWN: usize = 3;
 const MAX_RUN_LOG_ENTRIES: usize = 2_000;
+const SEEN_MARK_API_LEVEL: u32 = 2;
+
+/// A connector's name, for sentences. The credential stays on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectorLabel {
+    pub slug: String,
+    pub name: String,
+}
+
+/// Scroll offset for a log. A live run stays at the bottom until the owner scrolls up.
+pub(crate) fn log_offset(app: &AppState, line_count: usize, height: u16) -> u16 {
+    let max = u16::try_from(line_count.saturating_sub(usize::from(height))).unwrap_or(u16::MAX);
+    app.scroll_rows.set(max);
+    if app.tail_follow {
+        max
+    } else {
+        app.scroll.min(max)
+    }
+}
+
+/// Keep events already received, add the ones a load brought, and keep the newest 2,000.
+pub(crate) fn merge_run_log(
+    existing: &mut Vec<RunLogEntry>,
+    incoming: impl IntoIterator<Item = RunLogEntry>,
+) {
+    for entry in incoming {
+        if !existing.iter().any(|known| known.seq == entry.seq) {
+            existing.push(entry);
+        }
+    }
+    existing.sort_by_key(|entry| entry.seq);
+    if existing.len() > MAX_RUN_LOG_ENTRIES {
+        let drop_count = existing.len() - MAX_RUN_LOG_ENTRIES;
+        existing.drain(..drop_count);
+    }
+}
 const E7_PER_DOLLAR: i128 = 10_000_000;
 const DAY_MS: i64 = 86_400_000;
 
@@ -213,6 +250,8 @@ pub struct CompanyData {
     pub task_costs: Option<Vec<TaskCostRow>>,
     pub harness_waiting: Vec<HarnessWaiting>,
     pub run_logs: HashMap<RunId, Vec<RunLogEntry>>,
+    /// Names from `connectors.list`. A failed call leaves this empty and is not an error.
+    pub connectors: Vec<ConnectorLabel>,
     /// False until `projects.list` succeeds. An empty list with this true is "No project".
     pub projects_known: bool,
     /// One unfiltered `approvals.list`. Kept apart from Home's pending-only list.
@@ -242,6 +281,7 @@ impl Default for CompanyData {
             task_costs: None,
             harness_waiting: Vec::new(),
             run_logs: HashMap::new(),
+            connectors: Vec::new(),
             projects_known: false,
             decided: None,
             decided_failed: false,
@@ -271,6 +311,10 @@ pub struct AppState {
     pub help_open: bool,
     pub show_all_needs: bool,
     pub scroll: u16,
+    /// Follow the bottom of a live run log until the owner scrolls up.
+    pub tail_follow: bool,
+    /// The last painted maximum scroll, so an upward key starts from what is on screen.
+    pub scroll_rows: Cell<u16>,
     pub running_line_tick: u64,
     pub reduce_motion: bool,
     /// Local zone for "Finished today" and pause clocks. UTC until `run` reads the system zone.
@@ -373,6 +417,8 @@ impl Default for AppState {
             help_open: false,
             show_all_needs: false,
             scroll: 0,
+            tail_follow: false,
+            scroll_rows: Cell::new(0),
             running_line_tick: 0,
             reduce_motion: false,
             local_zone: TimeZone::UTC,
@@ -1406,6 +1452,7 @@ fn run_view<'a>(
         api_level,
         connected,
         runs: &data.runs,
+        unseen_failed: &data.unseen_failed,
         tasks: &data.tasks,
         agents: &data.agents,
         approvals: &data.approvals,
@@ -1446,9 +1493,7 @@ impl AppState {
                     _ => None,
                 };
                 self.dialog = None;
-                self.company_data
-                    .approvals
-                    .retain(|existing| existing.id != approval.id);
+                self.note_decided(approval);
                 self.status_notice = notice;
                 self.clamp_selected_need();
                 ActionPostEffect::None
@@ -1604,7 +1649,17 @@ impl AppState {
                     self.follow.approvals_inflight = false;
                     match result {
                         Ok(list) => {
-                            self.company_data.decided = Some(list);
+                            let mut merged = list;
+                            if let Some(local) = self.company_data.decided.take() {
+                                for approval in local {
+                                    if approval.status != ApprovalStatus::Pending
+                                        && !merged.iter().any(|item| item.id == approval.id)
+                                    {
+                                        merged.insert(0, approval);
+                                    }
+                                }
+                            }
+                            self.company_data.decided = Some(merged);
                             self.company_data.decided_failed = false;
                         }
                         Err(()) => {
@@ -1938,6 +1993,38 @@ impl AppState {
             }
         }
 
+        if self.viewing_log() {
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.nudge_scroll(1);
+                    return KeyAction::None;
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.nudge_scroll(-1);
+                    return KeyAction::None;
+                }
+                KeyCode::PageDown => {
+                    self.nudge_scroll(8);
+                    return KeyAction::None;
+                }
+                KeyCode::PageUp => {
+                    self.nudge_scroll(-8);
+                    return KeyAction::None;
+                }
+                KeyCode::Home => {
+                    self.tail_follow = false;
+                    self.scroll = 0;
+                    return KeyAction::None;
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.scroll = self.scroll_rows.get();
+                    self.tail_follow = true;
+                    return KeyAction::None;
+                }
+                _ => {}
+            }
+        }
+
         match key.code {
             KeyCode::Char('q') => KeyAction::Quit,
             KeyCode::Char('?') => {
@@ -2161,6 +2248,8 @@ impl AppState {
         };
         if self.browse.open_id != open_before {
             self.scroll = 0;
+            self.scroll_rows.set(0);
+            self.tail_follow = self.task_has_running_run();
         }
         Some(match effect {
             browse::Effect::Handled => KeyAction::None,
@@ -2241,6 +2330,8 @@ impl AppState {
                 self.follow.open_run = Some(run.id.to_string());
                 self.follow.raw = false;
                 self.scroll = 0;
+                self.scroll_rows.set(0);
+                self.tail_follow = run.status == RunStatus::Running;
                 self.status_notice = None;
                 let Some(company_id) = self.active_company_id.clone() else {
                     return KeyAction::None;
@@ -2255,15 +2346,100 @@ impl AppState {
         }
     }
 
+    fn note_decided(&mut self, approval: Approval) {
+        let id = approval.id.clone();
+        self.company_data
+            .approvals
+            .retain(|existing| existing.id != id);
+        let decided = self.company_data.decided.get_or_insert_with(Vec::new);
+        if let Some(existing) = decided.iter_mut().find(|item| item.id == id) {
+            *existing = approval;
+        } else {
+            decided.insert(0, approval);
+        }
+        if self.follow.open_approval.as_deref() == Some(id.as_str()) {
+            self.follow.open_approval = None;
+        }
+    }
+
+    fn note_unseen(&mut self, run: &Run) {
+        if self.api_level >= SEEN_MARK_API_LEVEL {
+            update_unseen_failed(&mut self.company_data.unseen_failed, run);
+        } else {
+            self.company_data
+                .unseen_failed
+                .retain(|existing| existing.id != run.id);
+        }
+    }
+
+    fn viewing_log(&self) -> bool {
+        match self.screen {
+            Screen::Tasks => {
+                self.browse.open_id.is_some()
+                    && self.browse.overlay.is_none()
+                    && !self.browse.comment_armed
+            }
+            Screen::Runs => self.follow.open_run.is_some() && self.follow.cancel.is_none(),
+            Screen::Approvals => self.follow.open_approval.is_some(),
+            _ => false,
+        }
+    }
+
+    fn nudge_scroll(&mut self, delta: i32) {
+        let max = self.scroll_rows.get();
+        let current = if self.tail_follow {
+            max
+        } else {
+            self.scroll.min(max)
+        };
+        if delta < 0 {
+            self.tail_follow = false;
+            let step = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
+            self.scroll = current.saturating_sub(step);
+        } else {
+            let step = u16::try_from(delta).unwrap_or(u16::MAX);
+            let next = current.saturating_add(step).min(max);
+            if next >= max {
+                self.tail_follow = true;
+            }
+            self.scroll = next;
+        }
+    }
+
+    fn task_has_running_run(&self) -> bool {
+        let Some(id) = self.browse.open_id.as_deref() else {
+            return false;
+        };
+        self.company_data.runs.iter().any(|run| {
+            run.task_id.as_ref().is_some_and(|task| task.as_str() == id)
+                && run.status == RunStatus::Running
+        })
+    }
+
+    fn open_run_is_running(&self) -> bool {
+        let Some(id) = self.follow.open_run.as_deref() else {
+            return false;
+        };
+        self.company_data
+            .runs
+            .iter()
+            .chain(self.company_data.unseen_failed.iter())
+            .any(|run| run.id.as_str() == id && run.status == RunStatus::Running)
+    }
+
     fn go_screen(&mut self, screen: Screen) -> KeyAction {
         if self.screen == Screen::Runs && screen == Screen::Runs {
             follow::close_run(&mut self.follow, &mut self.browse);
             self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
             return KeyAction::None;
         }
         if self.screen == Screen::Approvals && screen == Screen::Approvals {
             self.follow.open_approval = None;
             self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
             return self.start_decided_load();
         }
         if screen != Screen::Tasks {
@@ -2280,6 +2456,8 @@ impl AppState {
         }
         self.screen = screen;
         self.scroll = 0;
+        self.tail_follow = false;
+        self.scroll_rows.set(0);
         if screen == Screen::Approvals {
             self.start_decided_load()
         } else {
@@ -2311,6 +2489,8 @@ impl AppState {
         };
         if self.follow.open_run != open_before {
             self.scroll = 0;
+            self.scroll_rows.set(0);
+            self.tail_follow = self.open_run_is_running();
         }
         Some(self.map_follow(effect))
     }
@@ -2325,6 +2505,8 @@ impl AppState {
         };
         if self.follow.open_approval != open_before {
             self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
         }
         Some(self.map_follow(effect))
     }
@@ -2413,7 +2595,7 @@ impl AppState {
             }
             Event::RunUpdated { run } => {
                 replace_run(&mut self.company_data.runs, run);
-                update_unseen_failed(&mut self.company_data.unseen_failed, run);
+                self.note_unseen(run);
                 EventSideEffect::None
             }
             Event::RunFinished { run } => {
@@ -2425,7 +2607,7 @@ impl AppState {
                     merged.seen_at = prev.seen_at;
                 }
                 upsert_run(&mut self.company_data.runs, merged.clone());
-                update_unseen_failed(&mut self.company_data.unseen_failed, &merged);
+                self.note_unseen(&merged);
                 EventSideEffect::RefreshCompanySummary
             }
             Event::RunEvent { run_id, entry } => {
@@ -2434,14 +2616,7 @@ impl AppState {
                     .run_logs
                     .entry(run_id.clone())
                     .or_default();
-                if !log.iter().any(|existing| existing.seq == entry.seq) {
-                    log.push(entry.clone());
-                    log.sort_by_key(|e| e.seq);
-                    if log.len() > MAX_RUN_LOG_ENTRIES {
-                        let drop_count = log.len() - MAX_RUN_LOG_ENTRIES;
-                        log.drain(..drop_count);
-                    }
-                }
+                merge_run_log(log, [entry.clone()]);
                 EventSideEffect::None
             }
             Event::ApprovalRequested { approval } | Event::ApprovalDecided { approval } => {
@@ -2458,9 +2633,7 @@ impl AppState {
                         true,
                     );
                 } else {
-                    self.company_data
-                        .approvals
-                        .retain(|existing| existing.id != approval.id);
+                    self.note_decided(approval.clone());
                 }
                 EventSideEffect::None
             }
@@ -3041,6 +3214,7 @@ mod tests {
     fn live_events_update_company_state_in_place() {
         let mut app = AppState {
             active_company_id: Some(CompanyId::from("c1")),
+            api_level: 2,
             company_data: CompanyData {
                 loaded: true,
                 agents: vec![make_agent("a1", "Ada", vec![])],
@@ -3068,6 +3242,114 @@ mod tests {
         app.apply_event(&failed);
         assert_eq!(app.agents_state().unwrap().state, AgentsState::Needs);
         assert_eq!(app.company_data.unseen_failed.len(), 1);
+    }
+
+    #[test]
+    fn an_older_server_does_not_keep_a_failed_run_as_unseen() {
+        let mut app = AppState {
+            active_company_id: Some(CompanyId::from("c1")),
+            api_level: 0,
+            company_data: CompanyData {
+                loaded: true,
+                ..CompanyData::default()
+            },
+            ..AppState::default()
+        };
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 1,
+            event: Event::RunFinished {
+                run: make_run("r1", "a1", RunStatus::Failed),
+            },
+        });
+        assert!(app.company_data.unseen_failed.is_empty());
+    }
+
+    #[test]
+    fn deciding_the_open_approval_leaves_that_page_and_keeps_the_decision() {
+        let approval = make_approval("ap1", "a1", "Deploy");
+        let mut app = AppState {
+            screen: Screen::Approvals,
+            company_data: CompanyData {
+                loaded: true,
+                approvals: vec![approval.clone()],
+                ..CompanyData::default()
+            },
+            ..AppState::default()
+        };
+        app.follow.open_approval = Some("ap1".into());
+        let mut decided = approval;
+        decided.status = ApprovalStatus::Approved;
+        decided.decided_by = Some("user".into());
+        app.apply_action_result(ActionResult::DecideApproval(Ok(decided)));
+        assert!(app.follow.open_approval.is_none());
+        assert!(app.company_data.approvals.is_empty());
+        let stored = app.company_data.decided.as_ref().expect("decision kept");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].status, ApprovalStatus::Approved);
+    }
+
+    #[test]
+    fn a_log_scroll_stays_on_the_page_and_a_live_run_follows_the_end() {
+        let mut app = AppState {
+            scroll: 50,
+            ..AppState::default()
+        };
+        assert_eq!(log_offset(&app, 10, 4), 6);
+        app.tail_follow = true;
+        app.scroll = 0;
+        assert_eq!(log_offset(&app, 10, 4), 6);
+    }
+
+    #[test]
+    fn a_loaded_log_keeps_events_already_received_and_drops_the_oldest() {
+        let live = RunLogEntry {
+            seq: 3,
+            at: 0,
+            event: RunEvent::Text {
+                text: "live".into(),
+            },
+        };
+        let mut existing = vec![
+            RunLogEntry {
+                seq: 1,
+                at: 0,
+                event: RunEvent::Text { text: "old".into() },
+            },
+            live.clone(),
+        ];
+        merge_run_log(
+            &mut existing,
+            [RunLogEntry {
+                seq: 2,
+                at: 0,
+                event: RunEvent::Text {
+                    text: "loaded".into(),
+                },
+            }],
+        );
+        assert_eq!(
+            existing.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let many: Vec<_> = (0..2_000)
+            .map(|seq| RunLogEntry {
+                seq,
+                at: 0,
+                event: RunEvent::Text { text: "x".into() },
+            })
+            .chain([RunLogEntry {
+                seq: 5_000,
+                at: 0,
+                event: RunEvent::Text {
+                    text: "live".into(),
+                },
+            }])
+            .collect();
+        merge_run_log(&mut existing, many);
+        assert_eq!(existing.len(), 2_000);
+        assert_eq!(existing.first().map(|entry| entry.seq), Some(1));
+        assert_eq!(existing.last().map(|entry| entry.seq), Some(5_000));
     }
 
     #[test]
