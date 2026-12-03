@@ -13,6 +13,8 @@ pub mod stored;
 
 pub(crate) mod pairing;
 pub(crate) mod remote;
+pub(crate) mod remotes;
+pub(crate) mod remotes_store;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;

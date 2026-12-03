@@ -49,6 +49,10 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "connect.pair_start",
   "connect.pair_cancel",
   "connect.remove_device",
+  // A code is used once, and a rename or a removal is not sent again by itself.
+  "remotes.add_by_code",
+  "remotes.rename",
+  "remotes.remove",
   // Connect and Disconnect change what zerohead adds to a tool; Install runs the vendor's installer.
   "harness.connect",
   "harness.disconnect",
@@ -91,6 +95,7 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "connectors.calls",
   "push.public_key",
   "connect.status",
+  "remotes.list",
   "harness.list",
   "harness.waiting",
   // Runs the program's --version and its sign-in status; changes nothing.

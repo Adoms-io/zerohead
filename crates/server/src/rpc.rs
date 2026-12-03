@@ -219,6 +219,12 @@ pub(crate) fn dispatch(
         "connect.status" => call(raw, |_: Empty| crate::connect::status(state)),
         "connect.refuse" => call(raw, |p| crate::connect::refuse(state, p)),
         "connect.allow" => call(raw, |p| crate::connect::allow(state, p)),
+        "remotes.list" => call(raw, |_: Empty| crate::connect::remotes::list(state)),
+        // The three mutators arrive in the next commit. They must not parse the body: a pairing
+        // code in it must not be quoted by an error.
+        "remotes.add_by_code" | "remotes.rename" | "remotes.remove" => {
+            Err(RpcError::invalid("Changing remembered computers is not available yet.").into())
+        }
         "harness.list" => call(raw, |_: Empty| harnesses_list(state)),
         "harness.disconnect" => call(raw, |p| harness_disconnect(state, p)),
         "harness.install" => call(raw, |p| harness_install(state, p)),

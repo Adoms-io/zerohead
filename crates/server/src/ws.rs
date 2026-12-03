@@ -295,7 +295,9 @@ pub(crate) async fn serve<T: Transport>(
                     session.seq += 1;
                     let frame = InstallEventFrame {
                         seq: session.seq,
-                        event: InstallEvent::ConnectChanged { status },
+                        event: InstallEvent::ConnectChanged {
+                            status: Box::new(status),
+                        },
                     };
                     if send(transport, &frame).await.is_err() {
                         return Ended::Gone;
@@ -488,15 +490,23 @@ async fn handle(
         if method != "auth.login" {
             return Err(RpcError::unauthenticated("log in first with auth.login").into());
         }
-        let AuthLoginParams { token } = params(raw)?;
+        let AuthLoginParams { token, remote_id } = params(raw)?;
         let device = blocking(move || Ok(state.store.device_for_token(&token)?)).await?;
         let Some(device) = device else {
             return Err(RpcError::unauthenticated("unknown or revoked device token").into());
         };
+        // Opening another computer is the next milestone. The token is checked first, and the
+        // connection stays logged out so a following login without `remote_id` still works.
+        if remote_id.is_some() {
+            return Err(
+                RpcError::invalid("Switching to another computer is not available yet.").into(),
+            );
+        }
         session.device = Some(device.id.clone());
         return rpc::result(AuthLoginResult {
             device,
             server: Some(crate::server_info()),
+            remote: None,
         });
     };
 
