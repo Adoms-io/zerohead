@@ -9,13 +9,14 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
+use tokio::sync::broadcast;
 use zerohead_core::rpc::{
     Empty, RemoteResult, RemotesListResult, RemotesRemoveParams, RemotesRenameParams,
 };
-use zerohead_core::{RemoteComputer, RemoteId, RpcError, now_ms};
+use zerohead_core::{RemoteBinding, RemoteComputer, RemoteId, RpcError, now_ms};
 use zerohead_link::{
-    ConnectConfig, DeviceLink, LinkError, delete_paired_device_self, generate_device_keys,
-    redeem_pairing_code,
+    ConnectConfig, DeviceChannel, DeviceError, DeviceKeys, DeviceLink, LinkError,
+    delete_paired_device_self, generate_device_keys, redeem_pairing_code,
 };
 use zeroize::Zeroizing;
 
@@ -32,7 +33,7 @@ const RATE_LIMITED: &str = "Too many tries. Wait a minute and try again.";
 const ALREADY: &str = "That computer is already in this list. Remove it first.";
 const ON_THE_COMPUTER: &str = "Manage remembered computers on the computer itself.";
 const NAME_LIMIT: &str = "The name must be between 1 and 100 characters.";
-const NOT_IN_LIST: &str = "That computer is not in this list.";
+pub(crate) const NOT_IN_LIST: &str = "That computer is not in this list.";
 const UNREACHABLE: &str =
     "Could not reach the Connect service. Check the connection and try again.";
 
@@ -240,6 +241,8 @@ async fn remove(state: &AppState, raw: Value) -> Outcome<Empty> {
     let Some(stored) = stored else {
         return Err(RpcError::not_found(NOT_IN_LIST).into());
     };
+    // Proxied sockets close before the service call, so a slow delete cannot leave one open.
+    state.connect.publish_removed(params.remote_id.clone());
     match service(state) {
         Ok(cfg) => forget_at_service(&cfg, &stored).await,
         Err(Failure(error)) => {
@@ -291,6 +294,120 @@ async fn forget_at_service(cfg: &ConnectConfig, remote: &StoredRemote) {
             tracing::warn!("could not remove the paired device at the Connect service");
         }
     }
+}
+
+/// What opening a channel to a remembered computer did.
+pub(crate) enum Opened {
+    /// No row with this id.
+    Missing,
+    /// The file could not be read.
+    Unreadable,
+    /// The row was removed while the dial was in progress. Any channel is already closed.
+    Removed,
+    Failed(DeviceError),
+    Ready {
+        channel: DeviceChannel,
+        binding: RemoteBinding,
+        removed: broadcast::Receiver<RemoteId>,
+    },
+}
+
+/// Dials `remote_id` without holding the remotes gate across the network.
+///
+/// The removal receiver is subscribed first, so a remove during the dial is not missed.
+/// `last_connected_at` is updated only when the row is still there after the dial.
+pub(crate) async fn open_channel(state: &AppState, remote_id: &RemoteId) -> Opened {
+    let mut removed = state.connect.subscribe_removed();
+    let home = state.connect.home.clone();
+    let id = remote_id.clone();
+    let stored = match tokio::task::spawn_blocking(move || find_stored(&home, &id)).await {
+        Ok(Ok(Some(stored))) => stored,
+        Ok(Ok(None)) => return Opened::Missing,
+        _ => return Opened::Unreadable,
+    };
+    if removal_seen(&mut removed, remote_id) {
+        return Opened::Removed;
+    }
+    let cfg = match service(state) {
+        Ok(cfg) => cfg,
+        Err(_) => return Opened::Failed(DeviceError::Link(LinkError::Request)),
+    };
+    let keys = match DeviceKeys::from_raw(stored.private_key.clone(), stored.public_key.clone()) {
+        Ok(keys) => keys,
+        Err(_) => return Opened::Failed(DeviceError::Link(LinkError::Protocol)),
+    };
+    let link = device_link(&stored);
+    let binding = RemoteBinding {
+        id: stored.id.clone(),
+        name: stored.name.clone(),
+        connect_device_id: stored.device_id.clone(),
+    };
+    drop(stored);
+    let channel = match DeviceChannel::connect(&cfg, &link, &keys).await {
+        Ok(channel) => channel,
+        Err(error) => return Opened::Failed(error),
+    };
+    if removal_seen(&mut removed, remote_id) {
+        channel.close().await;
+        return Opened::Removed;
+    }
+    touch_connected(state, remote_id).await;
+    if removal_seen(&mut removed, remote_id) {
+        channel.close().await;
+        return Opened::Removed;
+    }
+    Opened::Ready {
+        channel,
+        binding,
+        removed,
+    }
+}
+
+fn find_stored(home: &std::path::Path, id: &RemoteId) -> Outcome<Option<StoredRemote>> {
+    let remotes = load_home(home)?;
+    Ok(remotes.into_iter().find(|remote| remote.id == *id))
+}
+
+fn removal_seen(removed: &mut broadcast::Receiver<RemoteId>, id: &RemoteId) -> bool {
+    loop {
+        match removed.try_recv() {
+            Ok(found) if &found == id => return true,
+            Ok(_) => continue,
+            Err(broadcast::error::TryRecvError::Empty) => return false,
+            Err(broadcast::error::TryRecvError::Lagged(_))
+            | Err(broadcast::error::TryRecvError::Closed) => return true,
+        }
+    }
+}
+
+/// Sets `last_connected_at` when the row is still there. A failed save still allows the proxy.
+async fn touch_connected(state: &AppState, id: &RemoteId) {
+    let _gate = state.connect.remotes_gate.lock().await;
+    let home = state.connect.home.clone();
+    let id = id.clone();
+    let updated = tokio::task::spawn_blocking(move || mark_connected(&home, &id)).await;
+    match updated {
+        Ok(Ok(Some(all))) => state.connect.publish_remotes(all),
+        Ok(Ok(None)) => {}
+        Ok(Err(error)) => {
+            tracing::error!(%error, "could not record the last connection");
+        }
+        Err(error) => tracing::error!(%error, "could not record the last connection"),
+    }
+}
+
+fn mark_connected(
+    home: &std::path::Path,
+    id: &RemoteId,
+) -> Result<Option<Vec<RemoteComputer>>, String> {
+    let mut remotes = remotes_store::load(home)?;
+    let Some(remote) = remotes.iter_mut().find(|remote| remote.id == *id) else {
+        return Ok(None);
+    };
+    remote.last_connected_at = Some(now_ms());
+    let all = remotes.iter().map(StoredRemote::projected).collect();
+    remotes_store::save(home, &remotes).map_err(|error| error.to_string())?;
+    Ok(Some(all))
 }
 
 fn device_link(remote: &StoredRemote) -> DeviceLink {

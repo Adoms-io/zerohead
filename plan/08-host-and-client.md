@@ -91,7 +91,7 @@ Each `computer_id` runs its own `ComputerRelay` Durable Object, so being a host 
 | Concurrent device sockets per target computer | `16` (`RELAY_MAX_DEVICES_PER_COMPUTER`; also `MAX_CONCURRENT_CONNECTIONS` in `crates/link/src/relay.rs`) | Local server opens a relay socket **only while a local client has an active `/ws` session bound to that remote** — never idle background connections to unviewed remotes | Relay closes with `4008 too_many_connections` → `ProblemKind: "limit"` (`15s`–`120s` backoff) |
 | Device → relay message rate | `120` msgs / `10s` (`RELAY_DEVICE_RATE_LIMIT_MAX`) | Rust device client paces outbound frames to **at most 59 frames / 10 s** (Message 0 included, matching `FramePacer` in `web/src/hosted/relaySocket.ts`), and local `ZeroheadClient` caps in-flight requests at **16 channel messages** (matching `DEFAULT_MAX_IN_FLIGHT` in `web/src/api/ws.ts`, well under the remote computer's 32-message queue cap) | Relay closes with `4009 rate_limited` → `ProblemKind: "limit"` |
 | Computer → relay message rate | `600` msgs / `10s` | Already paced by remote `crates/link` (`500` data + `90` close / `16s`) and 50 ms batching (`crates/server/src/connect/remote.rs`) | Remote closes with `4009`, devices receive `4002 computer_offline` |
-| Max E2EE payload / zerohead message | `1,048,576` B frame (`1,048,551` B piece payload), `2 MiB` request, `64 MiB` response | Same piece splitting/joining as `crates/server/src/connect/remote.rs` and `web/src/hosted/framing.ts` | Closes with `1009 message_too_big` → `ProblemKind: "protocol"` |
+| Max E2EE payload / zerohead message | `1,048,576` B frame (`1,048,551` B piece payload), `2 MiB` joined either way | Same piece splitting/joining as `crates/server/src/connect/remote.rs` and `web/src/hosted/framing.ts` | Closes with `1009 message_too_big` → `ProblemKind: "protocol"` |
 | `conn_id` exhaustion | `1..0xffffffff` | Same as any device | Relay closes with `4010 conn_id_exhausted` → `ProblemKind: "limit"` |
 
 **Unknown to verify later:** Device-side 59-frame/10 s pacing against the deployed Cloudflare Workers edge under simultaneous multi-tab proxying has not been measured live (`plan/05` §9 notes the same for computer-side pacing). A local `pnpm --dir connect interop` stage with synthetic transit bunching proves the margin against real workerd before any live test.
@@ -122,7 +122,7 @@ Each `computer_id` runs its own `ComputerRelay` Durable Object, so being a host 
 2. **Client → Remote:** Each UTF-8 text frame on `/ws` (max `2 MiB`) is inspected for its top-level JSON `method` and `id` only:
    - If `method` is on the non-proxied blocklist (§4.4), the local server answers locally with a JSON-RPC error and forwards nothing.
    - Otherwise, the raw UTF-8 JSON bytes are split into channel pieces (`0x01` MORE / `0x00` LAST, max `1,048,551` B, matching `crates/server/src/connect/remote.rs`), paced at ≤59 frames/10 s, encrypted with HPKE `sender_ctx.seal` (§7.4), and sent over the relay socket.
-3. **Remote → Client:** Incoming binary relay frames are verified for strict monotonic `seq`, decrypted with exported `c2d_key`/`c2d_base_nonce` (§7.5), and reassembled from channel pieces up to `64 MiB`.
+3. **Remote → Client:** Incoming binary relay frames are verified for strict monotonic `seq`, decrypted with exported `c2d_key`/`c2d_base_nonce` (§7.5), and reassembled from channel pieces up to `2 MiB` (the same limit as a `/ws` message and as `connect/remote.rs`).
    - **Batch unpacking:** The remote computer may send a JSON array batch (`[env1, env2, ...]`, `crates/server/src/connect/remote.rs`). The local proxy unpacks any array batch and sends **each envelope as its own `/ws` text frame in order**. This preserves `/ws`'s "one envelope per message" invariant (`plan/05` §3 & §9) so a future TUI never needs batch-parsing code, while `ZeroheadClient` handles single envelopes natively.
 4. **Teardown:** Closing the local `/ws` closes the relay channel with `1000`. Revoking the local `DeviceId` (`state.revoked`), removing `remote_id` (`remotes.remove`), or server shutdown closes the proxied `/ws` and relay channel immediately.
 
@@ -166,7 +166,7 @@ Every other method (`companies.*`, `projects.*`, `agents.*`, `tasks.*`, `runs.*`
 
 ### Server isolation (`crates/server`)
 
-- **No local storage or engine handle in the proxy:** `connect::proxy` takes only the local WebSocket transport, the outbound `zerohead_link::DeviceChannel`, a revocation receiver (`state.revoked`), and a cancellation token. It has **no reference** to `Engine`, `Store` (company DBs), `MemoryRepo`, `ConnectorRuntime`, or `PushTransport`.
+- **No local storage or engine handle in the proxy:** `connect::proxy` takes only the local WebSocket, the outbound `zerohead_link::DeviceChannel`, the revocation receiver, the remote-removal receiver, and a cancellation token. It has **no reference** to `Engine`, `Store` (company DBs), `MemoryRepo`, `ConnectorRuntime`, or `PushTransport`. The dial and the `last_connected_at` write live in `remotes.rs`.
 - **Zero local persistence of remote data:** Remote responses and events pass straight through memory to the requesting `/ws` socket. Nothing is written to `instance.sqlite`, any `companies/<id>/company.sqlite`, `runs/*.ndjson`, or `memory/`.
 - **Spending safety (`AGENTS.md`, `plan/05` §7):**
   - Nothing arriving from a remote computer can publish to `state.engine`, create a local `Wakeup`, modify local `budgets` / `costs` / `usage_windows`, raise a local `spend_fault`, or trigger a local Web Push (`crates/server/src/push.rs` listens only to `state.engine.subscribe()`).
@@ -205,10 +205,19 @@ All `remotes.*` methods run only on a **local, unbound** `/ws` connection (`!ses
 
 - The other computer's id arrives only in the redeem response, so a duplicate `computer_id` is noticed after redeem and before the file is saved. The new paired device is deleted best-effort and the answer is `conflict` ("That computer is already in this list. Remove it first."). The local list is unchanged. A successful redeem does consume the code; Connect does not offer a way to learn the computer first.
 - The name stored for the list is the trimmed `name` argument when it is 1–100 characters, otherwise the service's computer name, otherwise "Another computer". The device name sent to `POST /v1/pairing/redeem` is this computer's `local_name`.
-- `remotes.remove` deletes the paired device best-effort and always removes the local row. Closing a proxied `/ws` for that remote waits until the proxy exists (M5). A failed save after a successful delete leaves the row, so a retry can delete again (`401` is success).
+- `remotes.remove` deletes the paired device best-effort and always removes the local row. It publishes the removal before the service call, and M5 closes a proxied `/ws` for that remote with `4004 device_removed`. A failed save after a successful delete leaves the row, so a retry can delete again (`401` is success).
 - `remotes.changed` is a second broadcast of the whole list, not a change to the `connect.changed` channel. A lagged receiver keeps the socket; the next event is a full snapshot. It is sent only when the connection is signed in and is not itself remote.
 - `remotes.add_by_code` reads `connect-remotes.json` after it takes the gate and before it redeems the code. A file that cannot be read is `internal` and the code is not burned.
 - The temporary file's name is unique per write. A failed write removes it. Two processes saving the same data folder cannot unlink each other's temporary file.
+
+**Decisions while building M5:**
+
+- The `server` field of the `auth.login` answer is this computer. The other computer's version is what `connect.status` returns on the proxied socket.
+- `last_connected_at` is written after a successful dial, and only when the row is still in the file. The remotes gate is not held across the dial. A failed save is logged and the proxy still starts.
+- A local device revocation closes the proxy with `4401 device_refused`. A lagged or closed revocation broadcast does the same. Removing the row closes it with `4004 device_removed`, including when that broadcast lags or closes.
+- The proxy sends each piece once. A send error or a dropped channel closes the local socket and does not replay the request.
+- Before the device socket opens: `401`, `403 device_not_registered`, and `device_not_found` close with `4901 device_not_found`; `404 computer_not_found` closes with `4902 computer_not_found`; a `5xx`, a request failure, or a rejection closes with `4904 service_error`. A relay `1006` is sent as `4903 network`. Every other relay close code and reason is passed through.
+- Joined messages stop at 2 MiB, not 64 MiB.
 
 ### 6.2 `API_LEVEL` 7 and older computers
 

@@ -618,12 +618,8 @@ async fn login_with_a_remote_id_checks_the_token_and_stays_logged_out() {
         .call("auth.login", json!({"token": token, "remote_id": unknown}))
         .await
         .unwrap_err();
-    assert_eq!(early.code, ErrorCode::Invalid);
-    assert!(
-        early.message.contains("not available yet"),
-        "{}",
-        early.message
-    );
+    assert_eq!(early.code, ErrorCode::NotFound);
+    assert_eq!(early.message, "That computer is not in this list.");
     assert_eq!(
         socket.fails("companies.list", json!({})).await,
         "unauthenticated"

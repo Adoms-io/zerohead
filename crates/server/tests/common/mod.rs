@@ -136,6 +136,12 @@ impl TestServer {
     }
 }
 
+/// One thing read from a `/ws` socket.
+pub enum IncomingFrame {
+    Json(Value),
+    Close { code: u16, reason: String },
+}
+
 /// A client of the protocol in design section 3.
 pub struct Client {
     socket: WebSocketStream<MaybeTlsStream<TcpStream>>,
@@ -191,6 +197,38 @@ impl Client {
 
     pub async fn send_text(&mut self, text: &str) {
         self.socket.send(Message::text(text)).await.unwrap();
+    }
+
+    /// The next JSON text, or the close frame. Ping and pong are skipped.
+    pub async fn incoming(&mut self) -> IncomingFrame {
+        loop {
+            let message = tokio::time::timeout(PATIENCE, self.socket.next())
+                .await
+                .expect("the server went quiet");
+            match message {
+                Some(Ok(Message::Text(text))) => {
+                    return IncomingFrame::Json(
+                        serde_json::from_str(text.as_str())
+                            .unwrap_or_else(|error| panic!("not JSON: {error}: {text}")),
+                    );
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    let (code, reason) = frame
+                        .map(|frame| (u16::from(frame.code), frame.reason.to_string()))
+                        .unwrap_or((1005, String::new()));
+                    return IncomingFrame::Close { code, reason };
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                Some(Ok(other)) => panic!("unexpected frame: {other:?}"),
+                Some(Err(error)) => panic!("socket error: {error}"),
+                None => {
+                    return IncomingFrame::Close {
+                        code: 1006,
+                        reason: "gone".into(),
+                    };
+                }
+            }
+        }
     }
 
     /// The next JSON frame, or `None` once the server has closed the connection.
