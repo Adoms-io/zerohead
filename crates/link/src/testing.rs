@@ -4,9 +4,8 @@
 //! build.
 //!
 //! The stand-in issues real ES256 access passes from its own key and publishes that key in its
-//! JWKS, so the link verifies them with the same code as against the real service. It does not
-//! check anything a real service checks beyond the bearer credentials: it is a test double for
-//! the computer's side.
+//! JWKS, so the link verifies them with the same code as against the real service. It supports
+//! both computer-side tests and real device-side relay sessions bridged in-process.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -17,7 +16,7 @@ use std::time::Duration;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use axum::extract::ws::{CloseFrame as WsCloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -35,9 +34,12 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use url::Url;
 
-use crate::framing::{CloseFrame, Frame, FrameType};
+use crate::framing::{CloseFrame, Frame, FrameType, MAX_RELAY_PAYLOAD};
 
 type HpkeSender = hpke::aead::AeadCtxS<AesGcm256, HkdfSha256, DhP256HkdfSha256>;
+
+const DEFAULT_MAX_PAIRED_DEVICES: usize = 8;
+const MAX_DEVICE_SOCKETS_PER_COMPUTER: usize = 16;
 
 /// The envelopes in one joined zerohead message from the computer: a JSON object is one
 /// envelope, a JSON array is a batch of them, in order. `None` when it is neither.
@@ -188,6 +190,18 @@ pub struct FakeDevice {
     pub key: Arc<TestDevice>,
 }
 
+/// One device paired to a computer via `POST /v1/pairing/redeem`.
+#[derive(Clone)]
+struct FakePairedDevice {
+    id: String,
+    name: String,
+    computer_id: String,
+    user_id: String,
+    public_key: Vec<u8>,
+    public_key_hash: String,
+    credential: String,
+}
+
 /// What reaches a device from the computer.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FakeEvent {
@@ -280,13 +294,22 @@ impl FakeChannel {
     }
 }
 
-struct Computer {
-    id: String,
-    credential: String,
-    public_key: Vec<u8>,
+struct LiveChannel {
+    device_id: String,
+    tx: mpsc::UnboundedSender<FakeEvent>,
 }
 
-/// The one pairing code the stand-in keeps (a computer has one live code).
+struct ComputerState {
+    id: String,
+    name: String,
+    credential: String,
+    public_key: Vec<u8>,
+    socket: Option<Socket>,
+    channels: HashMap<u32, LiveChannel>,
+    pairing: Option<FakePairing>,
+}
+
+/// The one pairing code the stand-in keeps per computer (a computer has one live code).
 struct FakePairing {
     id: String,
     /// Without the hyphen.
@@ -311,15 +334,19 @@ struct Inner {
     requests: AtomicUsize,
     relay_connects: AtomicUsize,
     unlink_requests: AtomicUsize,
-    computer: Mutex<Option<Computer>>,
+    max_computers: AtomicUsize,
+    max_paired_devices: AtomicUsize,
+    computers: Mutex<HashMap<String, ComputerState>>,
+    latest_computer_id: Mutex<Option<String>>,
     devices: Mutex<Vec<FakeDevice>>,
-    socket: Mutex<Option<Socket>>,
+    paired_devices: Mutex<Vec<FakePairedDevice>>,
     generation: AtomicU32,
     next_conn: AtomicU32,
-    channels: Mutex<HashMap<u32, mpsc::UnboundedSender<FakeEvent>>>,
     pushes: Mutex<Vec<RecordedPush>>,
     /// When each message from the computer's relay socket arrived, to check its rate.
     computer_frames: Mutex<Vec<std::time::Instant>>,
+    /// When each binary message from a device's relay socket arrived.
+    device_frames: Mutex<Vec<std::time::Instant>>,
     /// For each closed device socket, how many messages the computer had written before its
     /// `CLOSE`.
     close_positions: Mutex<HashMap<u32, usize>>,
@@ -330,12 +357,13 @@ struct Inner {
     /// The account's password, set by a sign-up or by [`FakeService::set_password`].
     password: Mutex<Option<String>>,
     sign_ins: AtomicUsize,
-    pairing: Mutex<Option<FakePairing>>,
-    /// IDs of devices that were paired with a code (so the computer may remove them).
-    paired: Mutex<Vec<String>>,
+    /// IDs of devices that were paired with a code (both legacy test helper and HTTP redeem).
+    paired: Mutex<Vec<(String, String)>>, // (computer_id, device_id)
     pairing_requests: AtomicUsize,
     /// A refusal for the next request to create a code: its error code.
     refuse_pairing: Mutex<Option<(u16, String)>>,
+    /// Optional override for `computer_public_key` in `POST /v1/computers/:id/access-pass`.
+    override_access_pass_computer_key: Mutex<Option<Vec<u8>>>,
     /// Milliseconds a password sign-in or sign-up waits before it answers.
     sign_in_delay_ms: AtomicUsize,
 }
@@ -380,24 +408,27 @@ impl FakeService {
             requests: AtomicUsize::new(0),
             relay_connects: AtomicUsize::new(0),
             unlink_requests: AtomicUsize::new(0),
-            computer: Mutex::new(None),
+            max_computers: AtomicUsize::new(1),
+            max_paired_devices: AtomicUsize::new(DEFAULT_MAX_PAIRED_DEVICES),
+            computers: Mutex::new(HashMap::new()),
+            latest_computer_id: Mutex::new(None),
             devices: Mutex::new(Vec::new()),
-            socket: Mutex::new(None),
+            paired_devices: Mutex::new(Vec::new()),
             generation: AtomicU32::new(0),
             next_conn: AtomicU32::new(1),
-            channels: Mutex::new(HashMap::new()),
             pushes: Mutex::new(Vec::new()),
             computer_frames: Mutex::new(Vec::new()),
+            device_frames: Mutex::new(Vec::new()),
             close_positions: Mutex::new(HashMap::new()),
             read_delay_ms: AtomicUsize::new(0),
             sign_outs: AtomicUsize::new(0),
             fail_register: AtomicBool::new(false),
             password: Mutex::new(None),
             sign_ins: AtomicUsize::new(0),
-            pairing: Mutex::new(None),
             paired: Mutex::new(Vec::new()),
             pairing_requests: AtomicUsize::new(0),
             refuse_pairing: Mutex::new(None),
+            override_access_pass_computer_key: Mutex::new(None),
             sign_in_delay_ms: AtomicUsize::new(0),
         });
         Self::serve(listener, url, inner)
@@ -419,6 +450,13 @@ impl FakeService {
                 "/v1/computers/me/devices/{id}",
                 delete(remove_paired_device),
             )
+            .route("/v1/pairing/redeem", post(redeem_pairing_code_http))
+            .route("/v1/devices/me", delete(delete_paired_device_me))
+            .route(
+                "/v1/computers/{id}/access-pass",
+                post(issue_access_pass_http),
+            )
+            .route("/v1/relay/device/{id}", get(device_relay))
             .route("/v1/me", get(me))
             .route("/v1/computers", post(register))
             .route("/v1/computers/me", get(computer_me).delete(unlink_me))
@@ -451,6 +489,11 @@ impl FakeService {
         self.inner.approve.store(approve, Ordering::SeqCst);
     }
 
+    /// Sets how many computers may be registered simultaneously (default `1`).
+    pub fn set_max_computers(&self, limit: usize) {
+        self.inner.max_computers.store(limit, Ordering::SeqCst);
+    }
+
     /// HTTP requests and socket upgrades received so far.
     pub fn requests(&self) -> usize {
         self.inner.requests.load(Ordering::SeqCst)
@@ -470,15 +513,7 @@ impl FakeService {
     /// closes a computer that writes more than 600 in 10 seconds (PROTOCOL.md §6.5).
     pub fn most_computer_frames_in(&self, window: Duration) -> usize {
         let frames = self.inner.computer_frames.lock().unwrap().clone();
-        let mut most = 0;
-        let mut start = 0;
-        for end in 0..frames.len() {
-            while frames[end].duration_since(frames[start]) >= window {
-                start += 1;
-            }
-            most = most.max(end - start + 1);
-        }
-        most
+        most_frames_in(&frames, window)
     }
 
     /// The messages the computer wrote in the last `window`, and how long ago the oldest of them
@@ -504,6 +539,17 @@ impl FakeService {
     /// Messages the computer has written to its relay socket so far.
     pub fn computer_frame_count(&self) -> usize {
         self.inner.computer_frames.lock().unwrap().len()
+    }
+
+    /// Messages any device has written to its relay socket so far.
+    pub fn device_frame_count(&self) -> usize {
+        self.inner.device_frames.lock().unwrap().len()
+    }
+
+    /// The most messages written from devices to the relay in any `window`.
+    pub fn most_device_frames_in(&self, window: Duration) -> usize {
+        let frames = self.inner.device_frames.lock().unwrap().clone();
+        most_frames_in(&frames, window)
     }
 
     /// How many messages the computer had written when it closed device socket `conn_id`.
@@ -534,16 +580,19 @@ impl FakeService {
 
     /// The linked computer's ID, if one is registered.
     pub fn computer_id(&self) -> Option<String> {
-        self.inner
-            .computer
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|c| c.id.clone())
+        self.inner.default_computer_id()
     }
 
     pub fn computer_online(&self) -> bool {
-        self.inner.socket.lock().unwrap().is_some()
+        let Some(id) = self.inner.default_computer_id() else {
+            return false;
+        };
+        self.inner
+            .computers
+            .lock()
+            .unwrap()
+            .get(&id)
+            .is_some_and(|c| c.socket.is_some())
     }
 
     pub fn pushes(&self) -> Vec<RecordedPush> {
@@ -579,10 +628,13 @@ impl FakeService {
 
     /// The live pairing code, as the computer shows it (`ABCDE-FGHJK`).
     pub fn pairing_code(&self) -> Option<String> {
+        let id = self.inner.default_computer_id()?;
         self.inner
-            .pairing
+            .computers
             .lock()
             .unwrap()
+            .get(&id)?
+            .pairing
             .as_ref()
             .map(|p| format!("{}-{}", &p.code[..5], &p.code[5..]))
     }
@@ -590,42 +642,57 @@ impl FakeService {
     /// Another device enters the code at the service: it becomes a device of the computer and the
     /// code is used up. `None` for a code that is not the live one, or one already used.
     pub fn redeem_pairing_code(&self, code: &str, name: &str) -> Option<FakeDevice> {
-        let normalized: String = code
-            .chars()
-            .filter(|c| !c.is_whitespace() && *c != '-')
-            .collect::<String>()
-            .to_uppercase();
-        let mut pairing = self.inner.pairing.lock().unwrap();
-        let live = pairing.as_mut()?;
-        if live.code != normalized || live.redeemed.is_some() || live.expires_at <= now_ms() {
-            return None;
-        }
+        let normalized = normalize_pairing_code(code);
+        let mut computers = self.inner.computers.lock().unwrap();
+        let (comp_id, live) = computers.iter_mut().find_map(|(id, comp)| {
+            let live = comp.pairing.as_mut()?;
+            if live.code == normalized && live.redeemed.is_none() && live.expires_at > now_ms() {
+                Some((id.clone(), live))
+            } else {
+                None
+            }
+        })?;
         let device = FakeDevice {
             id: uuid_like(),
             name: name.into(),
             key: Arc::new(TestDevice::new()),
         };
         live.redeemed = Some((device.id.clone(), device.name.clone()));
+        drop(computers);
         self.inner.devices.lock().unwrap().push(device.clone());
-        self.inner.paired.lock().unwrap().push(device.id.clone());
+        self.inner
+            .paired
+            .lock()
+            .unwrap()
+            .push((comp_id, device.id.clone()));
         Some(device)
     }
 
     /// The IDs of the devices the service holds now (account devices and paired ones).
     pub fn device_ids(&self) -> Vec<String> {
-        self.inner
+        let mut ids: Vec<String> = self
+            .inner
             .devices
             .lock()
             .unwrap()
             .iter()
             .map(|d| d.id.clone())
-            .collect()
+            .collect();
+        for d in self.inner.paired_devices.lock().unwrap().iter() {
+            if !ids.contains(&d.id) {
+                ids.push(d.id.clone());
+            }
+        }
+        ids
     }
 
     /// Makes the live code expire now.
     pub fn expire_pairing_code(&self) {
-        if let Some(pairing) = self.inner.pairing.lock().unwrap().as_mut() {
-            pairing.expires_at = now_ms() - 1;
+        let mut computers = self.inner.computers.lock().unwrap();
+        for comp in computers.values_mut() {
+            if let Some(pairing) = comp.pairing.as_mut() {
+                pairing.expires_at = now_ms() - 1;
+            }
         }
     }
 
@@ -647,6 +714,16 @@ impl FakeService {
             .lock()
             .unwrap()
             .retain(|device| device.id != device_id);
+        self.inner
+            .paired_devices
+            .lock()
+            .unwrap()
+            .retain(|device| device.id != device_id);
+        self.inner
+            .paired
+            .lock()
+            .unwrap()
+            .retain(|(_, id)| id != device_id);
     }
 
     /// A valid access pass for `device`, from the service's own key.
@@ -667,34 +744,31 @@ impl FakeService {
 
     /// Signs any claims with the service's key (for passes that must be refused).
     pub fn sign_pass(&self, claims: Value) -> String {
-        let header =
-            json!({"alg": "ES256", "typ": "zerohead-access-pass+jwt", "kid": self.inner.kid});
-        let input = format!(
-            "{}.{}",
-            URL_SAFE_NO_PAD.encode(header.to_string()),
-            URL_SAFE_NO_PAD.encode(claims.to_string())
-        );
-        let signature: Signature = self.inner.signing.sign(input.as_bytes());
-        format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
+        self.inner.sign_pass(claims)
     }
 
     /// Opens a device socket for `device_id` (the relay's `OPEN`), without a handshake.
     pub fn open_socket(&self, device_id: &str) -> FakeChannel {
-        let out = self
-            .inner
-            .socket
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|socket| socket.out.clone())
-            .expect("the computer is not connected to the relay");
+        let comp_id = self.computer_id().expect("no computer is linked");
         let conn_id = self.inner.next_conn.fetch_add(1, Ordering::SeqCst);
         let (events_tx, events) = mpsc::unbounded_channel();
-        self.inner
-            .channels
-            .lock()
-            .unwrap()
-            .insert(conn_id, events_tx);
+        let out = {
+            let mut computers = self.inner.computers.lock().unwrap();
+            let comp = computers.get_mut(&comp_id).expect("no computer is linked");
+            let out = comp
+                .socket
+                .as_ref()
+                .map(|s| s.out.clone())
+                .expect("the computer is not connected to the relay");
+            comp.channels.insert(
+                conn_id,
+                LiveChannel {
+                    device_id: device_id.to_owned(),
+                    tx: events_tx,
+                },
+            );
+            out
+        };
         let open = Frame {
             kind: FrameType::Open,
             conn_id,
@@ -730,77 +804,212 @@ impl FakeService {
     }
 
     pub fn computer_public_key(&self) -> Vec<u8> {
+        let id = self.computer_id().expect("no computer is linked");
         self.inner
-            .computer
+            .computers
             .lock()
             .unwrap()
-            .as_ref()
+            .get(&id)
             .map(|c| c.public_key.clone())
             .expect("no computer is linked")
     }
 
     /// Closes the computer's relay socket abruptly, as a relay that went away does.
     pub fn drop_relay(&self) {
-        if let Some(socket) = self.inner.socket.lock().unwrap().take() {
-            let _ = socket.out.send(Message::Close(Some(WsCloseFrame {
-                code: 1011,
-                reason: "going away".into(),
-            })));
+        let mut computers = self.inner.computers.lock().unwrap();
+        for comp in computers.values_mut() {
+            if let Some(socket) = comp.socket.take() {
+                let _ = socket.out.send(Message::Close(Some(WsCloseFrame {
+                    code: 1011,
+                    reason: "going away".into(),
+                })));
+            }
+            end_computer_channels(comp, 4002, "computer_offline");
         }
-        self.end_channels(4002, "computer_offline");
     }
 
     /// Closes the computer's socket with `4001`, as a second connection for it would.
     pub fn replace(&self) {
-        if let Some(socket) = self.inner.socket.lock().unwrap().take() {
-            let _ = socket.out.send(Message::Close(Some(WsCloseFrame {
-                code: 4001,
-                reason: "replaced_by_new_connection".into(),
-            })));
+        let Some(id) = self.inner.default_computer_id() else {
+            return;
+        };
+        let mut computers = self.inner.computers.lock().unwrap();
+        if let Some(comp) = computers.get_mut(&id) {
+            if let Some(socket) = comp.socket.take() {
+                let _ = socket.out.send(Message::Close(Some(WsCloseFrame {
+                    code: 4001,
+                    reason: "replaced_by_new_connection".into(),
+                })));
+            }
+            end_computer_channels(comp, 4005, "computer_reconnected");
         }
-        self.end_channels(4005, "computer_reconnected");
     }
 
     /// Unlinks the computer from the service side (`DELETE /v1/computers/:id`).
     pub fn unlink(&self) {
-        self.inner.unlink();
+        if let Some(id) = self.inner.default_computer_id() {
+            self.inner.unlink_computer(&id);
+        }
     }
 
-    fn end_channels(&self, code: u16, reason: &str) {
-        self.inner.end_channels(code, reason);
+    /// Unlinks one specific computer by ID.
+    pub fn unlink_computer(&self, computer_id: &str) {
+        self.inner.unlink_computer(computer_id);
+    }
+
+    /// Sets the per-computer limit for code-paired devices (default 8, PROTOCOL.md §10.3).
+    pub fn set_max_paired_devices(&self, limit: usize) {
+        self.inner.max_paired_devices.store(limit, Ordering::SeqCst);
+    }
+
+    /// Overrides the `computer_public_key` returned by `POST /v1/computers/:id/access-pass`
+    /// (for testing pin-mismatch and invalid-key refusals, PROTOCOL.md §9.2).
+    pub fn set_override_access_pass_computer_key(&self, public_key: Option<Vec<u8>>) {
+        *self.inner.override_access_pass_computer_key.lock().unwrap() = public_key;
+    }
+}
+
+fn most_frames_in(frames: &[std::time::Instant], window: Duration) -> usize {
+    let mut most = 0;
+    let mut start = 0;
+    for end in 0..frames.len() {
+        while frames[end].duration_since(frames[start]) >= window {
+            start += 1;
+        }
+        most = most.max(end - start + 1);
+    }
+    most
+}
+
+fn normalize_pairing_code(code: &str) -> String {
+    code.chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect::<String>()
+        .to_uppercase()
+}
+
+fn end_computer_channels(comp: &mut ComputerState, code: u16, reason: &str) {
+    for (_, channel) in comp.channels.drain() {
+        let _ = channel.tx.send(FakeEvent::Closed {
+            code,
+            reason: reason.into(),
+        });
     }
 }
 
 impl Inner {
-    fn end_channels(&self, code: u16, reason: &str) {
-        for (_, channel) in self.channels.lock().unwrap().drain() {
-            let _ = channel.send(FakeEvent::Closed {
-                code,
-                reason: reason.into(),
-            });
+    fn default_computer_id(&self) -> Option<String> {
+        let computers = self.computers.lock().unwrap();
+        if let Some(id) = self.latest_computer_id.lock().unwrap().as_ref()
+            && computers.contains_key(id)
+        {
+            return Some(id.clone());
         }
+        computers.keys().next().cloned()
     }
 
-    fn unlink(&self) {
-        *self.computer.lock().unwrap() = None;
-        if let Some(socket) = self.socket.lock().unwrap().take() {
-            let _ = socket.out.send(Message::Close(Some(WsCloseFrame {
-                code: 4003,
-                reason: "computer_unlinked".into(),
-            })));
-        }
-        self.end_channels(4003, "computer_unlinked");
-    }
-
-    fn credential_ok(&self, headers: &HeaderMap) -> bool {
-        let Some(token) = bearer(headers) else {
-            return false;
-        };
-        self.computer
+    fn computer_id_for_headers(&self, headers: &HeaderMap) -> Option<String> {
+        let token = bearer(headers)?;
+        self.computers
             .lock()
             .unwrap()
-            .as_ref()
-            .is_some_and(|c| c.credential == token)
+            .values()
+            .find(|c| c.credential == token)
+            .map(|c| c.id.clone())
+    }
+
+    fn paired_device_for_headers(&self, headers: &HeaderMap) -> Option<FakePairedDevice> {
+        let token = bearer(headers)?;
+        self.paired_devices
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|d| d.credential == token)
+            .cloned()
+    }
+
+    fn sign_pass(&self, claims: Value) -> String {
+        let header = json!({"alg": "ES256", "typ": "zerohead-access-pass+jwt", "kid": self.kid});
+        let input = format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(header.to_string()),
+            URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        let signature: Signature = self.signing.sign(input.as_bytes());
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
+    }
+
+    fn disconnect_device(&self, computer_id: &str, device_id: &str, code: u16, reason: &str) {
+        let mut computers = self.computers.lock().unwrap();
+        let Some(comp) = computers.get_mut(computer_id) else {
+            return;
+        };
+        let to_close: Vec<u32> = comp
+            .channels
+            .iter()
+            .filter(|(_, ch)| ch.device_id == device_id)
+            .map(|(conn_id, _)| *conn_id)
+            .collect();
+        let computer_out = comp.socket.as_ref().map(|s| s.out.clone());
+        let close_payload = CloseFrame {
+            code,
+            reason: reason.to_owned(),
+        }
+        .encode()
+        .unwrap_or_default();
+        for conn_id in to_close {
+            if let Some(ch) = comp.channels.remove(&conn_id) {
+                let _ = ch.tx.send(FakeEvent::Closed {
+                    code,
+                    reason: reason.to_owned(),
+                });
+            }
+            if let Some(ref out) = computer_out {
+                let frame = Frame {
+                    kind: FrameType::Close,
+                    conn_id,
+                    payload: close_payload.clone(),
+                };
+                if let Ok(encoded) = frame.encode() {
+                    let _ = out.send(Message::Binary(encoded.into()));
+                }
+            }
+        }
+    }
+
+    fn unlink_computer(&self, computer_id: &str) {
+        let removed = self.computers.lock().unwrap().remove(computer_id);
+        if let Some(mut comp) = removed {
+            if let Some(socket) = comp.socket.take() {
+                let _ = socket.out.send(Message::Close(Some(WsCloseFrame {
+                    code: 4003,
+                    reason: "computer_unlinked".into(),
+                })));
+            }
+            end_computer_channels(&mut comp, 4003, "computer_unlinked");
+        }
+        // Cascade-delete code-paired devices belonging to this computer (0003_pairing.sql).
+        let removed_device_ids: Vec<String> = {
+            let mut paired = self.paired_devices.lock().unwrap();
+            let mut ids = Vec::new();
+            paired.retain(|d| {
+                if d.computer_id == computer_id {
+                    ids.push(d.id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            ids
+        };
+        self.paired
+            .lock()
+            .unwrap()
+            .retain(|(cid, _)| cid != computer_id);
+        self.devices
+            .lock()
+            .unwrap()
+            .retain(|d| !removed_device_ids.contains(&d.id));
     }
 }
 
@@ -900,10 +1109,12 @@ async fn me(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
     if !session_ok(&headers) {
         return error(StatusCode::UNAUTHORIZED, "unauthenticated");
     }
+    let max_computers = inner.max_computers.load(Ordering::SeqCst);
+    let current = inner.computers.lock().unwrap().len();
     Json(json!({
         "user": {"id": inner.user_id, "email": inner.email, "name": "Owner"},
-        "plan": {"id": "free", "max_computers": 1, "max_devices": 1},
-        "usage": {"computers": 0, "devices": 0},
+        "plan": {"id": "free", "max_computers": max_computers, "max_devices": 1},
+        "usage": {"computers": current, "devices": 0},
     }))
     .into_response()
 }
@@ -919,8 +1130,9 @@ async fn register(
     if inner.fail_register.load(Ordering::SeqCst) {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
     }
-    let mut computer = inner.computer.lock().unwrap();
-    if computer.is_some() {
+    let mut computers = inner.computers.lock().unwrap();
+    let limit = inner.max_computers.load(Ordering::SeqCst);
+    if computers.len() >= limit {
         return error(StatusCode::FORBIDDEN, "plan_limit_exceeded");
     }
     let Some(public_key) = body["public_key"]
@@ -929,17 +1141,30 @@ async fn register(
     else {
         return error(StatusCode::BAD_REQUEST, "invalid_public_key");
     };
+    let name = body["name"]
+        .as_str()
+        .unwrap_or("Computer")
+        .trim()
+        .to_owned();
     let id = uuid_like();
     let credential = format!("zhc_{}", uuid_like());
-    *computer = Some(Computer {
-        id: id.clone(),
-        credential: credential.clone(),
-        public_key,
-    });
+    computers.insert(
+        id.clone(),
+        ComputerState {
+            id: id.clone(),
+            name: name.clone(),
+            credential: credential.clone(),
+            public_key,
+            socket: None,
+            channels: HashMap::new(),
+            pairing: None,
+        },
+    );
+    *inner.latest_computer_id.lock().unwrap() = Some(id.clone());
     (
         StatusCode::CREATED,
         Json(json!({
-            "computer": {"id": id, "user_id": inner.user_id, "name": body["name"]},
+            "computer": {"id": id, "user_id": inner.user_id, "name": name},
             "credential": credential,
         })),
     )
@@ -947,44 +1172,37 @@ async fn register(
 }
 
 async fn computer_me(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
-    if !inner.credential_ok(&headers) {
+    let Some(id) = inner.computer_id_for_headers(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "unauthenticated");
-    }
-    let id = inner
-        .computer
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|c| c.id.clone());
+    };
     Json(json!({"computer": {"id": id, "user_id": inner.user_id}})).into_response()
 }
 
 async fn unlink_me(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
     inner.unlink_requests.fetch_add(1, Ordering::SeqCst);
-    if !inner.credential_ok(&headers) {
+    let Some(id) = inner.computer_id_for_headers(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "unauthenticated");
-    }
-    let id = inner
-        .computer
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|c| c.id.clone());
-    inner.unlink();
+    };
+    inner.unlink_computer(&id);
     Json(json!({"unlinked": true, "computer_id": id})).into_response()
 }
 
 async fn account_devices(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
-    if !inner.credential_ok(&headers) {
+    let Some(comp_id) = inner.computer_id_for_headers(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "unauthenticated");
-    }
-    let devices: Vec<Value> = inner
+    };
+    let mut devices: Vec<Value> = inner
         .devices
         .lock()
         .unwrap()
         .iter()
         .map(|d| json!({"id": d.id, "name": d.name}))
         .collect();
+    for d in inner.paired_devices.lock().unwrap().iter() {
+        if d.computer_id == comp_id {
+            devices.push(json!({"id": d.id, "name": d.name}));
+        }
+    }
     Json(json!({"devices": devices})).into_response()
 }
 
@@ -1002,17 +1220,23 @@ async fn push_send(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if !inner.credential_ok(&headers) {
+    let Some(comp_id) = inner.computer_id_for_headers(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "unauthenticated");
-    }
+    };
     let device_id = body["device_id"].as_str().unwrap_or_default().to_owned();
-    if !inner
+    let exists = inner
         .devices
         .lock()
         .unwrap()
         .iter()
         .any(|d| d.id == device_id)
-    {
+        || inner
+            .paired_devices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| d.id == device_id && d.computer_id == comp_id);
+    if !exists {
         return error(StatusCode::NOT_FOUND, "push_subscription_not_found");
     }
     let ciphertext = body["ciphertext"]
@@ -1031,29 +1255,35 @@ async fn relay(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Response {
-    if !inner.credential_ok(&headers) {
+    let Some(comp_id) = inner.computer_id_for_headers(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "unauthenticated");
-    }
+    };
     inner.relay_connects.fetch_add(1, Ordering::SeqCst);
     upgrade
         .max_message_size(2 * 1024 * 1024)
-        .on_upgrade(move |socket| relay_socket(inner, socket))
+        .on_upgrade(move |socket| relay_socket(inner, comp_id, socket))
 }
 
-async fn relay_socket(inner: Arc<Inner>, socket: WebSocket) {
+async fn relay_socket(inner: Arc<Inner>, comp_id: String, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let generation = u64::from(inner.generation.fetch_add(1, Ordering::SeqCst)) + 1;
-    let previous = inner.socket.lock().unwrap().replace(Socket {
-        generation,
-        out: out.clone(),
-    });
-    if let Some(previous) = previous {
-        let _ = previous.out.send(Message::Close(Some(WsCloseFrame {
-            code: 4001,
-            reason: "replaced_by_new_connection".into(),
-        })));
-        inner.end_channels(4005, "computer_reconnected");
+    {
+        let mut computers = inner.computers.lock().unwrap();
+        let Some(comp) = computers.get_mut(&comp_id) else {
+            return;
+        };
+        let previous = comp.socket.replace(Socket {
+            generation,
+            out: out.clone(),
+        });
+        if let Some(previous) = previous {
+            let _ = previous.out.send(Message::Close(Some(WsCloseFrame {
+                code: 4001,
+                reason: "replaced_by_new_connection".into(),
+            })));
+            end_computer_channels(comp, 4005, "computer_reconnected");
+        }
     }
     let writer = tokio::spawn(async move {
         while let Some(message) = out_rx.recv().await {
@@ -1082,11 +1312,19 @@ async fn relay_socket(inner: Arc<Inner>, socket: WebSocket) {
         let Ok(frame) = Frame::decode(&bytes) else {
             break;
         };
-        let channel = inner.channels.lock().unwrap().get(&frame.conn_id).cloned();
-        let Some(channel) = channel else { continue };
+        let channel_tx = {
+            let computers = inner.computers.lock().unwrap();
+            computers
+                .get(&comp_id)
+                .and_then(|c| c.channels.get(&frame.conn_id))
+                .map(|ch| ch.tx.clone())
+        };
+        let Some(channel_tx) = channel_tx else {
+            continue;
+        };
         match frame.kind {
             FrameType::Data => {
-                let _ = channel.send(FakeEvent::Data(frame.payload));
+                let _ = channel_tx.send(FakeEvent::Data(frame.payload));
             }
             FrameType::Close => {
                 inner
@@ -1098,8 +1336,10 @@ async fn relay_socket(inner: Arc<Inner>, socket: WebSocket) {
                     code: 1000,
                     reason: String::new(),
                 });
-                inner.channels.lock().unwrap().remove(&frame.conn_id);
-                let _ = channel.send(FakeEvent::Closed {
+                if let Some(comp) = inner.computers.lock().unwrap().get_mut(&comp_id) {
+                    comp.channels.remove(&frame.conn_id);
+                }
+                let _ = channel_tx.send(FakeEvent::Closed {
                     code: close.code,
                     reason: close.reason,
                 });
@@ -1108,11 +1348,15 @@ async fn relay_socket(inner: Arc<Inner>, socket: WebSocket) {
         }
     }
     writer.abort();
-    let mut current = inner.socket.lock().unwrap();
-    if current.as_ref().is_some_and(|s| s.generation == generation) {
-        *current = None;
-        drop(current);
-        inner.end_channels(4002, "computer_offline");
+    let mut computers = inner.computers.lock().unwrap();
+    if let Some(comp) = computers.get_mut(&comp_id)
+        && comp
+            .socket
+            .as_ref()
+            .is_some_and(|s| s.generation == generation)
+    {
+        comp.socket = None;
+        end_computer_channels(comp, 4002, "computer_offline");
     }
 }
 
@@ -1166,9 +1410,9 @@ const PAIRING_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 
 async fn create_pairing_code(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
     inner.pairing_requests.fetch_add(1, Ordering::SeqCst);
-    if !inner.credential_ok(&headers) {
+    let Some(comp_id) = inner.computer_id_for_headers(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "unauthenticated");
-    }
+    };
     if let Some((status, code)) = inner.refuse_pairing.lock().unwrap().take() {
         return error(
             StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST),
@@ -1184,12 +1428,14 @@ async fn create_pairing_code(State(inner): State<Arc<Inner>>, headers: HeaderMap
     let id = uuid_like();
     let expires_at = now_ms() + 600_000;
     let shown = format!("{}-{}", &code[..5], &code[5..]);
-    *inner.pairing.lock().unwrap() = Some(FakePairing {
-        id: id.clone(),
-        code,
-        expires_at,
-        redeemed: None,
-    });
+    if let Some(comp) = inner.computers.lock().unwrap().get_mut(&comp_id) {
+        comp.pairing = Some(FakePairing {
+            id: id.clone(),
+            code,
+            expires_at,
+            redeemed: None,
+        });
+    }
     (
         StatusCode::CREATED,
         Json(json!({"pairing": {"id": id, "code": shown, "expires_at": expires_at}})),
@@ -1203,11 +1449,15 @@ async fn pairing_status(
     Path(id): Path<String>,
 ) -> Response {
     inner.pairing_requests.fetch_add(1, Ordering::SeqCst);
-    if !inner.credential_ok(&headers) {
+    let Some(comp_id) = inner.computer_id_for_headers(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "unauthenticated");
-    }
-    let pairing = inner.pairing.lock().unwrap();
-    let Some(live) = pairing.as_ref().filter(|p| p.id == id) else {
+    };
+    let computers = inner.computers.lock().unwrap();
+    let Some(live) = computers
+        .get(&comp_id)
+        .and_then(|c| c.pairing.as_ref())
+        .filter(|p| p.id == id)
+    else {
         return error(StatusCode::NOT_FOUND, "pairing_not_found");
     };
     let status = if live.redeemed.is_some() {
@@ -1237,15 +1487,19 @@ async fn cancel_pairing_code(
     Path(id): Path<String>,
 ) -> Response {
     inner.pairing_requests.fetch_add(1, Ordering::SeqCst);
-    if !inner.credential_ok(&headers) {
+    let Some(comp_id) = inner.computer_id_for_headers(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "unauthenticated");
-    }
-    let mut pairing = inner.pairing.lock().unwrap();
-    let cancelled = pairing
+    };
+    let mut computers = inner.computers.lock().unwrap();
+    let Some(comp) = computers.get_mut(&comp_id) else {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    };
+    let cancelled = comp
+        .pairing
         .as_ref()
         .is_some_and(|p| p.id == id && p.redeemed.is_none());
     if cancelled {
-        *pairing = None;
+        comp.pairing = None;
     }
     Json(json!({"cancelled": cancelled})).into_response()
 }
@@ -1255,14 +1509,443 @@ async fn remove_paired_device(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if !inner.credential_ok(&headers) {
+    let Some(comp_id) = inner.computer_id_for_headers(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "unauthenticated");
-    }
+    };
     let mut paired = inner.paired.lock().unwrap();
-    if !paired.contains(&id) {
+    let existed = paired.iter().any(|(c, d)| c == &comp_id && d == &id);
+    if !existed {
         return error(StatusCode::NOT_FOUND, "device_not_found");
     }
-    paired.retain(|d| *d != id);
+    paired.retain(|(c, d)| !(c == &comp_id && d == &id));
+    drop(paired);
+    inner
+        .paired_devices
+        .lock()
+        .unwrap()
+        .retain(|d| !(d.computer_id == comp_id && d.id == id));
     inner.devices.lock().unwrap().retain(|d| d.id != id);
     Json(json!({"removed": true, "device_id": id})).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Code-paired device HTTP routes & real device relay bridge (PROTOCOL.md §4.5, §6.2, §10.2)
+// ---------------------------------------------------------------------------
+
+async fn redeem_pairing_code_http(
+    State(inner): State<Arc<Inner>>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(name) = body["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 100)
+        .map(str::to_owned)
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let Some(public_key) = body["public_key"]
+        .as_str()
+        .and_then(|key| URL_SAFE_NO_PAD.decode(key).ok())
+        .filter(|bytes| crate::crypto::validate_p256_public_key(bytes).is_ok())
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_public_key");
+    };
+    let Some(raw_code) = body["code"].as_str() else {
+        return error(StatusCode::BAD_REQUEST, "invalid_pairing_code");
+    };
+    let normalized = normalize_pairing_code(raw_code);
+    if normalized.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "invalid_pairing_code");
+    }
+
+    let now = now_ms();
+    let mut computers = inner.computers.lock().unwrap();
+    let matched_comp_id = computers.iter().find_map(|(id, comp)| {
+        let live = comp.pairing.as_ref()?;
+        (live.code == normalized && live.redeemed.is_none() && live.expires_at > now)
+            .then(|| id.clone())
+    });
+    let Some(comp_id) = matched_comp_id else {
+        return error(StatusCode::BAD_REQUEST, "invalid_pairing_code");
+    };
+
+    let limit = inner.max_paired_devices.load(Ordering::SeqCst);
+    let mut paired_devices = inner.paired_devices.lock().unwrap();
+    let mut paired = inner.paired.lock().unwrap();
+
+    // Re-pairing with the same public key replaces the old row without consuming a slot (§10.4).
+    let existing_same_key_id = paired_devices
+        .iter()
+        .find(|d| d.computer_id == comp_id && d.public_key == public_key)
+        .map(|d| d.id.clone());
+    let current_count = paired
+        .iter()
+        .filter(|(cid, did)| {
+            cid == &comp_id && existing_same_key_id.as_deref() != Some(did.as_str())
+        })
+        .count();
+    if current_count >= limit {
+        // PROTOCOL.md §10.2: do not burn the code when the computer is full.
+        return error(StatusCode::FORBIDDEN, "too_many_paired_devices");
+    }
+
+    if let Some(old_id) = existing_same_key_id {
+        paired_devices.retain(|d| d.id != old_id);
+        paired.retain(|(_, did)| did != &old_id);
+    }
+
+    let device_id = uuid_like();
+    let credential = format!("zhd_{}", uuid_like());
+    let public_key_hash = crate::crypto::hash_b64(&public_key);
+    let record = FakePairedDevice {
+        id: device_id.clone(),
+        name: name.clone(),
+        computer_id: comp_id.clone(),
+        user_id: inner.user_id.clone(),
+        public_key: public_key.clone(),
+        public_key_hash: public_key_hash.clone(),
+        credential: credential.clone(),
+    };
+    paired_devices.push(record);
+    paired.push((comp_id.clone(), device_id.clone()));
+
+    let comp = computers.get_mut(&comp_id).expect("matched computer");
+    if let Some(live) = comp.pairing.as_mut() {
+        live.redeemed = Some((device_id.clone(), name.clone()));
+    }
+    let comp_name = comp.name.clone();
+    let comp_pub_b64 = URL_SAFE_NO_PAD.encode(&comp.public_key);
+    let comp_online = comp.socket.is_some();
+
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "device": {
+                "id": device_id,
+                "name": name,
+                "public_key": URL_SAFE_NO_PAD.encode(&public_key),
+                "public_key_hash": public_key_hash,
+                "computer_id": comp_id,
+                "created_at": now,
+                "updated_at": now,
+            },
+            "computer": {
+                "id": comp_id,
+                "name": comp_name,
+                "public_key": comp_pub_b64,
+                "last_seen_at": null,
+                "online": comp_online,
+            },
+            "credential": credential,
+        })),
+    )
+        .into_response()
+}
+
+async fn issue_access_pass_http(
+    State(inner): State<Arc<Inner>>,
+    headers: HeaderMap,
+    Path(computer_id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(device_id) = body["device_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let Some(paired) = inner.paired_device_for_headers(&headers) else {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    };
+    if paired.id != device_id {
+        return error(StatusCode::NOT_FOUND, "device_not_found");
+    }
+    if paired.computer_id != computer_id {
+        return error(StatusCode::NOT_FOUND, "computer_not_found");
+    }
+    let computer_public_key = {
+        let computers = inner.computers.lock().unwrap();
+        let Some(comp) = computers.get(&computer_id) else {
+            return error(StatusCode::NOT_FOUND, "computer_not_found");
+        };
+        inner
+            .override_access_pass_computer_key
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| comp.public_key.clone())
+    };
+    let iat = now_secs();
+    let exp = iat + 60;
+    let token = inner.sign_pass(json!({
+        "iss": inner.url.lock().unwrap().trim_end_matches('/'),
+        "aud": computer_id,
+        "sub": paired.user_id,
+        "device_id": paired.id,
+        "device_pub_hash": paired.public_key_hash,
+        "scope": "computer:connect",
+        "jti": uuid_like(),
+        "iat": iat,
+        "exp": exp,
+    }));
+    Json(json!({
+        "token": token,
+        "expires_at": (exp * 1000) as i64,
+        "computer_id": computer_id,
+        "computer_public_key": URL_SAFE_NO_PAD.encode(&computer_public_key),
+        "device_id": paired.id,
+    }))
+    .into_response()
+}
+
+async fn delete_paired_device_me(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
+    let Some(paired) = inner.paired_device_for_headers(&headers) else {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    };
+    inner
+        .paired_devices
+        .lock()
+        .unwrap()
+        .retain(|d| d.id != paired.id);
+    inner
+        .paired
+        .lock()
+        .unwrap()
+        .retain(|(_, did)| did != &paired.id);
+    inner.devices.lock().unwrap().retain(|d| d.id != paired.id);
+    inner.disconnect_device(&paired.computer_id, &paired.id, 4004, "device_removed");
+    Json(json!({"removed": true, "device_id": paired.id})).into_response()
+}
+
+async fn device_relay(
+    State(inner): State<Arc<Inner>>,
+    headers: HeaderMap,
+    Path(computer_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let device_id = query
+        .get("device_id")
+        .cloned()
+        .or_else(|| {
+            headers
+                .get("x-zerohead-device-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+
+    let Some(paired) = inner.paired_device_for_headers(&headers) else {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    };
+    if device_id.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "invalid_request");
+    }
+    if paired.id != device_id {
+        return error(StatusCode::FORBIDDEN, "device_not_registered");
+    }
+    if paired.computer_id != computer_id
+        || !inner.computers.lock().unwrap().contains_key(&computer_id)
+    {
+        return error(StatusCode::NOT_FOUND, "computer_not_found");
+    }
+
+    upgrade
+        .max_message_size(2 * 1024 * 1024)
+        .on_upgrade(move |socket| device_relay_socket(inner, computer_id, device_id, socket))
+}
+
+async fn device_relay_socket(
+    inner: Arc<Inner>,
+    computer_id: String,
+    device_id: String,
+    mut socket: WebSocket,
+) {
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+    let conn_id = inner.next_conn.fetch_add(1, Ordering::SeqCst);
+
+    let setup: Result<mpsc::UnboundedSender<Message>, (u16, &'static str)> = {
+        let mut computers = inner.computers.lock().unwrap();
+        if let Some(comp) = computers.get_mut(&computer_id) {
+            if let Some(sock) = comp.socket.as_ref() {
+                if comp.channels.len() >= MAX_DEVICE_SOCKETS_PER_COMPUTER {
+                    Err((4008, "too_many_connections"))
+                } else {
+                    comp.channels.insert(
+                        conn_id,
+                        LiveChannel {
+                            device_id: device_id.clone(),
+                            tx: events_tx,
+                        },
+                    );
+                    Ok(sock.out.clone())
+                }
+            } else {
+                Err((4002, "computer_offline"))
+            }
+        } else {
+            Err((4003, "computer_unlinked"))
+        }
+    };
+    let computer_out = match setup {
+        Ok(out) => out,
+        Err((code, reason)) => {
+            let _ = socket
+                .send(Message::Close(Some(WsCloseFrame {
+                    code,
+                    reason: reason.into(),
+                })))
+                .await;
+            return;
+        }
+    };
+
+    // Send OPEN to the computer before reading any frames from the device so OPEN always
+    // precedes DATA(Message 0).
+    let open_frame = Frame {
+        kind: FrameType::Open,
+        conn_id,
+        payload: device_id.as_bytes().to_vec(),
+    };
+    if let Ok(encoded) = open_frame.encode() {
+        let _ = computer_out.send(Message::Binary(encoded.into()));
+    }
+
+    let (mut sink, mut stream) = socket.split();
+    let mut computer_initiated_close = false;
+
+    loop {
+        tokio::select! {
+            event = events_rx.recv() => {
+                match event {
+                    Some(FakeEvent::Data(payload)) => {
+                        if sink.send(Message::Binary(payload.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(FakeEvent::Closed { code, reason }) => {
+                        computer_initiated_close = true;
+                        let _ = sink
+                            .send(Message::Close(Some(WsCloseFrame {
+                                code,
+                                reason: reason.into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                    None => {
+                        computer_initiated_close = true;
+                        let _ = sink
+                            .send(Message::Close(Some(WsCloseFrame {
+                                code: 4002,
+                                reason: "computer_offline".into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                }
+            }
+            msg = stream.next() => {
+                match msg {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        inner.device_frames.lock().unwrap().push(std::time::Instant::now());
+                        if bytes.len() > MAX_RELAY_PAYLOAD {
+                            let _ = sink
+                                .send(Message::Close(Some(WsCloseFrame {
+                                    code: 1009,
+                                    reason: "message_too_big".into(),
+                                })))
+                                .await;
+                            let payload = CloseFrame {
+                                code: 1009,
+                                reason: "message_too_big".into(),
+                            }
+                            .encode()
+                            .unwrap_or_default();
+                            send_close_to_computer(&computer_out, conn_id, payload);
+                            computer_initiated_close = true;
+                            break;
+                        }
+                        let frame = Frame {
+                            kind: FrameType::Data,
+                            conn_id,
+                            payload: bytes.to_vec(),
+                        };
+                        if let Ok(encoded) = frame.encode() {
+                            let _ = computer_out.send(Message::Binary(encoded.into()));
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        if text == "ping" {
+                            if sink.send(Message::Text("pong".into())).await.is_err() {
+                                break;
+                            }
+                        } else {
+                            let _ = sink
+                                .send(Message::Close(Some(WsCloseFrame {
+                                    code: 1003,
+                                    reason: "unsupported_data".into(),
+                                })))
+                                .await;
+                            let payload = CloseFrame {
+                                code: 1003,
+                                reason: "unsupported_data".into(),
+                            }
+                            .encode()
+                            .unwrap_or_default();
+                            send_close_to_computer(&computer_out, conn_id, payload);
+                            computer_initiated_close = true;
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(maybe))) => {
+                        let payload = maybe
+                            .and_then(|c| {
+                                CloseFrame {
+                                    code: c.code,
+                                    reason: c.reason.to_string(),
+                                }
+                                .encode()
+                                .ok()
+                            })
+                            .unwrap_or_default();
+                        send_close_to_computer(&computer_out, conn_id, payload);
+                        computer_initiated_close = true;
+                        break;
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    Some(Err(_)) | None => {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let was_present = inner
+        .computers
+        .lock()
+        .unwrap()
+        .get_mut(&computer_id)
+        .is_some_and(|c| c.channels.remove(&conn_id).is_some());
+    if was_present && !computer_initiated_close {
+        send_close_to_computer(&computer_out, conn_id, Vec::new());
+    }
+}
+
+fn send_close_to_computer(
+    computer_out: &mpsc::UnboundedSender<Message>,
+    conn_id: u32,
+    payload: Vec<u8>,
+) {
+    let frame = Frame {
+        kind: FrameType::Close,
+        conn_id,
+        payload,
+    };
+    if let Ok(encoded) = frame.encode() {
+        let _ = computer_out.send(Message::Binary(encoded.into()));
+    }
 }
