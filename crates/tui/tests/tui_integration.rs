@@ -66,7 +66,7 @@ async fn tui_auto_pairs_reuses_credential_and_re_pairs_after_revocation() {
     let addr = server.address();
 
     // First sign-in auto-pairs via instance.sqlite + POST /api/pair and writes tui-device.json.
-    let (client, login1, _rx1) = RpcClient::connect_local(&home, addr).await.unwrap();
+    let (client, login1, _rx1, _flags) = RpcClient::connect_local(&home, addr).await.unwrap();
     assert!(auth::credential_path(&home).is_file());
     assert!(login1.server.is_some());
     drop(client);
@@ -74,14 +74,14 @@ async fn tui_auto_pairs_reuses_credential_and_re_pairs_after_revocation() {
     // Second sign-in reuses the saved device instead of pairing a second one.
     let devices_before = server.store().list_devices().unwrap();
     assert_eq!(devices_before.len(), 1);
-    let (client2, login2, _rx2) = RpcClient::connect_local(&home, addr).await.unwrap();
+    let (client2, login2, _rx2, _flags) = RpcClient::connect_local(&home, addr).await.unwrap();
     assert_eq!(login2.device.id, login1.device.id);
     assert_eq!(server.store().list_devices().unwrap().len(), 1);
     drop(client2);
 
     // If the device is revoked, connect_local automatically pairs a fresh one.
     assert!(server.store().delete_device(&login1.device.id).unwrap());
-    let (_client3, login3, _rx3) = RpcClient::connect_local(&home, addr).await.unwrap();
+    let (_client3, login3, _rx3, _flags) = RpcClient::connect_local(&home, addr).await.unwrap();
     assert_ne!(login3.device.id, login1.device.id);
 
     server.shutdown().await;
@@ -93,7 +93,7 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
     let home = dir.path().join("data");
     let addr = server.address();
 
-    let (client, login, mut events) = RpcClient::connect_local(&home, addr).await.unwrap();
+    let (client, login, mut events, _flags) = RpcClient::connect_local(&home, addr).await.unwrap();
     let api_level = login.server.as_ref().map(|s| s.api_level).unwrap_or(0);
 
     // Create company, agent (using fake-agent "fail" scenario), and a task via the same RPC.
@@ -214,7 +214,7 @@ async fn tui_m2_first_company_and_home_actions_work_against_real_server() {
     let home = dir.path().join("data");
     let addr = server.address();
 
-    let (client, login, mut events) = RpcClient::connect_local(&home, addr).await.unwrap();
+    let (client, login, mut events, _flags) = RpcClient::connect_local(&home, addr).await.unwrap();
     let api_level = login.server.as_ref().map(|s| s.api_level).unwrap_or(0);
     let harnesses = client.load_harnesses(api_level).await.unwrap();
 

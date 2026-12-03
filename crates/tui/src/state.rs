@@ -4,7 +4,8 @@
 use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use zerohead_core::connect::ServerInfo;
+use jiff::tz::TimeZone;
+use zerohead_core::connect::{ConnectStatus, InstallEvent, InstallEventFrame, ServerInfo};
 use zerohead_core::governance::{
     AgentHold, Approval, ApprovalStatus, ApprovalsDecideParams, Budget, BudgetScope,
     BudgetsAcknowledgeFaultParams, BudgetsListResult, BudgetsSetParams, CostSummaryRow, SpendFault,
@@ -114,6 +115,8 @@ pub struct AgentLineContext<'a> {
     pub pending_approvals: usize,
     pub now_ms: i64,
     pub waiting_for: Option<&'a HarnessInfo>,
+    /// Device zone for pause clocks. Tests pass a fixed offset.
+    pub zone: &'a TimeZone,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +206,8 @@ pub struct CompanyData {
     pub costs: Option<Vec<CostSummaryRow>>,
     pub harness_waiting: Vec<HarnessWaiting>,
     pub run_logs: HashMap<RunId, Vec<RunLogEntry>>,
+    /// False until `projects.list` succeeds. An empty list with this true is "No project".
+    pub projects_known: bool,
 }
 
 impl Default for CompanyData {
@@ -225,6 +230,7 @@ impl Default for CompanyData {
             costs: None,
             harness_waiting: Vec::new(),
             run_logs: HashMap::new(),
+            projects_known: false,
         }
     }
 }
@@ -253,6 +259,10 @@ pub struct AppState {
     pub scroll: u16,
     pub running_line_tick: u64,
     pub reduce_motion: bool,
+    /// Local zone for "Finished today" and pause clocks. UTC until `run` reads the system zone.
+    pub local_zone: TimeZone,
+    /// Last `connect.changed` payload. Settings is still a placeholder, so this is not drawn.
+    pub connect_status: Option<ConnectStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,7 +326,25 @@ impl Default for AppState {
             scroll: 0,
             running_line_tick: 0,
             reduce_motion: false,
+            local_zone: TimeZone::UTC,
+            connect_status: None,
         }
+    }
+}
+
+/// What `r` should do for the current connection. Reconnecting ignores another `r`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshIntent {
+    Reload,
+    Reconnect,
+    Wait,
+}
+
+pub fn refresh_intent(status: &ConnectionStatus) -> RefreshIntent {
+    match status {
+        ConnectionStatus::Connected => RefreshIntent::Reload,
+        ConnectionStatus::Disconnected(_) => RefreshIntent::Reconnect,
+        ConnectionStatus::Connecting | ConnectionStatus::Reconnecting => RefreshIntent::Wait,
     }
 }
 
@@ -715,7 +743,7 @@ pub fn agent_line(agent: &Agent, ctx: &AgentLineContext<'_>) -> AgentLine {
     if let Some(until) = usage_until {
         return plain(format!(
             "Paused until {}, usage window full",
-            clock_time_utc(until, ctx.now_ms)
+            clock_time(until, ctx.now_ms, ctx.zone)
         ));
     }
 
@@ -730,7 +758,7 @@ pub fn agent_line(agent: &Agent, ctx: &AgentLineContext<'_>) -> AgentLine {
     if let Some(until) = agent.limited_until.filter(|at| *at > ctx.now_ms) {
         return plain(format!(
             "Paused until {}, hourly run limit",
-            clock_time_utc(until, ctx.now_ms)
+            clock_time(until, ctx.now_ms, ctx.zone)
         ));
     }
 
@@ -747,6 +775,17 @@ pub fn agent_line(agent: &Agent, ctx: &AgentLineContext<'_>) -> AgentLine {
     plain(format!("{role}, {state_word}"))
 }
 
+/// Sidebar count for one agent. The loader asks for pending, and decided approvals are
+/// dropped from the list; filter on status anyway so a decided row cannot be counted.
+pub fn pending_by_agent(approvals: &[Approval], agent_id: &str) -> usize {
+    approvals
+        .iter()
+        .filter(|approval| {
+            approval.agent_id.as_str() == agent_id && approval.status == ApprovalStatus::Pending
+        })
+        .count()
+}
+
 pub fn visible_needs(needs: &[NeedItem], show_all: bool) -> &[NeedItem] {
     if show_all || needs.len() <= NEEDS_SHOWN {
         needs
@@ -755,8 +794,8 @@ pub fn visible_needs(needs: &[NeedItem], show_all: bool) -> &[NeedItem] {
     }
 }
 
-pub fn finished_today(runs: &[Run], now_ms: i64, max: usize) -> Vec<Run> {
-    let day_start = now_ms.div_euclid(DAY_MS) * DAY_MS;
+pub fn finished_today(runs: &[Run], now_ms: i64, max: usize, zone: &TimeZone) -> Vec<Run> {
+    let day_start = local_day_start_ms(now_ms, zone);
     let mut done: Vec<Run> = runs
         .iter()
         .filter(|run| {
@@ -868,11 +907,19 @@ pub fn proposal_title(proposal: &MemoryProposal) -> String {
         return heading.to_owned();
     }
     let file = proposal.path.rsplit('/').next().unwrap_or(&proposal.path);
-    file.strip_suffix(".md")
-        .or_else(|| file.strip_suffix(".MD"))
+    strip_md_suffix(file)
         .filter(|name| !name.is_empty())
         .unwrap_or(&proposal.path)
         .to_owned()
+}
+
+fn strip_md_suffix(file: &str) -> Option<&str> {
+    let (stem, ext) = file.rsplit_once('.')?;
+    if ext.eq_ignore_ascii_case("md") {
+        Some(stem)
+    } else {
+        None
+    }
 }
 
 pub fn as_sentence(text: &str) -> String {
@@ -943,6 +990,35 @@ pub fn clock_time_utc(ms: i64, now_ms: i64) -> String {
         let (_, month, day) = civil_from_days(days);
         let mon = MONTHS_SHORT[(month as usize).saturating_sub(1).min(11)];
         format!("{day} {mon} {hour:02}:{minute:02} UTC")
+    }
+}
+
+fn zoned_at(ms: i64, zone: &TimeZone) -> Option<jiff::ZonedDateTime> {
+    jiff::Timestamp::from_millisecond(ms)
+        .ok()
+        .map(|ts| ts.to_zoned_datetime(zone.clone()))
+}
+
+/// Local midnight at `now_ms` in `zone`, as Unix milliseconds. UTC midnight if the instant
+/// cannot be zoned.
+fn local_day_start_ms(now_ms: i64, zone: &TimeZone) -> i64 {
+    zoned_at(now_ms, zone)
+        .and_then(|zdt| zdt.start_of_day().ok())
+        .map(|start| start.timestamp().as_millisecond())
+        .unwrap_or_else(|| now_ms.div_euclid(DAY_MS) * DAY_MS)
+}
+
+/// "15:20", or "16 Jun 15:20" when it is not today. Unlabeled, in `zone`. Matches `clockTime`.
+pub fn clock_time(ms: i64, now_ms: i64, zone: &TimeZone) -> String {
+    let (Some(when), Some(now)) = (zoned_at(ms, zone), zoned_at(now_ms, zone)) else {
+        return clock_time_utc(ms, now_ms);
+    };
+    let time = format!("{:02}:{:02}", when.hour(), when.minute());
+    if when.date() == now.date() {
+        time
+    } else {
+        let month = (when.month() as usize).saturating_sub(1).min(11);
+        format!("{} {} {time}", when.day(), MONTHS_SHORT[month])
     }
 }
 
@@ -1032,7 +1108,7 @@ fn describe_tool_live(name: &str, summary: &str) -> Option<String> {
         "webfetch" => Some(if arg.is_empty() {
             "Reading a web page.".into()
         } else {
-            format!("Reading the web page {}.", shorten(arg, 50))
+            format!("Reading the web page {}.", host_of(arg))
         }),
         "websearch" | "web_search" => Some(if arg.is_empty() {
             "Searching the web.".into()
@@ -1073,8 +1149,188 @@ fn describe_command_live(cmd: &str) -> String {
             }
         }
     }
-    let short: Vec<&str> = cmd.split_whitespace().take(4).collect();
-    format!("Running {}.", short.join(" "))
+    let short = first_words(cmd);
+    if short.is_empty() {
+        "Running a command.".into()
+    } else {
+        format!("Running {short}.")
+    }
+}
+
+/// `/usr/bin/zsh -lc 'cargo test'` is `cargo test`. Same shape as `unwrapShell`.
+fn unwrap_shell(command: &str) -> &str {
+    let trimmed = command.trim();
+    let Some(rest) = strip_shell_prefix(trimmed) else {
+        return trimmed;
+    };
+    let rest = rest.trim_start();
+    let Some(flag) = rest.strip_prefix('-') else {
+        return trimmed;
+    };
+    let Some(c_at) = flag.find('c') else {
+        return trimmed;
+    };
+    if !flag[..c_at].bytes().all(|b| b.is_ascii_lowercase()) {
+        return trimmed;
+    }
+    let after = flag[c_at + 1..].trim_start();
+    let mut chars = after.chars();
+    let Some(quote) = chars.next() else {
+        return trimmed;
+    };
+    if quote != '\'' && quote != '"' {
+        return trimmed;
+    }
+    chars.as_str().strip_suffix(quote).unwrap_or(trimmed)
+}
+
+fn strip_shell_prefix(command: &str) -> Option<&str> {
+    let name = match command.split_once(char::is_whitespace) {
+        Some((head, _)) => head,
+        None => return None,
+    };
+    let base = name.rsplit('/').next().unwrap_or(name);
+    if !matches!(base, "bash" | "zsh" | "dash" | "ksh" | "sh") {
+        return None;
+    }
+    Some(&command[name.len()..])
+}
+
+fn assignment_name(word: &str) -> Option<&str> {
+    let (name, _) = word.split_once('=')?;
+    let mut bytes = name.bytes();
+    let first = bytes.next()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    if bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn is_secret_option(flag: &str) -> bool {
+    let name = flag.trim_start_matches('-');
+    let dashes = flag.len() - name.len();
+    if (dashes != 1 && dashes != 2) || name.is_empty() {
+        return false;
+    }
+    let body = name.to_ascii_lowercase().replace('_', "-");
+    matches!(
+        body.as_str(),
+        "token"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "api-key"
+            | "apikey"
+            | "auth"
+            | "access-token"
+            | "accesstoken"
+            | "p"
+    )
+}
+
+fn is_bearer(word: &str) -> bool {
+    word.eq_ignore_ascii_case("bearer")
+}
+
+/// Words of a command with secret-looking values removed. Matches `hideSecrets`.
+fn hide_secrets(words: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(words.len());
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index];
+        if let Some(name) = assignment_name(word) {
+            out.push(format!("{name}=…"));
+        } else if let Some((flag, _)) = word.split_once('=')
+            && is_secret_option(flag)
+        {
+            out.push(format!("{flag}=…"));
+        } else if is_bearer(word) || is_secret_option(word) {
+            out.push(word.to_owned());
+            if let Some(next) = words.get(index + 1)
+                && (is_bearer(word) || !next.starts_with('-'))
+            {
+                out.push("…".into());
+                index += 1;
+            }
+        } else {
+            out.push(redact_url_word(word));
+        }
+        index += 1;
+    }
+    out
+}
+
+fn redact_url_word(word: &str) -> String {
+    if word.contains("://") {
+        host_of(word)
+    } else {
+        word.to_owned()
+    }
+}
+
+/// Host of an http(s) URL, with userinfo and path removed. Anything else is shortened.
+fn host_of(url: &str) -> String {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let (rest, default_port) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (rest, Some("443"))
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (rest, Some("80"))
+    } else if lower.starts_with("https://") || lower.starts_with("http://") {
+        let rest = if lower.starts_with("https://") {
+            &trimmed["https://".len()..]
+        } else {
+            &trimmed["http://".len()..]
+        };
+        let port = if lower.starts_with("https://") {
+            Some("443")
+        } else {
+            Some("80")
+        };
+        (rest, port)
+    } else {
+        return shorten(trimmed, 40);
+    };
+    let hostport = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let hostport = hostport
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(hostport);
+    if hostport.is_empty() {
+        return shorten(trimmed, 40);
+    }
+    let host = if let Some(inner) = hostport.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("").to_owned()
+    } else if let Some((name, port)) = hostport.rsplit_once(':') {
+        if default_port == Some(port) {
+            name.to_owned()
+        } else {
+            hostport.to_owned()
+        }
+    } else {
+        hostport.to_owned()
+    };
+    if host.is_empty() {
+        shorten(trimmed, 40)
+    } else {
+        host
+    }
+}
+
+/// First four words, secrets removed, cut at 48 characters. Matches `firstWords`.
+fn first_words(command: &str) -> String {
+    let parts = hide_secrets(&unwrap_shell(command).split_whitespace().collect::<Vec<_>>());
+    let head = parts.iter().take(4).cloned().collect::<Vec<_>>().join(" ");
+    let shown = if parts.len() > 4 {
+        format!("{head} …")
+    } else {
+        head
+    };
+    shorten(&shown, 48)
 }
 
 // ---- AppState methods ------------------------------------------------------
@@ -1606,6 +1862,7 @@ impl AppState {
             company_id,
             &self.company_data.agents,
             &self.company_data.projects,
+            self.company_data.projects_known,
         )));
     }
 
@@ -1724,6 +1981,11 @@ impl AppState {
                 EventSideEffect::None
             }
             Event::ApprovalRequested { approval } | Event::ApprovalDecided { approval } => {
+                if approval.status != ApprovalStatus::Pending
+                    && let Some(Dialog::Approve(dialog)) = self.dialog.as_mut()
+                {
+                    dialog.note_counted(approval);
+                }
                 if approval.status == ApprovalStatus::Pending {
                     upsert_by_id(
                         &mut self.company_data.approvals,
@@ -1765,6 +2027,11 @@ impl AppState {
             | Event::UsageCleared { .. } => EventSideEffect::RefreshCompanySummary,
             _ => EventSideEffect::None,
         }
+    }
+
+    pub fn apply_install_event(&mut self, frame: &InstallEventFrame) {
+        let InstallEvent::ConnectChanged { status } = &frame.event;
+        self.connect_status = Some(status.clone());
     }
 }
 
@@ -1827,7 +2094,8 @@ mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
     use zerohead_core::governance::{AgentHold, ApprovalStatus, BudgetScope};
     use zerohead_core::{
-        AdapterKind, AgentStatus, AgentTrust, ApprovalId, BudgetId, Event, RunEvent, RunStatus,
+        AdapterKind, AgentStatus, AgentTrust, ApprovalId, BudgetId, Event, MemoryAuthor, RunEvent,
+        RunStatus,
     };
 
     fn make_agent(id: &str, name: &str, holds: Vec<AgentHold>) -> Agent {
@@ -2070,6 +2338,7 @@ mod tests {
                 pending_approvals: 0,
                 now_ms: 100_000,
                 waiting_for: None,
+                zone: &TimeZone::UTC,
             },
         );
         assert_eq!(line.text, "Held, budget used up");
@@ -2085,6 +2354,7 @@ mod tests {
                 pending_approvals: 0,
                 now_ms: 100_000,
                 waiting_for: None,
+                zone: &TimeZone::UTC,
             },
         );
         assert_eq!(line.text, "Fix login");
@@ -2100,6 +2370,7 @@ mod tests {
                 pending_approvals: 0,
                 now_ms: 100_000,
                 waiting_for: None,
+                zone: &TimeZone::UTC,
             },
         );
         assert_eq!(line.text, "Engineer, idle");
@@ -2130,6 +2401,149 @@ mod tests {
         ];
         assert_eq!(latest_step(&entries), "Running the tests.");
         assert_eq!(latest_step(&[]), "Working.");
+
+        let secret = vec![RunLogEntry {
+            seq: 1,
+            at: 1,
+            event: RunEvent::ToolCall {
+                name: "Bash".into(),
+                summary: "API_KEY=secret echo hello".into(),
+            },
+        }];
+        let line = latest_step(&secret);
+        assert!(!line.contains("secret"), "{line}");
+        assert!(line.contains("API_KEY="), "{line}");
+
+        let url = vec![RunLogEntry {
+            seq: 1,
+            at: 1,
+            event: RunEvent::ToolCall {
+                name: "WebFetch".into(),
+                summary: "https://user:pw@example.com/private/path".into(),
+            },
+        }];
+        let page = latest_step(&url);
+        assert!(page.contains("example.com"), "{page}");
+        assert!(!page.contains("pw"), "{page}");
+        assert!(!page.contains("private"), "{page}");
+    }
+
+    #[test]
+    fn proposal_title_strips_md_without_caring_about_case() {
+        let mut proposal = MemoryProposal {
+            id: "p".into(),
+            path: "knowledge/Refunds.MD".into(),
+            content: String::new(),
+            author: MemoryAuthor {
+                name: "Ada".into(),
+                id: "a1".into(),
+            },
+            message: String::new(),
+            created_at: 0,
+        };
+        assert_eq!(proposal_title(&proposal), "Refunds");
+        proposal.path = "knowledge/Refunds.Md".into();
+        assert_eq!(proposal_title(&proposal), "Refunds");
+        proposal.path = ".md".into();
+        assert_eq!(proposal_title(&proposal), ".md");
+    }
+
+    #[test]
+    fn sidebar_count_ignores_approvals_that_are_not_pending() {
+        let pending = make_approval("ap1", "a1", "One");
+        let mut decided = make_approval("ap2", "a1", "Two");
+        decided.status = ApprovalStatus::Approved;
+        assert_eq!(pending_by_agent(&[pending, decided], "a1"), 1);
+        assert_eq!(pending_by_agent(&[], "a1"), 0);
+    }
+
+    #[test]
+    fn finished_today_and_pause_clocks_follow_the_given_offset() {
+        use jiff::civil::date;
+        use jiff::tz::Offset;
+
+        let plus_ten = TimeZone::fixed(Offset::from_hours(10).unwrap());
+        let now = date(2024, 6, 15)
+            .at(12, 0, 0, 0)
+            .to_zoned_datetime(plus_ten.clone())
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+        // 2024-06-14 20:00 UTC is 2024-06-15 06:00 at UTC+10, so it is today there and not in UTC.
+        let mut early = make_run("r-early", "a1", RunStatus::Succeeded);
+        early.finished_at = Some(
+            date(2024, 6, 14)
+                .at(20, 0, 0, 0)
+                .to_zoned_datetime(TimeZone::UTC)
+                .unwrap()
+                .timestamp()
+                .as_millisecond(),
+        );
+        let local = finished_today(std::slice::from_ref(&early), now, 5, &plus_ten);
+        assert_eq!(local.len(), 1);
+        let utc = finished_today(std::slice::from_ref(&early), now, 5, &TimeZone::UTC);
+        assert!(utc.is_empty());
+
+        let until = date(2024, 6, 15)
+            .at(15, 20, 0, 0)
+            .to_zoned_datetime(plus_ten.clone())
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+        assert_eq!(clock_time(until, now, &plus_ten), "15:20");
+        let tomorrow = date(2024, 6, 16)
+            .at(15, 20, 0, 0)
+            .to_zoned_datetime(plus_ten.clone())
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+        assert_eq!(clock_time(tomorrow, now, &plus_ten), "16 Jun 15:20");
+        assert!(!clock_time(until, now, &plus_ten).contains("UTC"));
+    }
+
+    #[test]
+    fn refresh_intent_reconnects_only_when_disconnected() {
+        assert_eq!(
+            refresh_intent(&ConnectionStatus::Connected),
+            RefreshIntent::Reload
+        );
+        assert_eq!(
+            refresh_intent(&ConnectionStatus::Disconnected("closed".into())),
+            RefreshIntent::Reconnect
+        );
+        assert_eq!(
+            refresh_intent(&ConnectionStatus::Reconnecting),
+            RefreshIntent::Wait
+        );
+        assert_eq!(
+            refresh_intent(&ConnectionStatus::Connecting),
+            RefreshIntent::Wait
+        );
+    }
+
+    #[test]
+    fn connect_changed_is_stored_and_not_drawn_as_a_screen() {
+        use zerohead_core::connect::{ConnectStatus, InstallEvent, InstallEventFrame, RelayState};
+        let mut app = AppState::default();
+        let status = ConnectStatus {
+            linked: false,
+            service_url: None,
+            computer_id: None,
+            account: None,
+            relay: RelayState::NotLinked,
+            detail: None,
+            retry_at: None,
+            devices: vec![],
+            pairing: None,
+        };
+        app.apply_install_event(&InstallEventFrame {
+            seq: 1,
+            event: InstallEvent::ConnectChanged {
+                status: status.clone(),
+            },
+        });
+        assert_eq!(app.connect_status, Some(status));
+        assert_eq!(app.screen, Screen::Home);
     }
 
     #[test]

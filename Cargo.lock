@@ -1702,6 +1702,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link",
 ]
 
 [[package]]
@@ -4695,6 +4696,7 @@ version = "0.1.2"
 dependencies = [
  "crossterm",
  "futures-util",
+ "jiff",
  "ratatui",
  "serde",
  "serde_json",

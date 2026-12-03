@@ -9,16 +9,21 @@ pub mod ui;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crossterm::event::{Event as CrosstermEvent, EventStream, KeyEventKind};
 use futures_util::StreamExt;
 use thiserror::Error;
-use zerohead_core::{Event, RpcError, now_ms};
+use tokio::sync::mpsc;
+use zerohead_core::harness::HarnessInfo;
+use zerohead_core::{Event, RpcError, RunId, RunLogEntry, now_ms};
 
-use crate::client::{RpcClient, ServerMessage};
+use crate::client::{RpcClient, ServerMessage, SocketFlags};
 use crate::state::{
-    ActionPostEffect, ActionResult, AppState, ConnectionStatus, EventSideEffect, KeyAction,
+    ActionPostEffect, ActionResult, AppState, CompanyData, ConnectionStatus, EventSideEffect,
+    KeyAction, RefreshIntent, refresh_intent,
 };
 use crate::theme::ColorMode;
 
@@ -63,7 +68,7 @@ pub async fn run(options: TuiOptions) -> Result<(), TuiError> {
     let Target::Local { home, addr } = options.target;
 
     // Sign in before taking over the terminal so connection/pairing errors print cleanly.
-    let (client, login, mut server_rx) = RpcClient::connect_local(&home, addr).await?;
+    let (client, login, server_rx, flags) = RpcClient::connect_local(&home, addr).await?;
     let api_level = login.server.as_ref().map(|s| s.api_level).unwrap_or(0);
 
     let companies = client.load_companies().await?;
@@ -79,6 +84,7 @@ pub async fn run(options: TuiOptions) -> Result<(), TuiError> {
             || std::env::var("ZEROHEAD_NO_MOTION")
                 .ok()
                 .is_some_and(|v| !v.is_empty() && v != "0"),
+        local_zone: jiff::tz::TimeZone::system(),
         ..AppState::default()
     };
 
@@ -94,29 +100,69 @@ pub async fn run(options: TuiOptions) -> Result<(), TuiError> {
     let mut terminal = ratatui::init();
     let result = event_loop(
         &mut terminal,
-        &client,
-        &mut server_rx,
+        client,
+        server_rx,
+        flags,
         &mut app,
         api_level,
         mode,
+        home,
+        addr,
     )
     .await;
     ratatui::restore();
     result
 }
 
+enum LoopNote {
+    Snapshot {
+        generation: u64,
+        harnesses: Option<Option<Vec<HarnessInfo>>>,
+        data: Option<Box<CompanyData>>,
+    },
+    RunLog {
+        generation: u64,
+        run_id: RunId,
+        entries: Option<Vec<RunLogEntry>>,
+    },
+    Reconnect {
+        result: Result<(RpcClient, mpsc::Receiver<ServerMessage>, Arc<SocketFlags>), String>,
+    },
+}
+
+struct RefreshGate {
+    inflight: bool,
+    pending: bool,
+    subscribe: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
-    client: &RpcClient,
-    server_rx: &mut tokio::sync::mpsc::Receiver<ServerMessage>,
+    mut client: RpcClient,
+    server_rx: mpsc::Receiver<ServerMessage>,
+    mut flags: Arc<SocketFlags>,
     app: &mut AppState,
     api_level: u32,
     mode: ColorMode,
+    home: PathBuf,
+    addr: SocketAddr,
 ) -> Result<(), TuiError> {
     let mut input = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let (action_tx, mut action_rx) = tokio::sync::mpsc::unbounded_channel::<ActionResult>();
+    let (action_tx, mut action_rx) = mpsc::unbounded_channel::<ActionResult>();
+    let (note_tx, mut note_rx) = mpsc::unbounded_channel::<LoopNote>();
+    let mut events = Some(server_rx);
+    let mut generation: u64 = 0;
+    let mut gate = RefreshGate {
+        inflight: false,
+        pending: false,
+        subscribe: false,
+    };
+    let mut reconnecting = false;
+    // One automatic reconnect per drop. A failed attempt leaves Disconnected until `r`.
+    let mut auto_used = false;
 
     loop {
         terminal.draw(|frame| ui::render(frame, app, now_ms(), mode))?;
@@ -126,18 +172,78 @@ async fn event_loop(
                 if !app.reduce_motion {
                     app.running_line_tick = app.running_line_tick.wrapping_add(1);
                 }
+                if flags.overflow.swap(false, Ordering::Relaxed) {
+                    request_refresh(
+                        &client, app, api_level, generation, false, &note_tx, &mut gate,
+                    );
+                }
+                if flags.closed.swap(false, Ordering::Relaxed) {
+                    on_socket_closed(
+                        app, &mut reconnecting, &mut auto_used, &home, addr, &note_tx,
+                    );
+                }
+            }
+            maybe_note = note_rx.recv() => {
+                let Some(note) = maybe_note else { break };
+                match note {
+                    LoopNote::Snapshot { generation: note_gen, harnesses, data } => {
+                        gate.inflight = false;
+                        if note_gen == generation {
+                            if let Some(harnesses) = harnesses {
+                                app.harnesses = harnesses;
+                            }
+                            if let Some(data) = data {
+                                app.company_data = *data;
+                            }
+                        }
+                        if gate.pending || note_gen != generation {
+                            request_refresh(
+                                &client, app, api_level, generation, false, &note_tx, &mut gate,
+                            );
+                        }
+                    }
+                    LoopNote::RunLog { generation: note_gen, run_id, entries } => {
+                        if note_gen == generation
+                            && let Some(entries) = entries
+                        {
+                            app.company_data.run_logs.insert(run_id, entries);
+                        }
+                    }
+                    LoopNote::Reconnect { result } => {
+                        reconnecting = false;
+                        match result {
+                            Ok((new_client, new_events, new_flags)) => {
+                                client = new_client;
+                                events = Some(new_events);
+                                flags = new_flags;
+                                app.connection = ConnectionStatus::Connected;
+                                auto_used = false;
+                                request_refresh(
+                                    &client, app, api_level, generation, true, &note_tx, &mut gate,
+                                );
+                            }
+                            Err(message) => {
+                                events = None;
+                                app.connection = ConnectionStatus::Disconnected(message);
+                            }
+                        }
+                    }
+                }
             }
             maybe_action = action_rx.recv() => {
                 if let Some(result) = maybe_action {
                     match app.apply_action_result(result) {
                         ActionPostEffect::None => {}
-                        ActionPostEffect::SubscribeAndLoad(company_id) => {
-                            if client.subscribe_company(&company_id).await.is_ok() {
-                                refresh_active_company(client, app, api_level).await;
-                            }
+                        ActionPostEffect::SubscribeAndLoad(_) => {
+                            generation = generation.wrapping_add(1);
+                            request_refresh(
+                                &client, app, api_level, generation, true, &note_tx, &mut gate,
+                            );
                         }
                         ActionPostEffect::RefreshCompanySummary => {
-                            refresh_active_company(client, app, api_level).await;
+                            request_refresh(
+                                &client, app, api_level, generation, false, &note_tx, &mut gate,
+                            );
                         }
                     }
                 }
@@ -152,31 +258,38 @@ async fn event_loop(
                     match app.handle_key(key) {
                         KeyAction::Quit => break,
                         KeyAction::None => {}
-                        KeyAction::Refresh => {
-                            refresh_active_company(client, app, api_level).await;
-                        }
+                        KeyAction::Refresh => match refresh_intent(&app.connection) {
+                            RefreshIntent::Reload => request_refresh(
+                                &client, app, api_level, generation, false, &note_tx, &mut gate,
+                            ),
+                            RefreshIntent::Reconnect => begin_reconnect(
+                                app, &mut reconnecting, &home, addr, &note_tx,
+                            ),
+                            RefreshIntent::Wait => {}
+                        },
                         KeyAction::SwitchCompany(next_id) => {
-                            if let Some(prev_id) = app.active_company_id.as_ref() {
-                                let _ = client.unsubscribe_company(prev_id).await;
+                            generation = generation.wrapping_add(1);
+                            if let Some(prev_id) = app.active_company_id.clone() {
+                                let old = client.clone();
+                                tokio::spawn(async move {
+                                    let _ = old.unsubscribe_company(&prev_id).await;
+                                });
                             }
-                            app.active_company_id = Some(next_id.clone());
-                            app.company_data = Default::default();
+                            app.active_company_id = Some(next_id);
+                            app.company_data = CompanyData::default();
                             app.scroll = 0;
                             app.selected_need = 0;
                             app.show_all_needs = false;
                             app.status_notice = None;
-                            if client.subscribe_company(&next_id).await.is_ok() {
-                                refresh_active_company(client, app, api_level).await;
-                            }
+                            request_refresh(
+                                &client, app, api_level, generation, true, &note_tx, &mut gate,
+                            );
                         }
                         KeyAction::CreateCompany(params) => {
                             let c = client.clone();
                             let tx = action_tx.clone();
                             tokio::spawn(async move {
-                                let res = c
-                                    .create_company(&params)
-                                    .await
-                                    .map_err(format_tui_error);
+                                let res = c.create_company(&params).await.map_err(format_tui_error);
                                 let _ = tx.send(ActionResult::CreateCompany(res));
                             });
                         }
@@ -221,7 +334,12 @@ async fn event_loop(
                     }
                 }
             }
-            maybe_msg = server_rx.recv() => {
+            maybe_msg = async {
+                match events.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 match maybe_msg {
                     Some(ServerMessage::Event(frame)) => {
                         let effect = app.apply_event(&frame);
@@ -229,21 +347,34 @@ async fn event_loop(
                             EventSideEffect::None => {}
                             EventSideEffect::LoadRunLog => {
                                 if let Event::RunStarted { ref run } = frame.event
-                                    && let Some(company_id) = app.active_company_id.as_ref()
-                                    && let Ok(entries) = client.load_run_log(company_id, &run.id).await
+                                    && let Some(company_id) = app.active_company_id.clone()
                                 {
-                                    app.company_data.run_logs.insert(run.id.clone(), entries);
+                                    let run_id = run.id.clone();
+                                    let loader = client.clone();
+                                    let tx = note_tx.clone();
+                                    let note_gen = generation;
+                                    tokio::spawn(async move {
+                                        let entries = loader.load_run_log(&company_id, &run_id).await.ok();
+                                        let _ = tx.send(LoopNote::RunLog {
+                                            generation: note_gen,
+                                            run_id,
+                                            entries,
+                                        });
+                                    });
                                 }
                             }
                             EventSideEffect::RefreshCompanySummary => {
-                                refresh_active_company(client, app, api_level).await;
+                                request_refresh(
+                                    &client, app, api_level, generation, false, &note_tx, &mut gate,
+                                );
                             }
                         }
                     }
-                    Some(ServerMessage::InstallEvent(_)) => {}
+                    Some(ServerMessage::InstallEvent(frame)) => app.apply_install_event(&frame),
                     Some(ServerMessage::Closed) | None => {
-                        app.connection = ConnectionStatus::Disconnected(
-                            "the server closed the connection".into(),
+                        events = None;
+                        on_socket_closed(
+                            app, &mut reconnecting, &mut auto_used, &home, addr, &note_tx,
                         );
                     }
                 }
@@ -254,17 +385,97 @@ async fn event_loop(
     Ok(())
 }
 
-async fn refresh_active_company(client: &RpcClient, app: &mut AppState, api_level: u32) {
-    if let Ok(harnesses) = client.load_harnesses(api_level).await {
-        app.harnesses = harnesses;
+fn on_socket_closed(
+    app: &mut AppState,
+    reconnecting: &mut bool,
+    auto_used: &mut bool,
+    home: &std::path::Path,
+    addr: SocketAddr,
+    note_tx: &mpsc::UnboundedSender<LoopNote>,
+) {
+    if *reconnecting || matches!(app.connection, ConnectionStatus::Disconnected(_)) {
+        return;
     }
-    if let Some(company_id) = app.active_company_id.as_ref()
-        && let Ok(snapshot) = client
-            .load_company_snapshot(company_id, api_level, app.harnesses.as_deref())
+    if *auto_used {
+        app.connection = ConnectionStatus::Disconnected("the server closed the connection".into());
+        return;
+    }
+    *auto_used = true;
+    begin_reconnect(app, reconnecting, home, addr, note_tx);
+}
+
+fn begin_reconnect(
+    app: &mut AppState,
+    reconnecting: &mut bool,
+    home: &std::path::Path,
+    addr: SocketAddr,
+    note_tx: &mpsc::UnboundedSender<LoopNote>,
+) {
+    if *reconnecting {
+        return;
+    }
+    *reconnecting = true;
+    app.connection = ConnectionStatus::Reconnecting;
+    let home = home.to_path_buf();
+    let tx = note_tx.clone();
+    tokio::spawn(async move {
+        let result = match RpcClient::connect_local(&home, addr).await {
+            Ok((client, _login, events, flags)) => Ok((client, events, flags)),
+            Err(error) => Err(format_tui_error(error)),
+        };
+        let _ = tx.send(LoopNote::Reconnect { result });
+    });
+}
+
+/// One company snapshot in flight. A newer request waits and runs when this one finishes,
+/// and a result from an older generation is dropped.
+fn request_refresh(
+    client: &RpcClient,
+    app: &AppState,
+    api_level: u32,
+    generation: u64,
+    subscribe: bool,
+    note_tx: &mpsc::UnboundedSender<LoopNote>,
+    gate: &mut RefreshGate,
+) {
+    if subscribe {
+        gate.subscribe = true;
+    }
+    if !matches!(app.connection, ConnectionStatus::Connected) {
+        gate.pending = true;
+        return;
+    }
+    let Some(company_id) = app.active_company_id.clone() else {
+        gate.pending = false;
+        gate.subscribe = false;
+        return;
+    };
+    if gate.inflight {
+        gate.pending = true;
+        return;
+    }
+    gate.inflight = true;
+    gate.pending = false;
+    let do_subscribe = gate.subscribe;
+    gate.subscribe = false;
+    let client = client.clone();
+    let tx = note_tx.clone();
+    tokio::spawn(async move {
+        if do_subscribe {
+            let _ = client.subscribe_company(&company_id).await;
+        }
+        let harnesses = client.load_harnesses(api_level).await.ok();
+        let harness_ref = harnesses.as_ref().and_then(|list| list.as_deref());
+        let data = client
+            .load_company_snapshot(&company_id, api_level, harness_ref)
             .await
-    {
-        app.company_data = snapshot;
-    }
+            .ok();
+        let _ = tx.send(LoopNote::Snapshot {
+            generation,
+            harnesses,
+            data: data.map(Box::new),
+        });
+    });
 }
 
 fn format_tui_error(err: TuiError) -> String {

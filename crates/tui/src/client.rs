@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -49,6 +49,22 @@ pub enum ServerMessage {
 
 type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, TuiError>>>>>;
 
+/// Shared with the socket reader. A full event channel sets `overflow` and drops the frame.
+/// `closed` is set when the socket ends, even if the event channel cannot take `Closed`.
+#[derive(Debug, Default)]
+pub struct SocketFlags {
+    pub overflow: AtomicBool,
+    pub closed: AtomicBool,
+}
+
+fn deliver(event_tx: &mpsc::Sender<ServerMessage>, flags: &SocketFlags, message: ServerMessage) {
+    match event_tx.try_send(message) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => flags.overflow.store(true, Ordering::Relaxed),
+        Err(mpsc::error::TrySendError::Closed(_)) => flags.closed.store(true, Ordering::Relaxed),
+    }
+}
+
 #[derive(Clone)]
 pub struct RpcClient {
     outbound: mpsc::UnboundedSender<String>,
@@ -61,7 +77,15 @@ impl RpcClient {
     pub async fn connect_with_token(
         addr: SocketAddr,
         token: &str,
-    ) -> Result<(Self, AuthLoginResult, mpsc::Receiver<ServerMessage>), TuiError> {
+    ) -> Result<
+        (
+            Self,
+            AuthLoginResult,
+            mpsc::Receiver<ServerMessage>,
+            Arc<SocketFlags>,
+        ),
+        TuiError,
+    > {
         let url = format!("ws://{addr}/ws");
         let (socket, _) = tokio_tungstenite::connect_async(&url)
             .await
@@ -71,6 +95,7 @@ impl RpcClient {
         let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
         let (event_tx, event_rx) = mpsc::channel::<ServerMessage>(256);
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let flags = Arc::new(SocketFlags::default());
 
         let write_task = tokio::spawn(async move {
             while let Some(text) = outbound_rx.recv().await {
@@ -81,11 +106,13 @@ impl RpcClient {
         });
 
         let pending_reader = Arc::clone(&pending);
+        let flags_reader = Arc::clone(&flags);
         tokio::spawn(async move {
             while let Some(item) = reader.next().await {
                 match item {
                     Ok(Message::Text(text)) => {
-                        dispatch_frame(text.as_str(), &pending_reader, &event_tx).await;
+                        dispatch_frame(text.as_str(), &pending_reader, &event_tx, &flags_reader)
+                            .await;
                     }
                     Ok(Message::Close(_)) | Err(_) => break,
                     Ok(_) => {}
@@ -96,7 +123,8 @@ impl RpcClient {
             for (_, tx) in map.drain() {
                 let _ = tx.send(Err(TuiError::ConnectionClosed));
             }
-            let _ = event_tx.send(ServerMessage::Closed).await;
+            flags_reader.closed.store(true, Ordering::Relaxed);
+            let _ = event_tx.try_send(ServerMessage::Closed);
         });
 
         let client = Self {
@@ -114,7 +142,7 @@ impl RpcClient {
             )
             .await?;
 
-        Ok((client, login, event_rx))
+        Ok((client, login, event_rx, flags))
     }
 
     /// Connects to a local server using `<home>/tui-device.json`, automatically pairing once
@@ -122,7 +150,15 @@ impl RpcClient {
     pub async fn connect_local(
         home: &Path,
         addr: SocketAddr,
-    ) -> Result<(Self, AuthLoginResult, mpsc::Receiver<ServerMessage>), TuiError> {
+    ) -> Result<
+        (
+            Self,
+            AuthLoginResult,
+            mpsc::Receiver<ServerMessage>,
+            Arc<SocketFlags>,
+        ),
+        TuiError,
+    > {
         let saved = auth::load_device(home)?;
         if let Some(device) = saved {
             match Self::connect_with_token(addr, &device.token).await {
@@ -366,17 +402,24 @@ impl RpcClient {
             Ok(res) => data.runs = res.runs,
             Err(_) => data.partial_error = true,
         }
-        if let Ok(res) = tasks {
-            data.tasks = res.tasks;
+        match tasks {
+            Ok(res) => data.tasks = res.tasks,
+            Err(_) => data.partial_error = true,
         }
-        if let Ok(res) = projects {
-            data.projects = res.projects;
+        match projects {
+            Ok(res) => {
+                data.projects = res.projects;
+                data.projects_known = true;
+            }
+            Err(_) => data.partial_error = true,
         }
-        if let Ok(res) = pages {
-            data.memory_pages = res.pages;
+        match pages {
+            Ok(res) => data.memory_pages = res.pages,
+            Err(_) => data.partial_error = true,
         }
-        if let Ok(res) = costs {
-            data.costs = Some(res.rows);
+        match costs {
+            Ok(res) => data.costs = Some(res.rows),
+            Err(_) => data.partial_error = true,
         }
 
         if api_level >= SEEN_MARK_API_LEVEL {
@@ -429,19 +472,26 @@ impl RpcClient {
     }
 }
 
-async fn dispatch_frame(text: &str, pending: &PendingMap, event_tx: &mpsc::Sender<ServerMessage>) {
+async fn dispatch_frame(
+    text: &str,
+    pending: &PendingMap,
+    event_tx: &mpsc::Sender<ServerMessage>,
+    flags: &SocketFlags,
+) {
     let Ok(raw) = serde_json::from_str::<Value>(text) else {
         return;
     };
     if raw.get("event").is_some() {
         if raw.get("company_id").is_some() {
             if let Ok(frame) = serde_json::from_value::<EventFrame>(raw) {
-                let _ = event_tx.send(ServerMessage::Event(Box::new(frame))).await;
+                deliver(event_tx, flags, ServerMessage::Event(Box::new(frame)));
             }
         } else if let Ok(frame) = serde_json::from_value::<InstallEventFrame>(raw) {
-            let _ = event_tx
-                .send(ServerMessage::InstallEvent(Box::new(frame)))
-                .await;
+            deliver(
+                event_tx,
+                flags,
+                ServerMessage::InstallEvent(Box::new(frame)),
+            );
         }
         return;
     }
@@ -462,5 +512,51 @@ async fn dispatch_frame(text: &str, pending: &PendingMap, event_tx: &mpsc::Sende
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_full_event_channel_still_delivers_the_rpc_response() {
+        let (event_tx, _event_rx) = mpsc::channel(1);
+        event_tx.try_send(ServerMessage::Closed).unwrap();
+        let flags = SocketFlags::default();
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = oneshot::channel();
+        pending.lock().await.insert("7".into(), tx);
+
+        let response = r#"{"id":"7","ok":true,"result":{"ready":true}}"#;
+        let dispatched = tokio::time::timeout(
+            Duration::from_millis(200),
+            dispatch_frame(response, &pending, &event_tx, &flags),
+        )
+        .await;
+        assert!(
+            dispatched.is_ok(),
+            "a full event channel must not stall the reader"
+        );
+        let value = rx.await.unwrap().unwrap();
+        assert_eq!(value["ready"], true);
+
+        deliver(
+            &event_tx,
+            &flags,
+            ServerMessage::Event(Box::new(EventFrame {
+                company_id: CompanyId::from("c1"),
+                seq: 1,
+                event: zerohead_core::Event::CompanyUpdated {
+                    company: Company {
+                        id: CompanyId::from("c1"),
+                        name: "Acme".into(),
+                        created_at: 0,
+                        updated_at: 0,
+                    },
+                },
+            })),
+        );
+        assert!(flags.overflow.load(Ordering::Relaxed));
     }
 }

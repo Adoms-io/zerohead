@@ -19,8 +19,8 @@ use crate::actions::{
 use crate::state::{
     AgentLineContext, AgentsState, AgentsStateResult, AppState, ConnectionStatus, FaceRing,
     NEEDS_SHOWN, NeedItem, Screen, agent_line, ago_words, as_sentence, finished_today,
-    format_money_e7, home_sentence, latest_step, next_month_reset_utc, proposal_title, short_ago,
-    short_duration, visible_needs, waiting_for_harness, waiting_words,
+    format_money_e7, home_sentence, latest_step, next_month_reset_utc, pending_by_agent,
+    proposal_title, short_ago, short_duration, visible_needs, waiting_for_harness, waiting_words,
 };
 use crate::theme::{ColorMode, Palette};
 
@@ -338,12 +338,6 @@ fn render_sidebar(
             .iter()
             .map(|t| (t.id.as_str(), t.title.as_str()))
             .collect();
-        let mut pending_by_agent: HashMap<&str, usize> = HashMap::new();
-        for approval in &app.company_data.approvals {
-            *pending_by_agent
-                .entry(approval.agent_id.as_str())
-                .or_insert(0) += 1;
-        }
         let mut running_by_agent: HashMap<&str, &Run> = HashMap::new();
         if let Some(res) = result {
             for run in &res.running {
@@ -369,12 +363,13 @@ fn render_sidebar(
                 &AgentLineContext {
                     running_run,
                     task_title,
-                    pending_approvals: pending_by_agent
-                        .get(agent.id.as_str())
-                        .copied()
-                        .unwrap_or(0),
+                    pending_approvals: pending_by_agent(
+                        &app.company_data.approvals,
+                        agent.id.as_str(),
+                    ),
                     now_ms,
                     waiting_for: waiting,
+                    zone: &app.local_zone,
                 },
             );
             let (glyph, glyph_style) = match line.ring {
@@ -744,7 +739,7 @@ fn render_home(
                     "Finished today",
                     Style::default().fg(palette.text_muted),
                 )));
-                let done = finished_today(&app.company_data.runs, now_ms, 5);
+                let done = finished_today(&app.company_data.runs, now_ms, 5, &app.local_zone);
                 if done.is_empty() {
                     lines.push(Line::from(Span::styled(
                         "Nothing has finished today.",
@@ -1226,6 +1221,53 @@ fn render_dialog(frame: &mut Frame, area: Rect, dialog: &Dialog, now_ms: i64, pa
     }
 }
 
+/// The once-only sentence from the app's external-action card. Pinned with Confirm.
+const EXTERNAL_ONCE_ONLY: &str = "Approving lets this one call run, once, with exactly these arguments. A call with any other arguments needs a new approval.";
+
+/// One source row per visual row, so `body_scroll` moves through a long summary
+/// instead of jumping past a single wrapped line.
+fn push_text(lines: &mut Vec<Line<'static>>, text: &str, width: u16, style: Style) {
+    let width = usize::from(width.max(1));
+    if text.is_empty() {
+        lines.push(Line::from(Span::styled(String::new(), style)));
+        return;
+    }
+    for source in text.split('\n') {
+        if source.is_empty() {
+            lines.push(Line::from(Span::styled(String::new(), style)));
+            continue;
+        }
+        let mut rest = source;
+        while !rest.is_empty() {
+            let mut end = 0;
+            for (count, (index, ch)) in rest.char_indices().enumerate() {
+                if count == width {
+                    break;
+                }
+                end = index + ch.len_utf8();
+            }
+            let (chunk, next) = rest.split_at(end);
+            lines.push(Line::from(Span::styled(chunk.to_owned(), style)));
+            rest = next;
+        }
+    }
+}
+
+fn text_rows(text: &str, width: u16) -> u16 {
+    let width = usize::from(width.max(1));
+    text.split('\n')
+        .map(|line| {
+            let n = line.chars().count();
+            if n == 0 {
+                1
+            } else {
+                u16::try_from(n.div_ceil(width)).unwrap_or(u16::MAX)
+            }
+        })
+        .sum::<u16>()
+        .max(1)
+}
+
 fn render_approve_dialog(
     frame: &mut Frame,
     area: Rect,
@@ -1234,7 +1276,7 @@ fn render_approve_dialog(
     palette: &Palette,
 ) {
     let w = area.width.saturating_sub(4).min(68);
-    let h = area.height.saturating_sub(2).min(17);
+    let h = area.height.saturating_sub(2).clamp(14, 36);
     let popup = centered_rect(w, h, area);
     frame.render_widget(Clear, popup);
 
@@ -1251,7 +1293,7 @@ fn render_approve_dialog(
         return;
     }
 
-    let mut lines: Vec<Line<'static>> = vec![
+    let mut body: Vec<Line<'static>> = vec![
         Line::from(Span::styled(
             format!(
                 "{} asked {}.",
@@ -1269,60 +1311,86 @@ fn render_approve_dialog(
     ];
 
     if let Some(task_label) = dialog.task_label.as_deref() {
-        lines.push(Line::from(Span::styled(
+        body.push(Line::from(Span::styled(
             task_label.to_owned(),
             Style::default().fg(palette.text_muted),
         )));
     }
 
+    // An outside call shows the arguments it is bound to, and not `details`.
+    // The summary is the same text the app shows: already redacted, not cut further.
     if let Some(ext) = dialog.approval.external.as_ref() {
-        lines.push(Line::from(Span::styled(
-            format!("Calls {} on {}.", ext.tool, ext.connector_name),
+        push_text(
+            &mut body,
+            &format!("Calls {} on {}.", ext.tool, ext.connector_name),
+            padded.width,
             Style::default().fg(palette.text_secondary),
-        )));
+        );
+        push_text(
+            &mut body,
+            "Arguments, as the agent gave them (secrets removed, long values cut)",
+            padded.width,
+            Style::default().fg(palette.text_muted),
+        );
         let summary = ext.arguments_summary.trim();
-        if !summary.is_empty() {
-            lines.push(Line::from(Span::styled(
-                truncate(summary, (padded.width as usize).saturating_mul(2)),
-                Style::default().fg(palette.text),
-            )));
-        }
+        let shown = if summary.is_empty() {
+            "(no arguments)"
+        } else {
+            summary
+        };
+        push_text(
+            &mut body,
+            shown,
+            padded.width,
+            Style::default().fg(palette.text),
+        );
     } else {
         let details = dialog.approval.details.trim();
         if details.is_empty() {
-            lines.push(Line::from(Span::styled(
+            body.push(Line::from(Span::styled(
                 "The agent gave no details.",
                 Style::default().fg(palette.text_muted),
             )));
         } else {
-            let compact: String = details
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .take(2)
-                .collect::<Vec<_>>()
-                .join(" ");
-            lines.push(Line::from(Span::styled(
-                truncate(&compact, (padded.width as usize).saturating_mul(2)),
+            push_text(
+                &mut body,
+                details,
+                padded.width,
                 Style::default().fg(palette.text_secondary),
-            )));
+            );
         }
     }
 
-    lines.push(Line::raw(""));
+    let approve_active = dialog.decision == ApprovalDecision::Approved;
+    let mut pinned: Vec<Line<'static>> = Vec::new();
+    if dialog.approval.external.is_some() {
+        pinned.push(Line::from(Span::styled(
+            EXTERNAL_ONCE_ONLY,
+            Style::default().fg(palette.text_muted),
+        )));
+    }
+    if let Some(counted) = dialog.counted_decision_line() {
+        pinned.push(Line::from(Span::styled(
+            counted,
+            Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
 
     if let Some(stale) = dialog.stale.as_deref() {
-        lines.push(Line::from(Span::styled(
+        pinned.push(Line::from(Span::styled(
             format!("▲ {stale}"),
             Style::default().fg(palette.text),
         )));
-        lines.push(Line::raw(""));
-        lines.push(Line::from(Span::styled(
+        pinned.push(Line::raw(""));
+        pinned.push(Line::from(Span::styled(
             "Press Esc to close.",
             Style::default().fg(palette.text_muted),
         )));
     } else {
-        lines.push(Line::from(vec![
+        body.push(Line::raw(""));
+        body.push(Line::from(vec![
             Span::styled(
                 "Reason (optional)  ",
                 Style::default()
@@ -1334,14 +1402,13 @@ fn render_approve_dialog(
                 Style::default().fg(palette.text_muted),
             ),
         ]));
-        lines.push(input_line(
+        body.push(input_line(
             &dialog.reason,
             "Add a note for the agent",
             dialog.focus == ApproveFocus::Reason && !dialog.submitting,
             palette,
         ));
 
-        let approve_active = dialog.decision == ApprovalDecision::Approved;
         let dec_focused = dialog.focus == ApproveFocus::Decision;
         let approve_tag = if approve_active {
             "[● Approve]"
@@ -1353,7 +1420,7 @@ fn render_approve_dialog(
         } else {
             "[  Reject]"
         };
-        lines.push(Line::from(vec![
+        body.push(Line::from(vec![
             Span::styled(
                 if dec_focused {
                     "▸ Decision: "
@@ -1393,23 +1460,22 @@ fn render_approve_dialog(
             ),
         ]));
 
-        let verb = if approve_active { "Approve" } else { "Reject" };
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{verb} this request? {} will be woken once and told your decision.",
-                dialog.agent_name
-            ),
-            Style::default().fg(palette.text_secondary),
-        )));
-
         if let Some(err) = dialog.error.as_deref() {
-            lines.push(Line::from(Span::styled(
+            pinned.push(Line::from(Span::styled(
                 format!("▲ {err}"),
                 Style::default().fg(palette.text),
             )));
         }
-
-        lines.push(Line::raw(""));
+        let verb = if approve_active { "Approve" } else { "Reject" };
+        let wake = format!(
+            "{verb} this request? {} will be woken once and told your decision.",
+            dialog.agent_name
+        );
+        pinned.push(Line::from(Span::styled(
+            wake,
+            Style::default().fg(palette.text_secondary),
+        )));
+        pinned.push(Line::raw(""));
         let confirm_label = if dialog.submitting {
             "Saving…"
         } else if approve_active {
@@ -1417,7 +1483,7 @@ fn render_approve_dialog(
         } else {
             "Confirm rejection"
         };
-        lines.push(Line::from(vec![
+        pinned.push(Line::from(vec![
             button_span(
                 confirm_label,
                 dialog.focus == ApproveFocus::Confirm && !dialog.submitting,
@@ -1432,11 +1498,50 @@ fn render_approve_dialog(
         ]));
     }
 
+    let mut pinned_rows = 0u16;
+    if dialog.approval.external.is_some() {
+        pinned_rows = pinned_rows.saturating_add(text_rows(EXTERNAL_ONCE_ONLY, padded.width));
+    }
+    if dialog.counted_decision_line().is_some() {
+        pinned_rows = pinned_rows.saturating_add(1);
+    }
+    if let Some(stale) = dialog.stale.as_deref() {
+        pinned_rows = pinned_rows.saturating_add(text_rows(&format!("▲ {stale}"), padded.width));
+        pinned_rows = pinned_rows.saturating_add(2);
+    } else {
+        if let Some(err) = dialog.error.as_deref() {
+            pinned_rows = pinned_rows.saturating_add(text_rows(&format!("▲ {err}"), padded.width));
+        }
+        let verb = if approve_active { "Approve" } else { "Reject" };
+        let wake = format!(
+            "{verb} this request? {} will be woken once and told your decision.",
+            dialog.agent_name
+        );
+        pinned_rows = pinned_rows.saturating_add(text_rows(&wake, padded.width));
+        pinned_rows = pinned_rows.saturating_add(2);
+    }
+    let pinned_rows = pinned_rows.min(padded.height.saturating_sub(1)).max(1);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(padded.height.saturating_sub(pinned_rows)),
+            Constraint::Length(pinned_rows),
+        ])
+        .split(padded);
+
+    let surface = Style::default().bg(palette.raised_bg);
     frame.render_widget(
-        Paragraph::new(lines)
-            .style(Style::default().bg(palette.raised_bg))
+        Paragraph::new(body)
+            .style(surface)
+            .wrap(Wrap { trim: false })
+            .scroll((dialog.body_scroll, 0)),
+        chunks[0],
+    );
+    frame.render_widget(
+        Paragraph::new(pinned)
+            .style(surface)
             .wrap(Wrap { trim: false }),
-        padded,
+        chunks[1],
     );
 }
 
@@ -1520,7 +1625,7 @@ fn render_acknowledge_dialog(
 
 fn render_budget_dialog(frame: &mut Frame, area: Rect, dialog: &BudgetDialog, palette: &Palette) {
     let w = area.width.saturating_sub(4).min(68);
-    let h = area.height.saturating_sub(2).min(19);
+    let h = area.height.saturating_sub(2).clamp(16, 28);
     let popup = centered_rect(w, h, area);
     frame.render_widget(Clear, popup);
 
@@ -1616,6 +1721,14 @@ fn render_budget_dialog(frame: &mut Frame, area: Rect, dialog: &BudgetDialog, pa
         } else {
             Style::default().fg(palette.text)
         },
+    )));
+    lines.push(Line::from(Span::styled(
+        if dialog.hard_stop {
+            "Agents under this budget are held and start no new run until the month rolls over or you raise the limit. A run already going finishes."
+        } else {
+            "Off: reaching the limit only warns. Nothing is held."
+        },
+        Style::default().fg(palette.text_muted),
     )));
 
     // Reservation
@@ -2414,8 +2527,12 @@ mod tests {
             updated_at: 0,
         };
         let mut task_app = home.clone();
-        let mut task_dialog =
-            TaskCreateDialog::new(CompanyId::from("c1"), &home.company_data.agents, &[project]);
+        let mut task_dialog = TaskCreateDialog::new(
+            CompanyId::from("c1"),
+            &home.company_data.agents,
+            &[project],
+            true,
+        );
         task_dialog.title = "Add health endpoint".into();
         task_dialog.assignee_index = 1;
         task_dialog.project_index = 1;
@@ -2454,5 +2571,113 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn external_approve_shows_the_whole_summary_and_pins_confirm() {
+        use zerohead_core::ConnectorId;
+        use zerohead_core::connectors::ExternalAction;
+
+        let mut app = sample_app();
+        let mut approval = app.company_data.approvals[0].clone();
+        approval.details = "HIDDEN_DETAILS_MUST_NOT_SHOW".into();
+        let summary = format!("{}TAILMARK", "a".repeat(800));
+        approval.external = Some(ExternalAction {
+            connector_id: ConnectorId::from("conn-1"),
+            connector_name: "GitHub".into(),
+            tool: "create_issue".into(),
+            exposed_name: "create_issue".into(),
+            arguments_summary: summary,
+            arguments_digest: "digest".into(),
+            used_at: None,
+            expires_at: None,
+        });
+        app.dialog = Some(Dialog::Approve(Box::new(ApproveDialog::new(
+            CompanyId::from("c1"),
+            approval,
+            "Ada".into(),
+            None,
+        ))));
+
+        let top = render_text(&app, 80, 24, ColorMode::TrueColor);
+        assert!(
+            top.contains("once, with exactly these")
+                && top.contains("any other arguments needs a new approval."),
+            "once-only warning must stay on screen:\n{top}"
+        );
+        assert!(top.contains("Confirm approval"), "{top}");
+        assert!(top.contains("Cancel"), "{top}");
+        assert!(
+            !top.contains("HIDDEN_DETAILS_MUST_NOT_SHOW"),
+            "external approvals do not show details:\n{top}"
+        );
+        assert!(
+            !top.contains("TAILMARK"),
+            "the tail is below the fold until the body scrolls:\n{top}"
+        );
+
+        let Dialog::Approve(dialog) = app.dialog.as_mut().unwrap() else {
+            panic!("approve dialog");
+        };
+        dialog.body_scroll = 8;
+        let scrolled = render_text(&app, 80, 24, ColorMode::TrueColor);
+        assert!(
+            scrolled.contains("TAILMARK"),
+            "scrolling the body reveals the rest of the summary:\n{scrolled}"
+        );
+        assert!(scrolled.contains("Confirm approval"), "{scrolled}");
+        assert!(
+            scrolled.contains("once, with exactly these")
+                && scrolled.contains("any other arguments needs a new approval."),
+            "the warning stays pinned while the body scrolls:\n{scrolled}"
+        );
+        assert!(!scrolled.contains("HIDDEN_DETAILS_MUST_NOT_SHOW"));
+    }
+
+    #[test]
+    fn approve_details_keep_a_command_after_earlier_lines() {
+        let mut app = sample_app();
+        let mut approval = app.company_data.approvals[0].clone();
+        approval.details = "Why this is needed.\n\nThe command is cargo test -- --exact".into();
+        app.dialog = Some(Dialog::Approve(Box::new(ApproveDialog::new(
+            CompanyId::from("c1"),
+            approval,
+            "Ada".into(),
+            None,
+        ))));
+        let text = render_text(&app, 80, 24, ColorMode::TrueColor);
+        assert!(text.contains("Why this is needed."), "{text}");
+        assert!(
+            text.contains("The command is cargo test -- --exact"),
+            "{text}"
+        );
+        assert!(text.contains("Confirm approval"), "{text}");
+    }
+
+    #[test]
+    fn conflict_shows_the_decision_that_counts() {
+        use zerohead_core::governance::ApprovalStatus;
+
+        let mut app = sample_app();
+        let approval = app.company_data.approvals[0].clone();
+        let mut dialog =
+            ApproveDialog::new(CompanyId::from("c1"), approval.clone(), "Ada".into(), None);
+        dialog.stale = Some(
+            "This approval was already decided, maybe from another device. The decision shown below is the one that counts. Nothing was changed.".into(),
+        );
+        let mut decided = approval;
+        decided.status = ApprovalStatus::Approved;
+        decided.decided_by = Some("user".into());
+        dialog.note_counted(&decided);
+        app.dialog = Some(Dialog::Approve(Box::new(dialog)));
+
+        let text = render_text(&app, 80, 24, ColorMode::TrueColor);
+        assert!(
+            text.contains("The decision shown below is the one that counts."),
+            "{text}"
+        );
+        assert!(text.contains("Approved by You."), "{text}");
+        assert!(text.contains("Press Esc to close."), "{text}");
+        assert!(!text.contains("Confirm approval"), "{text}");
     }
 }

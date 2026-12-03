@@ -10,7 +10,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use zerohead_core::governance::{
-    Approval, ApprovalDecision, ApprovalsDecideParams, Budget, BudgetScope,
+    Approval, ApprovalDecision, ApprovalStatus, ApprovalsDecideParams, Budget, BudgetScope,
     BudgetsAcknowledgeFaultParams, BudgetsSetParams, SpendFault,
 };
 use zerohead_core::rpc::{CompaniesCreateParams, TasksCreateParams};
@@ -165,6 +165,20 @@ pub enum DialogOutcome {
     CreateTask(TasksCreateParams),
 }
 
+/// Enter and Space confirm. After a mutating call has been sent, further presses of those
+/// keys are the same held key and send nothing. Any other key clears the latch and is handled.
+fn held_confirm(latched: &mut bool, code: KeyCode) -> bool {
+    if !*latched {
+        return false;
+    }
+    if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) {
+        true
+    } else {
+        *latched = false;
+        false
+    }
+}
+
 // ---- First company ---------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -172,11 +186,13 @@ pub struct FirstCompanyForm {
     pub name: String,
     pub error: Option<String>,
     pub submitting: bool,
+    /// Set only when `companies.create` was actually emitted. `fail` does not clear it.
+    pub confirm_held: bool,
 }
 
 impl FirstCompanyForm {
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<CompaniesCreateParams> {
-        if self.submitting {
+        if self.submitting || held_confirm(&mut self.confirm_held, key.code) {
             return None;
         }
         match key.code {
@@ -188,6 +204,7 @@ impl FirstCompanyForm {
                 }
                 self.error = None;
                 self.submitting = true;
+                self.confirm_held = true;
                 Some(CompaniesCreateParams {
                     name: trimmed.to_owned(),
                 })
@@ -249,6 +266,11 @@ pub struct ApproveDialog {
     pub error: Option<String>,
     pub stale: Option<String>,
     pub submitting: bool,
+    /// Rows scrolled off the top of the request body. Confirm stays pinned.
+    pub body_scroll: u16,
+    pub confirm_held: bool,
+    /// The approval from `approval.decided`, when it arrived while this dialog was open.
+    pub counted: Option<Approval>,
 }
 
 impl ApproveDialog {
@@ -269,15 +291,29 @@ impl ApproveDialog {
             error: None,
             stale: None,
             submitting: false,
+            body_scroll: 0,
+            confirm_held: false,
+            counted: None,
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogOutcome {
-        if self.submitting {
+        if self.submitting || held_confirm(&mut self.confirm_held, key.code) {
             return DialogOutcome::None;
         }
         if key.code == KeyCode::Esc {
             return DialogOutcome::Close;
+        }
+        match key.code {
+            KeyCode::PageDown => {
+                self.body_scroll = self.body_scroll.saturating_add(1);
+                return DialogOutcome::None;
+            }
+            KeyCode::PageUp => {
+                self.body_scroll = self.body_scroll.saturating_sub(1);
+                return DialogOutcome::None;
+            }
+            _ => {}
         }
         if self.stale.is_some() {
             return DialogOutcome::None;
@@ -321,6 +357,7 @@ impl ApproveDialog {
                 ApproveFocus::Confirm => {
                     if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
                         self.submitting = true;
+                        self.confirm_held = true;
                         self.error = None;
                         let trimmed = self.reason.trim();
                         DialogOutcome::DecideApproval(ApprovalsDecideParams {
@@ -349,7 +386,7 @@ impl ApproveDialog {
         match code {
             Some(ErrorCode::Conflict) => {
                 self.stale = Some(
-                    "This approval was already decided, maybe from another device. Nothing was changed."
+                    "This approval was already decided, maybe from another device. The decision shown below is the one that counts. Nothing was changed."
                         .into(),
                 );
                 self.error = None;
@@ -381,6 +418,47 @@ impl ApproveDialog {
         };
         format!("{word}. {} will run again once{suffix}.", self.agent_name)
     }
+
+    /// Stores the decision that arrived on `approval.decided` for this open dialog.
+    pub fn note_counted(&mut self, approval: &Approval) {
+        if approval.id == self.approval.id && approval.status != ApprovalStatus::Pending {
+            self.counted = Some(approval.clone());
+        }
+    }
+
+    /// "Approved by You." The actor words match the app's `formatActor`.
+    pub fn counted_decision_line(&self) -> Option<String> {
+        let approval = self.counted.as_ref()?;
+        let word = match approval.status {
+            ApprovalStatus::Approved => "Approved",
+            ApprovalStatus::Rejected => "Rejected",
+            ApprovalStatus::Pending => return None,
+        };
+        match approval.decided_by.as_deref() {
+            Some(actor) => Some(format!(
+                "{word} by {}.",
+                format_actor(actor, &self.agent_name, self.approval.agent_id.as_str())
+            )),
+            None => Some(format!("{word}.")),
+        }
+    }
+}
+
+fn format_actor(actor: &str, agent_name: &str, agent_id: &str) -> String {
+    if actor == "user" {
+        return "You".into();
+    }
+    if actor == "system" {
+        return "System".into();
+    }
+    if let Some(id) = actor.strip_prefix("agent:") {
+        if id == agent_id {
+            return agent_name.to_owned();
+        }
+        let short: String = id.chars().take(8).collect();
+        return format!("Agent {short}");
+    }
+    actor.to_owned()
 }
 
 // ---- Acknowledge spend fault confirmation ----------------------------------
@@ -398,6 +476,7 @@ pub struct AcknowledgeDialog {
     pub focus: ConfirmFocus,
     pub error: Option<String>,
     pub submitting: bool,
+    pub confirm_held: bool,
 }
 
 impl AcknowledgeDialog {
@@ -408,11 +487,12 @@ impl AcknowledgeDialog {
             focus: ConfirmFocus::Cancel,
             error: None,
             submitting: false,
+            confirm_held: false,
         }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogOutcome {
-        if self.submitting {
+        if self.submitting || held_confirm(&mut self.confirm_held, key.code) {
             return DialogOutcome::None;
         }
         match key.code {
@@ -435,6 +515,7 @@ impl AcknowledgeDialog {
                 ConfirmFocus::Cancel => DialogOutcome::Close,
                 ConfirmFocus::Confirm => {
                     self.submitting = true;
+                    self.confirm_held = true;
                     self.error = None;
                     DialogOutcome::AcknowledgeFault(BudgetsAcknowledgeFaultParams {
                         company_id: self.company_id.clone(),
@@ -514,6 +595,7 @@ pub struct BudgetDialog {
     pub reservation_error: Option<String>,
     pub form_error: Option<String>,
     pub submitting: bool,
+    pub confirm_held: bool,
 }
 
 impl BudgetDialog {
@@ -549,6 +631,7 @@ impl BudgetDialog {
             reservation_error: None,
             form_error: None,
             submitting: false,
+            confirm_held: false,
         }
     }
 
@@ -560,7 +643,7 @@ impl BudgetDialog {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogOutcome {
-        if self.submitting {
+        if self.submitting || held_confirm(&mut self.confirm_held, key.code) {
             return DialogOutcome::None;
         }
         if key.code == KeyCode::Esc {
@@ -595,9 +678,18 @@ impl BudgetDialog {
                     DialogOutcome::None
                 }
                 BudgetFocus::HardStop => {
-                    if matches!(key.code, KeyCode::Char(' ') | KeyCode::Enter) {
-                        self.hard_stop = !self.hard_stop;
-                        self.form_error = None;
+                    // Enter is Next, matching the key bar. Space and the arrows toggle.
+                    match key.code {
+                        KeyCode::Enter => self.focus = self.focus.next(),
+                        KeyCode::Char(' ')
+                        | KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Char('h')
+                        | KeyCode::Char('l') => {
+                            self.hard_stop = !self.hard_stop;
+                            self.form_error = None;
+                        }
+                        _ => {}
                     }
                     DialogOutcome::None
                 }
@@ -667,6 +759,7 @@ impl BudgetDialog {
         };
 
         self.submitting = true;
+        self.confirm_held = true;
         DialogOutcome::SetBudget(BudgetsSetParams {
             company_id: self.company_id.clone(),
             scope: self.scope,
@@ -753,10 +846,18 @@ pub struct TaskCreateDialog {
     pub title_error: Option<String>,
     pub form_error: Option<String>,
     pub submitting: bool,
+    pub confirm_held: bool,
+    /// False when `projects.list` failed. Create then sends nothing.
+    pub projects_known: bool,
 }
 
 impl TaskCreateDialog {
-    pub fn new(company_id: CompanyId, agents: &[Agent], projects: &[Project]) -> Self {
+    pub fn new(
+        company_id: CompanyId,
+        agents: &[Agent],
+        projects: &[Project],
+        projects_known: bool,
+    ) -> Self {
         let mut assignee_options = vec![(None, "Unassigned".to_owned())];
         for agent in agents {
             let paused = if agent.status == AgentStatus::Paused {
@@ -772,9 +873,17 @@ impl TaskCreateDialog {
             assignee_options.push((Some(agent.id.clone()), label));
         }
 
-        let mut project_options = vec![(None, "No project".to_owned())];
-        for project in projects {
-            project_options.push((Some(project.id.clone()), project.name.clone()));
+        let mut project_options = Vec::new();
+        if projects_known {
+            project_options.push((None, "No project".to_owned()));
+            for project in projects {
+                project_options.push((Some(project.id.clone()), project.name.clone()));
+            }
+        } else {
+            project_options.push((
+                None,
+                "Projects could not be loaded, so this task was not created.".to_owned(),
+            ));
         }
 
         Self {
@@ -792,6 +901,8 @@ impl TaskCreateDialog {
             title_error: None,
             form_error: None,
             submitting: false,
+            confirm_held: false,
+            projects_known,
         }
     }
 
@@ -810,7 +921,7 @@ impl TaskCreateDialog {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> DialogOutcome {
-        if self.submitting {
+        if self.submitting || held_confirm(&mut self.confirm_held, key.code) {
             return DialogOutcome::None;
         }
         if key.code == KeyCode::Esc {
@@ -962,9 +1073,15 @@ impl TaskCreateDialog {
             self.focus = TaskCreateFocus::Title;
             return DialogOutcome::None;
         }
+        if !self.projects_known {
+            self.form_error =
+                Some("Projects could not be loaded, so this task was not created.".into());
+            return DialogOutcome::None;
+        }
         self.title_error = None;
         self.form_error = None;
         self.submitting = true;
+        self.confirm_held = true;
 
         let desc = self.description.trim();
         let assignee_agent_id = self
@@ -1347,7 +1464,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         };
-        let mut dialog = TaskCreateDialog::new(CompanyId::from("c1"), &[ada], &[project]);
+        let mut dialog = TaskCreateDialog::new(CompanyId::from("c1"), &[ada], &[project], true);
 
         // Empty title rejected.
         dialog.focus = TaskCreateFocus::Submit;
@@ -1392,5 +1509,147 @@ mod tests {
 
         // Repeat Enter while in flight does nothing.
         assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
+    }
+
+    #[test]
+    fn a_held_enter_after_a_failed_create_sends_nothing_more() {
+        let ada = sample_agent("a1", "Ada");
+        let mut dialog = TaskCreateDialog::new(CompanyId::from("c1"), &[ada], &[], true);
+        dialog.title = "Ship the notes".into();
+        dialog.focus = TaskCreateFocus::Submit;
+
+        let first = dialog.handle_key(key(KeyCode::Enter));
+        assert!(matches!(first, DialogOutcome::CreateTask(_)));
+        dialog.fail("timed out");
+
+        // The key is still down: each repeat is another Press, and none may send.
+        assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
+        assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
+        assert_eq!(
+            dialog.handle_key(key(KeyCode::Char(' '))),
+            DialogOutcome::None
+        );
+        assert!(!dialog.submitting);
+
+        // A different key, then Enter, is a new deliberate press.
+        assert_eq!(dialog.handle_key(key(KeyCode::Left)), DialogOutcome::None);
+        let again = dialog.handle_key(key(KeyCode::Enter));
+        assert!(matches!(again, DialogOutcome::CreateTask(_)), "{again:?}");
+    }
+
+    #[test]
+    fn a_held_enter_after_a_failed_company_create_sends_nothing_more() {
+        let mut form = FirstCompanyForm {
+            name: "Acme Labs".into(),
+            ..FirstCompanyForm::default()
+        };
+        assert!(form.handle_key(key(KeyCode::Enter)).is_some());
+        form.fail("timed out".into());
+        assert!(form.handle_key(key(KeyCode::Enter)).is_none());
+        assert!(form.handle_key(key(KeyCode::Enter)).is_none());
+        form.handle_key(key(KeyCode::Char('!')));
+        assert!(form.handle_key(key(KeyCode::Enter)).is_some());
+    }
+
+    #[test]
+    fn a_held_enter_after_a_failed_budget_save_sends_nothing_more() {
+        let mut dialog = BudgetDialog::new(CompanyId::from("c1"), BudgetScope::Company, None, None);
+        dialog.limit = "25".into();
+        dialog.focus = BudgetFocus::Save;
+        assert!(matches!(
+            dialog.handle_key(key(KeyCode::Enter)),
+            DialogOutcome::SetBudget(_)
+        ));
+        dialog.fail("timed out");
+        assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
+        assert_eq!(
+            dialog.handle_key(key(KeyCode::Char(' '))),
+            DialogOutcome::None
+        );
+        assert_eq!(dialog.handle_key(key(KeyCode::Up)), DialogOutcome::None);
+        assert_eq!(dialog.focus, BudgetFocus::Reservation);
+    }
+
+    #[test]
+    fn a_held_enter_after_a_failed_approval_sends_nothing_more() {
+        let mut dialog =
+            ApproveDialog::new(CompanyId::from("c1"), sample_approval(), "Ada".into(), None);
+        dialog.focus = ApproveFocus::Confirm;
+        assert!(matches!(
+            dialog.handle_key(key(KeyCode::Enter)),
+            DialogOutcome::DecideApproval(_)
+        ));
+        dialog.fail(None, "timed out");
+        assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
+        assert_eq!(
+            dialog.handle_key(key(KeyCode::Char(' '))),
+            DialogOutcome::None
+        );
+        assert!(dialog.error.is_some());
+        dialog.handle_key(key(KeyCode::Tab));
+        assert_eq!(dialog.focus, ApproveFocus::Cancel);
+    }
+
+    #[test]
+    fn conflict_says_the_decision_below_is_the_one_that_counts() {
+        let mut dialog =
+            ApproveDialog::new(CompanyId::from("c1"), sample_approval(), "Ada".into(), None);
+        dialog.fail(Some(ErrorCode::Conflict), "approval is already decided");
+        let stale = dialog.stale.as_deref().unwrap();
+        assert!(stale.contains("already decided"), "{stale}");
+        assert!(
+            stale.contains("The decision shown below is the one that counts"),
+            "{stale}"
+        );
+        assert!(stale.contains("Nothing was changed"), "{stale}");
+    }
+
+    #[test]
+    fn enter_on_hard_stop_moves_on_and_space_toggles() {
+        let mut dialog = BudgetDialog::new(CompanyId::from("c1"), BudgetScope::Company, None, None);
+        dialog.focus = BudgetFocus::HardStop;
+        assert!(dialog.hard_stop);
+        assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
+        assert!(dialog.hard_stop, "Enter is Next, not a toggle");
+        assert_eq!(dialog.focus, BudgetFocus::Reservation);
+        dialog.focus = BudgetFocus::HardStop;
+        assert_eq!(
+            dialog.handle_key(key(KeyCode::Char(' '))),
+            DialogOutcome::None
+        );
+        assert!(!dialog.hard_stop);
+    }
+
+    #[test]
+    fn create_task_refuses_to_send_when_projects_could_not_be_loaded() {
+        let ada = sample_agent("a1", "Ada");
+        let mut dialog = TaskCreateDialog::new(CompanyId::from("c1"), &[ada], &[], false);
+        dialog.title = "Ship the notes".into();
+        dialog.focus = TaskCreateFocus::Submit;
+        assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
+        assert!(!dialog.submitting);
+        assert!(!dialog.confirm_held);
+        let err = dialog.form_error.as_deref().unwrap_or("");
+        assert!(err.contains("Projects could not be loaded"), "{err}");
+        assert!(
+            dialog
+                .selected_project_label()
+                .contains("Projects could not be loaded")
+        );
+        // A later Enter is still a first press: the refusal never armed the latch.
+        assert_eq!(dialog.handle_key(key(KeyCode::Enter)), DialogOutcome::None);
+    }
+
+    #[test]
+    fn counted_decision_names_you_when_the_actor_is_the_user() {
+        let mut dialog =
+            ApproveDialog::new(CompanyId::from("c1"), sample_approval(), "Ada".into(), None);
+        let mut decided = sample_approval();
+        decided.status = ApprovalStatus::Approved;
+        decided.decided_by = Some("user".into());
+        dialog.note_counted(&decided);
+        let line = dialog.counted_decision_line().unwrap();
+        assert!(line.contains("Approved"), "{line}");
+        assert!(line.contains("You"), "{line}");
     }
 }

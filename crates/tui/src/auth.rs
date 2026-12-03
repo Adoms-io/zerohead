@@ -37,27 +37,31 @@ pub fn credential_path(home: &Path) -> PathBuf {
 }
 
 /// Loads the saved credential from `<data dir>/tui-device.json`, returning `None` if absent.
-/// On Unix, tightens permissions back to `0600` if wider permissions are found.
+/// On Unix, tightens permissions back to `0600` on the opened file if wider permissions are
+/// found. A failed tighten is an error, and the credential is not used.
 pub fn load_device(home: &Path) -> Result<Option<StoredDevice>, TuiError> {
     let path = credential_path(home);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
+    let mut file = match std::fs::File::open(&path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(TuiError::Io(error)),
     };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(&path)
-            && meta.permissions().mode() & 0o077 != 0
-        {
+        let meta = file.metadata()?;
+        if meta.permissions().mode() & 0o077 != 0 {
             tracing::warn!(
                 path = %path.display(),
                 "tightening permissions on tui-device.json to 0600"
             );
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            // On the same descriptor that is about to be read, so a replaced directory
+            // entry is not the file whose mode changes. Failure refuses the credential.
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
     }
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut file, &mut bytes)?;
     let device: StoredDevice = serde_json::from_slice(&bytes)
         .map_err(|error| TuiError::Protocol(format!("{CREDENTIAL_FILE} is not valid: {error}")))?;
     if device.token.trim().is_empty() {
