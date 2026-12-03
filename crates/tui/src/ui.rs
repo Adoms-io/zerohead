@@ -502,6 +502,10 @@ fn render_main(
         crate::follow_ui::render(frame, inner, app, now_ms, palette);
         return;
     }
+    if app.screen == Screen::Team || app.screen == Screen::Projects {
+        crate::team_ui::render(frame, inner, app, now_ms, palette);
+        return;
+    }
     if app.screen != Screen::Home {
         render_placeholder_screen(frame, inner, app.screen, palette);
         return;
@@ -1217,6 +1221,13 @@ fn render_keybar(
     } else if app.screen == Screen::Runs || app.screen == Screen::Approvals {
         let bar = crate::follow_ui::keybar(app);
         if app.follow.cancel.is_some() {
+            bar
+        } else {
+            format!("{bar}  r Refresh  q Quit")
+        }
+    } else if app.screen == Screen::Team || app.screen == Screen::Projects {
+        let bar = crate::team_ui::keybar(app);
+        if app.team.overlay.is_some() {
             bar
         } else {
             format!("{bar}  r Refresh  q Quit")
@@ -2331,13 +2342,13 @@ mod tests {
         assert!(text.contains("One thing needs you."), "60x20:\n{text}");
 
         // Other screens show a one-line "Not built yet" placeholder.
-        app.screen = Screen::Team;
+        app.screen = Screen::Spending;
         let mut tasks_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         tasks_term
             .draw(|frame| render(frame, &app, 190_000, ColorMode::Ansi256))
             .unwrap();
         let text = buffer_text(&tasks_term);
-        assert!(text.contains("Team"), "{text}");
+        assert!(text.contains("Spending"), "{text}");
         assert!(text.contains("Not built yet"), "{text}");
     }
 
@@ -3301,5 +3312,244 @@ mod tests {
         assert!(!text.contains("a Approve"), "{text}");
         assert!(!text.contains("d Reject"), "{text}");
         assert!(text.contains("Esc Back"), "{text}");
+    }
+
+    #[test]
+    fn renders_team_agent_detail_forms_and_projects_at_80x24_and_120x40() {
+        use crate::team::{
+            AgentFormDialog, AgentOnboardDialog, AgentRunNowConfirm, ProjectFormDialog, SecretRow,
+            TeamOverlay,
+        };
+        use zerohead_core::governance::{Budget, BudgetScope, CostSummaryRow};
+        use zerohead_core::harness::{HarnessInfo, HarnessInstall, HarnessState};
+        use zerohead_core::{
+            Actor, AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, BudgetId, CompanyId,
+            Project, ProjectId,
+        };
+
+        let mut app = sample_app();
+        app.api_level = 6;
+        // Make-up secret value built at run time so no literal looks like a real credential.
+        let fake_secret = ["val", "ue", "99", "88", "77"].concat();
+        app.company_data.agents[0].adapter_config = serde_json::json!({
+            "model": "sonnet",
+            "permission_mode": "acceptEdits",
+            "env": {
+                "SERVICE_KEY": { "set": true },
+                "EXTRA_KEY": fake_secret.clone()
+            }
+        });
+        app.company_data.agents[0].instructions =
+            "Check memory before editing.\nRun unit tests before finishing.".into();
+        app.company_data.agents[0].instructions_author = Some(Actor::Agent(AgentId::from("a1")));
+        // 2026-12-02 10:00:00 UTC
+        app.company_data.agents[0].instructions_updated_at = Some(1_796_205_600_000);
+
+        let grace = Agent {
+            id: AgentId::from("a2"),
+            name: "Grace".into(),
+            title: "Docs Engineer".into(),
+            reports_to: Some(AgentId::from("a1")),
+            adapter: AdapterKind::Codex,
+            adapter_config: serde_json::json!({ "model": "gpt-5" }),
+            status: AgentStatus::Active,
+            trust: AgentTrust::Low,
+            heartbeat_interval_s: Some(900),
+            limited_until: None,
+            budget_blocked: false,
+            usage_limited_until: None,
+            hold_reason: None,
+            holds: vec![],
+            instructions: String::new(),
+            instructions_author: None,
+            instructions_updated_at: None,
+            created_at: 2,
+            updated_at: 2,
+        };
+        app.company_data.agents.push(grace);
+        app.harnesses = Some(vec![
+            HarnessInfo {
+                harness: AdapterKind::ClaudeCode,
+                label: "Claude Code".into(),
+                program: "claude".into(),
+                state: HarnessState::Connected,
+                path: Some("/usr/local/bin/claude".into()),
+                version: Some("1.2.3".into()),
+                connected_at: Some(1),
+                settings_file: None,
+                check: None,
+                missing: false,
+                install: HarnessInstall {
+                    supported: true,
+                    command: String::new(),
+                    vendor_url: String::new(),
+                    run: None,
+                },
+            },
+            HarnessInfo {
+                harness: AdapterKind::Codex,
+                label: "Codex".into(),
+                program: "codex".into(),
+                state: HarnessState::NotConnected,
+                path: None,
+                version: None,
+                connected_at: None,
+                settings_file: None,
+                check: None,
+                missing: false,
+                install: HarnessInstall {
+                    supported: true,
+                    command: String::new(),
+                    vendor_url: String::new(),
+                    run: None,
+                },
+            },
+        ]);
+        app.company_data.budgets.budgets.push(Budget {
+            id: BudgetId::from("b-ada"),
+            scope: BudgetScope::Agent,
+            agent_id: Some(AgentId::from("a1")),
+            limit_e7: 250_000_000,
+            warn_percent: 80,
+            hard_stop: true,
+            reservation_e7: 5_000_000,
+            created_at: 1,
+            updated_at: 1,
+        });
+        app.company_data.costs = Some(vec![CostSummaryRow {
+            agent_id: Some(AgentId::from("a1")),
+            day: None,
+            cost_e7: 42_500_000,
+            estimated_cost_e7: 0,
+            unpriced_input_tokens: 0,
+            unpriced_output_tokens: 0,
+        }]);
+        app.company_data.projects = vec![Project {
+            id: ProjectId::from("p1"),
+            name: "Web app".into(),
+            path: "/workspace/web-app".into(),
+            environment: "local".into(),
+            created_at: 100_000,
+            updated_at: 180_000,
+        }];
+        app.company_data.projects_known = true;
+
+        // 1. Team list (org tree with state lines + unconnected tool notice)
+        app.screen = Screen::Team;
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("team-{w}x{h}.txt"), &text);
+            assert!(text.contains("Team"), "{w}x{h}:\n{text}");
+            assert!(
+                text.contains("2 agents in the org tree"),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(text.contains("Ada"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Grace"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Connect Codex first."), "{w}x{h}:\n{text}");
+        }
+
+        // 2. Agent detail (instructions with author + date, budget, [set] secrets, NO leaked value)
+        app.team.open_agent = Some("a1".into());
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("agent-detail-{w}x{h}.txt"), &text);
+            assert!(text.contains("Team / Ada"), "{w}x{h}:\n{text}");
+            assert!(text.contains("SERVICE_KEY"), "{w}x{h}:\n{text}");
+            assert!(text.contains("[set]"), "{w}x{h}:\n{text}");
+            assert!(
+                !text.contains(&fake_secret),
+                "secret must never be echoed on agent detail:\n{text}"
+            );
+            if h >= 40 {
+                assert!(
+                    text.contains("Written by Ada on 2 December 2026"),
+                    "{w}x{h}:\n{text}"
+                );
+                assert!(text.contains("Monthly limit $25.00"), "{w}x{h}:\n{text}");
+            }
+        }
+
+        // 3. New agent onboarding dialog (API level 6)
+        app.team.open_agent = None;
+        let mut onboard = AgentOnboardDialog::new(
+            CompanyId::from("c1"),
+            &app.company_data.agents,
+            app.harnesses.as_deref(),
+        );
+        onboard.name = "Lin".into();
+        onboard.role = "Keeps docs up to date".into();
+        app.team.overlay = Some(TeamOverlay::Onboard(Box::new(onboard)));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("agent-onboard-{w}x{h}.txt"), &text);
+            assert!(text.contains("What should it do?"), "{w}x{h}:\n{text}");
+            assert!(text.contains("More settings"), "{w}x{h}:\n{text}");
+        }
+
+        // 4. Full AgentForm (edit mode) with saved secret & newly typed secret masked
+        let mut form = AgentFormDialog::new_edit(
+            CompanyId::from("c1"),
+            &app.company_data.agents[0],
+            &app.company_data.agents,
+        );
+        let typed_secret = ["typed", "sec", "ret", "4242"].concat();
+        form.secret_rows.push(SecretRow {
+            name: "NEW_TOKEN".into(),
+            saved: false,
+            replacing: false,
+            value: typed_secret.clone(),
+        });
+        app.team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("agent-form-{w}x{h}.txt"), &text);
+            assert!(text.contains("Edit Ada"), "{w}x{h}:\n{text}");
+            assert!(
+                !text.contains(&fake_secret),
+                "saved secret must never appear in form:\n{text}"
+            );
+            assert!(
+                !text.contains(&typed_secret),
+                "typed secret must be masked in form:\n{text}"
+            );
+        }
+
+        // 5. Run now confirmation
+        app.team.overlay = Some(TeamOverlay::RunNow(AgentRunNowConfirm {
+            agent_id: AgentId::from("a1"),
+            agent_name: "Ada".into(),
+            focus_confirm: false,
+            submitting: false,
+            held: false,
+            error: None,
+        }));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("agent-run-now-{w}x{h}.txt"), &text);
+            assert!(text.contains("Run Ada now?"), "{w}x{h}:\n{text}");
+        }
+
+        // 6. Projects list & create/edit form
+        app.team.overlay = None;
+        app.screen = Screen::Projects;
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("projects-{w}x{h}.txt"), &text);
+            assert!(text.contains("Projects"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Web app"), "{w}x{h}:\n{text}");
+            assert!(text.contains("/workspace/web-app"), "{w}x{h}:\n{text}");
+        }
+
+        app.team.overlay = Some(TeamOverlay::ProjectForm(ProjectFormDialog::new_edit(
+            CompanyId::from("c1"),
+            &app.company_data.projects[0],
+        )));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("project-form-{w}x{h}.txt"), &text);
+            assert!(text.contains("Edit Web app"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Save project"), "{w}x{h}:\n{text}");
+        }
     }
 }

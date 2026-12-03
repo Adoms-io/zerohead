@@ -79,7 +79,7 @@ pub struct RunView<'a> {
     pub run_logs: &'a HashMap<RunId, Vec<RunLogEntry>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     Handled,
     ClearNotice,

@@ -921,6 +921,16 @@ impl TaskCreateDialog {
             .unwrap_or("Unassigned")
     }
 
+    pub fn select_assignee(&mut self, agent_id: &AgentId) {
+        if let Some(idx) = self
+            .assignee_options
+            .iter()
+            .position(|(id, _)| id.as_ref() == Some(agent_id))
+        {
+            self.assignee_index = idx;
+        }
+    }
+
     pub fn selected_project_label(&self) -> &str {
         self.project_options
             .get(self.project_index)

@@ -598,3 +598,117 @@ async fn approvals_list_is_empty_and_cancel_of_a_missing_run_fails() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn tui_m5_creates_agent_with_introduce_and_manages_projects_against_real_server() {
+    let (dir, server) = start_test_server().await;
+    let home = dir.path().join("data");
+    let addr = server.address();
+
+    let (client, login, _events, _flags) = RpcClient::connect_local(&home, addr).await.unwrap();
+    let api_level = login.server.as_ref().map(|s| s.api_level).unwrap_or(0);
+    assert!(api_level >= 6, "server should expose API level >= 6");
+
+    let company = client
+        .create_company(&CompaniesCreateParams {
+            name: "Acme".into(),
+        })
+        .await
+        .unwrap();
+    let company_id = company.id.clone();
+    client.subscribe_company(&company_id).await.unwrap();
+
+    let harnesses = client.load_harnesses(api_level).await.unwrap();
+    let snapshot = client
+        .load_company_snapshot(&company_id, api_level, harnesses.as_deref())
+        .await
+        .unwrap();
+
+    let mut app = AppState {
+        device_name: Some(login.device.name),
+        server_info: login.server,
+        connection: ConnectionStatus::Connected,
+        companies: vec![company],
+        active_company_id: Some(company_id.clone()),
+        company_data: snapshot,
+        harnesses,
+        api_level,
+        ..AppState::default()
+    };
+
+    // Switch to Team (3) and run step-by-step onboarding (n).
+    assert_eq!(app.handle_key(key(KeyCode::Char('3'))), KeyAction::None);
+    assert_eq!(app.handle_key(key(KeyCode::Char('n'))), KeyAction::None);
+    type_into(&mut app, "Ada");
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
+    type_into(&mut app, "Builds and tests changes");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+
+    // Confirm creation -> emits exactly one CreateAgent with introduce: Some(true).
+    let calls = match app.handle_key(key(KeyCode::Enter)) {
+        KeyAction::Calls(c) => c,
+        other => panic!("expected Calls(CreateAgent), got {other:?}"),
+    };
+    assert_eq!(calls.len(), 1);
+    let create_params = match &calls[0] {
+        zerohead_tui::browse::Call::CreateAgent(p) => p.clone(),
+        other => panic!("expected CreateAgent, got {other:?}"),
+    };
+    assert_eq!(create_params.introduce, Some(true));
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+
+    let created_agent = client.create_agent(&create_params).await.unwrap();
+    assert_eq!(created_agent.name, "Ada");
+    app.apply_action_result(ActionResult::CreateAgent {
+        company_id: company_id.clone(),
+        result: Ok(created_agent.clone()),
+    });
+    // Pressing Enter on the "Meet Ada" screen opens Ada's detail page.
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+    assert_eq!(
+        app.team.open_agent.as_deref(),
+        Some(created_agent.id.as_str())
+    );
+
+    // Verify introduction task was created on the server.
+    let after = client
+        .load_company_snapshot(&company_id, api_level, app.harnesses.as_deref())
+        .await
+        .unwrap();
+    assert!(
+        after
+            .tasks
+            .iter()
+            .any(|t| t.assignee_agent_id.as_ref() == Some(&created_agent.id)),
+        "introduce: true should create an introduction task for the new agent"
+    );
+
+    // Switch to Projects (6) and create + edit a project.
+    let project_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let project_path = project_dir.to_str().unwrap().to_owned();
+
+    assert_eq!(app.handle_key(key(KeyCode::Char('6'))), KeyAction::None);
+    assert_eq!(app.handle_key(key(KeyCode::Char('n'))), KeyAction::None);
+    type_into(&mut app, "Core");
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
+    type_into(&mut app, &project_path);
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
+    let project_calls = match app.handle_key(key(KeyCode::Enter)) {
+        KeyAction::Calls(c) => c,
+        other => panic!("expected Calls(CreateProject), got {other:?}"),
+    };
+    let proj_params = match &project_calls[0] {
+        zerohead_tui::browse::Call::CreateProject(p) => p.clone(),
+        other => panic!("expected CreateProject, got {other:?}"),
+    };
+    let created_proj = client.create_project(&proj_params).await.unwrap();
+    assert_eq!(created_proj.name, "Core");
+    app.apply_action_result(ActionResult::CreateProject {
+        company_id: company_id.clone(),
+        result: Ok(created_proj),
+    });
+    assert_eq!(app.company_data.projects.len(), 1);
+
+    server.shutdown().await;
+}

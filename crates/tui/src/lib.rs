@@ -9,6 +9,8 @@ pub mod follow_ui;
 pub mod screens;
 pub mod state;
 pub mod tasks_model;
+pub mod team;
+pub mod team_ui;
 pub mod theme;
 pub mod ui;
 pub mod what_happened;
@@ -312,6 +314,7 @@ async fn event_loop(
                             app.company_data = CompanyData::default();
                             app.browse = crate::browse::Browse::default();
                             app.follow = crate::follow::Follow::default();
+                            app.team = crate::team::Team::default();
                             app.scroll = 0;
                             app.selected_need = 0;
                             app.show_all_needs = false;
@@ -610,6 +613,42 @@ fn spawn_browse_call(
             tokio::spawn(async move {
                 let result = c.load_approvals(&params).await.map_err(|_| ());
                 let _ = tx.send(ActionResult::Approvals { company_id, result });
+            });
+        }
+        Call::CreateAgent(params) => {
+            let company_id = params.company_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.create_agent(&params).await.map_err(format_tui_error);
+                let _ = tx.send(ActionResult::CreateAgent { company_id, result });
+            });
+        }
+        Call::UpdateAgent(params) => {
+            let company_id = params.company_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.update_agent(&params).await.map_err(format_tui_error);
+                let _ = tx.send(ActionResult::UpdateAgent { company_id, result });
+            });
+        }
+        Call::CreateProject(params) => {
+            let company_id = params.company_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.create_project(&params).await.map_err(format_tui_error);
+                let _ = tx.send(ActionResult::CreateProject { company_id, result });
+            });
+        }
+        Call::UpdateProject(params) => {
+            let company_id = params.company_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.update_project(&params).await.map_err(format_tui_error);
+                let _ = tx.send(ActionResult::UpdateProject { company_id, result });
             });
         }
     }

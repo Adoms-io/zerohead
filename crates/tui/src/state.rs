@@ -326,9 +326,10 @@ pub struct AppState {
     pub api_level: u32,
     pub browse: browse::Browse,
     pub follow: follow::Follow,
+    pub team: crate::team::Team,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum KeyAction {
     None,
     Quit,
@@ -379,6 +380,22 @@ pub enum ActionResult {
         company_id: CompanyId,
         result: Result<Vec<Approval>, ()>,
     },
+    CreateAgent {
+        company_id: CompanyId,
+        result: Result<Agent, String>,
+    },
+    UpdateAgent {
+        company_id: CompanyId,
+        result: Result<Agent, String>,
+    },
+    CreateProject {
+        company_id: CompanyId,
+        result: Result<Project, String>,
+    },
+    UpdateProject {
+        company_id: CompanyId,
+        result: Result<Project, String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -427,6 +444,7 @@ impl Default for AppState {
             api_level: 0,
             browse: browse::Browse::default(),
             follow: follow::Follow::default(),
+            team: crate::team::Team::default(),
         }
     }
 }
@@ -1478,6 +1496,7 @@ impl AppState {
                 self.company_data = CompanyData::default();
                 self.browse = browse::Browse::default();
                 self.follow = follow::Follow::default();
+                self.team = crate::team::Team::default();
                 self.screen = Screen::Home;
                 self.scroll = 0;
                 self.selected_need = 0;
@@ -1581,18 +1600,27 @@ impl AppState {
             }
             ActionResult::RunNow { company_id, result } => {
                 if self.same_company(&company_id) {
-                    match result {
-                        Ok(()) => {
-                            let name = match &self.browse.overlay {
-                                Some(browse::Overlay::RunNow(confirm)) => {
-                                    confirm.agent_name.clone()
-                                }
-                                _ => "The agent".into(),
-                            };
-                            browse::run_now_finished(&mut self.browse, true, String::new());
-                            self.status_notice = Some(format!("Wakeup queued for {name}."));
+                    if matches!(self.team.overlay, Some(crate::team::TeamOverlay::RunNow(_))) {
+                        if let Some(notice) = crate::team::run_now_finished(&mut self.team, result)
+                        {
+                            self.status_notice = Some(notice);
                         }
-                        Err(message) => browse::run_now_finished(&mut self.browse, false, message),
+                    } else {
+                        match result {
+                            Ok(()) => {
+                                let name = match &self.browse.overlay {
+                                    Some(browse::Overlay::RunNow(confirm)) => {
+                                        confirm.agent_name.clone()
+                                    }
+                                    _ => "The agent".into(),
+                                };
+                                browse::run_now_finished(&mut self.browse, true, String::new());
+                                self.status_notice = Some(format!("Wakeup queued for {name}."));
+                            }
+                            Err(message) => {
+                                browse::run_now_finished(&mut self.browse, false, message)
+                            }
+                        }
                     }
                 }
                 ActionPostEffect::None
@@ -1676,6 +1704,75 @@ impl AppState {
                                 self.company_data.decided_failed = true;
                             }
                         }
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::CreateAgent { company_id, result } => {
+                if self.same_company(&company_id) {
+                    if let Ok(ref agent) = result {
+                        upsert_by_id(
+                            &mut self.company_data.agents,
+                            agent.clone(),
+                            |a| &a.id,
+                            false,
+                        );
+                    }
+                    if let Some(notice) = crate::team::create_agent_finished(&mut self.team, result)
+                    {
+                        self.status_notice = Some(notice);
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::UpdateAgent { company_id, result } => {
+                if self.same_company(&company_id) {
+                    if let Ok(ref agent) = result {
+                        upsert_by_id(
+                            &mut self.company_data.agents,
+                            agent.clone(),
+                            |a| &a.id,
+                            false,
+                        );
+                    }
+                    if let Some(notice) = crate::team::update_agent_finished(&mut self.team, result)
+                    {
+                        self.status_notice = Some(notice);
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::CreateProject { company_id, result } => {
+                if self.same_company(&company_id) {
+                    if let Ok(ref project) = result {
+                        upsert_by_id(
+                            &mut self.company_data.projects,
+                            project.clone(),
+                            |p| &p.id,
+                            false,
+                        );
+                        self.company_data.projects_known = true;
+                    }
+                    if let Some(notice) = crate::team::project_saved(&mut self.team, true, result) {
+                        self.status_notice = Some(notice);
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::UpdateProject { company_id, result } => {
+                if self.same_company(&company_id) {
+                    if let Ok(ref project) = result {
+                        upsert_by_id(
+                            &mut self.company_data.projects,
+                            project.clone(),
+                            |p| &p.id,
+                            false,
+                        );
+                        self.company_data.projects_known = true;
+                    }
+                    if let Some(notice) = crate::team::project_saved(&mut self.team, false, result)
+                    {
+                        self.status_notice = Some(notice);
                     }
                 }
                 ActionPostEffect::None
@@ -1939,6 +2036,16 @@ impl AppState {
         }
         if self.screen == Screen::Approvals
             && let Some(action) = self.approvals_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Team
+            && let Some(action) = self.team_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Projects
+            && let Some(action) = self.projects_key(key)
         {
             return action;
         }
@@ -2215,6 +2322,10 @@ impl AppState {
     }
 
     fn open_create_task_dialog(&mut self, parent: Option<TaskId>) {
+        self.open_create_task_dialog_with(parent, None);
+    }
+
+    fn open_create_task_dialog_with(&mut self, parent: Option<TaskId>, assignee: Option<&AgentId>) {
         let Some(company_id) = self.active_company_id.clone() else {
             return;
         };
@@ -2231,6 +2342,9 @@ impl AppState {
             &self.company_data.projects,
             self.company_data.projects_known,
         );
+        if let Some(agent_id) = assignee {
+            dialog.select_assignee(agent_id);
+        }
         dialog.parent_task_id = parent;
         dialog.parent_label = parent_label;
         self.dialog = Some(Dialog::CreateTask(dialog));
@@ -2393,6 +2507,7 @@ impl AppState {
             }
             Screen::Runs => self.follow.open_run.is_some() && self.follow.cancel.is_none(),
             Screen::Approvals => self.follow.open_approval.is_some(),
+            Screen::Team => self.team.open_agent.is_some() && self.team.overlay.is_none(),
             _ => false,
         }
     }
@@ -2462,6 +2577,13 @@ impl AppState {
             self.scroll_rows.set(0);
             return self.start_decided_load();
         }
+        if self.screen == Screen::Team && screen == Screen::Team {
+            self.team.close_agent();
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
+            return KeyAction::None;
+        }
         if screen != Screen::Tasks {
             browse::leave_task(&mut self.browse);
         }
@@ -2470,6 +2592,17 @@ impl AppState {
         }
         if screen != Screen::Approvals {
             self.follow.open_approval = None;
+        }
+        if screen != Screen::Team {
+            self.team.close_agent();
+        }
+        if screen != Screen::Projects
+            && matches!(
+                self.team.overlay,
+                Some(crate::team::TeamOverlay::ProjectForm(_))
+            )
+        {
+            self.team.close_overlay();
         }
         if self.screen != screen {
             self.status_notice = None;
@@ -2541,6 +2674,61 @@ impl AppState {
             follow::Effect::Calls(calls) => calls_action(calls),
             follow::Effect::OpenApprove { id, reject } => {
                 self.open_approve_id(&id, reject);
+                KeyAction::None
+            }
+        }
+    }
+
+    fn team_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let open_before = self.team.open_agent.clone();
+        let effect = {
+            let view = crate::team::TeamView {
+                company_id: &company_id,
+                api_level: self.api_level,
+                agents: &self.company_data.agents,
+                projects: &self.company_data.projects,
+                harnesses: self.harnesses.as_deref(),
+            };
+            crate::team::on_team_key(&mut self.team, key, &view)?
+        };
+        if self.team.open_agent != open_before {
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
+        }
+        Some(self.map_team(effect))
+    }
+
+    fn projects_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let effect = {
+            let view = crate::team::TeamView {
+                company_id: &company_id,
+                api_level: self.api_level,
+                agents: &self.company_data.agents,
+                projects: &self.company_data.projects,
+                harnesses: self.harnesses.as_deref(),
+            };
+            crate::team::on_projects_key(&mut self.team, key, &view)?
+        };
+        Some(self.map_team(effect))
+    }
+
+    fn map_team(&mut self, effect: crate::team::TeamEffect) -> KeyAction {
+        match effect {
+            crate::team::TeamEffect::Handled => KeyAction::None,
+            crate::team::TeamEffect::ClearNotice => {
+                self.status_notice = None;
+                KeyAction::None
+            }
+            crate::team::TeamEffect::Notice(message) => {
+                self.status_notice = Some(message);
+                KeyAction::None
+            }
+            crate::team::TeamEffect::Calls(calls) => calls_action(calls),
+            crate::team::TeamEffect::OpenCreateTaskFor(agent_id) => {
+                self.open_create_task_dialog_with(None, Some(&agent_id));
                 KeyAction::None
             }
         }
@@ -3752,5 +3940,46 @@ mod tests {
             !app.tail_follow,
             "scrolling to bottom of finished run must not enable tail_follow"
         );
+    }
+
+    #[test]
+    fn team_and_projects_never_mark_failed_runs_seen() {
+        let mut app = failed_home(6);
+        // Switch to Team (3) and open Ada (who has an unseen failed run)
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert_eq!(app.team.open_agent.as_deref(), Some("a1"));
+        assert!(app.browse.seen_inflight.is_empty());
+        assert_eq!(app.company_data.unseen_failed.len(), 1);
+
+        // Press n on agent detail -> opens Create task dialog pre-assigned to Ada, no RPC
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        match &app.dialog {
+            Some(Dialog::CreateTask(d)) => {
+                assert!(d.selected_assignee_label().starts_with("Ada"));
+            }
+            other => panic!("expected CreateTask dialog, got {other:?}"),
+        }
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+
+        // Switch to Projects (6)
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert!(app.browse.seen_inflight.is_empty());
+        assert_eq!(app.company_data.unseen_failed.len(), 1);
     }
 }

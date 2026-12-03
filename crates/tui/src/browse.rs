@@ -7,7 +7,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use jiff::tz::TimeZone;
 use zerohead_core::governance::{ApprovalStatus, ApprovalsListParams};
 use zerohead_core::rpc::{
-    AgentsRunNowParams, RunsCancelParams, RunsMarkSeenParams, TasksCommentParams,
+    AgentsCreateParams, AgentsRunNowParams, AgentsUpdateParams, ProjectsCreateParams,
+    ProjectsUpdateParams, RunsCancelParams, RunsMarkSeenParams, TasksCommentParams,
     TasksCommentsParams, TasksUpdateParams,
 };
 use zerohead_core::{
@@ -166,7 +167,7 @@ pub struct TaskBoard<'a> {
     pub counts: TaskCounts,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Call {
     Comment(TasksCommentParams),
     UpdateTask(TasksUpdateParams),
@@ -179,6 +180,10 @@ pub enum Call {
     },
     Cancel(RunsCancelParams),
     LoadApprovals(ApprovalsListParams),
+    CreateAgent(AgentsCreateParams),
+    UpdateAgent(AgentsUpdateParams),
+    CreateProject(ProjectsCreateParams),
+    UpdateProject(ProjectsUpdateParams),
 }
 
 #[derive(Debug, Clone)]

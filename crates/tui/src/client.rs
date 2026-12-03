@@ -22,18 +22,19 @@ use zerohead_core::governance::{
 };
 use zerohead_core::harness::HarnessInfo;
 use zerohead_core::rpc::{
-    AgentsListParams, AgentsListResult, AgentsRunNowParams, AuthLoginParams, AuthLoginResult,
-    CommentResult, CompaniesCreateParams, CompaniesListResult, CompanyResult, Empty,
-    EventsSubscribeParams, EventsUnsubscribeParams, HarnessWaitingParams, HarnessWaitingResult,
-    HarnessesResult, MemoryListParams, MemoryListResult, MemoryProposalsParams,
-    MemoryProposalsResult, ProjectsListParams, ProjectsListResult, RunResult, RunsCancelParams,
-    RunsListParams, RunsListResult, RunsLogParams, RunsLogResult, RunsMarkSeenParams, TaskResult,
-    TasksCommentParams, TasksCommentsParams, TasksCommentsResult, TasksCreateParams,
-    TasksListParams, TasksListResult, TasksUpdateParams,
+    AgentResult, AgentsCreateParams, AgentsListParams, AgentsListResult, AgentsRunNowParams,
+    AgentsUpdateParams, AuthLoginParams, AuthLoginResult, CommentResult, CompaniesCreateParams,
+    CompaniesListResult, CompanyResult, Empty, EventsSubscribeParams, EventsUnsubscribeParams,
+    HarnessWaitingParams, HarnessWaitingResult, HarnessesResult, MemoryListParams,
+    MemoryListResult, MemoryProposalsParams, MemoryProposalsResult, ProjectResult,
+    ProjectsCreateParams, ProjectsListParams, ProjectsListResult, ProjectsUpdateParams, RunResult,
+    RunsCancelParams, RunsListParams, RunsListResult, RunsLogParams, RunsLogResult,
+    RunsMarkSeenParams, TaskResult, TasksCommentParams, TasksCommentsParams, TasksCommentsResult,
+    TasksCreateParams, TasksListParams, TasksListResult, TasksUpdateParams,
 };
 use zerohead_core::{
-    Company, CompanyId, ErrorCode, EventFrame, InstallEventFrame, Request, Response, Run, RunId,
-    RunLogEntry, RunStatus, Task, TaskComment,
+    Agent, Company, CompanyId, ErrorCode, EventFrame, InstallEventFrame, Project, Request,
+    Response, Run, RunId, RunLogEntry, RunStatus, Task, TaskComment,
 };
 
 use crate::TuiError;
@@ -302,6 +303,26 @@ impl RpcClient {
     pub async fn run_now(&self, params: &AgentsRunNowParams) -> Result<(), TuiError> {
         let _: Empty = self.call("agents.run_now", params).await?;
         Ok(())
+    }
+
+    pub async fn create_agent(&self, params: &AgentsCreateParams) -> Result<Agent, TuiError> {
+        let result: AgentResult = self.call("agents.create", params).await?;
+        Ok(result.agent)
+    }
+
+    pub async fn update_agent(&self, params: &AgentsUpdateParams) -> Result<Agent, TuiError> {
+        let result: AgentResult = self.call("agents.update", params).await?;
+        Ok(result.agent)
+    }
+
+    pub async fn create_project(&self, params: &ProjectsCreateParams) -> Result<Project, TuiError> {
+        let result: ProjectResult = self.call("projects.create", params).await?;
+        Ok(result.project)
+    }
+
+    pub async fn update_project(&self, params: &ProjectsUpdateParams) -> Result<Project, TuiError> {
+        let result: ProjectResult = self.call("projects.update", params).await?;
+        Ok(result.project)
     }
 
     pub async fn load_harnesses(
