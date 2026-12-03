@@ -58,10 +58,51 @@ async fn an_address_that_is_not_https_is_refused_before_anything_is_contacted() 
             run.stderr
         );
     }
-    let run = zerohead(dir.path(), &["connect"]).await;
-    assert!(!run.ok);
-    assert!(run.stderr.contains("--url"));
     assert!(!linked(dir.path()));
+}
+
+#[tokio::test]
+async fn without_an_address_it_links_to_zerohead_connect() {
+    // Only the help is read: no test contacts the real service.
+    let dir = tempfile::tempdir().unwrap();
+    let run = zerohead(dir.path(), &["connect", "--help"]).await;
+    assert!(run.ok, "{}", run.stderr);
+    assert!(
+        run.stdout
+            .contains("[default: https://connect.zerohead.app]"),
+        "{}",
+        run.stdout
+    );
+    assert!(
+        run.stdout.contains("ZEROHEAD_CONNECT_URL"),
+        "{}",
+        run.stdout
+    );
+}
+
+#[tokio::test]
+async fn the_address_can_come_from_zerohead_connect_url() {
+    let service = FakeService::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let url = service.url.as_str().trim_end_matches('/').to_owned();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_zerohead"))
+        .arg("--home")
+        .arg(dir.path())
+        .arg("connect")
+        .env("ZEROHEAD_CONNECT_URL", &url)
+        .env("ZEROHEAD_COMPUTER_NAME", "test computer")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains(&format!("{url}/device")), "{stdout}");
+    assert!(linked(dir.path()));
 }
 
 #[tokio::test]

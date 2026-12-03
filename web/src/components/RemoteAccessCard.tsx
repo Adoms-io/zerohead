@@ -51,9 +51,12 @@ const RELAY_LABELS: Record<RelayState, { label: string; tone: string; sentence: 
   },
 };
 
-/** Where to run the link command: in the hosted app it is known, otherwise it is up to the owner. */
+/**
+ * The link command. The hosted app names its own address, which every version of the program
+ * takes; the computer's own app leaves it to the program, which defaults to zerohead Connect.
+ */
 function linkCommand(serviceUrl: string | null): string {
-  return `zerohead connect --url ${serviceUrl ?? "<address>"}`;
+  return serviceUrl ? `zerohead connect --url ${serviceUrl}` : "zerohead connect";
 }
 
 function DeviceRow({
