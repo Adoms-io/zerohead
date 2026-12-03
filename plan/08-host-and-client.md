@@ -36,8 +36,8 @@ All remembered remote computers — both metadata and secrets — live in one de
 This follows the exact pattern of `connect-link.json` (`crates/server/src/connect/stored.rs`, `PROTOCOL.md` §7.1) and `connector.key` (`crates/connectors/src/vault.rs`):
 
 - **Per-remote contents in `connect-remotes.json`:** local `id` (`RemoteId`, UUIDv7), display `name`, `computer_id`, pinned `computer_public_key` (65-byte P-256 point), `device_id`, per-remote P-256 ECDH key pair (`skS`, `pkS`), pairing device credential (`zhd_...`), `added_at`, and `last_connected_at`. All remotes speak to the computer's configured Connect service (`ZEROHEAD_CONNECT_URL`, default `https://connect.zerohead.app`).
-- **Unix permissions:** created atomically via `connect-remotes.json.tmp` with `create_new(true)` and mode **`0o600`**, `sync_all()`, then `rename`. On load, if an existing file has permissions wider than `0o600`, tighten to `0o600` and log a warning (matching `connector.key`, `plan/05` §2).
-- **Windows permissions:** no custom ACL; relies on `%LOCALAPPDATA%\zerohead` profile folder permissions, reusing the outside-profile and roaming-profile warning from `connect-link.json` (`plan/05` §9).
+- **Unix permissions:** created atomically via a unique temporary file in the same folder (a name that includes the process id, not one shared name) with `create_new(true)` and mode **`0o600`**, `sync_all()`, then `rename`. The temporary file is removed if the write does not finish. On load, if an existing file has permissions wider than `0o600`, tighten to `0o600` and log a warning (matching `connector.key`, `plan/05` §2).
+- **Windows permissions:** no custom ACL; relies on `%LOCALAPPDATA%\zerohead` profile folder permissions. When the server saves the file on Windows, it logs a warning if the data folder is outside the user profile or inside the roaming profile, the same check `zerohead connect` uses for `connect-link.json` (`plan/05` §9). The words name this file (other computers' keys), not the link file.
 - **Memory & logs:** secret structs implement `Zeroize` on `Drop` and redact secrets in `fmt::Debug` (matching `ComputerKeys`, `ComputerLink`, and `AccountSession` in `crates/link/src/lib.rs`).
 - **Browser exposure:** **none.** Clients receive only the projected `RemoteComputer` struct (`id`, `name`, `computer_id`, `device_id`, `added_at`, `last_connected_at`). Pairing codes sent to add a remote are stripped from raw JSON before typed deserialization (like `take_password` in `crates/server/src/connect/pairing.rs`), held in `Zeroizing<String>` for one call, and never stored, logged, or echoed.
 
@@ -207,6 +207,8 @@ All `remotes.*` methods run only on a **local, unbound** `/ws` connection (`!ses
 - The name stored for the list is the trimmed `name` argument when it is 1–100 characters, otherwise the service's computer name, otherwise "Another computer". The device name sent to `POST /v1/pairing/redeem` is this computer's `local_name`.
 - `remotes.remove` deletes the paired device best-effort and always removes the local row. Closing a proxied `/ws` for that remote waits until the proxy exists (M5). A failed save after a successful delete leaves the row, so a retry can delete again (`401` is success).
 - `remotes.changed` is a second broadcast of the whole list, not a change to the `connect.changed` channel. A lagged receiver keeps the socket; the next event is a full snapshot. It is sent only when the connection is signed in and is not itself remote.
+- `remotes.add_by_code` reads `connect-remotes.json` after it takes the gate and before it redeems the code. A file that cannot be read is `internal` and the code is not burned.
+- The temporary file's name is unique per write. A failed write removes it. Two processes saving the same data folder cannot unlink each other's temporary file.
 
 ### 6.2 `API_LEVEL` 7 and older computers
 

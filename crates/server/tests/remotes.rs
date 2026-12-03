@@ -343,7 +343,6 @@ async fn a_code_adds_renames_and_removes_a_computer_without_leaking_secrets() {
     let event_text = format!("{event}{spectator_event}");
     assert_clean("add answer", &answer, &code, Some(&credential));
     assert_clean("remotes.changed", &event_text, &code, Some(&credential));
-    assert_clean("log", &logs(), &code, Some(&credential));
 
     #[cfg(unix)]
     {
@@ -380,6 +379,13 @@ async fn a_code_adds_renames_and_removes_a_computer_without_leaking_secrets() {
     assert_eq!(removed["data"]["remotes"].as_array().unwrap().len(), 0);
     let after = pair.work_client.ok("remotes.list", json!({})).await;
     assert_eq!(after["remotes"].as_array().unwrap().len(), 0);
+    // The service was down, so the delete warned. The credential must not be in that warning.
+    assert_clean(
+        "log after a remove while the service is down",
+        &logs(),
+        &code,
+        Some(&credential),
+    );
     pair.service.set_down(false);
 
     pair.home.stop().await;
@@ -436,6 +442,50 @@ async fn a_bad_or_full_code_is_refused_without_being_repeated() {
     capture_logs();
     let mut pair = pair().await;
 
+    // A file that cannot be read fails here, and does not burn the code.
+    let unreadable = show_code(&mut pair.home_client).await;
+    std::fs::write(remotes_file(&pair.work), "{ not json").unwrap();
+    let unread = pair
+        .work_client
+        .call(
+            "remotes.add_by_code",
+            json!({"code": unreadable, "name": "Home"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unread.code, ErrorCode::Internal);
+    assert_clean("unreadable file", &unread.message, &unreadable, None);
+    assert_clean("log after an unreadable file", &logs(), &unreadable, None);
+    std::fs::remove_file(remotes_file(&pair.work)).unwrap();
+    let saved = pair
+        .work_client
+        .ok(
+            "remotes.add_by_code",
+            json!({"code": unreadable, "name": "Home"}),
+        )
+        .await;
+    assert_eq!(saved["remote"]["name"], "Home");
+    let saved_id = saved["remote"]["id"].as_str().unwrap().to_owned();
+    let _ = pair.work_client.event_named("remotes.changed").await;
+    pair.work_client
+        .ok("remotes.remove", json!({"remote_id": saved_id}))
+        .await;
+    let _ = pair.work_client.event_named("remotes.changed").await;
+
+    // A field that is not the code, and is the wrong type, must not echo the code.
+    let malformed = show_code(&mut pair.home_client).await;
+    let malformed_error = pair
+        .work_client
+        .call(
+            "remotes.add_by_code",
+            json!({"code": malformed, "name": 123}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(malformed_error.code, ErrorCode::Invalid);
+    assert_clean("malformed name", &malformed_error.message, &malformed, None);
+    assert_clean("log after a malformed name", &logs(), &malformed, None);
+
     let blank = show_code(&mut pair.home_client).await;
     let empty = pair
         .work_client
@@ -478,6 +528,16 @@ async fn a_bad_or_full_code_is_refused_without_being_repeated() {
         .await
         .unwrap_err();
     assert_eq!(missing.code, ErrorCode::NotFound);
+    let missing_remove = pair
+        .work_client
+        .call(
+            "remotes.remove",
+            json!({"remote_id": "018f0b1c-2d3e-7f4a-8b5c-6d7e8f901234"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(missing_remove.code, ErrorCode::NotFound);
+    assert_eq!(missing_remove.message, "That computer is not in this list.");
 
     let used = pair
         .work_client
@@ -536,6 +596,40 @@ async fn a_bad_or_full_code_is_refused_without_being_repeated() {
     let still = pair.work_client.ok("remotes.list", json!({})).await;
     assert_eq!(still["remotes"].as_array().unwrap().len(), 1);
 
+    pair.home.stop().await;
+    pair.work.stop().await;
+}
+
+#[tokio::test]
+async fn login_with_a_remote_id_checks_the_token_and_stays_logged_out() {
+    let pair = pair().await;
+    let mut socket = pair.work.connect().await;
+    let unknown = "018f0b1c-2d3e-7f4a-8b5c-6d7e8f901234";
+    let bad = socket
+        .call(
+            "auth.login",
+            json!({"token": "not-a-token", "remote_id": unknown}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code, ErrorCode::Unauthenticated);
+    let token = pair.work.pair("Laptop").await;
+    let early = socket
+        .call("auth.login", json!({"token": token, "remote_id": unknown}))
+        .await
+        .unwrap_err();
+    assert_eq!(early.code, ErrorCode::Invalid);
+    assert!(
+        early.message.contains("not available yet"),
+        "{}",
+        early.message
+    );
+    assert_eq!(
+        socket.fails("companies.list", json!({})).await,
+        "unauthenticated"
+    );
+    socket.ok("auth.login", json!({"token": token})).await;
+    socket.ok("companies.list", json!({})).await;
     pair.home.stop().await;
     pair.work.stop().await;
 }

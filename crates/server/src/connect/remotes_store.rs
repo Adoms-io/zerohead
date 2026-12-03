@@ -7,13 +7,13 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use zerohead_core::{RemoteComputer, RemoteId};
 use zeroize::{Zeroize, Zeroizing};
 
 const FILE: &str = "connect-remotes.json";
-const TEMPORARY: &str = "connect-remotes.json.tmp";
 
 /// One remembered computer, including the secrets a client must not see.
 #[derive(Clone, Serialize, Deserialize)]
@@ -105,10 +105,18 @@ pub(crate) fn load(home: &Path) -> Result<Vec<StoredRemote>, String> {
 }
 
 /// Writes the list, replacing any other one.
+///
+/// The temporary file has a unique name in `home` and is removed if the write does not finish,
+/// so a second process cannot rename a half-written file into place and a failed write does not
+/// leave the secrets on disk.
 pub(crate) fn save(home: &Path, remotes: &[StoredRemote]) -> std::io::Result<()> {
+    warn_windows_home(home);
     std::fs::create_dir_all(home)?;
-    let temporary = home.join(TEMPORARY);
-    let _ = std::fs::remove_file(&temporary);
+    let temporary = temporary_path(home);
+    let mut written = TemporaryFile {
+        path: temporary.clone(),
+        finished: false,
+    };
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -126,7 +134,81 @@ pub(crate) fn save(home: &Path, remotes: &[StoredRemote]) -> std::io::Result<()>
     file.write_all(&json)?;
     file.sync_all()?;
     drop(file);
-    std::fs::rename(temporary, path(home))
+    std::fs::rename(&temporary, path(home))?;
+    written.finished = true;
+    Ok(())
+}
+
+/// A temporary file removed on drop unless [`save`] renamed it into place.
+struct TemporaryFile {
+    path: PathBuf,
+    finished: bool,
+}
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn temporary_path(home: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    home.join(format!(".connect-remotes.{}.{n}.tmp", std::process::id()))
+}
+
+/// On Windows, a data folder outside the user profile, or inside the roaming profile, does not
+/// keep this file as private as `%LOCALAPPDATA%`. The check compares path text and does not
+/// follow a link that leads out of the profile.
+fn warn_windows_home(home: &Path) {
+    if !cfg!(windows) {
+        return;
+    }
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    if let Some(warning) =
+        windows_profile_warning(true, home, profile.as_deref(), roaming.as_deref())
+    {
+        tracing::warn!("{warning}");
+    }
+}
+
+/// `Some` when `windows` and `home` is inside the roaming profile, or outside the user profile.
+/// `None` on any other system, and when `home` is in the local profile.
+pub(crate) fn windows_profile_warning(
+    windows: bool,
+    home: &Path,
+    profile: Option<&Path>,
+    roaming: Option<&Path>,
+) -> Option<&'static str> {
+    if !windows {
+        return None;
+    }
+    if roaming.is_some_and(|roaming| is_inside(home, roaming)) {
+        return Some(
+            "the data folder is in your roaming profile folder.\nThe file that remembers other computers may be copied to a file server with your roaming profile. Use a data folder in your local profile (%LOCALAPPDATA%\\zerohead, the default), for example with ZEROHEAD_HOME.",
+        );
+    }
+    if profile.is_some_and(|profile| is_inside(home, profile)) {
+        return None;
+    }
+    Some(
+        "the data folder is outside your user profile folder.\nThe file that remembers other computers is protected only by that folder's permissions, and other users of this computer may be able to read it. Use a data folder under your profile (the default), or limit the folder to your account.",
+    )
+}
+
+/// Whether `path` is `folder` or inside it. Windows paths are compared without regard to case.
+fn is_inside(path: &Path, folder: &Path) -> bool {
+    let fold = |component: std::path::Component<'_>| {
+        component.as_os_str().to_string_lossy().to_lowercase()
+    };
+    let mut path = path.components().map(fold);
+    folder
+        .components()
+        .map(fold)
+        .all(|part| path.next().as_deref() == Some(part.as_str()))
 }
 
 /// On Unix, a file that anyone but its owner can read or write is made owner-only (0600).
@@ -185,6 +267,16 @@ mod tests {
         assert_eq!(loaded[0].credential, credential);
         assert_eq!(loaded[0].private_key, remote.private_key);
         assert!(!dir.path().join("connect-remotes.json.tmp").exists());
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".tmp")
+            }),
+            "a temporary file was left behind"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -228,6 +320,62 @@ mod tests {
         assert!(remote.credential.is_empty());
         assert!(remote.private_key.is_empty());
         assert!(remote.public_key.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_removes_its_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the real file should be makes `rename` fail.
+        std::fs::create_dir_all(path(dir.path())).unwrap();
+        let error = save(
+            dir.path(),
+            std::slice::from_ref(&sample(&made_up_credential())),
+        );
+        assert!(error.is_err(), "renaming onto a directory should fail");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "the temporary file was left behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn windows_warns_outside_the_profile_and_in_the_roaming_profile() {
+        let profile = PathBuf::from("/Users/Alice");
+        let roaming = PathBuf::from("/Users/Alice/AppData/Roaming");
+        for inside in [
+            "/Users/Alice/AppData/Local/zerohead",
+            "/users/alice/data",
+            "/Users/Alice",
+        ] {
+            assert!(
+                windows_profile_warning(true, Path::new(inside), Some(&profile), Some(&roaming))
+                    .is_none(),
+                "{inside}"
+            );
+        }
+        let roaming_home = Path::new("/Users/Alice/AppData/Roaming/zerohead");
+        let roaming_warning =
+            windows_profile_warning(true, roaming_home, Some(&profile), Some(&roaming))
+                .expect("roaming profile");
+        assert!(roaming_warning.contains("roaming profile"));
+        let outside = windows_profile_warning(
+            true,
+            Path::new("/var/zerohead"),
+            Some(&profile),
+            Some(&roaming),
+        )
+        .expect("outside the profile");
+        assert!(outside.contains("outside your user profile"));
+        assert!(
+            windows_profile_warning(false, Path::new("/var/zerohead"), Some(&profile), None)
+                .is_none()
+        );
     }
 
     #[test]

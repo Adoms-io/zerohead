@@ -124,6 +124,9 @@ async fn add_by_code(state: &AppState, raw: &mut Value) -> Outcome<RemoteResult>
     }
 
     let _gate = state.connect.remotes_gate.lock().await;
+    // A file that cannot be read fails here, before the code is redeemed.
+    let home = state.connect.home.clone();
+    joined(tokio::task::spawn_blocking(move || load_home(&home)).await)??;
     let cfg = service(state)?;
     let keys = generate_device_keys();
     let device_name = local_name();
