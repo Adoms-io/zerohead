@@ -1,5 +1,5 @@
-import { useState } from "react";
-import type { FormEvent } from "react";
+import { useRef, useState } from "react";
+import type { FormEvent, KeyboardEvent } from "react";
 import { ArrowRightLeft, Monitor, Pencil, Plus, Trash2 } from "lucide-react";
 import { useLocation, useNavigate } from "react-router";
 import { useApi } from "../api/provider";
@@ -36,10 +36,12 @@ export function OtherComputersCard() {
   const [renaming, setRenaming] = useState<RemoteComputer | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [renameBusy, setRenameBusy] = useState(false);
+  const renameInFlightRef = useRef(false);
   const [renameError, setRenameError] = useState<string | null>(null);
 
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const removeInFlightRef = useRef(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   if (hosted || !hasRemotes(localConnection.server)) return null;
@@ -50,36 +52,51 @@ export function OtherComputersCard() {
     setRenaming(remote);
   }
 
+  function preventRepeatActivate(event: KeyboardEvent<HTMLElement>) {
+    if (
+      event.repeat &&
+      (event.key === "Enter" ||
+        (event.key === " " && event.target instanceof HTMLButtonElement))
+    ) {
+      event.preventDefault();
+    }
+  }
+
   async function handleRename(event: FormEvent) {
     event.preventDefault();
-    if (!renaming || renameBusy) return;
+    if (!renaming || renameInFlightRef.current) return;
     const trimmed = renameValue.trim();
     if (!trimmed) {
       setRenameError("Computer name is required.");
       return;
     }
+    const targetId = renaming.id;
+    renameInFlightRef.current = true;
     setRenameBusy(true);
     setRenameError(null);
     try {
-      await renameRemote(renaming.id, trimmed);
-      setRenaming(null);
+      await renameRemote(targetId, trimmed);
+      setRenaming((prev) => (prev?.id === targetId ? null : prev));
     } catch (err) {
       setRenameError(formatErrorMessage(err, "Could not rename that computer."));
     } finally {
+      renameInFlightRef.current = false;
       setRenameBusy(false);
     }
   }
 
   async function handleRemove(remote: RemoteComputer) {
-    if (removingId !== null) return;
+    if (removeInFlightRef.current) return;
+    removeInFlightRef.current = true;
     setRemovingId(remote.id);
     setActionError(null);
     try {
       await removeRemote(remote.id);
-      setConfirmRemoveId(null);
+      setConfirmRemoveId((prev) => (prev === remote.id ? null : prev));
     } catch (err) {
       setActionError(formatErrorMessage(err, "Could not remove that computer."));
     } finally {
+      removeInFlightRef.current = false;
       setRemovingId(null);
     }
   }
@@ -170,6 +187,7 @@ export function OtherComputersCard() {
                           size="sm"
                           variant="secondary"
                           disabled={busy}
+                          onKeyDown={preventRepeatActivate}
                           onClick={() => void handleRemove(remote)}
                         >
                           {removingId === remote.id ? "Removing…" : "Confirm remove"}
@@ -241,7 +259,11 @@ export function OtherComputersCard() {
         }}
         title="Rename computer"
       >
-        <form onSubmit={(event) => void handleRename(event)} className="space-y-4">
+        <form
+          onSubmit={(event) => void handleRename(event)}
+          onKeyDown={preventRepeatActivate}
+          className="space-y-4"
+        >
           <Field label="Name" htmlFor="rename-remote-name" error={renameError}>
             <Input
               id="rename-remote-name"

@@ -353,6 +353,18 @@ describe("setup steps", () => {
     expect(some.filter((s) => !s.done).map((s) => s.key)).toEqual(["task"]);
     expect(some.map((s) => s.to)).toEqual(["/agents", "/tasks", "/memory/new", "/settings"]);
   });
+
+  it("omits notifications when includeNotifications is false", () => {
+    const remote = setupSteps({
+      agents: 0,
+      tasks: 0,
+      memoryPages: 0,
+      notificationsDone: false,
+      includeNotifications: false,
+    });
+    expect(remote.map((s) => s.key)).toEqual(["agent", "task", "memory"]);
+    expect(remote.filter((s) => !s.done)).toHaveLength(3);
+  });
 });
 
 describe("an agent tool that is not connected", () => {

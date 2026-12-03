@@ -1,12 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { appRoutes } from "../App";
+import { queryKeys } from "../api/events";
+import { useSetConnectDeviceAllowed } from "../api/hooks";
 import { SyntheticClose } from "../api/problems";
-import { ApiProvider } from "../api/provider";
-import type { Company, RemoteComputer, Task } from "../api/types";
+import { ApiProvider, useApi } from "../api/provider";
+import type { Company, Device, RemoteComputer, Task } from "../api/types";
 import { ZeroheadClient } from "../api/ws";
 import type { PushBrowser } from "../lib/push";
 import { FakeWebSocket, SAMPLE_DEVICE, type SentFrame } from "../test/fakeSocket";
@@ -71,6 +73,7 @@ function mountSwitcherApp(options: {
   autoOpenRemote?: boolean;
   onLocalCall?: (frame: SentFrame, ws: FakeWebSocket) => boolean | void;
   onRemoteCall?: (frame: SentFrame, ws: FakeWebSocket) => boolean | void;
+  probe?: () => React.ReactNode;
 } = {}) {
   window.localStorage.setItem("zerohead.device_token", "tok-local");
   if (!window.localStorage.getItem("zerohead.active_company_id")) {
@@ -325,9 +328,11 @@ function mountSwitcherApp(options: {
     initialEntries: [options.entry ?? "/tasks"],
   });
 
+  const Probe = options.probe;
   render(
     <QueryClientProvider client={queryClient}>
       <ApiProvider client={localClient} createRemoteClient={createRemoteClient}>
+        {Probe ? <Probe /> : null}
         <RouterProvider router={router} />
       </ApiProvider>
     </QueryClientProvider>,
@@ -720,5 +725,379 @@ describe("ComputerSwitcher, switching isolation, Settings, and remote guards", (
   ])("leaves detail route %s for %s on computer switch", async (from, to) => {
     const { listRouteForDetailPath } = await import("../lib/routes");
     expect(listRouteForDetailPath(from)).toBe(to);
+  });
+
+  // ---- M6 fix-round regression tests ----------------------------------------
+
+  it("asks remotes.list once per connect and once per local reconnect, never twice", async () => {
+    const view = mountSwitcherApp({ entry: "/tasks", remotes: [HOME_REMOTE] });
+    await view.openLocal();
+    await screen.findByText("Work task");
+    expect(view.state.localCalls.filter((c) => c.method === "remotes.list")).toHaveLength(1);
+
+    // Drop the local socket and reconnect on the next socket.
+    await act(async () => {
+      view.state.localSockets[0]!.triggerClose({ code: 1006, reason: "" });
+    });
+    await waitFor(() => expect(view.state.localSockets.length).toBeGreaterThanOrEqual(2));
+    await act(async () => {
+      view.state.localSockets[1]!.triggerOpen();
+    });
+    await waitFor(() => expect(view.localClient.getSnapshot().state).toBe("connected"));
+    // Flush any passive effects / microtasks that could issue a duplicate call.
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(view.state.localCalls.filter((c) => c.method === "remotes.list")).toHaveLength(2);
+  });
+
+  it("sends remotes.add_by_code once on double submit, held Enter, and close-then-reopen while in flight", async () => {
+    const user = userEvent.setup();
+    let heldAdd: { frame: SentFrame; ws: FakeWebSocket } | null = null;
+    const view = mountSwitcherApp({
+      entry: "/settings",
+      remotes: [],
+      onLocalCall: (frame, ws) => {
+        if (frame.method === "remotes.add_by_code") {
+          heldAdd = { frame, ws };
+          return true;
+        }
+      },
+    });
+    await view.openLocal();
+
+    const card = await screen.findByTestId("other-computers");
+    await user.click(within(card).getByRole("button", { name: /Add a computer/i }));
+    const dialog = await screen.findByRole("dialog", { name: /Add a computer/i });
+    const codeInput = within(dialog).getByLabelText(/Pairing code/i);
+    await user.type(codeInput, "ABCDE-FGHJK");
+
+    const form = dialog.querySelector("form")!;
+    // Two synchronous submits in the same tick (before React re-renders with disabled) + held Enter.
+    act(() => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      codeInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true, cancelable: true }));
+    });
+    expect(view.state.localCalls.filter((c) => c.method === "remotes.add_by_code")).toHaveLength(1);
+
+    // Close the sheet and reopen it while the first RPC is still in flight.
+    await user.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /Add a computer/i })).toBeNull());
+    await user.click(within(card).getByRole("button", { name: /Add a computer/i }));
+    const reopened = await screen.findByRole("dialog", { name: /Add a computer/i });
+    expect(within(reopened).getByRole("button", { name: /Adding/i })).toBeDisabled();
+    fireEvent.submit(reopened.querySelector("form")!);
+    expect(view.state.localCalls.filter((c) => c.method === "remotes.add_by_code")).toHaveLength(1);
+
+    // Complete the in-flight call.
+    await act(async () => {
+      const added: RemoteComputer = {
+        id: "rem-added-1",
+        name: "Lab PC",
+        computer_id: "cid-1",
+        device_id: "did-1",
+        added_at: 3000,
+      };
+      view.state.remotes = [added];
+      heldAdd!.ws.replyOk(heldAdd!.frame.id, { remote: added });
+    });
+
+    await waitFor(() => expect(within(card).getByText("Lab PC")).toBeInTheDocument());
+    expect(view.state.localCalls.filter((c) => c.method === "remotes.add_by_code")).toHaveLength(1);
+  });
+
+  it("sends remotes.rename and remotes.remove once on rapid double click/submit and close-then-reopen while in flight", async () => {
+    const user = userEvent.setup();
+    let heldRename: { frame: SentFrame; ws: FakeWebSocket } | null = null;
+    let heldRemove: { frame: SentFrame; ws: FakeWebSocket } | null = null;
+    const view = mountSwitcherApp({
+      entry: "/settings",
+      remotes: [HOME_REMOTE],
+      onLocalCall: (frame, ws) => {
+        if (frame.method === "remotes.rename") {
+          heldRename = { frame, ws };
+          return true;
+        }
+        if (frame.method === "remotes.remove") {
+          heldRemove = { frame, ws };
+          return true;
+        }
+      },
+    });
+    await view.openLocal();
+
+    const card = await screen.findByTestId("other-computers");
+
+    // 1. Rename: rapid double submit + close-then-reopen while in flight
+    await user.click(within(card).getByRole("button", { name: /Rename/i }));
+    const renameDialog = await screen.findByRole("dialog", { name: /Rename computer/i });
+    const renameInput = within(renameDialog).getByLabelText(/Name/i);
+    await user.clear(renameInput);
+    await user.type(renameInput, "Home Studio");
+    const renameForm = renameDialog.querySelector("form")!;
+    // Two synchronous submits in the same tick (before React re-renders with disabled) + held Enter.
+    act(() => {
+      renameForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      renameForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      renameInput.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(view.state.localCalls.filter((c) => c.method === "remotes.rename")).toHaveLength(1);
+
+    // Close and reopen Rename while still in flight
+    await user.click(within(renameDialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /Rename computer/i })).toBeNull());
+    await user.click(within(card).getByRole("button", { name: /Rename/i }));
+    const reopenedRename = await screen.findByRole("dialog", { name: /Rename computer/i });
+    expect(within(reopenedRename).getByRole("button", { name: /Saving/i })).toBeDisabled();
+    fireEvent.submit(reopenedRename.querySelector("form")!);
+    expect(view.state.localCalls.filter((c) => c.method === "remotes.rename")).toHaveLength(1);
+
+    await act(async () => {
+      const updated = { ...HOME_REMOTE, name: "Home Studio" };
+      view.state.remotes = [updated];
+      heldRename!.ws.replyOk(heldRename!.frame.id, { remote: updated });
+    });
+    await waitFor(() => expect(within(card).getByText("Home Studio")).toBeInTheDocument());
+
+    // 2. Remove: two synchronous clicks in same tick (before React re-renders with disabled) + held Enter
+    await user.click(within(card).getByRole("button", { name: /^Remove$/i }));
+    const confirmBtn = within(card).getByRole("button", { name: /Confirm remove/i });
+    act(() => {
+      confirmBtn.click();
+      confirmBtn.click();
+      confirmBtn.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", repeat: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(view.state.localCalls.filter((c) => c.method === "remotes.remove")).toHaveLength(1);
+
+    await act(async () => {
+      view.state.remotes = [];
+      heldRemove!.ws.replyOk(heldRemove!.frame.id, {});
+    });
+    await waitFor(() => expect(within(card).queryByText("Home Studio")).toBeNull());
+    expect(view.state.localCalls.filter((c) => c.method === "remotes.remove")).toHaveLength(1);
+  });
+
+  it("ignores local connect.changed and late local mutations once switched to a remote computer", async () => {
+    let apiHandle: ReturnType<typeof useApi> | null = null;
+    let mutateAllowed: ((args: { connectDeviceId: string; allowed: boolean }) => void) | null = null;
+    let heldAllow: { frame: SentFrame; ws: FakeWebSocket } | null = null;
+
+    const view = mountSwitcherApp({
+      entry: "/tasks",
+      remotes: [HOME_REMOTE],
+      autoOpenRemote: false,
+      onLocalCall: (frame, ws) => {
+        if (frame.method === "connect.allow") {
+          heldAllow = { frame, ws };
+          return true;
+        }
+      },
+      probe: () => {
+        apiHandle = useApi();
+        const allowMut = useSetConnectDeviceAllowed();
+        mutateAllowed = (args) => allowMut.mutate(args);
+        return null;
+      },
+    });
+    await view.openLocal();
+    await screen.findByText("Work task");
+
+    // Start a local connect.allow mutation while on This computer.
+    await act(async () => {
+      mutateAllowed!({ connectDeviceId: "cd-1", allowed: true });
+    });
+    await waitFor(() => expect(heldAllow).not.toBeNull());
+
+    // Switch to remote, and in the exact same synchronous tick (before React commits effect cleanup)
+    // deliver a local connect.changed event on localClient.
+    act(() => {
+      apiHandle!.selectComputer(HOME_REMOTE.id);
+      view.state.localSockets[0]!.triggerMessage({
+        event: "connect.changed",
+        seq: 99,
+        data: { status: { linked: true, relay: "online", devices: [], computer_id: "local-leak" } },
+      });
+    });
+
+    expect(view.queryClient.getQueryData(queryKeys.connectStatus())).toBeUndefined();
+
+    // Now resolve the stale local mutation after the switch: it must not write local status into the remote cache.
+    await act(async () => {
+      heldAllow!.ws.replyOk(heldAllow!.frame.id, {
+        status: { linked: true, relay: "online", devices: [], computer_id: "local-mut-leak" },
+      });
+    });
+    expect(view.queryClient.getQueryData(queryKeys.connectStatus())).toBeUndefined();
+  });
+
+  it("tracks deviceId per computer: local on local, remote on remote, null when remote has no device, and local again after switching back", async () => {
+    const user = userEvent.setup();
+    let remoteDevices: Device[] = [
+      { ...SAMPLE_DEVICE, id: "dev-remote-99", connect_device_id: HOME_REMOTE.device_id },
+    ];
+    let latestDeviceId: string | null = null;
+
+    const view = mountSwitcherApp({
+      entry: "/tasks",
+      remotes: [HOME_REMOTE],
+      onRemoteCall: (frame, ws) => {
+        if (frame.method === "devices.list") {
+          ws.replyOk(frame.id, { devices: remoteDevices });
+          return true;
+        }
+      },
+      probe: () => {
+        latestDeviceId = useApi().deviceId;
+        return null;
+      },
+    });
+    await view.openLocal();
+    await screen.findByText("Work task");
+    expect(latestDeviceId).toBe(SAMPLE_DEVICE.id);
+
+    // Switch to remote -> deviceId is the remote's device ID
+    await user.click(await screen.findByRole("button", { name: "Switch computer" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Home PC" }));
+    await screen.findByText("Home task");
+    expect(latestDeviceId).toBe("dev-remote-99");
+
+    // Switch back to This computer -> deviceId immediately restores to local device ID
+    await user.click(screen.getByRole("button", { name: "Switch computer" }));
+    await user.click(await screen.findByRole("menuitem", { name: "This computer" }));
+    await screen.findByText("Work task");
+    expect(latestDeviceId).toBe(SAMPLE_DEVICE.id);
+
+    // Switch to remote when remote's devices.list does not match -> deviceId is null (never falls back to local)
+    remoteDevices = [];
+    await user.click(screen.getByRole("button", { name: "Switch computer" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Home PC" }));
+    await screen.findByText("Home task");
+    expect(latestDeviceId).toBeNull();
+  });
+
+  it("omits the notifications setup step on a remote computer", async () => {
+    const user = userEvent.setup();
+    const view = mountSwitcherApp({ entry: "/tasks", remotes: [HOME_REMOTE] });
+    await view.openLocal();
+    await screen.findByText("Work task");
+
+    await user.click(await screen.findByRole("button", { name: "Switch computer" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Home PC" }));
+    await screen.findByText("Home task");
+
+    // 0 agents, 1 task (REMOTE_TASK), 0 memory pages -> 2 steps left (agent + memory), NOT 3 (no notifications step).
+    const setupButton = await screen.findByRole("button", { name: /2 setup steps left/i });
+    await user.click(setupButton);
+    const dialog = await screen.findByRole("dialog", { name: "Setup" });
+    expect(within(dialog).getByText("Add an agent")).toBeInTheDocument();
+    expect(within(dialog).getByText("Write a memory page")).toBeInTheDocument();
+    expect(within(dialog).queryByText(/Turn on notifications/i)).toBeNull();
+  });
+
+  it("keeps RemoteProblemView on local_unreachable across reconnect attempts and labels local loss in AppShell banner", async () => {
+    const user = userEvent.setup();
+    // Part A: RemoteProblemView does not flicker to "Connecting to Home PC…" when localClient backoff fires
+    const viewA = mountSwitcherApp({
+      entry: "/tasks",
+      remotes: [HOME_REMOTE],
+      autoOpenRemote: false,
+    });
+    await viewA.openLocal();
+    await screen.findByText("Work task");
+
+    await user.click(await screen.findByRole("button", { name: "Switch computer" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Home PC" }));
+    await waitFor(() => expect(viewA.state.remoteSockets.length).toBe(1));
+
+    await act(async () => {
+      viewA.state.localSockets[0]!.triggerClose({ code: 1006, reason: "" });
+      viewA.state.remoteSockets[0]!.triggerClose({ code: 1006, reason: "" });
+    });
+    expect(await screen.findByTestId("remote-problem")).toHaveAttribute("data-kind", "local_unreachable");
+
+    // Wait for localClient's 50ms backoff timer to fire (state becomes "connecting" with reconnectAttempt: 1).
+    await waitFor(() => expect(viewA.state.localSockets.length).toBeGreaterThanOrEqual(2));
+    expect(viewA.localClient.getSnapshot().state).toBe("connecting");
+    expect(viewA.localClient.getSnapshot().reconnectAttempt).toBeGreaterThan(0);
+    expect(screen.getByTestId("remote-problem")).toHaveAttribute("data-kind", "local_unreachable");
+    expect(screen.getByTestId("remote-problem")).toHaveTextContent(
+      /Cannot reach this computer's zerohead server/i,
+    );
+  });
+
+  it("reports local server loss in AppShell banner after remote companies have loaded", async () => {
+    const user = userEvent.setup();
+    const view = mountSwitcherApp({ entry: "/tasks", remotes: [HOME_REMOTE] });
+    await view.openLocal();
+    await screen.findByText("Work task");
+
+    await user.click(await screen.findByRole("button", { name: "Switch computer" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Home PC" }));
+    await screen.findByText("Home task");
+
+    // Drop local server while shell is mounted on remote
+    await act(async () => {
+      view.state.localSockets[0]!.triggerClose({ code: 1006, reason: "" });
+      view.state.remoteSockets[0]!.triggerClose({ code: 1006, reason: "" });
+    });
+
+    const banner = await screen.findByText(/Cannot reach this computer's zerohead server/i);
+    expect(banner).toBeInTheDocument();
+  });
+
+  it("shows error and working Try again in RemoteProblemView when startup remotes.list fails", async () => {
+    const user = userEvent.setup();
+    window.localStorage.setItem("zerohead.active_computer", HOME_REMOTE.id);
+    let failFirstList = true;
+    const view = mountSwitcherApp({
+      entry: "/tasks",
+      remotes: [HOME_REMOTE],
+      onLocalCall: (frame, ws) => {
+        if (frame.method === "remotes.list" && failFirstList) {
+          failFirstList = false;
+          ws.replyError(frame.id, "internal", "Could not read connect-remotes.json");
+          return true;
+        }
+      },
+    });
+    await view.openLocal();
+
+    const problem = await screen.findByTestId("remote-problem");
+    await waitFor(() => expect(problem).toHaveAttribute("data-kind", "remotes_error"));
+    expect(problem).toHaveTextContent("Could not read connect-remotes.json");
+
+    const retryBtn = screen.getByRole("button", { name: /Try again/i });
+    expect(retryBtn).toBeEnabled();
+    await user.click(retryBtn);
+
+    expect(await screen.findByText("Home task")).toBeInTheDocument();
+  });
+
+  it("FirstCompanyPage Switch back to This computer leaves a detail route", async () => {
+    const user = userEvent.setup();
+    window.localStorage.setItem("zerohead.active_computer", HOME_REMOTE.id);
+    const view = mountSwitcherApp({
+      entry: "/tasks/old-remote-task",
+      remotes: [HOME_REMOTE],
+      onRemoteCall: (frame, ws) => {
+        if (frame.method === "companies.list") {
+          ws.replyOk(frame.id, { companies: [] });
+          return true;
+        }
+      },
+    });
+    await view.openLocal();
+
+    expect(await screen.findByText("Create your first company")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Switch back to This computer/i }));
+
+    await waitFor(() => expect(view.router.state.location.pathname).toBe("/tasks"));
+    expect(await screen.findByText("Work task")).toBeInTheDocument();
   });
 });

@@ -42,6 +42,8 @@ export function RemoteProblemView() {
     connection,
     localConnection,
     activeRemote,
+    remotesError,
+    refreshRemotes,
     selectComputer,
     reconnectNow,
   } = useApi();
@@ -55,16 +57,27 @@ export function RemoteProblemView() {
   const connectDeviceId = activeRemote?.device_id ?? connection.remote?.connect_device_id ?? null;
 
   const localDown =
-    localConnection.state === "reconnecting" || localConnection.state === "disconnected";
+    localConnection.state === "reconnecting" ||
+    localConnection.state === "disconnected" ||
+    ((localConnection.state === "connecting" || localConnection.state === "authenticating") &&
+      localConnection.reconnectAttempt > 0);
+
+  const remotesFailed =
+    !localDown &&
+    remotesError !== null &&
+    connection.remote === null &&
+    connection.problem === null &&
+    connection.state === "connecting";
 
   const { problem } = connection;
   const retryIn = waiting ? Math.max(0, Math.ceil((connection.retryAt! - now) / 1000)) : null;
   const connecting =
     !localDown &&
+    !remotesFailed &&
     (connection.state === "connecting" ||
       connection.state === "authenticating" ||
       connection.state === "unpaired");
-  const stopped = !localDown && connection.state === "blocked";
+  const stopped = !localDown && !remotesFailed && connection.state === "blocked";
 
   function switchBack() {
     selectComputer(null);
@@ -78,34 +91,43 @@ export function RemoteProblemView() {
 
   const title = localDown
     ? "Cannot reach this computer's zerohead server"
-    : connecting
-      ? `Connecting to ${remoteName}…`
-      : (copy?.title ?? `Cannot reach ${remoteName}`);
+    : remotesFailed
+      ? "Could not load remembered computers"
+      : connecting
+        ? `Connecting to ${remoteName}…`
+        : (copy?.title ?? `Cannot reach ${remoteName}`);
 
   const message = localDown
-    ? localConnection.state === "reconnecting"
+    ? localConnection.state === "reconnecting" || localConnection.reconnectAttempt > 0
       ? `Reconnecting to this computer (attempt ${localConnection.reconnectAttempt})… Make sure zerohead serve is running.`
       : "This computer's zerohead server is currently unreachable."
-    : connecting
-      ? "Opening an encrypted channel through Connect."
-      : (copy?.message ?? connection.lastError ?? "");
+    : remotesFailed
+      ? remotesError
+      : connecting
+        ? "Opening an encrypted channel through Connect."
+        : (copy?.message ?? connection.lastError ?? "");
 
   const dataKind = localDown
     ? "local_unreachable"
-    : (problem?.kind ?? (connecting ? "connecting" : "none"));
+    : remotesFailed
+      ? "remotes_error"
+      : (problem?.kind ?? (connecting ? "connecting" : "none"));
 
   const Icon = localDown
     ? WifiOff
-    : connecting
-      ? Loader2
-      : stopped
-        ? ShieldAlert
-        : problem?.kind === "computer_offline"
-          ? WifiOff
-          : AlertTriangle;
+    : remotesFailed
+      ? AlertTriangle
+      : connecting
+        ? Loader2
+        : stopped
+          ? ShieldAlert
+          : problem?.kind === "computer_offline"
+            ? WifiOff
+            : AlertTriangle;
 
   const canRetry =
     localDown ||
+    remotesFailed ||
     (!connecting &&
       problem?.kind !== "computer_unlinked" &&
       problem?.kind !== "device_removed" &&
@@ -162,15 +184,19 @@ export function RemoteProblemView() {
           ) : null}
 
           <div className="flex flex-wrap gap-2">
-            {!localDown && problem?.kind === "app_outdated" ? (
+            {!localDown && !remotesFailed && problem?.kind === "app_outdated" ? (
               <Button variant="primary" onClick={() => window.location.reload()}>
                 <RefreshCw className="h-4 w-4" aria-hidden="true" />
                 Reload this page
               </Button>
             ) : canRetry ? (
-              <Button variant="secondary" onClick={reconnectNow} disabled={connecting}>
+              <Button
+                variant="secondary"
+                onClick={remotesFailed ? () => void refreshRemotes() : reconnectNow}
+                disabled={connecting}
+              >
                 <RefreshCw className="h-4 w-4" aria-hidden="true" />
-                {stopped ? "Try again" : "Try now"}
+                {stopped || remotesFailed ? "Try again" : "Try now"}
               </Button>
             ) : null}
 

@@ -68,6 +68,8 @@ export interface ApiContextValue {
   renameRemote: (remoteId: RemoteId, name: string) => Promise<RemoteComputer>;
   /** Removes a remembered computer from this computer (and switches back if active). */
   removeRemote: (remoteId: RemoteId) => Promise<void>;
+  /** Monotonic generation incremented on every computer switch or local sign-out. */
+  getSwitchGen: () => number;
   token: string | null;
   /** Whether this app can talk to a computer: a paired token, or, through Connect, the session. */
   paired: boolean;
@@ -121,7 +123,9 @@ export function ApiProvider({
   const localClient = localClientRef.current;
 
   const [token, setToken] = useState<string | null>(() => (hosted ? null : getStoredToken()));
-  const [deviceId, setDeviceId] = useState<DeviceId | null>(() => getStoredDeviceId());
+  const [localDeviceId, setLocalDeviceId] = useState<DeviceId | null>(() =>
+    hosted ? null : getStoredDeviceId(),
+  );
   const [activeRemoteId, setActiveRemoteId] = useState<RemoteId | null>(() =>
     hosted ? null : getStoredActiveComputer(),
   );
@@ -131,6 +135,9 @@ export function ApiProvider({
   const [remoteClient, setRemoteClient] = useState<ZeroheadClient | null>(null);
   const remoteClientRef = useRef<ZeroheadClient | null>(remoteClient);
   remoteClientRef.current = remoteClient;
+
+  const switchGenRef = useRef(0);
+  const getSwitchGen = useCallback(() => switchGenRef.current, []);
 
   const [activeCompanyId, setActiveCompanyIdState] = useState<CompanyId | null>(() =>
     getStoredCompanyId(hosted ? null : getStoredActiveComputer()),
@@ -151,10 +158,17 @@ export function ApiProvider({
   const [remotesLoaded, setRemotesLoaded] = useState(hosted);
   const [remotesError, setRemotesError] = useState<string | null>(null);
   const remotesFetchInFlight = useRef(false);
-  const lastFetchedConnectedAt = useRef<number | null>(null);
+  const wasLocalConnectedRef = useRef(localClient.getSnapshot().state === "connected");
+  const [localConnectSeq, setLocalConnectSeq] = useState(() =>
+    localClient.getSnapshot().state === "connected" ? 1 : 0,
+  );
+  const lastFetchedConnectSeq = useRef(0);
 
   const isRemote = !hosted && activeRemoteId !== null;
   const client = remoteClient ?? localClient;
+  const deviceId = isRemote
+    ? (connection.device?.id ?? null)
+    : (localConnection.device?.id ?? localDeviceId);
 
   const makeRemoteClient = useCallback(
     (remoteId: RemoteId) =>
@@ -175,11 +189,19 @@ export function ApiProvider({
         return;
       }
 
+      switchGenRef.current += 1;
+
       // Close any previous proxied socket cleanly before switching.
       if (remoteClientRef.current) {
         remoteClientRef.current.disconnect("disconnected");
         remoteClientRef.current = null;
       }
+
+      // Update active refs synchronously before clearing the cache so any still-attached
+      // listener on the previous client ignores frames arriving before React commits cleanup.
+      activeRemoteIdRef.current = nextRemoteId;
+      const nextClient = nextRemoteId === null ? null : makeRemoteClient(nextRemoteId);
+      remoteClientRef.current = nextClient;
 
       // Wipe all cached queries and reset page state tint before mounting the new computer.
       queryClient.clear();
@@ -188,20 +210,10 @@ export function ApiProvider({
       }
 
       setStoredActiveComputer(nextRemoteId);
-      activeRemoteIdRef.current = nextRemoteId;
       setActiveRemoteId(nextRemoteId);
       setActiveCompanyIdState(getStoredCompanyId(nextRemoteId));
-
-      if (nextRemoteId === null) {
-        setRemoteClient(null);
-        setConnection(localClient.getSnapshot());
-        return;
-      }
-
-      const nextClient = makeRemoteClient(nextRemoteId);
-      remoteClientRef.current = nextClient;
       setRemoteClient(nextClient);
-      setConnection(nextClient.getSnapshot());
+      setConnection(nextClient ? nextClient.getSnapshot() : localClient.getSnapshot());
     },
     [hosted, localClient, makeRemoteClient, queryClient],
   );
@@ -220,6 +232,7 @@ export function ApiProvider({
     }
     if (remotesFetchInFlight.current) return;
     remotesFetchInFlight.current = true;
+    setRemotesError(null);
     try {
       const result = await localClient.rpc("remotes.list");
       setRemotes(result.remotes);
@@ -234,6 +247,7 @@ export function ApiProvider({
           clearStoredActiveComputer();
           selectComputer(null);
         } else if (!remoteClientRef.current) {
+          switchGenRef.current += 1;
           const nextClient = makeRemoteClient(currentRemoteId);
           remoteClientRef.current = nextClient;
           setRemoteClient(nextClient);
@@ -248,7 +262,8 @@ export function ApiProvider({
     }
   }, [hosted, localClient, makeRemoteClient, selectComputer]);
 
-  const handleLocalRevoked = useCallback(() => {
+  const handleLocalRevoked = useCallback((revokedSnap?: ConnectionSnapshot) => {
+    switchGenRef.current += 1;
     if (remoteClientRef.current) {
       remoteClientRef.current.disconnect("unpaired");
       remoteClientRef.current = null;
@@ -259,7 +274,10 @@ export function ApiProvider({
     activeRemoteIdRef.current = null;
     setActiveRemoteId(null);
     setToken(null);
-    setDeviceId(null);
+    setLocalDeviceId(null);
+    if (revokedSnap) {
+      setConnection(revokedSnap);
+    }
   }, []);
 
   // Local control client: always tracks local connection state and `remotes.changed` events.
@@ -267,11 +285,19 @@ export function ApiProvider({
     const offState = localClient.onStateChange((snap) => {
       localConnectionRef.current = snap;
       setLocalConnection(snap);
-      if (snap.device?.id && activeRemoteIdRef.current === null) {
-        setDeviceId(snap.device.id);
+      if (snap.device?.id) {
+        setLocalDeviceId(snap.device.id);
+      }
+      if (snap.state === "connected") {
+        if (!wasLocalConnectedRef.current) {
+          wasLocalConnectedRef.current = true;
+          setLocalConnectSeq((n) => n + 1);
+        }
+      } else {
+        wasLocalConnectedRef.current = false;
       }
       if (snap.state === "revoked" && !hosted) {
-        handleLocalRevoked();
+        handleLocalRevoked(snap);
       }
     });
 
@@ -283,24 +309,19 @@ export function ApiProvider({
       }
     });
 
-    const offReconnect = localClient.onReconnect(() => {
-      if (!hosted && hasRemotes(localConnectionRef.current.server)) {
-        void fetchRemotesList();
-      }
-    });
-
     return () => {
       offState();
       offInstall();
-      offReconnect();
     };
-  }, [localClient, hosted, handleLocalRevoked, fetchRemotesList]);
+  }, [localClient, hosted, handleLocalRevoked]);
 
-  // Fetch `remotes.list` once when local client reaches connected state (at API level >= 7).
+  // Fetch `remotes.list` once per local connect or reconnect (at API level >= 7).
   useEffect(() => {
     if (hosted) return;
-    if (localConnection.state !== "connected") return;
-    if (!hasRemotes(localConnection.server)) {
+    if (localConnectSeq === 0) return;
+    if (lastFetchedConnectSeq.current === localConnectSeq) return;
+    lastFetchedConnectSeq.current = localConnectSeq;
+    if (!hasRemotes(localConnectionRef.current.server)) {
       setRemotes([]);
       setRemotesLoaded(true);
       setRemotesError(null);
@@ -310,10 +331,8 @@ export function ApiProvider({
       }
       return;
     }
-    if (lastFetchedConnectedAt.current === localConnection.lastConnectedAt) return;
-    lastFetchedConnectedAt.current = localConnection.lastConnectedAt;
     void fetchRemotesList();
-  }, [hosted, localConnection.state, localConnection.server, localConnection.lastConnectedAt, fetchRemotesList, selectComputer]);
+  }, [hosted, localConnectSeq, fetchRemotesList, selectComputer]);
 
   // Connect local client whenever a token is present (or, hosted, as soon as the app is shown).
   useEffect(() => {
@@ -363,38 +382,48 @@ export function ApiProvider({
       return;
     }
 
+    const gen = switchGenRef.current;
+    const isCurrentActive = () =>
+      switchGenRef.current === gen &&
+      (activeRemoteIdRef.current === null
+        ? client === localClient && remoteClientRef.current === null
+        : client === remoteClientRef.current);
+
     setConnection(client.getSnapshot());
 
     const offState = client.onStateChange((snap) => {
+      if (!isCurrentActive()) return;
       setConnection(snap);
-      if (snap.device?.id) {
-        setDeviceId(snap.device.id);
-      }
       if (snap.state === "revoked" && !hosted) {
-        handleLocalRevoked();
+        handleLocalRevoked(snap);
       }
     });
 
     const offEvent = client.onEvent((frame) => {
+      if (!isCurrentActive()) return;
       applyEventToQueryCache(queryClient, frame);
     });
 
     const offInstall = client.onInstallEvent((frame) => {
+      if (!isCurrentActive()) return;
       if (frame.event === "connect.changed") {
         queryClient.setQueryData(queryKeys.connectStatus(), frame.data.status);
       }
     });
 
     const offReconnect = client.onReconnect(() => {
+      if (!isCurrentActive()) return;
       void queryClient.invalidateQueries();
     });
 
     // A change whose answer was lost: nobody knows if it was applied, so show what is really there.
     const offUnknown = client.onOutcomeUnknown(() => {
+      if (!isCurrentActive()) return;
       void queryClient.invalidateQueries();
     });
 
     const checkAll = (timeoutMs?: number) => {
+      if (!isCurrentActive()) return;
       void client.checkLiveness(timeoutMs);
       if (client !== localClient) {
         void localClient.checkLiveness(timeoutMs);
@@ -406,6 +435,7 @@ export function ApiProvider({
     };
 
     const onOffline = () => {
+      if (!isCurrentActive()) return;
       if (client.getSnapshot().state === "connected") {
         checkAll(2_000);
       }
@@ -456,7 +486,7 @@ export function ApiProvider({
     async (request: PairRequest) => {
       const response = await pairDevice(request);
       setStoredCredentials(response.token, response.device_id);
-      setDeviceId(response.device_id);
+      setLocalDeviceId(response.device_id);
       queryClient.clear();
       setToken(response.token);
     },
@@ -464,6 +494,7 @@ export function ApiProvider({
   );
 
   const unpairLocal = useCallback(() => {
+    switchGenRef.current += 1;
     if (remoteClientRef.current) {
       remoteClientRef.current.disconnect("unpaired");
       remoteClientRef.current = null;
@@ -475,21 +506,30 @@ export function ApiProvider({
     activeRemoteIdRef.current = null;
     setActiveRemoteId(null);
     setActiveCompanyIdState(null);
-    setDeviceId(null);
+    setLocalDeviceId(null);
     setToken(null);
     setRemotes([]);
     setRemotesLoaded(false);
-    lastFetchedConnectedAt.current = null;
+    setRemotesError(null);
+    lastFetchedConnectSeq.current = 0;
     localClient.disconnect("unpaired");
     queryClient.clear();
   }, [localClient, queryClient]);
 
   const reconnectNow = useCallback(() => {
+    if (activeRemoteIdRef.current !== null && !remoteClientRef.current) {
+      if (localClient.getSnapshot().state !== "connected") {
+        localClient.reconnectNow();
+      } else {
+        void fetchRemotesList();
+      }
+      return;
+    }
     if (client !== localClient && localClient.getSnapshot().state !== "connected") {
       localClient.reconnectNow();
     }
     client.reconnectNow();
-  }, [client, localClient]);
+  }, [client, localClient, fetchRemotesList]);
 
   const addRemoteByCode = useCallback(
     async (params: RemotesAddByCodeParams): Promise<RemoteComputer> => {
@@ -548,6 +588,7 @@ export function ApiProvider({
       addRemoteByCode,
       renameRemote,
       removeRemote,
+      getSwitchGen,
       token,
       paired: hosted || token !== null,
       hosted,
@@ -575,6 +616,7 @@ export function ApiProvider({
       addRemoteByCode,
       renameRemote,
       removeRemote,
+      getSwitchGen,
       token,
       hosted,
       deviceId,

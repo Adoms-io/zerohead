@@ -191,7 +191,15 @@ export function AppShell({ companies }: { companies: Company[] }) {
     return () => container.removeEventListener?.("message", onMessage);
   }, [navigate]);
 
+  const localDown =
+    isRemote &&
+    (localConnection.state === "reconnecting" ||
+      localConnection.state === "disconnected" ||
+      ((localConnection.state === "connecting" || localConnection.state === "authenticating") &&
+        localConnection.reconnectAttempt > 0));
+
   const showConnectionBanner =
+    localDown ||
     connection.state === "blocked" ||
     connection.state === "reconnecting" ||
     connection.state === "disconnected" ||
@@ -199,15 +207,19 @@ export function AppShell({ companies }: { companies: Company[] }) {
     connection.state === "authenticating";
 
   const isConnecting =
-    connection.state === "connecting" || connection.state === "authenticating";
+    !localDown &&
+    (connection.state === "connecting" || connection.state === "authenticating");
 
   const clock = useNow(connection.retryAt !== null);
   const retryIn =
     connection.retryAt !== null && connection.state === "reconnecting"
       ? ` Next try in ${Math.max(0, Math.ceil((connection.retryAt - clock) / 1000))}s.`
       : "";
-  const bannerMessage =
-    connection.problem && connection.state !== "connecting"
+  const bannerMessage = localDown
+    ? localConnection.state === "reconnecting" || localConnection.reconnectAttempt > 0
+      ? `Cannot reach this computer's zerohead server. Reconnecting (attempt ${localConnection.reconnectAttempt})… Cached data may be out of date.`
+      : "Cannot reach this computer's zerohead server. Cached data may be out of date."
+    : connection.problem && connection.state !== "connecting"
       ? `${connection.problem.title}. ${connection.problem.message}${retryIn} Cached data may be out of date.`
       : connection.state === "reconnecting"
       ? `Connection lost. Reconnecting (attempt ${connection.reconnectAttempt})… Cached data may be out of date.`

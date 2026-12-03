@@ -1,5 +1,5 @@
-import { useState } from "react";
-import type { FormEvent } from "react";
+import { useRef, useState } from "react";
+import type { FormEvent, KeyboardEvent } from "react";
 import { KeyRound, Loader2 } from "lucide-react";
 import { useApi } from "../api/provider";
 import type { RemoteComputer } from "../api/types";
@@ -23,6 +23,7 @@ export function AddComputerSheet({ open, onOpenChange, onAdded }: AddComputerShe
   const [code, setCode] = useState("");
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
+  const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
   function handleOpenChange(next: boolean) {
@@ -30,20 +31,30 @@ export function AddComputerSheet({ open, onOpenChange, onAdded }: AddComputerShe
       setCode("");
       setName("");
       setError(null);
-      setBusy(false);
     }
     onOpenChange(next);
   }
 
+  function handleKeyDown(event: KeyboardEvent<HTMLFormElement>) {
+    if (
+      event.repeat &&
+      (event.key === "Enter" ||
+        (event.key === " " && event.target instanceof HTMLButtonElement))
+    ) {
+      event.preventDefault();
+    }
+  }
+
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
-    if (busy) return;
+    if (submittingRef.current) return;
     const trimmedCode = code.trim();
     if (!trimmedCode) {
       setError("Enter the pairing code shown on the other computer.");
       return;
     }
     const trimmedName = name.trim();
+    submittingRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -58,6 +69,7 @@ export function AddComputerSheet({ open, onOpenChange, onAdded }: AddComputerShe
     } catch (err) {
       setError(formatErrorMessage(err, "Could not add that computer."));
     } finally {
+      submittingRef.current = false;
       setBusy(false);
     }
   }
@@ -69,7 +81,11 @@ export function AddComputerSheet({ open, onOpenChange, onAdded }: AddComputerShe
       title="Add a computer"
       description="On the other computer, open zerohead, go to Settings → Pair a device, and enter the code it shows."
     >
-      <form onSubmit={(event) => void handleSubmit(event)} className="space-y-4">
+      <form
+        onSubmit={(event) => void handleSubmit(event)}
+        onKeyDown={handleKeyDown}
+        className="space-y-4"
+      >
         <Field label="Pairing code" htmlFor="add-computer-code">
           <Input
             id="add-computer-code"

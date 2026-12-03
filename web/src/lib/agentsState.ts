@@ -405,15 +405,17 @@ export interface SetupStep {
   done: boolean;
 }
 
-/** The four first steps, computed from what exists (no server change). */
+/** The first steps, computed from what exists (no server change). */
 export function setupSteps(facts: {
   agents: number;
   tasks: number;
   memoryPages: number;
   /** Notifications are on in this browser, or the owner dismissed that step here. */
   notificationsDone: boolean;
+  /** Omit notifications where notifications are not offered (e.g. a remote computer). */
+  includeNotifications?: boolean;
 }): SetupStep[] {
-  return [
+  const steps: SetupStep[] = [
     { key: "agent", label: "Add an agent", to: "/agents", done: facts.agents > 0 },
     { key: "task", label: "Give an agent a task", to: "/tasks", done: facts.tasks > 0 },
     {
@@ -422,11 +424,14 @@ export function setupSteps(facts: {
       to: "/memory/new",
       done: facts.memoryPages > 0,
     },
-    {
+  ];
+  if (facts.includeNotifications !== false) {
+    steps.push({
       key: "notifications",
       label: "Turn on notifications in this browser",
       to: "/settings",
       done: facts.notificationsDone,
-    },
-  ];
+    });
+  }
+  return steps;
 }
