@@ -62,6 +62,7 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "connectors.calls": { calls: [] },
   "devices.list": { devices: [SAMPLE_DEVICE] },
   "harness.list": { harnesses: [] },
+  "remotes.list": { remotes: [], local_name: "This computer" },
 };
 
 /**

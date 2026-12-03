@@ -88,14 +88,14 @@ function useIsConnected(): boolean {
 }
 
 export function useHealth() {
-  const { hosted } = useApi();
+  const { hosted, isRemote } = useApi();
   return useQuery({
     queryKey: queryKeys.health(),
     queryFn: fetchHealth,
     retry: 1,
     staleTime: 30_000,
-    // `/api/health` is plain HTTP, which does not cross the relay.
-    enabled: !hosted,
+    // `/api/health` is plain HTTP on this computer; it does not cross the relay or the proxy.
+    enabled: !hosted && !isRemote,
   });
 }
 

@@ -175,7 +175,7 @@ Every other method (`companies.*`, `projects.*`, `agents.*`, `tasks.*`, `runs.*`
 
 ### Web app isolation (`web/src/`)
 
-- **Dedicated client + full cache clear on switch:** Switching computers disconnects the previous remote-bound `ZeroheadClient` (closing its proxied `/ws` and Connect relay socket cleanly), runs `queryClient.clear()` (matching `HostedApp.tsx`), mounts the new computer's `ApiProvider` under a React `key` equal to the active computer (`"local"` or `remote_id`), and navigates detail routes (`/tasks/:id`, `/agents/:id`, `/runs/:id`, `/memory/page/*`, `/approvals/:id`, `/connectors/:id`) back to `/`.
+- **Dedicated client + full cache clear on switch:** Switching computers disconnects the previous remote-bound `ZeroheadClient` (closing its proxied `/ws` and Connect relay socket cleanly), runs `queryClient.clear()` (matching `HostedApp.tsx`), mounts `AuthenticatedShell` under a React `key` equal to the active computer (`"local"` or `remote_id`), and leaves detail routes (`/tasks/:id`, `/agents/:id`, `/runs/:id`, `/memory/page/*`, `/memory/new`, `/approvals/:id`, `/connectors/:id`) for their list (`/tasks`, `/agents`, `/runs`, `/memory`, `/approvals`, `/connectors`).
 - **Per-computer active company preference:** `localStorage` stores `zerohead.active_computer` (`"local"` or `<remote_id>`, an ID only) and namespaces `active_company_id` per computer (`zerohead.active_company_id` for local, `zerohead.active_company_id.<remote_id>` for each remote, removed on `remotes.remove`), so a work `company_id` is never sent to a home server.
 - **UI guards when viewing a remote:** `PairDeviceCard` is hidden (matching `hosted` mode in `SettingsPage.tsx`); `NotificationsCard` shows a plain note that notifications for a remote computer are managed directly on that computer or in the hosted app (calling no `push.*` RPC); `data-agents-state` on `<html>` resets until the newly selected computer answers.
 
@@ -218,6 +218,15 @@ All `remotes.*` methods run only on a **local, unbound** `/ws` connection (`!ses
 - The proxy sends each piece once. A send error or a dropped channel closes the local socket and does not replay the request.
 - Before the device socket opens: `401`, `403 device_not_registered`, and `device_not_found` close with `4901 device_not_found`; `404 computer_not_found` closes with `4902 computer_not_found`; `429 rate_limited` closes with `4009 rate_limited`; a `5xx`, a request failure, or another refusal/rejection closes with `4904 service_error`. A relay `1006` is sent as `4903 network`. Every other relay close code and reason is passed through.
 - Reassembled responses from the remote computer stop at 64 MiB (matching `web/src/hosted/framing.ts`); client requests on `/ws` remain capped at 2 MiB.
+
+**Decisions while building M6:**
+
+- Remembered computers live in React state inside `ApiProvider` (fed by the local control client's `remotes.list` and live `remotes.changed` events), outside React Query, so `queryClient.clear()` on every switch wipes 100% of the previous computer's cached data without clearing or refetching the switcher list.
+- Leaving detail routes on a computer switch goes to each detail route's list (`/tasks`, `/agents`, `/runs`, `/memory`, `/approvals`, `/connectors`, shared with `CompanySwitcher` via `web/src/lib/routes.ts`) rather than `/`.
+- On startup, a stored `zerohead.active_computer` is dialed only after the local control client connects and confirms `api_level >= 7` and that the ID is still in `remotes.list`; otherwise the app falls back to `"local"` without ever sending `remote_id` to an older server or dialing a removed computer.
+- `Settings → Other computers` always talks to the local control client (`!hosted && hasRemotes(localConnection.server)`), so clicking `Manage computers` from the switcher works from any computer without forcing a switch first and never calls `remotes.*` on a proxied remote socket. Removing the currently viewed remote clears its stored company ID and switches back to This computer.
+- On a remote computer, `useHealth()` is disabled (never fetches local `/api/health`); Settings shows the remote's `connection.server.version`, hides `PairDeviceCard` and local pairing/sign-out controls, and `NotificationsCard` skips both browser push effects and renders a plain note with zero `push.*` calls.
+- `AuthenticatedShell` is keyed on `activeRemoteId ?? "local"` (keeping `localClient` mounted above the router in `ApiProvider`), so switching computers resets all shell/page state and `data-agents-state` while keeping the local control connection alive.
 
 ### 6.2 `API_LEVEL` 7 and older computers
 

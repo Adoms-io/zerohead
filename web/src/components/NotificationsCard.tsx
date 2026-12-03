@@ -32,7 +32,7 @@ const STATE_TEXT: Record<PushState["kind"], string> = {
  * through `browser` so tests can replace them; by default it is the real browser.
  */
 export function NotificationsCard({ browser: injected }: { browser?: PushBrowser }) {
-  const { client, connection } = useApi();
+  const { client, connection, isRemote } = useApi();
   const hosted = useHosted();
   const browser = useMemo(() => injected ?? browserPushEnv(), [injected]);
   const server = useMemo<PushServer>(
@@ -62,6 +62,7 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
   }, [browser]);
 
   useEffect(() => {
+    if (isRemote) return;
     let cancelled = false;
     void (async () => {
       const next = await readPushState(browser);
@@ -71,11 +72,12 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
     return () => {
       cancelled = true;
     };
-  }, [browser]);
+  }, [browser, isRemote]);
 
   // Wait for the WebSocket connection before re-registering an existing browser subscription
   // (for example after re-pairing), and retry briefly on transient failure.
   useEffect(() => {
+    if (isRemote) return;
     if (state.kind !== "on" || connection.state !== "connected") return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -94,7 +96,26 @@ export function NotificationsCard({ browser: injected }: { browser?: PushBrowser
       cancelled = true;
       if (timer !== null) clearTimeout(timer);
     };
-  }, [state.kind, connection.state, browser, server]);
+  }, [state.kind, connection.state, browser, server, isRemote]);
+
+  if (isRemote) {
+    return (
+      <Card className="space-y-3 p-4">
+        <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
+          <BellOff className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
+          Notifications on this device
+        </h2>
+        <p
+          data-testid="notifications-state"
+          data-state="remote"
+          className="text-sm text-[var(--text-secondary)]"
+        >
+          Notifications for a remote computer are not available through this computer. Manage them
+          directly on that computer or in the hosted app.
+        </p>
+      </Card>
+    );
+  }
 
   async function run(action: () => Promise<void>, failure: string) {
     setBusy(true);

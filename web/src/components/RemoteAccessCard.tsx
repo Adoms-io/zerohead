@@ -174,13 +174,17 @@ function DeviceRow({
 
 function Linked({ status }: { status: ConnectStatus }) {
   const hosted = useHosted();
-  const { connection } = useApi();
+  const { connection, isRemote } = useApi();
   const setAllowed = useSetConnectDeviceAllowed();
   const remove = useRemoveConnectDevice();
   const [error, setError] = useState<string | null>(null);
   const relay = RELAY_LABELS[status.relay];
   const now = useNow(status.retry_at !== null);
-  const own = hosted?.device.id ?? connection.device?.connect_device_id ?? null;
+  const own =
+    hosted?.device.id ??
+    connection.device?.connect_device_id ??
+    connection.remote?.connect_device_id ??
+    null;
 
   const retryIn =
     status.retry_at !== null && status.retry_at > now
@@ -248,8 +252,9 @@ function Linked({ status }: { status: ConnectStatus }) {
         {error ? <InlineAlert className="mt-2">{error}</InlineAlert> : null}
         {status.devices.length === 0 ? (
           <p className="mt-2 text-sm text-[var(--text-muted)]">
-            None yet. Use Pair a device above, or open the hosted app on a phone or another
-            computer, sign in to the same account and choose this computer.
+            {hosted || isRemote
+              ? "None yet. Open Pair a device on that computer, or open the hosted app on a phone or another computer, sign in to the same account and choose this computer."
+              : "None yet. Use Pair a device above, or open the hosted app on a phone or another computer, sign in to the same account and choose this computer."}
           </p>
         ) : (
           <ul className="mt-2 divide-y divide-[var(--border)] rounded-lg border border-[var(--border)]">
@@ -280,6 +285,7 @@ function Linked({ status }: { status: ConnectStatus }) {
 
 function NotLinked() {
   const hosted = useHosted();
+  const { isRemote } = useApi();
   return (
     <div className="space-y-2.5 text-sm text-[var(--text-secondary)]">
       <p>
@@ -295,7 +301,7 @@ function NotLinked() {
         check that the code matches, and approve. The computer then keeps one outbound connection
         to the service; nothing on it accepts inbound connections.
       </p>
-      {hosted ? null : (
+      {hosted || isRemote ? null : (
         <p className="text-xs text-[var(--text-muted)]">
           Or link it from here: Pair a device, above, signs in for you and shows a code.
         </p>
