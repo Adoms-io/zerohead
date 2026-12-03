@@ -9,13 +9,17 @@ use zerohead_core::connect::{ConnectStatus, InstallEvent, InstallEventFrame, Ser
 use zerohead_core::governance::{
     AgentHold, Approval, ApprovalStatus, ApprovalsDecideParams, Budget, BudgetScope,
     BudgetsAcknowledgeFaultParams, BudgetsListResult, BudgetsSetParams, CostSummaryRow, SpendFault,
+    TaskCostRow,
 };
 use zerohead_core::harness::{HarnessInfo, HarnessState};
 use zerohead_core::rpc::{CompaniesCreateParams, HarnessWaiting, TasksCreateParams};
 use zerohead_core::{
     AdapterKind, Agent, AgentId, AgentStatus, Company, CompanyId, ErrorCode, Event, EventFrame,
     MemoryPageInfo, MemoryProposal, Project, Run, RunEvent, RunId, RunLogEntry, RunStatus, Task,
+    TaskComment, TaskId,
 };
+
+use crate::browse::{self, Call};
 
 use crate::actions::{
     AcknowledgeDialog, ApproveDialog, BudgetDialog, Dialog, DialogOutcome, FirstCompanyForm,
@@ -204,6 +208,8 @@ pub struct CompanyData {
     pub projects: Vec<Project>,
     pub memory_pages: Vec<MemoryPageInfo>,
     pub costs: Option<Vec<CostSummaryRow>>,
+    /// One `costs.by_task` for the company. `None` below API level 3, or when that call failed.
+    pub task_costs: Option<Vec<TaskCostRow>>,
     pub harness_waiting: Vec<HarnessWaiting>,
     pub run_logs: HashMap<RunId, Vec<RunLogEntry>>,
     /// False until `projects.list` succeeds. An empty list with this true is "No project".
@@ -228,6 +234,7 @@ impl Default for CompanyData {
             projects: Vec::new(),
             memory_pages: Vec::new(),
             costs: None,
+            task_costs: None,
             harness_waiting: Vec::new(),
             run_logs: HashMap::new(),
             projects_known: false,
@@ -263,6 +270,9 @@ pub struct AppState {
     pub local_zone: TimeZone,
     /// Last `connect.changed` payload. Settings is still a placeholder, so this is not drawn.
     pub connect_status: Option<ConnectStatus>,
+    /// Server API level from login. 0 until `run` stores it, so tests do not mark runs seen.
+    pub api_level: u32,
+    pub browse: browse::Browse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,6 +286,7 @@ pub enum KeyAction {
     AcknowledgeFault(BudgetsAcknowledgeFaultParams),
     SetBudget(BudgetsSetParams),
     CreateTask(TasksCreateParams),
+    Calls(Vec<Call>),
 }
 
 #[derive(Debug, Clone)]
@@ -285,6 +296,28 @@ pub enum ActionResult {
     AcknowledgeFault(Result<(), (Option<ErrorCode>, String)>),
     SetBudget(Result<Budget, String>),
     CreateTask(Result<Task, String>),
+    Comment {
+        company_id: CompanyId,
+        result: Result<TaskComment, String>,
+    },
+    UpdateTask {
+        company_id: CompanyId,
+        result: Result<Task, String>,
+    },
+    RunNow {
+        company_id: CompanyId,
+        result: Result<(), String>,
+    },
+    MarkSeen {
+        company_id: CompanyId,
+        run_id: RunId,
+        result: Result<Run, (Option<ErrorCode>, String)>,
+    },
+    Comments {
+        company_id: CompanyId,
+        task_id: TaskId,
+        result: Result<Vec<TaskComment>, ()>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,6 +361,8 @@ impl Default for AppState {
             reduce_motion: false,
             local_zone: TimeZone::UTC,
             connect_status: None,
+            api_level: 0,
+            browse: browse::Browse::default(),
         }
     }
 }
@@ -1001,7 +1036,7 @@ fn zoned_at(ms: i64, zone: &TimeZone) -> Option<jiff::ZonedDateTime> {
 
 /// Local midnight at `now_ms` in `zone`, as Unix milliseconds. UTC midnight if the instant
 /// cannot be zoned.
-fn local_day_start_ms(now_ms: i64, zone: &TimeZone) -> i64 {
+pub(crate) fn local_day_start_ms(now_ms: i64, zone: &TimeZone) -> i64 {
     zoned_at(now_ms, zone)
         .and_then(|zdt| zdt.start_of_day().ok())
         .map(|start| start.timestamp().as_millisecond())
@@ -1348,6 +1383,7 @@ impl AppState {
                 upsert_by_id(&mut self.companies, company, |c| &c.id, false);
                 self.active_company_id = Some(id.clone());
                 self.company_data = CompanyData::default();
+                self.browse = browse::Browse::default();
                 self.screen = Screen::Home;
                 self.scroll = 0;
                 self.selected_need = 0;
@@ -1428,7 +1464,126 @@ impl AppState {
                 }
                 ActionPostEffect::None
             }
+            ActionResult::Comment { company_id, result } => {
+                if self.same_company(&company_id) {
+                    browse::comment_finished(&mut self.browse, result);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::UpdateTask { company_id, result } => {
+                if self.same_company(&company_id) {
+                    match result {
+                        Ok(task) => {
+                            browse::update_finished(&mut self.browse, true, String::new());
+                            upsert_by_id(
+                                &mut self.company_data.tasks,
+                                task,
+                                |task| &task.id,
+                                false,
+                            );
+                        }
+                        Err(message) => browse::update_finished(&mut self.browse, false, message),
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::RunNow { company_id, result } => {
+                if self.same_company(&company_id) {
+                    match result {
+                        Ok(()) => {
+                            let name = match &self.browse.overlay {
+                                Some(browse::Overlay::RunNow(confirm)) => {
+                                    confirm.agent_name.clone()
+                                }
+                                _ => "The agent".into(),
+                            };
+                            browse::run_now_finished(&mut self.browse, true, String::new());
+                            self.status_notice = Some(format!("Wakeup queued for {name}."));
+                        }
+                        Err(message) => browse::run_now_finished(&mut self.browse, false, message),
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MarkSeen {
+                company_id,
+                run_id,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    let settled = match &result {
+                        Ok(_) => true,
+                        Err((Some(ErrorCode::Internal), _)) | Err((None, _)) => false,
+                        Err((Some(_), _)) => true,
+                    };
+                    browse::mark_seen_finished(&mut self.browse, &run_id, settled);
+                    if let Ok(run) = result {
+                        if let Some(existing) = self
+                            .company_data
+                            .runs
+                            .iter_mut()
+                            .find(|item| item.id == run.id)
+                        {
+                            *existing = run.clone();
+                        }
+                        update_unseen_failed(&mut self.company_data.unseen_failed, &run);
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::Comments {
+                company_id,
+                task_id,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    browse::comments_loaded(&mut self.browse, &task_id, result);
+                }
+                ActionPostEffect::None
+            }
         }
+    }
+
+    fn same_company(&self, company_id: &CompanyId) -> bool {
+        self.active_company_id.as_ref() == Some(company_id)
+    }
+
+    pub fn task_view<'a>(&'a self, company_id: &'a CompanyId) -> browse::View<'a> {
+        browse::View {
+            company_id,
+            api_level: self.api_level,
+            connected: matches!(self.connection, ConnectionStatus::Connected),
+            tasks: &self.company_data.tasks,
+            runs: &self.company_data.runs,
+            unseen_failed: &self.company_data.unseen_failed,
+            approvals: &self.company_data.approvals,
+            agents: &self.company_data.agents,
+            projects: &self.company_data.projects,
+            projects_known: self.company_data.projects_known,
+            run_logs: &self.company_data.run_logs,
+        }
+    }
+
+    /// Calls to repeat after a snapshot replaces the open task's comments and logs.
+    /// A settled seen-mark is not sent again.
+    pub fn reload_open_task(&mut self) -> Vec<Call> {
+        let Some(company_id) = self.active_company_id.clone() else {
+            return Vec::new();
+        };
+        let view = browse::View {
+            company_id: &company_id,
+            api_level: self.api_level,
+            connected: matches!(self.connection, ConnectionStatus::Connected),
+            tasks: &self.company_data.tasks,
+            runs: &self.company_data.runs,
+            unseen_failed: &self.company_data.unseen_failed,
+            approvals: &self.company_data.approvals,
+            agents: &self.company_data.agents,
+            projects: &self.company_data.projects,
+            projects_known: self.company_data.projects_known,
+            run_logs: &self.company_data.run_logs,
+        };
+        browse::reload_open(&mut self.browse, &view)
     }
 
     pub fn clamp_selected_need(&mut self) {
@@ -1594,6 +1749,9 @@ impl AppState {
                 }
                 KeyCode::Enter => {
                     self.screen = Screen::MORE[self.more_index];
+                    if self.screen != Screen::Tasks {
+                        browse::leave_task(&mut self.browse);
+                    }
                     self.more_open = false;
                     self.scroll = 0;
                     self.status_notice = None;
@@ -1601,6 +1759,9 @@ impl AppState {
                 KeyCode::Char('q') => return KeyAction::Quit,
                 code => {
                     if let Some(screen) = screen_for_shortcut(code) {
+                        if screen != Screen::Tasks {
+                            browse::leave_task(&mut self.browse);
+                        }
                         self.screen = screen;
                         self.more_open = false;
                         self.scroll = 0;
@@ -1609,6 +1770,12 @@ impl AppState {
                 }
             }
             return KeyAction::None;
+        }
+
+        if self.screen == Screen::Tasks
+            && let Some(action) = self.tasks_key(key)
+        {
+            return action;
         }
 
         // Home-specific actions (M2). None of these send an RPC directly: every mutating
@@ -1632,7 +1799,7 @@ impl AppState {
                     return KeyAction::None;
                 }
                 KeyCode::Char('n') => {
-                    self.open_create_task_dialog();
+                    self.open_create_task_dialog(None);
                     return KeyAction::None;
                 }
                 KeyCode::Enter => {
@@ -1716,6 +1883,9 @@ impl AppState {
             }
             code => {
                 if let Some(screen) = screen_for_shortcut(code) {
+                    if screen != Screen::Tasks {
+                        browse::leave_task(&mut self.browse);
+                    }
                     if self.screen != screen {
                         self.status_notice = None;
                     }
@@ -1854,16 +2024,80 @@ impl AppState {
         }
     }
 
-    fn open_create_task_dialog(&mut self) {
+    fn open_create_task_dialog(&mut self, parent: Option<TaskId>) {
         let Some(company_id) = self.active_company_id.clone() else {
             return;
         };
-        self.dialog = Some(Dialog::CreateTask(TaskCreateDialog::new(
+        let parent_label = parent.as_ref().and_then(|id| {
+            self.company_data
+                .tasks
+                .iter()
+                .find(|task| &task.id == id)
+                .map(|task| format!("#{} {}", task.number, task.title))
+        });
+        let mut dialog = TaskCreateDialog::new(
             company_id,
             &self.company_data.agents,
             &self.company_data.projects,
             self.company_data.projects_known,
-        )));
+        );
+        dialog.parent_task_id = parent;
+        dialog.parent_label = parent_label;
+        self.dialog = Some(Dialog::CreateTask(dialog));
+    }
+
+    fn tasks_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let open_before = self.browse.open_id.clone();
+        let effect = {
+            let view = browse::View {
+                company_id: &company_id,
+                api_level: self.api_level,
+                connected: matches!(self.connection, ConnectionStatus::Connected),
+                tasks: &self.company_data.tasks,
+                runs: &self.company_data.runs,
+                unseen_failed: &self.company_data.unseen_failed,
+                approvals: &self.company_data.approvals,
+                agents: &self.company_data.agents,
+                projects: &self.company_data.projects,
+                projects_known: self.company_data.projects_known,
+                run_logs: &self.company_data.run_logs,
+            };
+            browse::on_key(&mut self.browse, key, &view)?
+        };
+        if self.browse.open_id != open_before {
+            self.scroll = 0;
+        }
+        Some(match effect {
+            browse::Effect::Handled => KeyAction::None,
+            browse::Effect::ClearNotice => {
+                self.status_notice = None;
+                KeyAction::None
+            }
+            browse::Effect::Calls(calls) => {
+                if calls.is_empty() {
+                    KeyAction::None
+                } else {
+                    KeyAction::Calls(calls)
+                }
+            }
+            browse::Effect::OpenApprove(id) => {
+                if let Some(approval) = self
+                    .company_data
+                    .approvals
+                    .iter()
+                    .find(|approval| approval.id == id)
+                    .cloned()
+                {
+                    self.open_approve_for(approval);
+                }
+                KeyAction::None
+            }
+            browse::Effect::OpenCreate { parent } => {
+                self.open_create_task_dialog(parent);
+                KeyAction::None
+            }
+        })
     }
 
     fn activate_selected_need(&mut self) {
@@ -1932,6 +2166,10 @@ impl AppState {
             }
             Event::TaskCreated { task } | Event::TaskUpdated { task } => {
                 upsert_by_id(&mut self.company_data.tasks, task.clone(), |t| &t.id, false);
+                EventSideEffect::None
+            }
+            Event::CommentCreated { comment } => {
+                browse::push_comment(&mut self.browse, comment.clone());
                 EventSideEffect::None
             }
             Event::ProjectCreated { project } | Event::ProjectUpdated { project } => {

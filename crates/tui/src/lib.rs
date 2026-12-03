@@ -2,10 +2,14 @@
 
 pub mod actions;
 pub mod auth;
+pub mod browse;
 pub mod client;
+pub mod screens;
 pub mod state;
+pub mod tasks_model;
 pub mod theme;
 pub mod ui;
+pub mod what_happened;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -85,6 +89,7 @@ pub async fn run(options: TuiOptions) -> Result<(), TuiError> {
                 .ok()
                 .is_some_and(|v| !v.is_empty() && v != "0"),
         local_zone: jiff::tz::TimeZone::system(),
+        api_level,
         ..AppState::default()
     };
 
@@ -194,6 +199,13 @@ async fn event_loop(
                             }
                             if let Some(data) = data {
                                 app.company_data = *data;
+                                if app.browse.open_id.is_some() {
+                                    for call in app.reload_open_task() {
+                                        spawn_browse_call(
+                                            &client, call, &action_tx, &note_tx, generation,
+                                        );
+                                    }
+                                }
                             }
                         }
                         if gate.pending || note_gen != generation {
@@ -277,6 +289,7 @@ async fn event_loop(
                             }
                             app.active_company_id = Some(next_id);
                             app.company_data = CompanyData::default();
+                            app.browse = crate::browse::Browse::default();
                             app.scroll = 0;
                             app.selected_need = 0;
                             app.show_all_needs = false;
@@ -330,6 +343,11 @@ async fn event_loop(
                                 let res = c.create_task(&params).await.map_err(format_tui_error);
                                 let _ = tx.send(ActionResult::CreateTask(res));
                             });
+                        }
+                        KeyAction::Calls(calls) => {
+                            for call in calls {
+                                spawn_browse_call(&client, call, &action_tx, &note_tx, generation);
+                            }
                         }
                     }
                 }
@@ -476,6 +494,85 @@ fn request_refresh(
             data: data.map(Box::new),
         });
     });
+}
+
+fn spawn_browse_call(
+    client: &crate::client::RpcClient,
+    call: crate::browse::Call,
+    action_tx: &mpsc::UnboundedSender<ActionResult>,
+    note_tx: &mpsc::UnboundedSender<LoopNote>,
+    generation: u64,
+) {
+    use crate::browse::Call;
+    match call {
+        Call::LoadRunLog { company_id, run_id } => {
+            let loader = client.clone();
+            let tx = note_tx.clone();
+            tokio::spawn(async move {
+                let entries = loader.load_run_log(&company_id, &run_id).await.ok();
+                let _ = tx.send(LoopNote::RunLog {
+                    generation,
+                    run_id,
+                    entries,
+                });
+            });
+        }
+        Call::Comment(params) => {
+            let company_id = params.company_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.comment_task(&params).await.map_err(format_tui_error);
+                let _ = tx.send(ActionResult::Comment { company_id, result });
+            });
+        }
+        Call::UpdateTask(params) => {
+            let company_id = params.company_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.update_task(&params).await.map_err(format_tui_error);
+                let _ = tx.send(ActionResult::UpdateTask { company_id, result });
+            });
+        }
+        Call::RunNow(params) => {
+            let company_id = params.company_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.run_now(&params).await.map_err(format_tui_error);
+                let _ = tx.send(ActionResult::RunNow { company_id, result });
+            });
+        }
+        Call::MarkSeen(params) => {
+            let company_id = params.company_id.clone();
+            let run_id = params.run_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.mark_seen(&params).await.map_err(rpc_code_and_message);
+                let _ = tx.send(ActionResult::MarkSeen {
+                    company_id,
+                    run_id,
+                    result,
+                });
+            });
+        }
+        Call::LoadComments(params) => {
+            let company_id = params.company_id.clone();
+            let task_id = params.task_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.load_comments(&params).await.map_err(|_| ());
+                let _ = tx.send(ActionResult::Comments {
+                    company_id,
+                    task_id,
+                    result,
+                });
+            });
+        }
+    }
 }
 
 fn format_tui_error(err: TuiError) -> String {

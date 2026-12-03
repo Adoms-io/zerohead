@@ -494,6 +494,10 @@ fn render_main(
         return;
     }
 
+    if app.screen == Screen::Tasks {
+        crate::screens::render_tasks(frame, inner, app, now_ms, palette);
+        return;
+    }
     if app.screen != Screen::Home {
         render_placeholder_screen(frame, inner, app.screen, palette);
         return;
@@ -1199,6 +1203,11 @@ fn render_keybar(
         parts.push("? Help");
         parts.push("q Quit");
         parts.join("  ")
+    } else if app.screen == Screen::Tasks {
+        let mut parts = vec![crate::screens::tasks_keybar(app)];
+        parts.push("r Refresh".into());
+        parts.push("q Quit".into());
+        parts.join("  ")
     } else {
         let mut parts = vec!["1-4 Nav", "m More"];
         if app.companies.len() > 1 {
@@ -1814,6 +1823,12 @@ fn render_task_create_dialog(
         "Pick the agent and the project. Assigning an active agent starts a run.",
         Style::default().fg(palette.text_secondary),
     ))];
+    if let Some(parent) = dialog.parent_label.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!("Sub-task of {parent}"),
+            Style::default().fg(palette.text),
+        )));
+    }
     if let Some(err) = dialog.form_error.as_deref() {
         lines.push(Line::from(Span::styled(
             format!("▲ {err}"),
@@ -2306,13 +2321,13 @@ mod tests {
         assert!(text.contains("One thing needs you."), "60x20:\n{text}");
 
         // Other screens show a one-line "Not built yet" placeholder.
-        app.screen = Screen::Tasks;
+        app.screen = Screen::Team;
         let mut tasks_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         tasks_term
             .draw(|frame| render(frame, &app, 190_000, ColorMode::Ansi256))
             .unwrap();
         let text = buffer_text(&tasks_term);
-        assert!(text.contains("Tasks"), "{text}");
+        assert!(text.contains("Team"), "{text}");
         assert!(text.contains("Not built yet"), "{text}");
     }
 
@@ -2679,5 +2694,152 @@ mod tests {
         assert!(text.contains("Approved by You."), "{text}");
         assert!(text.contains("Press Esc to close."), "{text}");
         assert!(!text.contains("Confirm approval"), "{text}");
+    }
+
+    fn assert_water_is_not_text(app: &AppState, width: u16, height: u16) {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| render(frame, app, 190_000, ColorMode::TrueColor))
+            .unwrap();
+        let water = ratatui::style::Color::Rgb(0x9f, 0xcd, 0xc4);
+        let buf = terminal.backend().buffer();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let cell = &buf[(x, y)];
+                if cell.fg == water {
+                    assert!(
+                        !cell.symbol().chars().any(char::is_alphanumeric),
+                        "water used on text {:?} at ({x},{y}) in {width}x{height}",
+                        cell.symbol()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn renders_tasks_list_detail_comment_and_details_at_80x24_and_120x40() {
+        use zerohead_core::governance::TaskCostRow;
+        use zerohead_core::{Actor, Task, TaskId, TaskKind, TaskPriority, TaskStatus};
+
+        use crate::browse::{DetailsDraft, DetailsFocus, Overlay};
+
+        let mut app = sample_app();
+        app.screen = Screen::Tasks;
+        app.api_level = 3;
+        app.company_data.loaded = true;
+        app.company_data.projects_known = true;
+        let task_id = TaskId::from("t-login");
+        let description =
+            "The login redirect loops when the session cookie has expired. Fix it and add a test.";
+        app.company_data.tasks.push(Task {
+            id: task_id.clone(),
+            number: 7,
+            title: "Fix the login redirect".into(),
+            description: description.into(),
+            status: TaskStatus::InProgress,
+            kind: TaskKind::Work,
+            priority: TaskPriority::High,
+            project_id: None,
+            assignee_agent_id: Some(AgentId::from("a1")),
+            checkout_run_id: None,
+            parent_task_id: None,
+            blocked_by: vec![],
+            status_version: 1,
+            created_by: Actor::User,
+            created_at: 1_000,
+            updated_at: 2_000,
+        });
+        app.company_data.approvals[0].task_id = Some(task_id.clone());
+        app.company_data.task_costs = Some(vec![TaskCostRow {
+            task_id: task_id.clone(),
+            cost_e7: Some(3_800_000),
+            unpriced: false,
+        }]);
+
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("tasks-{w}x{h}.txt"), &text);
+            assert!(text.contains("waits on you"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Waiting on you"), "{w}x{h}:\n{text}");
+            assert!(
+                text.contains("#7 Fix the login redirect"),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(text.contains("$0.38"), "{w}x{h}:\n{text}");
+            assert!(text.contains("f Filter"), "{w}x{h}:\n{text}");
+            assert_water_is_not_text(&app, w, h);
+        }
+
+        app.browse.open_id = Some(task_id.to_string());
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("task-{w}x{h}.txt"), &text);
+            assert!(text.contains("Tasks / 7"), "{w}x{h}:\n{text}");
+            assert!(text.contains("What happened"), "{w}x{h}:\n{text}");
+            assert!(
+                text.contains("You wrote: The login redirect loops"),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(
+                text.contains("Asked you to approve: Run database migration."),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(text.contains("Sending this wakes Ada."), "{w}x{h}:\n{text}");
+            assert!(text.contains("asks:"), "{w}x{h}:\n{text}");
+            assert!(text.contains("a Approve"), "{w}x{h}:\n{text}");
+            assert!(text.contains("w Comment"), "{w}x{h}:\n{text}");
+            assert_water_is_not_text(&app, w, h);
+        }
+
+        app.browse.comment_armed = true;
+        app.browse.comment_draft = "Look at the cookie expiry.".into();
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("task-comment-{w}x{h}.txt"), &text);
+            assert!(
+                text.contains("> Look at the cookie expiry."),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(text.contains("Sending this wakes Ada."), "{w}x{h}:\n{text}");
+            assert!(text.contains("Enter Send"), "{w}x{h}:\n{text}");
+            assert_water_is_not_text(&app, w, h);
+        }
+
+        app.browse.comment_armed = false;
+        app.browse.comment_draft.clear();
+        app.browse.overlay = Some(Overlay::Details(DetailsDraft {
+            task_id: task_id.clone(),
+            title: "Fix the login redirect".into(),
+            description: description.into(),
+            status: TaskStatus::InProgress,
+            priority: TaskPriority::High,
+            assignee_index: 1,
+            project_index: 0,
+            parent_index: 0,
+            blocked_by: vec![],
+            blocker_at: 0,
+            focus: DetailsFocus::Save,
+            submitting: false,
+            held: false,
+            error: None,
+        }));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("task-details-{w}x{h}.txt"), &text);
+            assert!(text.contains("Details"), "{w}x{h}:\n{text}");
+            assert!(
+                text.contains("Changes wait until Save."),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(
+                text.contains("The login redirect loops"),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(text.contains("Fix it and add a test."), "{w}x{h}:\n{text}");
+            assert!(text.contains("[Save]"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Cancel"), "{w}x{h}:\n{text}");
+            assert_water_is_not_text(&app, w, h);
+        }
     }
 }

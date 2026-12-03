@@ -8,9 +8,12 @@ use std::time::Duration;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use zerohead_core::governance::{
     ApprovalDecision, ApprovalStatus, ApprovalsGetParams, BudgetScope, BudgetsListParams,
-    BudgetsListResult, BudgetsSetParams, SpendFault,
+    BudgetsListResult, BudgetsSetParams, CostsByTaskParams, CostsByTaskResult, SpendFault,
 };
-use zerohead_core::rpc::{AgentsCreateParams, CompaniesCreateParams, TasksCreateParams};
+use zerohead_core::rpc::{
+    AgentsCreateParams, CompaniesCreateParams, RunsMarkSeenParams, TasksCommentParams,
+    TasksCreateParams,
+};
 use zerohead_core::{AdapterKind, AgentTrust, TaskKind, TaskPriority};
 use zerohead_engine::EngineConfig;
 use zerohead_server::{Config, PushMessage, PushTransport, Server};
@@ -194,6 +197,80 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
         .await
         .unwrap();
     assert_eq!(reloaded.unseen_failed.len(), 1);
+    assert!(reloaded.unseen_failed[0].seen_at.is_none());
+
+    // Opening the failed run is the call that marks it. The list above did not.
+    assert!(api_level >= 2);
+    let marked = client
+        .mark_seen(&RunsMarkSeenParams {
+            company_id: company_id.clone(),
+            run_id: reloaded.unseen_failed[0].id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(marked.seen_at.is_some());
+    let after_seen = client
+        .load_company_snapshot(&company_id, api_level, app.harnesses.as_deref())
+        .await
+        .unwrap();
+    assert!(after_seen.unseen_failed.is_empty());
+
+    // One costs.by_task for the company. An empty answer is still a success.
+    assert!(api_level >= 3);
+    let costs: CostsByTaskResult = client
+        .call(
+            "costs.by_task",
+            &CostsByTaskParams {
+                company_id: company_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(after_seen.task_costs.is_some());
+    assert_eq!(
+        after_seen.task_costs.as_ref().map(Vec::len),
+        Some(costs.rows.len())
+    );
+
+    // A comment on a task with nobody assigned does not start a run.
+    let quiet: zerohead_core::rpc::TaskResult = client
+        .call(
+            "tasks.create",
+            &TasksCreateParams {
+                company_id: company_id.clone(),
+                title: "A note with nobody assigned".into(),
+                description: None,
+                status: None,
+                kind: Some(TaskKind::Work),
+                priority: Some(TaskPriority::Low),
+                project_id: None,
+                assignee_agent_id: None,
+                parent_task_id: None,
+                blocked_by: None,
+            },
+        )
+        .await
+        .unwrap();
+    let body = "Written with nobody assigned, so nobody is woken.";
+    let comment = client
+        .comment_task(&TasksCommentParams {
+            company_id: company_id.clone(),
+            task_id: quiet.task.id.clone(),
+            body: body.into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(comment.body, body);
+    let after_comment = client
+        .load_company_snapshot(&company_id, api_level, app.harnesses.as_deref())
+        .await
+        .unwrap();
+    assert!(
+        after_comment
+            .runs
+            .iter()
+            .all(|run| run.task_id.as_ref() != Some(&quiet.task.id))
+    );
 
     server.shutdown().await;
 }

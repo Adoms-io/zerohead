@@ -16,20 +16,23 @@ use tokio_tungstenite::tungstenite::Message;
 use zerohead_core::governance::{
     Approval, ApprovalResult, ApprovalStatus, ApprovalsDecideParams, ApprovalsListParams,
     ApprovalsListResult, Budget, BudgetResult, BudgetsAcknowledgeFaultParams, BudgetsListParams,
-    BudgetsListResult, BudgetsSetParams, CostGroup, CostsSummaryParams, CostsSummaryResult,
+    BudgetsListResult, BudgetsSetParams, CostGroup, CostsByTaskParams, CostsByTaskResult,
+    CostsSummaryParams, CostsSummaryResult,
 };
 use zerohead_core::harness::HarnessInfo;
 use zerohead_core::rpc::{
-    AgentsListParams, AgentsListResult, AuthLoginParams, AuthLoginResult, CompaniesCreateParams,
-    CompaniesListResult, CompanyResult, Empty, EventsSubscribeParams, EventsUnsubscribeParams,
-    HarnessWaitingParams, HarnessWaitingResult, HarnessesResult, MemoryListParams,
-    MemoryListResult, MemoryProposalsParams, MemoryProposalsResult, ProjectsListParams,
-    ProjectsListResult, RunsListParams, RunsListResult, RunsLogParams, RunsLogResult, TaskResult,
-    TasksCreateParams, TasksListParams, TasksListResult,
+    AgentsListParams, AgentsListResult, AgentsRunNowParams, AuthLoginParams, AuthLoginResult,
+    CommentResult, CompaniesCreateParams, CompaniesListResult, CompanyResult, Empty,
+    EventsSubscribeParams, EventsUnsubscribeParams, HarnessWaitingParams, HarnessWaitingResult,
+    HarnessesResult, MemoryListParams, MemoryListResult, MemoryProposalsParams,
+    MemoryProposalsResult, ProjectsListParams, ProjectsListResult, RunResult, RunsListParams,
+    RunsListResult, RunsLogParams, RunsLogResult, RunsMarkSeenParams, TaskResult,
+    TasksCommentParams, TasksCommentsParams, TasksCommentsResult, TasksCreateParams,
+    TasksListParams, TasksListResult, TasksUpdateParams,
 };
 use zerohead_core::{
-    Company, CompanyId, ErrorCode, EventFrame, InstallEventFrame, Request, Response, RunId,
-    RunLogEntry, RunStatus, Task,
+    Company, CompanyId, ErrorCode, EventFrame, InstallEventFrame, Request, Response, Run, RunId,
+    RunLogEntry, RunStatus, Task, TaskComment,
 };
 
 use crate::TuiError;
@@ -37,6 +40,7 @@ use crate::auth;
 use crate::state::{CompanyData, unconnected_tools};
 
 const SEEN_MARK_API_LEVEL: u32 = 2;
+const TASK_COSTS_API_LEVEL: u32 = 3;
 const HARNESS_API_LEVEL: u32 = 4;
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -258,6 +262,34 @@ impl RpcClient {
         Ok(result.task)
     }
 
+    pub async fn update_task(&self, params: &TasksUpdateParams) -> Result<Task, TuiError> {
+        let result: TaskResult = self.call("tasks.update", params).await?;
+        Ok(result.task)
+    }
+
+    pub async fn comment_task(&self, params: &TasksCommentParams) -> Result<TaskComment, TuiError> {
+        let result: CommentResult = self.call("tasks.comment", params).await?;
+        Ok(result.comment)
+    }
+
+    pub async fn load_comments(
+        &self,
+        params: &TasksCommentsParams,
+    ) -> Result<Vec<TaskComment>, TuiError> {
+        let result: TasksCommentsResult = self.call("tasks.comments", params).await?;
+        Ok(result.comments)
+    }
+
+    pub async fn mark_seen(&self, params: &RunsMarkSeenParams) -> Result<Run, TuiError> {
+        let result: RunResult = self.call("runs.mark_seen", params).await?;
+        Ok(result.run)
+    }
+
+    pub async fn run_now(&self, params: &AgentsRunNowParams) -> Result<(), TuiError> {
+        let _: Empty = self.call("agents.run_now", params).await?;
+        Ok(())
+    }
+
     pub async fn load_harnesses(
         &self,
         api_level: u32,
@@ -437,6 +469,21 @@ impl RpcClient {
                 .await
             {
                 Ok(res) => data.unseen_failed = res.runs,
+                Err(_) => data.partial_error = true,
+            }
+        }
+
+        if api_level >= TASK_COSTS_API_LEVEL {
+            match self
+                .call::<_, CostsByTaskResult>(
+                    "costs.by_task",
+                    &CostsByTaskParams {
+                        company_id: company_id.clone(),
+                    },
+                )
+                .await
+            {
+                Ok(res) => data.task_costs = Some(res.rows),
                 Err(_) => data.partial_error = true,
             }
         }

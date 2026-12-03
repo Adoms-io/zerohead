@@ -15,7 +15,7 @@ use zerohead_core::governance::{
 };
 use zerohead_core::rpc::{CompaniesCreateParams, TasksCreateParams};
 use zerohead_core::{
-    Agent, AgentId, AgentStatus, CompanyId, ErrorCode, Project, ProjectId, Task, TaskKind,
+    Agent, AgentId, AgentStatus, CompanyId, ErrorCode, Project, ProjectId, Task, TaskId, TaskKind,
     TaskPriority, TaskStatus,
 };
 
@@ -849,6 +849,9 @@ pub struct TaskCreateDialog {
     pub confirm_held: bool,
     /// False when `projects.list` failed. Create then sends nothing.
     pub projects_known: bool,
+    /// Set when the task page asks for a sub-task. Create sends it once, with the rest.
+    pub parent_task_id: Option<TaskId>,
+    pub parent_label: Option<String>,
 }
 
 impl TaskCreateDialog {
@@ -903,6 +906,8 @@ impl TaskCreateDialog {
             submitting: false,
             confirm_held: false,
             projects_known,
+            parent_task_id: None,
+            parent_label: None,
         }
     }
 
@@ -1102,7 +1107,7 @@ impl TaskCreateDialog {
             priority: Some(self.priority),
             project_id,
             assignee_agent_id,
-            parent_task_id: None,
+            parent_task_id: self.parent_task_id.clone(),
             blocked_by: None,
         })
     }
