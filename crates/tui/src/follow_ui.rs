@@ -184,8 +184,7 @@ fn render_run(
             ));
         }
     }
-    let offset = crate::state::log_offset(app, lines.len(), area.height);
-    paint(frame, area, lines, offset, palette);
+    paint_log(frame, area, lines, app, palette);
 }
 
 fn render_cancel(frame: &mut Frame, confirm: &CancelConfirm, palette: &Palette) {
@@ -262,17 +261,22 @@ fn render_approvals(frame: &mut Frame, area: Rect, app: &AppState, palette: &Pal
     if pending.is_empty() {
         lines.push(muted_line("Nothing is waiting for you.", palette));
     }
+    let selected_index = if rows.is_empty() {
+        0
+    } else {
+        app.follow.approval_index.min(rows.len() - 1)
+    };
     let mut seen = 0usize;
     let mut selected_at = 0usize;
     for row in pending {
-        if seen == app.follow.approval_index {
+        if seen == selected_index {
             selected_at = lines.len();
         }
         lines.push(approval_line(
             app,
             row.approval,
             true,
-            seen == app.follow.approval_index,
+            seen == selected_index,
             palette,
         ));
         seen += 1;
@@ -287,14 +291,14 @@ fn render_approvals(frame: &mut Frame, area: Rect, app: &AppState, palette: &Pal
         lines.push(muted_line(words, palette));
     }
     for row in rows.iter().filter(|row| !row.pending) {
-        if seen == app.follow.approval_index {
+        if seen == selected_index {
             selected_at = lines.len();
         }
         lines.push(approval_line(
             app,
             row.approval,
             false,
-            seen == app.follow.approval_index,
+            seen == selected_index,
             palette,
         ));
         seen += 1;
@@ -359,8 +363,7 @@ fn render_approval(
             lines.push(muted_line("No reason given.", palette));
         }
     }
-    let offset = crate::state::log_offset(app, lines.len(), area.height);
-    paint(frame, area, lines, offset, palette);
+    paint_log(frame, area, lines, app, palette);
 }
 
 fn run_row(app: &AppState, run: &Run, selected: bool, palette: &Palette) -> Vec<Line<'static>> {
@@ -762,6 +765,18 @@ fn water(palette: &Palette) -> Style {
 
 fn paint(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, scroll: u16, palette: &Palette) {
     paint_on(frame, area, lines, scroll, palette.page_bg);
+}
+
+fn paint_log(
+    frame: &mut Frame,
+    area: Rect,
+    lines: Vec<Line<'static>>,
+    app: &AppState,
+    palette: &Palette,
+) {
+    let visual_lines = screens::wrapped_line_count(&lines, area.width);
+    let offset = crate::state::log_offset(app, visual_lines, area.height);
+    paint(frame, area, lines, offset, palette);
 }
 
 fn paint_on(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, scroll: u16, bg: Color) {

@@ -55,12 +55,9 @@ pub(crate) fn merge_run_log(
     existing: &mut Vec<RunLogEntry>,
     incoming: impl IntoIterator<Item = RunLogEntry>,
 ) {
-    for entry in incoming {
-        if !existing.iter().any(|known| known.seq == entry.seq) {
-            existing.push(entry);
-        }
-    }
+    existing.extend(incoming);
     existing.sort_by_key(|entry| entry.seq);
+    existing.dedup_by_key(|entry| entry.seq);
     if existing.len() > MAX_RUN_LOG_ENTRIES {
         let drop_count = existing.len() - MAX_RUN_LOG_ENTRIES;
         existing.drain(..drop_count);
@@ -256,6 +253,9 @@ pub struct CompanyData {
     pub projects_known: bool,
     /// One unfiltered `approvals.list`. Kept apart from Home's pending-only list.
     pub decided: Option<Vec<Approval>>,
+    /// True once `approvals.list` succeeded for this company snapshot. Local decisions recorded
+    /// before visiting Approvals do not set this, so opening Approvals still loads history.
+    pub decided_loaded: bool,
     /// The decided load failed and `decided` is still empty. Not the same as an empty list.
     pub decided_failed: bool,
 }
@@ -284,6 +284,7 @@ impl Default for CompanyData {
             connectors: Vec::new(),
             projects_known: false,
             decided: None,
+            decided_loaded: false,
             decided_failed: false,
         }
     }
@@ -1652,18 +1653,26 @@ impl AppState {
                             let mut merged = list;
                             if let Some(local) = self.company_data.decided.take() {
                                 for approval in local {
-                                    if approval.status != ApprovalStatus::Pending
-                                        && !merged.iter().any(|item| item.id == approval.id)
+                                    if approval.status == ApprovalStatus::Pending {
+                                        continue;
+                                    }
+                                    if let Some(slot) =
+                                        merged.iter_mut().find(|item| item.id == approval.id)
                                     {
+                                        if slot.status == ApprovalStatus::Pending {
+                                            *slot = approval;
+                                        }
+                                    } else {
                                         merged.insert(0, approval);
                                     }
                                 }
                             }
                             self.company_data.decided = Some(merged);
+                            self.company_data.decided_loaded = true;
                             self.company_data.decided_failed = false;
                         }
                         Err(()) => {
-                            if self.company_data.decided.is_none() {
+                            if !self.company_data.decided_loaded {
                                 self.company_data.decided_failed = true;
                             }
                         }
@@ -2018,7 +2027,7 @@ impl AppState {
                 }
                 KeyCode::End | KeyCode::Char('G') => {
                     self.scroll = self.scroll_rows.get();
-                    self.tail_follow = true;
+                    self.tail_follow = self.is_live_log();
                     return KeyAction::None;
                 }
                 _ => {}
@@ -2359,6 +2368,9 @@ impl AppState {
         }
         if self.follow.open_approval.as_deref() == Some(id.as_str()) {
             self.follow.open_approval = None;
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
         }
     }
 
@@ -2385,6 +2397,14 @@ impl AppState {
         }
     }
 
+    fn is_live_log(&self) -> bool {
+        match self.screen {
+            Screen::Tasks => self.task_has_running_run(),
+            Screen::Runs => self.open_run_is_running(),
+            _ => false,
+        }
+    }
+
     fn nudge_scroll(&mut self, delta: i32) {
         let max = self.scroll_rows.get();
         let current = if self.tail_follow {
@@ -2399,7 +2419,7 @@ impl AppState {
         } else {
             let step = u16::try_from(delta).unwrap_or(u16::MAX);
             let next = current.saturating_add(step).min(max);
-            if next >= max {
+            if next >= max && self.is_live_log() {
                 self.tail_follow = true;
             }
             self.scroll = next;
@@ -2466,7 +2486,7 @@ impl AppState {
     }
 
     fn start_decided_load(&mut self) -> KeyAction {
-        if self.screen != Screen::Approvals || self.company_data.decided.is_some() {
+        if self.screen != Screen::Approvals || self.company_data.decided_loaded {
             return KeyAction::None;
         }
         if self.company_data.decided_failed || self.follow.approvals_inflight {
@@ -3648,5 +3668,89 @@ mod tests {
         });
         assert!(app.company_data.decided.is_some());
         assert!(!app.company_data.decided_failed);
+    }
+
+    #[test]
+    fn deciding_on_home_still_loads_decided_approvals_when_opening_approvals() {
+        let ap1 = make_approval("ap1", "a1", "Deploy");
+        let mut ap0 = make_approval("ap0", "a1", "Older approval");
+        ap0.status = ApprovalStatus::Rejected;
+        ap0.decided_by = Some("user".into());
+
+        let mut app = failed_home(2);
+        app.company_data.approvals = vec![ap1.clone()];
+
+        let mut approved = ap1.clone();
+        approved.status = ApprovalStatus::Approved;
+        approved.decided_by = Some("user".into());
+        app.apply_action_result(ActionResult::DecideApproval(Ok(approved)));
+        assert!(app.company_data.approvals.is_empty());
+
+        // Visiting Approvals must still ask the server for the historical decided list.
+        match app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE)) {
+            KeyAction::Calls(calls) => {
+                assert_eq!(calls.len(), 1);
+                assert!(matches!(calls[0], browse::Call::LoadApprovals(_)));
+            }
+            other => panic!("expected LoadApprovals after local decision, got {other:?}"),
+        }
+
+        // Even if the server response was slightly stale (ap1 still pending), local decision wins
+        // and historical ap0 is kept.
+        app.apply_action_result(ActionResult::Approvals {
+            company_id: CompanyId::from("c1"),
+            result: Ok(vec![ap1, ap0]),
+        });
+        let list = app.company_data.decided.as_ref().expect("decided loaded");
+        assert_eq!(list.len(), 2);
+        let kept_ap1 = list.iter().find(|a| a.id.as_str() == "ap1").unwrap();
+        assert_eq!(kept_ap1.status, ApprovalStatus::Approved);
+        assert!(list.iter().any(|a| a.id.as_str() == "ap0"));
+    }
+
+    #[test]
+    fn approval_decided_event_leaves_open_approval_and_resets_scroll() {
+        let ap1 = make_approval("ap1", "a1", "Deploy");
+        let ap2 = make_approval("ap2", "a1", "Migrate");
+        let mut app = failed_home(2);
+        app.screen = Screen::Approvals;
+        app.company_data.approvals = vec![ap1.clone(), ap2];
+        app.follow.open_approval = Some("ap1".into());
+        app.scroll = 7;
+
+        let mut decided = ap1;
+        decided.status = ApprovalStatus::Rejected;
+        decided.decided_by = Some("user".into());
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 9,
+            event: Event::ApprovalDecided { approval: decided },
+        });
+        assert!(app.follow.open_approval.is_none());
+        assert_eq!(app.scroll, 0);
+        // Keys now act on the list rather than being trapped in approval detail.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.follow.open_approval.as_deref(), Some("ap2"));
+    }
+
+    #[test]
+    fn finished_run_end_key_does_not_enable_tail_follow() {
+        let mut app = failed_home(2);
+        app.screen = Screen::Runs;
+        app.follow.open_run = Some("r-fail".into());
+        app.scroll_rows.set(20);
+        app.tail_follow = false;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        assert_eq!(app.scroll, 20);
+        assert!(!app.tail_follow, "finished run must not enable tail_follow");
+
+        app.scroll = 19;
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.scroll, 20);
+        assert!(
+            !app.tail_follow,
+            "scrolling to bottom of finished run must not enable tail_follow"
+        );
     }
 }

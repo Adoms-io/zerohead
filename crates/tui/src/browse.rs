@@ -195,6 +195,11 @@ pub enum Effect {
 }
 
 pub fn on_key(browse: &mut Browse, key: KeyEvent, view: &View<'_>) -> Option<Effect> {
+    if let Some(id) = browse.open_id.as_deref()
+        && !view.tasks.iter().any(|task| task.id.as_str() == id)
+    {
+        browse.leave_task();
+    }
     if browse.overlay.is_some() {
         return Some(overlay_key(browse, key, view));
     }
@@ -1742,5 +1747,281 @@ mod tests {
         );
         press(&mut browse, KeyCode::Char(' '), &view);
         assert!(details(&browse).blocked_by.is_empty());
+    }
+
+    #[test]
+    fn details_keeps_parent_assignee_and_project_by_id_across_refresh_reorder() {
+        let t1 = task("t1", 1, "Target", 20);
+        let t2 = task("t2", 2, "Alpha parent", 10);
+        let t3 = task("t3", 3, "Beta parent", 5);
+        let p1 = Project {
+            id: ProjectId::from("p1"),
+            name: "Alpha proj".into(),
+            path: "/work/a".into(),
+            environment: Default::default(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        let p2 = Project {
+            id: ProjectId::from("p2"),
+            name: "Beta proj".into(),
+            path: "/work/b".into(),
+            environment: Default::default(),
+            created_at: 2,
+            updated_at: 2,
+        };
+        let projects_a = vec![p1.clone(), p2.clone()];
+        let world_a = world(
+            vec![t1.clone(), t2.clone(), t3.clone()],
+            vec![],
+            vec![agent("ada", "Ada"), agent("bo", "Bo")],
+        );
+        let mut view_a = world_a.view(3);
+        view_a.projects = &projects_a;
+
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view_a);
+        press(&mut browse, KeyCode::Char('d'), &view_a);
+        // Move to Assignee (4 tabs from Title: Desc, Status, Priority, Assignee), pick Bo (2 Right).
+        tab(&mut browse, 4, &view_a);
+        press(&mut browse, KeyCode::Right, &view_a);
+        press(&mut browse, KeyCode::Right, &view_a);
+        assert_eq!(details(&browse).assignee_id, Some(AgentId::from("bo")));
+        // Project (1 tab), pick Beta proj (2 Right).
+        tab(&mut browse, 1, &view_a);
+        press(&mut browse, KeyCode::Right, &view_a);
+        press(&mut browse, KeyCode::Right, &view_a);
+        assert_eq!(details(&browse).project_id, Some(ProjectId::from("p2")));
+        // Parent (1 tab), pick Beta parent (2 Right).
+        tab(&mut browse, 1, &view_a);
+        press(&mut browse, KeyCode::Right, &view_a);
+        press(&mut browse, KeyCode::Right, &view_a);
+        assert_eq!(details(&browse).parent_id, Some(TaskId::from("t3")));
+
+        // Snapshot arrives and reorders tasks, agents, projects before Save.
+        let projects_b = vec![p2, p1];
+        let world_b = world(
+            vec![t3, t1, t2],
+            vec![],
+            vec![agent("bo", "Bo"), agent("ada", "Ada")],
+        );
+        let mut view_b = world_b.view(3);
+        view_b.projects = &projects_b;
+
+        // Move to Save (2 tabs: Blockers -> Save) and press Enter.
+        tab(&mut browse, 2, &view_b);
+        assert_eq!(details(&browse).focus, DetailsFocus::Save);
+        let calls = calls_of(press(&mut browse, KeyCode::Enter, &view_b));
+        assert_eq!(calls.len(), 1);
+        match &calls[0] {
+            Call::UpdateTask(params) => {
+                assert_eq!(params.assignee_agent_id, Some(Some(AgentId::from("bo"))));
+                assert_eq!(params.project_id, Some(Some(ProjectId::from("p2"))));
+                assert_eq!(params.parent_task_id, Some(Some(TaskId::from("t3"))));
+            }
+            other => panic!("expected UpdateTask, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn details_preserves_description_spaces_supports_newlines_and_blocks_paused_run_now() {
+        let mut t1 = task("t1", 1, "Login", 20);
+        t1.assignee_agent_id = Some(AgentId::from("ada"));
+        let mut ada = agent("ada", "Ada");
+        ada.status = AgentStatus::Paused;
+        let world = world(vec![t1], vec![], vec![ada]);
+        let view = world.view(2);
+
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('d'), &view);
+
+        // Clearing title gives web's exact error message.
+        on_key(
+            &mut browse,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &view,
+        );
+        tab(&mut browse, 8, &view);
+        assert_eq!(details(&browse).focus, DetailsFocus::Save);
+        press(&mut browse, KeyCode::Enter, &view);
+        assert_eq!(
+            details(&browse).error.as_deref(),
+            Some("Title must not be empty.")
+        );
+
+        // Restore title, edit Description with leading/trailing spaces and newline.
+        tab(&mut browse, 2, &view); // Cancel -> Title
+        assert_eq!(details(&browse).focus, DetailsFocus::Title);
+        for ch in "Login".chars() {
+            press(&mut browse, KeyCode::Char(ch), &view);
+        }
+        tab(&mut browse, 1, &view); // Description
+        assert_eq!(details(&browse).focus, DetailsFocus::Description);
+        for ch in "  line1".chars() {
+            press(&mut browse, KeyCode::Char(ch), &view);
+        }
+        press(&mut browse, KeyCode::Enter, &view);
+        for ch in "line2  ".chars() {
+            press(&mut browse, KeyCode::Char(ch), &view);
+        }
+        // Paused saved assignee blocks Run now and says so.
+        tab(&mut browse, 1, &view); // Status (not editing text)
+        press(&mut browse, KeyCode::Char('R'), &view);
+        assert!(matches!(browse.overlay, Some(Overlay::Details(_))));
+        assert_eq!(details(&browse).error.as_deref(), Some("Ada is paused"));
+
+        // Save keeps description whitespace verbatim.
+        tab(&mut browse, 6, &view); // Save
+        assert_eq!(details(&browse).focus, DetailsFocus::Save);
+        let calls = calls_of(press(&mut browse, KeyCode::Enter, &view));
+        assert_eq!(calls.len(), 1);
+        match &calls[0] {
+            Call::UpdateTask(params) => {
+                assert_eq!(params.description.as_deref(), Some("  line1\nline2  "));
+            }
+            other => panic!("expected UpdateTask, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn comment_and_details_ignore_modifier_and_control_chars_and_ctrl_u_clears() {
+        let t1 = task("t1", 1, "Login", 20);
+        let world = world(vec![t1], vec![], vec![]);
+        let view = world.view(2);
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+
+        // Comment box
+        press(&mut browse, KeyCode::Char('w'), &view);
+        press(&mut browse, KeyCode::Char('a'), &view);
+        on_key(
+            &mut browse,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &view,
+        );
+        on_key(
+            &mut browse,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT),
+            &view,
+        );
+        press(&mut browse, KeyCode::Char('\x01'), &view);
+        assert_eq!(browse.comment_draft, "a");
+        on_key(
+            &mut browse,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &view,
+        );
+        assert!(browse.comment_draft.is_empty());
+        press(&mut browse, KeyCode::Esc, &view);
+
+        // Details title and description
+        press(&mut browse, KeyCode::Char('d'), &view);
+        on_key(
+            &mut browse,
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &view,
+        );
+        on_key(
+            &mut browse,
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT),
+            &view,
+        );
+        press(&mut browse, KeyCode::Char('\x07'), &view);
+        assert_eq!(details(&browse).title, "Login");
+        on_key(
+            &mut browse,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &view,
+        );
+        assert!(details(&browse).title.is_empty());
+    }
+
+    #[test]
+    fn stale_task_index_clamps_and_missing_open_task_closes() {
+        let t1 = task("t1", 1, "First", 20);
+        let t2 = task("t2", 2, "Second", 10);
+        let world2 = world(vec![t1.clone(), t2], vec![], vec![]);
+        let view2 = world2.view(2);
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Char('j'), &view2);
+        assert_eq!(browse.index, 1);
+
+        // List shrinks to 1 task; Enter opens the remaining task rather than doing nothing.
+        let world1 = world(vec![t1], vec![], vec![]);
+        let view1 = world1.view(2);
+        press(&mut browse, KeyCode::Enter, &view1);
+        assert_eq!(browse.open_id.as_deref(), Some("t1"));
+
+        // Open task disappears from view; pressing a key closes detail cleanly instead of trapping.
+        let world0 = world(vec![], vec![], vec![]);
+        let view0 = world0.view(2);
+        on_key(
+            &mut browse,
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            &view0,
+        );
+        assert!(
+            browse.open_id.is_none(),
+            "missing open task must close instead of trapping keys"
+        );
+    }
+
+    #[test]
+    fn x_clears_extra_filters_only_when_active() {
+        let t1 = task("t1", 1, "First", 20);
+        let world = world(vec![t1], vec![], vec![]);
+        let view = world.view(2);
+        let mut browse = Browse::default();
+        // Inactive: x is unhandled.
+        assert!(press(&mut browse, KeyCode::Char('x'), &view).is_none());
+        browse.extra.agent = UNASSIGNED.into();
+        browse.index = 3;
+        assert!(matches!(
+            press(&mut browse, KeyCode::Char('x'), &view),
+            Some(Effect::Handled)
+        ));
+        assert!(!browse.extra.is_active());
+        assert_eq!(browse.index, 0);
+    }
+
+    #[test]
+    fn post_failure_held_enter_latches_for_details_save_and_run_now() {
+        let mut t1 = task("t1", 1, "Login", 20);
+        t1.assignee_agent_id = Some(AgentId::from("ada"));
+        let world = world(vec![t1], vec![], vec![agent("ada", "Ada")]);
+        let view = world.view(2);
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('d'), &view);
+        press(&mut browse, KeyCode::Char('!'), &view);
+        tab(&mut browse, 8, &view); // Save
+        assert_eq!(calls_of(press(&mut browse, KeyCode::Enter, &view)).len(), 1);
+        update_finished(&mut browse, false, "Conflict.".into());
+        // Held Enter after failure must be ignored.
+        assert!(matches!(
+            press(&mut browse, KeyCode::Enter, &view),
+            Some(Effect::Handled)
+        ));
+        // Another key clears the latch; fresh Enter sends again.
+        press(&mut browse, KeyCode::Tab, &view);
+        press(&mut browse, KeyCode::BackTab, &view);
+        assert_eq!(calls_of(press(&mut browse, KeyCode::Enter, &view)).len(), 1);
+        update_finished(&mut browse, false, String::new());
+
+        // Run now failure latch.
+        press(&mut browse, KeyCode::Char('R'), &view);
+        press(&mut browse, KeyCode::Tab, &view); // Focus Confirm
+        assert_eq!(calls_of(press(&mut browse, KeyCode::Enter, &view)).len(), 1);
+        run_now_finished(&mut browse, false, "Not connected.".into());
+        // Held Enter after failure must be ignored.
+        assert!(matches!(
+            press(&mut browse, KeyCode::Enter, &view),
+            Some(Effect::Handled)
+        ));
+        // Move focus away and back, then Enter sends once.
+        press(&mut browse, KeyCode::Tab, &view);
+        press(&mut browse, KeyCode::Tab, &view);
+        assert_eq!(calls_of(press(&mut browse, KeyCode::Enter, &view)).len(), 1);
     }
 }

@@ -123,6 +123,8 @@ fn render_list(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palet
     if !sentence.sub.is_empty() {
         let sub = if view.tasks.is_empty() {
             "Press n to write one and give it to an agent.".to_owned()
+        } else if app.browse.extra.is_active() && board.narrowed.is_empty() {
+            "Press x to clear filters.".to_owned()
         } else {
             sentence.sub.clone()
         };
@@ -321,12 +323,6 @@ fn render_detail(
     if app.browse.raw_log {
         lines.extend(raw_lines(app, task, palette));
     } else {
-        if task_runs(app, task_id).is_empty() {
-            lines.push(styled(
-                "No run has worked on this task yet.",
-                muted(palette),
-            ));
-        }
         for step in &happened.steps {
             lines.push(step_line(
                 step,
@@ -334,6 +330,12 @@ fn render_detail(
                 &app.local_zone,
                 app.browse.show_full,
                 palette,
+            ));
+        }
+        if task_runs(app, task_id).is_empty() {
+            lines.push(styled(
+                "No run has worked on this task yet.",
+                muted(palette),
             ));
         }
     }
@@ -364,8 +366,7 @@ fn render_detail(
             ));
         }
     }
-    let offset = crate::state::log_offset(app, lines.len(), rows[0].height);
-    paint(frame, rows[0], lines, offset, palette);
+    paint_log(frame, rows[0], lines, app, palette);
     render_dock(frame, rows[1], app, task, palette);
 }
 
@@ -438,6 +439,7 @@ fn happened(app: &AppState, task: &Task, now_ms: i64) -> what_happened::WhatHapp
         .get(&task.id.to_string())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let mut seen_approvals = std::collections::HashSet::new();
     let mut owned_approvals = Vec::new();
     for approval in app
         .company_data
@@ -445,7 +447,8 @@ fn happened(app: &AppState, task: &Task, now_ms: i64) -> what_happened::WhatHapp
         .iter()
         .chain(app.company_data.decided.iter().flatten())
     {
-        if approval.task_id.as_ref() == Some(&task.id) {
+        if approval.task_id.as_ref() == Some(&task.id) && seen_approvals.insert(approval.id.clone())
+        {
             owned_approvals.push(approval.clone());
         }
     }
@@ -533,29 +536,21 @@ fn render_overlay(frame: &mut Frame, app: &AppState, overlay: &Overlay, palette:
 fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palette: &Palette) {
     let area = frame.area();
     let width = area.width.saturating_sub(4).min(68);
-    let height = area.height.saturating_sub(2);
-    let popup = centered(width, height, area);
-    frame.render_widget(Clear, popup);
-    let block = Block::default()
-        .title(" Details ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(palette.line))
-        .style(Style::default().bg(palette.raised_bg).fg(palette.text));
-    let inner = inset(block.inner(popup));
-    frame.render_widget(block, popup);
-    if inner.width == 0 || inner.height == 0 {
+    let max_height = area.height.saturating_sub(2);
+    if width < 6 || max_height < 4 {
         return;
     }
     let Some(view) = task_view(app) else {
         return;
     };
+    let inner_width = width.saturating_sub(4);
+    let width_cols = usize::from(inner_width);
     let blockers = browse::blocker_candidates(view.tasks, &draft.task_id);
-    let width_cols = usize::from(inner.width);
     let mut lines = Vec::new();
-    let mut focus_at = None;
+    let mut focus_end = None;
     push_focused(
         &mut lines,
-        &mut focus_at,
+        &mut focus_end,
         false,
         styled(
             "Changes wait until Save. Cycling a field does not call the server.",
@@ -564,7 +559,7 @@ fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palet
     );
     push_field(
         &mut lines,
-        &mut focus_at,
+        &mut focus_end,
         "Title",
         &draft.title,
         draft.focus == DetailsFocus::Title,
@@ -573,7 +568,7 @@ fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palet
     );
     push_field(
         &mut lines,
-        &mut focus_at,
+        &mut focus_end,
         "Description",
         &draft.description,
         draft.focus == DetailsFocus::Description,
@@ -582,7 +577,7 @@ fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palet
     );
     push_field(
         &mut lines,
-        &mut focus_at,
+        &mut focus_end,
         "Status",
         task_status_label(draft.status),
         draft.focus == DetailsFocus::Status,
@@ -591,7 +586,7 @@ fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palet
     );
     push_field(
         &mut lines,
-        &mut focus_at,
+        &mut focus_end,
         "Priority",
         task_priority_label(draft.priority),
         draft.focus == DetailsFocus::Priority,
@@ -600,7 +595,7 @@ fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palet
     );
     push_field(
         &mut lines,
-        &mut focus_at,
+        &mut focus_end,
         "Assignee",
         &browse::assignee_label(draft.assignee_id.as_ref(), view.agents),
         draft.focus == DetailsFocus::Assignee,
@@ -609,7 +604,7 @@ fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palet
     );
     push_field(
         &mut lines,
-        &mut focus_at,
+        &mut focus_end,
         "Project",
         &browse::project_label(
             draft.project_id.as_ref(),
@@ -622,7 +617,7 @@ fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palet
     );
     push_field(
         &mut lines,
-        &mut focus_at,
+        &mut focus_end,
         "Parent",
         &browse::parent_label(draft.parent_id.as_ref(), view.tasks),
         draft.focus == DetailsFocus::Parent,
@@ -631,10 +626,28 @@ fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palet
     );
     push_focused(
         &mut lines,
-        &mut focus_at,
+        &mut focus_end,
         draft.focus == DetailsFocus::Blockers,
         blocker_line(draft, &blockers, palette),
     );
+
+    let body_visual = wrapped_line_count(&lines, inner_width);
+    // Border (2) + hint (1) + buttons (1) + body visual lines, capped to the available area.
+    let needed = u16::try_from(body_visual.saturating_add(4)).unwrap_or(u16::MAX);
+    let height = needed.min(max_height).max(max_height.min(10));
+    let popup = centered(width, height, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(" Details ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.line))
+        .style(Style::default().bg(palette.raised_bg).fg(palette.text));
+    let inner = inset(block.inner(popup));
+    frame.render_widget(block, popup);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
     let hint = if let Some(error) = draft.error.as_deref() {
         styled(format!("▲ {error}"), text_style(palette))
     } else if draft.submitting {
@@ -675,9 +688,12 @@ fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palet
         height: 1,
     };
     let body_h = usize::from(body.height);
-    let scroll = match focus_at {
-        Some(at) if at + 1 > body_h => u16::try_from(at + 1 - body_h).unwrap_or(u16::MAX),
-        _ => 0,
+    let scroll = match focus_end {
+        Some(end) => {
+            let visual_end = wrapped_line_count(&lines[..=end], body.width);
+            u16::try_from(visual_end.saturating_sub(body_h)).unwrap_or(u16::MAX)
+        }
+        None => 0,
     };
     paint_on(frame, body, lines, scroll, palette.raised_bg);
     paint_on(frame, hint_row, vec![hint], 0, palette.raised_bg);
@@ -971,11 +987,11 @@ fn push_field(
             wrapped.iter().map(String::as_str).collect()
         };
         for piece in pieces {
+            if focused {
+                *focus_at = Some(lines.len());
+            }
             let text = if first {
                 first = false;
-                if focused {
-                    focus_at.get_or_insert(lines.len());
-                }
                 format!("{prefix}{piece}")
             } else {
                 format!("{continuation}{piece}")
@@ -1108,6 +1124,107 @@ fn water(palette: &Palette) -> Style {
 
 fn paint(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, scroll: u16, palette: &Palette) {
     paint_on(frame, area, lines, scroll, palette.page_bg);
+}
+
+/// Count the visual rows `Paragraph::wrap(Wrap { trim: false })` takes for `lines` in `width`.
+pub(crate) fn wrapped_line_count(lines: &[Line<'_>], width: u16) -> usize {
+    let max_width = usize::from(width);
+    if max_width == 0 {
+        return 0;
+    }
+    let mut total = 0usize;
+    for line in lines {
+        if line.width() <= max_width {
+            total += 1;
+            continue;
+        }
+        let mut full = String::new();
+        for span in &line.spans {
+            full.push_str(span.content.as_ref());
+        }
+        let mut rows = 1usize;
+        let mut col = 0usize;
+        let mut pending_spaces = 0usize;
+        let mut chars = full.chars().peekable();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_whitespace() {
+                let mut ws = String::new();
+                while let Some(&c) = chars.peek() {
+                    if c.is_whitespace() {
+                        ws.push(c);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let w = Span::raw(ws).width();
+                if col == 0 {
+                    // Leading spaces when trim == false occupy columns on the current row.
+                    let mut rem = w;
+                    while rem > 0 {
+                        let take = rem.min(max_width - col);
+                        col += take;
+                        rem -= take;
+                        if rem > 0 {
+                            rows += 1;
+                            col = 0;
+                        }
+                    }
+                } else {
+                    pending_spaces += w;
+                }
+            } else {
+                let mut word = String::new();
+                while let Some(&c) = chars.peek() {
+                    if !c.is_whitespace() {
+                        word.push(c);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let w = Span::raw(word).width();
+                if col > 0 && col + pending_spaces + w > max_width {
+                    rows += 1;
+                    col = 0;
+                    pending_spaces = 0;
+                } else {
+                    col += pending_spaces;
+                    pending_spaces = 0;
+                }
+                if w <= max_width - col {
+                    col += w;
+                } else {
+                    let mut rem = w;
+                    while rem > 0 {
+                        let space = max_width - col;
+                        if rem <= space {
+                            col += rem;
+                            rem = 0;
+                        } else {
+                            rem -= space;
+                            rows += 1;
+                            col = 0;
+                        }
+                    }
+                }
+            }
+        }
+        total += rows;
+    }
+    total
+}
+
+fn paint_log(
+    frame: &mut Frame,
+    area: Rect,
+    lines: Vec<Line<'static>>,
+    app: &AppState,
+    palette: &Palette,
+) {
+    let visual_lines = wrapped_line_count(&lines, area.width);
+    let offset = crate::state::log_offset(app, visual_lines, area.height);
+    paint(frame, area, lines, offset, palette);
 }
 
 fn paint_on(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, scroll: u16, bg: Color) {

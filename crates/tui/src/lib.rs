@@ -208,6 +208,18 @@ async fn event_loop(
                                         entries,
                                     );
                                 }
+                                if let Some(prev_decided) = app.company_data.decided.take() {
+                                    let local: Vec<_> = prev_decided
+                                        .into_iter()
+                                        .filter(|approval| {
+                                            approval.status
+                                                != zerohead_core::governance::ApprovalStatus::Pending
+                                        })
+                                        .collect();
+                                    if !local.is_empty() {
+                                        data.decided = Some(local);
+                                    }
+                                }
                                 app.company_data = data;
                                 for call in app.after_snapshot() {
                                     spawn_browse_call(

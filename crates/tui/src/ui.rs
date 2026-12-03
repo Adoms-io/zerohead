@@ -3005,4 +3005,301 @@ mod tests {
             assert_water_is_not_text(&app, w, h);
         }
     }
+
+    #[test]
+    fn task_detail_deduplicates_approvals_and_orders_no_runs_note_after_steps() {
+        use zerohead_core::{Actor, Task, TaskId, TaskKind, TaskPriority, TaskStatus};
+
+        let mut app = sample_app();
+        app.company_data.loaded = true;
+        let task_id = TaskId::from("t-1");
+        app.company_data.tasks.push(Task {
+            id: task_id.clone(),
+            number: 1,
+            title: "Fix redirect".into(),
+            description: "Session cookie expired.".into(),
+            status: TaskStatus::Todo,
+            kind: TaskKind::Work,
+            priority: TaskPriority::Medium,
+            project_id: None,
+            assignee_agent_id: Some(AgentId::from("a1")),
+            checkout_run_id: None,
+            parent_task_id: None,
+            blocked_by: vec![],
+            status_version: 1,
+            created_by: Actor::User,
+            created_at: 1_000,
+            updated_at: 1_000,
+        });
+        app.company_data.runs.clear();
+        app.company_data.approvals[0].task_id = Some(task_id);
+        // Unfiltered approvals.list also contains the pending approval!
+        let mut decided_ap = app.company_data.approvals[0].clone();
+        decided_ap.id = zerohead_core::ApprovalId::from("ap2");
+        decided_ap.title = "Earlier migration".into();
+        decided_ap.status = ApprovalStatus::Approved;
+        decided_ap.decided_by = Some("user".into());
+        decided_ap.decided_at = Some(2_000);
+        app.company_data.decided = Some(vec![app.company_data.approvals[0].clone(), decided_ap]);
+
+        app.screen = Screen::Tasks;
+        app.browse.open_id = Some("t-1".into());
+        let text = render_text(&app, 120, 40, ColorMode::TrueColor);
+        let pending_count = text
+            .matches("Asked you to approve: Run database migration.")
+            .count();
+        assert_eq!(pending_count, 1, "pending approval duplicated:\n{text}");
+        assert!(
+            text.contains("You approved it."),
+            "decided approval missing:\n{text}"
+        );
+        let wrote_at = text.find("You wrote:").expect("You wrote missing");
+        let no_run_at = text
+            .find("No run has worked on this task yet.")
+            .expect("no-runs note missing");
+        assert!(
+            no_run_at > wrote_at,
+            "No run note should follow You wrote:\n{text}"
+        );
+    }
+
+    #[test]
+    fn tasks_list_empty_extra_filter_does_not_say_write_one_below() {
+        use zerohead_core::{Actor, Task, TaskId, TaskKind, TaskPriority, TaskStatus};
+
+        let mut app = sample_app();
+        app.company_data.loaded = true;
+        app.company_data.tasks.push(Task {
+            id: TaskId::from("t-1"),
+            number: 1,
+            title: "Assigned task".into(),
+            description: String::new(),
+            status: TaskStatus::Todo,
+            kind: TaskKind::Work,
+            priority: TaskPriority::Medium,
+            project_id: None,
+            assignee_agent_id: Some(AgentId::from("a1")),
+            checkout_run_id: None,
+            parent_task_id: None,
+            blocked_by: vec![],
+            status_version: 1,
+            created_by: Actor::User,
+            created_at: 1_000,
+            updated_at: 1_000,
+        });
+        app.screen = Screen::Tasks;
+        app.browse.extra.agent = crate::tasks_model::UNASSIGNED.into();
+        let text = render_text(&app, 120, 40, ColorMode::TrueColor);
+        assert!(text.contains("Nobody yet"), "{text}");
+        assert!(text.contains("No task matches these filters."), "{text}");
+        assert!(
+            !text.contains("Write one below"),
+            "must never reference a non-existent bottom box:\n{text}"
+        );
+    }
+
+    #[test]
+    fn wrapped_live_run_log_reaches_true_bottom_and_respects_scroll_up_and_g() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use zerohead_core::{RunEvent, RunLogEntry};
+
+        let mut app = sample_app();
+        app.company_data.loaded = true;
+        app.screen = Screen::Runs;
+        app.follow.open_run = Some("r2".into());
+        app.tail_follow = true;
+        // Create 18 long wrapped lines so logical count < viewport (22), yet wrapped visual lines
+        // exceed the viewport at 80x24.
+        let mut entries = Vec::new();
+        for i in 1..=18u64 {
+            entries.push(RunLogEntry {
+                seq: i,
+                at: 1_000 + i as i64 * 1_000,
+                event: RunEvent::Text {
+                    text: format!(
+                        "Step {i:02} with plenty of words so this line wraps across multiple visual rows in eighty columns"
+                    ),
+                },
+            });
+        }
+        app.company_data.run_logs.insert(RunId::from("r2"), entries);
+
+        let bottom = render_text(&app, 80, 24, ColorMode::TrueColor);
+        assert!(
+            bottom.contains("Step 18"),
+            "tail_follow must reach the true wrapped bottom:\n{bottom}"
+        );
+        assert!(
+            app.scroll_rows.get() > 0,
+            "wrapped lines must produce non-zero max scroll"
+        );
+
+        // Scroll up pauses tail_follow; a new live event does not jump back to the bottom.
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert!(!app.tail_follow);
+        app.apply_event(&zerohead_core::EventFrame {
+            company_id: app.active_company_id.clone().unwrap(),
+            seq: 99,
+            event: zerohead_core::Event::RunEvent {
+                run_id: RunId::from("r2"),
+                entry: RunLogEntry {
+                    seq: 19,
+                    at: 20_000,
+                    event: RunEvent::Text {
+                        text: "Step 19 brand new live line".into(),
+                    },
+                },
+            },
+        });
+        let paused = render_text(&app, 80, 24, ColorMode::TrueColor);
+        assert!(
+            !paused.contains("Step 19"),
+            "scrolled-up view should stay put on new live event:\n{paused}"
+        );
+
+        // Pressing G jumps to the end and resumes tail follow.
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        assert!(app.tail_follow);
+        let resumed = render_text(&app, 80, 24, ColorMode::TrueColor);
+        assert!(
+            resumed.contains("Step 19"),
+            "G must jump back to the bottom:\n{resumed}"
+        );
+    }
+
+    #[test]
+    fn details_with_long_description_pins_buttons_and_keeps_focused_tail_visible_on_raised_bg() {
+        use zerohead_core::{Actor, Task, TaskId, TaskKind, TaskPriority, TaskStatus};
+
+        use crate::browse::{DetailsDraft, DetailsFocus, Overlay};
+
+        let mut app = sample_app();
+        app.company_data.loaded = true;
+        let task_id = TaskId::from("t-long");
+        let long_desc = (1..=16)
+            .map(|i| format!("Paragraph line {i:02} describing a detailed reproduction step."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.company_data.tasks.push(Task {
+            id: task_id.clone(),
+            number: 9,
+            title: "Long details".into(),
+            description: long_desc.clone(),
+            status: TaskStatus::Todo,
+            kind: TaskKind::Work,
+            priority: TaskPriority::Medium,
+            project_id: None,
+            assignee_agent_id: None,
+            checkout_run_id: None,
+            parent_task_id: None,
+            blocked_by: vec![],
+            status_version: 1,
+            created_by: Actor::User,
+            created_at: 1_000,
+            updated_at: 1_000,
+        });
+        app.screen = Screen::Tasks;
+        app.browse.open_id = Some("t-long".into());
+        app.browse.overlay = Some(Overlay::Details(DetailsDraft {
+            task_id,
+            title: "Long details".into(),
+            description: long_desc,
+            status: TaskStatus::Todo,
+            priority: TaskPriority::Medium,
+            assignee_id: None,
+            project_id: None,
+            parent_id: None,
+            blocked_by: vec![],
+            blocker_at: 0,
+            focus: DetailsFocus::Description,
+            submitting: false,
+            held: false,
+            error: None,
+        }));
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render(frame, &app, 190_000, ColorMode::TrueColor))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let text = render_text(&app, 80, 24, ColorMode::TrueColor);
+        assert!(text.contains("Save"), "Save clipped:\n{text}");
+        assert!(text.contains("Cancel"), "Cancel clipped:\n{text}");
+        assert!(
+            text.contains("Paragraph line 16"),
+            "focused description tail scrolled out of view:\n{text}"
+        );
+        // Keybar hides Refresh and Quit while Details is open.
+        assert!(!text.contains("r Refresh"), "{text}");
+        assert!(!text.contains("q Quit"), "{text}");
+        // Interior cell of the centered Details popup uses palette.raised_bg.
+        let palette = crate::theme::Palette::for_state(
+            ColorMode::TrueColor,
+            Some(app.agents_state().unwrap().state),
+        );
+        let cell = buffer.cell((40, 12)).unwrap();
+        assert_eq!(
+            cell.bg, palette.raised_bg,
+            "Details interior should use raised_bg"
+        );
+    }
+
+    #[test]
+    fn approvals_list_clamps_stale_selection_index_and_decided_detail_names_actor_once() {
+        let mut app = sample_app();
+        app.company_data.loaded = true;
+        let mut bo = app.company_data.agents[0].clone();
+        bo.id = AgentId::from("a2");
+        bo.name = "Bo".into();
+        app.company_data.agents.push(bo);
+
+        app.screen = Screen::Approvals;
+        app.company_data.decided = Some(vec![]);
+        app.follow.approval_index = 5;
+
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render(frame, &app, 190_000, ColorMode::TrueColor))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let has_reversed_row = (0..24u16).any(|y| {
+            let line: String = (24..80u16)
+                .map(|x| buffer.cell((x, y)).unwrap().symbol())
+                .collect();
+            line.contains("Run database migration")
+                && (24..80u16).any(|x| {
+                    buffer
+                        .cell((x, y))
+                        .unwrap()
+                        .modifier
+                        .contains(ratatui::style::Modifier::REVERSED)
+                })
+        });
+        assert!(
+            has_reversed_row,
+            "stale approval_index must clamp to highlight row 0"
+        );
+
+        // Decided approval detail: actor named from agents list once, keybar is Esc Back.
+        let mut decided = app.company_data.approvals[0].clone();
+        decided.id = zerohead_core::ApprovalId::from("ap-done");
+        decided.status = ApprovalStatus::Approved;
+        decided.decided_by = Some("agent:a2".into());
+        decided.reason = Some("Looks safe.".into());
+        app.company_data.decided = Some(vec![decided]);
+        app.follow.open_approval = Some("ap-done".into());
+
+        let text = render_text(&app, 80, 24, ColorMode::TrueColor);
+        assert_eq!(
+            text.matches("Approved by Bo").count(),
+            1,
+            "decided status should appear once with resolved agent name:\n{text}"
+        );
+        assert!(!text.contains("a Approve"), "{text}");
+        assert!(!text.contains("d Reject"), "{text}");
+        assert!(text.contains("Esc Back"), "{text}");
+    }
 }

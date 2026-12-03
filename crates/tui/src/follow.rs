@@ -910,4 +910,122 @@ mod tests {
             Some(Effect::Handled)
         );
     }
+
+    #[test]
+    fn cancel_failure_latches_enter_until_another_key() {
+        let mut r1 = run("r1", RunStatus::Running, 10);
+        r1.task_id = None;
+        let world = world(vec![r1]);
+        let view = world.view();
+        let mut follow = Follow::default();
+        let mut browse = Browse::default();
+        follow.open_run = Some("r1".into());
+
+        on_runs_key(&mut follow, &mut browse, key(KeyCode::Char('x')), &view);
+        on_runs_key(&mut follow, &mut browse, key(KeyCode::Tab), &view);
+        let first = on_runs_key(&mut follow, &mut browse, key(KeyCode::Enter), &view);
+        assert!(matches!(first, Some(Effect::Calls(ref calls)) if calls.len() == 1));
+
+        cancel_finished(&mut follow, false, "Already finished.".into());
+        // Held Enter after failure is ignored.
+        let held = on_runs_key(&mut follow, &mut browse, key(KeyCode::Enter), &view);
+        assert_eq!(held, Some(Effect::Handled));
+        // Move focus away and back clears latch, fresh Enter sends once.
+        on_runs_key(&mut follow, &mut browse, key(KeyCode::Tab), &view);
+        on_runs_key(&mut follow, &mut browse, key(KeyCode::Tab), &view);
+        let retry = on_runs_key(&mut follow, &mut browse, key(KeyCode::Enter), &view);
+        assert!(matches!(retry, Some(Effect::Calls(ref calls)) if calls.len() == 1));
+    }
+
+    #[test]
+    fn stale_run_and_approval_indices_clamp_on_shrink() {
+        let r1 = run("r1", RunStatus::Succeeded, 10);
+        let mut world = world(vec![r1]);
+        world.approvals.push(Approval {
+            id: ApprovalId::from("ap1"),
+            kind: "action".into(),
+            title: "Deploy".into(),
+            details: String::new(),
+            agent_id: AgentId::from("ada"),
+            run_id: RunId::from("r1"),
+            task_id: None,
+            blocked_task: false,
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decided_at: None,
+            reason: None,
+            external: None,
+            created_at: 1,
+            updated_at: 1,
+        });
+        let view = world.view();
+        let mut follow = Follow {
+            run_index: 5,
+            approval_index: 5,
+            ..Follow::default()
+        };
+        let mut browse = Browse::default();
+        on_runs_key(&mut follow, &mut browse, key(KeyCode::Enter), &view);
+        assert_eq!(follow.run_index, 0);
+        assert_eq!(follow.open_run.as_deref(), Some("r1"));
+
+        let effect = on_approvals_key(&mut follow, key(KeyCode::Enter), &view);
+        assert_eq!(effect, Some(Effect::Handled));
+        assert_eq!(follow.approval_index, 0);
+        assert_eq!(follow.open_approval.as_deref(), Some("ap1"));
+    }
+
+    #[test]
+    fn older_unseen_failed_run_opens_and_backspace_closes_details() {
+        let old_fail = run("r-old", RunStatus::Failed, 1);
+        let mut world = world(vec![]);
+        world.approvals.push(Approval {
+            id: ApprovalId::from("ap1"),
+            kind: "action".into(),
+            title: "Deploy".into(),
+            details: String::new(),
+            agent_id: AgentId::from("ada"),
+            run_id: RunId::from("r-old"),
+            task_id: None,
+            blocked_task: false,
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decided_at: None,
+            reason: None,
+            external: None,
+            created_at: 1,
+            updated_at: 1,
+        });
+        let unseen = vec![old_fail];
+        let view = RunView {
+            company_id: &world.company,
+            api_level: 2,
+            connected: true,
+            runs: &world.runs,
+            unseen_failed: &unseen,
+            tasks: &world.tasks,
+            agents: &world.agents,
+            approvals: &world.approvals,
+            decided: None,
+            decided_failed: false,
+            run_logs: &world.logs,
+        };
+        let mut follow = Follow {
+            open_run: Some("r-old".into()),
+            open_approval: Some("ap1".into()),
+            ..Follow::default()
+        };
+        let mut browse = Browse::default();
+
+        // Older unseen failed run resolves (does not auto-close) and handles `g` + `Backspace`.
+        on_runs_key(&mut follow, &mut browse, key(KeyCode::Char('g')), &view);
+        assert_eq!(follow.open_run.as_deref(), Some("r-old"));
+        assert!(follow.raw);
+        on_runs_key(&mut follow, &mut browse, key(KeyCode::Backspace), &view);
+        assert!(follow.open_run.is_none());
+
+        // Backspace closes approval detail too.
+        on_approvals_key(&mut follow, key(KeyCode::Backspace), &view);
+        assert!(follow.open_approval.is_none());
+    }
 }

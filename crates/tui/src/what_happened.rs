@@ -355,26 +355,40 @@ fn classify(raw_name: &str, context: &SayContext<'_>) -> Option<Tool> {
 /// are unwrapped too, including a Windows path, because that is how those agents run a command.
 fn unwrap_shell(command: &str) -> &str {
     let trimmed = command.trim();
-    let Some(split) = trimmed.find(char::is_whitespace) else {
+    let Some((token, rest)) = split_first_program(trimmed) else {
         return trimmed;
     };
-    let token = &trimmed[..split];
-    let rest = trimmed[split..].trim_start();
-    let mut stem = token.rsplit(['/', '\\']).next().unwrap_or(token);
-    if let Some(bare) = stem
-        .strip_suffix(".exe")
-        .or_else(|| stem.strip_suffix(".EXE"))
-    {
-        stem = bare;
-    }
-    let stem = stem.to_ascii_lowercase();
-    if matches!(stem.as_str(), "bash" | "zsh" | "dash" | "ksh" | "sh") {
+    let stem = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    let lower = stem.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if matches!(stem, "bash" | "zsh" | "dash" | "ksh" | "sh") {
         return unwrap_sh_body(trimmed, rest);
     }
-    if matches!(stem.as_str(), "pwsh" | "powershell") {
+    if matches!(stem, "pwsh" | "powershell") {
         return unwrap_pwsh_body(trimmed, rest);
     }
     trimmed
+}
+
+fn split_first_program(trimmed: &str) -> Option<(&str, &str)> {
+    if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        let token = &after_quote[..end];
+        let rest = after_quote[end + 1..].trim_start();
+        return (!rest.is_empty()).then_some((token, rest));
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(pos) = lower.find(".exe") {
+            let end = pos + 4;
+            if trimmed[end..].starts_with(char::is_whitespace) {
+                return Some((&trimmed[..end], trimmed[end..].trim_start()));
+            }
+        }
+    }
+    let split = trimmed.find(char::is_whitespace)?;
+    Some((&trimmed[..split], trimmed[split..].trim_start()))
 }
 
 fn unwrap_sh_body<'a>(trimmed: &'a str, rest: &'a str) -> &'a str {
@@ -391,16 +405,26 @@ fn unwrap_sh_body<'a>(trimmed: &'a str, rest: &'a str) -> &'a str {
     unwrap_quoted(trimmed, rest[flag_end..].trim_start())
 }
 
-fn unwrap_pwsh_body<'a>(trimmed: &'a str, rest: &'a str) -> &'a str {
-    let lower = rest.to_ascii_lowercase();
-    let after = if lower.starts_with("-command") {
-        rest["-command".len()..].trim_start()
-    } else if lower.starts_with("-c") {
-        rest["-c".len()..].trim_start()
-    } else {
+fn unwrap_pwsh_body<'a>(trimmed: &'a str, mut rest: &'a str) -> &'a str {
+    loop {
+        let Some(flag_end) = rest.find(char::is_whitespace) else {
+            return trimmed;
+        };
+        let flag = &rest[..flag_end];
+        let after = rest[flag_end..].trim_start();
+        if flag.eq_ignore_ascii_case("-command") || flag.eq_ignore_ascii_case("-c") {
+            return unwrap_quoted(trimmed, after);
+        }
+        let lower = flag.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "-noprofile" | "-noninteractive" | "-nologo" | "-sta" | "-mta"
+        ) {
+            rest = after;
+            continue;
+        }
         return trimmed;
-    };
-    unwrap_quoted(trimmed, after)
+    }
 }
 
 fn unwrap_quoted<'a>(trimmed: &'a str, rest: &'a str) -> &'a str {
@@ -669,24 +693,13 @@ fn is_secret_option(flag: &str) -> bool {
             | "apikey"
             | "auth"
             | "access-token"
+            | "accesstoken"
             | "p"
     )
 }
 
-fn strip_wrapping_quotes(word: &str) -> &str {
-    let mut chars = word.chars();
-    let Some(first) = chars.next() else {
-        return word;
-    };
-    let Some(last) = word.chars().next_back() else {
-        return word;
-    };
-    if word.chars().count() >= 2 && (first == '\'' || first == '"') && first == last {
-        let start = first.len_utf8();
-        &word[start..word.len() - start]
-    } else {
-        word
-    }
+fn strip_quotes(word: &str) -> &str {
+    word.trim_matches(['\'', '"'])
 }
 
 fn assignment_name(word: &str) -> Option<&str> {
@@ -715,7 +728,7 @@ fn option_with_value(word: &str) -> Option<(&str, &str)> {
     if !chars.next().is_some_and(|ch| ch.is_ascii_alphabetic()) {
         return None;
     }
-    if chars.all(|ch| ch.is_ascii_alphabetic() || ch == '-') {
+    if chars.all(|ch| ch.is_ascii_alphabetic() || ch == '-' || ch == '_') {
         Some((flag, &word[eq + 1..]))
     } else {
         None
@@ -732,17 +745,17 @@ fn hide_secrets(words: &[&str]) -> Vec<String> {
     let mut index = 0;
     while index < words.len() {
         let word = words[index];
-        let bare = strip_wrapping_quotes(word);
+        let bare = strip_quotes(word);
         if let Some(name) = assignment_name(bare) {
             out.push(format!("{name}=…"));
         } else if let Some((flag, _)) = option_with_value(bare)
             && is_secret_option(flag)
         {
             out.push(format!("{flag}=…"));
-        } else if is_bearer(word) || is_secret_option(word) {
+        } else if is_bearer(bare) || is_secret_option(bare) {
             out.push(word.to_owned());
             if let Some(next) = words.get(index + 1)
-                && (is_bearer(word) || !next.starts_with('-'))
+                && (is_bearer(bare) || !strip_quotes(next).starts_with('-'))
             {
                 out.push("…".into());
                 index += 1;
@@ -1187,7 +1200,7 @@ fn to_items(
     leave_out: &HashSet<Kind>,
 ) -> Vec<Item> {
     let mut items = Vec::new();
-    let mut pending: Vec<Action> = Vec::new();
+    let mut pending: Vec<(usize, String)> = Vec::new();
     let merge = merge_joiner(context.adapter);
     for entry in entries {
         match &entry.event {
@@ -1218,16 +1231,16 @@ fn to_items(
                 if leave_out.contains(&tool.kind) {
                     continue;
                 }
-                let action = Action {
+                let item_index = items.len();
+                pending.push((item_index, name.clone()));
+                items.push(Item::Action(Action {
                     tool,
                     raw: name.clone(),
                     summary: summary.clone(),
                     seq: entry.seq,
                     at: entry.at,
                     ok: None,
-                };
-                pending.push(action.clone());
-                items.push(Item::Action(action));
+                }));
             }
             RunEvent::ToolResult { name, ok, .. } => {
                 if let Some(Item::Text { open, .. }) = items.last_mut() {
@@ -1235,13 +1248,10 @@ fn to_items(
                 }
                 if let Some(index) = pending
                     .iter()
-                    .position(|action| action.raw == *name || name.is_empty())
+                    .position(|(_, raw)| raw == name || name.is_empty())
                 {
-                    let seq = pending[index].seq;
-                    pending.remove(index);
-                    if let Some(Item::Action(action)) = items.iter_mut().find(|item| {
-                        matches!(item, Item::Action(action) if action.seq == seq && action.ok.is_none())
-                    }) {
+                    let (item_index, _) = pending.remove(index);
+                    if let Some(Item::Action(action)) = items.get_mut(item_index) {
                         action.ok = Some(*ok);
                     }
                     continue;
@@ -1616,17 +1626,20 @@ fn end_step(input: &RunInput<'_>, run: &RunSteps, said: bool) -> Option<(Step, O
 }
 
 fn timeout_seconds(error: &str) -> Option<u64> {
-    let start = error.find("timed out after ")?;
-    let rest = &error[start + "timed out after ".len()..];
-    let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
+    const PREFIX: &str = "timed out after ";
+    for (start, _) in error.match_indices(PREFIX) {
+        let rest = &error[start + PREFIX.len()..];
+        let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        if rest[digits.len()..].starts_with(" s")
+            && let Ok(seconds) = digits.parse()
+        {
+            return Some(seconds);
+        }
     }
-    let after = rest[digits.len()..].trim_start();
-    if !after.starts_with('s') {
-        return None;
-    }
-    digits.parse().ok()
+    None
 }
 
 fn is_exit_code(code: &str) -> bool {
@@ -2460,12 +2473,275 @@ mod tests {
             vec!["not json at all {".to_owned()]
         );
         assert_eq!(
+            said_fixture("cursor-error.json", None),
+            vec!["Starting".to_owned()]
+        );
+        assert_eq!(
             said_fixture("pi-tool.json", Some(AdapterKind::Pi)),
             vec!["Ran ls -la.".to_owned()]
         );
         assert_eq!(
             said_fixture("pi-pieces.json", Some(AdapterKind::Pi)),
             vec!["Hello".to_owned()]
+        );
+    }
+
+    #[test]
+    fn raw_log_and_quoted_commands_never_leak_secrets_and_pwsh_checks_flag_boundary() {
+        let value = made_up();
+
+        // Raw log redaction must hide secrets even inside shell-wrapped single quotes
+        // where the opening quote is attached to the assignment token.
+        let raw_zsh = format!("/usr/bin/zsh -lc 'API_TOKEN={value} ./deploy.sh'");
+        let redacted_raw = redact_line(&raw_zsh);
+        assert!(
+            !redacted_raw.contains(&value),
+            "raw log leaked secret: {redacted_raw:?}"
+        );
+        assert!(redacted_raw.contains("API_TOKEN=…"), "{redacted_raw:?}");
+
+        // Shell not in first word: not unwrapped, yet secret inside quotes must still be hidden.
+        let echo_multi = format!("echo /bin/sh -c 'API_TOKEN={value} ./deploy.sh'");
+        let line = &said(vec![call("Bash", &echo_multi)])[0];
+        assert!(
+            !line.contains(&value),
+            "quoted command leaked secret: {line:?}"
+        );
+        assert!(line.starts_with("Ran echo "), "{line:?}");
+
+        // Quoted Bearer and secret flags with underscores.
+        let quoted_bearer = format!("echo 'Bearer {value}'");
+        assert!(!said(vec![call("Bash", &quoted_bearer)])[0].contains(&value));
+        let underscore_flags = format!("tool --api_key={value} --access_token={value}");
+        let line = &said(vec![call("Bash", &underscore_flags)])[0];
+        assert!(!line.contains(&value), "{line:?}");
+        assert!(line.contains("--api_key=…"), "{line:?}");
+
+        // Mixed-case Pwsh.Exe with leading -NoProfile before -Command.
+        let pwsh_noprofile = format!(
+            "C:\\Program Files\\PowerShell\\7\\Pwsh.Exe -NoProfile -Command 'API_TOKEN={value} ./deploy.sh'"
+        );
+        let line = &said(vec![call("Bash", &pwsh_noprofile)])[0];
+        assert!(!line.contains(&value), "{line:?}");
+        assert!(line.contains("API_TOKEN=…"), "{line:?}");
+
+        // `-configuration` must not be mistaken for `-c`.
+        let pwsh_other_flag = "pwsh -configuration 'echo hi'";
+        let line = &said(vec![call("Bash", pwsh_other_flag)])[0];
+        assert!(
+            line.starts_with("Ran pwsh -configuration"),
+            "pwsh -configuration should not unwrap, got {line:?}"
+        );
+    }
+
+    #[test]
+    fn empty_tool_result_records_failure_and_changed_files() {
+        let failed = described(
+            vec![
+                call("Read", "missing.rs"),
+                RunEvent::ToolResult {
+                    name: String::new(),
+                    ok: false,
+                    summary: "ENOENT".into(),
+                },
+            ],
+            false,
+        );
+        assert_eq!(
+            step_lines(&failed),
+            vec!["Read missing.rs. It did not work.".to_owned()]
+        );
+        assert_eq!(failed.steps[0].tone, StepTone::Failed);
+
+        let edited = described(
+            vec![
+                call("Edit", "src/a.rs"),
+                RunEvent::ToolResult {
+                    name: String::new(),
+                    ok: true,
+                    summary: String::new(),
+                },
+                call("Edit", "src/b.rs"),
+                RunEvent::ToolResult {
+                    name: String::new(),
+                    ok: true,
+                    summary: String::new(),
+                },
+            ],
+            false,
+        );
+        assert_eq!(
+            step_lines(&edited),
+            vec!["Changed 2 files: src/a.rs, src/b.rs.".to_owned()]
+        );
+        assert_eq!(edited.changed, vec!["src/a.rs", "src/b.rs"]);
+    }
+
+    #[test]
+    fn timeout_finds_matching_clause_after_earlier_phrase() {
+        let task = sample_task();
+        let run = sample_run(
+            RunStatus::TimedOut,
+            None,
+            Some("timed out after a while; timed out after 600 s".into()),
+        );
+        let history = what_happened(&WhatHappenedInput {
+            task: &task,
+            comments: &[],
+            runs: vec![RunInput {
+                run: &run,
+                agent_name: "Ada".into(),
+                adapter: None,
+                entries: None,
+            }],
+            approvals: &[],
+            name_of: &|_| "Ada".into(),
+            context: SayContext::default(),
+            now: BASE,
+        });
+        let lines: Vec<_> = history.steps.iter().map(step_text).collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("Timed out after 10 minutes.")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn web_parity_covers_adapters_commands_folding_and_history() {
+        // Pi merges pieces across usage events; Claude Code keeps them separate.
+        let pieces = log_of(vec![
+            RunEvent::Text {
+                text: "Found ".into(),
+            },
+            RunEvent::Usage {
+                input_tokens: 1,
+                output_tokens: 1,
+                cost_e7: None,
+            },
+            RunEvent::Text {
+                text: "the cause".into(),
+            },
+            RunEvent::Text {
+                text: " of it.".into(),
+            },
+        ]);
+        let pi_steps: Vec<_> = describe_run(
+            Some(&pieces),
+            &SayContext {
+                adapter: Some(AdapterKind::Pi),
+                ..SayContext::default()
+            },
+            &DescribeOptions::default(),
+        )
+        .steps
+        .iter()
+        .map(step_text)
+        .collect();
+        assert_eq!(pi_steps, vec!["Found the cause of it."]);
+        let claude_steps: Vec<_> = describe_run(
+            Some(&pieces),
+            &SayContext {
+                adapter: Some(AdapterKind::ClaudeCode),
+                ..SayContext::default()
+            },
+            &DescribeOptions::default(),
+        )
+        .steps
+        .iter()
+        .map(step_text)
+        .collect();
+        assert_eq!(claude_steps, vec!["Found", "the cause", "of it."]);
+
+        // Process adapter joins lines into one message and keeps full text.
+        let proc_log = log_of(vec![
+            RunEvent::Text {
+                text: "Checking the server".into(),
+            },
+            RunEvent::Text {
+                text: String::new(),
+            },
+            RunEvent::Text {
+                text: "All fine".into(),
+            },
+        ]);
+        let proc_steps = describe_run(
+            Some(&proc_log),
+            &SayContext {
+                adapter: Some(AdapterKind::Process),
+                ..SayContext::default()
+            },
+            &DescribeOptions::default(),
+        )
+        .steps;
+        assert_eq!(proc_steps.len(), 1);
+        assert_eq!(step_text(&proc_steps[0]), "Checking the server");
+        assert_eq!(
+            proc_steps[0].full.as_deref(),
+            Some("Checking the server\n\nAll fine")
+        );
+
+        // Windows and Unix short_path parity.
+        assert_eq!(
+            short_path("C:\\work\\site\\src\\a.rs", Some("C:\\work\\site")),
+            "src/a.rs"
+        );
+        assert_eq!(
+            short_path("/home/ada/code/site/src/a.rs", None),
+            "site/src/a.rs"
+        );
+
+        // Codex file_change splits paths; orphan ToolResult says "Changed a file."
+        let fc = describe_run(
+            Some(&log_of(vec![
+                call("file_change", "src/a.rs, src/b.rs"),
+                result("file_change"),
+            ])),
+            &SayContext {
+                adapter: Some(AdapterKind::Codex),
+                ..SayContext::default()
+            },
+            &DescribeOptions::default(),
+        );
+        assert_eq!(fc.changed, vec!["src/a.rs", "src/b.rs"]);
+        assert_eq!(
+            step_lines(&described(vec![result("file_change")], false)),
+            vec!["Changed a file."]
+        );
+
+        // Task creation folds and counts the rest.
+        let five_tasks: Vec<_> = ["a", "b", "c", "d", "e"]
+            .into_iter()
+            .flat_map(|t| {
+                [
+                    call("mcp__zerohead__task_create", t),
+                    result("mcp__zerohead__task_create"),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            step_lines(&described(five_tasks, false)),
+            vec!["Created 5 tasks: a, b, c and 2 more."]
+        );
+
+        // latest_step_sentence matches web latestStep.
+        assert_eq!(
+            latest_step_sentence(
+                &log_of(vec![call(
+                    "mcp__zerohead__memory_read",
+                    "knowledge/refund-policy.md"
+                )]),
+                &SayContext::default()
+            ),
+            "Reading the memory page Refund policy."
+        );
+        assert_eq!(
+            latest_step_sentence(
+                &log_of(vec![call("TodoWrite", "{}")]),
+                &SayContext::default()
+            ),
+            "Working"
         );
     }
 
