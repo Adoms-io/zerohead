@@ -2,7 +2,6 @@
 //! calls zerohead's `/mcp` on loopback with the run's token. The environment this reads is the
 //! server's own, so the checks run in a child copy of this test binary that has proxy settings.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -97,7 +96,9 @@ async fn run_and_report(kind: AdapterKind, owner_env: Value) -> Value {
         task_id: None,
         adapter: kind,
         config: json!({"command": zerohead_fake_agent::binary_path(), "env": env}),
-        cwd: PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        // A temporary folder: from inside a checkout under the real home folder, the project-file
+        // check would find the owner's own `~/.cursor/mcp.json` above it.
+        cwd: home.path().to_path_buf(),
         prompt: "Say hello".into(),
         system_append: None,
         mcp: Some(McpEndpoint {

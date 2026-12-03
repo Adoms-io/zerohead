@@ -237,6 +237,14 @@ pub struct Agent {
     #[ts(optional = nullable)]
     pub holds: Vec<AgentHold>,
     pub instructions: String,
+    /// Who last wrote `instructions` (`user` or `agent:<id>`). Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub instructions_author: Option<Actor>,
+    /// When `instructions` was last written (Unix ms). Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub instructions_updated_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }

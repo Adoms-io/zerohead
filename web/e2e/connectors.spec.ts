@@ -105,6 +105,7 @@ async function createProjectAndAgent(page: Page, vp: Viewport, server: RunningSe
 
   await openSection(page, vp.isPhone, "Agents");
   await page.getByRole("button", { name: "New agent" }).click();
+  await page.getByRole("button", { name: "More settings" }).click();
   await page.getByLabel("Name").fill("Ada");
   await page.getByLabel("Title").fill("Staff Engineer");
   await page.getByLabel("Adapter").selectOption("claude_code");

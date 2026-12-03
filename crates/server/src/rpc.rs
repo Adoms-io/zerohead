@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use zerohead_core::rpc::*;
 use zerohead_core::{
     Actor, AdapterKind, Agent, AgentId, AgentTrust, CompanyId, DeviceId, Event,
-    MemoryProposalResolution, RpcError, TaskKind, TaskPriority, TaskStatus,
+    MemoryProposalResolution, RpcError, TaskKind, TaskPriority, TaskStatus, now_ms,
 };
 use zerohead_engine::memory::{
     author_for_user, to_core_change, to_core_page, to_core_page_info, to_core_proposal,
@@ -356,6 +356,38 @@ fn projects_update(state: &AppState, p: ProjectsUpdateParams) -> Outcome<Project
 
 // Agents
 
+/// Maximum character length of an agent's title, enforced on both RPC and `set_my_instructions`.
+pub(crate) const MAX_AGENT_TITLE_CHARS: usize = 200;
+
+const INTRO_TASK_TITLE: &str = "Get to know the company and write your instructions";
+
+fn check_agent_title(text: &str) -> Outcome<String> {
+    let title = required(text, "title")?;
+    if title.chars().count() > MAX_AGENT_TITLE_CHARS {
+        return Err(RpcError::invalid(format!(
+            "title must be at most {MAX_AGENT_TITLE_CHARS} characters"
+        ))
+        .into());
+    }
+    Ok(title)
+}
+
+fn intro_task_description(title: &str) -> String {
+    format!(
+        "You have just joined this company as \"{title}\".\n\
+         \n\
+         1. Read company memory using memory_list, memory_search and memory_read to learn what the \
+         company is working on, its decisions, and its conventions.\n\
+         2. Work out how you should work here in your role.\n\
+         3. If anything is unclear, you may ask the owner a question with task_comment.\n\
+         4. Call set_my_instructions with clear, concise instructions for your future runs (and an \
+         updated title if helpful).\n\
+         5. Mark this task done with task_set_status.\n\
+         \n\
+         If company memory is empty, write sensible starting instructions for your role."
+    )
+}
+
 fn check_heartbeat(interval_s: Option<i64>) -> Outcome<()> {
     match interval_s {
         Some(seconds) if seconds <= 0 => {
@@ -446,17 +478,37 @@ fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult
     if let Some(boss) = &p.reports_to {
         check_boss(&db, None, boss)?;
     }
-    let agent = db.create_agent(NewAgent {
-        name: required(&p.name, "name")?,
-        title: required(&p.title, "title")?,
+    let name = required(&p.name, "name")?;
+    let title = check_agent_title(&p.title)?;
+    let new = NewAgent {
+        name,
+        title: title.clone(),
         reports_to: p.reports_to,
         adapter: p.adapter,
         adapter_config,
         trust: p.trust.unwrap_or(AgentTrust::Trusted),
         heartbeat_interval_s: p.heartbeat_interval_s,
         instructions: p.instructions.unwrap_or_default(),
-    })?;
-    announce_agent(state, &p.company_id, &db, &agent, true)?;
+    };
+    let agent = if p.introduce == Some(true) {
+        let description = intro_task_description(&title);
+        let (agent, task) =
+            db.create_agent_with_introduction(new, INTRO_TASK_TITLE, &description)?;
+        state.engine.publish(
+            &p.company_id,
+            Event::AgentCreated {
+                agent: agent.clone(),
+            },
+        );
+        state
+            .engine
+            .publish(&p.company_id, Event::TaskCreated { task });
+        agent
+    } else {
+        let agent = db.create_agent(new)?;
+        announce_agent(state, &p.company_id, &db, &agent, true)?;
+        agent
+    };
     Ok(AgentResult {
         agent: agent_config::mask_agent(agent),
     })
@@ -469,7 +521,7 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
         agent.name = required(name, "name")?;
     }
     if let Some(title) = &p.title {
-        agent.title = required(title, "title")?;
+        agent.title = check_agent_title(title)?;
     }
     if let Some(reports_to) = p.reports_to {
         if let Some(boss) = &reports_to {
@@ -500,8 +552,12 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
         check_heartbeat(heartbeat_interval_s)?;
         agent.heartbeat_interval_s = heartbeat_interval_s;
     }
-    if let Some(instructions) = p.instructions {
+    if let Some(instructions) = p.instructions
+        && instructions != agent.instructions
+    {
         agent.instructions = instructions;
+        agent.instructions_author = Some(Actor::User);
+        agent.instructions_updated_at = Some(now_ms());
     }
     let agent = db.save_agent(&agent)?;
     announce_agent(state, &p.company_id, &db, &agent, false)?;

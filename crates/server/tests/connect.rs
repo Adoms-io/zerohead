@@ -1550,7 +1550,7 @@ async fn the_status_lists_the_current_links_devices_and_every_refused_one() {
     assert_eq!(listed, expected, "{status}");
     // The answer also says which server this is.
     let answer = client.ok("connect.status", json!({})).await;
-    assert_eq!(answer["server"]["api_level"], 5);
+    assert_eq!(answer["server"]["api_level"], 6);
     assert_eq!(answer["server"]["min_app_level"], 1);
     assert_eq!(answer["server"]["version"], env!("CARGO_PKG_VERSION"));
     server.stop().await;
@@ -1564,7 +1564,7 @@ async fn auth_login_reports_the_server_version_and_levels() {
     let login = client.ok("auth.login", json!({"token": token})).await;
     assert_eq!(
         login["server"],
-        json!({"version": env!("CARGO_PKG_VERSION"), "api_level": 5, "min_app_level": 1})
+        json!({"version": env!("CARGO_PKG_VERSION"), "api_level": 6, "min_app_level": 1})
     );
     // `connect.changed` does not carry it.
     server.server.flood_connect_status_for_tests(1);

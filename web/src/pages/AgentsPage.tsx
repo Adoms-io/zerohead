@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { Link } from "react-router";
+import { useEffect, useMemo, useState } from "react";
+import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { Bot, Clock, Play, Plus } from "lucide-react";
 import {
   useAgents,
@@ -9,8 +9,10 @@ import {
   useRunAgentNow,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
+import { hasAgentOnboarding } from "../api/serverInfo";
 import type { Agent, AgentId } from "../api/types";
 import { AgentForm } from "../components/AgentForm";
+import { NewAgentDialog } from "../components/NewAgentDialog";
 import { useUnsavedGuard } from "../components/UnsavedGuard";
 import { AgentStatusBadge } from "../components/Badges";
 import { HoldNotice } from "../components/governance/HoldNotice";
@@ -57,6 +59,9 @@ function buildOrgTree(agents: Agent[]): OrgNode[] {
 
 export function AgentsPage() {
   const { activeCompanyId, connection, reconnectNow } = useApi();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const agentsQuery = useAgents(activeCompanyId);
   const pendingApprovalsQuery = useApprovals(activeCompanyId, "pending");
   const createAgent = useCreateAgent();
@@ -64,9 +69,20 @@ export function AgentsPage() {
   const runAgentNow = useRunAgentNow();
   const tools = useHarnesses();
 
-  const [createOpen, setCreateOpen] = useState(false);
+  const useOnboardDialog = hasAgentOnboarding(connection.server);
+  const [createMode, setCreateMode] = useState<"closed" | "dialog" | "sheet">("closed");
   const [notice, setNotice] = useState<string | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
+
+  const openNewAgent = () => setCreateMode(useOnboardDialog ? "dialog" : "sheet");
+
+  useEffect(() => {
+    const state = location.state as { openNewAgent?: boolean } | null;
+    if (state?.openNewAgent || searchParams.get("new") === "1") {
+      setCreateMode(useOnboardDialog ? "dialog" : "sheet");
+      void navigate("/agents", { replace: true, state: null });
+    }
+  }, [location.state, searchParams, navigate, useOnboardDialog]);
 
   const agents = agentsQuery.data ?? [];
   const tree = useMemo(() => buildOrgTree(agents), [agents]);
@@ -188,7 +204,7 @@ export function AgentsPage() {
           <Button
             variant="primary"
             size="sm"
-            onClick={() => setCreateOpen(true)}
+            onClick={openNewAgent}
           >
             <Plus className="h-4 w-4" aria-hidden="true" />
             New agent
@@ -219,7 +235,7 @@ export function AgentsPage() {
           title="No agents yet"
           description="Hire your first AI agent to pick up tasks and run heartbeat sessions."
           action={
-            <Button variant="primary" onClick={() => setCreateOpen(true)}>
+            <Button variant="primary" onClick={openNewAgent}>
               <Plus className="h-4 w-4" aria-hidden="true" />
               Create agent
             </Button>
@@ -232,25 +248,37 @@ export function AgentsPage() {
       )}
 
       {activeCompanyId ? (
-        <Sheet
-          open={createOpen}
-          onOpenChange={(open) =>
-            open ? setCreateOpen(true) : confirmLeave(() => setCreateOpen(false))
-          }
-          title="New agent"
-          description="Configure the agent's role, adapter and reporting line."
-        >
-          <AgentForm
+        <>
+          <NewAgentDialog
+            open={createMode === "dialog"}
+            onOpenChange={(open) => setCreateMode(open ? "dialog" : "closed")}
             companyId={activeCompanyId}
             agents={agents}
+            harnesses={tools.data}
             submitting={createAgent.isPending}
-            onCreate={async (params) => {
-              await createAgent.mutateAsync(params);
-              setCreateOpen(false);
-            }}
-            onCancel={() => setCreateOpen(false)}
+            onCreate={(params) => createAgent.mutateAsync(params)}
+            onMoreSettings={() => setCreateMode("sheet")}
           />
-        </Sheet>
+          <Sheet
+            open={createMode === "sheet"}
+            onOpenChange={(open) =>
+              open ? setCreateMode("sheet") : confirmLeave(() => setCreateMode("closed"))
+            }
+            title="New agent"
+            description="Configure the agent's role, adapter and reporting line."
+          >
+            <AgentForm
+              companyId={activeCompanyId}
+              agents={agents}
+              submitting={createAgent.isPending}
+              onCreate={async (params) => {
+                await createAgent.mutateAsync(params);
+                setCreateMode("closed");
+              }}
+              onCancel={() => setCreateMode("closed")}
+            />
+          </Sheet>
+        </>
       ) : null}
     </div>
   );

@@ -68,7 +68,7 @@ const COLOUR_TOKENS = {
   "light-field-line": ["light", "--field-line"],
 };
 
-// Corners and spacing: DESIGN.md section and key -> token (both themes share them).
+// Corners, spacing and motion: DESIGN.md section and key -> token (both themes share them).
 const OTHER_TOKENS = {
   rounded: {
     control: "--rounded-control",
@@ -85,6 +85,10 @@ const OTHER_TOKENS = {
     xl: "--space-xl",
     sidebar: "--sidebar-width",
     column: "--column-width",
+  },
+  motion: {
+    fast: "--motion-fast",
+    base: "--motion-base",
   },
 };
 
@@ -194,13 +198,17 @@ test("every colour of DESIGN.md has a token, with the same value", () => {
   }
 });
 
-test("every corner and spacing value of DESIGN.md has a token, with the same value", () => {
+test("every corner, spacing and motion value of DESIGN.md has a token, with the same value", () => {
   for (const [section, tokens] of Object.entries(OTHER_TOKENS)) {
     const values = frontmatterSection(DESIGN_MD, section);
+    assert.ok(Object.keys(values).length > 0, `DESIGN.md has no ${section} section`);
     for (const [key, value] of Object.entries(values)) {
       const token = tokens[key];
       assert.ok(token, `DESIGN.md ${section}.${key} has no token in OTHER_TOKENS`);
       assert.equal(theme.dark[token], value, `${token} differs from DESIGN.md ${section}.${key}`);
+    }
+    for (const key of Object.keys(tokens)) {
+      assert.ok(key in values, `OTHER_TOKENS names ${section}.${key}, which DESIGN.md does not have`);
     }
   }
 });
@@ -217,7 +225,9 @@ test("the light theme is the same whether the system or the owner picks it", () 
 
 test("both themes set the same tokens", () => {
   const colourNames = (block) =>
-    Object.keys(block).filter((name) => !name.startsWith("--font") && !/^--(rounded|space|sidebar|column)/.test(name));
+    Object.keys(block).filter(
+      (name) => !name.startsWith("--font") && !/^--(rounded|space|sidebar|column|motion)/.test(name),
+    );
   const dark = new Set(colourNames(theme.dark));
   for (const name of colourNames(theme.light)) assert.ok(dark.has(name), `${name} is set in light only`);
   for (const name of [

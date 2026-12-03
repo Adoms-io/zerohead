@@ -6,6 +6,7 @@
 @import "./shell.css";
 @import "./tasks.css";
 @import "./tools.css";
+@import "./dialog.css";
 
 * {
   box-sizing: border-box;

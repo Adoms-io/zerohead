@@ -15,14 +15,16 @@ use crate::ids::DeviceId;
 /// not connected starts no run.
 /// 5: pairing a device by code from the app (`connect.account`, `connect.pair_start`,
 /// `connect.pair_cancel`, `connect.remove_device`, `pairing` in `connect.status`).
-pub const API_LEVEL: u32 = 5;
+/// 6: agent onboarding (`introduce` on `agents.create`, `instructions_author` and
+/// `instructions_updated_at` on `Agent`, and the `set_my_instructions` tool).
+pub const API_LEVEL: u32 = 6;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
 pub const MIN_APP_LEVEL: u32 = 1;
 
 /// What a client learns about the server it talks to, in `auth.login` and `connect.status`:
-/// `{"version": "0.1.0", "api_level": 5, "min_app_level": 1}`.
+/// `{"version": "0.1.0", "api_level": 6, "min_app_level": 1}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ServerInfo {

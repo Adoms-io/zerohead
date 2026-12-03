@@ -133,6 +133,23 @@ export function AgentDetailPage() {
   const assignedTasks = tasksQuery.data ?? [];
   const runs = runsQuery.data ?? [];
 
+  const writtenByAgent = (() => {
+    const author = agent.instructions_author;
+    if (!agent.instructions || !author?.startsWith("agent:")) return null;
+    const authorId = author.slice("agent:".length);
+    const authorName =
+      authorId === agent.id
+        ? agent.name
+        : (agents.find((a) => a.id === authorId)?.name ?? agent.name);
+    const at = agent.instructions_updated_at ?? agent.updated_at;
+    const date = new Date(at).toLocaleDateString("en-GB", {
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    });
+    return { name: authorName, date };
+  })();
+
   async function toggleStatus() {
     if (!activeCompanyId || !agent) return;
     setActionError(null);
@@ -288,10 +305,26 @@ export function AgentDetailPage() {
         </div>
 
         {agent.instructions ? (
-          <div className="border-t border-[var(--border)] pt-3">
-            <h2 className="text-xs font-medium text-[var(--text-muted)]">
-              Instructions
-            </h2>
+          <div className="border-t border-[var(--border)] pt-3" data-testid="agent-instructions">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-xs font-medium text-[var(--text-muted)]">
+                Instructions
+              </h2>
+              {writtenByAgent ? (
+                <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
+                  <span>
+                    Written by {writtenByAgent.name} on {writtenByAgent.date}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setEditOpen(true)}
+                    className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg px-2 text-xs font-medium text-[var(--text)] underline underline-offset-2 hover:bg-[var(--surface-hover)] sm:min-h-8 sm:min-w-0 cursor-pointer"
+                  >
+                    Edit
+                  </button>
+                </div>
+              ) : null}
+            </div>
             <p className="mt-1 whitespace-pre-wrap break-words text-sm text-[var(--text-secondary)]">
               {agent.instructions}
             </p>

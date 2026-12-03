@@ -142,6 +142,7 @@ fn main() -> ExitCode {
     match scenario.as_str() {
         "text_only" => text_only(format, &prompt),
         "complete_task" => complete_task(format, &args, &prompt),
+        "introduce" => introduce(format, &args, &prompt),
         "write_memory" => write_memory(format, &args, &prompt),
         "spend" => spend(format),
         "ask_approval" => ask_approval(format, &args, &prompt),
@@ -310,6 +311,113 @@ fn try_complete_task(format: Format, args: &[String], prompt: &str) -> Result<()
         format,
         "task_comment",
         json!({"task_id": task_id, "body": "Done by the fake agent."}),
+    )?;
+    mcp.tool(
+        format,
+        "task_set_status",
+        json!({"task_id": task_id, "status": "done"}),
+    )?;
+    Ok(())
+}
+
+fn introduce(format: Format, args: &[String], prompt: &str) -> ExitCode {
+    match format {
+        Format::Claude => {
+            claude_noise();
+            init();
+        }
+        Format::Codex => {
+            thread_started();
+            turn_started();
+        }
+        Format::Pi => pi_start(),
+        Format::Cursor => cursor_init(),
+        Format::Opencode | Format::Plain => {}
+    }
+    match try_introduce(format, args, prompt) {
+        Ok(()) => {
+            match format {
+                Format::Claude => result(false, "Instructions written and task completed."),
+                Format::Codex => {
+                    agent_message("Instructions written and task completed.");
+                    turn_completed();
+                }
+                Format::Opencode => {
+                    opencode_text("Instructions written and task completed.");
+                    opencode_step_finish();
+                }
+                Format::Pi => {
+                    pi_text("Instructions written and task completed.", true);
+                    pi_settle(false);
+                }
+                Format::Cursor => cursor_result(false, "Instructions written and task completed."),
+                Format::Plain => raw_line("Instructions written and task completed."),
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            match format {
+                Format::Claude => result(true, &error),
+                Format::Codex => emit(json!({"type": "error", "message": error})),
+                Format::Opencode => {
+                    emit(json!({"type": "error", "error": {"message": error}}));
+                }
+                Format::Pi => {
+                    pi_error_end(&error);
+                    pi_settle(false);
+                }
+                Format::Cursor => cursor_result(true, &error),
+                Format::Plain => eprintln!("{error}"),
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn try_introduce(format: Format, args: &[String], prompt: &str) -> Result<(), String> {
+    let task_id = task_id_from_prompt(prompt)?;
+    let mcp = match format {
+        Format::Claude => {
+            Mcp::from_config(value_of(args, "--mcp-config").ok_or("no --mcp-config argument")?)?
+        }
+        Format::Codex => Mcp::from_codex_args(args)?,
+        Format::Opencode => Mcp::from_opencode_env()?,
+        Format::Pi => Mcp::from_pi_args(args)?,
+        Format::Cursor => Mcp::from_cursor(args)?,
+        Format::Plain => Mcp::from_process_env()?,
+    };
+    mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "zerohead-fake-agent", "version": env!("CARGO_PKG_VERSION")}
+        }),
+    )?;
+    mcp.notify("notifications/initialized")?;
+    speak(
+        format,
+        "I will read company memory, write my instructions, and mark this task done.",
+    );
+    mcp.tool(format, "memory_list", json!({}))?;
+    let instructions = std::env::var("ZEROHEAD_FAKE_INSTRUCTIONS")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            "Read company memory first, write small tested changes, and report clearly on each task."
+                .to_owned()
+        });
+    let mut set_args = json!({"instructions": instructions});
+    if let Ok(title) = std::env::var("ZEROHEAD_FAKE_TITLE")
+        && !title.trim().is_empty()
+    {
+        set_args["title"] = json!(title);
+    }
+    mcp.tool(format, "set_my_instructions", set_args)?;
+    mcp.tool(
+        format,
+        "task_comment",
+        json!({"task_id": task_id, "body": "Read company memory and wrote my instructions."}),
     )?;
     mcp.tool(
         format,
