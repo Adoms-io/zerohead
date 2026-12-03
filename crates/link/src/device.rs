@@ -18,6 +18,7 @@ use hpke::{
 };
 use rand::rngs::OsRng;
 use thiserror::Error;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -418,7 +419,15 @@ impl DeviceCrypto {
         Ok(plaintext)
     }
 
-    /// Discards and zeroizes all session key material. Every later `seal`/`open` fails.
+    /// Discards session key material. Every later `seal`/`open` fails.
+    ///
+    /// `c2d_key` and `c2d_nonce` are zeroized, then the HPKE sender is dropped.
+    /// `hpke` 0.12 `AeadCtx` implements neither `Zeroize` nor its own wiping
+    /// `Drop`. Its field drops do wipe the exporter secret, the base nonce, and
+    /// the sequence counter. The AES-GCM key schedule inside the context does
+    /// not: `hpke` does not enable `aes-gcm`'s `zeroize` feature and the context
+    /// has no wipe method. The computer `SecureChannel` drops its receiver the
+    /// same way.
     pub fn wipe(&mut self) {
         self.failed = true;
         self.sender.take();
@@ -757,8 +766,12 @@ impl DeviceChannel {
     }
 
     /// Cleanly closes the channel with code `1000` and waits for the I/O task to stop.
+    ///
+    /// The inbox is dropped first. `close` is not going to read it, so a full
+    /// queue must not leave the task blocked on a send that cannot finish.
     pub async fn close(mut self) {
         self.sender.close();
+        drop(self.receiver);
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
@@ -863,6 +876,13 @@ async fn device_io_loop<S, R>(
 {
     let mut pending_out: Option<(OutboundCmd, Instant)> = None;
     let mut out_closed = false;
+    // Permit held only so the next frame can be queued. The socket is polled
+    // only while one is held, so a full inbox leaves that frame unread (TCP
+    // backpressure). `try_reserve` runs outside `select`: an always-ready
+    // `reserve` arm under `biased` would run ahead of outbound on every turn.
+    // `reserve` is awaited only after `try_reserve` saw `Full`, so the task
+    // wakes when the app takes a message and close and send still make progress.
+    let mut inbox_slot: Option<mpsc::Permit<'_, Vec<u8>>> = None;
 
     let final_close = loop {
         if *close_rx.borrow() {
@@ -874,6 +894,21 @@ async fn device_io_loop<S, R>(
             break close;
         }
 
+        if inbox_slot.is_none() {
+            match incoming_tx.try_reserve() {
+                Ok(permit) => inbox_slot = Some(permit),
+                Err(TrySendError::Full(())) => {}
+                Err(TrySendError::Closed(())) => {
+                    let close = CloseFrame {
+                        code: 1000,
+                        reason: "normal_closure".into(),
+                    };
+                    let _ = send_ws_close(&mut sink, &close).await;
+                    break close;
+                }
+            }
+        }
+        let have_slot = inbox_slot.is_some();
         tokio::select! {
             biased;
             changed = close_rx.changed() => {
@@ -886,61 +921,8 @@ async fn device_io_loop<S, R>(
                     break close;
                 }
             }
-            msg = stream.next() => {
-                match msg {
-                    Some(Ok(Message::Binary(bytes))) => {
-                        match crypto.open(&bytes) {
-                            Ok(plaintext) => {
-                                if incoming_tx.send(plaintext).await.is_err() {
-                                    let close = CloseFrame {
-                                        code: 1000,
-                                        reason: "normal_closure".into(),
-                                    };
-                                    let _ = send_ws_close(&mut sink, &close).await;
-                                    break close;
-                                }
-                            }
-                            Err(close) => {
-                                let _ = send_ws_close(&mut sink, &close).await;
-                                break close;
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Text(text))) => {
-                        if text == "ping" {
-                            // §6.4 / §9.5 keepalive reply.
-                            let reply = tokio::time::timeout(
-                                write_timeout,
-                                sink.send(Message::Text("pong".into())),
-                            )
-                            .await;
-                            if !matches!(reply, Ok(Ok(()))) {
-                                break CloseFrame {
-                                    code: 1006,
-                                    reason: "send_failed".into(),
-                                };
-                            }
-                        } else if text != "pong" {
-                            let close = CloseFrame {
-                                code: 1003,
-                                reason: "unsupported_data".into(),
-                            };
-                            let _ = send_ws_close(&mut sink, &close).await;
-                            break close;
-                        }
-                    }
-                    Some(Ok(Message::Close(maybe))) => {
-                        break extract_peer_close(maybe);
-                    }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {}
-                    Some(Err(_)) | None => {
-                        break CloseFrame {
-                            code: 1006,
-                            reason: "connection_lost".into(),
-                        };
-                    }
-                }
-            }
+            // Pacer and outbound come before the socket. A readable stream must
+            // not hold the next paced frame, and a full inbox never reaches it.
             () = async {
                 if let Some((_, deadline)) = pending_out {
                     tokio::time::sleep_until(deadline).await;
@@ -975,6 +957,73 @@ async fn device_io_loop<S, R>(
                     }
                 }
             }
+            reserved = incoming_tx.reserve(), if !have_slot => {
+                match reserved {
+                    Ok(permit) => inbox_slot = Some(permit),
+                    Err(_) => {
+                        // The receiver is gone, so this task must stop.
+                        let close = CloseFrame {
+                            code: 1000,
+                            reason: "normal_closure".into(),
+                        };
+                        let _ = send_ws_close(&mut sink, &close).await;
+                        break close;
+                    }
+                }
+            }
+            msg = stream.next(), if have_slot => {
+                let permit = inbox_slot.take().expect("inbox slot");
+                match msg {
+                    Some(Ok(Message::Binary(bytes))) => {
+                        match crypto.open(&bytes) {
+                            Ok(plaintext) => permit.send(plaintext),
+                            Err(close) => {
+                                drop(permit);
+                                let _ = send_ws_close(&mut sink, &close).await;
+                                break close;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        drop(permit);
+                        if text == "ping" {
+                            // §6.4 / §9.5 keepalive reply.
+                            let reply = tokio::time::timeout(
+                                write_timeout,
+                                sink.send(Message::Text("pong".into())),
+                            )
+                            .await;
+                            if !matches!(reply, Ok(Ok(()))) {
+                                break CloseFrame {
+                                    code: 1006,
+                                    reason: "send_failed".into(),
+                                };
+                            }
+                        } else if text != "pong" {
+                            let close = CloseFrame {
+                                code: 1003,
+                                reason: "unsupported_data".into(),
+                            };
+                            let _ = send_ws_close(&mut sink, &close).await;
+                            break close;
+                        }
+                    }
+                    Some(Ok(Message::Close(maybe))) => {
+                        drop(permit);
+                        break extract_peer_close(maybe);
+                    }
+                    Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {
+                        drop(permit);
+                    }
+                    Some(Err(_)) | None => {
+                        drop(permit);
+                        break CloseFrame {
+                            code: 1006,
+                            reason: "connection_lost".into(),
+                        };
+                    }
+                }
+            }
         }
     };
 
@@ -986,8 +1035,9 @@ async fn device_io_loop<S, R>(
         let _ = cmd.done.send(Err(DeviceError::Closed(final_close.clone())));
     }
     let _ = closed_tx.send(Some(final_close));
-    // Dropping `incoming_tx` here ensures `DeviceReceiver::recv()` drains any already-queued
-    // messages and then reads `closed_tx` immediately.
+    // Release any reserved slot before dropping the sender. Dropping `incoming_tx`
+    // lets `DeviceReceiver::recv()` drain what is already queued and then read `closed_tx`.
+    drop(inbox_slot);
     drop(incoming_tx);
 }
 

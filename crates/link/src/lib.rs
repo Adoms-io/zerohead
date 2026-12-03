@@ -1,7 +1,8 @@
-//! Computer-side client for zerohead Connect.
+//! Client for zerohead Connect, on the computer and on a code-paired device.
 //!
-//! This crate implements the hosted device-code flow, computer registration,
-//! authenticated relay transport, offline access-pass verification and E2EE.
+//! The computer side is the hosted device-code flow, computer registration,
+//! the authenticated relay, offline access-pass checks, and E2EE. The device
+//! side is pairing-code redemption, access passes, and the device relay channel.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc, time::Duration};

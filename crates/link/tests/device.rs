@@ -3,6 +3,7 @@
 //! frame pacing, and secret redaction.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -968,7 +969,153 @@ async fn device_channel_reports_1003_for_unexpected_text_and_1009_for_oversized_
 }
 
 // ---------------------------------------------------------------------------
-// 6. Frame pacing (§6.5)
+// 6. A full inbox must not stall close (64-slot queue; the 65th frame blocks)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn close_finishes_when_sixty_five_frames_are_unread() {
+    let service = FakeService::start().await;
+    let (cfg, computer_link, computer_keys) = link_computer(&service).await;
+    let pins = Arc::new(TestPins::default());
+    let (link, mut sessions) = Link::start(cfg.clone(), computer_link.clone(), computer_keys, pins);
+    wait_online(&link).await;
+
+    let code = create_pairing_code(&cfg, &computer_link).await.unwrap();
+    let device_keys = generate_device_keys();
+    let device_link = redeem_pairing_code(&cfg, &code.code, "Inbox Laptop", &device_keys)
+        .await
+        .unwrap();
+
+    let channel = DeviceChannel::connect(&cfg, &device_link, &device_keys)
+        .await
+        .unwrap();
+    let mut computer_session = tokio::time::timeout(Duration::from_secs(5), sessions.recv())
+        .await
+        .unwrap()
+        .expect("computer received the session");
+
+    // 64 unread plaintexts fill the inbox. One more sits unread on the socket.
+    // Close used to wait on the task while the task waited on the inbox, and
+    // send waited on the same stuck task.
+    for i in 0..65 {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            computer_session
+                .outgoing
+                .send(format!("unread-{i}").into_bytes()),
+        )
+        .await
+        .expect("computer enqueue")
+        .expect("computer outgoing open");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    tokio::time::timeout(Duration::from_secs(2), channel.send(b"still-open".to_vec()))
+        .await
+        .expect("send must finish while 65 frames are unread")
+        .expect("channel open");
+    let echoed = tokio::time::timeout(Duration::from_secs(2), computer_session.incoming.recv())
+        .await
+        .expect("computer read the device frame")
+        .expect("frame delivered");
+    assert_eq!(echoed, b"still-open");
+
+    tokio::time::timeout(Duration::from_secs(2), channel.close())
+        .await
+        .expect("close must finish while 65 frames are unread");
+
+    link.shutdown().await;
+}
+
+#[tokio::test]
+async fn send_finishes_while_incoming_frames_keep_arriving() {
+    let service = FakeService::start().await;
+    let (cfg, computer_link, computer_keys) = link_computer(&service).await;
+    let pins = Arc::new(TestPins::default());
+    let (link, mut sessions) = Link::start(cfg.clone(), computer_link.clone(), computer_keys, pins);
+    wait_online(&link).await;
+
+    let code = create_pairing_code(&cfg, &computer_link).await.unwrap();
+    let device_keys = generate_device_keys();
+    let device_link = redeem_pairing_code(&cfg, &code.code, "Flood Laptop", &device_keys)
+        .await
+        .unwrap();
+
+    let channel = DeviceChannel::connect(&cfg, &device_link, &device_keys)
+        .await
+        .unwrap();
+    let computer_session = tokio::time::timeout(Duration::from_secs(5), sessions.recv())
+        .await
+        .unwrap()
+        .expect("computer received the session");
+    let mut incoming = computer_session.incoming;
+    let outgoing = computer_session.outgoing;
+
+    let (sender, mut receiver) = channel.split();
+    let stop = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(AtomicUsize::new(0));
+    let stop_drain = Arc::clone(&stop);
+    let seen_drain = Arc::clone(&seen);
+    let drain = tokio::spawn(async move {
+        while !stop_drain.load(Ordering::Relaxed) {
+            match tokio::time::timeout(Duration::from_millis(50), receiver.recv()).await {
+                Ok(Ok(_)) => {
+                    seen_drain.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(Err(_)) => break,
+                Err(_) => {}
+            }
+        }
+    });
+    let stop_flood = Arc::clone(&stop);
+    let flood = tokio::spawn(async move {
+        let mut i = 0u32;
+        while !stop_flood.load(Ordering::Relaxed) {
+            if outgoing
+                .send(format!("flood-{i}").into_bytes())
+                .await
+                .is_err()
+            {
+                break;
+            }
+            i += 1;
+        }
+    });
+
+    let started = tokio::time::Instant::now();
+    while seen.load(Ordering::Relaxed) == 0 {
+        if started.elapsed() > Duration::from_secs(2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        seen.load(Ordering::Relaxed) > 0,
+        "computer frames should be arriving before the device sends"
+    );
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        sender.send(b"during-flood".to_vec()),
+    )
+    .await
+    .expect("send must finish while frames keep arriving")
+    .expect("channel open");
+    let echoed = tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+        .await
+        .expect("computer read the device frame")
+        .expect("frame delivered");
+    assert_eq!(echoed, b"during-flood");
+
+    stop.store(true, Ordering::Relaxed);
+    sender.close();
+    flood.abort();
+    drain.abort();
+    link.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Frame pacing (§6.5)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1022,16 +1169,17 @@ async fn device_channel_paces_outbound_frames_including_message_0() {
     let channel = DeviceChannel::connect_with_pacer(&cfg, &device_link, &device_keys, pacer)
         .await
         .unwrap();
-    let mut session = tokio::time::timeout(Duration::from_secs(5), sessions.recv())
-        .await
-        .unwrap()
-        .unwrap();
-
+    // Message 0 was just counted. Start here, before the computer session is
+    // observed: that wait sits inside the pacing window and grows under load.
     let start = tokio::time::Instant::now();
     channel.send(b"msg-1".to_vec()).await.unwrap();
     channel.send(b"msg-2".to_vec()).await.unwrap();
     channel.send(b"msg-3".to_vec()).await.unwrap();
     let elapsed = start.elapsed();
+    let mut session = tokio::time::timeout(Duration::from_secs(5), sessions.recv())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         elapsed >= Duration::from_millis(120),
         "4th frame (including Message 0) should be paced, elapsed={elapsed:?}"
@@ -1050,7 +1198,7 @@ async fn device_channel_paces_outbound_frames_including_message_0() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Secrets never appear in Debug output or error messages
+// 8. Secrets never appear in Debug output or error messages
 // ---------------------------------------------------------------------------
 
 #[tokio::test]

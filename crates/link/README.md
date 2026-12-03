@@ -24,7 +24,7 @@
 
 ## Verification
 
-- `cargo test -p zerohead-link` uses the committed Connect vectors (`key-generation.json`, `session-roundtrip.json`, `device-session.json`) on both the computer and device sides, and in-process loopback stand-ins for the service. `connect/protocol/vectors/device-session.json` was produced by the device library (`connect/device`); this crate's device side reproduces its handshake and device-to-computer frames byte for byte and opens its computer-to-device frames, and the computer side opens it and seals the same reply frames.
+- `cargo test -p zerohead-link` uses the committed Connect vectors and in-process loopback stand-ins for the service. `key-generation.json` and `device-session.json` are checked on both the computer and device sides. `session-roundtrip.json` on the device side checks open-with-exported-keys only: it does not rebuild the handshake or seal. `connect/protocol/vectors/device-session.json` was produced by the device library (`connect/device`); this crate's device side reproduces its handshake and device-to-computer frames byte for byte and opens its computer-to-device frames, and the computer side opens it and seals the same reply frames.
 - `pnpm --dir connect interop` runs this crate against the real Connect service in the local Workers runtime and the real device library. The computer in that run is `examples/interop_computer.rs`. `connect/README.md` lists what the run checks.
 
 The crate has not been run against a deployed Connect service. The Connect E2EE design itself is explicitly not independently security reviewed.

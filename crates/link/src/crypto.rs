@@ -277,6 +277,10 @@ impl SecureChannel {
 
     fn fail<T>(&mut self) -> Result<T, LinkError> {
         self.failed = true;
+        // `hpke` 0.12 `AeadCtxR` has no `Zeroize` and no wipe. Dropping it wipes
+        // the exporter secret, base nonce, and sequence counter via their field
+        // `Drop`s. The AES-GCM key schedule is not wiped: `hpke` does not enable
+        // `aes-gcm`'s `zeroize` feature. `DeviceCrypto::wipe` has the same limit.
         self.receiver.take();
         self.c2d_key.zeroize();
         self.c2d_nonce.zeroize();
