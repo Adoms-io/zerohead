@@ -1,0 +1,423 @@
+//! Async WebSocket JSON-RPC client for `/ws`.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
+use zerohead_core::governance::{
+    ApprovalStatus, ApprovalsListParams, ApprovalsListResult, BudgetsListParams, BudgetsListResult,
+    CostGroup, CostsSummaryParams, CostsSummaryResult,
+};
+use zerohead_core::harness::HarnessInfo;
+use zerohead_core::rpc::{
+    AgentsListParams, AgentsListResult, AuthLoginParams, AuthLoginResult, CompaniesListResult,
+    Empty, EventsSubscribeParams, EventsUnsubscribeParams, HarnessWaitingParams,
+    HarnessWaitingResult, HarnessesResult, MemoryListParams, MemoryListResult,
+    MemoryProposalsParams, MemoryProposalsResult, RunsListParams, RunsListResult, RunsLogParams,
+    RunsLogResult, TasksListParams, TasksListResult,
+};
+use zerohead_core::{
+    Company, CompanyId, ErrorCode, EventFrame, InstallEventFrame, Request, Response, RunId,
+    RunLogEntry, RunStatus,
+};
+
+use crate::TuiError;
+use crate::auth;
+use crate::state::{CompanyData, unconnected_tools};
+
+const SEEN_MARK_API_LEVEL: u32 = 2;
+const HARNESS_API_LEVEL: u32 = 4;
+const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+pub enum ServerMessage {
+    Event(Box<EventFrame>),
+    InstallEvent(Box<InstallEventFrame>),
+    Closed,
+}
+
+type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, TuiError>>>>>;
+
+#[derive(Clone)]
+pub struct RpcClient {
+    outbound: mpsc::UnboundedSender<String>,
+    pending: PendingMap,
+    next_id: Arc<AtomicU64>,
+}
+
+impl RpcClient {
+    /// Connects to `ws://<addr>/ws` and authenticates with `auth.login {token}`.
+    pub async fn connect_with_token(
+        addr: SocketAddr,
+        token: &str,
+    ) -> Result<(Self, AuthLoginResult, mpsc::Receiver<ServerMessage>), TuiError> {
+        let url = format!("ws://{addr}/ws");
+        let (socket, _) = tokio_tungstenite::connect_async(&url)
+            .await
+            .map_err(|_| TuiError::ServerUnreachable { addr })?;
+        let (mut writer, mut reader) = socket.split();
+
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<String>();
+        let (event_tx, event_rx) = mpsc::channel::<ServerMessage>(256);
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let write_task = tokio::spawn(async move {
+            while let Some(text) = outbound_rx.recv().await {
+                if writer.send(Message::text(text)).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let pending_reader = Arc::clone(&pending);
+        tokio::spawn(async move {
+            while let Some(item) = reader.next().await {
+                match item {
+                    Ok(Message::Text(text)) => {
+                        dispatch_frame(text.as_str(), &pending_reader, &event_tx).await;
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            write_task.abort();
+            let mut map = pending_reader.lock().await;
+            for (_, tx) in map.drain() {
+                let _ = tx.send(Err(TuiError::ConnectionClosed));
+            }
+            let _ = event_tx.send(ServerMessage::Closed).await;
+        });
+
+        let client = Self {
+            outbound: outbound_tx,
+            pending,
+            next_id: Arc::new(AtomicU64::new(0)),
+        };
+
+        let login: AuthLoginResult = client
+            .call(
+                "auth.login",
+                &AuthLoginParams {
+                    token: token.to_owned(),
+                },
+            )
+            .await?;
+
+        Ok((client, login, event_rx))
+    }
+
+    /// Connects to a local server using `<home>/tui-device.json`, automatically pairing once
+    /// if no credential is saved or if the saved device was revoked.
+    pub async fn connect_local(
+        home: &Path,
+        addr: SocketAddr,
+    ) -> Result<(Self, AuthLoginResult, mpsc::Receiver<ServerMessage>), TuiError> {
+        let saved = auth::load_device(home)?;
+        if let Some(device) = saved {
+            match Self::connect_with_token(addr, &device.token).await {
+                Ok(connected) => return Ok(connected),
+                Err(TuiError::Rpc { error, .. }) if error.code == ErrorCode::Unauthenticated => {
+                    // Saved device was revoked or DB was reset: fall through and re-pair once.
+                    let _ = auth::remove_device(home);
+                }
+                Err(other) => return Err(other),
+            }
+        }
+
+        let home_owned = home.to_path_buf();
+        let name = auth::default_device_name();
+        let paired =
+            tokio::task::spawn_blocking(move || auth::pair_local(&home_owned, addr, &name))
+                .await
+                .map_err(|error| TuiError::Protocol(format!("pairing task failed: {error}")))??;
+        Self::connect_with_token(addr, &paired.token).await
+    }
+
+    pub async fn call<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, TuiError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let id_str = id.to_string();
+        let params_val = serde_json::to_value(params)
+            .map_err(|error| TuiError::Protocol(format!("encode {method}: {error}")))?;
+        let request = Request {
+            id: id_str.clone(),
+            method: method.to_owned(),
+            params: Some(params_val),
+        };
+        let encoded = serde_json::to_string(&request)
+            .map_err(|error| TuiError::Protocol(format!("encode {method}: {error}")))?;
+
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id_str.clone(), tx);
+
+        if self.outbound.send(encoded).is_err() {
+            self.pending.lock().await.remove(&id_str);
+            return Err(TuiError::ConnectionClosed);
+        }
+
+        let result = match tokio::time::timeout(CALL_TIMEOUT, rx).await {
+            Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err(error))) => Err(error),
+            Ok(Err(_)) => Err(TuiError::ConnectionClosed),
+            Err(_) => {
+                self.pending.lock().await.remove(&id_str);
+                Err(TuiError::Protocol(format!("{method} timed out")))
+            }
+        }?;
+
+        serde_json::from_value(result)
+            .map_err(|error| TuiError::Protocol(format!("decode {method}: {error}")))
+    }
+
+    pub async fn load_companies(&self) -> Result<Vec<Company>, TuiError> {
+        let result: CompaniesListResult = self.call("companies.list", &Empty {}).await?;
+        Ok(result.companies)
+    }
+
+    pub async fn load_harnesses(
+        &self,
+        api_level: u32,
+    ) -> Result<Option<Vec<HarnessInfo>>, TuiError> {
+        if api_level < HARNESS_API_LEVEL {
+            return Ok(None);
+        }
+        match self
+            .call::<Empty, HarnessesResult>("harness.list", &Empty {})
+            .await
+        {
+            Ok(result) => Ok(Some(result.harnesses)),
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub async fn subscribe_company(&self, company_id: &CompanyId) -> Result<(), TuiError> {
+        let _: Empty = self
+            .call(
+                "events.subscribe",
+                &EventsSubscribeParams {
+                    company_id: company_id.clone(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unsubscribe_company(&self, company_id: &CompanyId) -> Result<(), TuiError> {
+        let _: Empty = self
+            .call(
+                "events.unsubscribe",
+                &EventsUnsubscribeParams {
+                    company_id: company_id.clone(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn load_run_log(
+        &self,
+        company_id: &CompanyId,
+        run_id: &RunId,
+    ) -> Result<Vec<RunLogEntry>, TuiError> {
+        let result: RunsLogResult = self
+            .call(
+                "runs.log",
+                &RunsLogParams {
+                    company_id: company_id.clone(),
+                    run_id: run_id.clone(),
+                    after_seq: None,
+                },
+            )
+            .await?;
+        Ok(result.entries)
+    }
+
+    /// Loads everything the shell and read-only Home screen display for one company.
+    /// Read-only: never calls `runs.mark_seen` or any mutating method.
+    pub async fn load_company_snapshot(
+        &self,
+        company_id: &CompanyId,
+        api_level: u32,
+        harnesses: Option<&[HarnessInfo]>,
+    ) -> Result<CompanyData, TuiError> {
+        let mut data = CompanyData {
+            loaded: true,
+            ..CompanyData::default()
+        };
+
+        let agents_params = AgentsListParams {
+            company_id: company_id.clone(),
+        };
+        let approvals_params = ApprovalsListParams {
+            company_id: company_id.clone(),
+            status: Some(ApprovalStatus::Pending),
+            limit: None,
+        };
+        let proposals_params = MemoryProposalsParams {
+            company_id: company_id.clone(),
+        };
+        let budgets_params = BudgetsListParams {
+            company_id: company_id.clone(),
+        };
+        let runs_params = RunsListParams {
+            company_id: company_id.clone(),
+            agent_id: None,
+            task_id: None,
+            unseen_failed: None,
+            limit: Some(100),
+        };
+        let tasks_params = TasksListParams {
+            company_id: company_id.clone(),
+            status: None,
+            assignee_agent_id: None,
+            project_id: None,
+        };
+        let pages_params = MemoryListParams {
+            company_id: company_id.clone(),
+            folder: None,
+        };
+        let costs_params = CostsSummaryParams {
+            company_id: company_id.clone(),
+            from: None,
+            to: None,
+            group_by: CostGroup::Agent,
+        };
+
+        let (agents, approvals, proposals, budgets, runs, tasks, pages, costs) = tokio::join!(
+            self.call::<_, AgentsListResult>("agents.list", &agents_params),
+            self.call::<_, ApprovalsListResult>("approvals.list", &approvals_params),
+            self.call::<_, MemoryProposalsResult>("memory.proposals", &proposals_params),
+            self.call::<_, BudgetsListResult>("budgets.list", &budgets_params),
+            self.call::<_, RunsListResult>("runs.list", &runs_params),
+            self.call::<_, TasksListResult>("tasks.list", &tasks_params),
+            self.call::<_, MemoryListResult>("memory.list", &pages_params),
+            self.call::<_, CostsSummaryResult>("costs.summary", &costs_params),
+        );
+
+        match agents {
+            Ok(res) => data.agents = res.agents,
+            Err(_) => data.partial_error = true,
+        }
+        match approvals {
+            Ok(res) => data.approvals = res.approvals,
+            Err(_) => data.partial_error = true,
+        }
+        match proposals {
+            Ok(res) => data.proposals = res.proposals,
+            Err(_) => data.partial_error = true,
+        }
+        match budgets {
+            Ok(res) => data.budgets = res,
+            Err(_) => data.partial_error = true,
+        }
+        match runs {
+            Ok(res) => data.runs = res.runs,
+            Err(_) => data.partial_error = true,
+        }
+        if let Ok(res) = tasks {
+            data.tasks = res.tasks;
+        }
+        if let Ok(res) = pages {
+            data.memory_pages = res.pages;
+        }
+        if let Ok(res) = costs {
+            data.costs = Some(res.rows);
+        }
+
+        if api_level >= SEEN_MARK_API_LEVEL {
+            match self
+                .call::<_, RunsListResult>(
+                    "runs.list",
+                    &RunsListParams {
+                        company_id: company_id.clone(),
+                        agent_id: None,
+                        task_id: None,
+                        unseen_failed: Some(true),
+                        limit: Some(500),
+                    },
+                )
+                .await
+            {
+                Ok(res) => data.unseen_failed = res.runs,
+                Err(_) => data.partial_error = true,
+            }
+        }
+
+        if api_level >= HARNESS_API_LEVEL
+            && !unconnected_tools(&data.agents, harnesses).is_empty()
+            && let Ok(res) = self
+                .call::<_, HarnessWaitingResult>(
+                    "harness.waiting",
+                    &HarnessWaitingParams {
+                        company_id: company_id.clone(),
+                    },
+                )
+                .await
+        {
+            data.harness_waiting = res.agents;
+        }
+
+        // Load logs for currently running runs so Home can show each run's latest step.
+        let running_ids: Vec<RunId> = data
+            .runs
+            .iter()
+            .filter(|r| r.status == RunStatus::Running)
+            .map(|r| r.id.clone())
+            .collect();
+        for run_id in running_ids {
+            if let Ok(entries) = self.load_run_log(company_id, &run_id).await {
+                data.run_logs.insert(run_id, entries);
+            }
+        }
+
+        Ok(data)
+    }
+}
+
+async fn dispatch_frame(text: &str, pending: &PendingMap, event_tx: &mpsc::Sender<ServerMessage>) {
+    let Ok(raw) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    if raw.get("event").is_some() {
+        if raw.get("company_id").is_some() {
+            if let Ok(frame) = serde_json::from_value::<EventFrame>(raw) {
+                let _ = event_tx.send(ServerMessage::Event(Box::new(frame))).await;
+            }
+        } else if let Ok(frame) = serde_json::from_value::<InstallEventFrame>(raw) {
+            let _ = event_tx
+                .send(ServerMessage::InstallEvent(Box::new(frame)))
+                .await;
+        }
+        return;
+    }
+
+    if let Ok(response) = serde_json::from_value::<Response>(raw) {
+        match response {
+            Response::Success { id, result, .. } => {
+                if let Some(tx) = pending.lock().await.remove(&id) {
+                    let _ = tx.send(Ok(result));
+                }
+            }
+            Response::Failure { id, error, .. } => {
+                if let Some(tx) = pending.lock().await.remove(&id) {
+                    let _ = tx.send(Err(TuiError::Rpc {
+                        method: format!("request #{id}"),
+                        error,
+                    }));
+                }
+            }
+        }
+    }
+}

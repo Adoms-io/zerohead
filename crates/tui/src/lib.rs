@@ -1,0 +1,197 @@
+//! Terminal user interface for zerohead (`plan/09-terminal-ui.md`).
+
+pub mod auth;
+pub mod client;
+pub mod state;
+pub mod theme;
+pub mod ui;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crossterm::event::{Event as CrosstermEvent, EventStream, KeyEventKind};
+use futures_util::StreamExt;
+use thiserror::Error;
+use zerohead_core::{Event, RpcError, now_ms};
+
+use crate::client::{RpcClient, ServerMessage};
+use crate::state::{AppState, ConnectionStatus, EventSideEffect, KeyAction};
+use crate::theme::ColorMode;
+
+#[derive(Debug, Error)]
+pub enum TuiError {
+    #[error(
+        "cannot reach the zerohead server at http://{addr}. Make sure `zerohead serve` is running."
+    )]
+    ServerUnreachable { addr: SocketAddr },
+    #[error(
+        "no zerohead data found in {path}. Start `zerohead serve` with this data directory first."
+    )]
+    NoDataDirectory { path: PathBuf },
+    #[error("could not pair this terminal with http://{addr}: {message}")]
+    PairingFailed { addr: SocketAddr, message: String },
+    #[error("RPC error ({method}): {error}")]
+    Rpc { method: String, error: RpcError },
+    #[error("connection closed")]
+    ConnectionClosed,
+    #[error("protocol error: {0}")]
+    Protocol(String),
+    #[error("store error: {0}")]
+    Store(#[from] zerohead_store::StoreError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Target server for the terminal UI. Room is left here for remote computers later.
+#[derive(Debug, Clone)]
+pub enum Target {
+    Local { home: PathBuf, addr: SocketAddr },
+}
+
+#[derive(Debug, Clone)]
+pub struct TuiOptions {
+    pub target: Target,
+    pub reduce_motion: bool,
+}
+
+/// Connects to the local server, enters the alternate screen and runs until the user quits.
+pub async fn run(options: TuiOptions) -> Result<(), TuiError> {
+    let Target::Local { home, addr } = options.target;
+
+    // Sign in before taking over the terminal so connection/pairing errors print cleanly.
+    let (client, login, mut server_rx) = RpcClient::connect_local(&home, addr).await?;
+    let api_level = login.server.as_ref().map(|s| s.api_level).unwrap_or(0);
+
+    let companies = client.load_companies().await?;
+    let harnesses = client.load_harnesses(api_level).await?;
+
+    let mut app = AppState {
+        server_info: login.server,
+        connection: ConnectionStatus::Connected,
+        companies,
+        harnesses,
+        reduce_motion: options.reduce_motion
+            || std::env::var("ZEROHEAD_NO_MOTION")
+                .ok()
+                .is_some_and(|v| !v.is_empty() && v != "0"),
+        ..AppState::default()
+    };
+
+    if let Some(first) = app.companies.first().cloned() {
+        app.active_company_id = Some(first.id.clone());
+        client.subscribe_company(&first.id).await?;
+        app.company_data = client
+            .load_company_snapshot(&first.id, api_level, app.harnesses.as_deref())
+            .await?;
+    }
+
+    let mode = ColorMode::detect();
+    let mut terminal = ratatui::init();
+    let result = event_loop(
+        &mut terminal,
+        &client,
+        &mut server_rx,
+        &mut app,
+        api_level,
+        mode,
+    )
+    .await;
+    ratatui::restore();
+    result
+}
+
+async fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    client: &RpcClient,
+    server_rx: &mut tokio::sync::mpsc::Receiver<ServerMessage>,
+    app: &mut AppState,
+    api_level: u32,
+    mode: ColorMode,
+) -> Result<(), TuiError> {
+    let mut input = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        terminal.draw(|frame| ui::render(frame, app, now_ms(), mode))?;
+
+        tokio::select! {
+            _ = tick.tick() => {
+                if !app.reduce_motion {
+                    app.running_line_tick = app.running_line_tick.wrapping_add(1);
+                }
+            }
+            maybe_event = input.next() => {
+                let Some(Ok(event)) = maybe_event else {
+                    break;
+                };
+                if let CrosstermEvent::Key(key) = event
+                    && key.kind == KeyEventKind::Press
+                {
+                    match app.handle_key(key) {
+                        KeyAction::Quit => break,
+                        KeyAction::None => {}
+                        KeyAction::Refresh => {
+                            refresh_active_company(client, app, api_level).await;
+                        }
+                        KeyAction::SwitchCompany(next_id) => {
+                            if let Some(prev_id) = app.active_company_id.as_ref() {
+                                let _ = client.unsubscribe_company(prev_id).await;
+                            }
+                            app.active_company_id = Some(next_id.clone());
+                            app.company_data = Default::default();
+                            app.scroll = 0;
+                            app.show_all_needs = false;
+                            if client.subscribe_company(&next_id).await.is_ok() {
+                                refresh_active_company(client, app, api_level).await;
+                            }
+                        }
+                    }
+                }
+            }
+            maybe_msg = server_rx.recv() => {
+                match maybe_msg {
+                    Some(ServerMessage::Event(frame)) => {
+                        let effect = app.apply_event(&frame);
+                        match effect {
+                            EventSideEffect::None => {}
+                            EventSideEffect::LoadRunLog => {
+                                if let Event::RunStarted { ref run } = frame.event
+                                    && let Some(company_id) = app.active_company_id.as_ref()
+                                    && let Ok(entries) = client.load_run_log(company_id, &run.id).await
+                                {
+                                    app.company_data.run_logs.insert(run.id.clone(), entries);
+                                }
+                            }
+                            EventSideEffect::RefreshCompanySummary => {
+                                refresh_active_company(client, app, api_level).await;
+                            }
+                        }
+                    }
+                    Some(ServerMessage::InstallEvent(_)) => {}
+                    Some(ServerMessage::Closed) | None => {
+                        app.connection = ConnectionStatus::Disconnected(
+                            "the server closed the connection".into(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn refresh_active_company(client: &RpcClient, app: &mut AppState, api_level: u32) {
+    if let Ok(harnesses) = client.load_harnesses(api_level).await {
+        app.harnesses = harnesses;
+    }
+    if let Some(company_id) = app.active_company_id.as_ref()
+        && let Ok(snapshot) = client
+            .load_company_snapshot(company_id, api_level, app.harnesses.as_deref())
+            .await
+    {
+        app.company_data = snapshot;
+    }
+}

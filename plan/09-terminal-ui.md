@@ -1,0 +1,145 @@
+# 09 — Terminal UI
+
+Design and milestone plan for zerohead's terminal UI (`zerohead tui`): every screen the web app has, usable over SSH without a browser.
+
+## 1. Library
+
+**Choice:** `ratatui` `0.30.2` (MIT) with `crossterm` `0.29.0` (MIT), using `crossterm`'s `event-stream` feature for async key/resize events alongside `tokio`.
+
+- **Why:** `ratatui` + `crossterm` is the standard Rust terminal stack, works natively on Linux, macOS and Windows with no C dependencies, ships `TestBackend` for deterministic headless rendering tests, and supports `unsafe_code = "deny"` in our crate (`ratatui::init()` / `ratatui::restore()` handle raw mode, alternate screen and panic cleanup without unsafe code in `zerohead-tui`).
+- **Licences:** `ratatui` (`0.30.2`) and `crossterm` (`0.29.0`) are both MIT. Every transitive dependency they add is permissive (MIT, Apache-2.0, BSD, ISC, Zlib, Unicode-3.0), matching `plan/05` §2.
+- **Binary-size cost:** Measured on the unstripped debug `zerohead` binary (no `--release` build run in this milestone): `68,273,648` bytes (~65.1 MiB) before adding `zerohead-tui` vs `77,263,256` bytes (~73.7 MiB) after (`+8,989,608` bytes, ~+8.6 MiB unstripped debug including DWARF info). Because `ratatui` and `crossterm` are pure Rust with no assets or native libraries, the stripped release impact is expected to be roughly 0.4–0.8 MiB.
+
+## 2. Where it lives
+
+- **New crate:** `crates/tui` (`zerohead-tui`), added to the workspace in `Cargo.toml`.
+- **Entry point:** `zerohead tui` subcommand in `crates/cli` (inherits the global `--home`, `--bind` and `--port` flags).
+- **Dependency direction:** `zerohead-tui` depends on `zerohead-core` (protocol types) and `zerohead-store` (only for local pairing via `instance.sqlite`), plus `ratatui`, `crossterm`, `tokio`, `tokio-tungstenite`, `futures-util`, `ureq`, `serde`, `serde_json`, `thiserror` and `tracing`. It does not depend on `server`, `engine`, `runner` or `memory` (only as `dev-dependencies` in integration tests). `crates/cli` depends on `zerohead-tui`.
+- **Room for multiple computers (later):** Connection details are wrapped behind a `Target` enum (`Target::Local { home, addr }` today; `Target::Remote` later when the local server remembers other computers). The sidebar header reserves a computer label line (`This computer`) and `C` is reserved for switching computers once that feature lands.
+
+## 3. Signing in to local `/ws`
+
+The server requires the first message on `/ws` to be `auth.login {token}` within 10 seconds (`crates/server/src/ws.rs`). To sign in on the same computer without a browser:
+
+1. **Saved credential:** `zerohead tui` reads `<data dir>/tui-device.json`, holding `{"device_id": "…", "token": "…"}`.
+2. **Reuse first:** If the file exists, the TUI connects to `ws://<addr>/ws` and sends `auth.login {token}`.
+3. **Auto-pair on first run or revocation:** If `<data dir>/tui-device.json` is missing, or if `auth.login` returns `unauthenticated` (for example, the device was revoked in Settings):
+   - First verify `<data dir>/instance.sqlite` already exists (so a typo in `--home` never silently creates an empty database).
+   - Open `Store::open(&home)` directly (SQLite WAL mode supports concurrent access with the running server, just like `zerohead pair`), create a short-lived one-time pairing code (60 seconds), and immediately redeem it via `POST http://<addr>/api/pair` with `{"code": code, "device_name": "Terminal (<hostname>)"}` (trimmed to 1–100 chars).
+   - Redeeming over `POST /api/pair` instead of inserting directly into `devices` proves that the server listening at `<addr>` is actually backed by `<data dir>`. If a different server runs on `--port`, `/api/pair` returns `unauthenticated` and `zerohead tui` exits with a clear mismatch message rather than leaving an orphan device.
+   - Save the returned `device_id` and `token` to `<data dir>/tui-device.json`, then log in over `/ws`.
+4. **Permissions and secrecy:**
+   - `<data dir>/tui-device.json` is a credential. On Unix it is written atomically via `<data dir>/tui-device.json.tmp` created with mode `0600` and renamed into place (matching `connect-link.json`). If an existing file has wider Unix permissions on load, `zerohead tui` tightens it back to `0600`.
+   - On Windows it relies on the per-user `%LOCALAPPDATA%\zerohead` directory ACL, matching `connect-link.json` and `connector.key`.
+   - The token is never printed, logged or shown in `Debug` output.
+   - If the server is not running at `<addr>`, `zerohead tui` prints a plain message ("Cannot reach the zerohead server at http://… Make sure `zerohead serve` is running.") and exits without modifying the data directory.
+
+## 4. Screen map and keys
+
+### Global keys
+
+| Key | Action |
+|---|---|
+| `1` / `2` / `3` / `4` | Switch to **Home**, **Tasks**, **Team**, **Memory** |
+| `m` | Open/close **More** menu (`5` Runs, `6` Projects, `7` Spending, `8` Connectors, `9` Activity, `0` Approvals, `,` Settings) |
+| `c` | Switch company (when more than one company exists) |
+| `C` | Reserved for switching computer (later) |
+| `j` / `k` or `↑` / `↓` | Scroll / move selection |
+| `Enter` | Open selected item or trigger selected action |
+| `Esc` / `Backspace` | Close overlay or go back |
+| `r` | Reload current screen from the server (read-only; never starts or retries a run) |
+| `?` | Toggle keybindings help |
+| `q` / `Ctrl-C` | Quit |
+
+### Every web screen mapped to the terminal
+
+| Web screen (`web/src/pages/`) | Terminal screen | Actions & keys | Rules preserved |
+|---|---|---|---|
+| `FirstCompanyPage` | **Create first company** (shown when `companies.list` is empty) | Type name, `Enter` → `companies.create` | No sidebar until a company exists |
+| `PairPage` | Replaced locally by auto-pair (§3); later: **Enter pairing code** for remote computers | Enter code when connecting to a remote computer without local DB access | Token never echoed |
+| `HomePage` | **Home** (`1`) | View state sentence, needs cards (top 3; `e` toggles Show all N), Running now + live step, Finished today; M2 adds `a` Approve (opens confirmation), `b` Raise budget, `k` Acknowledge spend fault (opens confirmation), `n` New task, `Enter` open item | Approve opens confirmation modal (like `ApproveSheet`), never decides on one press; never calls `runs.mark_seen` |
+| `TasksPage` | **Tasks** (`2`) | Sentence title, filter tabs (`f`: Open / Waiting on you / Finished / All) + status/agent/project filters (`F`), cost column (`costs.by_task` at API level ≥ 3), `n` New task, `Enter` open task | Never calls `runs.mark_seen`; one `costs.by_task` call for the list |
+| `TaskDetailPage` | **Task detail** | Crumb, meta, pending approval card (`a` opens Approve confirmation, `l` Look first), "What happened" plain sentences, `g` raw log, `i` changed files / memory pages, comment input (`w`, `Enter` sends `tasks.comment` with explicit warning "Sending this wakes `<Agent>`"), `d` Details drawer (edit fields, `R` Run now once, blockers, sub-tasks, runs) | Calls `runs.mark_seen` for this task's unseen failed runs on open, matching `useMarkFailedRunsSeen` |
+| `AgentsPage` | **Team** (`3`) | Org tree outline with agent state lines, `n` New agent (step-by-step onboarding at API level ≥ 6 with `introduce: true`, or full form), `R` Run now (once per press, blocked with notice if tool not connected), `Enter` open agent | Same connected-harness check; no auto-retry |
+| `AgentDetailPage` | **Agent detail** | Role, instructions (with author/date), adapter & settings, budget, recent runs, `e` edit settings/instructions, `p` pause/resume, `R` Run now, `n` create task for agent | `env` and `headers` values shown as `[set]`, never revealed |
+| `MemoryPagesPage`, `MemoryPageViewPage`, `MemoryNewPage`, `MemorySearchPage`, `MemoryChangesPage`, `MemoryProposalsPage` | **Memory** (`4`) with sub-views (`p` Pages, `/` Search, `h` History/Changes, `v` Proposals) | Read Markdown, `n` new page / `e` edit (`$EDITOR` or inline editor), `x` delete (confirmation), search via `memory.search`, view commit diff & `u` Undo (confirmation), review proposals (`a` Approve / `d` Reject, both with confirmation) | No unconfirmed destructive changes |
+| `RunsPage` | **Runs** (`m` → `5`) | Filter by agent/task/status, list newest first, `Enter` open run | Never calls `runs.mark_seen` on the list |
+| `RunDetailPage` | **Run detail** | Plain-sentence summary + `g` toggle raw log, live streaming `run.event` tail, `x` Cancel run (confirmation) | Calls `runs.mark_seen` when opened for an unseen failed run; never elsewhere |
+| `ProjectsPage` | **Projects** (`m` → `6`) | List projects with paths, `n` create, `e` rename/update path | Plain rows |
+| `BudgetsPage`, `CostsPage`, `UsagePage` | **Spending** (`m` → `7`) with sub-tabs (`1` Budgets, `2` Costs, `3` Usage) | Spend fault banner (`k` Acknowledge with confirmation), set/delete company & agent budgets (delete with confirmation), incidents log; costs by agent/day & period; usage windows + `x` Clear window (confirmation) | Integer `$0.0000001` money formatting; unpriced usage never shown as `$0.00` |
+| `ConnectorsPage`, `ConnectorDetailPage` | **Connectors** (`m` → `8`) | Presets + list, `n` add preset/custom (masked credential input), `t` Test (`connectors.test`), toggle per-tool approval, `g` grant/revoke agents, call log, `x` delete (confirmation) | Credentials never echoed or returned |
+| `ActivityPage` | **Activity** (`m` → `9`) | Newest-first audit log with load-more paging | Read-only |
+| `ApprovalsPage`, `ApprovalDetailPage` | **Approvals** (`m` → `0`) | Pending & decided lists, full details + external action arguments, `a` Approve / `d` Reject (confirmation modal with optional reason) | Exact two-step confirmation parity with `ApproveSheet` / `ApprovalDecision` |
+| `SettingsPage`, `AgentToolsPage` | **Settings** (`m` → `,`) with **Agent tools** sub-screen (`t`) | Connection status, server version, paired devices + `x` revoke (confirmation), Connect status + pairing (`connect.pair_start`, refuse/allow/remove), Agent tools (`harness.list`, `c` check, `i` install with confirmation, `o` connect, `d` disconnect with confirmation) | Browser-only controls (Web Push subscribe, browser light/dark toggle) are noted as web-only and omitted |
+
+### Safety invariants
+
+- **Explicit confirmation:** Approve, Decline/Reject, Acknowledge spend fault, Cancel run, Delete (page, budget, connector), Revoke device, Undo memory change, Clear usage window, Install/Disconnect harness all require a dedicated confirmation step before sending the RPC.
+- **No accidental wakes or retries:** Nothing in `zerohead-tui` starts, retries or wakes a run automatically. Only the explicit user actions that correspond to the web app's buttons call `agents.run_now`, `tasks.create` (with assignee), `tasks.comment`, `approvals.decide`, or `agents.create {introduce: true}` — strictly once per confirmed press.
+- **Strict `runs.mark_seen` boundary:** `runs.mark_seen` is called only when opening `RunDetail` for a failed run or `TaskDetail` for a task with unseen failed runs, and only when `server.api_level >= 2`. Home, Tasks list, Runs list, and sidebar focus never call it.
+
+## 5. Look (`DESIGN.md` in a terminal)
+
+Stone, water and light — quiet, dark, flat, with no red, green or blue.
+
+### Colour mapping
+
+| Role (`DESIGN.md`) | True colour (`COLORTERM=truecolor\|24bit`) | 256-colour (default over SSH) | `NO_COLOR` / `TERM=dumb` |
+|---|---|---|---|
+| `stone-page` (working) | `#191917` | `234` | `Reset` |
+| `stone-side` (working) | `#141412` | `233` | `Reset` |
+| `stone-raised` (working) | `#272623` | `235` | `Reset` |
+| `quiet-page` / `side` / `raised` | `#16171a` / `#111215` / `#242529` | `234` / `233` / `235` | `Reset` |
+| `needs-page` / `side` / `raised` | `#1b1a17` / `#151412` / `#292723` | `234` / `233` / `235` | `Reset` |
+| `stopped-page` / `side` / `raised` | `#111214` / `#0c0d0f` / `#1f2023` | `233` / `232` / `234` | `Reset` |
+| `stone-current` (active nav item) | `#2c2b28` | `236` | `REVERSED` |
+| `stone-line` (hairline divider) | `#3d3b37` | `238` | `DIM` |
+| `text` | `#ece7dc` | `254` | `Reset` |
+| `text-secondary` | `#c2bcaf` | `250` | `Reset` |
+| `text-muted` | `#a8a295` | `247` | `DIM` |
+| `water` (running indicator **only**, never text) | `#9fcdc4` | `116` | `BOLD` glyph only |
+| `light` (amber — **only** what needs the owner) | `#e9a43e` | `214` | `BOLD + UNDERLINED` |
+
+### Rules enforced in code
+
+- **One-colour rule:** `light` (amber) is used exclusively for what needs the owner (`Needs`/`Stopped` state underline, Home needs count, waiting/held agent lines, unseen failed runs, amber running line).
+- **Water is never text:** `water` is used only on the running line's moving segment (`┃`), the brand mark's dot, and running agent dots (`●`). The words beside them use `text` or `text-secondary`.
+- **No red, green or blue:** Seen failures use plain text with an alert glyph (`▲`) and the word `"Failed"`. Completed items are plain text.
+- **Four agents' states:** `Stopped` > `Needs` > `Working` > `Quiet`. The state selects the subtle surface tint, the Home title sentence, and the running line (still stone `│` when quiet; stone `│` with a 2-cell water `┃` travelling down it while running; amber `│` when needs/stopped, with the travelling water `┃` if an agent is still running). Setting `ZEROHEAD_NO_MOTION=1` freezes the moving segment while keeping the state visible in glyphs and words.
+
+## 6. Live updates
+
+- After `auth.login`, `zerohead tui` loads `companies.list`, selects the first company, sends `events.subscribe {company_id}`, and fetches the initial snapshot (`agents.list`, `approvals.list {status: pending}`, `memory.proposals`, `budgets.list`, `runs.list {limit: 100}`, `runs.list {unseen_failed: true, limit: 500}` at API level ≥ 2, `tasks.list`, `memory.list`, `costs.summary`, plus `harness.list` / `harness.waiting` at API level ≥ 4, and `runs.log` for active runs).
+- Incoming `EventFrame` messages (`company.*`, `agent.*`, `task.*`, `run.started`, `run.updated`, `run.finished`, `run.event`, `approval.requested`, `approval.decided`, `memory.changed`, `memory.proposal_created`, `memory.proposal_resolved`, `budget.incident`, `budget.fault_raised`, `budget.fault_cleared`, `usage.limited`, `usage.cleared`, `project.*`, `connector.*`) and `InstallEventFrame` (`connect.changed`) update the in-memory store immediately, mirroring `web/src/api/events.ts`.
+- If a budget incident, fault or usage limit changes agent holds or totals, the TUI issues a targeted read-only refresh (`agents.list`, `budgets.list`, `costs.summary`, `harness.waiting`). It never polls in a tight loop and never retries mutations.
+
+## 7. Small terminals (80×24 and below)
+
+| Width | Layout |
+|---|---|
+| `>= 96` cols (e.g. `120×40`) | 26-col sidebar + 1-col vertical running line + main area (capped at 84 cols) + 1-line bottom keybar |
+| `72..=95` cols (including `80×24`) | 22-col compact sidebar + 1-col vertical running line + main area + 1-line bottom keybar; agent lines and meta text truncate cleanly with `…` |
+| `40..=71` cols | Sidebar collapses to a 1-line top navigation strip + 1-line horizontal running line (no moving segment, matching phone layout in `DESIGN.md`) + full-width main area + 1-line keybar |
+| `< 40` cols or `< 12` rows | Centered message `"Terminal too small (need at least 40x12)"`; never panics or clips |
+
+## 8. Milestones
+
+Each milestone lands as one commit with unit, `TestBackend` rendering, and (where protocol calls are added) local-server integration tests:
+
+- **M1 (this milestone):** `plan/09-terminal-ui.md`, `crates/tui`, `zerohead tui`, local auto-sign-in (`tui-device.json`), shell navigation (`Home` + `More` + company switcher + help + `Not built yet.` placeholders for other screens), live `/ws` event updates, read-only **Home** matching `agentsState.ts`, tests at `80×24` and `120×40`, and `AGENTS.md` updates.
+- **M2 — Home actions & First company:** Interactive Home cards (Approve confirmation modal, Acknowledge spend fault confirmation, Raise budget form, Create task form) and `FirstCompany` screen.
+- **M3 — Tasks & Task detail:** Tasks list with filters and `costs.by_task`, Task detail with shared Rust "What happened" sentence formatter, comment box with wake warning, Details editor, and `runs.mark_seen` on open.
+- **M4 — Runs & Approvals:** Runs list, Run detail with live log stream, raw-log toggle, Cancel confirmation, `runs.mark_seen` on open; Approvals list and detail with two-step confirmation.
+- **M5 — Team & Projects:** Org tree, Agent detail, step-by-step Create agent (and full form), edit/pause/Run now, Projects list & create/edit.
+- **M6 — Memory:** Pages list, Markdown viewer, create/edit/delete (confirmation), search, change feed + diff + Undo (confirmation), proposals review.
+- **M7 — Spending, Connectors & Activity:** Budgets, incidents, costs, usage windows + Clear; Connectors list/presets/detail/test/grants/calls; Activity feed.
+- **M8 — Settings, Agent tools & multi-computer hook:** Connection & devices (revoke), Connect status & pairing, Agent tools (check/install/connect/disconnect), and integration with the parallel multi-computer switching feature.
+
+## 9. Decisions made in M1
+
+1. **Auto-pair via `Store` + `POST /api/pair`:** Rather than calling `Store::add_device` directly, `zerohead tui` creates a 60-second pairing code in `instance.sqlite` and redeems it over `POST http://<addr>/api/pair`. This proves `<addr>` and `<data dir>` belong to the same install and uses the server's normal pairing path.
+2. **Credential file `<data dir>/tui-device.json` (mode `0600`):** Stored beside `connect-link.json` in `<data dir>` using the same atomic temporary-file pattern, so each `--home` keeps its own credential and tests never touch the owner's real data directory.
+3. **UTC timestamps in M1:** Clock times (`HH:MM UTC` / `D Mon HH:MM UTC`) and "Finished today" day boundaries use UTC via Howard Hinnant's civil-date arithmetic (matching `crates/engine/src/memory.rs`) with zero extra time dependencies and full determinism over SSH and in tests.
+4. **Dark palette only in the terminal:** `DESIGN.md`'s dark stone/water/light palette is used in TrueColor and 256-colour modes, with `NO_COLOR` / `TERM=dumb` falling back to `Color::Reset` + text weight and glyphs. A light terminal theme is deferred unless requested.
+5. **Read-only Home in M1:** All four agents' states, needs cards (with `e` to expand beyond 3), Running now with plain-language latest step, and Finished today render live; interactive actions on Home wait for M2 so M1 stays small and focused.
+6. **Direct key shortcuts + `m` More menu:** `1`–`4` match the four main sidebar sections (`Home`, `Tasks`, `Team`, `Memory`), and `m` opens the More menu (`5`–`0`, `,`) while those keys also work directly for fast SSH navigation.

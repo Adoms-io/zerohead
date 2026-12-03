@@ -1,0 +1,1350 @@
+//! Ratatui rendering for the shell and Home screen (`DESIGN.md` & `plan/09-terminal-ui.md`).
+
+use std::collections::HashMap;
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use zerohead_core::governance::{Budget, BudgetScope};
+use zerohead_core::harness::HarnessState;
+use zerohead_core::{AgentId, Run, RunStatus, Task};
+
+use crate::state::{
+    AgentLineContext, AgentsState, AgentsStateResult, AppState, ConnectionStatus, FaceRing,
+    NEEDS_SHOWN, NeedItem, Screen, agent_line, ago_words, as_sentence, finished_today,
+    format_money_e7, home_sentence, latest_step, next_month_reset_utc, proposal_title, short_ago,
+    short_duration, visible_needs, waiting_for_harness, waiting_words,
+};
+use crate::theme::{ColorMode, Palette};
+
+const MIN_WIDTH: u16 = 40;
+const MIN_HEIGHT: u16 = 12;
+const SIDEBAR_MIN_WIDTH: u16 = 72;
+const WIDE_THRESHOLD: u16 = 96;
+const MAX_MAIN_COLUMN: u16 = 84;
+
+pub fn render(frame: &mut Frame, app: &AppState, now_ms: i64, mode: ColorMode) {
+    let area = frame.area();
+    let agents_state = app.agents_state();
+    let state_kind = agents_state.as_ref().map(|r| r.state);
+    let palette = Palette::for_state(mode, state_kind);
+
+    // Paint base page surface.
+    let base = Block::default().style(Style::default().bg(palette.page_bg).fg(palette.text));
+    frame.render_widget(base, area);
+
+    if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
+        let msg = Paragraph::new("Terminal too small (need at least 40x12)")
+            .style(Style::default().fg(palette.text_secondary))
+            .wrap(Wrap { trim: true });
+        let y = area.y + area.height / 2;
+        frame.render_widget(msg, Rect::new(area.x, y, area.width, 1));
+        return;
+    }
+
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(area);
+    let body_area = vertical[0];
+    let keybar_area = vertical[1];
+
+    if body_area.width < SIDEBAR_MIN_WIDTH {
+        render_narrow(
+            frame,
+            body_area,
+            app,
+            agents_state.as_ref(),
+            now_ms,
+            &palette,
+        );
+    } else {
+        let side_w = if body_area.width >= WIDE_THRESHOLD {
+            26
+        } else {
+            22
+        };
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Length(side_w),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .split(body_area);
+        render_sidebar(frame, cols[0], app, agents_state.as_ref(), now_ms, &palette);
+        render_running_line_vertical(frame, cols[1], app, agents_state.as_ref(), &palette);
+        render_main(frame, cols[2], app, agents_state.as_ref(), now_ms, &palette);
+    }
+
+    render_keybar(frame, keybar_area, app, &palette);
+
+    if app.more_open {
+        render_more_overlay(frame, area, app, &palette);
+    } else if app.company_picker_open {
+        render_company_picker(frame, area, app, &palette);
+    } else if app.help_open {
+        render_help_overlay(frame, area, &palette);
+    }
+}
+
+fn render_narrow(
+    frame: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    result: Option<&AgentsStateResult>,
+    now_ms: i64,
+    palette: &Palette,
+) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(area);
+
+    let any_running = result.is_some_and(|r| !r.running.is_empty());
+    let needs_count = result.map(|r| r.needs.len()).unwrap_or(0);
+    let amber = matches!(
+        result.map(|r| r.state),
+        Some(AgentsState::Needs | AgentsState::Stopped)
+    );
+
+    let mut spans = vec![
+        Span::styled(
+            "zerohead",
+            Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            if any_running { " ● " } else { " · " },
+            if any_running {
+                water_glyph_style(palette)
+            } else {
+                Style::default().fg(palette.text_muted)
+            },
+        ),
+    ];
+    for screen in [Screen::Home, Screen::Tasks, Screen::Team, Screen::Memory] {
+        let active = app.screen == screen;
+        let style = nav_style(palette, active);
+        spans.push(Span::styled(
+            format!("{}:{}", screen.shortcut(), screen.label()),
+            style,
+        ));
+        if screen == Screen::Home && needs_count > 0 {
+            spans.push(Span::styled(
+                format!("({needs_count})"),
+                amber_text_style(palette),
+            ));
+        }
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::styled(
+        "m:More",
+        nav_style(palette, app.screen.is_more()),
+    ));
+
+    let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(palette.side_bg));
+    frame.render_widget(bar, rows[0]);
+
+    // Horizontal running line (no moving segment in narrow/phone layout, matching DESIGN.md).
+    let line_str = "─".repeat(rows[1].width as usize);
+    let line_style = if amber {
+        Style::default().fg(palette.light).bg(palette.page_bg)
+    } else if palette.is_plain {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(palette.line).bg(palette.page_bg)
+    };
+    frame.render_widget(Paragraph::new(line_str).style(line_style), rows[1]);
+
+    render_main(frame, rows[2], app, result, now_ms, palette);
+}
+
+fn render_sidebar(
+    frame: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    result: Option<&AgentsStateResult>,
+    now_ms: i64,
+    palette: &Palette,
+) {
+    let side_block = Block::default().style(Style::default().bg(palette.side_bg).fg(palette.text));
+    frame.render_widget(side_block, area);
+
+    let inner = Rect::new(
+        area.x.saturating_add(1),
+        area.y,
+        area.width.saturating_sub(2),
+        area.height,
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let any_running = result.is_some_and(|r| !r.running.is_empty());
+    let needs_count = result.map(|r| r.needs.len()).unwrap_or(0);
+    let open_tasks = app.open_task_count();
+    let agent_count = if app.company_data.loaded {
+        Some(app.company_data.agents.len())
+    } else {
+        None
+    };
+    let page_count = if app.company_data.loaded {
+        Some(app.company_data.memory_pages.len())
+    } else {
+        None
+    };
+
+    let spend = app.spend_line();
+    let foot_height: u16 = if spend.is_some() { 3 } else { 2 };
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4), // brand + computer + company
+            Constraint::Length(5), // 4 nav items + spacer
+            Constraint::Min(1),    // agents list
+            Constraint::Length(foot_height),
+        ])
+        .split(inner);
+
+    // Header: mark + name, computer slot, company name.
+    let dot_style = if any_running {
+        water_glyph_style(palette)
+    } else {
+        Style::default().fg(palette.text_muted)
+    };
+    let company_name = app
+        .active_company()
+        .map(|c| c.name.as_str())
+        .unwrap_or("No company");
+    let company_hint = if app.companies.len() > 1 { " [c]" } else { "" };
+    let header_lines = vec![
+        Line::from(vec![
+            Span::styled("/\\ ", Style::default().fg(palette.text_secondary)),
+            Span::styled("●", dot_style),
+            Span::styled(
+                " zerohead",
+                Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(Span::styled(
+            truncate(&app.computer_label, inner.width as usize),
+            Style::default().fg(palette.text_muted),
+        )),
+        Line::from(Span::styled(
+            truncate(
+                &format!("{company_name}{company_hint}"),
+                inner.width as usize,
+            ),
+            Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(header_lines).style(Style::default().bg(palette.side_bg)),
+        chunks[0],
+    );
+
+    // Main 4 navigation items.
+    let nav_items: [(Screen, Option<usize>, bool); 4] = [
+        (
+            Screen::Home,
+            (needs_count > 0).then_some(needs_count),
+            needs_count > 0,
+        ),
+        (Screen::Tasks, open_tasks, false),
+        (Screen::Team, agent_count, false),
+        (Screen::Memory, page_count, false),
+    ];
+    let mut nav_lines = Vec::with_capacity(4);
+    for (screen, count, is_amber) in nav_items {
+        let active = app.screen == screen;
+        let base_style = nav_style(palette, active);
+        let left = format!("{} {}", screen.shortcut(), screen.label());
+        let right = count.map(|n| n.to_string()).unwrap_or_default();
+        let pad = (inner.width as usize)
+            .saturating_sub(left.chars().count() + right.chars().count())
+            .max(1);
+        let count_style = if is_amber {
+            amber_text_style(palette).bg(if active && !palette.is_plain {
+                palette.current_bg
+            } else {
+                palette.side_bg
+            })
+        } else {
+            Style::default()
+                .fg(palette.text_muted)
+                .bg(if active && !palette.is_plain {
+                    palette.current_bg
+                } else {
+                    palette.side_bg
+                })
+        };
+        nav_lines.push(Line::from(vec![
+            Span::styled(left, base_style),
+            Span::styled(" ".repeat(pad), base_style),
+            Span::styled(right, count_style),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(nav_lines).style(Style::default().bg(palette.side_bg)),
+        chunks[1],
+    );
+
+    // Agents section.
+    let mut agent_lines = vec![Line::from(Span::styled(
+        "Agents",
+        Style::default().fg(palette.text_muted),
+    ))];
+    if app.company_data.agents.is_empty() {
+        let label = if app.company_data.loaded {
+            "No agents yet."
+        } else {
+            "Loading…"
+        };
+        agent_lines.push(Line::from(Span::styled(
+            label,
+            Style::default().fg(palette.text_muted),
+        )));
+    } else {
+        let tasks_by_id: HashMap<&str, &str> = app
+            .company_data
+            .tasks
+            .iter()
+            .map(|t| (t.id.as_str(), t.title.as_str()))
+            .collect();
+        let mut pending_by_agent: HashMap<&str, usize> = HashMap::new();
+        for approval in &app.company_data.approvals {
+            *pending_by_agent
+                .entry(approval.agent_id.as_str())
+                .or_insert(0) += 1;
+        }
+        let mut running_by_agent: HashMap<&str, &Run> = HashMap::new();
+        if let Some(res) = result {
+            for run in &res.running {
+                running_by_agent.entry(run.agent_id.as_str()).or_insert(run);
+            }
+        }
+        let avail_rows = chunks[2].height.saturating_sub(1) as usize;
+        for agent in &app.company_data.agents {
+            if agent_lines.len() > avail_rows {
+                break;
+            }
+            let running_run = running_by_agent.get(agent.id.as_str()).copied();
+            let task_title = running_run
+                .and_then(|r| r.task_id.as_ref())
+                .and_then(|tid| tasks_by_id.get(tid.as_str()).copied());
+            let waiting = if agent.status == zerohead_core::AgentStatus::Active {
+                waiting_for_harness(agent, app.harnesses.as_deref())
+            } else {
+                None
+            };
+            let line = agent_line(
+                agent,
+                &AgentLineContext {
+                    running_run,
+                    task_title,
+                    pending_approvals: pending_by_agent
+                        .get(agent.id.as_str())
+                        .copied()
+                        .unwrap_or(0),
+                    now_ms,
+                    waiting_for: waiting,
+                },
+            );
+            let (glyph, glyph_style) = match line.ring {
+                Some(FaceRing::Working) => ("● ", water_glyph_style(palette)),
+                Some(FaceRing::You) => ("● ", amber_text_style(palette)),
+                None => ("○ ", Style::default().fg(palette.text_muted)),
+            };
+            agent_lines.push(Line::from(vec![
+                Span::styled(glyph, glyph_style),
+                Span::styled(
+                    truncate(&agent.name, (inner.width as usize).saturating_sub(2)),
+                    Style::default().fg(palette.text),
+                ),
+            ]));
+            if agent_lines.len() < avail_rows + 1 {
+                let doing_style = if line.needs_you {
+                    amber_text_style(palette)
+                } else {
+                    Style::default().fg(palette.text_muted)
+                };
+                agent_lines.push(Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(
+                        truncate(&line.text, (inner.width as usize).saturating_sub(2)),
+                        doing_style,
+                    ),
+                ]));
+            }
+        }
+    }
+    frame.render_widget(
+        Paragraph::new(agent_lines).style(Style::default().bg(palette.side_bg)),
+        chunks[2],
+    );
+
+    // Footer: month spend + More.
+    let mut foot_lines = Vec::new();
+    if let Some(spend_text) = spend {
+        foot_lines.push(Line::from(Span::styled(
+            truncate(&spend_text, inner.width as usize),
+            Style::default().fg(palette.text_muted),
+        )));
+    }
+    let more_label = if app.screen.is_more() {
+        format!("m More ({})", app.screen.label())
+    } else {
+        "m More".into()
+    };
+    foot_lines.push(Line::from(Span::styled(
+        truncate(&more_label, inner.width as usize),
+        nav_style(palette, app.screen.is_more() || app.more_open),
+    )));
+    frame.render_widget(
+        Paragraph::new(foot_lines).style(Style::default().bg(palette.side_bg)),
+        chunks[3],
+    );
+}
+
+/// The signature 1-column running line on the right edge of the sidebar (`DESIGN.md`).
+fn render_running_line_vertical(
+    frame: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    result: Option<&AgentsStateResult>,
+    palette: &Palette,
+) {
+    let any_running = result.is_some_and(|r| !r.running.is_empty());
+    let amber = matches!(
+        result.map(|r| r.state),
+        Some(AgentsState::Needs | AgentsState::Stopped)
+    );
+    let base_style = if amber {
+        Style::default().fg(palette.light).bg(palette.page_bg)
+    } else if palette.is_plain {
+        Style::default().add_modifier(Modifier::DIM)
+    } else {
+        Style::default().fg(palette.line).bg(palette.page_bg)
+    };
+    let water_style = water_glyph_style(palette).bg(palette.page_bg);
+
+    let height = area.height as usize;
+    let seg_len: usize = 2;
+    let seg_pos = if any_running && height > 0 {
+        if app.reduce_motion {
+            Some(0)
+        } else {
+            Some((app.running_line_tick as usize) % (height + seg_len))
+        }
+    } else {
+        None
+    };
+
+    let mut lines = Vec::with_capacity(height);
+    for row in 0..height {
+        let is_water = seg_pos.is_some_and(|pos| row >= pos && row < pos + seg_len);
+        if is_water {
+            lines.push(Line::from(Span::styled("┃", water_style)));
+        } else {
+            lines.push(Line::from(Span::styled("│", base_style)));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_main(
+    frame: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    result: Option<&AgentsStateResult>,
+    now_ms: i64,
+    palette: &Palette,
+) {
+    let pad_x = if area.width >= 60 { 2 } else { 1 };
+    let max_w = area.width.saturating_sub(pad_x * 2).min(MAX_MAIN_COLUMN);
+    let inner = Rect::new(
+        area.x + pad_x,
+        area.y.saturating_add(1),
+        max_w,
+        area.height.saturating_sub(1),
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    if app.screen != Screen::Home {
+        render_placeholder_screen(frame, inner, app.screen, palette);
+        return;
+    }
+
+    render_home(frame, inner, app, result, now_ms, palette);
+}
+
+fn render_placeholder_screen(frame: &mut Frame, area: Rect, screen: Screen, palette: &Palette) {
+    let lines = vec![
+        Line::from(Span::styled(
+            screen.label(),
+            Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::raw(""),
+        Line::from(Span::styled(
+            "Not built yet.",
+            Style::default().fg(palette.text_secondary),
+        )),
+    ];
+    let p = Paragraph::new(lines)
+        .style(Style::default().bg(palette.page_bg))
+        .wrap(Wrap { trim: false });
+    frame.render_widget(p, area);
+}
+
+fn render_home(
+    frame: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    result: Option<&AgentsStateResult>,
+    now_ms: i64,
+    palette: &Palette,
+) {
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    // Connection banner if not connected.
+    match &app.connection {
+        ConnectionStatus::Connected => {}
+        ConnectionStatus::Connecting => {
+            lines.push(Line::from(Span::styled(
+                "Connecting to zerohead…",
+                Style::default().fg(palette.text_muted),
+            )));
+            lines.push(Line::raw(""));
+        }
+        ConnectionStatus::Reconnecting => {
+            lines.push(Line::from(Span::styled(
+                "Connection lost. Reconnecting… Cached data may be out of date.",
+                Style::default().fg(palette.text_secondary),
+            )));
+            lines.push(Line::raw(""));
+        }
+        ConnectionStatus::Disconnected(reason) => {
+            lines.push(Line::from(Span::styled(
+                format!("Disconnected: {reason}. Press r to retry."),
+                Style::default().fg(palette.text_secondary),
+            )));
+            lines.push(Line::raw(""));
+        }
+    }
+
+    if app.companies.is_empty() && matches!(app.connection, ConnectionStatus::Connected) {
+        lines.push(Line::from(Span::styled(
+            "No company yet.",
+            Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(Span::styled(
+            "Create a company in the web app (or in milestone 2 here) to get started.",
+            Style::default().fg(palette.text_secondary),
+        )));
+        render_scrolled(frame, area, lines, app.scroll, palette);
+        return;
+    }
+
+    let agents_by_id: HashMap<&str, &zerohead_core::Agent> = app
+        .company_data
+        .agents
+        .iter()
+        .map(|a| (a.id.as_str(), a))
+        .collect();
+    let tasks_by_id: HashMap<&str, &Task> = app
+        .company_data
+        .tasks
+        .iter()
+        .map(|t| (t.id.as_str(), t))
+        .collect();
+    let name_of = |id: &AgentId| -> String {
+        agents_by_id
+            .get(id.as_str())
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "An agent".into())
+    };
+
+    // Title sentence & subtitle.
+    match result {
+        None => {
+            lines.push(Line::from(Span::styled(
+                "One moment.",
+                Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            let sub = if matches!(app.connection, ConnectionStatus::Connected) {
+                "Looking at what your agents are doing."
+            } else {
+                "Not connected to zerohead yet, so there is nothing to show."
+            };
+            lines.push(Line::from(Span::styled(
+                sub,
+                Style::default().fg(palette.text_secondary),
+            )));
+        }
+        Some(res) => {
+            let sentence = home_sentence(res, name_of, now_ms);
+            let title_style = Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD);
+            let underlined_style = Style::default()
+                .fg(palette.light)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+
+            let mut title_spans = Vec::new();
+            if !sentence.before.is_empty() {
+                title_spans.push(Span::styled(sentence.before, title_style));
+            }
+            if !sentence.underlined.is_empty() {
+                title_spans.push(Span::styled(sentence.underlined, underlined_style));
+            }
+            if !sentence.after.is_empty() {
+                title_spans.push(Span::styled(sentence.after, title_style));
+            }
+            lines.push(Line::from(title_spans));
+
+            let sub = if app.company_data.agents.is_empty() {
+                "You have no agents yet. Add one on Team, then give it a task.".to_owned()
+            } else {
+                sentence.sub
+            };
+            lines.push(Line::from(Span::styled(
+                sub,
+                Style::default().fg(palette.text_secondary),
+            )));
+
+            if app.company_data.partial_error {
+                lines.push(Line::from(Span::styled(
+                    "Part of this could not be loaded, so it may be incomplete. Press r to try again.",
+                    Style::default().fg(palette.text_muted),
+                )));
+            }
+
+            // What needs you (cards on raised surface).
+            if !res.needs.is_empty() {
+                lines.push(Line::raw(""));
+                let shown = visible_needs(&res.needs, app.show_all_needs);
+                for item in shown {
+                    push_need_card(
+                        &mut lines,
+                        item,
+                        app,
+                        &name_of,
+                        &tasks_by_id,
+                        now_ms,
+                        palette,
+                    );
+                }
+                if res.needs.len() > NEEDS_SHOWN {
+                    let toggle = if app.show_all_needs {
+                        "[e] Show fewer".into()
+                    } else {
+                        format!("[e] Show all {}", res.needs.len())
+                    };
+                    lines.push(Line::from(Span::styled(
+                        toggle,
+                        Style::default().fg(palette.text_secondary),
+                    )));
+                }
+            }
+
+            // Running now.
+            if !res.running.is_empty() {
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled(
+                    "Running now",
+                    Style::default().fg(palette.text_muted),
+                )));
+                for run in &res.running {
+                    let name = name_of(&run.agent_id);
+                    let task_part = run
+                        .task_id
+                        .as_ref()
+                        .and_then(|tid| tasks_by_id.get(tid.as_str()))
+                        .map(|t| format!(" on {}", t.title))
+                        .unwrap_or_default();
+                    let duration = short_duration(run.started_at.unwrap_or(run.created_at), now_ms);
+                    let step = app
+                        .company_data
+                        .run_logs
+                        .get(&run.id)
+                        .map(|entries| latest_step(entries))
+                        .unwrap_or_else(|| "Working.".into());
+                    lines.push(Line::from(vec![
+                        Span::styled("● ", water_glyph_style(palette)),
+                        Span::styled(
+                            name,
+                            Style::default()
+                                .fg(palette.text)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            format!(" is working{task_part}"),
+                            Style::default().fg(palette.text),
+                        ),
+                        Span::styled(
+                            format!("  ({duration})"),
+                            Style::default().fg(palette.text_muted),
+                        ),
+                    ]));
+                    lines.push(Line::from(vec![
+                        Span::raw("  "),
+                        Span::styled(step, Style::default().fg(palette.text_secondary)),
+                    ]));
+                }
+            }
+
+            // Finished today (shown when state != Needs, matching web HomePage).
+            if res.state != AgentsState::Needs {
+                lines.push(Line::raw(""));
+                lines.push(Line::from(Span::styled(
+                    "Finished today",
+                    Style::default().fg(palette.text_muted),
+                )));
+                let done = finished_today(&app.company_data.runs, now_ms, 5);
+                if done.is_empty() {
+                    lines.push(Line::from(Span::styled(
+                        "Nothing has finished today.",
+                        Style::default().fg(palette.text_muted),
+                    )));
+                } else {
+                    for run in &done {
+                        push_finished_row(&mut lines, run, &name_of, &tasks_by_id, now_ms, palette);
+                    }
+                }
+            }
+        }
+    }
+
+    render_scrolled(frame, area, lines, app.scroll, palette);
+}
+
+fn push_need_card(
+    lines: &mut Vec<Line<'static>>,
+    item: &NeedItem,
+    app: &AppState,
+    name_of: &impl Fn(&AgentId) -> String,
+    tasks_by_id: &HashMap<&str, &Task>,
+    now_ms: i64,
+    palette: &Palette,
+) {
+    let card_bg = palette.raised_bg;
+    let strong = Style::default()
+        .fg(palette.text)
+        .bg(card_bg)
+        .add_modifier(Modifier::BOLD);
+    let body = Style::default().fg(palette.text).bg(card_bg);
+    let meta = Style::default().fg(palette.text_secondary).bg(card_bg);
+    let amber = amber_text_style(palette).bg(card_bg);
+    let lead = Span::styled(" ", body);
+
+    match item {
+        NeedItem::SpendFault { .. } => {
+            lines.push(Line::from(vec![
+                lead.clone(),
+                Span::styled("Spend could not be recorded.", strong),
+            ]));
+            lines.push(Line::from(vec![
+                lead,
+                Span::styled(
+                    "No run starts until you acknowledge it. The missing spend is not reconstructed.",
+                    meta,
+                ),
+            ]));
+        }
+        NeedItem::CompanyBudget { .. } => {
+            let reset = next_month_reset_utc(now_ms);
+            lines.push(Line::from(vec![
+                lead.clone(),
+                Span::styled("Raise the monthly budget to start again.", strong),
+            ]));
+            lines.push(Line::from(vec![
+                lead,
+                Span::styled(format!("Or wait: it resets on {reset}."), meta),
+            ]));
+        }
+        NeedItem::ToolNotConnected { tool, agents, runs } => {
+            let extra = if tool.state == HarnessState::NotInstalled {
+                " Install it first, then connect it."
+            } else {
+                ""
+            };
+            lines.push(Line::from(vec![
+                lead.clone(),
+                Span::styled(tool.label.clone(), strong),
+                Span::styled(" is not connected.", body),
+            ]));
+            lines.push(Line::from(vec![
+                lead,
+                Span::styled(
+                    format!("{}{extra}", waiting_words(&tool.label, agents, runs)),
+                    meta,
+                ),
+            ]));
+        }
+        NeedItem::Approval { approval } => {
+            let where_text = if let Some(ext) = &approval.external {
+                format!("Calls {} on {}. ", ext.tool, ext.connector_name)
+            } else if let Some(task) = approval
+                .task_id
+                .as_ref()
+                .and_then(|id| tasks_by_id.get(id.as_str()))
+            {
+                format!("Task #{}: {}. ", task.number, task.title)
+            } else {
+                String::new()
+            };
+            lines.push(Line::from(vec![
+                lead.clone(),
+                Span::styled(name_of(&approval.agent_id), strong),
+                Span::styled(format!(" asks: {}", as_sentence(&approval.title)), body),
+            ]));
+            lines.push(Line::from(vec![
+                lead,
+                Span::styled(
+                    format!(
+                        "{where_text}Asked {}.",
+                        ago_words(approval.created_at, now_ms)
+                    ),
+                    meta,
+                ),
+            ]));
+        }
+        NeedItem::HeldAgent { agent } => {
+            let budget: Option<&Budget> =
+                app.company_data.budgets.budgets.iter().find(|b| {
+                    b.scope == BudgetScope::Agent && b.agent_id.as_ref() == Some(&agent.id)
+                });
+            let spent = app
+                .company_data
+                .costs
+                .as_ref()
+                .and_then(|rows| rows.iter().find(|r| r.agent_id.as_ref() == Some(&agent.id)))
+                .map(|r| r.cost_e7.saturating_add(r.estimated_cost_e7));
+            let amounts = match (budget, spent) {
+                (Some(b), Some(s)) => {
+                    format!(
+                        "{} of {} this month. ",
+                        format_money_e7(s),
+                        format_money_e7(b.limit_e7)
+                    )
+                }
+                _ => String::new(),
+            };
+            lines.push(Line::from(vec![
+                lead.clone(),
+                Span::styled(agent.name.clone(), strong),
+                Span::styled(" has used up its budget and is held.", body),
+            ]));
+            lines.push(Line::from(vec![
+                lead,
+                Span::styled(
+                    format!(
+                        "{amounts}No new run starts for it until you raise its budget or the month ends."
+                    ),
+                    meta,
+                ),
+            ]));
+        }
+        NeedItem::Proposal { proposal } => {
+            let author = &proposal.author.name;
+            lines.push(Line::from(vec![
+                lead.clone(),
+                Span::styled(author.clone(), strong),
+                Span::styled(
+                    format!(" wrote a memory page, {}.", proposal_title(proposal)),
+                    body,
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                lead,
+                Span::styled("It waits for your review before agents can read it.", meta),
+            ]));
+        }
+        NeedItem::FailedRun { run } => {
+            let task_part = run
+                .task_id
+                .as_ref()
+                .and_then(|id| tasks_by_id.get(id.as_str()))
+                .map(|t| format!(" on {}", t.title))
+                .unwrap_or_default();
+            lines.push(Line::from(vec![
+                lead.clone(),
+                Span::styled(name_of(&run.agent_id), strong),
+                Span::styled(format!("'s run{task_part} failed."), body),
+            ]));
+            lines.push(Line::from(vec![
+                lead,
+                Span::styled("Failed", amber),
+                Span::styled(
+                    format!(
+                        " {}. Open it to see what happened.",
+                        ago_words(run.finished_at.unwrap_or(run.updated_at), now_ms)
+                    ),
+                    meta,
+                ),
+            ]));
+        }
+    }
+    lines.push(Line::raw(""));
+}
+
+fn push_finished_row(
+    lines: &mut Vec<Line<'static>>,
+    run: &Run,
+    name_of: &impl Fn(&AgentId) -> String,
+    tasks_by_id: &HashMap<&str, &Task>,
+    now_ms: i64,
+    palette: &Palette,
+) {
+    let name = name_of(&run.agent_id);
+    let task = run
+        .task_id
+        .as_ref()
+        .and_then(|id| tasks_by_id.get(id.as_str()).copied());
+    let ended = match run.status {
+        RunStatus::Failed => Some("failed"),
+        RunStatus::Cancelled => Some("was cancelled"),
+        RunStatus::TimedOut => Some("timed out"),
+        _ => None,
+    };
+    let headline = match (ended, task) {
+        (Some(word), Some(t)) => format!("'s run on {} {word}", t.title),
+        (Some(word), None) => format!("'s run {word}"),
+        (None, Some(t)) => format!(" worked on {}", t.title),
+        (None, None) => " finished a run".into(),
+    };
+    let ago = short_ago(run.finished_at.unwrap_or(run.updated_at), now_ms);
+    lines.push(Line::from(vec![
+        Span::styled("○ ", Style::default().fg(palette.text_muted)),
+        Span::styled(
+            name,
+            Style::default()
+                .fg(palette.text)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(headline, Style::default().fg(palette.text)),
+        Span::styled(
+            format!("  ({ago})"),
+            Style::default().fg(palette.text_muted),
+        ),
+    ]));
+
+    let mut meta_parts = Vec::new();
+    if run.status == RunStatus::Failed {
+        meta_parts.push("▲ Failed.".into());
+    } else if run.status == RunStatus::TimedOut {
+        meta_parts.push("▲ Timed out.".into());
+    }
+    if let Some(t) = task {
+        meta_parts.push(format!("Task #{}.", t.number));
+    }
+    if let Some(cost) = run.cost_e7 {
+        meta_parts.push(format!("Cost {}.", format_money_e7(cost)));
+    } else if let Some(est) = run.estimated_cost_e7 {
+        meta_parts.push(format!("Estimated cost {}.", format_money_e7(est)));
+    }
+    if !meta_parts.is_empty() {
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                meta_parts.join(" "),
+                Style::default().fg(palette.text_secondary),
+            ),
+        ]));
+    }
+}
+
+fn render_scrolled(
+    frame: &mut Frame,
+    area: Rect,
+    lines: Vec<Line<'static>>,
+    scroll: u16,
+    palette: &Palette,
+) {
+    let p = Paragraph::new(lines)
+        .style(Style::default().bg(palette.page_bg))
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0));
+    frame.render_widget(p, area);
+}
+
+fn render_keybar(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
+    let mut text = String::from("1-4 Nav  m More  j/k Scroll  r Refresh  ? Help  q Quit");
+    if app.companies.len() > 1 {
+        text.insert_str(17, "c Company  ");
+    }
+    let bar = Paragraph::new(truncate(&text, area.width as usize))
+        .style(Style::default().bg(palette.side_bg).fg(palette.text_muted));
+    frame.render_widget(bar, area);
+}
+
+fn render_more_overlay(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
+    let popup = centered_rect(30, 11, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(" More ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.line))
+        .style(Style::default().bg(palette.raised_bg).fg(palette.text));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let lines: Vec<Line<'static>> = Screen::MORE
+        .iter()
+        .enumerate()
+        .map(|(i, screen)| {
+            let selected = i == app.more_index;
+            let marker = if selected { "▸ " } else { "  " };
+            let style = if selected {
+                nav_style(palette, true)
+            } else {
+                Style::default()
+                    .fg(palette.text_secondary)
+                    .bg(palette.raised_bg)
+            };
+            Line::from(Span::styled(
+                format!("{marker}{} {}", screen.shortcut(), screen.label()),
+                style,
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_company_picker(frame: &mut Frame, area: Rect, app: &AppState, palette: &Palette) {
+    let height = (app.companies.len() as u16 + 4).min(area.height.saturating_sub(2));
+    let popup = centered_rect(36, height, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(" Switch company ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.line))
+        .style(Style::default().bg(palette.raised_bg).fg(palette.text));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let lines: Vec<Line<'static>> = app
+        .companies
+        .iter()
+        .enumerate()
+        .map(|(i, company)| {
+            let selected = i == app.company_picker_index;
+            let current = app.active_company_id.as_ref() == Some(&company.id);
+            let marker = if selected { "▸ " } else { "  " };
+            let suffix = if current { " (current)" } else { "" };
+            let style = if selected {
+                nav_style(palette, true)
+            } else {
+                Style::default()
+                    .fg(palette.text_secondary)
+                    .bg(palette.raised_bg)
+            };
+            Line::from(Span::styled(
+                format!("{marker}{}{suffix}", company.name),
+                style,
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn render_help_overlay(frame: &mut Frame, area: Rect, palette: &Palette) {
+    let popup = centered_rect(54, 14, area);
+    frame.render_widget(Clear, popup);
+    let block = Block::default()
+        .title(" Keys ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(palette.line))
+        .style(Style::default().bg(palette.raised_bg).fg(palette.text));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let lines = vec![
+        Line::from("1 / 2 / 3 / 4   Home, Tasks, Team, Memory"),
+        Line::from("m               More (Runs, Projects, Spending, ...)"),
+        Line::from("5..0 ,          Jump directly to a More screen"),
+        Line::from("e               Expand / collapse Home needs"),
+        Line::from("c               Switch company"),
+        Line::from("j / k  ↑ / ↓    Scroll"),
+        Line::from("r               Refresh from server"),
+        Line::from("? / Esc         Toggle or close help"),
+        Line::from("q / Ctrl-C      Quit"),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines).style(Style::default().fg(palette.text_secondary)),
+        inner,
+    );
+}
+
+fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
+    let w = width.min(area.width);
+    let h = height.min(area.height);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    Rect::new(x, y, w, h)
+}
+
+fn nav_style(palette: &Palette, active: bool) -> Style {
+    if !active {
+        return Style::default().fg(palette.text_secondary);
+    }
+    if palette.is_plain {
+        Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    } else {
+        Style::default()
+            .fg(palette.text)
+            .bg(palette.current_bg)
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
+fn amber_text_style(palette: &Palette) -> Style {
+    if palette.is_plain {
+        Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        Style::default().fg(palette.light)
+    }
+}
+
+/// Water is ONLY for running glyphs/indicators, never for text.
+fn water_glyph_style(palette: &Palette) -> Style {
+    if palette.is_plain {
+        Style::default().add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(palette.water)
+    }
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        text.to_owned()
+    } else if max_chars == 1 {
+        "…".into()
+    } else {
+        let cut: String = text.chars().take(max_chars - 1).collect();
+        format!("{cut}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use zerohead_core::governance::{Approval, ApprovalStatus, BudgetsListResult};
+    use zerohead_core::{
+        AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, ApprovalId, Company, CompanyId, Run,
+        RunId, RunStatus,
+    };
+
+    use crate::state::{CompanyData, ConnectionStatus, Screen};
+
+    fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn sample_app() -> AppState {
+        let company_id = CompanyId::from("c1");
+        let ada = Agent {
+            id: AgentId::from("a1"),
+            name: "Ada".into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: serde_json::json!({}),
+            status: AgentStatus::Active,
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            limited_until: None,
+            budget_blocked: false,
+            usage_limited_until: None,
+            hold_reason: None,
+            holds: vec![],
+            instructions: String::new(),
+            instructions_author: None,
+            instructions_updated_at: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        let approval = Approval {
+            id: ApprovalId::from("ap1"),
+            kind: "action".into(),
+            title: "Run database migration".into(),
+            details: String::new(),
+            agent_id: ada.id.clone(),
+            run_id: RunId::from("r1"),
+            task_id: None,
+            blocked_task: false,
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decided_at: None,
+            reason: None,
+            external: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        };
+        let running = Run {
+            id: RunId::from("r2"),
+            agent_id: ada.id.clone(),
+            task_id: None,
+            status: RunStatus::Running,
+            started_at: Some(10_000),
+            finished_at: None,
+            exit_code: None,
+            error: None,
+            session_id: None,
+            result_text: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_e7: None,
+            estimated_cost_e7: None,
+            seen_at: None,
+            created_at: 10_000,
+            updated_at: 10_000,
+        };
+        AppState {
+            computer_label: "This computer".into(),
+            server_info: None,
+            connection: ConnectionStatus::Connected,
+            companies: vec![Company {
+                id: company_id.clone(),
+                name: "Acme".into(),
+                created_at: 1_000,
+                updated_at: 1_000,
+            }],
+            active_company_id: Some(company_id),
+            company_data: CompanyData {
+                loaded: true,
+                agents: vec![ada],
+                approvals: vec![approval],
+                budgets: BudgetsListResult {
+                    budgets: vec![],
+                    fault: None,
+                },
+                runs: vec![running],
+                ..CompanyData::default()
+            },
+            ..AppState::default()
+        }
+    }
+
+    #[test]
+    fn renders_home_at_80x24_and_120x40_and_placeholder_screens() {
+        let mut app = sample_app();
+
+        for (width, height) in [(80, 24), (120, 40)] {
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| render(frame, &app, 190_000, ColorMode::TrueColor))
+                .unwrap();
+            let text = buffer_text(&terminal);
+            assert!(text.contains("zerohead"), "{width}x{height}:\n{text}");
+            assert!(text.contains("Acme"), "{width}x{height}:\n{text}");
+            assert!(
+                text.contains("One thing needs you."),
+                "{width}x{height}:\n{text}"
+            );
+            assert!(
+                text.contains("Run database migration"),
+                "{width}x{height}:\n{text}"
+            );
+            assert!(text.contains("Running now"), "{width}x{height}:\n{text}");
+        }
+
+        // Narrow terminal (< 72 cols) collapses sidebar without panicking.
+        let mut narrow = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        narrow
+            .draw(|frame| render(frame, &app, 190_000, ColorMode::Plain))
+            .unwrap();
+        let text = buffer_text(&narrow);
+        assert!(text.contains("One thing needs you."), "60x20:\n{text}");
+
+        // Other screens show a one-line "Not built yet" placeholder.
+        app.screen = Screen::Tasks;
+        let mut tasks_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        tasks_term
+            .draw(|frame| render(frame, &app, 190_000, ColorMode::Ansi256))
+            .unwrap();
+        let text = buffer_text(&tasks_term);
+        assert!(text.contains("Tasks"), "{text}");
+        assert!(text.contains("Not built yet"), "{text}");
+    }
+
+    #[test]
+    fn water_is_never_text_and_plain_mode_emits_no_colours() {
+        let app = sample_app();
+
+        // In TrueColor, water (#9fcdc4) must never be used on any alphanumeric text cell.
+        let mut tc = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        tc.draw(|frame| render(frame, &app, 190_000, ColorMode::TrueColor))
+            .unwrap();
+        let water = ratatui::style::Color::Rgb(0x9f, 0xcd, 0xc4);
+        let buf = tc.backend().buffer();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let cell = &buf[(x, y)];
+                if cell.fg == water {
+                    assert!(
+                        !cell.symbol().chars().any(char::is_alphanumeric),
+                        "water used on text cell {:?} at ({x},{y})",
+                        cell.symbol()
+                    );
+                }
+            }
+        }
+
+        // In Plain (NO_COLOR), every cell uses Color::Reset for fg and bg.
+        let mut plain = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        plain
+            .draw(|frame| render(frame, &app, 190_000, ColorMode::Plain))
+            .unwrap();
+        let buf = plain.backend().buffer();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let cell = &buf[(x, y)];
+                assert_eq!(cell.fg, ratatui::style::Color::Reset, "fg at ({x},{y})");
+                assert_eq!(cell.bg, ratatui::style::Color::Reset, "bg at ({x},{y})");
+            }
+        }
+
+        // Very small terminal shows a graceful message without panicking.
+        let mut tiny = Terminal::new(TestBackend::new(30, 10)).unwrap();
+        tiny.draw(|frame| render(frame, &app, 190_000, ColorMode::TrueColor))
+            .unwrap();
+        let text = buffer_text(&tiny);
+        assert!(text.contains("Terminal too small"), "{text}");
+    }
+}

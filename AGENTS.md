@@ -78,9 +78,11 @@ yet verified live (`plan/06-build-log.md`).
 | `plan/05-technical-design.md` | The contract code is built against: layout, conventions, client protocol, schema, adapter interface, engine rules |
 | `plan/06-build-log.md` | Status of each layer, decisions made during the build, and what isn't verified live |
 | `plan/07-design-system-app-and-site.md` | The redesign: the agents' state, app structure and screens, the shared `design/` package, the website and its docs (Nuxt, Nuxt Studio), and the order of work. `plan/07-mockups/` holds the approved pictures |
+| `plan/09-terminal-ui.md` | Terminal UI design (`zerohead tui`, `ratatui` + `crossterm`), local `/ws` auto-pairing, screen map, terminal colour mapping, small-terminal layouts and milestones |
 | `PRODUCT.md` | What zerohead is, who it is for, its voice and principles. Read it before any design or copy work |
 | `DESIGN.md` | The look (stone, water and light): tokens in the frontmatter, rules in the body. Read it before touching how anything looks |
-| `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `memory`, `connectors`, `engine`, `server`, `link` (the Connect client), `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
+| `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `memory`, `connectors`, `engine`, `server`, `link` (the Connect client), `tui` (terminal UI), `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
+| `crates/tui/` | The terminal UI (`zerohead tui`, `plan/09-terminal-ui.md`): `ratatui` + `crossterm`, local auto-pairing via `instance.sqlite` + `/api/pair` (`<data dir>/tui-device.json`, mode `0600`), `/ws` live event client, shell navigation and read-only Home (milestone 1) |
 | `crates/link/` | The computer's Connect client: device-code sign-in, password sign-in and sign-up for the owner, the computer's side of pairing codes, relay socket, HPKE sessions, access-pass checks, push. Feature `test-support` has a stand-in service and a test device for other crates' tests. `crates/link/README.md` |
 | `crates/server/src/connect/` | Connect inside the server (`pairing.rs`: linking from the app and the pairing code, `connect.account` / `pair_start` / `pair_cancel` / `remove_device`): the private link file (`connect-link.json`), the supervisor that keeps the link in step with it, remote sessions (served by `ws::serve`), refusals, status, pushes through the service |
 | `connect/` | The hosted Connect service (TypeScript, Cloudflare Workers): accounts, relay, access passes, push relay, pairing by code (`src/db/pairing.ts`, `migrations/0003_pairing.sql`). `connect/PROTOCOL.md` is the wire contract; `connect/README.md` |
@@ -137,6 +139,7 @@ website with its docs (`site/`).
   `/tasks/:id`) are drawn after the mockup too, with Newsreader titles; Team is the Agents screen
   (route `/agents`). Runs, Projects, Spending, Connectors, Activity, Approvals and Settings are
   under More.
+- **Terminal UI:** `crates/tui` (`ratatui` 0.30 + `crossterm` 0.29, MIT), launched with `zerohead tui`. Signs in to the local `/ws` by saving a paired device credential in `<data dir>/tui-device.json` (mode `0600` on Unix; auto-paired through `instance.sqlite` + `POST /api/pair`). Uses `DESIGN.md`'s dark stone/water/light palette in true colour and 256-colour, with a plain `NO_COLOR` fallback. Milestone 1 ships the shell navigation and read-only Home (`plan/09-terminal-ui.md`).
 - **Website:** Nuxt 4 + Nuxt UI + Nuxt Content in `site/`, generated as static files and hosted on
   Cloudflare Workers static assets. Colours, fonts and corners only from `design/`, bridged to Nuxt UI's
   `--ui-*` variables in `site/app/assets/css/main.css`; dark by default, light when the system asks (no
@@ -197,6 +200,7 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
 | Regenerate TypeScript types | `cargo test -p zerohead-core`, then commit `web/src/api/generated/` |
 | Run the server | `cargo run -p zerohead -- serve` (settings: `plan/05` §2). If an installed zerohead runs, add `--port` and `--home` |
 | Pair a device | `cargo run -p zerohead -- pair` |
+| Terminal UI | `cargo run -p zerohead -- tui` (connects to the local server at `--bind`/`--port` using `--home`; auto-pairs into `<data dir>/tui-device.json`) |
 | Is it running? | `cargo run -p zerohead -- status` |
 | Agent tools | `cargo run -p zerohead -- harness status` (also `install <name>`, `connect <name> [--path <file>]`, `disconnect <name>`): works on the data directory, no server needed. Tests and e2e connect the stand-in program this way; no test may run a real harness or installer or find one on the real `PATH` (`HarnessOptions::search`, the e2e server's own `PATH`) |
 | Link to Connect | `cargo run -p zerohead -- connect --url <https service>` (`--relink` to replace a link); `connect status`, `connect refuse <id>`, `connect allow <id>`, `disconnect`. Plain http only for a loopback address |
