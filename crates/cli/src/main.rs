@@ -81,8 +81,9 @@ enum Command {
     #[command(args_conflicts_with_subcommands = true)]
     Connect {
         /// The Connect service address: https, or http to a loopback address for development.
-        #[arg(long)]
-        url: Option<String>,
+        /// A service you run yourself works the same way.
+        #[arg(long, env = "ZEROHEAD_CONNECT_URL", default_value = zerohead_server::DEFAULT_CONNECT_URL)]
+        url: String,
         /// Link again even though the install is linked; the old link is removed.
         #[arg(long)]
         relink: bool,
@@ -235,7 +236,7 @@ fn main() -> Result<()> {
             name,
             action,
         } => match action {
-            None => connect::link(&home, url.as_deref(), relink, name.as_deref()),
+            None => connect::link(&home, &url, relink, name.as_deref()),
             Some(ConnectAction::Status) => {
                 connect::status(&home, local_address(cli.bind, cli.port))
             }
