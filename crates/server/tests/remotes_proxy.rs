@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::{IncomingFrame, PATIENCE, TestServer, fake_agent};
+use ct_codecs::{Base64UrlSafeNoPadding, Encoder};
 use serde_json::{Value, json};
 use zerohead_core::ErrorCode;
 use zerohead_link::testing::FakeService;
@@ -234,10 +235,160 @@ fn response_ids(frames: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// Builds a fresh valid Web Push subscription at runtime (no fixed keys in source).
+fn test_push_subscription() -> Value {
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    let secret = loop {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).unwrap();
+        if let Ok(key) = p256::SecretKey::from_slice(&bytes) {
+            break key;
+        }
+    };
+    let mut auth = [0u8; 16];
+    getrandom::fill(&mut auth).unwrap();
+    let p256dh = Base64UrlSafeNoPadding::encode_to_string(
+        secret.public_key().to_sec1_point(false).as_bytes(),
+    )
+    .unwrap();
+    let auth = Base64UrlSafeNoPadding::encode_to_string(auth).unwrap();
+    json!({
+        "subscription": {
+            "endpoint": "https://push.example.test/sub/work-separation",
+            "keys": {
+                "p256dh": p256dh,
+                "auth": auth,
+            }
+        }
+    })
+}
+
+async fn until_live_channels(
+    service: &FakeService,
+    computer_id: &str,
+    expected: usize,
+    bound: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        if service.live_device_channels(computer_id) == expected {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "live_device_channels stayed {} (expected {expected})",
+            service.live_device_channels(computer_id)
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Connects a local `/ws` client with a small TCP receive buffer, logs into `remote_id`, and
+/// returns the raw WebSocket stream so the test can deliberately never read from it.
+async fn login_stalled_remote(
+    work: &TestServer,
+    remote_id: &str,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    Value,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let token = work.pair("Stalled laptop").await;
+    let tcp = tokio::net::TcpSocket::new_v4().unwrap();
+    let _ = tcp.set_recv_buffer_size(16 * 1024);
+    let stream = tcp.connect(work.server.address()).await.unwrap();
+    let url = format!("ws://{}/ws", work.server.address());
+    let (mut socket, _) = tokio_tungstenite::client_async(url, stream).await.unwrap();
+    socket
+        .send(Message::text(
+            json!({
+                "id": "login",
+                "method": "auth.login",
+                "params": {"token": token, "remote_id": remote_id}
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    let login = match tokio::time::timeout(PATIENCE, socket.next())
+        .await
+        .expect("login timed out")
+    {
+        Some(Ok(Message::Text(text))) => {
+            let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+            assert_eq!(frame["ok"], Value::Bool(true), "{frame}");
+            frame["result"].clone()
+        }
+        other => panic!("unexpected login frame: {other:?}"),
+    };
+    (socket, login)
+}
+
+async fn fill_stalled_proxy(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    company_id: &str,
+    path: &str,
+) {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
+    // 40 blocked requests with large ids (~10 MiB of immediate local answers) PLUS 20 remote
+    // `memory.read` requests (~4 MiB of remote answers) guarantee the local `/ws` TCP buffer is
+    // completely full while the client never reads a single byte.
+    let pad = "p".repeat(128 * 1024);
+    for i in 1..=30 {
+        let req = json!({
+            "id": format!("blk-{i}-{pad}"),
+            "method": "remotes.list",
+            "params": {},
+        })
+        .to_string();
+        if tokio::time::timeout(Duration::from_millis(500), socket.send(Message::text(req)))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    for i in 1..=20 {
+        let req = json!({
+            "id": format!("read-{i}"),
+            "method": "memory.read",
+            "params": {"company_id": company_id, "path": path},
+        })
+        .to_string();
+        if tokio::time::timeout(Duration::from_millis(500), socket.send(Message::text(req)))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_task_on_the_other_computer_streams_here_and_stays_off_this_computer() {
     let mut pair = pair(false).await;
     let remote_id = remember(&mut pair).await;
+
+    // Register a real push subscription on Work and prove its push pipeline is live before
+    // running push-worthy events (a failed run and an approval request) on Home through the proxy.
+    pair.work_client
+        .ok("push.subscribe", test_push_subscription())
+        .await;
+    pair.work_client.ok("push.test", json!({})).await;
+    let push_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while pair.pushes.0.load(Ordering::SeqCst) < 1 {
+        assert!(
+            tokio::time::Instant::now() < push_deadline,
+            "Work's own push.test never reached CountingPush"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pushes_before = pair.pushes.0.load(Ordering::SeqCst);
+
     let (mut proxy, login) = login_remote(&pair.work, &remote_id).await;
     assert_eq!(login["device"]["name"], "Laptop");
     assert!(login["server"]["api_level"].as_u64().unwrap() >= 7);
@@ -314,6 +465,71 @@ async fn a_task_on_the_other_computer_streams_here_and_stays_off_this_computer()
         .await;
     assert_eq!(done["task"]["status"], "done");
 
+    // Run two push-worthy actions on Home through the proxy: a failing run and an approval
+    // request. Either one would trigger a push on Work if remote events reached Work's engine.
+    let failing_agent = proxy
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": company_id,
+                "name": "Bea",
+                "title": "Tester",
+                "adapter": "claude_code",
+                "adapter_config": fake_agent("fail"),
+            }),
+        )
+        .await["agent"]
+        .clone();
+    proxy
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": company_id,
+                "title": "Fail on Home",
+                "assignee_agent_id": failing_agent["id"],
+            }),
+        )
+        .await;
+    let failed = proxy.event_named("run.finished").await;
+    assert_eq!(failed["data"]["run"]["status"], "failed");
+
+    let approval_agent = proxy
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": company_id,
+                "name": "Cy",
+                "title": "Planner",
+                "adapter": "claude_code",
+                "adapter_config": fake_agent("ask_approval"),
+            }),
+        )
+        .await["agent"]
+        .clone();
+    proxy
+        .ok(
+            "tasks.create",
+            json!({
+                "company_id": company_id,
+                "title": "Ask approval on Home",
+                "assignee_agent_id": approval_agent["id"],
+            }),
+        )
+        .await;
+    let mut saw_approval = false;
+    loop {
+        let event = proxy.event().await;
+        if event["event"] == "approval.requested" {
+            saw_approval = true;
+        }
+        if event["event"] == "run.finished" {
+            break;
+        }
+    }
+    assert!(saw_approval, "Home emitted approval.requested");
+    // Give Work's async push listener a moment in case anything leaked into Work's engine.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
     assert_eq!(
         pair.work.server.store().list_companies().unwrap().len(),
         0,
@@ -324,7 +540,17 @@ async fn a_task_on_the_other_computer_streams_here_and_stays_off_this_computer()
         !companies.exists() || std::fs::read_dir(&companies).unwrap().next().is_none(),
         "this computer wrote a company database"
     );
-    assert_eq!(pair.pushes.0.load(Ordering::SeqCst), 0, "a push was sent");
+    assert_eq!(
+        pair.pushes.0.load(Ordering::SeqCst),
+        pushes_before,
+        "a remote failure or approval triggered a local push on Work"
+    );
+    let work_usage = pair.work_client.ok("usage.windows", json!({})).await;
+    assert_eq!(
+        work_usage["windows"].as_array().unwrap().len(),
+        0,
+        "this computer recorded a usage window from the other computer"
+    );
     assert_eq!(pair.home.server.store().list_companies().unwrap().len(), 1);
 
     let blocked = [
@@ -375,6 +601,9 @@ async fn a_task_on_the_other_computer_streams_here_and_stays_off_this_computer()
         assert_eq!(error.code, code, "{method}");
         assert_eq!(error.message, message, "{method}");
     }
+    // Binary frames are ignored on `/ws` (matching `WsTransport::recv`) and must not close the
+    // proxy.
+    proxy.send_binary(vec![0x01, 0x02, 0x03]).await;
     // Forwarded: the next answer still matches this request's id.
     proxy.ok("connect.pair_cancel", json!({})).await;
     proxy.ok("companies.list", json!({})).await;
@@ -404,6 +633,10 @@ async fn close_codes_report_the_relay_and_never_replay_a_request() {
     );
     pair.service.set_override_access_pass_computer_key(None);
 
+    pair.service.refuse_next_access_pass(429, "rate_limited");
+    let (code, reason, texts) = login_closes(&pair.work, &remote_id).await;
+    assert_eq!((code, reason.as_str()), (4009, "rate_limited"), "{texts:?}");
+
     pair.service.set_down(true);
     let (code, reason, texts) = login_closes(&pair.work, &remote_id).await;
     assert_eq!(
@@ -422,12 +655,10 @@ async fn close_codes_report_the_relay_and_never_replay_a_request() {
     let (code, reason, texts) = until_close(&mut proxy).await;
     assert_eq!((code, reason.as_str()), (4002, "computer_offline"));
     let ids = response_ids(&texts);
-    assert_eq!(
-        ids.iter().filter(|id| id.as_str() == "7").count(),
-        ids.iter().filter(|id| id.as_str() == "7").count().min(1),
+    assert!(
+        ids.iter().filter(|id| id.as_str() == "7").count() <= 1,
         "companies.list was sent more than once: {texts:?}"
     );
-    assert!(ids.iter().filter(|id| id.as_str() == "7").count() <= 1);
     until_reconnected(&pair.service, &mut pair.home_client).await;
 
     let (mut proxy, login) = login_remote(&pair.work, &remote_id).await;
@@ -526,4 +757,245 @@ async fn removing_the_row_closes_the_open_proxy() {
     assert_eq!((code, reason.as_str()), (4004, "device_removed"));
     pair.home.stop().await;
     pair.work.stop().await;
+}
+
+#[tokio::test]
+async fn a_stalled_reader_still_tears_down_on_revoke_remove_and_shutdown() {
+    let mut pair = pair(false).await;
+    let remote_id = remember(&mut pair).await;
+    let home_computer =
+        pair.home_client.ok("connect.status", json!({})).await["status"]["computer_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let company = pair
+        .home_client
+        .ok("companies.create", json!({"name": "Big"}))
+        .await["company"]
+        .clone();
+    let company_id = company["id"].as_str().unwrap().to_owned();
+    let content = format!("# Big\n\n{}\n", "x".repeat(200 * 1024));
+    pair.home_client
+        .ok(
+            "memory.write",
+            json!({
+                "company_id": company_id,
+                "path": "knowledge/big.md",
+                "content": content,
+                "message": "seed big page",
+            }),
+        )
+        .await;
+
+    // 1. Stalled reader + local device revocation.
+    let (mut stalled_revoke, login) = login_stalled_remote(&pair.work, &remote_id).await;
+    let device_id = login["device"]["id"].as_str().unwrap().to_owned();
+    until_live_channels(&pair.service, &home_computer, 1, Duration::from_secs(3)).await;
+    fill_stalled_proxy(&mut stalled_revoke, &company_id, "knowledge/big.md").await;
+    // Wait briefly so Work's proxy task is blocked inside `socket.send`.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    pair.work_client
+        .ok("devices.revoke", json!({"device_id": device_id}))
+        .await;
+    until_live_channels(&pair.service, &home_computer, 0, Duration::from_secs(4)).await;
+    drop(stalled_revoke);
+
+    // 2. Stalled reader + `remotes.remove` (with `DELETE /v1/devices/me` failing so only the
+    // local proxy teardown can close the relay channel).
+    let (mut stalled_remove, _) = login_stalled_remote(&pair.work, &remote_id).await;
+    until_live_channels(&pair.service, &home_computer, 1, Duration::from_secs(3)).await;
+    fill_stalled_proxy(&mut stalled_remove, &company_id, "knowledge/big.md").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let (delete_entered, release_delete) = pair.service.pause_next_delete_device_me();
+    let release = tokio::spawn(async move {
+        let _ = delete_entered.await;
+        let _ = release_delete.send(true);
+    });
+    pair.work_client
+        .ok("remotes.remove", json!({"remote_id": remote_id}))
+        .await;
+    release.await.unwrap();
+    until_live_channels(&pair.service, &home_computer, 0, Duration::from_secs(4)).await;
+    drop(stalled_remove);
+
+    // 3. Stalled reader + server shutdown.
+    let remote_id = remember(&mut pair).await;
+    let (mut stalled_stop, _) = login_stalled_remote(&pair.work, &remote_id).await;
+    until_live_channels(&pair.service, &home_computer, 1, Duration::from_secs(3)).await;
+    fill_stalled_proxy(&mut stalled_stop, &company_id, "knowledge/big.md").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let Pair {
+        service,
+        home,
+        work,
+        ..
+    } = pair;
+    tokio::time::timeout(Duration::from_secs(5), work.stop())
+        .await
+        .expect("shutdown hung on a stalled proxy reader");
+    until_live_channels(&service, &home_computer, 0, Duration::from_secs(4)).await;
+    drop(stalled_stop);
+    home.stop().await;
+}
+
+#[tokio::test]
+async fn incoming_frames_flow_while_outbound_pacing_waits() {
+    let mut pair = pair(false).await;
+    let remote_id = remember(&mut pair).await;
+    let (mut proxy, login) = login_remote(&pair.work, &remote_id).await;
+    let device_id = login["device"]["id"].as_str().unwrap().to_owned();
+
+    let company = pair
+        .home_client
+        .ok("companies.create", json!({"name": "Paced"}))
+        .await["company"]
+        .clone();
+    let company_id = company["id"].as_str().unwrap().to_owned();
+    proxy
+        .ok("events.subscribe", json!({"company_id": company_id}))
+        .await;
+
+    // Fill the 59 frames / 10 s device pacer window cleanly one request at a time (Message 0 +
+    // events.subscribe = 2 frames; 57 more `companies.list` calls reach 59 without overflowing
+    // Home's 32-message per-session queue).
+    for _ in 0..57 {
+        proxy.ok("companies.list", json!({})).await;
+    }
+    // The 60th frame parks the outbound forwarder inside `DevicePacer` for ~10 s.
+    proxy
+        .send_text(r#"{"id":"pace-hit","method":"companies.list","params":{}}"#)
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Trigger an event directly on Home while the proxy's outbound side is paced.
+    pair.home_client
+        .ok(
+            "tasks.create",
+            json!({"company_id": company_id, "title": "While paced"}),
+        )
+        .await;
+
+    // The incoming `task.created` event must arrive well before the 10 s pacing window expires.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match proxy.incoming().await {
+                IncomingFrame::Json(frame) if frame["event"] == "task.created" => break,
+                IncomingFrame::Json(_) => continue,
+                IncomingFrame::Close { code, reason } => {
+                    panic!("proxy closed unexpectedly: {code} {reason}")
+                }
+            }
+        }
+    })
+    .await
+    .expect("incoming frames stalled while outbound pacing was waiting");
+
+    // Revoking the local device while outbound is still paced must also tear down promptly.
+    pair.work_client
+        .ok("devices.revoke", json!({"device_id": device_id}))
+        .await;
+    let (code, reason, _) = tokio::time::timeout(Duration::from_secs(3), until_close(&mut proxy))
+        .await
+        .expect("revoke stalled while outbound pacing was waiting");
+    assert_eq!((code, reason.as_str()), (4401, "device_refused"));
+
+    pair.home.stop().await;
+    pair.work.stop().await;
+}
+
+#[tokio::test]
+async fn open_channel_racing_remotes_remove_does_not_open_a_proxy() {
+    let mut pair = pair(false).await;
+    let remote_id = remember(&mut pair).await;
+    let home_computer =
+        pair.home_client.ok("connect.status", json!({})).await["status"]["computer_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+    // Pause `remotes.remove` inside `forget_at_service` (after `publish_removed`, before
+    // `forget_stored` deletes the row from `connect-remotes.json`).
+    let (delete_entered, release_delete) = pair.service.pause_next_delete_device_me();
+    let mut work_client = pair.work_client;
+    let remove_id = remote_id.clone();
+    let removing = tokio::spawn(async move {
+        work_client
+            .ok("remotes.remove", json!({"remote_id": remove_id}))
+            .await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), delete_entered)
+        .await
+        .expect("remotes.remove did not reach DELETE /v1/devices/me")
+        .unwrap();
+
+    // Start `auth.login { remote_id }` during the window: it subscribes after `publish_removed`,
+    // reads the still-present row, completes `DeviceChannel::connect`, then waits on `remotes_gate`
+    // in `touch_connected`.
+    let token = pair.work.pair("Racing laptop").await;
+    let mut racing = pair.work.connect().await;
+    racing
+        .send_text(
+            &json!({"id": "1", "method": "auth.login", "params": {"token": token, "remote_id": remote_id}})
+                .to_string(),
+        )
+        .await;
+    until_live_channels(&pair.service, &home_computer, 1, Duration::from_secs(5)).await;
+
+    // Release `DELETE /v1/devices/me` with a 500 error so the service leaves the relay channel up;
+    // `remotes.remove` still deletes the local row and releases `remotes_gate`.
+    let _ = release_delete.send(true);
+    tokio::time::timeout(Duration::from_secs(5), removing)
+        .await
+        .expect("remotes.remove hung")
+        .unwrap();
+
+    let (code, reason, texts) =
+        tokio::time::timeout(Duration::from_secs(5), until_close(&mut racing))
+            .await
+            .expect("racing auth.login opened a proxy instead of closing");
+    assert_eq!((code, reason.as_str()), (4004, "device_removed"));
+    assert!(
+        texts
+            .iter()
+            .all(|frame| frame.get("ok") != Some(&Value::Bool(true))),
+        "a removed remote still logged in: {texts:?}"
+    );
+    until_live_channels(&pair.service, &home_computer, 0, Duration::from_secs(4)).await;
+
+    pair.home.stop().await;
+    pair.work.stop().await;
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_an_in_flight_remote_dial() {
+    let mut pair = pair(false).await;
+    let remote_id = remember(&mut pair).await;
+    let (pass_entered, _release_pass) = pair.service.pause_next_access_pass();
+
+    let token = pair.work.pair("Dialing laptop").await;
+    let mut dialing = pair.work.connect().await;
+    dialing
+        .send_text(
+            &json!({"id": "1", "method": "auth.login", "params": {"token": token, "remote_id": remote_id}})
+                .to_string(),
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), pass_entered)
+        .await
+        .expect("dial did not reach access-pass")
+        .unwrap();
+
+    let Pair { home, work, .. } = pair;
+    let stop = tokio::spawn(async move { work.stop().await });
+    let (code, reason, texts) =
+        tokio::time::timeout(Duration::from_secs(4), until_close(&mut dialing))
+            .await
+            .expect("shutdown did not interrupt the in-flight remote dial");
+    assert_eq!((code, reason.as_str()), (1000, "server_stopping"));
+    assert!(texts.is_empty(), "{texts:?}");
+    tokio::time::timeout(Duration::from_secs(4), stop)
+        .await
+        .expect("server shutdown hung on in-flight dial")
+        .unwrap();
+    home.stop().await;
 }

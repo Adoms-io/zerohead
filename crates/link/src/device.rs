@@ -682,6 +682,7 @@ impl DeviceChannel {
                     401 => LinkError::Unlinked,
                     403 => LinkError::Refused("device_not_registered".into()),
                     404 => LinkError::Refused("computer_not_found".into()),
+                    429 => LinkError::Refused("rate_limited".into()),
                     s if s >= 500 || (300..400).contains(&s) => LinkError::Request,
                     _ => LinkError::Rejected,
                 }));

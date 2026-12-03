@@ -91,7 +91,7 @@ Each `computer_id` runs its own `ComputerRelay` Durable Object, so being a host 
 | Concurrent device sockets per target computer | `16` (`RELAY_MAX_DEVICES_PER_COMPUTER`; also `MAX_CONCURRENT_CONNECTIONS` in `crates/link/src/relay.rs`) | Local server opens a relay socket **only while a local client has an active `/ws` session bound to that remote** — never idle background connections to unviewed remotes | Relay closes with `4008 too_many_connections` → `ProblemKind: "limit"` (`15s`–`120s` backoff) |
 | Device → relay message rate | `120` msgs / `10s` (`RELAY_DEVICE_RATE_LIMIT_MAX`) | Rust device client paces outbound frames to **at most 59 frames / 10 s** (Message 0 included, matching `FramePacer` in `web/src/hosted/relaySocket.ts`), and local `ZeroheadClient` caps in-flight requests at **16 channel messages** (matching `DEFAULT_MAX_IN_FLIGHT` in `web/src/api/ws.ts`, well under the remote computer's 32-message queue cap) | Relay closes with `4009 rate_limited` → `ProblemKind: "limit"` |
 | Computer → relay message rate | `600` msgs / `10s` | Already paced by remote `crates/link` (`500` data + `90` close / `16s`) and 50 ms batching (`crates/server/src/connect/remote.rs`) | Remote closes with `4009`, devices receive `4002 computer_offline` |
-| Max E2EE payload / zerohead message | `1,048,576` B frame (`1,048,551` B piece payload), `2 MiB` joined either way | Same piece splitting/joining as `crates/server/src/connect/remote.rs` and `web/src/hosted/framing.ts` | Closes with `1009 message_too_big` → `ProblemKind: "protocol"` |
+| Max E2EE payload / zerohead message | `1,048,576` B frame (`1,048,551` B piece payload), `2 MiB` joined requests / `64 MiB` joined responses | Same piece splitting/joining as `crates/server/src/connect/remote.rs` and `web/src/hosted/framing.ts` | Closes with `1009 message_too_big` → `ProblemKind: "protocol"` |
 | `conn_id` exhaustion | `1..0xffffffff` | Same as any device | Relay closes with `4010 conn_id_exhausted` → `ProblemKind: "limit"` |
 
 **Unknown to verify later:** Device-side 59-frame/10 s pacing against the deployed Cloudflare Workers edge under simultaneous multi-tab proxying has not been measured live (`plan/05` §9 notes the same for computer-side pacing). A local `pnpm --dir connect interop` stage with synthetic transit bunching proves the margin against real workerd before any live test.
@@ -122,7 +122,7 @@ Each `computer_id` runs its own `ComputerRelay` Durable Object, so being a host 
 2. **Client → Remote:** Each UTF-8 text frame on `/ws` (max `2 MiB`) is inspected for its top-level JSON `method` and `id` only:
    - If `method` is on the non-proxied blocklist (§4.4), the local server answers locally with a JSON-RPC error and forwards nothing.
    - Otherwise, the raw UTF-8 JSON bytes are split into channel pieces (`0x01` MORE / `0x00` LAST, max `1,048,551` B, matching `crates/server/src/connect/remote.rs`), paced at ≤59 frames/10 s, encrypted with HPKE `sender_ctx.seal` (§7.4), and sent over the relay socket.
-3. **Remote → Client:** Incoming binary relay frames are verified for strict monotonic `seq`, decrypted with exported `c2d_key`/`c2d_base_nonce` (§7.5), and reassembled from channel pieces up to `2 MiB` (the same limit as a `/ws` message and as `connect/remote.rs`).
+3. **Remote → Client:** Incoming binary relay frames are verified for strict monotonic `seq`, decrypted with exported `c2d_key`/`c2d_base_nonce` (§7.5), and reassembled from channel pieces up to `64 MiB` (matching `MAX_ASSEMBLED_BYTES` in `web/src/hosted/framing.ts`; client requests remain capped at `2 MiB` on `/ws`).
    - **Batch unpacking:** The remote computer may send a JSON array batch (`[env1, env2, ...]`, `crates/server/src/connect/remote.rs`). The local proxy unpacks any array batch and sends **each envelope as its own `/ws` text frame in order**. This preserves `/ws`'s "one envelope per message" invariant (`plan/05` §3 & §9) so a future TUI never needs batch-parsing code, while `ZeroheadClient` handles single envelopes natively.
 4. **Teardown:** Closing the local `/ws` closes the relay channel with `1000`. Revoking the local `DeviceId` (`state.revoked`), removing `remote_id` (`remotes.remove`), or server shutdown closes the proxied `/ws` and relay channel immediately.
 
@@ -139,12 +139,12 @@ The local server maps every pre-socket failure and every relay/remote close to t
 | Pinned `computer_public_key` mismatch / invalid key | `4400` `computer_key_mismatch` / `invalid_computer_key` | `key_changed` | `never` |
 | Remote computer offline or dropped | `4002` `computer_offline` | `computer_offline` | `slow` (`5s`–`60s`) |
 | Remote computer reconnected / replaced | `4001` / `4005` `computer_reconnected` | `computer_replaced` | `slow` |
-| Relay or remote limits hit | `4008` / `4009` / `4010` | `limit` | `limit` (`15s`–`120s`) |
+| Relay or remote limits hit (including pre-socket `429 rate_limited`) | `4008` / `4009` / `4010` | `limit` | `limit` (`15s`–`120s`) |
 | Remote event queue lagged | `1000` `events_lagged` | `lagged` | `normal` |
 | Remote server stopping / internal error | `1000` `server_stopping` or `1011` | `restarting` | `slow` |
 | E2EE decrypt / seq / framing error | `4400` `decryption_failed` / `1002` / `1003` / `1009` | `protocol` | `normal` |
-| Network error reaching Connect or dropped relay socket (`1006`) | `4903` `network` (`SyntheticClose.network`, since RFC 6455 forbids sending `1006` on the wire) | `network` | `normal` |
-| Connect `5xx` before socket opens | `4904` `service_error` (`SyntheticClose.serviceError`) | `service_error` | `slow` |
+| Dropped relay socket (`1006`) | `4903` `network` (`SyntheticClose.network`, since RFC 6455 forbids sending `1006` on the wire) | `network` | `normal` |
+| Connect `5xx`, network/request error, or unrecognized refusal before socket opens | `4904` `service_error` (`SyntheticClose.serviceError`) | `service_error` | `slow` |
 
 When the **local** server itself drops, the local control `/ws` drops too; the app distinguishes "Cannot reach this computer's zerohead server" from a remote problem. On any remote problem screen, a **"Switch back to This computer"** button is always available.
 
@@ -213,11 +213,11 @@ All `remotes.*` methods run only on a **local, unbound** `/ws` connection (`!ses
 **Decisions while building M5:**
 
 - The `server` field of the `auth.login` answer is this computer. The other computer's version is what `connect.status` returns on the proxied socket.
-- `last_connected_at` is written after a successful dial, and only when the row is still in the file. The remotes gate is not held across the dial. A failed save is logged and the proxy still starts.
+- `last_connected_at` is written after a successful dial, and only when the row is still in the file; if the row was removed concurrently during the dial, the channel is closed and the socket closes `4004 device_removed`. The remotes gate is not held across the dial. A failed save is logged and the proxy still starts.
 - A local device revocation closes the proxy with `4401 device_refused`. A lagged or closed revocation broadcast does the same. Removing the row closes it with `4004 device_removed`, including when that broadcast lags or closes.
 - The proxy sends each piece once. A send error or a dropped channel closes the local socket and does not replay the request.
-- Before the device socket opens: `401`, `403 device_not_registered`, and `device_not_found` close with `4901 device_not_found`; `404 computer_not_found` closes with `4902 computer_not_found`; a `5xx`, a request failure, or a rejection closes with `4904 service_error`. A relay `1006` is sent as `4903 network`. Every other relay close code and reason is passed through.
-- Joined messages stop at 2 MiB, not 64 MiB.
+- Before the device socket opens: `401`, `403 device_not_registered`, and `device_not_found` close with `4901 device_not_found`; `404 computer_not_found` closes with `4902 computer_not_found`; `429 rate_limited` closes with `4009 rate_limited`; a `5xx`, a request failure, or another refusal/rejection closes with `4904 service_error`. A relay `1006` is sent as `4903 network`. Every other relay close code and reason is passed through.
+- Reassembled responses from the remote computer stop at 64 MiB (matching `web/src/hosted/framing.ts`); client requests on `/ws` remain capped at 2 MiB.
 
 ### 6.2 `API_LEVEL` 7 and older computers
 

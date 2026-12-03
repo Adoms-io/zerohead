@@ -166,8 +166,13 @@ fn warn_windows_home(home: &Path) {
     if !cfg!(windows) {
         return;
     }
-    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
-    let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+    let non_empty = |key: &str| {
+        std::env::var_os(key)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let profile = non_empty("USERPROFILE");
+    let roaming = non_empty("APPDATA");
     if let Some(warning) =
         windows_profile_warning(true, home, profile.as_deref(), roaming.as_deref())
     {
@@ -200,15 +205,17 @@ pub(crate) fn windows_profile_warning(
 }
 
 /// Whether `path` is `folder` or inside it. Windows paths are compared without regard to case.
+/// An empty `folder` matches nothing.
 fn is_inside(path: &Path, folder: &Path) -> bool {
     let fold = |component: std::path::Component<'_>| {
         component.as_os_str().to_string_lossy().to_lowercase()
     };
+    let mut folder = folder.components().map(fold).peekable();
+    if folder.peek().is_none() {
+        return false;
+    }
     let mut path = path.components().map(fold);
-    folder
-        .components()
-        .map(fold)
-        .all(|part| path.next().as_deref() == Some(part.as_str()))
+    folder.all(|part| path.next().as_deref() == Some(part.as_str()))
 }
 
 /// On Unix, a file that anyone but its owner can read or write is made owner-only (0600).
@@ -376,6 +383,25 @@ mod tests {
             windows_profile_warning(false, Path::new("/var/zerohead"), Some(&profile), None)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn empty_windows_profile_or_roaming_paths_do_not_match() {
+        let profile = PathBuf::from("/Users/Alice");
+        let empty = PathBuf::from("");
+        assert!(
+            windows_profile_warning(
+                true,
+                Path::new("/Users/Alice/AppData/Local/zerohead"),
+                Some(&profile),
+                Some(&empty),
+            )
+            .is_none(),
+            "empty APPDATA must not trigger a false roaming-profile warning"
+        );
+        let outside = windows_profile_warning(true, Path::new("/var/zerohead"), Some(&empty), None)
+            .expect("empty USERPROFILE must not suppress the outside-profile warning");
+        assert!(outside.contains("outside your user profile"), "{outside}");
     }
 
     #[test]

@@ -6,18 +6,28 @@
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use futures_util::stream::SplitSink;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, value::RawValue};
 use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use zerohead_core::{DeviceId, ErrorCode, RemoteId, Response, RpcError};
 use zerohead_link::{CloseFrame as LinkClose, DeviceChannel, DeviceError, DeviceSender, LinkError};
 
-use super::remote::{self, MAX_MESSAGE};
+use super::remote;
 
 const LAST: u8 = 0x00;
 const MORE: u8 = 0x01;
+/// Largest reassembled response from a remote computer (matches `MAX_ASSEMBLED_BYTES` in
+/// `web/src/hosted/framing.ts`). Requests from local `/ws` remain capped at 2 MiB by Axum.
+const MAX_RESPONSE: usize = 64 * 1024 * 1024;
 /// How long a close frame may take to leave. The socket is going away either way.
-const CLOSE_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const CLOSE_WAIT: Duration = Duration::from_secs(2);
+/// How long one local `/ws` text write may block before assuming the local reader is stuck.
+const LOCAL_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCAL_OUT_CAPACITY: usize = 64;
+const REMOTE_OUT_CAPACITY: usize = 64;
 
 pub(crate) struct Handoff {
     pub channel: DeviceChannel,
@@ -27,8 +37,22 @@ pub(crate) struct Handoff {
     pub revoked: broadcast::Receiver<DeviceId>,
 }
 
+enum ToLocal {
+    Text(String),
+    Close { code: u16, reason: String },
+}
+
+#[derive(Clone)]
+enum UrgentStop {
+    Close { code: u16, reason: String },
+    Drop,
+}
+
 /// Carries `socket` until either side stops. Each outbound piece is sent once.
-pub(crate) async fn run(mut socket: WebSocket, handoff: Handoff, shutdown: CancellationToken) {
+///
+/// The two directions, local writes, and control signals run concurrently so a stalled local
+/// reader or an outbound pacing wait never delays incoming frames or teardown.
+pub(crate) async fn run(socket: WebSocket, handoff: Handoff, shutdown: CancellationToken) {
     let Handoff {
         channel,
         device_id,
@@ -36,75 +60,278 @@ pub(crate) async fn run(mut socket: WebSocket, handoff: Handoff, shutdown: Cance
         mut removed,
         mut revoked,
     } = handoff;
+    let (ws_sink, mut ws_stream) = socket.split();
     let (sender, mut receiver) = channel.split();
     let _close_channel = CloseChannel(&sender);
-    let mut partial = Vec::new();
-    loop {
-        tokio::select! {
-            incoming = socket.recv() => {
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        if let Some(answer) = blocked_answer(text.as_str()) {
-                            if socket.send(Message::text(answer)).await.is_err() {
-                                return;
-                            }
-                            continue;
-                        }
-                        if let Err(error) = forward(&sender, text.as_str()).await {
-                            let (code, reason) = map_dial_error(&error);
-                            close_socket(&mut socket, code, &reason).await;
-                            return;
-                        }
-                    }
-                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                    _ => return,
+
+    let stop = CancellationToken::new();
+    let (urgent_tx, urgent_rx) = watch::channel::<Option<UrgentStop>>(None);
+    let (to_local_tx, to_local_rx) = mpsc::channel::<ToLocal>(LOCAL_OUT_CAPACITY);
+    let (to_remote_tx, mut to_remote_rx) = mpsc::channel::<String>(REMOTE_OUT_CAPACITY);
+
+    let control = async {
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                () = shutdown.cancelled() => {
+                    trigger_urgent(&sender, &urgent_tx, &stop, UrgentStop::Close {
+                        code: 1000,
+                        reason: "server_stopping".into(),
+                    });
+                    return;
                 }
-            }
-            incoming = receiver.recv() => {
-                match incoming {
-                    Ok(piece) => match assemble(&mut partial, &piece) {
-                        Assembled::Wait => {}
-                        Assembled::Frames(frames) => {
-                            for frame in frames {
-                                let refused = remote_unauthenticated(&frame);
-                                if socket.send(Message::text(frame)).await.is_err() {
-                                    return;
-                                }
-                                if refused {
-                                    close_socket(&mut socket, 4401, zerohead_link::DEVICE_REFUSED).await;
-                                    return;
-                                }
-                            }
-                        }
-                        Assembled::Bad { code, reason } => {
-                            close_socket(&mut socket, code, reason).await;
-                            return;
-                        }
-                    },
-                    Err(frame) => {
-                        let (code, reason) = map_channel_close(&frame);
-                        close_socket(&mut socket, code, &reason).await;
+                device = revoked.recv() => {
+                    if revoke_closes(&device, &device_id) {
+                        trigger_urgent(&sender, &urgent_tx, &stop, UrgentStop::Close {
+                            code: 4401,
+                            reason: zerohead_link::DEVICE_REFUSED.into(),
+                        });
+                        return;
+                    }
+                }
+                id = removed.recv() => {
+                    if removal_closes(&id, &remote_id) {
+                        trigger_urgent(&sender, &urgent_tx, &stop, UrgentStop::Close {
+                            code: 4004,
+                            reason: "device_removed".into(),
+                        });
                         return;
                     }
                 }
             }
-            device = revoked.recv() => {
-                if revoke_closes(&device, &device_id) {
-                    close_socket(&mut socket, 4401, zerohead_link::DEVICE_REFUSED).await;
+        }
+    };
+
+    let to_local_blocked = to_local_tx.clone();
+    let stop_local = stop.clone();
+    let sender_local = sender.clone();
+    let urgent_local = urgent_tx.clone();
+    let read_local = async move {
+        loop {
+            let incoming = tokio::select! {
+                biased;
+                () = stop_local.cancelled() => return,
+                incoming = ws_stream.next() => incoming,
+            };
+            match incoming {
+                Some(Ok(Message::Text(text))) => {
+                    if let Some(answer) = blocked_answer(text.as_str()) {
+                        let sent = tokio::select! {
+                            biased;
+                            () = stop_local.cancelled() => return,
+                            res = to_local_blocked.send(ToLocal::Text(answer)) => res,
+                        };
+                        if sent.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    let queued = tokio::select! {
+                        biased;
+                        () = stop_local.cancelled() => return,
+                        res = to_remote_tx.send(text.as_str().to_owned()) => res,
+                    };
+                    if queued.is_err() {
+                        return;
+                    }
+                }
+                Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_))) => {}
+                _ => {
+                    trigger_urgent(&sender_local, &urgent_local, &stop_local, UrgentStop::Drop);
                     return;
                 }
             }
-            id = removed.recv() => {
-                if removal_closes(&id, &remote_id) {
-                    close_socket(&mut socket, 4004, "device_removed").await;
-                    return;
-                }
-            }
-            () = shutdown.cancelled() => {
-                close_socket(&mut socket, 1000, "server_stopping").await;
+        }
+    };
+
+    let forward_remote = async {
+        loop {
+            let text = tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                text = to_remote_rx.recv() => text,
+            };
+            let Some(text) = text else {
+                return;
+            };
+            if let Err(error) = forward(&sender, &text, &stop).await {
+                let (code, reason) = map_dial_error(&error);
+                trigger_urgent(
+                    &sender,
+                    &urgent_tx,
+                    &stop,
+                    UrgentStop::Close { code, reason },
+                );
                 return;
             }
         }
+    };
+
+    let stop_remote = stop.clone();
+    let read_remote = async move {
+        let mut partial = Vec::new();
+        loop {
+            let incoming = tokio::select! {
+                biased;
+                () = stop_remote.cancelled() => return,
+                incoming = receiver.recv() => incoming,
+            };
+            match incoming {
+                Ok(piece) => match assemble(&mut partial, &piece) {
+                    Assembled::Wait => {}
+                    Assembled::Frames(frames) => {
+                        for frame in frames {
+                            let refused = remote_unauthenticated(&frame);
+                            let sent = tokio::select! {
+                                biased;
+                                () = stop_remote.cancelled() => return,
+                                res = to_local_tx.send(ToLocal::Text(frame)) => res,
+                            };
+                            if sent.is_err() {
+                                return;
+                            }
+                            if refused {
+                                let _ = tokio::select! {
+                                    biased;
+                                    () = stop_remote.cancelled() => return,
+                                    res = to_local_tx.send(ToLocal::Close {
+                                        code: 4401,
+                                        reason: zerohead_link::DEVICE_REFUSED.into(),
+                                    }) => res,
+                                };
+                                return;
+                            }
+                        }
+                    }
+                    Assembled::Bad { code, reason } => {
+                        let _ = tokio::select! {
+                            biased;
+                            () = stop_remote.cancelled() => return,
+                            res = to_local_tx.send(ToLocal::Close {
+                                code,
+                                reason: reason.into(),
+                            }) => res,
+                        };
+                        return;
+                    }
+                },
+                Err(frame) => {
+                    let (code, reason) = map_channel_close(&frame);
+                    let _ = tokio::select! {
+                        biased;
+                        () = stop_remote.cancelled() => return,
+                        res = to_local_tx.send(ToLocal::Close { code, reason }) => res,
+                    };
+                    return;
+                }
+            }
+        }
+    };
+
+    let write_local = write_local_socket(
+        ws_sink,
+        to_local_rx,
+        urgent_rx,
+        stop.clone(),
+        sender.clone(),
+    );
+
+    tokio::join!(
+        control,
+        read_local,
+        forward_remote,
+        read_remote,
+        write_local
+    );
+}
+
+fn trigger_urgent(
+    sender: &DeviceSender,
+    urgent_tx: &watch::Sender<Option<UrgentStop>>,
+    stop: &CancellationToken,
+    reason: UrgentStop,
+) {
+    sender.close();
+    urgent_tx.send_if_modified(|slot| {
+        if slot.is_some() {
+            false
+        } else {
+            *slot = Some(reason);
+            true
+        }
+    });
+    stop.cancel();
+}
+
+async fn write_local_socket(
+    mut ws_sink: SplitSink<WebSocket, Message>,
+    mut to_local_rx: mpsc::Receiver<ToLocal>,
+    mut urgent_rx: watch::Receiver<Option<UrgentStop>>,
+    stop: CancellationToken,
+    sender: DeviceSender,
+) {
+    let mut pending_close: Option<(u16, String)> = None;
+    loop {
+        if let Some(urgent) = urgent_rx.borrow().clone() {
+            if let UrgentStop::Close { code, reason } = urgent {
+                pending_close = Some((code, reason));
+            }
+            break;
+        }
+        let item = tokio::select! {
+            biased;
+            changed = urgent_rx.changed() => {
+                if changed.is_ok()
+                    && let Some(UrgentStop::Close { code, reason }) = urgent_rx.borrow().clone()
+                {
+                    pending_close = Some((code, reason));
+                }
+                break;
+            }
+            item = to_local_rx.recv() => item,
+        };
+        let Some(item) = item else {
+            break;
+        };
+        match item {
+            ToLocal::Text(text) => {
+                if let Some(urgent) = urgent_rx.borrow().clone() {
+                    if let UrgentStop::Close { code, reason } = urgent {
+                        pending_close = Some((code, reason));
+                    }
+                    break;
+                }
+                let write =
+                    tokio::time::timeout(LOCAL_WRITE_TIMEOUT, ws_sink.send(Message::text(text)));
+                tokio::select! {
+                    biased;
+                    changed = urgent_rx.changed() => {
+                        if changed.is_ok()
+                            && let Some(UrgentStop::Close { code, reason }) =
+                                urgent_rx.borrow().clone()
+                        {
+                            pending_close = Some((code, reason));
+                        }
+                        break;
+                    }
+                    res = write => {
+                        if !matches!(res, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                }
+            }
+            ToLocal::Close { code, reason } => {
+                pending_close = Some((code, reason));
+                break;
+            }
+        }
+    }
+    sender.close();
+    stop.cancel();
+    if let Some((code, reason)) = pending_close {
+        close_sink(&mut ws_sink, code, &reason).await;
     }
 }
 
@@ -117,9 +344,18 @@ impl Drop for CloseChannel<'_> {
 }
 
 /// One attempt per piece. `Err` stops the rest of this message; nothing is sent again.
-async fn forward(sender: &DeviceSender, text: &str) -> Result<(), DeviceError> {
+async fn forward(
+    sender: &DeviceSender,
+    text: &str,
+    stop: &CancellationToken,
+) -> Result<(), DeviceError> {
     for piece in remote::pieces(text.as_bytes().to_vec()) {
-        sender.send(piece).await?;
+        let result = tokio::select! {
+            biased;
+            () = stop.cancelled() => return Ok(()),
+            res = sender.send(piece) => res,
+        };
+        result?;
     }
     Ok(())
 }
@@ -143,7 +379,7 @@ fn assemble(partial: &mut Vec<u8>, piece: &[u8]) -> Assembled {
             reason: "unsupported_data",
         };
     }
-    if partial.len() + piece.len() - 1 > MAX_MESSAGE {
+    if partial.len() + piece.len() - 1 > MAX_RESPONSE {
         partial.clear();
         return Assembled::Bad {
             code: 1009,
@@ -252,7 +488,8 @@ fn map_link_error(error: &LinkError) -> (u16, String) {
         LinkError::Refused(reason) => match reason.as_str() {
             "device_not_registered" | "device_not_found" => (4901, "device_not_found".into()),
             "computer_not_found" => (4902, "computer_not_found".into()),
-            _ => (1002, "protocol_error".into()),
+            "rate_limited" => (4009, "rate_limited".into()),
+            _ => (4904, "service_error".into()),
         },
         LinkError::Request | LinkError::Rejected => (4904, "service_error".into()),
         _ => (1002, "protocol_error".into()),
@@ -281,10 +518,10 @@ pub(crate) fn close_reason(reason: &str) -> String {
     reason[..end].to_owned()
 }
 
-async fn close_socket(socket: &mut WebSocket, code: u16, reason: &str) {
+async fn close_sink(sink: &mut SplitSink<WebSocket, Message>, code: u16, reason: &str) {
     let _ = tokio::time::timeout(
         CLOSE_WAIT,
-        socket.send(Message::Close(Some(CloseFrame {
+        sink.send(Message::Close(Some(CloseFrame {
             code,
             reason: close_reason(reason).into(),
         }))),
@@ -336,13 +573,13 @@ mod tests {
                 4001,
                 "replaced_by_new_connection",
             ),
-            (closed(4008, "rate_limited"), 4008, "rate_limited"),
             (
-                closed(4009, "too_many_connections"),
-                4009,
+                closed(4008, "too_many_connections"),
+                4008,
                 "too_many_connections",
             ),
-            (closed(4010, "too_many_messages"), 4010, "too_many_messages"),
+            (closed(4009, "rate_limited"), 4009, "rate_limited"),
+            (closed(4010, "conn_id_exhausted"), 4010, "conn_id_exhausted"),
             (closed(1000, "events_lagged"), 1000, "events_lagged"),
             (closed(1000, "server_stopping"), 1000, "server_stopping"),
             (closed(1011, "internal_error"), 1011, "internal_error"),
@@ -382,6 +619,16 @@ mod tests {
                 DeviceError::Link(LinkError::Refused("computer_not_found".into())),
                 4902,
                 "computer_not_found",
+            ),
+            (
+                DeviceError::Link(LinkError::Refused("rate_limited".into())),
+                4009,
+                "rate_limited",
+            ),
+            (
+                DeviceError::Link(LinkError::Refused("unknown_reason".into())),
+                4904,
+                "service_error",
             ),
             (DeviceError::Link(LinkError::Request), 4904, "service_error"),
             (
@@ -442,5 +689,40 @@ mod tests {
             r#"{"id":"1","ok":false,"error":{"code":"not_found","message":"no"}}"#
         ));
         assert!(!remote_unauthenticated(r#"{"event":"run.event","seq":1}"#));
+    }
+
+    #[test]
+    fn responses_up_to_64_mib_assemble_and_larger_ones_close_1009() {
+        // A response over 2 MiB (e.g., a long run log) must assemble like hosted Connect.
+        let body = format!(
+            r#"{{"id":"1","ok":true,"data":"{}"}}"#,
+            "a".repeat(3 * 1024 * 1024)
+        );
+        let mut partial = Vec::new();
+        let pieces = remote::pieces(body.as_bytes().to_vec());
+        assert!(pieces.len() > 2);
+        let mut got = None;
+        for piece in pieces {
+            match assemble(&mut partial, &piece) {
+                Assembled::Wait => {}
+                Assembled::Frames(frames) => got = Some(frames),
+                Assembled::Bad { code, reason } => {
+                    panic!("3 MiB response was rejected: {code} {reason}")
+                }
+            }
+        }
+        assert_eq!(got, Some(vec![body]));
+
+        // Over 64 MiB closes with 1009 message_too_big.
+        let mut partial = Vec::new();
+        let chunk = [vec![MORE], vec![b'a'; remote::MAX_PIECE]].concat();
+        let mut rejected = None;
+        for _ in 0..70 {
+            if let Assembled::Bad { code, reason } = assemble(&mut partial, &chunk) {
+                rejected = Some((code, reason));
+                break;
+            }
+        }
+        assert_eq!(rejected, Some((1009, "message_too_big")));
     }
 }

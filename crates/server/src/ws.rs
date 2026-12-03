@@ -112,13 +112,14 @@ impl WsTransport {
     }
 
     async fn close(&mut self, code: u16, reason: &str) {
-        let _ = self
-            .0
-            .send(Message::Close(Some(CloseFrame {
+        let _ = tokio::time::timeout(
+            crate::connect::proxy::CLOSE_WAIT,
+            self.0.send(Message::Close(Some(CloseFrame {
                 code,
                 reason: crate::connect::proxy::close_reason(reason).into(),
-            })))
-            .await;
+            }))),
+        )
+        .await;
     }
 }
 
@@ -242,7 +243,7 @@ pub(crate) async fn serve<T: Transport>(
             message = transport.recv() => {
                 let Some(message) = message else { return Stop::Ended(Ended::Gone); };
                 let Incoming::Text(text) = message else { continue };
-                if session.device.is_none() {
+                if session.device.is_none() && !session.remote {
                     match bind_remote(state, text.as_str()).await {
                         Bind::Passthrough => {}
                         Bind::Answer(response) => {
@@ -256,7 +257,18 @@ pub(crate) async fn serve<T: Transport>(
                             if let Some(slot) = unauthenticated.as_mut() {
                                 slot.release();
                             }
-                            if send(transport, &response).await.is_err() {
+                            let sent = tokio::select! {
+                                biased;
+                                () = state.shutdown.cancelled() => {
+                                    handoff.channel.close().await;
+                                    return Stop::Close {
+                                        code: 1000,
+                                        reason: "server_stopping".into(),
+                                    };
+                                }
+                                sent = send(transport, &response) => sent,
+                            };
+                            if sent.is_err() {
                                 handoff.channel.close().await;
                                 return Stop::Ended(Ended::Gone);
                             }
@@ -586,7 +598,17 @@ async fn bind_remote(state: &AppState, text: &str) -> Bind {
     if proxy_refused(state, &mut revoked, &device_id).await {
         return refused();
     }
-    match crate::connect::remotes::open_channel(state, &remote_id).await {
+    let opened = tokio::select! {
+        biased;
+        () = state.shutdown.cancelled() => {
+            return Bind::Close {
+                code: 1000,
+                reason: "server_stopping".into(),
+            };
+        }
+        opened = crate::connect::remotes::open_channel(state, &remote_id) => opened,
+    };
+    match opened {
         crate::connect::remotes::Opened::Missing => Bind::Answer(zerohead_core::Response::failure(
             id,
             RpcError::not_found(crate::connect::remotes::NOT_IN_LIST),

@@ -31,7 +31,7 @@ use hpke::{Deserializable, OpModeS, Serializable, setup_sender};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use rand::RngCore;
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 use crate::framing::{CloseFrame, Frame, FrameType, MAX_RELAY_PAYLOAD};
@@ -364,6 +364,12 @@ struct Inner {
     refuse_pairing: Mutex<Option<(u16, String)>>,
     /// Optional override for `computer_public_key` in `POST /v1/computers/:id/access-pass`.
     override_access_pass_computer_key: Mutex<Option<Vec<u8>>>,
+    /// A refusal for the next `POST /v1/computers/:id/access-pass`: status and error code.
+    refuse_access_pass: Mutex<Option<(u16, String)>>,
+    /// Holds the next `POST /v1/computers/:id/access-pass` until released by the test.
+    pause_access_pass: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    /// Holds the next `DELETE /v1/devices/me` until released by the test (`true` = return 500).
+    pause_delete_device_me: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<bool>)>>,
     /// Milliseconds a password sign-in or sign-up waits before it answers.
     sign_in_delay_ms: AtomicUsize,
 }
@@ -429,6 +435,9 @@ impl FakeService {
             pairing_requests: AtomicUsize::new(0),
             refuse_pairing: Mutex::new(None),
             override_access_pass_computer_key: Mutex::new(None),
+            refuse_access_pass: Mutex::new(None),
+            pause_access_pass: Mutex::new(None),
+            pause_delete_device_me: Mutex::new(None),
             sign_in_delay_ms: AtomicUsize::new(0),
         });
         Self::serve(listener, url, inner)
@@ -617,6 +626,38 @@ impl FakeService {
     /// Makes the next request for a pairing code fail with this status and error code.
     pub fn refuse_next_pairing(&self, status: u16, code: &str) {
         *self.inner.refuse_pairing.lock().unwrap() = Some((status, code.to_owned()));
+    }
+
+    /// Makes the next `POST /v1/computers/:id/access-pass` fail with this status and error code.
+    pub fn refuse_next_access_pass(&self, status: u16, code: &str) {
+        *self.inner.refuse_access_pass.lock().unwrap() = Some((status, code.to_owned()));
+    }
+
+    /// Holds the next `POST /v1/computers/:id/access-pass` until the returned sender fires.
+    pub fn pause_next_access_pass(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.inner.pause_access_pass.lock().unwrap() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    /// Holds the next `DELETE /v1/devices/me` until the returned sender fires (`true` fails it
+    /// with 500 without deleting the device at the stand-in).
+    pub fn pause_next_delete_device_me(&self) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *self.inner.pause_delete_device_me.lock().unwrap() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    /// Open device relay channels currently held for `computer_id`.
+    pub fn live_device_channels(&self, computer_id: &str) -> usize {
+        self.inner
+            .computers
+            .lock()
+            .unwrap()
+            .get(computer_id)
+            .map_or(0, |c| c.channels.len())
     }
 
     /// Makes password sign-ins and sign-ups answer this much later (to hold one call open).
@@ -1649,6 +1690,15 @@ async fn issue_access_pass_http(
     Path(computer_id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    let pause = inner.pause_access_pass.lock().unwrap().take();
+    if let Some((entered, release)) = pause {
+        let _ = entered.send(());
+        let _ = release.await;
+    }
+    if let Some((status, code)) = inner.refuse_access_pass.lock().unwrap().take() {
+        let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        return error(status, &code);
+    }
     let Some(device_id) = body["device_id"]
         .as_str()
         .map(str::trim)
@@ -1701,6 +1751,13 @@ async fn issue_access_pass_http(
 }
 
 async fn delete_paired_device_me(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
+    let pause = inner.pause_delete_device_me.lock().unwrap().take();
+    if let Some((entered, release)) = pause {
+        let _ = entered.send(());
+        if matches!(release.await, Ok(true)) {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "service_error");
+        }
+    }
     let Some(paired) = inner.paired_device_for_headers(&headers) else {
         return error(StatusCode::UNAUTHORIZED, "unauthenticated");
     };

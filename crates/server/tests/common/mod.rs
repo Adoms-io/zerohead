@@ -199,6 +199,13 @@ impl Client {
         self.socket.send(Message::text(text)).await.unwrap();
     }
 
+    pub async fn send_binary(&mut self, bytes: Vec<u8>) {
+        self.socket
+            .send(Message::Binary(bytes.into()))
+            .await
+            .unwrap();
+    }
+
     /// The next JSON text, or the close frame. Ping and pong are skipped.
     pub async fn incoming(&mut self) -> IncomingFrame {
         loop {

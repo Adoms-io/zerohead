@@ -351,7 +351,10 @@ pub(crate) async fn open_channel(state: &AppState, remote_id: &RemoteId) -> Open
         channel.close().await;
         return Opened::Removed;
     }
-    touch_connected(state, remote_id).await;
+    if !touch_connected(state, remote_id).await {
+        channel.close().await;
+        return Opened::Removed;
+    }
     if removal_seen(&mut removed, remote_id) {
         channel.close().await;
         return Opened::Removed;
@@ -380,19 +383,28 @@ fn removal_seen(removed: &mut broadcast::Receiver<RemoteId>, id: &RemoteId) -> b
     }
 }
 
-/// Sets `last_connected_at` when the row is still there. A failed save still allows the proxy.
-async fn touch_connected(state: &AppState, id: &RemoteId) {
+/// Sets `last_connected_at` when the row is still there. Returns `false` when the row is gone
+/// (removed concurrently during the dial), so the caller closes the channel instead of opening a
+/// proxy. A failed save is logged and still returns `true`.
+async fn touch_connected(state: &AppState, id: &RemoteId) -> bool {
     let _gate = state.connect.remotes_gate.lock().await;
     let home = state.connect.home.clone();
     let id = id.clone();
     let updated = tokio::task::spawn_blocking(move || mark_connected(&home, &id)).await;
     match updated {
-        Ok(Ok(Some(all))) => state.connect.publish_remotes(all),
-        Ok(Ok(None)) => {}
+        Ok(Ok(Some(all))) => {
+            state.connect.publish_remotes(all);
+            true
+        }
+        Ok(Ok(None)) => false,
         Ok(Err(error)) => {
             tracing::error!(%error, "could not record the last connection");
+            true
         }
-        Err(error) => tracing::error!(%error, "could not record the last connection"),
+        Err(error) => {
+            tracing::error!(%error, "could not record the last connection");
+            true
+        }
     }
 }
 
