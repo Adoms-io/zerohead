@@ -10,13 +10,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Clear;
 use zerohead_core::Agent;
 use zerohead_core::connectors::{
-    Connector, ConnectorCall, ConnectorCallStatus, ConnectorPresetStatus,
+    Connector, ConnectorApproval, ConnectorAuth, ConnectorCall, ConnectorCallStatus,
+    ConnectorPresetStatus,
 };
 
 use crate::connectors::{
     AUTH_CHOICES, AddFlow, AddFocus, AddStep, CallLog, ConnOverlay, Connectors, DetailRow,
-    GrantFocus, GrantForm, Masked, TestState, call_status_label, cap_outside_text,
-    describe_approval, describe_auth, describe_scope, describe_test_failure,
+    GrantFocus, GrantForm, Masked, ReplaceFocus, ReplaceForm, TestState, call_status_label,
+    cap_outside_text, describe_approval, describe_auth, describe_scope, describe_test_failure,
 };
 use crate::memory_ui::{
     amber_style, bold, button, centered, clean, field_label, fit, input_value, inset, into_view,
@@ -65,6 +66,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
             ConnOverlay::Grant(form) => {
                 render_grant(frame, form, c, &app.company_data.agents, palette)
             }
+            ConnOverlay::Replace(form) => render_replace(frame, form, c, palette),
             ConnOverlay::Confirm(confirm) => crate::confirm::render(frame, confirm, palette),
         }
     }
@@ -81,6 +83,9 @@ pub fn keybar(app: &AppState) -> String {
         }
         Some(ConnOverlay::Grant(_)) => {
             return "Tab Next  ←/→ Change  Enter Press  Esc Cancel".into();
+        }
+        Some(ConnOverlay::Replace(_)) => {
+            return "Tab Next  Enter Press  Esc Cancel".into();
         }
         Some(ConnOverlay::Confirm(_)) => return "Tab Move  Enter Press  Esc Go back".into(),
         None => {}
@@ -258,6 +263,20 @@ fn detail(
         },
     ));
     for row in wrap_plain(&describe_approval(&connector.approval), width) {
+        lines.push(muted_line(row, palette));
+    }
+    let mut keys = vec![if connector.enabled {
+        "o turns it off"
+    } else {
+        "o turns it on"
+    }];
+    if connector.auth != ConnectorAuth::None {
+        keys.push("C replaces the credential");
+    }
+    if connector.approval != ConnectorApproval::Always {
+        keys.push("A makes every tool ask first");
+    }
+    for row in wrap_plain(&format!("{}.", keys.join(", ")), width) {
         lines.push(muted_line(row, palette));
     }
     lines.push(Line::raw(""));
@@ -739,9 +758,10 @@ fn render_grant(
     }
     lines.push(field_label("Agent", focused(GrantFocus::Agent), palette));
     lines.push(picker_value(
-        &agents
-            .get(form.agent_index)
-            .map_or("—".to_owned(), |a| clean(&a.name)),
+        &form
+            .agent_index
+            .and_then(|i| agents.get(i))
+            .map_or("— choose one with ←/→".to_owned(), |a| clean(&a.name)),
         focused(GrantFocus::Agent),
         palette,
     ));
@@ -795,4 +815,74 @@ fn render_grant(
         button("Cancel", focused(GrantFocus::Cancel), palette),
     ]));
     form_popup(frame, "Give an agent access", lines, focus_row, palette);
+}
+
+fn render_replace(frame: &mut Frame, form: &ReplaceForm, c: &Connectors, palette: &Palette) {
+    let area = frame.area();
+    let inner_w = usize::from(area.width.saturating_sub(4).min(68).saturating_sub(4)).max(1);
+    let name = c
+        .list
+        .iter()
+        .flatten()
+        .find(|k| k.id == form.connector_id)
+        .map_or("this connector".to_owned(), |k| clean(&k.name));
+    let focused = |f: ReplaceFocus| form.focus == f;
+    let mut lines = vec![muted_line(
+        fit(
+            &format!(
+                "A new credential for {name}. The old one is deleted, and approvals given for it stop working."
+            ),
+            inner_w,
+        ),
+        palette,
+    )];
+    lines.push(Line::raw(""));
+    let mut focus_row = lines.len();
+    lines.push(field_label(
+        "New credential",
+        focused(ReplaceFocus::Field),
+        palette,
+    ));
+    let shown = dots(&form.credential);
+    lines.push(if shown.is_empty() && !focused(ReplaceFocus::Field) {
+        Line::from(Span::styled(
+            if form.credential_sent {
+                "  Type it again."
+            } else {
+                "  Paste or type it. It is hidden and never shown again."
+            },
+            muted_style(palette),
+        ))
+    } else {
+        let (prefix, cursor) = if focused(ReplaceFocus::Field) {
+            ("> ", "_")
+        } else {
+            ("  ", "")
+        };
+        Line::from(Span::styled(
+            format!("{prefix}{shown}{cursor}"),
+            if focused(ReplaceFocus::Field) {
+                text_style(palette).add_modifier(Modifier::BOLD)
+            } else {
+                secondary_style(palette)
+            },
+        ))
+    });
+    lines.push(Line::raw(""));
+    if let Some(error) = form.error.as_deref() {
+        for row in wrap_plain(&format!("▲ {}", clean(error)), inner_w) {
+            lines.push(text_line(row, palette));
+        }
+    } else if form.submitting {
+        lines.push(muted_line("Saving…", palette));
+    }
+    if focused(ReplaceFocus::Save) || focused(ReplaceFocus::Cancel) {
+        focus_row = lines.len();
+    }
+    lines.push(Line::from(vec![
+        button("Save credential", focused(ReplaceFocus::Save), palette),
+        Span::raw("  "),
+        button("Cancel", focused(ReplaceFocus::Cancel), palette),
+    ]));
+    form_popup(frame, "Replace the credential", lines, focus_row, palette);
 }

@@ -16,15 +16,16 @@ use zerohead_core::connectors::{
     ConnectorPresetStatus, ConnectorResult, ConnectorTestResult, ConnectorsCallsParams,
     ConnectorsCallsResult, ConnectorsCreateParams, ConnectorsDeleteParams, ConnectorsGrantParams,
     ConnectorsGrantsParams, ConnectorsGrantsResult, ConnectorsListParams, ConnectorsListResult,
-    ConnectorsPresetsResult, ConnectorsRevokeParams, ConnectorsSetToolApprovalParams,
-    ConnectorsTestParams, Credential,
+    ConnectorsPresetsResult, ConnectorsRevokeParams, ConnectorsSetCredentialParams,
+    ConnectorsSetToolApprovalParams, ConnectorsTestParams, ConnectorsUpdateParams, Credential,
 };
 use zerohead_core::rpc::Empty;
 use zerohead_core::{Agent, AgentId, CompanyId, ConnectorCallId, ConnectorId, ErrorCode, Event};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::client::RpcClient;
 use crate::confirm::{Confirm, ConfirmKey};
+use crate::keys::{WritesOnPress, cycle, edit_line as edit_text, enter_next};
 
 /// The calls page of the app.
 pub const CALLS_PAGE: u32 = 20;
@@ -32,10 +33,20 @@ const MAX_TEXT: usize = 200;
 
 // ---- The credential --------------------------------------------------------
 
+/// The most a credential may hold, in bytes. The buffer is reserved once at this size, so typing
+/// never moves the text to a new buffer and leaves an old one behind.
+const SECRET_BYTES: usize = 8192;
+
 /// What the owner types as a credential. It prints as nothing, is wiped when dropped, and
 /// leaves only through [`Masked::take`], into the call.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Masked(Zeroizing<String>);
+
+impl Default for Masked {
+    fn default() -> Self {
+        Self(Zeroizing::new(String::with_capacity(SECRET_BYTES)))
+    }
+}
 
 impl Masked {
     pub fn len(&self) -> usize {
@@ -47,7 +58,7 @@ impl Masked {
     }
 
     fn push(&mut self, ch: char) {
-        if self.len() < 8192 {
+        if self.0.len() + ch.len_utf8() <= SECRET_BYTES {
             self.0.push(ch);
         }
     }
@@ -57,12 +68,15 @@ impl Masked {
     }
 
     fn clear(&mut self) {
-        self.0.clear();
+        self.0.zeroize();
     }
 
-    /// Moves the text out and leaves the field empty.
+    /// Moves the text out and leaves the field empty, with a fresh buffer.
     fn take(&mut self) -> Credential {
-        Credential::new(std::mem::take(&mut *self.0))
+        Credential::new(std::mem::replace(
+            &mut *self.0,
+            String::with_capacity(SECRET_BYTES),
+        ))
     }
 }
 
@@ -186,32 +200,6 @@ fn valid_slug(slug: &str) -> bool {
 
 // ---- Editing helpers -------------------------------------------------------
 
-fn edit_text(buf: &mut String, key: KeyEvent, max: usize) -> bool {
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        if key.code == KeyCode::Char('u') {
-            buf.clear();
-            return true;
-        }
-        return false;
-    }
-    if key.modifiers.contains(KeyModifiers::ALT) {
-        return false;
-    }
-    match key.code {
-        KeyCode::Backspace => {
-            buf.pop();
-            true
-        }
-        KeyCode::Char(ch) if !ch.is_control() => {
-            if buf.chars().count() < max {
-                buf.push(ch);
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
 fn edit_secret(secret: &mut Masked, key: KeyEvent) -> bool {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         if key.code == KeyCode::Char('u') {
@@ -233,16 +221,6 @@ fn edit_secret(secret: &mut Masked, key: KeyEvent) -> bool {
             true
         }
         _ => false,
-    }
-}
-
-fn cycle(index: usize, len: usize, forward: bool) -> usize {
-    if len == 0 {
-        0
-    } else if forward {
-        (index + 1) % len
-    } else {
-        index.checked_sub(1).unwrap_or(len - 1)
     }
 }
 
@@ -273,6 +251,12 @@ pub enum AddFocus {
     Credential,
     Add,
     Back,
+}
+
+impl WritesOnPress for AddFocus {
+    fn writes(self) -> bool {
+        self == Self::Add
+    }
 }
 
 /// Bearer token, a header of its own, or none (`AddConnectorForm.tsx`).
@@ -361,6 +345,13 @@ impl AddFlow {
         let ring = self.ring();
         let at = ring.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.focus = ring[cycle(at, ring.len(), forward)];
+    }
+
+    /// Enter: on to the next field, never onto Add (Tab reaches it).
+    fn enter_next(&mut self) {
+        let ring = self.ring();
+        let at = ring.iter().position(|f| *f == self.focus).unwrap_or(0);
+        self.focus = enter_next(self.focus, ring[cycle(at, ring.len(), true)]);
     }
 
     fn open_fields(&mut self, preset: Option<ConnectorPreset>) {
@@ -489,7 +480,8 @@ pub enum GrantFocus {
 #[derive(Debug, Clone)]
 pub struct GrantForm {
     pub connector_id: ConnectorId,
-    pub agent_index: usize,
+    /// `None` until the owner picks one, as in the app: nothing is granted by default.
+    pub agent_index: Option<usize>,
     /// Every tool of the connector, or only the named ones.
     pub whole: bool,
     pub tools: String,
@@ -497,6 +489,12 @@ pub struct GrantForm {
     pub error: Option<String>,
     pub submitting: bool,
     pub held: bool,
+}
+
+impl WritesOnPress for GrantFocus {
+    fn writes(self) -> bool {
+        self == Self::Grant
+    }
 }
 
 impl GrantForm {
@@ -515,13 +513,32 @@ impl GrantForm {
         self.focus = ring[cycle(at, ring.len(), forward)];
     }
 
+    /// Enter: on to the next field, never onto Give access (Tab reaches it).
+    fn enter_next(&mut self) {
+        let ring = self.ring();
+        let at = ring.iter().position(|f| *f == self.focus).unwrap_or(0);
+        self.focus = enter_next(self.focus, ring[cycle(at, ring.len(), true)]);
+    }
+
+    fn pick_agent(&mut self, len: usize, forward: bool) {
+        if len == 0 {
+            return;
+        }
+        self.agent_index = Some(match self.agent_index {
+            None if forward => 0,
+            None => len - 1,
+            Some(i) => cycle(i, len, forward),
+        });
+        self.error = None;
+    }
+
     fn submit(
         &mut self,
         company_id: &CompanyId,
         agents: &[Agent],
     ) -> Option<ConnectorsGrantParams> {
         self.error = None;
-        let Some(agent) = agents.get(self.agent_index) else {
+        let Some(agent) = self.agent_index.and_then(|i| agents.get(i)) else {
             self.error = Some("Choose an agent.".into());
             return None;
         };
@@ -556,6 +573,88 @@ impl GrantForm {
     }
 }
 
+// ---- Replace the credential ----------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceFocus {
+    Field,
+    Save,
+    Cancel,
+}
+
+impl WritesOnPress for ReplaceFocus {
+    fn writes(self) -> bool {
+        self == Self::Save
+    }
+}
+
+/// `ConnectorDetailPage.tsx`'s "Replace": a new credential, typed once into a masked field.
+#[derive(Debug, Clone)]
+pub struct ReplaceForm {
+    pub connector_id: ConnectorId,
+    pub credential: Masked,
+    /// The credential was sent and is no longer here: type it again after a failure.
+    pub credential_sent: bool,
+    pub focus: ReplaceFocus,
+    pub error: Option<String>,
+    pub submitting: bool,
+    pub held: bool,
+}
+
+impl ReplaceForm {
+    fn new(connector_id: ConnectorId) -> Self {
+        Self {
+            connector_id,
+            credential: Masked::default(),
+            credential_sent: false,
+            focus: ReplaceFocus::Field,
+            error: None,
+            submitting: false,
+            held: false,
+        }
+    }
+
+    fn move_focus(&mut self, forward: bool) {
+        let ring = [
+            ReplaceFocus::Field,
+            ReplaceFocus::Save,
+            ReplaceFocus::Cancel,
+        ];
+        let at = ring.iter().position(|f| *f == self.focus).unwrap_or(0);
+        self.focus = ring[cycle(at, ring.len(), forward)];
+    }
+
+    /// Checks, then moves the credential into the call. The field is empty afterwards.
+    fn submit(&mut self, company_id: &CompanyId) -> Option<ConnectorsSetCredentialParams> {
+        self.error = None;
+        if self.credential.is_empty() {
+            self.error = Some("Type the new credential.".into());
+            return None;
+        }
+        self.submitting = true;
+        self.held = true;
+        self.credential_sent = true;
+        Some(ConnectorsSetCredentialParams {
+            company_id: company_id.clone(),
+            connector_id: self.connector_id.clone(),
+            credential: self.credential.take(),
+        })
+    }
+
+    pub fn fail(&mut self, message: &str) {
+        self.submitting = false;
+        let text = message.trim();
+        self.error = Some(format!(
+            "{} The old credential is unchanged. The new one is not kept here; type it again.",
+            if text.is_empty() {
+                "Could not replace the credential."
+            } else {
+                text
+            }
+        ));
+    }
+}
+
 // ---- State -----------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -579,6 +678,7 @@ pub enum ConnConfirm {
 pub enum ConnOverlay {
     Add(Box<AddFlow>),
     Grant(GrantForm),
+    Replace(Box<ReplaceForm>),
     Confirm(Confirm<ConnConfirm>),
 }
 
@@ -827,6 +927,9 @@ pub enum ConnCall {
     Create(Box<ConnectorsCreateParams>),
     Test(ConnectorsTestParams),
     SetToolApproval(ConnectorsSetToolApprovalParams),
+    /// Switch on or off, or require approval for every tool (`connectors.update`).
+    Update(ConnectorsUpdateParams),
+    SetCredential(Box<ConnectorsSetCredentialParams>),
     Grant(ConnectorsGrantParams),
     Revoke(ConnectorsRevokeParams),
     Delete(ConnectorsDeleteParams),
@@ -853,6 +956,10 @@ pub enum ConnResult {
         tool: String,
         result: Result<Connector, String>,
     },
+    Updated {
+        result: Result<Connector, String>,
+    },
+    CredentialSet(Result<Connector, String>),
     Granted(Result<ConnectorGrant, String>),
     Revoked {
         connector_id: ConnectorId,
@@ -916,6 +1023,20 @@ pub async fn execute(client: &RpcClient, call: ConnCall) -> ConnResult {
                 .map(|r| r.connector)
                 .map_err(fe),
         },
+        ConnCall::Update(p) => ConnResult::Updated {
+            result: client
+                .call::<_, ConnectorResult>("connectors.update", &p)
+                .await
+                .map(|r| r.connector)
+                .map_err(fe),
+        },
+        ConnCall::SetCredential(p) => ConnResult::CredentialSet(
+            client
+                .call::<_, ConnectorResult>("connectors.set_credential", &*p)
+                .await
+                .map(|r| r.connector)
+                .map_err(fe),
+        ),
         ConnCall::Grant(p) => ConnResult::Granted(
             client
                 .call::<_, ConnectorGrantResult>("connectors.grant", &p)
@@ -1092,6 +1213,41 @@ pub fn apply(c: &mut Connectors, company_id: &CompanyId, result: ConnResult) -> 
                 }
             }
         },
+        ConnResult::Updated { result } => match result {
+            Ok(connector) => {
+                applied.notice = Some(format!(
+                    "{} is {}. {}",
+                    crate::memory_ui::clean(&connector.name),
+                    if connector.enabled { "on" } else { "off" },
+                    describe_approval(&connector.approval)
+                ));
+                if let Some(list) = c.list.as_mut() {
+                    upsert(list, connector, |x| &x.id);
+                }
+            }
+            Err(message) => {
+                applied.notice = Some(format!(
+                    "{} Nothing changed.",
+                    message_or(&message, "Could not change the connector.")
+                ));
+            }
+        },
+        ConnResult::CredentialSet(result) => match result {
+            Ok(connector) => {
+                c.overlay = None;
+                if let Some(list) = c.list.as_mut() {
+                    upsert(list, connector, |x| &x.id);
+                }
+                applied.notice = Some(
+                    "Credential replaced. Approvals given before are no longer usable.".into(),
+                );
+            }
+            Err(message) => {
+                if let Some(ConnOverlay::Replace(form)) = c.overlay.as_mut() {
+                    form.fail(&message);
+                }
+            }
+        },
         ConnResult::Granted(result) => match result {
             Ok(grant) => {
                 c.overlay = None;
@@ -1179,15 +1335,23 @@ pub enum ConnEffect {
 }
 
 pub fn on_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<ConnEffect> {
-    if c.overlay.is_some() {
-        return Some(overlay_key(c, key, view));
-    }
-    // A key that sent a call is ignored while it is held; any other key frees it.
+    // A key that sent a call is ignored while it is held; any other key frees it. This holds
+    // after a form or a question that sent the call has closed, so the same held key cannot
+    // land on the screen underneath it.
     if let Some(latched) = c.latch {
         if latched == key.code {
             return Some(ConnEffect::Handled);
         }
         c.latch = None;
+    }
+    if c.overlay.is_some() {
+        let effect = overlay_key(c, key, view);
+        if matches!(effect, ConnEffect::Calls(_))
+            && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+        {
+            c.latch = Some(key.code);
+        }
+        return Some(effect);
     }
     if c.open.is_some() {
         detail_key(c, key, view)
@@ -1327,6 +1491,43 @@ fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
                 ))],
             ))
         }
+        KeyCode::Char('o') => {
+            let connector = c.open_connector()?.clone();
+            Some(send(
+                c,
+                key,
+                vec![ConnCall::Update(ConnectorsUpdateParams {
+                    enabled: Some(!connector.enabled),
+                    ..update_params(view.company_id, &id)
+                })],
+            ))
+        }
+        KeyCode::Char('A') => {
+            let connector = c.open_connector()?.clone();
+            if connector.approval == ConnectorApproval::Always {
+                return Some(ConnEffect::Notice(
+                    "Every tool already asks for your approval.".into(),
+                ));
+            }
+            Some(send(
+                c,
+                key,
+                vec![ConnCall::Update(ConnectorsUpdateParams {
+                    approval: Some(ConnectorApproval::Always),
+                    ..update_params(view.company_id, &id)
+                })],
+            ))
+        }
+        KeyCode::Char('C') => {
+            let connector = c.open_connector()?.clone();
+            if connector.auth == ConnectorAuth::None {
+                return Some(ConnEffect::Notice(
+                    "This connector has no sign-in, so there is no credential to replace.".into(),
+                ));
+            }
+            c.overlay = Some(ConnOverlay::Replace(Box::new(ReplaceForm::new(id))));
+            Some(ConnEffect::Handled)
+        }
         KeyCode::Char('g') => {
             if view.agents.is_empty() {
                 return Some(ConnEffect::Notice(
@@ -1335,7 +1536,7 @@ fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
             }
             c.overlay = Some(ConnOverlay::Grant(GrantForm {
                 connector_id: id,
-                agent_index: 0,
+                agent_index: None,
                 whole: true,
                 tools: String::new(),
                 focus: GrantFocus::Agent,
@@ -1393,6 +1594,20 @@ fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
     }
 }
 
+fn update_params(company_id: &CompanyId, connector_id: &ConnectorId) -> ConnectorsUpdateParams {
+    ConnectorsUpdateParams {
+        company_id: company_id.clone(),
+        connector_id: connector_id.clone(),
+        name: None,
+        url: None,
+        auth: None,
+        credential: None,
+        headers: None,
+        enabled: None,
+        approval: None,
+    }
+}
+
 fn approval_params(
     company_id: &CompanyId,
     connector_id: &ConnectorId,
@@ -1444,7 +1659,59 @@ fn overlay_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> ConnEf
         },
         ConnOverlay::Add(flow) => add_key(c, *flow, key, view),
         ConnOverlay::Grant(form) => grant_key(c, form, key, view),
+        ConnOverlay::Replace(form) => replace_key(c, *form, key, view),
     }
+}
+
+fn replace_key(
+    c: &mut Connectors,
+    mut form: ReplaceForm,
+    key: KeyEvent,
+    view: &ConnView<'_>,
+) -> ConnEffect {
+    if form.submitting {
+        c.overlay = Some(ConnOverlay::Replace(Box::new(form)));
+        return ConnEffect::Handled;
+    }
+    if form.held {
+        if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+            c.overlay = Some(ConnOverlay::Replace(Box::new(form)));
+            return ConnEffect::Handled;
+        }
+        form.held = false;
+    }
+    let mut effect = ConnEffect::Handled;
+    match key.code {
+        // The form is dropped, and what was typed is wiped with it.
+        KeyCode::Esc => return ConnEffect::Handled,
+        KeyCode::Tab | KeyCode::Down => form.move_focus(true),
+        KeyCode::BackTab | KeyCode::Up => form.move_focus(false),
+        _ => match form.focus {
+            ReplaceFocus::Field => {
+                if key.code == KeyCode::Enter {
+                    // Never onto Save: Tab reaches it.
+                    form.focus = enter_next(form.focus, ReplaceFocus::Save);
+                } else if edit_secret(&mut form.credential, key) {
+                    form.credential_sent = false;
+                    form.error = None;
+                }
+            }
+            ReplaceFocus::Save => {
+                if matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+                    && let Some(params) = form.submit(view.company_id)
+                {
+                    effect = ConnEffect::Calls(vec![ConnCall::SetCredential(Box::new(params))]);
+                }
+            }
+            ReplaceFocus::Cancel => {
+                if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                    return ConnEffect::Handled;
+                }
+            }
+        },
+    }
+    c.overlay = Some(ConnOverlay::Replace(Box::new(form)));
+    effect
 }
 
 fn add_key(
@@ -1495,7 +1762,7 @@ fn add_key(
                     if let (Some(forward), Some(preset)) = (is_cycle_key(key.code), &flow.preset) {
                         flow.server_index = cycle(flow.server_index, preset.servers.len(), forward);
                     } else if key.code == KeyCode::Enter {
-                        flow.move_focus(true);
+                        flow.enter_next();
                     }
                 }
                 AddFocus::Auth => {
@@ -1503,12 +1770,12 @@ fn add_key(
                         flow.auth_index = cycle(flow.auth_index, AUTH_CHOICES.len(), forward);
                         flow.error = None;
                     } else if key.code == KeyCode::Enter {
-                        flow.move_focus(true);
+                        flow.enter_next();
                     }
                 }
                 AddFocus::Name | AddFocus::Slug | AddFocus::Url | AddFocus::HeaderName => {
                     if key.code == KeyCode::Enter {
-                        flow.move_focus(true);
+                        flow.enter_next();
                     } else {
                         match flow.focus {
                             AddFocus::Name => {
@@ -1534,7 +1801,7 @@ fn add_key(
                 }
                 AddFocus::Credential => {
                     if key.code == KeyCode::Enter {
-                        flow.move_focus(true);
+                        flow.enter_next();
                     } else if edit_secret(&mut flow.credential, key) {
                         flow.credential_sent = false;
                         flow.error = None;
@@ -1584,21 +1851,21 @@ fn grant_key(
         _ => match form.focus {
             GrantFocus::Agent => {
                 if let Some(forward) = is_cycle_key(key.code) {
-                    form.agent_index = cycle(form.agent_index, view.agents.len(), forward);
+                    form.pick_agent(view.agents.len(), forward);
                 } else if key.code == KeyCode::Enter {
-                    form.move_focus(true);
+                    form.enter_next();
                 }
             }
             GrantFocus::Scope => {
                 if is_cycle_key(key.code).is_some() {
                     form.whole = !form.whole;
                 } else if key.code == KeyCode::Enter {
-                    form.move_focus(true);
+                    form.enter_next();
                 }
             }
             GrantFocus::Tools => {
                 if key.code == KeyCode::Enter {
-                    form.move_focus(true);
+                    form.enter_next();
                 } else if edit_text(&mut form.tools, key, MAX_TEXT) {
                     form.error = None;
                 }
@@ -2042,7 +2309,8 @@ mod tests {
             },
         );
         on_key(&mut c, press(KeyCode::Char('g')), &view);
-        // Pick Bob, name two tools.
+        // Nobody is chosen at first: two steps right pick Bob. Name two tools.
+        on_key(&mut c, press(KeyCode::Right), &view);
         on_key(&mut c, press(KeyCode::Right), &view);
         on_key(&mut c, press(KeyCode::Tab), &view); // scope
         on_key(&mut c, press(KeyCode::Char(' ')), &view); // only named tools
@@ -2198,5 +2466,434 @@ mod tests {
         });
         assert!(c.open.is_none());
         let _ = company;
+    }
+
+    // ---- Fix round for review 61: a held key never writes -----------------------
+
+    /// Anything that is not a read of the screen's own lists.
+    fn writes(effect: &Option<ConnEffect>) -> bool {
+        match effect {
+            Some(ConnEffect::Calls(calls)) | Some(ConnEffect::Reload(calls)) => {
+                calls.iter().any(|c| {
+                    !matches!(
+                        c,
+                        ConnCall::List(_)
+                            | ConnCall::Presets
+                            | ConnCall::Grants(_)
+                            | ConnCall::Calls(_)
+                    )
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn open_detail(c: &mut Connectors, view: &ConnView<'_>, tools: &[&str]) {
+        on_key(c, press(KeyCode::Enter), view);
+        c.calls.insert(
+            ConnectorId::from("k1"),
+            CallLog {
+                loaded: true,
+                ..CallLog::default()
+            },
+        );
+        if !tools.is_empty() {
+            c.tests.insert(
+                ConnectorId::from("k1"),
+                TestState::Done(Box::new(tested(tools))),
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_enter_never_walks_the_grant_form_onto_give_access() {
+        let company = CompanyId::from("c1");
+        let agents = vec![agent("a1", "Ada"), agent("a2", "Bob")];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        open_detail(&mut c, &view, &[]);
+        on_key(&mut c, press(KeyCode::Char('g')), &view);
+        for repeat in 0..40 {
+            let effect = on_key(&mut c, press(KeyCode::Enter), &view);
+            assert!(!writes(&effect), "repeat {repeat} sent {effect:?}");
+        }
+        // The form starts with no agent chosen, as the app's does: Give access, reached with
+        // Tab, still sends nothing and says so.
+        on_key(&mut c, press(KeyCode::Tab), &view);
+        let effect = on_key(&mut c, press(KeyCode::Enter), &view);
+        assert!(!writes(&effect), "{effect:?}");
+        let Some(ConnOverlay::Grant(form)) = c.overlay.as_ref() else {
+            panic!("the form stays open");
+        };
+        assert_eq!(form.error.as_deref(), Some("Choose an agent."));
+    }
+
+    #[test]
+    fn a_held_enter_never_walks_the_add_form_onto_add() {
+        let secret = ["made", "up", "4"].join("-");
+        let company = CompanyId::from("c1");
+        let agents: Vec<Agent> = vec![];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        on_key(&mut c, press(KeyCode::Char('n')), &view);
+        on_key(&mut c, press(KeyCode::Enter), &view); // the preset
+        type_text(&mut c, &view, &secret);
+        for repeat in 0..40 {
+            let effect = on_key(&mut c, press(KeyCode::Enter), &view);
+            assert!(!writes(&effect), "repeat {repeat} sent {effect:?}");
+        }
+        // Tab reaches Add; that press, and only that one, sends.
+        on_key(&mut c, press(KeyCode::Tab), &view);
+        assert!(writes(&on_key(&mut c, press(KeyCode::Enter), &view)));
+        assert!(!writes(&on_key(&mut c, press(KeyCode::Enter), &view)));
+    }
+
+    #[test]
+    fn a_held_key_after_stop_asking_is_confirmed_sends_nothing_more() {
+        for held in [KeyCode::Enter, KeyCode::Char(' ')] {
+            let company = CompanyId::from("c1");
+            let agents: Vec<Agent> = vec![];
+            let view = ConnView {
+                company_id: &company,
+                agents: &agents,
+            };
+            let mut c = loaded(ConnectorApproval::Always);
+            open_detail(&mut c, &view, &["alpha", "beta"]);
+            on_key(&mut c, press(KeyCode::Char(' ')), &view); // asks first
+            on_key(&mut c, press(KeyCode::Tab), &view); // Stop asking
+            assert!(writes(&on_key(&mut c, press(held), &view)));
+            let updated = connector(
+                "k1",
+                "Demo",
+                ConnectorApproval::Always.with_tool("alpha", false),
+            );
+            apply(
+                &mut c,
+                &company,
+                ConnResult::ApprovalSet {
+                    tool: "alpha".into(),
+                    result: Ok(updated),
+                },
+            );
+            assert!(c.overlay.is_none());
+            // The key is still held: nothing turns the approval back on.
+            for repeat in 0..40 {
+                let effect = on_key(&mut c, press(held), &view);
+                assert!(!writes(&effect), "{held:?} repeat {repeat} sent {effect:?}");
+            }
+            // Another key frees it, and the next deliberate press works again.
+            on_key(&mut c, press(KeyCode::Char('j')), &view);
+            on_key(&mut c, press(KeyCode::Char('k')), &view);
+            assert!(writes(&on_key(&mut c, press(held), &view)));
+        }
+    }
+
+    #[test]
+    fn a_held_key_after_a_grant_or_a_revoke_sends_nothing_more() {
+        let company = CompanyId::from("c1");
+        let agents = vec![agent("a1", "Ada")];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        // Every tool is switched off already, so a stray Enter on the tool row would write.
+        let mut c = loaded(ConnectorApproval::Never);
+        open_detail(&mut c, &view, &["alpha"]);
+        on_key(&mut c, press(KeyCode::Char('g')), &view);
+        on_key(&mut c, press(KeyCode::Right), &view); // Ada
+        on_key(&mut c, press(KeyCode::Tab), &view); // scope
+        on_key(&mut c, press(KeyCode::Tab), &view); // Give access
+        assert!(writes(&on_key(&mut c, press(KeyCode::Enter), &view)));
+        let grant = ConnectorGrant {
+            agent_id: AgentId::from("a1"),
+            connector_id: ConnectorId::from("k1"),
+            scope: ConnectorGrantScope::Connector,
+            created_at: 1,
+        };
+        apply(&mut c, &company, ConnResult::Granted(Ok(grant)));
+        for repeat in 0..40 {
+            let effect = on_key(&mut c, press(KeyCode::Enter), &view);
+            assert!(!writes(&effect), "repeat {repeat} sent {effect:?}");
+        }
+        // Revoke: the same.
+        on_key(&mut c, press(KeyCode::Char('j')), &view); // the grant row
+        on_key(&mut c, press(KeyCode::Char('x')), &view);
+        on_key(&mut c, press(KeyCode::Tab), &view);
+        assert!(writes(&on_key(&mut c, press(KeyCode::Enter), &view)));
+        apply(
+            &mut c,
+            &company,
+            ConnResult::Revoked {
+                connector_id: ConnectorId::from("k1"),
+                agent_id: AgentId::from("a1"),
+                result: Ok(()),
+            },
+        );
+        for repeat in 0..40 {
+            let effect = on_key(&mut c, press(KeyCode::Enter), &view);
+            assert!(!writes(&effect), "repeat {repeat} sent {effect:?}");
+        }
+    }
+
+    #[test]
+    fn a_held_enter_after_a_confirmed_removal_opens_nothing_and_sends_nothing() {
+        let company = CompanyId::from("c1");
+        let agents: Vec<Agent> = vec![];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        c.list
+            .as_mut()
+            .unwrap()
+            .push(connector("k2", "Second", ConnectorApproval::Always));
+        on_key(&mut c, press(KeyCode::Char('x')), &view);
+        on_key(&mut c, press(KeyCode::Tab), &view);
+        assert!(writes(&on_key(&mut c, press(KeyCode::Enter), &view)));
+        apply(
+            &mut c,
+            &company,
+            ConnResult::Deleted {
+                connector_id: ConnectorId::from("k1"),
+                result: Ok(()),
+            },
+        );
+        for _ in 0..40 {
+            let effect = on_key(&mut c, press(KeyCode::Enter), &view);
+            assert!(!writes(&effect), "{effect:?}");
+        }
+        assert!(c.open.is_none(), "the held Enter opened the next connector");
+    }
+
+    #[test]
+    fn the_latch_of_a_confirmation_does_not_swallow_the_next_deliberate_press() {
+        let company = CompanyId::from("c1");
+        let agents: Vec<Agent> = vec![];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        open_detail(&mut c, &view, &["alpha"]);
+        on_key(&mut c, press(KeyCode::Char(' ')), &view);
+        on_key(&mut c, press(KeyCode::Tab), &view);
+        assert!(writes(&on_key(&mut c, press(KeyCode::Enter), &view)));
+        // It fails; the owner closes the box with Esc, then presses Enter on the tool again.
+        apply(
+            &mut c,
+            &company,
+            ConnResult::ApprovalSet {
+                tool: "alpha".into(),
+                result: Err("no".into()),
+            },
+        );
+        on_key(&mut c, press(KeyCode::Esc), &view);
+        assert!(c.overlay.is_none());
+        on_key(&mut c, press(KeyCode::Enter), &view);
+        assert!(matches!(c.overlay, Some(ConnOverlay::Confirm(_))));
+    }
+
+    // ---- The connector page's other controls: on/off, credential, require approval ----
+
+    fn update_params(company: &CompanyId) -> ConnectorsUpdateParams {
+        ConnectorsUpdateParams {
+            company_id: company.clone(),
+            connector_id: ConnectorId::from("k1"),
+            name: None,
+            url: None,
+            auth: None,
+            credential: None,
+            headers: None,
+            enabled: None,
+            approval: None,
+        }
+    }
+
+    #[test]
+    fn turning_a_connector_on_or_off_is_one_update_per_press() {
+        let company = CompanyId::from("c1");
+        let agents: Vec<Agent> = vec![];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        open_detail(&mut c, &view, &[]);
+        let off = on_key(&mut c, press(KeyCode::Char('o')), &view);
+        assert_eq!(
+            off,
+            Some(ConnEffect::Calls(vec![ConnCall::Update(
+                ConnectorsUpdateParams {
+                    enabled: Some(false),
+                    ..update_params(&company)
+                }
+            )]))
+        );
+        for _ in 0..20 {
+            assert_eq!(
+                on_key(&mut c, press(KeyCode::Char('o')), &view),
+                Some(ConnEffect::Handled)
+            );
+        }
+        let mut updated = connector("k1", "Demo", ConnectorApproval::Always);
+        updated.enabled = false;
+        let applied = apply(
+            &mut c,
+            &company,
+            ConnResult::Updated {
+                result: Ok(updated),
+            },
+        );
+        assert!(!c.open_connector().unwrap().enabled);
+        assert!(applied.notice.unwrap().contains("off"));
+        // Another key frees it, and the next press turns it on again.
+        on_key(&mut c, press(KeyCode::Char('j')), &view);
+        let on = on_key(&mut c, press(KeyCode::Char('o')), &view);
+        assert_eq!(
+            on,
+            Some(ConnEffect::Calls(vec![ConnCall::Update(
+                ConnectorsUpdateParams {
+                    enabled: Some(true),
+                    ..update_params(&company)
+                }
+            )]))
+        );
+    }
+
+    #[test]
+    fn requiring_approval_for_every_tool_is_one_update_and_only_when_it_is_not_already() {
+        let company = CompanyId::from("c1");
+        let agents: Vec<Agent> = vec![];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        open_detail(&mut c, &view, &[]);
+        assert!(matches!(
+            on_key(&mut c, press(KeyCode::Char('A')), &view),
+            Some(ConnEffect::Notice(_))
+        ));
+        let mut c = loaded(ConnectorApproval::Never);
+        open_detail(&mut c, &view, &[]);
+        let sent = on_key(&mut c, press(KeyCode::Char('A')), &view);
+        assert_eq!(
+            sent,
+            Some(ConnEffect::Calls(vec![ConnCall::Update(
+                ConnectorsUpdateParams {
+                    approval: Some(ConnectorApproval::Always),
+                    ..update_params(&company)
+                }
+            )]))
+        );
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Char('A')), &view),
+            Some(ConnEffect::Handled)
+        );
+        apply(
+            &mut c,
+            &company,
+            ConnResult::Updated {
+                result: Ok(connector("k1", "Demo", ConnectorApproval::Always)),
+            },
+        );
+        assert_eq!(
+            c.open_connector().unwrap().approval,
+            ConnectorApproval::Always
+        );
+    }
+
+    #[test]
+    fn replacing_a_credential_is_masked_sent_once_and_gone_from_the_state() {
+        let secret = ["made", "up", "5"].join("-");
+        let company = CompanyId::from("c1");
+        let agents: Vec<Agent> = vec![];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        open_detail(&mut c, &view, &[]);
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Char('C')), &view),
+            Some(ConnEffect::Handled)
+        );
+        type_text(&mut c, &view, &secret);
+        assert!(!format!("{c:?}").contains(&secret));
+        // A held Enter never reaches Save; Tab does, and then one press sends.
+        for _ in 0..30 {
+            let effect = on_key(&mut c, press(KeyCode::Enter), &view);
+            assert!(!writes(&effect), "{effect:?}");
+        }
+        on_key(&mut c, press(KeyCode::Tab), &view);
+        let sent = on_key(&mut c, press(KeyCode::Enter), &view);
+        let Some(ConnEffect::Calls(calls)) = sent else {
+            panic!("one call");
+        };
+        let [ConnCall::SetCredential(params)] = calls.as_slice() else {
+            panic!("expected set_credential, got {calls:?}");
+        };
+        assert_eq!(params.connector_id, ConnectorId::from("k1"));
+        assert_eq!(params.credential.expose(), secret);
+        assert!(!format!("{calls:?}").contains(&secret));
+        assert!(!format!("{c:?}").contains(&secret));
+        for code in [KeyCode::Enter, KeyCode::Char(' ')] {
+            assert_eq!(
+                on_key(&mut c, press(code), &view),
+                Some(ConnEffect::Handled)
+            );
+        }
+        // A failure keeps the form, says to type it again, and holds none of it.
+        apply(
+            &mut c,
+            &company,
+            ConnResult::CredentialSet(Err("The server refused it.".into())),
+        );
+        let Some(ConnOverlay::Replace(form)) = c.overlay.as_ref() else {
+            panic!("the form stays after a failure");
+        };
+        assert!(form.credential.is_empty() && !form.submitting);
+        assert!(form.error.as_deref().unwrap().contains("type it again"));
+        // Empty: Save sends nothing.
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Char('z')), &view),
+            Some(ConnEffect::Handled)
+        );
+        on_key(&mut c, press(KeyCode::Backspace), &view);
+        assert!(!writes(&on_key(&mut c, press(KeyCode::Tab), &view)));
+        assert!(!writes(&on_key(&mut c, press(KeyCode::Enter), &view)));
+        // Success closes it and says approvals given before no longer work.
+        let applied = apply(
+            &mut c,
+            &company,
+            ConnResult::CredentialSet(Ok(connector("k1", "Demo", ConnectorApproval::Always))),
+        );
+        assert!(c.overlay.is_none());
+        assert!(applied.notice.unwrap().contains("Approvals given before"));
+    }
+
+    #[test]
+    fn a_connector_with_no_sign_in_has_no_credential_to_replace() {
+        let company = CompanyId::from("c1");
+        let agents: Vec<Agent> = vec![];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        c.list.as_mut().unwrap()[0].auth = ConnectorAuth::None;
+        open_detail(&mut c, &view, &[]);
+        assert!(matches!(
+            on_key(&mut c, press(KeyCode::Char('C')), &view),
+            Some(ConnEffect::Notice(_))
+        ));
+        assert!(c.overlay.is_none());
     }
 }

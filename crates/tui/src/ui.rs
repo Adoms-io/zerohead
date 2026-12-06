@@ -4702,8 +4702,25 @@ mod tests {
         m7_shot(
             &app,
             "connectors-grant",
-            &["Give an agent access", "Every tool", "Give access"],
+            &[
+                "Give an agent access",
+                "choose one",
+                "Every tool",
+                "Give access",
+            ],
             &[],
+        );
+        app.connectors.overlay = None;
+        // Replace the credential: masked, and never on screen.
+        press(&mut app.connectors, KeyCode::Char('C'));
+        for ch in secret.chars() {
+            press(&mut app.connectors, KeyCode::Char(ch));
+        }
+        m7_shot(
+            &app,
+            "connectors-replace-credential",
+            &["Replace the credential", "characters", "Save credential"],
+            &[&secret],
         );
     }
 

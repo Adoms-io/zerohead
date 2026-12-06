@@ -375,6 +375,9 @@ pub struct Spending {
     pub windows_stale: bool,
     pub window_index: usize,
     pub overlay: Option<Confirm<SpendConfirm>>,
+    /// A call was sent by an Enter or Space (here or from a form opened from this screen). Those
+    /// keys do nothing until another key arrives, so a held key cannot open the next thing.
+    pub held: bool,
 }
 
 impl Spending {
@@ -741,6 +744,9 @@ pub fn selected_budget<'a>(
 }
 
 pub fn on_key(sp: &mut Spending, key: KeyEvent, view: &SpendView<'_>) -> Option<SpendEffect> {
+    if crate::keys::held_confirm(&mut sp.held, key.code) {
+        return Some(SpendEffect::Handled);
+    }
     if let Some(mut confirm) = sp.overlay.take() {
         return Some(match confirm.key(key) {
             ConfirmKey::Stay => {
@@ -764,6 +770,7 @@ pub fn on_key(sp: &mut Spending, key: KeyEvent, view: &SpendView<'_>) -> Option<
                     }
                 };
                 sp.overlay = Some(confirm);
+                sp.held = true;
                 SpendEffect::Calls(vec![call])
             }
         });
@@ -821,12 +828,12 @@ fn budgets_key(sp: &mut Spending, key: KeyEvent, view: &SpendView<'_>) -> Option
             sp.index = sp.index.saturating_sub(1);
             Some(SpendEffect::Handled)
         }
-        KeyCode::Char('K') | KeyCode::Char('a') => Some(if view.fault.is_some() {
+        KeyCode::Char('K') => Some(if view.fault.is_some() {
             SpendEffect::Acknowledge
         } else {
             SpendEffect::Notice("No spend fault to acknowledge.".into())
         }),
-        KeyCode::Enter | KeyCode::Char('e') => {
+        KeyCode::Enter => {
             let (agent, _) = selected_budget(sp.index, view.agents, view.budgets)?;
             Some(SpendEffect::OpenBudget(agent.map(|a| a.id.clone())))
         }

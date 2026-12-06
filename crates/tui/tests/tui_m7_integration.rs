@@ -14,8 +14,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use zerohead_core::connectors::{
-    ConnectorApproval, ConnectorsGrantsParams, ConnectorsGrantsResult, ConnectorsListParams,
-    ConnectorsListResult,
+    Connector, ConnectorApproval, ConnectorsGrantsParams, ConnectorsGrantsResult,
+    ConnectorsListParams, ConnectorsListResult,
 };
 use zerohead_core::governance::{BudgetsListParams, BudgetsListResult};
 use zerohead_core::rpc::{
@@ -157,6 +157,19 @@ async fn reload(client: &RpcClient, app: &mut AppState, company_id: &CompanyId, 
         .unwrap();
 }
 
+async fn first_connector(client: &RpcClient, company_id: &CompanyId) -> Connector {
+    let listed: ConnectorsListResult = client
+        .call(
+            "connectors.list",
+            &ConnectorsListParams {
+                company_id: company_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    listed.connectors.into_iter().next().unwrap()
+}
+
 #[tokio::test]
 async fn spending_connectors_and_activity_work_against_a_real_server() {
     let (dir, server) = start_test_server().await;
@@ -219,8 +232,13 @@ async fn spending_connectors_and_activity_work_against_a_real_server() {
     assert_eq!(press(&mut app, KeyCode::Enter), KeyAction::None);
     assert!(matches!(app.dialog, Some(Dialog::Budget(_))));
     type_into(&mut app, "40.00");
-    if let Some(Dialog::Budget(d)) = app.dialog.as_mut() {
-        d.focus = BudgetFocus::Save;
+    // Save is reached with Tab (Warn, Hard stop, Reservation, Save), never by Enter.
+    for _ in 0..4 {
+        press(&mut app, KeyCode::Tab);
+    }
+    match &app.dialog {
+        Some(Dialog::Budget(d)) => assert_eq!(d.focus, BudgetFocus::Save),
+        other => panic!("the budget form should be open: {other:?}"),
     }
     let params = match press(&mut app, KeyCode::Enter) {
         KeyAction::SetBudget(p) => p,
@@ -375,6 +393,14 @@ async fn spending_connectors_and_activity_work_against_a_real_server() {
 
     // Grant the agent, then take it away.
     assert_eq!(press(&mut app, KeyCode::Char('g')), KeyAction::None);
+    // No agent is chosen until the owner picks one: Give access first says so.
+    press(&mut app, KeyCode::Tab); // scope
+    press(&mut app, KeyCode::Tab); // grant button
+    assert_eq!(press(&mut app, KeyCode::Enter), KeyAction::None);
+    assert!(frame_text(&app).contains("Choose an agent."));
+    press(&mut app, KeyCode::BackTab); // scope
+    press(&mut app, KeyCode::BackTab); // agent
+    press(&mut app, KeyCode::Right); // the first agent
     press(&mut app, KeyCode::Tab); // scope
     press(&mut app, KeyCode::Tab); // grant button
     let grant = calls(press(&mut app, KeyCode::Enter));
@@ -416,6 +442,57 @@ async fn spending_connectors_and_activity_work_against_a_real_server() {
         .await
         .unwrap();
     assert!(grants.grants.is_empty());
+
+    // On or off, "ask for every tool" and a new credential: one call each, the app's calls.
+    assert!(first_connector(&client, &company_id).await.enabled);
+    let off = calls(press(&mut app, KeyCode::Char('o')));
+    assert_eq!(off.len(), 1);
+    assert_eq!(press(&mut app, KeyCode::Char('o')), KeyAction::None);
+    run(&client, &mut app, off).await;
+    assert!(!first_connector(&client, &company_id).await.enabled);
+    assert!(frame_text(&app).contains("is off"));
+    press(&mut app, KeyCode::Char('j'));
+    let on = calls(press(&mut app, KeyCode::Char('o')));
+    run(&client, &mut app, on).await;
+    assert!(first_connector(&client, &company_id).await.enabled);
+
+    let all = calls(press(&mut app, KeyCode::Char('A')));
+    assert_eq!(all.len(), 1);
+    run(&client, &mut app, all).await;
+    assert_eq!(
+        first_connector(&client, &company_id).await.approval,
+        ConnectorApproval::Always
+    );
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(press(&mut app, KeyCode::Char('A')), KeyAction::None);
+
+    let replacement = ["made", "up", "m7", "new"].join("-");
+    assert_eq!(press(&mut app, KeyCode::Char('C')), KeyAction::None);
+    type_into(&mut app, &replacement);
+    assert!(!frame_text(&app).contains(&replacement));
+    assert!(!format!("{:?}", app.connectors).contains(&replacement));
+    // A held Enter never reaches Save: Tab does, and the one press there sends.
+    assert_eq!(press(&mut app, KeyCode::Enter), KeyAction::None);
+    press(&mut app, KeyCode::Tab);
+    let replace = calls(press(&mut app, KeyCode::Enter));
+    assert_eq!(replace.len(), 1);
+    assert_eq!(press(&mut app, KeyCode::Enter), KeyAction::None);
+    assert!(!format!("{:?}", app.connectors).contains(&replacement));
+    run(&client, &mut app, replace).await;
+    assert!(app.connectors.overlay.is_none());
+    assert!(frame_text(&app).contains("Credential replaced"));
+    assert!(!frame_text(&app).contains(&replacement));
+    let retest = calls(press(&mut app, KeyCode::Char('t')));
+    run(&client, &mut app, retest).await;
+    let new_header = format!("Bearer {replacement}");
+    assert!(
+        outside.seen().iter().any(|seen| seen
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            == Some(new_header.as_str())),
+        "the stand-in saw the new credential"
+    );
 
     // Remove the connector: asks first, then one delete.
     assert_eq!(press(&mut app, KeyCode::Char('D')), KeyAction::None);

@@ -2228,8 +2228,14 @@ impl AppState {
                     KeyAction::None
                 }
                 DialogOutcome::DecideApproval(params) => KeyAction::DecideApproval(params),
-                DialogOutcome::AcknowledgeFault(params) => KeyAction::AcknowledgeFault(params),
-                DialogOutcome::SetBudget(params) => KeyAction::SetBudget(params),
+                DialogOutcome::AcknowledgeFault(params) => {
+                    self.hold_spending_key();
+                    KeyAction::AcknowledgeFault(params)
+                }
+                DialogOutcome::SetBudget(params) => {
+                    self.hold_spending_key();
+                    KeyAction::SetBudget(params)
+                }
                 DialogOutcome::CreateTask(params) => KeyAction::CreateTask(params),
             };
         }
@@ -2911,6 +2917,7 @@ impl AppState {
         }
         if screen != Screen::Spending {
             self.spending.overlay = None;
+            self.spending.held = false;
         }
         if screen != Screen::Memory {
             self.memory.leave_subscreen();
@@ -3073,6 +3080,14 @@ impl AppState {
             crate::memory::MemoryEffect::Reload(calls) if calls.is_empty() => KeyAction::Refresh,
             crate::memory::MemoryEffect::Reload(calls) => KeyAction::ReloadWith(calls),
         })
+    }
+
+    /// A form that sent its call from Spending has closed or will close under a held Enter or
+    /// Space; that key must not open the next thing on the screen underneath.
+    fn hold_spending_key(&mut self) {
+        if self.screen == Screen::Spending {
+            self.spending.held = true;
+        }
     }
 
     fn spending_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
@@ -5012,5 +5027,326 @@ mod tests {
         press(&mut app, KeyCode::Esc); // close
         assert!(app.connectors.overlay.is_none());
         assert!(!format!("{:?}", app.connectors).contains(&secret));
+    }
+
+    // ---- Fix round for review 61: a held key on the M7 screens ----
+
+    fn company_budget() -> Budget {
+        Budget {
+            id: BudgetId::from("b1"),
+            scope: BudgetScope::Company,
+            agent_id: None,
+            limit_e7: 250_000_000,
+            warn_percent: 80,
+            hard_stop: true,
+            reservation_e7: 5_000_000,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    fn held_enter_opens_nothing(app: &mut AppState, what: &str) {
+        for repeat in 0..40 {
+            let action = press(app, KeyCode::Enter);
+            assert_eq!(action, KeyAction::None, "{what}: repeat {repeat}");
+            assert!(
+                app.dialog.is_none(),
+                "{what}: repeat {repeat} opened a form"
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_enter_after_a_saved_budget_on_spending_reopens_nothing_and_sends_nothing() {
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('7'));
+        press(&mut app, KeyCode::Enter);
+        for ch in "25".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        // Save is reached with Tab (Warn, Hard stop, Reservation, Save), never by Enter.
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Tab);
+        }
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            KeyAction::SetBudget(_)
+        ));
+        app.apply_action_result(ActionResult::SetBudget(Ok(company_budget())));
+        held_enter_opens_nothing(&mut app, "after the save");
+        // Another key frees the screen; the next Enter opens the form again.
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.dialog, Some(Dialog::Budget(_))));
+    }
+
+    #[test]
+    fn a_held_enter_after_an_acknowledged_fault_on_spending_opens_nothing() {
+        let mut app = memory_app();
+        app.company_data.budgets.fault = Some(zerohead_core::governance::SpendFault {
+            raised_at: 1,
+            run_id: None,
+            detail: "Locked.".into(),
+        });
+        press(&mut app, KeyCode::Char('7'));
+        press(&mut app, KeyCode::Char('K'));
+        press(&mut app, KeyCode::Tab); // Acknowledge
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            KeyAction::AcknowledgeFault(_)
+        ));
+        app.apply_action_result(ActionResult::AcknowledgeFault(Ok(())));
+        held_enter_opens_nothing(&mut app, "after the acknowledgement");
+    }
+
+    #[test]
+    fn a_held_enter_after_removing_a_budget_or_clearing_a_window_does_nothing() {
+        let mut app = memory_app();
+        let company_id = app.active_company_id.clone().unwrap();
+        app.company_data.budgets.budgets = vec![company_budget()];
+        press(&mut app, KeyCode::Char('7'));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(
+            calls_in(&press(&mut app, KeyCode::Enter)),
+            [Call::Spending {
+                call: crate::spending::SpendCall::DeleteBudget(_),
+                ..
+            }]
+        ));
+        app.apply_action_result(ActionResult::Spending {
+            company_id: company_id.clone(),
+            result: crate::spending::SpendResult::BudgetDeleted {
+                budget_id: BudgetId::from("b1"),
+                result: Ok(()),
+            },
+        });
+        held_enter_opens_nothing(&mut app, "after the removal");
+
+        // A full window, cleared.
+        app.spending.windows = Some(vec![zerohead_core::governance::UsageWindow {
+            adapter: AdapterKind::ClaudeCode,
+            label: "five_hour".into(),
+            used_pct: 100.0,
+            resets_at: Some(zerohead_core::now_ms() + 3_600_000),
+            observed_at: zerohead_core::now_ms(),
+        }]);
+        press(&mut app, KeyCode::Char('u'));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(
+            calls_in(&press(&mut app, KeyCode::Enter)),
+            [Call::Spending {
+                call: crate::spending::SpendCall::ClearWindow(_),
+                ..
+            }]
+        ));
+        app.apply_action_result(ActionResult::Spending {
+            company_id,
+            result: crate::spending::SpendResult::WindowCleared(Ok(vec![])),
+        });
+        for held in [KeyCode::Enter, KeyCode::Char(' ')] {
+            for _ in 0..40 {
+                let action = press(&mut app, held);
+                assert!(calls_in(&action).is_empty(), "{action:?}");
+                assert!(app.spending.overlay.is_none());
+            }
+        }
+    }
+
+    /// A company with data on the three M7 screens, every tool asking first, so that a first
+    /// press on a tool row only opens a question.
+    fn m7_app() -> AppState {
+        use zerohead_core::connectors::{
+            Connector, ConnectorApproval, ConnectorAuth, ConnectorGrant, ConnectorGrantScope,
+            ConnectorPreset, ConnectorPresetServer, ConnectorPresetStatus, ConnectorTestResult,
+            ConnectorToolInfo,
+        };
+        use zerohead_core::{BudgetScope, ConnectorId};
+        let mut app = memory_app();
+        app.company_data.agents.push(make_agent("a2", "Bo", vec![]));
+        app.company_data.budgets.budgets = vec![company_budget()];
+        app.spending.incidents_loaded = true;
+        app.spending.windows = Some(vec![zerohead_core::governance::UsageWindow {
+            adapter: AdapterKind::ClaudeCode,
+            label: "five_hour".into(),
+            used_pct: 100.0,
+            resets_at: Some(zerohead_core::now_ms() + 3_600_000),
+            observed_at: zerohead_core::now_ms(),
+        }]);
+        let _ = BudgetScope::Company;
+        let connector = |id: &str, name: &str| Connector {
+            id: ConnectorId::from(id),
+            slug: name.to_lowercase(),
+            name: name.into(),
+            url: "https://example.test/mcp".into(),
+            auth: ConnectorAuth::Bearer,
+            headers: Default::default(),
+            enabled: true,
+            approval: ConnectorApproval::Always,
+            preset: None,
+            credential_set: true,
+            created_at: 1,
+            updated_at: 1,
+        };
+        app.connectors.list = Some(vec![connector("k1", "Demo"), connector("k2", "Other")]);
+        app.connectors.grants = Some(vec![ConnectorGrant {
+            agent_id: AgentId::from("a1"),
+            connector_id: ConnectorId::from("k1"),
+            scope: ConnectorGrantScope::Connector,
+            created_at: 1,
+        }]);
+        app.connectors.presets = Some(vec![ConnectorPreset {
+            id: "github".into(),
+            name: "GitHub".into(),
+            status: ConnectorPresetStatus::Ready,
+            status_note: String::new(),
+            servers: vec![ConnectorPresetServer {
+                slug: "github".into(),
+                name: "GitHub".into(),
+                url: "https://example.test/mcp/".into(),
+            }],
+            auth: ConnectorAuth::Bearer,
+            credential: String::new(),
+            headers: Default::default(),
+            read_tools: vec![],
+            write_tools: vec![],
+            docs: vec![],
+            unconfirmed: vec![],
+        }]);
+        app.connectors.tests.insert(
+            ConnectorId::from("k1"),
+            crate::connectors::TestState::Done(Box::new(ConnectorTestResult {
+                ok: true,
+                error: None,
+                tools: vec![ConnectorToolInfo {
+                    name: "alpha".into(),
+                    exposed_name: "x_demo_alpha".into(),
+                    description: "does a thing".into(),
+                    needs_approval: true,
+                }],
+                skipped: vec![],
+                skipped_total: 0,
+            })),
+        );
+        app.connectors.calls.insert(
+            ConnectorId::from("k1"),
+            crate::connectors::CallLog {
+                loaded: true,
+                ..Default::default()
+            },
+        );
+        app
+    }
+
+    /// What a held key on a M7 screen may send: only reads of what the screen shows.
+    fn m7_read_only(call: &Call) -> bool {
+        use crate::connectors::ConnCall;
+        use crate::spending::SpendCall;
+        match call {
+            Call::Spending { call, .. } => matches!(
+                call,
+                SpendCall::Incidents(_) | SpendCall::Costs { .. } | SpendCall::Usage
+            ),
+            Call::Connectors { call, .. } => matches!(
+                call,
+                ConnCall::List(_) | ConnCall::Presets | ConnCall::Grants(_) | ConnCall::Calls(_)
+            ),
+            Call::Activity { .. } => true,
+            other => is_read_only(other),
+        }
+    }
+
+    #[test]
+    fn a_held_enter_or_space_sends_no_write_on_the_spending_connectors_and_activity_screens() {
+        let mut faulted = m7_app();
+        faulted.company_data.budgets.fault = Some(zerohead_core::governance::SpendFault {
+            raised_at: 1,
+            run_id: None,
+            detail: "Locked.".into(),
+        });
+        let c = KeyCode::Char;
+        let e = KeyCode::Enter;
+        let tab = KeyCode::Tab;
+        // Each row: a screen, then the keys that bring up something, then the held key.
+        let scripts: Vec<Vec<KeyCode>> = vec![
+            // Spending
+            vec![c('7')],
+            vec![c('7'), e],
+            vec![c('7'), c('j'), e],
+            vec![c('7'), c('x')],
+            vec![c('7'), c('K')],
+            vec![c('7'), c('k')],
+            vec![c('7'), c('o')],
+            vec![c('7'), c('o'), c('f')],
+            vec![c('7'), c('u')],
+            vec![c('7'), c('u'), c('x')],
+            vec![c('7'), c('b'), c('L')],
+            // Connectors
+            vec![c('8')],
+            vec![c('8'), c('n')],
+            vec![c('8'), c('n'), e],
+            vec![c('8'), c('n'), e, c('z'), c('z')],
+            vec![c('8'), c('n'), c('j'), e],
+            vec![
+                c('8'),
+                c('n'),
+                c('j'),
+                e,
+                c('a'),
+                tab,
+                c('b'),
+                tab,
+                c('c'),
+                tab,
+                tab,
+                c('d'),
+            ],
+            vec![c('8'), c('x')],
+            vec![c('8'), e],
+            vec![c('8'), e, c('t')],
+            vec![c('8'), e, c('g')],
+            vec![c('8'), e, c('g'), KeyCode::Right],
+            vec![c('8'), e, c('x')],
+            vec![c('8'), e, c('j'), c('x')],
+            vec![c('8'), e, c('D')],
+            vec![c('8'), e, c('o')],
+            vec![c('8'), e, c('C')],
+            vec![c('8'), e, c('C'), c('z'), c('z')],
+            vec![c('8'), e, c('A')],
+            vec![c('8'), e, c('L')],
+            // Activity
+            vec![c('9')],
+            vec![c('9'), c('L')],
+        ];
+        for app in [m7_app(), faulted] {
+            for script in &scripts {
+                for held in [KeyCode::Enter, KeyCode::Char(' ')] {
+                    let mut app = app.clone();
+                    for code in script {
+                        press(&mut app, *code);
+                    }
+                    for repeat in 0..60 {
+                        let action = press(&mut app, held);
+                        let wrote = match &action {
+                            KeyAction::DecideApproval(_)
+                            | KeyAction::AcknowledgeFault(_)
+                            | KeyAction::SetBudget(_)
+                            | KeyAction::CreateTask(_)
+                            | KeyAction::CreateCompany(_) => true,
+                            KeyAction::Calls(calls) | KeyAction::ReloadWith(calls) => {
+                                !calls.iter().all(m7_read_only)
+                            }
+                            _ => false,
+                        };
+                        assert!(
+                            !wrote,
+                            "repeat {repeat} of {held:?} after {script:?} sent {action:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
