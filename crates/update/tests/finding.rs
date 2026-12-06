@@ -1,5 +1,4 @@
 //! `plan/10` §8, "Finding": later, equal and older versions, an odd `latest/`, no server.
-#![cfg(unix)] // the stand-in releases hold shell scripts
 mod common;
 use common::*;
 use zerohead_update::{Outcome, Updater};

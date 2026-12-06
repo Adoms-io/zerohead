@@ -223,13 +223,13 @@ impl Updater {
         Updater::build(current, DEFAULT_BASE_URL, PLATFORM, keys::BUILT_IN.to_vec())
     }
 
-    /// Another address for the downloads' limits and timeouts (they weaken nothing about trust).
+    /// Other limits and timeouts for the downloads (they weaken nothing about trust).
     pub fn with_tuning(mut self, tuning: Tuning) -> Updater {
         self.tuning = tuning;
         self
     }
 
-    /// Only for tests: any `keys` (at most two), a plain-http loopback `base`.
+    /// Only for tests: any `keys` (at most two), a loopback `base`.
     #[cfg(feature = "test-support")]
     pub fn for_test(current: &str, base: &str, keys: &[[u8; 32]]) -> Updater {
         let url = url::Url::parse(base).expect("a base address");
@@ -238,10 +238,7 @@ impl Updater {
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
             _ => false,
         };
-        assert!(
-            url.scheme() == "https" || loopback,
-            "a test talks to loopback only"
-        );
+        assert!(loopback, "a test talks to loopback only");
         Updater::build(current, base, "linux-x86_64", keys.to_vec()).expect("a test updater")
     }
 
@@ -414,6 +411,9 @@ impl Updater {
             .timeout_global(Some(total))
             .user_agent("zerohead")
             .max_redirects(0)
+            // No proxy from `HTTPS_PROXY` and the like: nothing in the environment changes where
+            // the updater's requests go.
+            .proxy(None)
             .http_status_as_error(false)
             .build()
             .new_agent()
@@ -451,10 +451,11 @@ impl Updater {
     fn program_says(&self, program: &Path) -> Option<String> {
         let mut child = spawn_retrying(program)?;
         let mut stdout = child.stdout.take()?;
-        let reader = std::thread::spawn(move || {
-            let mut said = Vec::new();
-            let _ = (&mut stdout).take(4096).read_to_end(&mut said);
-            said
+        let (sent, said) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = (&mut stdout).take(4096).read_to_end(&mut out);
+            let _ = sent.send(out);
         });
         let deadline = Instant::now() + self.tuning.run_check;
         let status = loop {
@@ -470,10 +471,12 @@ impl Updater {
                 }
             }
         };
-        let said = reader.join().ok()?;
         if !status?.success() {
             return None;
         }
+        // A grandchild that keeps stdout open must not hold the check past its time limit.
+        let left = deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(200);
+        let said = said.recv_timeout(left).ok()?;
         Some(String::from_utf8_lossy(&said).trim().to_owned())
     }
 }
@@ -569,7 +572,7 @@ fn unpack(archive: &Path, inside: &str, to: &Path, max: u64) -> Result<bool, Unp
     let file = File::open(archive).map_err(Unpack::Disk)?;
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
     for entry in tar.entries().map_err(|_| Unpack::Bad)? {
-        let entry = entry.map_err(|_| Unpack::Bad)?;
+        let mut entry = entry.map_err(|_| Unpack::Bad)?;
         if !entry.header().entry_type().is_file() {
             continue;
         }
@@ -577,9 +580,20 @@ fn unpack(archive: &Path, inside: &str, to: &Path, max: u64) -> Result<bool, Unp
             continue;
         }
         let mut out = File::create(to).map_err(Unpack::Disk)?;
-        let copied = io::copy(&mut entry.take(max + 1), &mut out).map_err(|_| Unpack::Bad)?;
-        if copied > max {
-            return Err(Unpack::Bad);
+        // A read error comes from the signed content (`Bad`); a write error is the disk's
+        // (`Disk`, tried again), so a full disk never skips a good release.
+        let mut chunk = vec![0u8; 64 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let n = entry.read(&mut chunk).map_err(|_| Unpack::Bad)?;
+            if n == 0 {
+                break;
+            }
+            copied += n as u64;
+            if copied > max {
+                return Err(Unpack::Bad);
+            }
+            out.write_all(&chunk[..n]).map_err(Unpack::Disk)?;
         }
         out.sync_all().map_err(Unpack::Disk)?;
         drop(out);
@@ -619,4 +633,43 @@ fn spawn_retrying(program: &Path) -> Option<std::process::Child> {
         }
     }
     None
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A good archive holding `inside`, written to `path`.
+    fn archive(path: &Path, inside: &str) {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            File::create(path).unwrap(),
+            flate2::Compression::fast(),
+        ));
+        let body = vec![7u8; 128 * 1024];
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o755);
+        header.set_cksum();
+        tar.append_data(&mut header, inside, body.as_slice())
+            .unwrap();
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+
+    #[test]
+    fn a_disk_that_cannot_be_written_is_the_disks_fault_not_the_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.tar.gz");
+        archive(&path, "zerohead-0.2.0-linux-x86_64/zerohead");
+        // `/dev/full` takes the open and refuses every write with "no space left".
+        let result = unpack(
+            &path,
+            "zerohead-0.2.0-linux-x86_64/zerohead",
+            Path::new("/dev/full"),
+            1 << 20,
+        );
+        assert!(
+            matches!(result, Err(Unpack::Disk(_))),
+            "a full disk is Disk"
+        );
+    }
 }

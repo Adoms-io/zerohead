@@ -1,6 +1,5 @@
 //! `plan/10` §8, "Trust" (the check): a good statement; an unknown key; a bad signature; a
 //! version, platform or file that differs from `latest/`.
-#![cfg(unix)] // the stand-in releases hold shell scripts
 mod common;
 use common::*;
 use zerohead_update::{Outcome, Updater};
@@ -183,6 +182,34 @@ fn a_signed_statement_for_another_version_is_not_signed() {
         file: file_name("0.1.9"),
         ..fields
     }));
+}
+
+#[test]
+fn a_signed_statement_whose_version_alone_differs_is_not_signed() {
+    // Only `version=` differs; the file is still the one `latest/` named.
+    not_signed(&signed_but_different(|fields| Fields {
+        version: "0.1.9".to_owned(),
+        ..fields
+    }));
+}
+
+#[test]
+fn a_statement_signed_by_the_trusted_key_but_naming_another_key_is_not_signed() {
+    not_signed(&signed_but_different(|fields| Fields {
+        key_id: "0".repeat(16),
+        ..fields
+    }));
+}
+
+#[test]
+fn a_statement_whose_last_line_has_no_newline_is_not_signed() {
+    let bucket = Bucket::new();
+    bucket.publish(Release::good("0.2.0"));
+    let path = bucket.path(&format!("releases/0.2.0/{}.signed", file_name("0.2.0")));
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, text.trim_end_matches('\n')).unwrap();
+    let server = Server::start(bucket.dir.path());
+    not_signed(&server.updater("0.1.4", &[bucket.key.public]).check());
 }
 
 #[test]

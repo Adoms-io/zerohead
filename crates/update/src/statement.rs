@@ -34,7 +34,8 @@ impl Statement {
     /// `None` for anything that is not exactly the format above.
     pub fn parse(bytes: &[u8]) -> Option<Statement> {
         let text = std::str::from_utf8(bytes).ok()?;
-        let body = text.strip_suffix('\n').unwrap_or(text);
+        // Every line ends with `\n`, the last one too.
+        let body = text.strip_suffix('\n')?;
         let lines: Vec<&str> = body.split('\n').collect();
         let [head, key, platform, version, file, sha256, signature] = lines.as_slice() else {
             return None;
@@ -80,7 +81,7 @@ impl Statement {
 
 /// How many bytes the final `signature=` line takes at the end of `text`, newline included.
 fn signature_line_len(text: &str) -> Option<usize> {
-    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    let trimmed = text.strip_suffix('\n')?;
     let start = trimmed.rfind('\n')? + 1;
     Some(text.len() - start)
 }
