@@ -59,7 +59,7 @@ async function assertScreenLayout(
   }
 
   // Check horizontal overflow, element widths, and input font size >= 16px
-  const audit = await page.evaluate(() => {
+  const audit = await page.evaluate((isPhone) => {
     const vw = window.innerWidth;
     const scrollWidth = document.documentElement.scrollWidth;
     const bodyScrollWidth = document.body.scrollWidth;
@@ -111,7 +111,8 @@ async function assertScreenLayout(
           continue;
         }
         const fontSize = parseFloat(style.fontSize);
-        if (fontSize < 16) {
+        // Only a phone zooms in on a small field (a desktop field may be 13.5 px, as drawn).
+        if (isPhone && fontSize < 16) {
           smallInputs.push({ tag, id: htmlEl.id || htmlEl.getAttribute("name") || "", fontSize });
         }
       }
@@ -124,7 +125,7 @@ async function assertScreenLayout(
       offenders: offenders.slice(0, 5),
       smallInputs,
     };
-  });
+  }, viewport.isPhone);
 
   expect(
     audit.scrollWidth,
@@ -140,7 +141,7 @@ async function assertScreenLayout(
   ).toEqual([]);
   expect(
     audit.smallInputs,
-    `${screenName}: inputs below 16px (triggers iOS zoom): ${JSON.stringify(audit.smallInputs)}`,
+    `${screenName}: inputs below 16px on a phone (triggers iOS zoom): ${JSON.stringify(audit.smallInputs)}`,
   ).toEqual([]);
 }
 
