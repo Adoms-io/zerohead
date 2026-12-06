@@ -7,8 +7,8 @@
 # release with its notes. Pushing the tag `v<version>` by hand still does the same. The website is
 # not deployed here: deploy-site.yml deploys it whenever site/ or design/ changes on main.
 #
-#   releases/<version>/zerohead-<version>-linux-x86_64.tar.gz(.sha256)   never replaced
-#   latest/linux-x86_64                                                  uploaded last
+#   releases/<version>/zerohead-<version>-linux-x86_64.tar.gz(.sha256, .signed)   never replaced
+#   latest/linux-x86_64                                                           uploaded last
 #
 # It runs on every push to main that changes Cargo.toml and does nothing when the version in it is
 # tagged already (scripts/release-plan.sh decides), so only a new version publishes. It never runs
@@ -25,6 +25,14 @@
 # Make the token in the Cloudflare dashboard (R2, Manage API tokens, Create API token) with the
 # permission "Object Read & Write", applied to the bucket zerohead-downloads only. Nothing else.
 #
+# It also cannot publish until the owner sets up the signing key (plan/10 §3), because `publish`
+# needs the `sign` job. In GitHub: Settings, Environments, New environment `release`, limited to the
+# `main` branch and `v*` tags, and in it the secret
+#
+#   RELEASE_SIGNING_KEY   an Ed25519 private key in PEM (`openssl genpkey -algorithm ed25519`)
+#
+# Only the `sign` job uses that environment, so no other job or workflow can read the key.
+#
 # Nothing published is ever replaced, and the installer is never moved back to an older version
 # (scripts/release-upload.sh has the rules, scripts/test-release-upload.sh tests them). Running a
 # release again is safe: "Re-run all jobs" and "Re-run failed jobs" both finish one that stopped
@@ -33,8 +41,10 @@
 # published under it.
 #
 # The job that holds the bucket's keys runs no build and no dependency code: the release is built
-# in one job, handed over as an artifact, and uploaded by another that runs only
-# scripts/release-upload.sh. The actions are pinned to commits (their tag in a comment).
+# in one job, handed over as an artifact, signed by a second that holds only the signing key and
+# runs only scripts/release-sign.sh, and uploaded by a third that runs only
+# scripts/release-upload.sh. Stealing one secret is not enough to put a release on computers.
+# The actions are pinned to commits (their tag in a comment).
 name: Release
 
 on:
@@ -123,11 +133,42 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The only job that holds the bucket's keys. It runs our upload script on the files the job
-  # above built and tested, and nothing else.
+  # The only job that holds the signing key. It runs our signing script on the files the job above
+  # built and tested, and nothing else: nothing is installed and no dependency code runs. It hands
+  # the signed statement on as an artifact. With no key, nothing is signed and nothing is published.
+  sign:
+    name: Sign
+    needs: [plan, linux]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Sign
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: scripts/release-sign.sh dist
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: release-signed
+          path: dist/releases/${{ needs.plan.outputs.version }}/zerohead-${{ needs.plan.outputs.version }}-linux-x86_64.tar.gz.signed
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only job that holds the bucket's keys. It runs our upload script on the files the jobs
+  # above built, tested and signed, and nothing else.
   publish:
     name: Upload
-    needs: [plan, linux]
+    needs: [plan, linux, sign]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
@@ -141,6 +182,11 @@ jobs:
         with:
           name: release-dist
           path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-signed
+          path: dist/releases/${{ needs.plan.outputs.version }}
 
       - name: Upload
         id: upload

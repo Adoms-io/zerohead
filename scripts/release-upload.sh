@@ -6,13 +6,19 @@
 #
 # Needs R2_ACCOUNT_ID, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and the `aws` command.
 #
-#   releases/<version>/zerohead-<version>-linux-x86_64.tar.gz(.sha256)   never replaced
-#   latest/linux-x86_64                                                  written last
+#   releases/<version>/zerohead-<version>-linux-x86_64.tar.gz(.sha256, .signed)   never replaced
+#   latest/linux-x86_64                                                           written last
 #
 # Its rules:
 #   - A published file is never replaced.
 #   - latest/linux-x86_64 is never moved back: when it names a later version, nothing is uploaded.
-#   - The checksum goes up before the archive, so an archive in the bucket always has its checksum.
+#   - The checksum goes up first, then the signed statement (scripts/release-sign.sh, plan/10 §3),
+#     then the archive, so an archive in the bucket always has its checksum and, from the first
+#     signed release on, its statement.
+#   - A folder with no signed statement, or one that names another version or checksum, uploads
+#     nothing.
+#   - A version whose archive is in the bucket keeps what is published: a release made before
+#     signing existed gets no .signed file now.
 #   - A question the bucket did not answer is an error. It is never read as "not there".
 #   - Run again for a version that is fully published, it uploads nothing and succeeds; for one
 #     whose upload stopped before latest/, it writes latest/ from the published checksum.
@@ -44,6 +50,9 @@ file="$(sed -n 's/^file=//p' "$latest_file")"
 sum="$(sed -n 's/^sha256=//p' "$latest_file")"
 archive="$dist/releases/$version/$file"
 [ -n "$file" ] && [ -f "$archive" ] && [ -f "$archive.sha256" ] || fail "$dist has no archive with its checksum for $version"
+[ -f "$archive.signed" ] || fail "$dist has no signed statement for $version (scripts/release-sign.sh); nothing uploaded"
+[ "$(sed -n 's/^version=//p' "$archive.signed")" = "$version" ] && [ "$(sed -n 's/^file=//p' "$archive.signed")" = "$file" ] &&
+  [ "$(sed -n 's/^sha256=//p' "$archive.signed")" = "$sum" ] || fail "the signed statement in $dist does not name $file with checksum $sum; nothing uploaded"
 
 s3() { aws s3 --endpoint-url "$endpoint" "$@"; }
 # Whether an object is in the bucket: 0 when it is, 1 when it is not. Any other answer ends the
@@ -96,8 +105,11 @@ if there "releases/$version/$file"; then
   exit 0
 fi
 
-# The checksum first, then the archive, then latest/: nothing ever names a file that is not there.
+# The checksum first, then the signed statement, then the archive, then latest/: nothing ever names
+# a file that is not there.
 s3 cp "$archive.sha256" "s3://$bucket/releases/$version/$file.sha256" \
+  --cache-control "public, max-age=31536000, immutable" --content-type "text/plain; charset=utf-8"
+s3 cp "$archive.signed" "s3://$bucket/releases/$version/$file.signed" \
   --cache-control "public, max-age=31536000, immutable" --content-type "text/plain; charset=utf-8"
 s3 cp "$archive" "s3://$bucket/releases/$version/$file" \
   --cache-control "public, max-age=31536000, immutable" --content-type "application/gzip"
