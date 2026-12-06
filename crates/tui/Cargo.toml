@@ -1,0 +1,37 @@
+[package]
+name = "zerohead-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Terminal user interface for zerohead"
+
+[lints]
+workspace = true
+
+[dependencies]
+zerohead-core.workspace = true
+zerohead-store.workspace = true
+crossterm.workspace = true
+futures-util.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+zeroize = "1"
+ureq.workspace = true
+# Local offset only. Rust std has no time zone. Fixed offsets in tests; the system zone in `run`.
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
+zerohead-engine.workspace = true
+zerohead-fake-agent.workspace = true
+zerohead-link = { workspace = true, features = ["test-support"] }
+zerohead-runner.workspace = true
+zerohead-server.workspace = true

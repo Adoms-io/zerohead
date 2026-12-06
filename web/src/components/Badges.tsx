@@ -7,15 +7,9 @@ import {
   CircleDot,
   Clock,
   Eye,
-  PauseCircle,
-  PlayCircle,
-  ShieldAlert,
-  ShieldCheck,
   XCircle,
 } from "lucide-react";
 import type {
-  AgentStatus,
-  AgentTrust,
   ConnectionState,
   RunStatus,
   TaskPriority,
@@ -74,46 +68,6 @@ export function PriorityBadge({ priority }: { priority: TaskPriority }) {
       className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-xs font-medium ${priorityClasses[priority]}`}
     >
       {TASK_PRIORITY_LABELS[priority]}
-    </span>
-  );
-}
-
-export function AgentStatusBadge({ status }: { status: AgentStatus }) {
-  const active = status === "active";
-  return (
-    <span
-      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium ${
-        active
-          ? "border-[var(--success)]/30 bg-[var(--success-soft)] text-[var(--success)]"
-          : "border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--text-muted)]"
-      }`}
-    >
-      {active ? (
-        <PlayCircle className="h-3 w-3" aria-hidden="true" />
-      ) : (
-        <PauseCircle className="h-3 w-3" aria-hidden="true" />
-      )}
-      {active ? "Active" : "Paused"}
-    </span>
-  );
-}
-
-export function AgentTrustBadge({ trust }: { trust: AgentTrust }) {
-  const trusted = trust === "trusted";
-  return (
-    <span
-      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium ${
-        trusted
-          ? "border-[var(--border)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
-          : "border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[var(--text)]"
-      }`}
-    >
-      {trusted ? (
-        <ShieldCheck className="h-3 w-3" aria-hidden="true" />
-      ) : (
-        <ShieldAlert className="h-3 w-3" aria-hidden="true" />
-      )}
-      {trusted ? "Trusted" : "Low trust"}
     </span>
   );
 }

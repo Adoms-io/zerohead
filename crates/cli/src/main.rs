@@ -1,4 +1,4 @@
-//! The `zerohead` binary: `serve`, `pair`, `status`, `service`, `harness`, `connect` and `disconnect`.
+//! The `zerohead` binary: `serve`, `pair`, `tui`, `status`, `service`, `harness`, `connect` and `disconnect`.
 
 mod connect;
 mod harness;
@@ -75,6 +75,12 @@ enum Command {
     },
     /// Print a one-time pairing code and the pairing URL.
     Pair,
+    /// Open the terminal user interface connected to the local server.
+    Tui {
+        /// Disable moving indicators in the terminal.
+        #[arg(long, env = "ZEROHEAD_NO_MOTION")]
+        no_motion: bool,
+    },
     /// Show whether the server is running and what the data directory holds.
     Status,
     /// Link this computer to a zerohead Connect service, so registered devices can reach it.
@@ -229,6 +235,18 @@ fn main() -> Result<()> {
             tokio::runtime::Runtime::new()?.block_on(serve(config, !no_pairing_code))
         }
         Command::Pair => pair(&Store::open(&home)?, cli.port),
+        Command::Tui { no_motion } => {
+            let options = zerohead_tui::TuiOptions {
+                target: zerohead_tui::Target::Local {
+                    home,
+                    addr: local_address(cli.bind, cli.port),
+                },
+                reduce_motion: no_motion,
+            };
+            tokio::runtime::Runtime::new()?
+                .block_on(zerohead_tui::run(options))
+                .map_err(anyhow::Error::from)
+        }
         Command::Status => status(&home, local_address(cli.bind, cli.port)),
         Command::Connect {
             url,

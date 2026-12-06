@@ -2,7 +2,7 @@
 
 How an installed zerohead keeps itself up to date: how it finds a release, how it knows the release is really zerohead's, how it replaces itself without cutting a run short, and what the owner controls.
 
-> **Status (2026-12-06): proposed, nothing built.** The owner asked for it on 2026-12-06. This file is for the owner to review; the questions in §10 need answers before any milestone in §9 starts. Where it changes a rule in `plan/03` or `plan/05`, the change is named here and moves into those files when it is built.
+> **Status (2026-12-07): approved, being built.** The owner asked for it on 2026-12-06 and took every recommendation of §10 on 2026-12-07 ("Go with recommendations"). Milestones in §9 are built in order. Where it changes a rule in `plan/03` or `plan/05`, the change is named here and moves into those files when it is built.
 
 ## 1. What exists today
 
@@ -18,7 +18,7 @@ How an installed zerohead keeps itself up to date: how it finds a release, how i
 - **Downloads.** `site/worker/download.js` serves the bucket at `https://zerohead.app/download/<key>`: GET and HEAD only, `latest/` cached for 5 minutes, `releases/` for a year.
 - **Installing.** `curl -fsSL https://zerohead.app/install.sh | sh` reads `latest/linux-x86_64`, downloads the archive, refuses it on a checksum mismatch, checks that the new program runs beside the old one (`~/.local/bin/.zerohead.new`), renames it over `~/.local/bin/zerohead` (or `$ZEROHEAD_INSTALL_DIR`), and runs `zerohead service install`.
 - **The service.** `zerohead service install` writes `~/.config/systemd/user/zerohead.service`, which runs `serve --no-pairing-code` with the `--home`, `--bind` and `--port` the unit had already (read back from its `ExecStart=`), and the `PATH` of the terminal that ran it. It restarts the unit and waits until the unit's own main process listens on the port and answers `/api/health`. `Restart=on-failure`, `RestartSec=10`, at most 5 starts in 300 seconds, `TimeoutStopSec=60`. Stopping the server cancels the runs that are going (`Engine::shutdown`), as Ctrl-C does.
-- **What the program knows about itself.** `/api/health` answers `{ok, version}`. `auth.login` and `connect.status` answer `server: {version, api_level, min_app_level}`; `API_LEVEL` is 6. The web app judges a computer by `api_level` (`web/src/api/serverInfo.ts`). The app already has one update notice, "A new version of zerohead is ready.", which is the PWA's own: it appears when the browser has a newer copy of the web app and offers Reload.
+- **What the program knows about itself.** `/api/health` answers `{ok, version}`. `auth.login` and `connect.status` answer `server: {version, api_level, min_app_level}`; `API_LEVEL` is 7 (remembered computers, `plan/08`). The web app judges a computer by `api_level` (`web/src/api/serverInfo.ts`). The app already has one update notice, "A new version of zerohead is ready.", which is the PWA's own: it appears when the browser has a newer copy of the web app and offers Reload.
 
 **What an update means today:** the owner runs the install command again. `zerohead service install` prints "Update: `curl -fsSL https://zerohead.app/install.sh | sh`" among its commands. Restarting the service in the middle of that update cancels any run that is going: nothing waits for runs to end. No program checks for a release by itself.
 
@@ -74,7 +74,7 @@ The version, the platform, the file name and the checksum are signed together, s
 
 `scripts/release-upload.sh` then uploads, in this order: the `.sha256`, the `.signed`, the archive, `latest/`. The `.signed` file follows the same rules as the others: never replaced, and a re-run that finds it published keeps the published one. A re-run for a version whose archive is up but whose `.signed` is missing (a release published before signing existed) uploads nothing new for it. `scripts/test-release-upload.sh` covers the new file with its stand-in bucket.
 
-**Releases before signing.** 0.1.0 to 0.1.3 have no statement and no updater. A computer on one of them updates once by the install command, which brings the updater; from then on every release is signed. The updater never installs an unsigned release.
+**Releases before signing.** 0.1.0 to 0.1.4 have no statement and no updater. A computer on one of them updates once by the install command, which brings the updater; from then on every release is signed. The updater never installs an unsigned release.
 
 **`install.sh`.** It keeps checking only the checksum. It is served from the same site as the files, so a signature check inside it proves little against someone who controls the site. It could check the signature when `openssl` is present (§10, question 5).
 
@@ -167,16 +167,16 @@ An update must never cut a run short, never make an agent run again, and never w
   - `zerohead update --finish …` is the helper's (hidden).
   - `zerohead status` gains a line: "Updates: automatic. 0.2.0 is available."
   - `zerohead service install` prints "Update: `zerohead update`" instead of the install command, and "zerohead updates itself; `zerohead update --mode notify` to choose yourself."
-- **The terminal UI**, when it lands: the same state line, the mode and Update now, with the same rule for remote devices below. Nothing here depends on it.
+- **The terminal UI** (`crates/tui`, `plan/09`): Settings gains Updates with the same state line, the mode and Update now, with the same rule for remote devices below. Update now and a change of mode are under the `keys.rs` rule (a held Enter never sends) and in the sweep test; Update now is behind a confirmation (milestone M6b).
 
-**The protocol** (`plan/05` §3; API level 7):
+**The protocol** (`plan/05` §3; API level 8):
 
 - `update.status` → `{mode, running, available?, phase, checked_at?, last_error?, can_update, why_not?}`. `can_update` is false for a build from source, a folder the user cannot change, or a server not run by the service, with `why_not` in words.
 - `update.check` asks the site now and answers the status. `update.apply` starts §5 for the available version. `update.set_mode {mode}`.
 - `update.changed {status}`: an install event with no `company_id`, shaped like `connect.changed`.
-- `API_LEVEL` becomes 7. The app gets `UPDATE_API_LEVEL = 7` in `serverInfo.ts` and shows Settings → Updates only on a computer of that level; an older computer shows nothing about updates.
+- `API_LEVEL` becomes 8 (7 is remembered computers, `plan/08`). The app gets `UPDATE_API_LEVEL = 8` in `serverInfo.ts` and shows Settings → Updates only on a computer of that level; an older computer shows nothing about updates.
 
-**Remote devices.** A session that came through the Connect relay (`Session::remote`) may call `update.status`, see the notice and the state, but `update.check`, `update.apply` and `update.set_mode` answer "Do this on the computer itself.", as pairing does today. In automatic mode the computer updates anyway; the remote app sees "Restarting to finish the update", then its usual reconnecting line (`1000 server_stopping`) and the new version. The owner may decide otherwise (§10, question 4).
+**Remote devices.** A session that came through the Connect relay (`Session::remote`) may call `update.status`, see the notice and the state, but `update.check`, `update.apply` and `update.set_mode` answer "Do this on the computer itself.", as pairing does today. A local socket bound to a remembered computer with `auth.login {remote_id}` (`plan/08`) is carried to that computer, which sees a remote session and refuses the same way; the app and the terminal show that computer's refusal in its words. The update state shown is always that of the computer the socket reaches. In automatic mode the computer updates anyway; the remote app sees "Restarting to finish the update", then its usual reconnecting line (`1000 server_stopping`) and the new version. The owner may decide otherwise (§10, question 4).
 
 ## 7. macOS and Windows
 
@@ -217,12 +217,17 @@ Each is one builder's work, on its own branch with a pull request. The order mat
 | M1 | **Signing.** `scripts/release-sign.sh`, the `sign` job in its `release` environment, `.signed` in `release-upload.sh`'s order and rules, the statement's format written in `plan/05` §2. The owner sets up the key first (§3). | `scripts/test-release-upload.sh` with the new file; a test of `release-sign.sh` with a key made at run time, verified with `openssl`; actionlint. The first real release after it has a `.signed` file that verifies. |
 | M2 | **`crates/update`**: read `latest/`, compare versions, verify the statement, download with its limits, check the checksum, unpack the program, check it runs. No CLI, no server. | Unit tests with the stand-in server and a key made at run time; every case of §8's "Finding" and "Trust". |
 | M3 | **`zerohead update` without the service**: the `updater` feature, `--check`, `--mode`, the swap with `.zerohead.previous`, the refusals for a source build and an unwritable folder, `update_state` in `instance.sqlite`. `install.sh --uninstall` removes the leftovers. | Tests with a program in a temporary folder; `scripts/test-install.sh` for the uninstall. |
-| M4 | **The hold in the engine and the server's side**: `Engine::hold_for_update`, the counts, the daily check, the `update.*` methods and event, `API_LEVEL` 7, the remote refusal, the request written by `zerohead update`, the trial at start. Applying stops before the swap (it waits, then reports ready). | Engine tests with the fake agent (§8, "Spending safety"); server tests of the methods and the remote refusal; e2e gate. |
+| M4 | **The hold in the engine and the server's side**: `Engine::hold_for_update`, the counts, the daily check, the `update.*` methods and event, `API_LEVEL` 8, the remote refusal, the request written by `zerohead update`, the trial at start. Applying stops before the swap (it waits, then reports ready). | Engine tests with the fake agent (§8, "Spending safety"); server tests of the methods and the remote refusal; e2e gate. |
 | M5 | **Swap, restart and rollback through the service**: the data copy, the helper by `systemd-run`, `ZEROHEAD_SERVICE_NAME` in the unit and the `MainPID` check, `service install` without the pairing link, health at the new version, rollback, skipping a failed version. | An end-to-end test in runtime mode with a test unit: a good update, a broken one rolled back, an update while a run is going. `scripts/cross-lint.sh`. |
 | M6 | **The app**: Settings → Updates, the notice in notify mode, Home's line while held, `UPDATE_API_LEVEL`. | Web unit tests; a browser test with the stand-in server and the fake agent; both themes and 360 px. |
-| M7 | **Words**: the site's install docs ("Updates"), `README.md`, `AGENTS.md`, `plan/03` and `plan/05`, the commands `service install` prints. | `pnpm --dir site check`; the site's link check. |
+| M6b | **The terminal UI**: Settings → Updates in `crates/tui`, the state line, the mode, Update now behind a confirmation, all under the `keys.rs` rule. | TUI snapshots at 80×24 and 120×40; the sweep test covers the new actions; a remote session's refusal in the app's words. |
+| M7 | **Words**: the site's install docs ("Updates"), `README.md`, `AGENTS.md`, `plan/03` and `plan/05`, `PRODUCT.md` (principle 4 names the one exception the owner approved: the daily update check, which carries nothing about the owner and can be turned off), the commands `service install` prints. | `pnpm --dir site check`; the site's link check. |
 
-## 10. Questions for the owner
+## 10. The owner's answers
+
+On 2026-12-07 the owner took every recommendation below ("Go with recommendations"). In short: automatic by default; check 10 minutes after start, then daily with up to an hour of random delay; the owner makes the Ed25519 key and keeps it in the GitHub environment `release`; a remote device only sees the state; `install.sh` keeps checking only the checksum; computers on 0.1.0–0.1.4 update once by the install command; automatic updates wait up to an hour for no run going, then hold new runs until the ones going end; no push notification; no rollback command in the first build; no release notes shown. The text below is kept as it was asked.
+
+### The questions as asked
 
 1. **The default mode.** `PRODUCT.md` says nothing leaves the owner's computer unless the owner turns it on, and a daily check is a request to `zerohead.app`, even one that carries nothing about the owner. **Recommendation: automatic by default**, because the owner asked for zerohead to keep itself up to date, the request carries nothing but a fixed `User-Agent`, and `service install` says so once with the command to change it. The alternative is notify by default, which still makes the same daily request.
 2. **How often to check.** **Recommendation: 10 minutes after start, then once a day** (with up to an hour of random delay). `latest/` is cached for 5 minutes, so checking more often finds nothing sooner.

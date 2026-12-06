@@ -209,6 +209,10 @@ for (const vp of VIEWPORTS) {
       // 5. The next task is held by the budget: no new run, and the agent says why.
       await createTaskForAda(page, vp, "Second spending task");
       await openSection(page, vp.isPhone, "Agents");
+      // Team says it in a few words; the rule and what ends it are on the agent's own page.
+      await expect(page.getByRole("main").getByRole("link", { name: /^Ada/ })).toContainText("Held", { timeout: 20_000 });
+      await page.getByRole("main").getByRole("link", { name: /^Ada/ }).click();
+      await expect(page.getByRole("heading", { name: "Ada", exact: true })).toBeVisible();
       const heldList = page.getByRole("list", { name: "Why this agent is not running" });
       await expect(heldList).toBeVisible({ timeout: 20_000 });
       await expect(heldList).toContainText("Held by the company monthly budget");
@@ -217,12 +221,8 @@ for (const vp of VIEWPORTS) {
       await saveScreenshot(page, `${vp.name}-agent-held-light.png`);
 
       // "Run now" is refused with the same reason and what ends it.
-      await page.getByRole("button", { name: "Run Ada now" }).click();
+      await page.getByRole("button", { name: "Run now" }).click();
       await expect(page.getByRole("alert")).toContainText(/raise or remove the budget/);
-
-      // Its own page says it too.
-      await page.getByRole("main").getByRole("link", { name: /Ada/ }).first().click();
-      await expect(page.getByRole("heading", { name: "Ada", exact: true })).toBeVisible();
       await expect(page.getByRole("list", { name: "Why this agent is not running" })).toContainText("Held by the company monthly budget");
       await assertScreenLayout(page, `${vp.name}-agent-detail-held`, vp);
       await saveScreenshot(page, `${vp.name}-agent-detail-held-light.png`);
@@ -264,7 +264,10 @@ for (const vp of VIEWPORTS) {
       await openSection(page, vp.isPhone, "Runs");
       await expect(page.locator('main a[href^="/runs/"]')).toHaveCount(2, { timeout: 30_000 });
       await openSection(page, vp.isPhone, "Agents");
-      await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
+      await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
+      // The agent's own page no longer says it is held.
+      await page.getByRole("main").getByRole("link", { name: /^Ada/ }).click();
+      await expect(page.getByRole("heading", { name: "Ada", exact: true })).toBeVisible();
       await expect(page.getByRole("list", { name: "Why this agent is not running" })).toBeHidden();
       await openSpending(page, vp);
       await expect(page.getByTestId("company-spent")).toContainText("$0.60", { timeout: 20_000 });
@@ -370,7 +373,7 @@ for (const vp of VIEWPORTS) {
 
       // The decision page is in company memory.
       await decided.getByRole("link", { name: "Decision page in company memory" }).click();
-      await expect(page.getByText(/decisions\/approval-/)).toBeVisible();
+      await expect(page.getByText(/decisions \/ approval-/)).toBeVisible();
       await expect(page.getByText("Backups verified; go ahead.").first()).toBeVisible();
       await expect(page.locator("main")).toContainText("Approve the database migration");
       await assertScreenLayout(page, `${vp.name}-decision-memory-page`, vp);
@@ -609,11 +612,13 @@ for (const vp of VIEWPORTS) {
       // Held agent names the spend-recording fault (never mislabelled as a monthly budget),
       // and "Run now" refuses with the fault reason.
       await openSection(page, vp.isPhone, "Agents");
+      await page.getByRole("main").getByRole("link", { name: /^Ada/ }).click();
+      await expect(page.getByRole("heading", { name: "Ada", exact: true })).toBeVisible();
       const heldList = page.getByRole("list", { name: "Why this agent is not running" });
       await expect(heldList).toBeVisible({ timeout: 15_000 });
       await expect(heldList).toContainText("Held: spend could not be recorded for this company.");
       await expect(heldList).not.toContainText("monthly budget");
-      await page.getByRole("button", { name: "Run Ada now" }).click();
+      await page.getByRole("button", { name: "Run now" }).click();
       await expect(page.getByRole("alert")).toContainText(/Spend could not be recorded/i);
       await assertScreenLayout(page, `${vp.name}-agent-fault`, vp);
       await saveScreenshot(page, `${vp.name}-agent-fault-light.png`);
@@ -629,7 +634,8 @@ for (const vp of VIEWPORTS) {
       await expect(faultBanner).toBeHidden({ timeout: 15_000 });
 
       await openSection(page, vp.isPhone, "Agents");
-      await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
+      await page.getByRole("main").getByRole("link", { name: /^Ada/ }).click();
+      await expect(page.getByRole("heading", { name: "Ada", exact: true })).toBeVisible();
       await expect(page.getByRole("list", { name: "Why this agent is not running" })).toBeHidden({
         timeout: 15_000,
       });

@@ -1,0 +1,3352 @@
+//! Team (org tree, agent detail, onboarding & full agent form, pause/resume, Run now)
+//! and Projects (list, create, edit). Pure state and validation; no IO or drawing.
+
+use std::collections::{HashMap, HashSet};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::{Map, Value, json};
+use zerohead_core::harness::{HarnessInfo, HarnessState};
+use zerohead_core::rpc::{
+    AgentsCreateParams, AgentsRunNowParams, AgentsUpdateParams, ProjectsCreateParams,
+    ProjectsUpdateParams,
+};
+use zerohead_core::{
+    AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, CompanyId, Project, ProjectId,
+};
+
+use crate::browse::Call;
+use crate::keys::{WritesOnPress, clamp_index, cycle, edit_line, enter_next, held_confirm};
+use crate::state::{is_harness_adapter, waiting_for_harness};
+
+pub const ONBOARD_API_LEVEL: u32 = 6;
+pub const MAX_AGENT_TITLE_CHARS: usize = 200;
+pub const MIN_REDACTED_SECRET_LEN: usize = 8;
+
+/// All adapters available for new agents, in the same order as `web/src/lib/agentSettings.ts`.
+pub const AVAILABLE_KINDS: [AdapterKind; 7] = [
+    AdapterKind::ClaudeCode,
+    AdapterKind::Codex,
+    AdapterKind::Opencode,
+    AdapterKind::Cursor,
+    AdapterKind::Pi,
+    AdapterKind::Http,
+    AdapterKind::Process,
+];
+
+/// The marker the server shows in place of a saved secret value and accepts back to keep it.
+pub fn secret_marker() -> Value {
+    json!({ "set": true })
+}
+
+pub fn adapter_label(kind: AdapterKind) -> &'static str {
+    match kind {
+        AdapterKind::ClaudeCode => "Claude Code",
+        AdapterKind::Codex => "Codex",
+        AdapterKind::Opencode => "OpenCode",
+        AdapterKind::Cursor => "Cursor",
+        AdapterKind::Pi => "Pi",
+        AdapterKind::Http => "HTTP",
+        AdapterKind::Process => "Process",
+    }
+}
+
+pub fn format_heartbeat(seconds: Option<i64>) -> String {
+    let Some(s) = seconds else {
+        return "Only when woken".into();
+    };
+    if s <= 0 {
+        return "Only when woken".into();
+    }
+    if s % 3600 == 0 {
+        let h = s / 3600;
+        if h == 1 {
+            "Every hour".into()
+        } else {
+            format!("Every {h} hours")
+        }
+    } else if s % 60 == 0 {
+        let m = s / 60;
+        if m == 1 {
+            "Every minute".into()
+        } else {
+            format!("Every {m} minutes")
+        }
+    } else if s == 1 {
+        "Every 1 second".into()
+    } else {
+        format!("Every {s} seconds")
+    }
+}
+
+pub fn connect_first_notice(tool_label: &str, who: &str) -> String {
+    format!("Connect {tool_label} first. {who} starts no run until it is connected.")
+}
+
+/// Short status line for a connected tool in onboarding (matches `toolLine` in `web/src/lib/harness.ts`).
+pub fn tool_line(tool: &HarnessInfo) -> String {
+    match (&tool.version, &tool.path) {
+        (Some(v), Some(p)) if !v.trim().is_empty() && !p.trim().is_empty() => {
+            format!("Connected · {v} · {p}")
+        }
+        (Some(v), _) if !v.trim().is_empty() => format!("Connected · {v}"),
+        (_, Some(p)) if !p.trim().is_empty() => format!("Connected · {p}"),
+        _ => "Connected".into(),
+    }
+}
+
+// ---- Adapter settings spec (mirrors web/src/lib/agentSettings.ts) ----------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingInputKind {
+    Text {
+        required: bool,
+    },
+    Number,
+    Select {
+        options: &'static [&'static str],
+        default_label: &'static str,
+    },
+    Checkbox {
+        default_value: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingFieldSpec {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub placeholder: &'static str,
+    pub kind: SettingInputKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecretListSpec {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub name_label: &'static str,
+    pub name_placeholder: &'static str,
+    pub add_label: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KindSpec {
+    pub summary: &'static str,
+    pub fields: &'static [SettingFieldSpec],
+    pub list: SecretListSpec,
+}
+
+const PERMISSION_MODES: &[&str] = &[
+    "acceptEdits",
+    "auto",
+    "bypassPermissions",
+    "manual",
+    "dontAsk",
+    "plan",
+];
+const SANDBOXES: &[&str] = &["read-only", "workspace-write", "danger-full-access"];
+const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+const ENV_LIST: SecretListSpec = SecretListSpec {
+    key: "env",
+    label: "Environment",
+    name_label: "Variable name",
+    name_placeholder: "OPENAI_API_KEY",
+    add_label: "Add variable",
+};
+
+const HEADER_LIST: SecretListSpec = SecretListSpec {
+    key: "headers",
+    label: "Headers",
+    name_label: "Header name",
+    name_placeholder: "Authorization",
+    add_label: "Add header",
+};
+
+const CLAUDE_FIELDS: &[SettingFieldSpec] = &[
+    SettingFieldSpec {
+        key: "command",
+        label: "Command",
+        placeholder: "claude",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "model",
+        label: "Model",
+        placeholder: "sonnet",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "permission_mode",
+        label: "Permission mode",
+        placeholder: "",
+        kind: SettingInputKind::Select {
+            options: PERMISSION_MODES,
+            default_label: "Default (bypassPermissions)",
+        },
+    },
+    SettingFieldSpec {
+        key: "allowed_tools",
+        label: "Allowed tools",
+        placeholder: "Bash(git:*) Edit",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "max_turns",
+        label: "Maximum turns",
+        placeholder: "",
+        kind: SettingInputKind::Number,
+    },
+    SettingFieldSpec {
+        key: "inherit_user_settings",
+        label: "Load my personal Claude Code settings",
+        placeholder: "",
+        kind: SettingInputKind::Checkbox {
+            default_value: false,
+        },
+    },
+    SettingFieldSpec {
+        key: "inherit_user_mcp",
+        label: "Load my own MCP servers",
+        placeholder: "",
+        kind: SettingInputKind::Checkbox {
+            default_value: false,
+        },
+    },
+];
+
+const CODEX_FIELDS: &[SettingFieldSpec] = &[
+    SettingFieldSpec {
+        key: "command",
+        label: "Command",
+        placeholder: "codex",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "model",
+        label: "Model",
+        placeholder: "gpt-5",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "sandbox",
+        label: "Sandbox",
+        placeholder: "",
+        kind: SettingInputKind::Select {
+            options: SANDBOXES,
+            default_label: "Default (workspace-write)",
+        },
+    },
+    SettingFieldSpec {
+        key: "bypass_approvals_and_sandbox",
+        label: "Skip all approvals and the sandbox",
+        placeholder: "",
+        kind: SettingInputKind::Checkbox {
+            default_value: false,
+        },
+    },
+];
+
+const OPENCODE_FIELDS: &[SettingFieldSpec] = &[
+    SettingFieldSpec {
+        key: "command",
+        label: "Command",
+        placeholder: "opencode",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "model",
+        label: "Model",
+        placeholder: "provider/model",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "agent",
+        label: "OpenCode agent",
+        placeholder: "",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "auto_approve",
+        label: "Approve permissions automatically",
+        placeholder: "",
+        kind: SettingInputKind::Checkbox {
+            default_value: true,
+        },
+    },
+];
+
+const CURSOR_FIELDS: &[SettingFieldSpec] = &[
+    SettingFieldSpec {
+        key: "command",
+        label: "Command",
+        placeholder: "cursor-agent",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "model",
+        label: "Model",
+        placeholder: "auto",
+        kind: SettingInputKind::Text { required: false },
+    },
+];
+
+const PI_FIELDS: &[SettingFieldSpec] = &[
+    SettingFieldSpec {
+        key: "command",
+        label: "Command",
+        placeholder: "pi",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "provider",
+        label: "Provider",
+        placeholder: "openai",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "model",
+        label: "Model",
+        placeholder: "gpt-5",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "thinking",
+        label: "Thinking level",
+        placeholder: "",
+        kind: SettingInputKind::Select {
+            options: THINKING_LEVELS,
+            default_label: "Pi's default",
+        },
+    },
+    SettingFieldSpec {
+        key: "tools",
+        label: "Tools allowed",
+        placeholder: "",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "exclude_tools",
+        label: "Tools blocked",
+        placeholder: "",
+        kind: SettingInputKind::Text { required: false },
+    },
+    SettingFieldSpec {
+        key: "session_dir",
+        label: "Session folder",
+        placeholder: "",
+        kind: SettingInputKind::Text { required: false },
+    },
+];
+
+const HTTP_FIELDS: &[SettingFieldSpec] = &[SettingFieldSpec {
+    key: "url",
+    label: "Address",
+    placeholder: "https://agent.example.com/run",
+    kind: SettingInputKind::Text { required: true },
+}];
+
+const PROCESS_FIELDS: &[SettingFieldSpec] = &[SettingFieldSpec {
+    key: "command",
+    label: "Command",
+    placeholder: "/path/to/agent.sh",
+    kind: SettingInputKind::Text { required: true },
+}];
+
+pub fn spec_for(kind: AdapterKind) -> KindSpec {
+    match kind {
+        AdapterKind::ClaudeCode => KindSpec {
+            summary: "Runs the Claude Code command-line tool once per run.",
+            fields: CLAUDE_FIELDS,
+            list: ENV_LIST,
+        },
+        AdapterKind::Codex => KindSpec {
+            summary: "Runs the Codex command-line tool once per run.",
+            fields: CODEX_FIELDS,
+            list: ENV_LIST,
+        },
+        AdapterKind::Opencode => KindSpec {
+            summary: "Runs the OpenCode command-line tool once per run.",
+            fields: OPENCODE_FIELDS,
+            list: ENV_LIST,
+        },
+        AdapterKind::Cursor => KindSpec {
+            summary: "Runs Cursor's command-line agent (cursor-agent) once per run.",
+            fields: CURSOR_FIELDS,
+            list: ENV_LIST,
+        },
+        AdapterKind::Pi => KindSpec {
+            summary: "Runs the Pi command-line tool once per run.",
+            fields: PI_FIELDS,
+            list: ENV_LIST,
+        },
+        AdapterKind::Http => KindSpec {
+            summary: "Sends each run to an agent that listens at a web address.",
+            fields: HTTP_FIELDS,
+            list: HEADER_LIST,
+        },
+        AdapterKind::Process => KindSpec {
+            summary: "Runs any program or script once per run.",
+            fields: PROCESS_FIELDS,
+            list: ENV_LIST,
+        },
+    }
+}
+
+// ---- Org tree --------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct OrgRow<'a> {
+    pub agent: &'a Agent,
+    pub depth: usize,
+    pub direct_reports: usize,
+}
+
+/// Flattens agents in org-tree order (roots first, then children recursively, cycle-safe).
+pub fn org_tree_rows(agents: &[Agent]) -> Vec<OrgRow<'_>> {
+    let by_id: HashMap<&str, usize> = agents
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (a.id.as_str(), i))
+        .collect();
+    let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut roots: Vec<usize> = Vec::new();
+    for (idx, agent) in agents.iter().enumerate() {
+        if let Some(boss_id) = agent.reports_to.as_ref()
+            && let Some(&boss_idx) = by_id.get(boss_id.as_str())
+            && boss_idx != idx
+        {
+            children.entry(boss_idx).or_default().push(idx);
+        } else {
+            roots.push(idx);
+        }
+    }
+
+    let mut visited = vec![false; agents.len()];
+    let mut out = Vec::with_capacity(agents.len());
+
+    fn visit<'a>(
+        idx: usize,
+        depth: usize,
+        agents: &'a [Agent],
+        children: &HashMap<usize, Vec<usize>>,
+        visited: &mut [bool],
+        out: &mut Vec<OrgRow<'a>>,
+    ) {
+        if visited[idx] {
+            return;
+        }
+        visited[idx] = true;
+        let kids = children.get(&idx).map(Vec::as_slice).unwrap_or(&[]);
+        out.push(OrgRow {
+            agent: &agents[idx],
+            depth,
+            direct_reports: kids.len(),
+        });
+        for &child in kids {
+            visit(child, depth + 1, agents, children, visited, out);
+        }
+    }
+
+    for root in roots {
+        visit(root, 0, agents, &children, &mut visited, &mut out);
+    }
+    // Any remaining nodes belong to a cycle; emit them at depth 0 so nobody disappears.
+    for idx in 0..agents.len() {
+        if !visited[idx] {
+            visit(idx, 0, agents, &children, &mut visited, &mut out);
+        }
+    }
+    out
+}
+
+/// The agent and every agent reporting under it (prevents manager cycles).
+pub fn agent_subtree_ids(agents: &[Agent], root: &AgentId) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    ids.insert(root.to_string());
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for agent in agents {
+            if let Some(boss) = agent.reports_to.as_ref()
+                && ids.contains(boss.as_str())
+                && ids.insert(agent.id.to_string())
+            {
+                grew = true;
+            }
+        }
+    }
+    ids
+}
+
+// ---- Secret list editor model ----------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretRow {
+    pub name: String,
+    /// Value was saved earlier on the server. Its text is never known here.
+    pub saved: bool,
+    /// For a saved row: replacing the saved value with a new one.
+    pub replacing: bool,
+    /// Typed value for a new row or replacement. Never echoed in plain text.
+    pub value: String,
+}
+
+/// Reads secret key names from `config[key]` without ever retaining any value string.
+pub fn rows_from_config(config: &Value, key: &str) -> Vec<SecretRow> {
+    let Some(map) = config.get(key).and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut names: Vec<&String> = map.keys().collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| SecretRow {
+            name: name.clone(),
+            saved: true,
+            replacing: false,
+            value: String::new(),
+        })
+        .collect()
+}
+
+pub fn rows_to_config(
+    rows: &[SecretRow],
+    spec: SecretListSpec,
+) -> Result<Map<String, Value>, String> {
+    let mut out = Map::new();
+    let mut lowered: HashMap<String, String> = HashMap::new();
+    for row in rows {
+        let name = row.name.trim();
+        if !row.saved && name.is_empty() && row.value.is_empty() {
+            continue;
+        }
+        if name.is_empty() {
+            return Err(format!("{}: every value needs a name.", spec.label));
+        }
+        if out.contains_key(name) {
+            return Err(format!("{}: “{name}” is listed twice.", spec.label));
+        }
+        if spec.key == "headers" {
+            let key_low = name.to_ascii_lowercase();
+            if let Some(first) = lowered.get(&key_low) {
+                return Err(format!(
+                    "{}: “{first}” and “{name}” are the same header; names are not case-sensitive.",
+                    spec.label
+                ));
+            }
+            lowered.insert(key_low, name.to_owned());
+        }
+        if row.saved && !row.replacing {
+            out.insert(name.to_owned(), secret_marker());
+        } else if row.value.is_empty() {
+            return Err(if row.saved {
+                format!(
+                    "{}: type the new value for {name}, or cancel the replacement.",
+                    spec.label
+                )
+            } else {
+                format!("{}: {name} needs a value.", spec.label)
+            });
+        } else {
+            out.insert(name.to_owned(), Value::String(row.value.clone()));
+        }
+    }
+    Ok(out)
+}
+
+pub fn is_short_secret(value: &str) -> bool {
+    !value.is_empty() && value.chars().count() < MIN_REDACTED_SECRET_LEN
+}
+
+// ---- Helpers ---------------------------------------------------------------
+
+fn edit_multiline(buf: &mut String, key: KeyEvent, max_chars: usize) -> bool {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        if key.code == KeyCode::Char('u') {
+            buf.clear();
+            return true;
+        }
+        return false;
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        return false;
+    }
+    match key.code {
+        KeyCode::Enter => {
+            if buf.chars().count() < max_chars {
+                buf.push('\n');
+            }
+            true
+        }
+        KeyCode::Backspace => {
+            buf.pop();
+            true
+        }
+        KeyCode::Char(ch) if !ch.is_control() => {
+            if buf.chars().count() < max_chars {
+                buf.push(ch);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+// ---- Step-by-step onboarding dialog (API level >= 6) -----------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnboardStep {
+    Role,
+    Tool,
+    Manager,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnboardFocus {
+    Name,
+    Role,
+    Choice,
+    Primary,
+    Secondary,
+    MoreSettings,
+    MeetOpen,
+    MeetDone,
+}
+
+impl WritesOnPress for OnboardFocus {
+    fn writes(self) -> bool {
+        self == Self::Primary
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentOnboardDialog {
+    pub company_id: CompanyId,
+    pub steps: Vec<OnboardStep>,
+    pub step_index: usize,
+    pub name: String,
+    pub role: String,
+    pub harnesses_known: bool,
+    pub connected_tools: Vec<HarnessInfo>,
+    pub tool_index: usize,
+    pub manager_options: Vec<(Option<AgentId>, String)>,
+    pub manager_index: usize,
+    pub focus: OnboardFocus,
+    pub error: Option<String>,
+    pub submitting: bool,
+    pub held: bool,
+    pub created: Option<Agent>,
+}
+
+impl AgentOnboardDialog {
+    pub fn new(company_id: CompanyId, agents: &[Agent], harnesses: Option<&[HarnessInfo]>) -> Self {
+        let harnesses_known = harnesses.is_some();
+        let connected_tools: Vec<HarnessInfo> = harnesses
+            .unwrap_or(&[])
+            .iter()
+            .filter(|h| h.state == HarnessState::Connected && is_harness_adapter(h.harness))
+            .cloned()
+            .collect();
+
+        let ordered = org_tree_rows(agents);
+        let mut manager_options: Vec<(Option<AgentId>, String)> = ordered
+            .iter()
+            .map(|row| {
+                (
+                    Some(row.agent.id.clone()),
+                    format!("{} — {}", row.agent.name, row.agent.title),
+                )
+            })
+            .collect();
+        manager_options.push((None, "No manager — Top of the org".into()));
+
+        let mut steps = vec![OnboardStep::Role];
+        if !harnesses_known || connected_tools.len() != 1 {
+            steps.push(OnboardStep::Tool);
+        }
+        if !ordered.is_empty() {
+            steps.push(OnboardStep::Manager);
+        }
+
+        Self {
+            company_id,
+            steps,
+            step_index: 0,
+            name: String::new(),
+            role: String::new(),
+            harnesses_known,
+            connected_tools,
+            tool_index: 0,
+            manager_options,
+            manager_index: 0,
+            focus: OnboardFocus::Name,
+            error: None,
+            submitting: false,
+            held: false,
+            created: None,
+        }
+    }
+
+    pub fn current_step(&self) -> OnboardStep {
+        self.steps
+            .get(self.step_index)
+            .copied()
+            .unwrap_or(OnboardStep::Role)
+    }
+
+    pub fn is_last_step(&self) -> bool {
+        self.step_index + 1 >= self.steps.len()
+    }
+
+    pub fn chosen_adapter(&self) -> Option<AdapterKind> {
+        if self.connected_tools.len() == 1 {
+            Some(self.connected_tools[0].harness)
+        } else {
+            self.connected_tools.get(self.tool_index).map(|h| h.harness)
+        }
+    }
+
+    pub fn no_tool_available(&self) -> bool {
+        !self.harnesses_known || self.connected_tools.is_empty() || self.chosen_adapter().is_none()
+    }
+
+    fn focus_ring(&self) -> Vec<OnboardFocus> {
+        if self.created.is_some() {
+            return vec![OnboardFocus::MeetOpen, OnboardFocus::MeetDone];
+        }
+        let mut ring = match self.current_step() {
+            OnboardStep::Role => vec![OnboardFocus::Name, OnboardFocus::Role],
+            OnboardStep::Tool => {
+                if self.connected_tools.is_empty() {
+                    vec![]
+                } else {
+                    vec![OnboardFocus::Choice]
+                }
+            }
+            OnboardStep::Manager => vec![OnboardFocus::Choice],
+        };
+        if !(self.current_step() == OnboardStep::Tool && self.no_tool_available())
+            && !(self.is_last_step() && self.no_tool_available())
+        {
+            ring.push(OnboardFocus::Primary);
+        }
+        if self.step_index == 0 {
+            ring.push(OnboardFocus::MoreSettings);
+        } else {
+            ring.push(OnboardFocus::Secondary);
+        }
+        ring
+    }
+
+    fn initial_focus_for_step(&self) -> OnboardFocus {
+        match self.current_step() {
+            OnboardStep::Role => OnboardFocus::Name,
+            OnboardStep::Tool => {
+                if self.connected_tools.is_empty() {
+                    OnboardFocus::Secondary
+                } else {
+                    OnboardFocus::Choice
+                }
+            }
+            OnboardStep::Manager => OnboardFocus::Choice,
+        }
+    }
+
+    pub fn fail(&mut self, message: String) {
+        self.submitting = false;
+        self.error = Some(if message.trim().is_empty() {
+            "Could not create agent.".into()
+        } else {
+            message
+        });
+    }
+}
+
+// ---- Full agent form (create or edit) --------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretEditField {
+    Name,
+    Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentFormField {
+    Name,
+    Title,
+    ReportsTo,
+    Adapter,
+    Setting(usize),
+    SecretRow(usize),
+    SecretAdd,
+    Trust,
+    Heartbeat,
+    Status,
+    Instructions,
+    Save,
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+pub struct AdapterChangeConfirm {
+    pub next_kind: AdapterKind,
+    /// Starts on false ("Keep current") so accidental Enter does not wipe settings.
+    pub focus_confirm: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentFormDialog {
+    pub company_id: CompanyId,
+    pub editing_id: Option<AgentId>,
+    pub original_adapter: Option<AdapterKind>,
+    pub original_config: Value,
+    pub baseline_settings: String,
+    pub name: String,
+    pub title: String,
+    pub reports_to: Option<AgentId>,
+    pub manager_options: Vec<(Option<AgentId>, String)>,
+    pub adapter: AdapterKind,
+    pub text_values: HashMap<String, String>,
+    pub bool_values: HashMap<String, bool>,
+    pub secret_rows: Vec<SecretRow>,
+    pub secret_edit: Option<SecretEditField>,
+    pub trust: AgentTrust,
+    pub heartbeat: String,
+    pub status: AgentStatus,
+    pub instructions: String,
+    pub focus_index: usize,
+    pub confirm_adapter: Option<AdapterChangeConfirm>,
+    pub error: Option<String>,
+    pub submitting: bool,
+    pub held: bool,
+}
+
+fn values_from_config(
+    kind: AdapterKind,
+    config: &Value,
+) -> (HashMap<String, String>, HashMap<String, bool>) {
+    let mut texts = HashMap::new();
+    let mut bools = HashMap::new();
+    let spec = spec_for(kind);
+    for field in spec.fields {
+        let stored = config.get(field.key);
+        match field.kind {
+            SettingInputKind::Checkbox { default_value } => {
+                let v = stored.and_then(Value::as_bool).unwrap_or(default_value);
+                bools.insert(field.key.to_owned(), v);
+            }
+            _ => {
+                let s = match stored {
+                    Some(Value::String(text)) => text.clone(),
+                    Some(Value::Number(num)) => num.to_string(),
+                    _ => String::new(),
+                };
+                texts.insert(field.key.to_owned(), s);
+            }
+        }
+    }
+    (texts, bools)
+}
+
+fn settings_signature(
+    kind: AdapterKind,
+    texts: &HashMap<String, String>,
+    bools: &HashMap<String, bool>,
+    rows: &[SecretRow],
+) -> String {
+    let spec = spec_for(kind);
+    let mut parts = vec![format!("kind={}", adapter_label(kind))];
+    for field in spec.fields {
+        match field.kind {
+            SettingInputKind::Checkbox { default_value } => {
+                let v = bools.get(field.key).copied().unwrap_or(default_value);
+                parts.push(format!("{}={v}", field.key));
+            }
+            _ => {
+                let v = texts.get(field.key).map(String::as_str).unwrap_or("");
+                parts.push(format!("{}={v}", field.key));
+            }
+        }
+    }
+    for row in rows {
+        parts.push(format!(
+            "s:{}:{}:{}:{}",
+            row.name, row.saved, row.replacing, row.value
+        ));
+    }
+    parts.join("\x1f")
+}
+
+fn manager_options_for(
+    agents: &[Agent],
+    editing_id: Option<&AgentId>,
+) -> Vec<(Option<AgentId>, String)> {
+    let forbidden = editing_id
+        .map(|id| agent_subtree_ids(agents, id))
+        .unwrap_or_default();
+    let mut out = vec![(None, "Top of org (no manager)".into())];
+    for row in org_tree_rows(agents) {
+        if forbidden.contains(row.agent.id.as_str()) {
+            continue;
+        }
+        out.push((
+            Some(row.agent.id.clone()),
+            format!("{} — {}", row.agent.name, row.agent.title),
+        ));
+    }
+    out
+}
+
+impl AgentFormDialog {
+    pub fn new_create(company_id: CompanyId, agents: &[Agent]) -> Self {
+        let adapter = AdapterKind::ClaudeCode;
+        let empty = json!({});
+        let (text_values, bool_values) = values_from_config(adapter, &empty);
+        let secret_rows = Vec::new();
+        let baseline_settings =
+            settings_signature(adapter, &text_values, &bool_values, &secret_rows);
+        Self {
+            company_id,
+            editing_id: None,
+            original_adapter: None,
+            original_config: empty,
+            baseline_settings,
+            name: String::new(),
+            title: String::new(),
+            reports_to: None,
+            manager_options: manager_options_for(agents, None),
+            adapter,
+            text_values,
+            bool_values,
+            secret_rows,
+            secret_edit: None,
+            trust: AgentTrust::Trusted,
+            heartbeat: String::new(),
+            status: AgentStatus::Active,
+            instructions: String::new(),
+            focus_index: 0,
+            confirm_adapter: None,
+            error: None,
+            submitting: false,
+            held: false,
+        }
+    }
+
+    pub fn new_edit(company_id: CompanyId, agent: &Agent, agents: &[Agent]) -> Self {
+        let spec = spec_for(agent.adapter);
+        let (text_values, bool_values) = values_from_config(agent.adapter, &agent.adapter_config);
+        let secret_rows = rows_from_config(&agent.adapter_config, spec.list.key);
+        let baseline_settings =
+            settings_signature(agent.adapter, &text_values, &bool_values, &secret_rows);
+        Self {
+            company_id,
+            editing_id: Some(agent.id.clone()),
+            original_adapter: Some(agent.adapter),
+            original_config: agent.adapter_config.clone(),
+            baseline_settings,
+            name: agent.name.clone(),
+            title: agent.title.clone(),
+            reports_to: agent.reports_to.clone(),
+            manager_options: manager_options_for(agents, Some(&agent.id)),
+            adapter: agent.adapter,
+            text_values,
+            bool_values,
+            secret_rows,
+            secret_edit: None,
+            trust: agent.trust,
+            heartbeat: agent
+                .heartbeat_interval_s
+                .map(|s| s.to_string())
+                .unwrap_or_default(),
+            status: agent.status,
+            instructions: agent.instructions.clone(),
+            focus_index: 0,
+            confirm_adapter: None,
+            error: None,
+            submitting: false,
+            held: false,
+        }
+    }
+
+    pub fn fields(&self) -> Vec<AgentFormField> {
+        let spec = spec_for(self.adapter);
+        let mut list = vec![
+            AgentFormField::Name,
+            AgentFormField::Title,
+            AgentFormField::ReportsTo,
+            AgentFormField::Adapter,
+        ];
+        for i in 0..spec.fields.len() {
+            list.push(AgentFormField::Setting(i));
+        }
+        for i in 0..self.secret_rows.len() {
+            list.push(AgentFormField::SecretRow(i));
+        }
+        list.push(AgentFormField::SecretAdd);
+        list.push(AgentFormField::Trust);
+        list.push(AgentFormField::Heartbeat);
+        if self.editing_id.is_some() {
+            list.push(AgentFormField::Status);
+        }
+        list.push(AgentFormField::Instructions);
+        list.push(AgentFormField::Save);
+        list.push(AgentFormField::Cancel);
+        list
+    }
+
+    pub fn focused(&self) -> AgentFormField {
+        let list = self.fields();
+        list.get(self.focus_index.min(list.len().saturating_sub(1)))
+            .cloned()
+            .unwrap_or(AgentFormField::Name)
+    }
+
+    pub fn settings_changed(&self) -> bool {
+        settings_signature(
+            self.adapter,
+            &self.text_values,
+            &self.bool_values,
+            &self.secret_rows,
+        ) != self.baseline_settings
+    }
+
+    pub fn manager_label(&self) -> &str {
+        self.manager_options
+            .iter()
+            .find(|(id, _)| id == &self.reports_to)
+            .map(|(_, label)| label.as_str())
+            .unwrap_or("Top of org (no manager)")
+    }
+
+    fn build_adapter_config(&self) -> Result<Value, String> {
+        let spec = spec_for(self.adapter);
+        let mut config = Map::new();
+        for field in spec.fields {
+            match field.kind {
+                SettingInputKind::Checkbox { default_value } => {
+                    let val = self
+                        .bool_values
+                        .get(field.key)
+                        .copied()
+                        .unwrap_or(default_value);
+                    if val != default_value {
+                        config.insert(field.key.to_owned(), Value::Bool(val));
+                    }
+                }
+                SettingInputKind::Number => {
+                    let text = self
+                        .text_values
+                        .get(field.key)
+                        .map(|s| s.trim())
+                        .unwrap_or("");
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let parsed = text.parse::<i64>().ok().filter(|&n| n > 0).ok_or_else(|| {
+                        format!("{} must be a positive whole number.", field.label)
+                    })?;
+                    config.insert(field.key.to_owned(), json!(parsed));
+                }
+                SettingInputKind::Text { required } => {
+                    let text = self
+                        .text_values
+                        .get(field.key)
+                        .map(|s| s.trim())
+                        .unwrap_or("");
+                    if text.is_empty() {
+                        if required {
+                            return Err(format!("{} is required.", field.label));
+                        }
+                        continue;
+                    }
+                    config.insert(field.key.to_owned(), Value::String(text.to_owned()));
+                }
+                SettingInputKind::Select { .. } => {
+                    let text = self
+                        .text_values
+                        .get(field.key)
+                        .map(|s| s.trim())
+                        .unwrap_or("");
+                    if !text.is_empty() {
+                        config.insert(field.key.to_owned(), Value::String(text.to_owned()));
+                    }
+                }
+            }
+        }
+        let secrets = rows_to_config(&self.secret_rows, spec.list)?;
+        if !secrets.is_empty() {
+            config.insert(spec.list.key.to_owned(), Value::Object(secrets));
+        }
+        Ok(Value::Object(config))
+    }
+
+    fn choose_adapter(&mut self, next: AdapterKind) {
+        if next == self.adapter {
+            return;
+        }
+        if self.editing_id.is_none() {
+            let old_key = spec_for(self.adapter).list.key;
+            let new_key = spec_for(next).list.key;
+            if old_key != new_key {
+                self.secret_rows.clear();
+            }
+            self.adapter = next;
+            let (mut texts, mut bools) = values_from_config(next, &json!({}));
+            for (k, v) in &self.text_values {
+                if texts.contains_key(k) {
+                    texts.insert(k.clone(), v.clone());
+                }
+            }
+            for (k, v) in &self.bool_values {
+                if bools.contains_key(k) {
+                    bools.insert(k.clone(), *v);
+                }
+            }
+            self.text_values = texts;
+            self.bool_values = bools;
+            return;
+        }
+        if Some(next) == self.original_adapter {
+            self.adapter = next;
+            let (texts, bools) = values_from_config(next, &self.original_config);
+            self.text_values = texts;
+            self.bool_values = bools;
+            self.secret_rows = rows_from_config(&self.original_config, spec_for(next).list.key);
+            return;
+        }
+        self.confirm_adapter = Some(AdapterChangeConfirm {
+            next_kind: next,
+            focus_confirm: false,
+        });
+    }
+
+    pub fn fail(&mut self, message: String) {
+        self.submitting = false;
+        self.error = Some(if message.trim().is_empty() {
+            "Could not save agent.".into()
+        } else {
+            message
+        });
+    }
+}
+
+// ---- Confirmations for Team actions ----------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRunNowConfirm {
+    pub agent_id: AgentId,
+    pub agent_name: String,
+    /// False starts on Cancel, so Enter does not wake the agent.
+    pub focus_confirm: bool,
+    pub submitting: bool,
+    pub held: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseConfirm {
+    pub agent_id: AgentId,
+    pub agent_name: String,
+    pub next_status: AgentStatus,
+    /// False starts on Go back, so Enter does not toggle status accidentally.
+    pub focus_confirm: bool,
+    pub submitting: bool,
+    pub held: bool,
+    pub error: Option<String>,
+}
+
+// ---- Project form ----------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectFormFocus {
+    Name,
+    Path,
+    Save,
+    Cancel,
+}
+
+impl WritesOnPress for ProjectFormFocus {
+    fn writes(self) -> bool {
+        self == Self::Save
+    }
+}
+
+impl ProjectFormFocus {
+    fn next(self) -> Self {
+        match self {
+            Self::Name => Self::Path,
+            Self::Path => Self::Save,
+            Self::Save => Self::Cancel,
+            Self::Cancel => Self::Name,
+        }
+    }
+
+    fn prev(self) -> Self {
+        match self {
+            Self::Name => Self::Cancel,
+            Self::Path => Self::Name,
+            Self::Save => Self::Path,
+            Self::Cancel => Self::Save,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectFormDialog {
+    pub company_id: CompanyId,
+    pub editing_id: Option<ProjectId>,
+    pub editing_name: Option<String>,
+    pub name: String,
+    pub path: String,
+    pub focus: ProjectFormFocus,
+    pub error: Option<String>,
+    pub submitting: bool,
+    pub held: bool,
+}
+
+impl ProjectFormDialog {
+    pub fn new_create(company_id: CompanyId) -> Self {
+        Self {
+            company_id,
+            editing_id: None,
+            editing_name: None,
+            name: String::new(),
+            path: String::new(),
+            focus: ProjectFormFocus::Name,
+            error: None,
+            submitting: false,
+            held: false,
+        }
+    }
+
+    pub fn new_edit(company_id: CompanyId, project: &Project) -> Self {
+        Self {
+            company_id,
+            editing_id: Some(project.id.clone()),
+            editing_name: Some(project.name.clone()),
+            name: project.name.clone(),
+            path: project.path.clone(),
+            focus: ProjectFormFocus::Name,
+            error: None,
+            submitting: false,
+            held: false,
+        }
+    }
+
+    pub fn fail(&mut self, message: String) {
+        self.submitting = false;
+        self.error = Some(if message.trim().is_empty() {
+            "Could not save project.".into()
+        } else {
+            message
+        });
+    }
+}
+
+// ---- Overlay & Team/Projects state -----------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum TeamOverlay {
+    Onboard(Box<AgentOnboardDialog>),
+    AgentForm(Box<AgentFormDialog>),
+    RunNow(AgentRunNowConfirm),
+    Pause(PauseConfirm),
+    ProjectForm(ProjectFormDialog),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Team {
+    pub agent_index: usize,
+    pub open_agent: Option<String>,
+    pub project_index: usize,
+    pub overlay: Option<TeamOverlay>,
+}
+
+impl Team {
+    pub fn close_agent(&mut self) {
+        self.open_agent = None;
+        self.overlay = None;
+    }
+
+    pub fn close_overlay(&mut self) {
+        self.overlay = None;
+    }
+}
+
+pub struct TeamView<'a> {
+    pub company_id: &'a CompanyId,
+    pub api_level: u32,
+    pub agents: &'a [Agent],
+    pub projects: &'a [Project],
+    pub harnesses: Option<&'a [HarnessInfo]>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TeamEffect {
+    Handled,
+    ClearNotice,
+    Notice(String),
+    Calls(Vec<Call>),
+    OpenCreateTaskFor(AgentId),
+}
+
+// ---- Key handlers ----------------------------------------------------------
+
+pub fn on_team_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Option<TeamEffect> {
+    if let Some(id) = team.open_agent.as_deref()
+        && !view.agents.iter().any(|a| a.id.as_str() == id)
+    {
+        team.open_agent = None;
+    }
+    if team.overlay.is_some() {
+        return Some(overlay_key(team, key, view));
+    }
+    if matches!(key.code, KeyCode::Char('3')) && team.open_agent.is_some() {
+        team.open_agent = None;
+        return Some(TeamEffect::Handled);
+    }
+    if team.open_agent.is_some() {
+        agent_detail_key(team, key, view)
+    } else {
+        agent_list_key(team, key, view)
+    }
+}
+
+pub fn on_projects_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Option<TeamEffect> {
+    if team.overlay.is_some() {
+        return Some(overlay_key(team, key, view));
+    }
+    clamp_index(&mut team.project_index, view.projects.len());
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => {
+            if team.project_index + 1 < view.projects.len() {
+                team.project_index += 1;
+            }
+            Some(TeamEffect::Handled)
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            team.project_index = team.project_index.saturating_sub(1);
+            Some(TeamEffect::Handled)
+        }
+        KeyCode::Char('n') => {
+            team.overlay = Some(TeamOverlay::ProjectForm(ProjectFormDialog::new_create(
+                view.company_id.clone(),
+            )));
+            Some(TeamEffect::Handled)
+        }
+        KeyCode::Char('e') | KeyCode::Enter => {
+            if let Some(project) = view.projects.get(team.project_index) {
+                team.overlay = Some(TeamOverlay::ProjectForm(ProjectFormDialog::new_edit(
+                    view.company_id.clone(),
+                    project,
+                )));
+            }
+            Some(TeamEffect::Handled)
+        }
+        KeyCode::Esc => Some(TeamEffect::ClearNotice),
+        _ => None,
+    }
+}
+
+fn agent_list_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Option<TeamEffect> {
+    let rows = org_tree_rows(view.agents);
+    clamp_index(&mut team.agent_index, rows.len());
+    match key.code {
+        KeyCode::Char('j') | KeyCode::Down => {
+            if team.agent_index + 1 < rows.len() {
+                team.agent_index += 1;
+            }
+            Some(TeamEffect::Handled)
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            team.agent_index = team.agent_index.saturating_sub(1);
+            Some(TeamEffect::Handled)
+        }
+        KeyCode::Enter => {
+            if let Some(row) = rows.get(team.agent_index) {
+                team.open_agent = Some(row.agent.id.to_string());
+            }
+            Some(TeamEffect::Handled)
+        }
+        KeyCode::Char('n') => {
+            open_new_agent(team, view);
+            Some(TeamEffect::Handled)
+        }
+        KeyCode::Char('R') => {
+            let Some(row) = rows.get(team.agent_index) else {
+                return Some(TeamEffect::Handled);
+            };
+            Some(begin_run_now(team, row.agent, view.harnesses))
+        }
+        KeyCode::Esc => Some(TeamEffect::ClearNotice),
+        _ => None,
+    }
+}
+
+fn agent_detail_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Option<TeamEffect> {
+    let agent = team
+        .open_agent
+        .as_deref()
+        .and_then(|id| view.agents.iter().find(|a| a.id.as_str() == id))?;
+    match key.code {
+        KeyCode::Esc | KeyCode::Backspace => {
+            team.open_agent = None;
+            Some(TeamEffect::Handled)
+        }
+        KeyCode::Char('e') => {
+            team.overlay = Some(TeamOverlay::AgentForm(Box::new(AgentFormDialog::new_edit(
+                view.company_id.clone(),
+                agent,
+                view.agents,
+            ))));
+            Some(TeamEffect::Handled)
+        }
+        KeyCode::Char('p') => {
+            let next_status = if agent.status == AgentStatus::Active {
+                AgentStatus::Paused
+            } else {
+                AgentStatus::Active
+            };
+            team.overlay = Some(TeamOverlay::Pause(PauseConfirm {
+                agent_id: agent.id.clone(),
+                agent_name: agent.name.clone(),
+                next_status,
+                focus_confirm: false,
+                submitting: false,
+                held: false,
+                error: None,
+            }));
+            Some(TeamEffect::Handled)
+        }
+        KeyCode::Char('R') => Some(begin_run_now(team, agent, view.harnesses)),
+        KeyCode::Char('n') => Some(TeamEffect::OpenCreateTaskFor(agent.id.clone())),
+        _ => None,
+    }
+}
+
+fn open_new_agent(team: &mut Team, view: &TeamView<'_>) {
+    if view.api_level >= ONBOARD_API_LEVEL {
+        team.overlay = Some(TeamOverlay::Onboard(Box::new(AgentOnboardDialog::new(
+            view.company_id.clone(),
+            view.agents,
+            view.harnesses,
+        ))));
+    } else {
+        team.overlay = Some(TeamOverlay::AgentForm(Box::new(
+            AgentFormDialog::new_create(view.company_id.clone(), view.agents),
+        )));
+    }
+}
+
+fn begin_run_now(team: &mut Team, agent: &Agent, harnesses: Option<&[HarnessInfo]>) -> TeamEffect {
+    if agent.status == AgentStatus::Paused {
+        return TeamEffect::Notice(format!(
+            "{} is paused. Resume it before running.",
+            agent.name
+        ));
+    }
+    if let Some(tool) = waiting_for_harness(agent, harnesses) {
+        return TeamEffect::Notice(connect_first_notice(&tool.label, &agent.name));
+    }
+    team.overlay = Some(TeamOverlay::RunNow(AgentRunNowConfirm {
+        agent_id: agent.id.clone(),
+        agent_name: agent.name.clone(),
+        focus_confirm: false,
+        submitting: false,
+        held: false,
+        error: None,
+    }));
+    TeamEffect::Handled
+}
+
+fn overlay_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> TeamEffect {
+    let Some(overlay) = team.overlay.take() else {
+        return TeamEffect::Handled;
+    };
+    match overlay {
+        TeamOverlay::Onboard(dialog) => onboard_key(team, *dialog, key, view),
+        TeamOverlay::AgentForm(form) => agent_form_key(team, *form, key),
+        TeamOverlay::RunNow(confirm) => run_now_key(team, confirm, key, view),
+        TeamOverlay::Pause(confirm) => pause_key(team, confirm, key, view),
+        TeamOverlay::ProjectForm(form) => project_form_key(team, form, key),
+    }
+}
+
+fn onboard_key(
+    team: &mut Team,
+    mut d: AgentOnboardDialog,
+    key: KeyEvent,
+    view: &TeamView<'_>,
+) -> TeamEffect {
+    if d.submitting || held_confirm(&mut d.held, key.code) {
+        team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+        return TeamEffect::Handled;
+    }
+
+    if let Some(agent) = d.created.clone() {
+        match key.code {
+            KeyCode::Esc => return TeamEffect::Handled,
+            KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down => {
+                d.focus = if d.focus == OnboardFocus::MeetOpen {
+                    OnboardFocus::MeetDone
+                } else {
+                    OnboardFocus::MeetOpen
+                };
+                team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+                return TeamEffect::Handled;
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if d.focus == OnboardFocus::MeetOpen {
+                    team.open_agent = Some(agent.id.to_string());
+                }
+                return TeamEffect::Handled;
+            }
+            _ => {
+                team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+                return TeamEffect::Handled;
+            }
+        }
+    }
+
+    if key.code == KeyCode::Esc {
+        return TeamEffect::Handled;
+    }
+
+    let ring = d.focus_ring();
+    let idx = ring.iter().position(|f| *f == d.focus).unwrap_or(0);
+
+    match key.code {
+        KeyCode::Tab => {
+            if !ring.is_empty() {
+                d.focus = ring[(idx + 1) % ring.len()];
+            }
+            team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+            return TeamEffect::Handled;
+        }
+        KeyCode::BackTab => {
+            if !ring.is_empty() {
+                d.focus = ring[idx.checked_sub(1).unwrap_or(ring.len() - 1)];
+            }
+            team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+            return TeamEffect::Handled;
+        }
+        _ => {}
+    }
+
+    match d.focus {
+        OnboardFocus::Name => {
+            if key.code == KeyCode::Enter || key.code == KeyCode::Down {
+                d.focus = OnboardFocus::Role;
+            } else if edit_line(&mut d.name, key, 100) {
+                d.error = None;
+            }
+            team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+            TeamEffect::Handled
+        }
+        OnboardFocus::Role => {
+            if key.code == KeyCode::Up {
+                d.focus = OnboardFocus::Name;
+            } else if key.code == KeyCode::Down {
+                if !ring.is_empty() {
+                    d.focus = ring[(idx + 1) % ring.len()];
+                }
+            } else if key.code == KeyCode::Enter {
+                // Enter never lands on Continue or Create agent: Tab goes there, so a held
+                // Enter cannot walk the steps or wake the agent.
+                if !ring.is_empty() {
+                    d.focus = enter_next(d.focus, ring[(idx + 1) % ring.len()]);
+                }
+            } else if edit_line(&mut d.role, key, MAX_AGENT_TITLE_CHARS) {
+                d.error = None;
+            }
+            team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+            TeamEffect::Handled
+        }
+        OnboardFocus::Choice => {
+            match key.code {
+                KeyCode::Down | KeyCode::Right | KeyCode::Char('j') | KeyCode::Char('l') => {
+                    match d.current_step() {
+                        OnboardStep::Tool => {
+                            d.tool_index = cycle(d.tool_index, d.connected_tools.len(), true);
+                        }
+                        OnboardStep::Manager => {
+                            d.manager_index = cycle(d.manager_index, d.manager_options.len(), true);
+                        }
+                        OnboardStep::Role => {}
+                    }
+                    d.error = None;
+                }
+                KeyCode::Up | KeyCode::Left | KeyCode::Char('k') | KeyCode::Char('h') => {
+                    match d.current_step() {
+                        OnboardStep::Tool => {
+                            d.tool_index = cycle(d.tool_index, d.connected_tools.len(), false);
+                        }
+                        OnboardStep::Manager => {
+                            d.manager_index =
+                                cycle(d.manager_index, d.manager_options.len(), false);
+                        }
+                        OnboardStep::Role => {}
+                    }
+                    d.error = None;
+                }
+                KeyCode::Enter if !ring.is_empty() => {
+                    d.focus = enter_next(d.focus, ring[(idx + 1) % ring.len()]);
+                }
+                _ => {}
+            }
+            team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+            TeamEffect::Handled
+        }
+        OnboardFocus::MoreSettings => {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                let chosen = d.chosen_adapter();
+                let mut form = AgentFormDialog::new_create(view.company_id.clone(), view.agents);
+                form.name = d.name;
+                form.title = d.role;
+                if let Some(kind) = chosen {
+                    form.choose_adapter(kind);
+                }
+                team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+                return TeamEffect::Handled;
+            }
+            team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+            TeamEffect::Handled
+        }
+        OnboardFocus::Secondary => {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                if d.step_index > 0 {
+                    d.step_index -= 1;
+                    d.focus = d.initial_focus_for_step();
+                    d.error = None;
+                }
+                team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+                return TeamEffect::Handled;
+            }
+            team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+            TeamEffect::Handled
+        }
+        OnboardFocus::Primary => {
+            if !matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+                return TeamEffect::Handled;
+            }
+            if d.current_step() == OnboardStep::Role {
+                if d.name.trim().is_empty() {
+                    d.error = Some("Give the agent a name.".into());
+                    team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+                    return TeamEffect::Handled;
+                }
+                if d.role.trim().is_empty() {
+                    d.error = Some("Say what the agent does in one sentence.".into());
+                    team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+                    return TeamEffect::Handled;
+                }
+            }
+            if !d.is_last_step() {
+                if d.current_step() == OnboardStep::Tool && d.no_tool_available() {
+                    team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+                    return TeamEffect::Handled;
+                }
+                d.error = None;
+                d.step_index += 1;
+                d.focus = d.initial_focus_for_step();
+                team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+                return TeamEffect::Handled;
+            }
+            let Some(adapter) = d.chosen_adapter() else {
+                d.error = Some("Connect an agent tool first.".into());
+                team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+                return TeamEffect::Handled;
+            };
+            let reports_to = if d.steps.contains(&OnboardStep::Manager) {
+                d.manager_options
+                    .get(d.manager_index)
+                    .and_then(|(id, _)| id.clone())
+            } else {
+                None
+            };
+            d.error = None;
+            d.submitting = true;
+            d.held = true;
+            let params = AgentsCreateParams {
+                company_id: d.company_id.clone(),
+                name: d.name.trim().to_owned(),
+                title: d.role.trim().to_owned(),
+                reports_to,
+                adapter,
+                adapter_config: None,
+                trust: Some(AgentTrust::Trusted),
+                heartbeat_interval_s: None,
+                instructions: None,
+                introduce: Some(true),
+            };
+            team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+            TeamEffect::Calls(vec![Call::CreateAgent(params)])
+        }
+        OnboardFocus::MeetOpen | OnboardFocus::MeetDone => {
+            team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
+            TeamEffect::Handled
+        }
+    }
+}
+
+fn agent_form_key(team: &mut Team, mut form: AgentFormDialog, key: KeyEvent) -> TeamEffect {
+    if form.submitting || held_confirm(&mut form.held, key.code) {
+        team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+        return TeamEffect::Handled;
+    }
+
+    // Adapter change confirmation sub-prompt inside Edit mode.
+    if let Some(mut confirm) = form.confirm_adapter.take() {
+        match key.code {
+            KeyCode::Esc => {}
+            KeyCode::Tab
+            | KeyCode::BackTab
+            | KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Char('h')
+            | KeyCode::Char('l') => {
+                confirm.focus_confirm = !confirm.focus_confirm;
+                form.confirm_adapter = Some(confirm);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if confirm.focus_confirm {
+                    form.adapter = confirm.next_kind;
+                    let (texts, bools) = values_from_config(confirm.next_kind, &json!({}));
+                    form.text_values = texts;
+                    form.bool_values = bools;
+                    form.secret_rows.clear();
+                    form.secret_edit = None;
+                    form.error = None;
+                }
+            }
+            _ => {
+                form.confirm_adapter = Some(confirm);
+            }
+        }
+        team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+        return TeamEffect::Handled;
+    }
+
+    if key.code == KeyCode::Esc {
+        if form.secret_edit.is_some() {
+            form.secret_edit = None;
+            team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+            return TeamEffect::Handled;
+        }
+        return TeamEffect::Handled;
+    }
+
+    let fields = form.fields();
+    clamp_index(&mut form.focus_index, fields.len());
+    let focused = form.focused();
+
+    // If editing inside a secret row's Name or Value sub-field:
+    if let (AgentFormField::SecretRow(row_idx), Some(sub)) = (&focused, form.secret_edit) {
+        let row_idx = *row_idx;
+        if let Some(row) = form.secret_rows.get_mut(row_idx) {
+            match key.code {
+                KeyCode::Tab => {
+                    if sub == SecretEditField::Name {
+                        form.secret_edit = Some(SecretEditField::Value);
+                    } else {
+                        form.secret_edit = None;
+                        form.focus_index = cycle(form.focus_index, fields.len(), true);
+                    }
+                    team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+                    return TeamEffect::Handled;
+                }
+                KeyCode::BackTab => {
+                    if sub == SecretEditField::Value && !row.saved {
+                        form.secret_edit = Some(SecretEditField::Name);
+                    } else {
+                        form.secret_edit = None;
+                        form.focus_index = cycle(form.focus_index, fields.len(), false);
+                    }
+                    team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+                    return TeamEffect::Handled;
+                }
+                KeyCode::Enter => {
+                    if sub == SecretEditField::Name {
+                        form.secret_edit = Some(SecretEditField::Value);
+                    } else {
+                        form.secret_edit = None;
+                    }
+                    team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+                    return TeamEffect::Handled;
+                }
+                _ => {
+                    let changed = match sub {
+                        SecretEditField::Name if !row.saved => edit_line(&mut row.name, key, 128),
+                        SecretEditField::Value => edit_line(&mut row.value, key, 8192),
+                        _ => false,
+                    };
+                    if changed {
+                        form.error = None;
+                    }
+                    team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+                    return TeamEffect::Handled;
+                }
+            }
+        } else {
+            form.secret_edit = None;
+        }
+    }
+
+    match key.code {
+        KeyCode::Tab => {
+            form.secret_edit = None;
+            form.focus_index = cycle(form.focus_index, fields.len(), true);
+            team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+            return TeamEffect::Handled;
+        }
+        KeyCode::BackTab => {
+            form.secret_edit = None;
+            form.focus_index = cycle(form.focus_index, fields.len(), false);
+            team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+            return TeamEffect::Handled;
+        }
+        KeyCode::Down if !matches!(focused, AgentFormField::Instructions) => {
+            form.secret_edit = None;
+            form.focus_index = cycle(form.focus_index, fields.len(), true);
+            team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+            return TeamEffect::Handled;
+        }
+        KeyCode::Up if !matches!(focused, AgentFormField::Instructions) => {
+            form.secret_edit = None;
+            form.focus_index = cycle(form.focus_index, fields.len(), false);
+            team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+            return TeamEffect::Handled;
+        }
+        _ => {}
+    }
+
+    match focused {
+        AgentFormField::Name => {
+            if key.code == KeyCode::Enter {
+                form.focus_index = cycle(form.focus_index, fields.len(), true);
+            } else if edit_line(&mut form.name, key, 100) {
+                form.error = None;
+            }
+        }
+        AgentFormField::Title => {
+            if key.code == KeyCode::Enter {
+                form.focus_index = cycle(form.focus_index, fields.len(), true);
+            } else if edit_line(&mut form.title, key, MAX_AGENT_TITLE_CHARS) {
+                form.error = None;
+            }
+        }
+        AgentFormField::ReportsTo => match key.code {
+            KeyCode::Left | KeyCode::Char('h') => {
+                let idx = form
+                    .manager_options
+                    .iter()
+                    .position(|(id, _)| id == &form.reports_to)
+                    .unwrap_or(0);
+                let next = cycle(idx, form.manager_options.len(), false);
+                form.reports_to = form.manager_options[next].0.clone();
+                form.error = None;
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                let idx = form
+                    .manager_options
+                    .iter()
+                    .position(|(id, _)| id == &form.reports_to)
+                    .unwrap_or(0);
+                let next = cycle(idx, form.manager_options.len(), true);
+                form.reports_to = form.manager_options[next].0.clone();
+                form.error = None;
+            }
+            KeyCode::Enter => {
+                form.focus_index = cycle(form.focus_index, fields.len(), true);
+            }
+            _ => {}
+        },
+        AgentFormField::Adapter => match key.code {
+            KeyCode::Left | KeyCode::Char('h') => {
+                let idx = AVAILABLE_KINDS
+                    .iter()
+                    .position(|&k| k == form.adapter)
+                    .unwrap_or(0);
+                let next = AVAILABLE_KINDS[cycle(idx, AVAILABLE_KINDS.len(), false)];
+                form.choose_adapter(next);
+            }
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                let idx = AVAILABLE_KINDS
+                    .iter()
+                    .position(|&k| k == form.adapter)
+                    .unwrap_or(0);
+                let next = AVAILABLE_KINDS[cycle(idx, AVAILABLE_KINDS.len(), true)];
+                form.choose_adapter(next);
+            }
+            KeyCode::Enter => {
+                form.focus_index = cycle(form.focus_index, fields.len(), true);
+            }
+            _ => {}
+        },
+        AgentFormField::Setting(setting_idx) => {
+            let spec = spec_for(form.adapter);
+            if let Some(field) = spec.fields.get(setting_idx) {
+                match field.kind {
+                    SettingInputKind::Checkbox { default_value } => match key.code {
+                        KeyCode::Char(' ')
+                        | KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Char('h')
+                        | KeyCode::Char('l') => {
+                            let cur = form
+                                .bool_values
+                                .get(field.key)
+                                .copied()
+                                .unwrap_or(default_value);
+                            form.bool_values.insert(field.key.to_owned(), !cur);
+                            form.error = None;
+                        }
+                        KeyCode::Enter => {
+                            form.focus_index = cycle(form.focus_index, fields.len(), true);
+                        }
+                        _ => {}
+                    },
+                    SettingInputKind::Select { options, .. } => {
+                        let cur = form
+                            .text_values
+                            .get(field.key)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        let mut choices = vec![""];
+                        choices.extend_from_slice(options);
+                        let pos = choices.iter().position(|&c| c == cur).unwrap_or(0);
+                        match key.code {
+                            KeyCode::Left | KeyCode::Char('h') => {
+                                let next = choices[cycle(pos, choices.len(), false)];
+                                form.text_values
+                                    .insert(field.key.to_owned(), next.to_owned());
+                                form.error = None;
+                            }
+                            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                                let next = choices[cycle(pos, choices.len(), true)];
+                                form.text_values
+                                    .insert(field.key.to_owned(), next.to_owned());
+                                form.error = None;
+                            }
+                            KeyCode::Enter => {
+                                form.focus_index = cycle(form.focus_index, fields.len(), true);
+                            }
+                            _ => {}
+                        }
+                    }
+                    SettingInputKind::Text { .. } | SettingInputKind::Number => {
+                        if key.code == KeyCode::Enter {
+                            form.focus_index = cycle(form.focus_index, fields.len(), true);
+                        } else {
+                            let entry = form.text_values.entry(field.key.to_owned()).or_default();
+                            if edit_line(entry, key, 4096) {
+                                form.error = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        AgentFormField::SecretRow(row_idx) => {
+            if let Some(row) = form.secret_rows.get_mut(row_idx) {
+                match key.code {
+                    KeyCode::Char('r') | KeyCode::Enter | KeyCode::Char(' ') => {
+                        if row.saved {
+                            if row.replacing {
+                                row.replacing = false;
+                                row.value.clear();
+                                form.secret_edit = None;
+                            } else {
+                                row.replacing = true;
+                                form.secret_edit = Some(SecretEditField::Value);
+                            }
+                        } else {
+                            form.secret_edit = Some(SecretEditField::Name);
+                        }
+                        form.error = None;
+                    }
+                    KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => {
+                        form.secret_rows.remove(row_idx);
+                        form.secret_edit = None;
+                        form.error = None;
+                        let new_len = form.fields().len();
+                        clamp_index(&mut form.focus_index, new_len);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        AgentFormField::SecretAdd => {
+            if matches!(
+                key.code,
+                KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('a')
+            ) {
+                let new_row_idx = form.secret_rows.len();
+                form.secret_rows.push(SecretRow {
+                    name: String::new(),
+                    saved: false,
+                    replacing: false,
+                    value: String::new(),
+                });
+                let new_fields = form.fields();
+                if let Some(pos) = new_fields
+                    .iter()
+                    .position(|f| *f == AgentFormField::SecretRow(new_row_idx))
+                {
+                    form.focus_index = pos;
+                    form.secret_edit = Some(SecretEditField::Name);
+                }
+                form.error = None;
+            }
+        }
+        AgentFormField::Trust => match key.code {
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Char('l')
+            | KeyCode::Char(' ') => {
+                form.trust = match form.trust {
+                    AgentTrust::Trusted => AgentTrust::Low,
+                    AgentTrust::Low => AgentTrust::Trusted,
+                };
+                form.error = None;
+            }
+            KeyCode::Enter => {
+                form.focus_index = cycle(form.focus_index, fields.len(), true);
+            }
+            _ => {}
+        },
+        AgentFormField::Heartbeat => {
+            if key.code == KeyCode::Enter {
+                form.focus_index = cycle(form.focus_index, fields.len(), true);
+            } else if edit_line(&mut form.heartbeat, key, 16) {
+                form.error = None;
+            }
+        }
+        AgentFormField::Status => match key.code {
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Char('l')
+            | KeyCode::Char(' ') => {
+                form.status = match form.status {
+                    AgentStatus::Active => AgentStatus::Paused,
+                    AgentStatus::Paused => AgentStatus::Active,
+                };
+                form.error = None;
+            }
+            KeyCode::Enter => {
+                form.focus_index = cycle(form.focus_index, fields.len(), true);
+            }
+            _ => {}
+        },
+        AgentFormField::Instructions => {
+            if edit_multiline(&mut form.instructions, key, 16_000) {
+                form.error = None;
+            }
+        }
+        AgentFormField::Save => {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                return submit_agent_form(team, form);
+            }
+        }
+        AgentFormField::Cancel => {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                return TeamEffect::Handled;
+            }
+        }
+    }
+
+    team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+    TeamEffect::Handled
+}
+
+fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
+    let trimmed_name = form.name.trim().to_owned();
+    let trimmed_title = form.title.trim().to_owned();
+    if trimmed_name.is_empty() {
+        form.error = Some("Name is required.".into());
+        team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+        return TeamEffect::Handled;
+    }
+    if trimmed_title.is_empty() {
+        form.error = Some("Title is required.".into());
+        team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+        return TeamEffect::Handled;
+    }
+
+    let parsed_heartbeat: Option<i64> = if form.heartbeat.trim().is_empty() {
+        None
+    } else {
+        match form.heartbeat.trim().parse::<i64>().ok().filter(|&n| n > 0) {
+            Some(n) => Some(n),
+            None => {
+                form.error =
+                    Some("Heartbeat interval must be a positive whole number of seconds.".into());
+                team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+                return TeamEffect::Handled;
+            }
+        }
+    };
+
+    let send_settings = form.editing_id.is_none() || form.settings_changed();
+    let built_config = if send_settings {
+        match form.build_adapter_config() {
+            Ok(cfg) => Some(cfg),
+            Err(err) => {
+                form.error = Some(err);
+                team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+                return TeamEffect::Handled;
+            }
+        }
+    } else {
+        None
+    };
+
+    form.error = None;
+    form.submitting = true;
+    form.held = true;
+
+    let call = if let Some(agent_id) = form.editing_id.clone() {
+        Call::UpdateAgent(AgentsUpdateParams {
+            company_id: form.company_id.clone(),
+            agent_id,
+            name: Some(trimmed_name),
+            title: Some(trimmed_title),
+            reports_to: Some(form.reports_to.clone()),
+            adapter: send_settings.then_some(form.adapter),
+            adapter_config: built_config,
+            status: Some(form.status),
+            trust: Some(form.trust),
+            heartbeat_interval_s: Some(parsed_heartbeat),
+            instructions: Some(form.instructions.clone()),
+        })
+    } else {
+        Call::CreateAgent(AgentsCreateParams {
+            company_id: form.company_id.clone(),
+            name: trimmed_name,
+            title: trimmed_title,
+            reports_to: form.reports_to.clone(),
+            adapter: form.adapter,
+            adapter_config: built_config,
+            trust: Some(form.trust),
+            heartbeat_interval_s: parsed_heartbeat,
+            instructions: (!form.instructions.is_empty()).then(|| form.instructions.clone()),
+            introduce: Some(false),
+        })
+    };
+
+    team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+    TeamEffect::Calls(vec![call])
+}
+
+fn run_now_key(
+    team: &mut Team,
+    mut confirm: AgentRunNowConfirm,
+    key: KeyEvent,
+    view: &TeamView<'_>,
+) -> TeamEffect {
+    if confirm.submitting || held_confirm(&mut confirm.held, key.code) {
+        team.overlay = Some(TeamOverlay::RunNow(confirm));
+        return TeamEffect::Handled;
+    }
+    match key.code {
+        KeyCode::Esc => TeamEffect::Handled,
+        KeyCode::Tab
+        | KeyCode::BackTab
+        | KeyCode::Left
+        | KeyCode::Right
+        | KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::Char('h')
+        | KeyCode::Char('l') => {
+            confirm.focus_confirm = !confirm.focus_confirm;
+            team.overlay = Some(TeamOverlay::RunNow(confirm));
+            TeamEffect::Handled
+        }
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            if !confirm.focus_confirm {
+                return TeamEffect::Handled;
+            }
+            confirm.submitting = true;
+            confirm.held = true;
+            confirm.error = None;
+            let params = AgentsRunNowParams {
+                company_id: view.company_id.clone(),
+                agent_id: confirm.agent_id.clone(),
+                task_id: None,
+            };
+            team.overlay = Some(TeamOverlay::RunNow(confirm));
+            TeamEffect::Calls(vec![Call::RunNow(params)])
+        }
+        _ => {
+            team.overlay = Some(TeamOverlay::RunNow(confirm));
+            TeamEffect::Handled
+        }
+    }
+}
+
+fn pause_key(
+    team: &mut Team,
+    mut confirm: PauseConfirm,
+    key: KeyEvent,
+    view: &TeamView<'_>,
+) -> TeamEffect {
+    if confirm.submitting || held_confirm(&mut confirm.held, key.code) {
+        team.overlay = Some(TeamOverlay::Pause(confirm));
+        return TeamEffect::Handled;
+    }
+    match key.code {
+        KeyCode::Esc => TeamEffect::Handled,
+        KeyCode::Tab
+        | KeyCode::BackTab
+        | KeyCode::Left
+        | KeyCode::Right
+        | KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::Char('h')
+        | KeyCode::Char('l') => {
+            confirm.focus_confirm = !confirm.focus_confirm;
+            team.overlay = Some(TeamOverlay::Pause(confirm));
+            TeamEffect::Handled
+        }
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            if !confirm.focus_confirm {
+                return TeamEffect::Handled;
+            }
+            confirm.submitting = true;
+            confirm.held = true;
+            confirm.error = None;
+            let params = AgentsUpdateParams {
+                company_id: view.company_id.clone(),
+                agent_id: confirm.agent_id.clone(),
+                name: None,
+                title: None,
+                reports_to: None,
+                adapter: None,
+                adapter_config: None,
+                status: Some(confirm.next_status),
+                trust: None,
+                heartbeat_interval_s: None,
+                instructions: None,
+            };
+            team.overlay = Some(TeamOverlay::Pause(confirm));
+            TeamEffect::Calls(vec![Call::UpdateAgent(params)])
+        }
+        _ => {
+            team.overlay = Some(TeamOverlay::Pause(confirm));
+            TeamEffect::Handled
+        }
+    }
+}
+
+fn project_form_key(team: &mut Team, mut form: ProjectFormDialog, key: KeyEvent) -> TeamEffect {
+    if form.submitting || held_confirm(&mut form.held, key.code) {
+        team.overlay = Some(TeamOverlay::ProjectForm(form));
+        return TeamEffect::Handled;
+    }
+    if key.code == KeyCode::Esc {
+        return TeamEffect::Handled;
+    }
+    match key.code {
+        KeyCode::Tab | KeyCode::Down => {
+            form.focus = form.focus.next();
+            team.overlay = Some(TeamOverlay::ProjectForm(form));
+            return TeamEffect::Handled;
+        }
+        KeyCode::BackTab | KeyCode::Up => {
+            form.focus = form.focus.prev();
+            team.overlay = Some(TeamOverlay::ProjectForm(form));
+            return TeamEffect::Handled;
+        }
+        _ => {}
+    }
+
+    match form.focus {
+        ProjectFormFocus::Name => {
+            if key.code == KeyCode::Enter {
+                form.focus = enter_next(form.focus, form.focus.next());
+            } else if edit_line(&mut form.name, key, 100) {
+                form.error = None;
+            }
+        }
+        ProjectFormFocus::Path => {
+            if key.code == KeyCode::Enter {
+                // Enter never lands on Save: Tab goes there, so a held Enter cannot save.
+                form.focus = enter_next(form.focus, form.focus.next());
+            } else if edit_line(&mut form.path, key, 1024) {
+                form.error = None;
+            }
+        }
+        ProjectFormFocus::Save => {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                let name = form.name.trim().to_owned();
+                let path = form.path.trim().to_owned();
+                if name.is_empty() {
+                    form.error = Some("Project name is required.".into());
+                    team.overlay = Some(TeamOverlay::ProjectForm(form));
+                    return TeamEffect::Handled;
+                }
+                if path.is_empty() {
+                    form.error = Some("Working folder path is required.".into());
+                    team.overlay = Some(TeamOverlay::ProjectForm(form));
+                    return TeamEffect::Handled;
+                }
+                form.error = None;
+                form.submitting = true;
+                form.held = true;
+                let call = if let Some(project_id) = form.editing_id.clone() {
+                    Call::UpdateProject(ProjectsUpdateParams {
+                        company_id: form.company_id.clone(),
+                        project_id,
+                        name: Some(name),
+                        path: Some(path),
+                    })
+                } else {
+                    Call::CreateProject(ProjectsCreateParams {
+                        company_id: form.company_id.clone(),
+                        name,
+                        path,
+                    })
+                };
+                team.overlay = Some(TeamOverlay::ProjectForm(form));
+                return TeamEffect::Calls(vec![call]);
+            }
+        }
+        ProjectFormFocus::Cancel => {
+            if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                return TeamEffect::Handled;
+            }
+        }
+    }
+
+    team.overlay = Some(TeamOverlay::ProjectForm(form));
+    TeamEffect::Handled
+}
+
+// ---- Result handlers -------------------------------------------------------
+
+pub fn create_agent_finished(team: &mut Team, result: Result<Agent, String>) -> Option<String> {
+    match result {
+        Ok(agent) => {
+            let name = agent.name.clone();
+            match team.overlay.as_mut() {
+                Some(TeamOverlay::Onboard(d)) => {
+                    d.submitting = false;
+                    d.held = false;
+                    d.error = None;
+                    d.created = Some(agent);
+                    d.focus = OnboardFocus::MeetOpen;
+                    None
+                }
+                Some(TeamOverlay::AgentForm(_)) => {
+                    team.overlay = None;
+                    Some(format!("Created agent {name}."))
+                }
+                _ => None,
+            }
+        }
+        Err(message) => {
+            match team.overlay.as_mut() {
+                Some(TeamOverlay::Onboard(d)) => d.fail(message),
+                Some(TeamOverlay::AgentForm(f)) => f.fail(message),
+                _ => {}
+            }
+            None
+        }
+    }
+}
+
+pub fn update_agent_finished(team: &mut Team, result: Result<Agent, String>) -> Option<String> {
+    match result {
+        Ok(agent) => match team.overlay.take() {
+            Some(TeamOverlay::Pause(c)) => {
+                let verb = if c.next_status == AgentStatus::Paused {
+                    "Paused"
+                } else {
+                    "Resumed"
+                };
+                Some(format!("{verb} {}.", agent.name))
+            }
+            Some(TeamOverlay::AgentForm(_)) => Some(format!("Saved changes to {}.", agent.name)),
+            other => {
+                team.overlay = other;
+                None
+            }
+        },
+        Err(message) => {
+            match team.overlay.as_mut() {
+                Some(TeamOverlay::Pause(c)) => {
+                    c.submitting = false;
+                    c.error = Some(if message.trim().is_empty() {
+                        "Could not update agent status.".into()
+                    } else {
+                        message
+                    });
+                }
+                Some(TeamOverlay::AgentForm(f)) => f.fail(message),
+                _ => {}
+            }
+            None
+        }
+    }
+}
+
+pub fn run_now_finished(team: &mut Team, result: Result<(), String>) -> Option<String> {
+    match result {
+        Ok(()) => {
+            if let Some(TeamOverlay::RunNow(confirm)) = team.overlay.take() {
+                Some(format!("Wakeup queued for {}.", confirm.agent_name))
+            } else {
+                None
+            }
+        }
+        Err(message) => {
+            if let Some(TeamOverlay::RunNow(confirm)) = team.overlay.as_mut() {
+                confirm.submitting = false;
+                confirm.error = Some(if message.trim().is_empty() {
+                    "Could not run the agent.".into()
+                } else {
+                    message
+                });
+            }
+            None
+        }
+    }
+}
+
+pub fn project_saved(
+    team: &mut Team,
+    created: bool,
+    result: Result<Project, String>,
+) -> Option<String> {
+    match result {
+        Ok(project) => {
+            if matches!(team.overlay, Some(TeamOverlay::ProjectForm(_))) {
+                team.overlay = None;
+            }
+            let verb = if created { "Created" } else { "Saved" };
+            Some(format!("{verb} project {}.", project.name))
+        }
+        Err(message) => {
+            if let Some(TeamOverlay::ProjectForm(form)) = team.overlay.as_mut() {
+                form.fail(message);
+            }
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zerohead_core::harness::HarnessInstall;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn make_agent(
+        id: &str,
+        name: &str,
+        title: &str,
+        reports_to: Option<&str>,
+        adapter: AdapterKind,
+        status: AgentStatus,
+    ) -> Agent {
+        Agent {
+            id: AgentId::from(id),
+            name: name.into(),
+            title: title.into(),
+            reports_to: reports_to.map(AgentId::from),
+            adapter,
+            adapter_config: json!({}),
+            status,
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            limited_until: None,
+            budget_blocked: false,
+            usage_limited_until: None,
+            hold_reason: None,
+            holds: vec![],
+            instructions: String::new(),
+            instructions_author: None,
+            instructions_updated_at: None,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    fn make_harness(kind: AdapterKind, label: &str, state: HarnessState) -> HarnessInfo {
+        HarnessInfo {
+            harness: kind,
+            label: label.into(),
+            program: "tool".into(),
+            state,
+            path: Some("/usr/local/bin/tool".into()),
+            version: Some("1.0.0".into()),
+            connected_at: (state == HarnessState::Connected).then_some(1),
+            settings_file: None,
+            check: None,
+            missing: false,
+            install: HarnessInstall {
+                supported: true,
+                command: String::new(),
+                vendor_url: String::new(),
+                run: None,
+            },
+        }
+    }
+
+    fn make_project(id: &str, name: &str, path: &str) -> Project {
+        Project {
+            id: ProjectId::from(id),
+            name: name.into(),
+            path: path.into(),
+            environment: "local".into(),
+            created_at: 1,
+            updated_at: 2,
+        }
+    }
+
+    #[test]
+    fn org_tree_orders_roots_then_children_and_breaks_cycles() {
+        let ceo = make_agent(
+            "a1",
+            "Ada",
+            "CEO",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let eng = make_agent(
+            "a2",
+            "Grace",
+            "Engineer",
+            Some("a1"),
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let intern = make_agent(
+            "a3",
+            "Lin",
+            "Intern",
+            Some("a2"),
+            AdapterKind::Codex,
+            AgentStatus::Active,
+        );
+        let agents = vec![intern, eng, ceo];
+        let rows = org_tree_rows(&agents);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].agent.name, "Ada");
+        assert_eq!(rows[0].depth, 0);
+        assert_eq!(rows[0].direct_reports, 1);
+        assert_eq!(rows[1].agent.name, "Grace");
+        assert_eq!(rows[1].depth, 1);
+        assert_eq!(rows[1].direct_reports, 1);
+        assert_eq!(rows[2].agent.name, "Lin");
+        assert_eq!(rows[2].depth, 2);
+        assert_eq!(rows[2].direct_reports, 0);
+
+        let subtree = agent_subtree_ids(&agents, &AgentId::from("a2"));
+        assert!(subtree.contains("a2"));
+        assert!(subtree.contains("a3"));
+        assert!(!subtree.contains("a1"));
+    }
+
+    #[test]
+    fn secret_rows_keep_marker_never_reveal_and_reject_duplicate_headers() {
+        let cfg = json!({
+            "env": {
+                "API_KEY": { "set": true },
+                "LEAKY_STRING": "should-never-appear"
+            }
+        });
+        let rows = rows_from_config(&cfg, "env");
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert!(row.saved);
+            assert!(!row.replacing);
+            assert!(
+                row.value.is_empty(),
+                "saved secret text must never be stored"
+            );
+        }
+        let encoded = rows_to_config(&rows, ENV_LIST).unwrap();
+        assert_eq!(encoded.get("API_KEY"), Some(&secret_marker()));
+        assert_eq!(encoded.get("LEAKY_STRING"), Some(&secret_marker()));
+
+        let dup_headers = vec![
+            SecretRow {
+                name: "Authorization".into(),
+                saved: false,
+                replacing: false,
+                value: "test-token-value".into(),
+            },
+            SecretRow {
+                name: "authorization".into(),
+                saved: false,
+                replacing: false,
+                value: "other-token-value".into(),
+            },
+        ];
+        let err = rows_to_config(&dup_headers, HEADER_LIST).unwrap_err();
+        assert!(err.contains("case-sensitive"));
+    }
+
+    #[test]
+    fn onboard_dialog_sends_introduce_true_once_per_press_and_handles_failure_latch() {
+        let company = CompanyId::from("c1");
+        let harnesses = vec![make_harness(
+            AdapterKind::ClaudeCode,
+            "Claude Code",
+            HarnessState::Connected,
+        )];
+        let view = TeamView {
+            company_id: &company,
+            api_level: 6,
+            agents: &[],
+            projects: &[],
+            harnesses: Some(&harnesses),
+        };
+        let mut team = Team::default();
+        // Press n -> opens step-by-step onboard at API level 6
+        on_team_key(&mut team, key(KeyCode::Char('n')), &view);
+        assert!(matches!(team.overlay, Some(TeamOverlay::Onboard(_))));
+
+        // Type Name and Role
+        for ch in "Ada".chars() {
+            on_team_key(&mut team, key(KeyCode::Char(ch)), &view);
+        }
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        for ch in "Writes tests".chars() {
+            on_team_key(&mut team, key(KeyCode::Char(ch)), &view);
+        }
+        // Enter in Role does nothing: it never lands on the button. Tab goes there.
+        let eff = on_team_key(&mut team, key(KeyCode::Enter), &view);
+        assert!(matches!(eff, Some(TeamEffect::Handled)));
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+
+        // Deliberate Enter on Primary sends agents.create { introduce: Some(true) }
+        let eff = on_team_key(&mut team, key(KeyCode::Enter), &view);
+        match eff {
+            Some(TeamEffect::Calls(calls)) => {
+                assert_eq!(calls.len(), 1);
+                match &calls[0] {
+                    Call::CreateAgent(p) => {
+                        assert_eq!(p.name, "Ada");
+                        assert_eq!(p.title, "Writes tests");
+                        assert_eq!(p.adapter, AdapterKind::ClaudeCode);
+                        assert_eq!(p.introduce, Some(true));
+                    }
+                    other => panic!("expected CreateAgent, got {other:?}"),
+                }
+            }
+            other => panic!("expected Calls, got {other:?}"),
+        }
+
+        // Held Enter while submitting sends nothing
+        assert!(matches!(
+            on_team_key(&mut team, key(KeyCode::Enter), &view),
+            Some(TeamEffect::Handled)
+        ));
+
+        // After failure, held Enter STILL sends nothing until another key
+        create_agent_finished(&mut team, Err("server busy".into()));
+        assert!(matches!(
+            on_team_key(&mut team, key(KeyCode::Enter), &view),
+            Some(TeamEffect::Handled)
+        ));
+        // Another key clears the latch (Tab then BackTab back to Create agent)
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        on_team_key(&mut team, key(KeyCode::BackTab), &view);
+        // Fresh deliberate Enter retries once
+        let retry = on_team_key(&mut team, key(KeyCode::Enter), &view);
+        assert!(matches!(retry, Some(TeamEffect::Calls(ref c)) if c.len() == 1));
+    }
+
+    #[test]
+    fn below_api_level_6_new_agent_opens_full_form_without_introduce() {
+        let company = CompanyId::from("c1");
+        let view = TeamView {
+            company_id: &company,
+            api_level: 5,
+            agents: &[],
+            projects: &[],
+            harnesses: None,
+        };
+        let mut team = Team::default();
+        on_team_key(&mut team, key(KeyCode::Char('n')), &view);
+        assert!(matches!(team.overlay, Some(TeamOverlay::AgentForm(_))));
+    }
+
+    #[test]
+    fn run_now_blocks_when_tool_not_connected_or_paused_and_confirms_once() {
+        let company = CompanyId::from("c1");
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let disconnected = vec![make_harness(
+            AdapterKind::ClaudeCode,
+            "Claude Code",
+            HarnessState::NotConnected,
+        )];
+        let view_unconnected = TeamView {
+            company_id: &company,
+            api_level: 6,
+            agents: std::slice::from_ref(&ada),
+            projects: &[],
+            harnesses: Some(&disconnected),
+        };
+        let mut team = Team::default();
+        let blocked = on_team_key(&mut team, key(KeyCode::Char('R')), &view_unconnected);
+        assert!(team.overlay.is_none());
+        match blocked {
+            Some(TeamEffect::Notice(msg)) => {
+                assert!(msg.contains("Connect Claude Code first."));
+                assert!(msg.contains("Ada starts no run until it is connected."));
+            }
+            other => panic!("expected Notice, got {other:?}"),
+        }
+
+        // Now connected: R opens confirmation starting on Cancel
+        let connected = vec![make_harness(
+            AdapterKind::ClaudeCode,
+            "Claude Code",
+            HarnessState::Connected,
+        )];
+        let view_connected = TeamView {
+            company_id: &company,
+            api_level: 6,
+            agents: std::slice::from_ref(&ada),
+            projects: &[],
+            harnesses: Some(&connected),
+        };
+        on_team_key(&mut team, key(KeyCode::Char('R')), &view_connected);
+        assert!(matches!(
+            team.overlay,
+            Some(TeamOverlay::RunNow(ref c)) if !c.focus_confirm
+        ));
+        // Enter on Cancel closes without calling
+        on_team_key(&mut team, key(KeyCode::Enter), &view_connected);
+        assert!(team.overlay.is_none());
+
+        // Re-open, Tab to Confirm, Enter sends RunNow once
+        on_team_key(&mut team, key(KeyCode::Char('R')), &view_connected);
+        on_team_key(&mut team, key(KeyCode::Tab), &view_connected);
+        let eff = on_team_key(&mut team, key(KeyCode::Enter), &view_connected);
+        assert!(
+            matches!(eff, Some(TeamEffect::Calls(ref c)) if matches!(c.as_slice(), [Call::RunNow(_)]))
+        );
+        // Held Enter sends nothing
+        assert!(matches!(
+            on_team_key(&mut team, key(KeyCode::Enter), &view_connected),
+            Some(TeamEffect::Handled)
+        ));
+        // Failure + held Enter sends nothing until another key
+        run_now_finished(&mut team, Err("busy".into()));
+        assert!(matches!(
+            on_team_key(&mut team, key(KeyCode::Enter), &view_connected),
+            Some(TeamEffect::Handled)
+        ));
+    }
+
+    #[test]
+    fn edit_agent_without_touching_settings_omits_adapter_config_and_keeps_secrets_when_touched() {
+        let company = CompanyId::from("c1");
+        let mut ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        ada.adapter_config = json!({
+            "model": "sonnet",
+            "env": { "MY_TOKEN": { "set": true } }
+        });
+        let view = TeamView {
+            company_id: &company,
+            api_level: 6,
+            agents: std::slice::from_ref(&ada),
+            projects: &[],
+            harnesses: None,
+        };
+        let mut team = Team {
+            open_agent: Some("a1".into()),
+            ..Team::default()
+        };
+        on_team_key(&mut team, key(KeyCode::Char('e')), &view);
+        // Move focus straight to Save and submit -> adapter_config must be None
+        if let Some(TeamOverlay::AgentForm(ref mut form)) = team.overlay {
+            let fields = form.fields();
+            form.focus_index = fields
+                .iter()
+                .position(|f| *f == AgentFormField::Save)
+                .unwrap();
+        }
+        let eff = on_team_key(&mut team, key(KeyCode::Enter), &view);
+        match eff {
+            Some(TeamEffect::Calls(calls)) => match &calls[0] {
+                Call::UpdateAgent(p) => {
+                    assert!(p.adapter.is_none());
+                    assert!(p.adapter_config.is_none());
+                }
+                other => panic!("expected UpdateAgent, got {other:?}"),
+            },
+            other => panic!("expected Calls, got {other:?}"),
+        }
+
+        // Now edit model -> adapter_config IS sent and MY_TOKEN stays {"set": true}
+        let mut team2 = Team {
+            open_agent: Some("a1".into()),
+            ..Team::default()
+        };
+        on_team_key(&mut team2, key(KeyCode::Char('e')), &view);
+        if let Some(TeamOverlay::AgentForm(ref mut form)) = team2.overlay {
+            form.text_values.insert("model".into(), "opus".into());
+            let fields = form.fields();
+            form.focus_index = fields
+                .iter()
+                .position(|f| *f == AgentFormField::Save)
+                .unwrap();
+        }
+        let eff2 = on_team_key(&mut team2, key(KeyCode::Enter), &view);
+        match eff2 {
+            Some(TeamEffect::Calls(calls)) => match &calls[0] {
+                Call::UpdateAgent(p) => {
+                    let cfg = p.adapter_config.as_ref().unwrap();
+                    assert_eq!(cfg["model"], "opus");
+                    assert_eq!(cfg["env"]["MY_TOKEN"], secret_marker());
+                }
+                other => panic!("expected UpdateAgent, got {other:?}"),
+            },
+            other => panic!("expected Calls, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pause_and_projects_require_once_per_press() {
+        let company = CompanyId::from("c1");
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let proj = make_project("p1", "Web", "/tmp/web");
+        let view = TeamView {
+            company_id: &company,
+            api_level: 6,
+            agents: std::slice::from_ref(&ada),
+            projects: std::slice::from_ref(&proj),
+            harnesses: None,
+        };
+
+        // Pause starts on Go back, confirms once
+        let mut team = Team {
+            open_agent: Some("a1".into()),
+            ..Team::default()
+        };
+        on_team_key(&mut team, key(KeyCode::Char('p')), &view);
+        assert!(matches!(
+            team.overlay,
+            Some(TeamOverlay::Pause(ref c)) if !c.focus_confirm && c.next_status == AgentStatus::Paused
+        ));
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        let eff = on_team_key(&mut team, key(KeyCode::Enter), &view);
+        assert!(
+            matches!(eff, Some(TeamEffect::Calls(ref c)) if matches!(c.as_slice(), [Call::UpdateAgent(p)] if p.status == Some(AgentStatus::Paused)))
+        );
+        // Held Enter ignored
+        assert!(matches!(
+            on_team_key(&mut team, key(KeyCode::Enter), &view),
+            Some(TeamEffect::Handled)
+        ));
+
+        // Projects create and edit once per press
+        let mut pteam = Team::default();
+        on_projects_key(&mut pteam, key(KeyCode::Char('n')), &view);
+        for ch in "API".chars() {
+            on_projects_key(&mut pteam, key(KeyCode::Char(ch)), &view);
+        }
+        on_projects_key(&mut pteam, key(KeyCode::Tab), &view);
+        for ch in "/tmp/api".chars() {
+            on_projects_key(&mut pteam, key(KeyCode::Char(ch)), &view);
+        }
+        on_projects_key(&mut pteam, key(KeyCode::Tab), &view);
+        let eff = on_projects_key(&mut pteam, key(KeyCode::Enter), &view);
+        assert!(
+            matches!(eff, Some(TeamEffect::Calls(ref c)) if matches!(c.as_slice(), [Call::CreateProject(_)]))
+        );
+        // Held Enter ignored
+        assert!(matches!(
+            on_projects_key(&mut pteam, key(KeyCode::Enter), &view),
+            Some(TeamEffect::Handled)
+        ));
+        project_saved(&mut pteam, true, Err("bad path".into()));
+        // Still latched after failure
+        assert!(matches!(
+            on_projects_key(&mut pteam, key(KeyCode::Enter), &view),
+            Some(TeamEffect::Handled)
+        ));
+    }
+
+    #[test]
+    fn changing_adapter_in_edit_mode_confirms_and_clearing_returns_to_saved_without_prompt() {
+        let company = CompanyId::from("c1");
+        let mut ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        ada.adapter_config = json!({ "model": "sonnet" });
+        let view = TeamView {
+            company_id: &company,
+            api_level: 6,
+            agents: std::slice::from_ref(&ada),
+            projects: &[],
+            harnesses: None,
+        };
+        let mut team = Team {
+            open_agent: Some("a1".into()),
+            ..Team::default()
+        };
+        on_team_key(&mut team, key(KeyCode::Char('e')), &view);
+        if let Some(TeamOverlay::AgentForm(ref mut f)) = team.overlay {
+            f.focus_index = f
+                .fields()
+                .iter()
+                .position(|field| *field == AgentFormField::Adapter)
+                .unwrap();
+        }
+        // Pressing Right triggers adapter-change confirmation, starting on Keep current
+        on_team_key(&mut team, key(KeyCode::Right), &view);
+        match &team.overlay {
+            Some(TeamOverlay::AgentForm(f)) => {
+                assert!(f.confirm_adapter.as_ref().is_some_and(|c| !c.focus_confirm));
+                assert_eq!(f.adapter, AdapterKind::ClaudeCode);
+            }
+            other => panic!("expected AgentForm, got {other:?}"),
+        }
+        // Tab + Enter confirms switch to Codex and clears model
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        on_team_key(&mut team, key(KeyCode::Enter), &view);
+        match &team.overlay {
+            Some(TeamOverlay::AgentForm(f)) => {
+                assert!(f.confirm_adapter.is_none());
+                assert_eq!(f.adapter, AdapterKind::Codex);
+                assert_eq!(f.text_values.get("model").map(String::as_str), Some(""));
+            }
+            other => panic!("expected AgentForm, got {other:?}"),
+        }
+        // Pressing Left returns to original adapter (ClaudeCode) without confirmation and restores model
+        on_team_key(&mut team, key(KeyCode::Left), &view);
+        match &team.overlay {
+            Some(TeamOverlay::AgentForm(f)) => {
+                assert!(f.confirm_adapter.is_none());
+                assert_eq!(f.adapter, AdapterKind::ClaudeCode);
+                assert_eq!(
+                    f.text_values.get("model").map(String::as_str),
+                    Some("sonnet")
+                );
+            }
+            other => panic!("expected AgentForm, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn onboard_meet_screen_opens_created_agent_on_confirm() {
+        let company = CompanyId::from("c1");
+        let ada = make_agent(
+            "a-new",
+            "Ada",
+            "Writes tests",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let harnesses = vec![make_harness(
+            AdapterKind::ClaudeCode,
+            "Claude Code",
+            HarnessState::Connected,
+        )];
+        let view = TeamView {
+            company_id: &company,
+            api_level: 6,
+            agents: std::slice::from_ref(&ada),
+            projects: &[],
+            harnesses: Some(&harnesses),
+        };
+        let mut team = Team {
+            overlay: Some(TeamOverlay::Onboard(Box::new(AgentOnboardDialog::new(
+                company.clone(),
+                &[],
+                Some(&harnesses),
+            )))),
+            ..Team::default()
+        };
+        create_agent_finished(&mut team, Ok(ada.clone()));
+        match &team.overlay {
+            Some(TeamOverlay::Onboard(d)) => {
+                assert!(d.created.is_some());
+                assert_eq!(d.focus, OnboardFocus::MeetOpen);
+            }
+            other => panic!("expected Meet screen, got {other:?}"),
+        }
+        on_team_key(&mut team, key(KeyCode::Enter), &view);
+        assert!(team.overlay.is_none());
+        assert_eq!(team.open_agent.as_deref(), Some("a-new"));
+    }
+
+    // ---- Fix round: a held key must never walk into a send -----------------
+
+    fn is_calls(effect: &Option<TeamEffect>) -> bool {
+        matches!(effect, Some(TeamEffect::Calls(_)))
+    }
+
+    fn type_text(team: &mut Team, view: &TeamView<'_>, text: &str) {
+        for ch in text.chars() {
+            on_team_key(team, key(KeyCode::Char(ch)), view);
+        }
+    }
+
+    #[test]
+    fn a_held_enter_in_the_onboarding_dialog_never_creates_or_wakes_an_agent() {
+        let company = CompanyId::from("c1");
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let one_tool = vec![make_harness(
+            AdapterKind::ClaudeCode,
+            "Claude Code",
+            HarnessState::Connected,
+        )];
+        let two_tools = vec![
+            make_harness(
+                AdapterKind::ClaudeCode,
+                "Claude Code",
+                HarnessState::Connected,
+            ),
+            make_harness(AdapterKind::Codex, "Codex", HarnessState::Connected),
+        ];
+        // One step (one tool, no agents) and three steps (two tools, one agent).
+        for (harnesses, agents) in [
+            (&one_tool, &[][..]),
+            (&two_tools, std::slice::from_ref(&ada)),
+        ] {
+            let view = TeamView {
+                company_id: &company,
+                api_level: 6,
+                agents,
+                projects: &[],
+                harnesses: Some(harnesses),
+            };
+            let mut team = Team::default();
+            on_team_key(&mut team, key(KeyCode::Char('n')), &view);
+            type_text(&mut team, &view, "Grace");
+            on_team_key(&mut team, key(KeyCode::Tab), &view);
+            type_text(&mut team, &view, "Writes tests");
+            // The key stays down: no number of repeats may send or leave the first step.
+            for repeat in 0..60 {
+                let effect = on_team_key(&mut team, key(KeyCode::Enter), &view);
+                assert!(
+                    !is_calls(&effect),
+                    "repeat {repeat} sent a call with {} tools",
+                    harnesses.len()
+                );
+            }
+            // Only deliberate steps get through: Tab to Continue, one Enter per step.
+            while !matches!(&team.overlay, Some(TeamOverlay::Onboard(d)) if d.is_last_step()) {
+                on_team_key(&mut team, key(KeyCode::Tab), &view);
+                on_team_key(&mut team, key(KeyCode::Enter), &view);
+                for _ in 0..60 {
+                    let effect = on_team_key(&mut team, key(KeyCode::Enter), &view);
+                    assert!(!is_calls(&effect), "a held Enter reached the last step");
+                }
+            }
+            for _ in 0..60 {
+                let effect = on_team_key(&mut team, key(KeyCode::Enter), &view);
+                assert!(!is_calls(&effect), "a held Enter created the agent");
+            }
+            on_team_key(&mut team, key(KeyCode::Tab), &view);
+            let effect = on_team_key(&mut team, key(KeyCode::Enter), &view);
+            assert!(
+                matches!(effect, Some(TeamEffect::Calls(ref c)) if matches!(c.as_slice(), [Call::CreateAgent(p)] if p.introduce == Some(true))),
+                "a deliberate Enter on Create agent sends once"
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_enter_on_projects_never_sends_project_update() {
+        let company = CompanyId::from("c1");
+        let proj = make_project("p1", "Web", "/tmp/web");
+        let view = TeamView {
+            company_id: &company,
+            api_level: 6,
+            agents: &[],
+            projects: std::slice::from_ref(&proj),
+            harnesses: None,
+        };
+        let mut team = Team::default();
+        let mut sends = 0;
+        for _ in 0..60 {
+            let effect = on_projects_key(&mut team, key(KeyCode::Enter), &view);
+            if is_calls(&effect) {
+                sends += 1;
+                // The answer arrives between two repeats.
+                project_saved(&mut team, false, Ok(proj.clone()));
+            }
+        }
+        assert_eq!(sends, 0, "a held Enter saved the project {sends} times");
+    }
+
+    #[test]
+    fn projects_and_run_now_send_once_for_a_fresh_press_after_another_key() {
+        let company = CompanyId::from("c1");
+        let proj = make_project("p1", "Web", "/tmp/web");
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let connected = vec![make_harness(
+            AdapterKind::ClaudeCode,
+            "Claude Code",
+            HarnessState::Connected,
+        )];
+        let view = TeamView {
+            company_id: &company,
+            api_level: 6,
+            agents: std::slice::from_ref(&ada),
+            projects: std::slice::from_ref(&proj),
+            harnesses: Some(&connected),
+        };
+
+        // Projects: Enter opens Edit, two Tabs reach Save, one Enter sends.
+        let mut team = Team::default();
+        on_projects_key(&mut team, key(KeyCode::Enter), &view);
+        on_projects_key(&mut team, key(KeyCode::Tab), &view);
+        on_projects_key(&mut team, key(KeyCode::Tab), &view);
+        assert!(is_calls(&on_projects_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        project_saved(&mut team, false, Err("busy".into()));
+        assert!(!is_calls(&on_projects_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        on_projects_key(&mut team, key(KeyCode::Tab), &view);
+        on_projects_key(&mut team, key(KeyCode::BackTab), &view);
+        assert!(is_calls(&on_projects_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        assert!(!is_calls(&on_projects_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+
+        // Run now: R, Tab to Confirm, Enter sends; failure; another key; Enter sends once.
+        let mut team = Team::default();
+        on_team_key(&mut team, key(KeyCode::Char('R')), &view);
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        assert!(is_calls(&on_team_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        run_now_finished(&mut team, Err("busy".into()));
+        assert!(!is_calls(&on_team_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        assert!(is_calls(&on_team_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        assert!(!is_calls(&on_team_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+    }
+
+    #[test]
+    fn pause_after_a_failure_needs_another_key_then_sends_once() {
+        let company = CompanyId::from("c1");
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let view = TeamView {
+            company_id: &company,
+            api_level: 6,
+            agents: std::slice::from_ref(&ada),
+            projects: &[],
+            harnesses: None,
+        };
+        let mut team = Team {
+            open_agent: Some("a1".into()),
+            ..Team::default()
+        };
+        on_team_key(&mut team, key(KeyCode::Char('p')), &view);
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        assert!(is_calls(&on_team_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        update_agent_finished(&mut team, Err("server busy".into()));
+        for _ in 0..5 {
+            assert!(!is_calls(&on_team_key(
+                &mut team,
+                key(KeyCode::Enter),
+                &view
+            )));
+            assert!(!is_calls(&on_team_key(
+                &mut team,
+                key(KeyCode::Char(' ')),
+                &view
+            )));
+        }
+        // Another key clears the latch; the focus must be back on Confirm for one press.
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        assert!(is_calls(&on_team_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        assert!(!is_calls(&on_team_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+    }
+
+    #[test]
+    fn the_full_agent_form_save_sends_once_per_press_for_create_and_edit() {
+        let company = CompanyId::from("c1");
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let view = TeamView {
+            company_id: &company,
+            api_level: 5,
+            agents: std::slice::from_ref(&ada),
+            projects: &[],
+            harnesses: None,
+        };
+
+        for creating in [true, false] {
+            let mut team = Team::default();
+            if creating {
+                on_team_key(&mut team, key(KeyCode::Char('n')), &view);
+                assert!(matches!(team.overlay, Some(TeamOverlay::AgentForm(_))));
+                type_text(&mut team, &view, "Grace");
+                on_team_key(&mut team, key(KeyCode::Tab), &view);
+                type_text(&mut team, &view, "Engineer");
+            } else {
+                team.open_agent = Some("a1".into());
+                on_team_key(&mut team, key(KeyCode::Char('e')), &view);
+                type_text(&mut team, &view, "x");
+            }
+            // A held Enter from the first field never reaches a send.
+            for _ in 0..80 {
+                assert!(!is_calls(&on_team_key(
+                    &mut team,
+                    key(KeyCode::Enter),
+                    &view
+                )));
+            }
+            // Focus Save on purpose: Shift-Tab from the first field is Cancel, then Save.
+            let focus_save = |team: &mut Team| {
+                if let Some(TeamOverlay::AgentForm(f)) = team.overlay.as_mut() {
+                    f.focus_index = f
+                        .fields()
+                        .iter()
+                        .position(|field| *field == AgentFormField::Save)
+                        .unwrap();
+                }
+            };
+            focus_save(&mut team);
+            assert!(is_calls(&on_team_key(
+                &mut team,
+                key(KeyCode::Enter),
+                &view
+            )));
+            assert!(!is_calls(&on_team_key(
+                &mut team,
+                key(KeyCode::Enter),
+                &view
+            )));
+            update_agent_finished(&mut team, Err("busy".into()));
+            create_agent_finished(&mut team, Err("busy".into()));
+            assert!(!is_calls(&on_team_key(
+                &mut team,
+                key(KeyCode::Enter),
+                &view
+            )));
+            // Another key, back onto Save, one fresh press sends exactly once.
+            on_team_key(&mut team, key(KeyCode::Tab), &view);
+            on_team_key(&mut team, key(KeyCode::BackTab), &view);
+            assert!(is_calls(&on_team_key(
+                &mut team,
+                key(KeyCode::Enter),
+                &view
+            )));
+            assert!(!is_calls(&on_team_key(
+                &mut team,
+                key(KeyCode::Enter),
+                &view
+            )));
+        }
+    }
+}

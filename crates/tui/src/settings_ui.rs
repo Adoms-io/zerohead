@@ -1,0 +1,715 @@
+//! Drawing for Settings and Agent tools (Milestone 8). Everything that comes from a computer
+//! (a device's name, a tool's note, the installer's output) goes through `clean` and is cut.
+//! A pairing code is drawn only here and only while the computer says that very code waits; a
+//! secret field is a row of dots, never its characters. Amber is for what needs the owner (a
+//! tool that is not connected, a refused device); no red, green or blue; water is not used.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::Modifier;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Clear;
+use zerohead_core::connect::{PairingPhase, RelayState};
+use zerohead_core::harness::{HarnessInfo, HarnessState, InstallState, SignIn};
+
+use crate::computers::Computers;
+use crate::memory_ui::{
+    amber_style, bold, button, centered, clean, field_label, fit, input_value, inset, muted_line,
+    muted_style, paint, paint_on, picker_value, popup_block, secondary_style, text_line,
+    text_style, wrap_plain,
+};
+use crate::settings::{
+    AddKind, FieldKind, Form, Load, ON_THE_COMPUTER, Overlay, Section, Settings, SettingsView,
+    overview_rows,
+};
+use crate::state::{AppState, ConnectionStatus, ago_words};
+use crate::theme::Palette;
+use zerohead_core::DeviceId;
+
+/// The view the keys and the screen share, built from the parts so a key can change
+/// `app.settings` while it holds the others.
+pub fn view_from<'a>(
+    api_level: u32,
+    computers: &'a Computers,
+    device_id: Option<&'a DeviceId>,
+    own_connect_device_id: Option<&'a str>,
+    now_ms: i64,
+) -> SettingsView<'a> {
+    SettingsView {
+        api_level,
+        local_api_level: computers.local_api_level,
+        remote: computers.is_remote(),
+        own_device_id: device_id,
+        own_connect_device_id,
+        remotes: &computers.remotes,
+        active_remote: computers.active.as_ref(),
+        now_ms,
+    }
+}
+
+pub fn view_of(app: &AppState, now_ms: i64) -> SettingsView<'_> {
+    view_from(
+        app.api_level,
+        &app.computers,
+        app.device_id.as_ref(),
+        app.own_connect_device_id.as_deref(),
+        now_ms,
+    )
+}
+
+pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palette: &Palette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let s = &app.settings;
+    let view = view_of(app, now_ms);
+    let width = usize::from(area.width);
+    let mut lines = vec![bold(s.section.title(), palette)];
+    lines.push(muted_line(
+        fit(&format!("On {}", app.computers.active_name()), width),
+        palette,
+    ));
+    if let Some(notice) = app.status_notice.as_deref() {
+        lines.push(text_line(fit(&clean(notice), width), palette));
+    }
+    lines.push(Line::raw(""));
+    if !matches!(app.connection, ConnectionStatus::Connected) {
+        lines.push(muted_line(
+            "Not connected to zerohead yet, so there is nothing to show.",
+            palette,
+        ));
+        paint(frame, area, lines, 0, palette);
+        return;
+    }
+    let selected_row = match s.section {
+        Section::Overview => overview(&mut lines, s, &view, width, palette),
+        Section::Device => devices(&mut lines, s, &view, width, now_ms, palette),
+        Section::Access => access(&mut lines, s, &view, width, now_ms, palette),
+        Section::Pair => pair(&mut lines, s, &view, width, now_ms, palette),
+        Section::Computers => computers(&mut lines, s, &view, width, now_ms, palette),
+        Section::Tools => tools(&mut lines, s, width, palette),
+    };
+    paint_scrolled(frame, area, lines, selected_row, palette);
+    match s.overlay.as_ref() {
+        Some(Overlay::Confirm(confirm)) => crate::confirm::render(frame, confirm, palette),
+        Some(Overlay::Form(form)) => render_form(frame, form, palette),
+        None => {}
+    }
+}
+
+/// Keeps the selected line in view: every list row is one screen row (rows are cut, never
+/// wrapped), so the line index is the screen row.
+fn paint_scrolled(
+    frame: &mut Frame,
+    area: Rect,
+    lines: Vec<Line<'static>>,
+    selected_line: usize,
+    palette: &Palette,
+) {
+    let scroll = crate::memory_ui::into_view(selected_line, area.height, 1);
+    paint(frame, area, lines, scroll, palette);
+}
+
+pub fn keybar(app: &AppState) -> String {
+    let s = &app.settings;
+    match s.overlay.as_ref() {
+        Some(Overlay::Confirm(_)) => return "Tab Move  Enter Press  Esc Go back".into(),
+        Some(Overlay::Form(_)) => return "Tab Next  ←/→ Change  Enter Press  Esc Cancel".into(),
+        None => {}
+    }
+    match s.section {
+        Section::Overview => "j/k Move  Enter Open  r Reload".into(),
+        Section::Device => "j/k Move  x Revoke  r Reload  Esc Back".into(),
+        Section::Access => "j/k Move  f Refuse or allow  x Remove  r Reload  Esc Back".into(),
+        Section::Pair => "g Get a code  x Take it back  l Sign in  r Reload  Esc Back".into(),
+        Section::Computers => {
+            "j/k Move  Enter Switch  n Add  e Rename  x Remove  r Reload  Esc Back".into()
+        }
+        Section::Tools => {
+            "j/k Move  c Check  o Connect  d Disconnect  i Install  p Path  r Reload  Esc Back"
+                .into()
+        }
+    }
+}
+
+fn row(selected: bool, label: String, palette: &Palette) -> Line<'static> {
+    let style = if selected {
+        text_style(palette).add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    } else {
+        text_style(palette)
+    };
+    let mark = if selected { "▸ " } else { "  " };
+    Line::from(Span::styled(format!("{mark}{label}"), style))
+}
+
+fn load_note<T>(
+    lines: &mut Vec<Line<'static>>,
+    load: &Load<T>,
+    what: &str,
+    palette: &Palette,
+) -> bool {
+    if let Some(error) = load.error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!("▲ {}", clean(error)),
+            amber_style(palette),
+        )));
+        lines.push(muted_line("r Try again", palette));
+        return load.data.is_none();
+    }
+    if load.data.is_none() {
+        lines.push(muted_line(format!("Loading {what}."), palette));
+        return true;
+    }
+    false
+}
+
+fn overview(
+    lines: &mut Vec<Line<'static>>,
+    s: &Settings,
+    view: &SettingsView<'_>,
+    width: usize,
+    palette: &Palette,
+) -> usize {
+    let rows = overview_rows(view);
+    let mut selected = lines.len();
+    for (i, (section, key)) in rows.iter().enumerate() {
+        let detail = match section {
+            Section::Device => s
+                .devices
+                .data
+                .as_ref()
+                .map(|d| format!("{} paired", d.len()))
+                .unwrap_or_default(),
+            Section::Access => s
+                .connect
+                .data
+                .as_ref()
+                .map(|c| {
+                    if c.status.linked {
+                        match &c.status.account {
+                            Some(a) => format!("linked as {}", clean(&a.email)),
+                            None => "linked".into(),
+                        }
+                    } else {
+                        "not linked".into()
+                    }
+                })
+                .unwrap_or_default(),
+            Section::Pair => {
+                if view.remote {
+                    "on the computer itself".into()
+                } else {
+                    String::new()
+                }
+            }
+            Section::Computers => format!("{} remembered", view.remotes.len()),
+            Section::Tools => s
+                .tools
+                .data
+                .as_ref()
+                .map(|t| {
+                    let n = t
+                        .iter()
+                        .filter(|h| h.state == HarnessState::Connected)
+                        .count();
+                    format!("{n} of {} connected", t.len())
+                })
+                .unwrap_or_default(),
+            Section::Overview => String::new(),
+        };
+        if i == s.index {
+            selected = lines.len();
+        }
+        let label = format!("{key}  {:<18} {}", section.title(), detail);
+        lines.push(row(i == s.index, fit(label.trim_end(), width), palette));
+    }
+    if view.api_level < crate::settings::HARNESS_API_LEVEL {
+        lines.push(Line::raw(""));
+        lines.push(muted_line(
+            "This computer runs a version of zerohead without agent tools. Update it.",
+            palette,
+        ));
+    }
+    selected
+}
+
+fn devices(
+    lines: &mut Vec<Line<'static>>,
+    s: &Settings,
+    view: &SettingsView<'_>,
+    width: usize,
+    now_ms: i64,
+    palette: &Palette,
+) -> usize {
+    lines.push(muted_line(
+        fit(
+            "Devices paired with this computer. Revoking one ends its session.",
+            width,
+        ),
+        palette,
+    ));
+    lines.push(Line::raw(""));
+    if load_note(lines, &s.devices, "paired devices", palette) {
+        return 0;
+    }
+    let devices = s.devices.data.clone().unwrap_or_default();
+    if devices.is_empty() {
+        lines.push(muted_line("No devices.", palette));
+        return 0;
+    }
+    let mut selected = lines.len();
+    for (i, device) in devices.iter().enumerate() {
+        let own = !view.remote && view.own_device_id == Some(&device.id);
+        let mut label = clean(&device.name);
+        if own {
+            label.push_str("  (this terminal)");
+        }
+        if device.connect_device_id.is_some() {
+            label.push_str("  via Connect");
+        }
+        let seen = device
+            .last_seen_at
+            .map(|at| format!("  seen {}", ago_words(at, now_ms)))
+            .unwrap_or_default();
+        if i == s.index {
+            selected = lines.len();
+        }
+        lines.push(row(
+            i == s.index,
+            fit(&format!("{label}{seen}"), width),
+            palette,
+        ));
+    }
+    selected
+}
+
+fn relay_words(state: RelayState) -> &'static str {
+    match state {
+        RelayState::NotLinked => "not linked",
+        RelayState::Connecting => "connecting",
+        RelayState::Online => "online",
+        RelayState::Offline => "offline, trying again",
+        RelayState::Replaced => "replaced by another computer",
+        RelayState::Unlinked => "unlinked at the service",
+        RelayState::Failed => "could not use the stored link",
+    }
+}
+
+fn access(
+    lines: &mut Vec<Line<'static>>,
+    s: &Settings,
+    view: &SettingsView<'_>,
+    width: usize,
+    now_ms: i64,
+    palette: &Palette,
+) -> usize {
+    if load_note(lines, &s.connect, "the Remote access status", palette) {
+        return 0;
+    }
+    let Some(data) = s.connect.data.as_ref() else {
+        return 0;
+    };
+    let status = &data.status;
+    if !status.linked {
+        lines.push(text_line(
+            "This computer is not linked to Connect.",
+            palette,
+        ));
+        lines.push(muted_line(
+            "Link it in Pair a device, or with zerohead connect on the computer.",
+            palette,
+        ));
+        return 0;
+    }
+    if let Some(url) = status.service_url.as_deref() {
+        lines.push(muted_line(
+            fit(&format!("Service  {}", clean(url)), width),
+            palette,
+        ));
+    }
+    if let Some(account) = status.account.as_ref() {
+        lines.push(muted_line(
+            fit(&format!("Account  {}", clean(&account.email)), width),
+            palette,
+        ));
+    }
+    lines.push(muted_line(
+        format!("Relay    {}", relay_words(status.relay)),
+        palette,
+    ));
+    if let Some(detail) = status.detail.as_deref() {
+        lines.push(muted_line(fit(&clean(detail), width), palette));
+    }
+    lines.push(Line::raw(""));
+    if status.devices.is_empty() {
+        lines.push(muted_line("No device has reached this computer.", palette));
+        return 0;
+    }
+    let mut selected = lines.len();
+    for (i, device) in status.devices.iter().enumerate() {
+        let own = view.own_connect_device_id == Some(device.connect_device_id.as_str());
+        let mut label = clean(&device.name);
+        if own {
+            label.push_str("  (this terminal)");
+        }
+        let state = if device.refused {
+            "  refused".to_owned()
+        } else if device.sessions > 0 {
+            format!("  {} open", device.sessions)
+        } else {
+            device
+                .last_seen_at
+                .map(|at| format!("  seen {}", ago_words(at, now_ms)))
+                .unwrap_or_default()
+        };
+        if i == s.index {
+            selected = lines.len();
+        }
+        let line = row(
+            i == s.index,
+            fit(&format!("{label}{state}"), width),
+            palette,
+        );
+        lines.push(if device.refused && i != s.index {
+            Line::from(Span::styled(
+                format!(
+                    "  {}",
+                    fit(&format!("{label}{state}"), width.saturating_sub(2))
+                ),
+                amber_style(palette),
+            ))
+        } else {
+            line
+        });
+    }
+    selected
+}
+
+fn pair(
+    lines: &mut Vec<Line<'static>>,
+    s: &Settings,
+    view: &SettingsView<'_>,
+    width: usize,
+    now_ms: i64,
+    palette: &Palette,
+) -> usize {
+    if view.remote {
+        lines.push(text_line(ON_THE_COMPUTER, palette));
+        return 0;
+    }
+    if view.api_level < crate::settings::PAIR_API_LEVEL {
+        lines.push(muted_line(
+            "This computer runs a version of zerohead that cannot pair by code. Update it.",
+            palette,
+        ));
+        return 0;
+    }
+    if load_note(lines, &s.connect, "the Remote access status", palette) {
+        return 0;
+    }
+    let Some(data) = s.connect.data.as_ref() else {
+        return 0;
+    };
+    let status = &data.status;
+    if !status.linked {
+        lines.push(text_line(
+            "Sign in to Connect to pair a device with this computer.",
+            palette,
+        ));
+        lines.push(muted_line(
+            "l  Sign in or create an account. The password goes to the service once.",
+            palette,
+        ));
+        if let Some(url) = data.default_service_url.as_deref() {
+            lines.push(muted_line(
+                fit(&format!("Service  {}", clean(url)), width),
+                palette,
+            ));
+        }
+        return 0;
+    }
+    lines.push(muted_line(
+        fit(
+            "A device with no account types the code at the service's address and is in.",
+            width,
+        ),
+        palette,
+    ));
+    lines.push(Line::raw(""));
+    match status.pairing.as_ref() {
+        Some(pairing) if pairing.phase == PairingPhase::Paired => {
+            let name = pairing
+                .device_name
+                .as_deref()
+                .map(clean)
+                .unwrap_or_else(|| "a device".into());
+            lines.push(text_line(format!("Paired: {name}"), palette));
+            lines.push(muted_line("g  Get another code", palette));
+        }
+        Some(pairing) if pairing.phase == PairingPhase::Expired => {
+            lines.push(text_line("The code expired.", palette));
+            lines.push(muted_line("g  Get a new code", palette));
+        }
+        Some(pairing) => match s.code_on_show() {
+            Some(shown) => {
+                lines.push(muted_line("Code", palette));
+                lines.push(bold(shown.code.expose(), palette));
+                lines.push(Line::raw(""));
+                lines.push(text_line(
+                    fit(&format!("Type it at {}", clean(&shown.service_url)), width),
+                    palette,
+                ));
+                let minutes = ((pairing.expires_at - now_ms).max(0) + 59_999) / 60_000;
+                lines.push(muted_line(
+                    format!("It works once, for {minutes} more minutes."),
+                    palette,
+                ));
+                lines.push(muted_line("x  Take it back", palette));
+            }
+            None => {
+                lines.push(text_line(
+                    "A code is waiting, but it is not shown again after you leave.",
+                    palette,
+                ));
+                lines.push(muted_line("x  Take it back, then g for a new one", palette));
+            }
+        },
+        None => lines.push(muted_line("g  Get a code", palette)),
+    }
+    if s.pair_busy {
+        lines.push(muted_line("One moment.", palette));
+    }
+    0
+}
+
+fn computers(
+    lines: &mut Vec<Line<'static>>,
+    s: &Settings,
+    view: &SettingsView<'_>,
+    width: usize,
+    now_ms: i64,
+    palette: &Palette,
+) -> usize {
+    lines.push(muted_line(
+        fit(
+            "Computers this one can show in this window. They are reached through Connect.",
+            width,
+        ),
+        palette,
+    ));
+    lines.push(Line::raw(""));
+    if let Some(error) = s.remotes_error.as_deref() {
+        lines.push(Line::from(Span::styled(
+            format!("▲ {}", clean(error)),
+            amber_style(palette),
+        )));
+    }
+    let mut selected = lines.len();
+    let mark = |on: bool| if on { "✓ " } else { "  " };
+    let this = format!("{}This computer", mark(view.active_remote.is_none()));
+    if s.index == 0 {
+        selected = lines.len();
+    }
+    lines.push(row(s.index == 0, fit(&this, width), palette));
+    for (i, remote) in view.remotes.iter().enumerate() {
+        let on = view.active_remote == Some(&remote.id);
+        let seen = remote
+            .last_connected_at
+            .map(|at| format!("  last opened {}", ago_words(at, now_ms)))
+            .unwrap_or_default();
+        if s.index == i + 1 {
+            selected = lines.len();
+        }
+        lines.push(row(
+            s.index == i + 1,
+            fit(&format!("{}{}{seen}", mark(on), clean(&remote.name)), width),
+            palette,
+        ));
+    }
+    if view.remotes.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(muted_line(
+            "None yet. n adds one with the pairing code it shows.",
+            palette,
+        ));
+    }
+    selected
+}
+
+fn state_words(tool: &HarnessInfo) -> &'static str {
+    match tool.state {
+        HarnessState::Connected if tool.missing => "connected, program missing",
+        HarnessState::Connected => "connected",
+        HarnessState::NotConnected => "not connected",
+        HarnessState::NotInstalled => "not installed",
+    }
+}
+
+fn tools(lines: &mut Vec<Line<'static>>, s: &Settings, width: usize, palette: &Palette) -> usize {
+    lines.push(muted_line(
+        fit(
+            "Only a connected tool runs agents. Install, then connect it on purpose.",
+            width,
+        ),
+        palette,
+    ));
+    lines.push(Line::raw(""));
+    if load_note(lines, &s.tools, "the agent tools", palette) {
+        return 0;
+    }
+    let tools = s.tools.data.clone().unwrap_or_default();
+    let mut selected = lines.len();
+    for (i, tool) in tools.iter().enumerate() {
+        let version = tool
+            .version
+            .as_deref()
+            .map(|v| format!("  {}", clean(v)))
+            .unwrap_or_default();
+        if i == s.index {
+            selected = lines.len();
+        }
+        let label = format!("{:<12} {}{version}", clean(&tool.label), state_words(tool));
+        let line = if tool.state != HarnessState::Connected && i != s.index {
+            Line::from(Span::styled(
+                format!("  {}", fit(&label, width.saturating_sub(2))),
+                amber_style(palette),
+            ))
+        } else {
+            row(i == s.index, fit(&label, width), palette)
+        };
+        lines.push(line);
+    }
+    if let Some(tool) = s.selected_tool() {
+        lines.push(Line::raw(""));
+        lines.push(bold(&clean(&tool.label), palette));
+        if let Some(path) = tool.path.as_deref() {
+            lines.push(muted_line(
+                fit(&format!("Program  {}", clean(path)), width),
+                palette,
+            ));
+        }
+        if let Some(check) = tool.check.as_ref() {
+            let sign = match check.sign_in {
+                SignIn::SignedIn => "signed in",
+                SignIn::NotSignedIn => "not signed in",
+                SignIn::Unknown => "sign-in not known",
+            };
+            lines.push(muted_line(format!("Last check  {sign}"), palette));
+            if let Some(note) = check.note.as_deref() {
+                lines.push(muted_line(fit(&clean(note), width), palette));
+            }
+            if let Some(problem) = check.problem.as_deref() {
+                lines.push(Line::from(Span::styled(
+                    format!("▲ {}", fit(&clean(problem), width.saturating_sub(2))),
+                    amber_style(palette),
+                )));
+            }
+        }
+        match tool.state {
+            HarnessState::NotInstalled => {
+                if tool.install.supported {
+                    lines.push(muted_line(
+                        "i  Install. You see the command first.",
+                        palette,
+                    ));
+                } else {
+                    lines.push(muted_line(
+                        "zerohead cannot run this installer here. Install it yourself, then p.",
+                        palette,
+                    ));
+                }
+                lines.push(muted_line("p  Connect a program from its path", palette));
+            }
+            HarnessState::NotConnected => lines.push(text_line(
+                "No agent runs through it until you connect it. o connects.",
+                palette,
+            )),
+            HarnessState::Connected => {}
+        }
+        if let Some(run) = tool.install.run.as_ref() {
+            let words = match run.state {
+                InstallState::Running => "Installing…",
+                InstallState::Succeeded => "Installed.",
+                InstallState::Failed => "The install failed.",
+            };
+            lines.push(text_line(words, palette));
+            if let Some(error) = run.error.as_deref() {
+                for part in wrap_plain(&clean(error), width.max(1)) {
+                    lines.push(muted_line(part, palette));
+                }
+            }
+            for out in run.output.iter().rev().take(4).rev() {
+                lines.push(muted_line(fit(&clean(out), width), palette));
+            }
+        }
+        if s.busy_tool == Some(tool.harness) {
+            lines.push(muted_line("One moment.", palette));
+        }
+    }
+    selected
+}
+
+// ---- A form ------------------------------------------------------------------------
+
+pub fn render_form(frame: &mut Frame, form: &Form<AddKind>, palette: &Palette) {
+    let area = frame.area();
+    let width = area.width.saturating_sub(4).clamp(30, 70);
+    let intro_rows = wrap_plain(&clean(&form.intro), usize::from(width.saturating_sub(4))).len();
+    let height = u16::try_from(intro_rows + form.fields.len() * 3 + 7)
+        .unwrap_or(u16::MAX)
+        .min(area.height.saturating_sub(2));
+    let popup = centered(width, height, area);
+    frame.render_widget(Clear, popup);
+    let block = popup_block(format!(" {} ", clean(&form.title)), palette);
+    let inner = inset(block.inner(popup));
+    frame.render_widget(block, popup);
+    let w = usize::from(inner.width);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    for part in wrap_plain(&clean(&form.intro), w.max(1)) {
+        lines.push(muted_line(part, palette));
+    }
+    lines.push(Line::raw(""));
+    for (i, field) in form.fields.iter().enumerate() {
+        let focused = form.focus == i;
+        let label = match field.hint {
+            Some(hint) => format!("{} ({hint})", field.label),
+            None => field.label.to_owned(),
+        };
+        lines.push(field_label(&label, focused, palette));
+        lines.push(match &field.kind {
+            FieldKind::Text { value, .. } => {
+                input_value(&fit(value, w.saturating_sub(4)), "", focused, palette)
+            }
+            FieldKind::Secret { buf, reveal } => {
+                let shown = if *reveal {
+                    buf.reveal().to_owned()
+                } else {
+                    "•".repeat(buf.len().min(w.saturating_sub(4)))
+                };
+                input_value(&shown, "", focused, palette)
+            }
+            FieldKind::Pick { options, index } => {
+                picker_value(options.get(*index).copied().unwrap_or(""), focused, palette)
+            }
+        });
+    }
+    lines.push(Line::raw(""));
+    let label = if form.submitting {
+        form.busy_label
+    } else {
+        form.submit_label
+    };
+    lines.push(Line::from(vec![
+        button(label, form.on_send(), palette),
+        Span::raw("  "),
+        button("Cancel", form.on_close(), palette),
+    ]));
+    if let Some(error) = form.error.as_deref() {
+        lines.push(Line::raw(""));
+        for part in wrap_plain(&clean(error), w.max(1)) {
+            lines.push(Line::from(Span::styled(part, amber_style(palette))));
+        }
+    }
+    let _ = (muted_style, secondary_style);
+    paint_on(frame, inner, lines, 0, palette.raised_bg);
+}

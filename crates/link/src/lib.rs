@@ -1,7 +1,8 @@
-//! Computer-side client for zerohead Connect.
+//! Client for zerohead Connect, on the computer and on a code-paired device.
 //!
-//! This crate implements the hosted device-code flow, computer registration,
-//! authenticated relay transport, offline access-pass verification and E2EE.
+//! The computer side is the hosted device-code flow, computer registration,
+//! the authenticated relay, offline access-pass checks, and E2EE. The device
+//! side is pairing-code redemption, access passes, and the device relay channel.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc, time::Duration};
@@ -12,6 +13,7 @@ use url::Url;
 use zeroize::Zeroize;
 
 mod crypto;
+mod device;
 mod framing;
 mod http;
 mod relay;
@@ -21,10 +23,15 @@ pub mod testing;
 pub use crypto::{
     AccessPassBindings, AccessPassVerifier, Jwk as AccessPassJwk, MAX_CLOCK_SKEW_SECS,
 };
+pub use device::{
+    DEVICE_PACE_LIMIT, DEVICE_PACE_WINDOW, DeviceChannel, DeviceCrypto, DeviceError, DevicePacer,
+    DeviceReceiver, DeviceSender, MAX_DEVICE_PLAINTEXT_BYTES,
+};
 pub use framing::{CloseFrame, Frame, FrameType};
 pub use http::{
-    account_info, cancel_pairing_code, create_pairing_code, list_account_devices, pairing_status,
-    poll_device_login, register_computer, remove_paired_device, send_push, sign_in_with_password,
+    account_info, cancel_pairing_code, create_pairing_code, delete_paired_device_self,
+    fetch_access_pass, list_account_devices, pairing_status, poll_device_login,
+    redeem_pairing_code, register_computer, remove_paired_device, send_push, sign_in_with_password,
     sign_out, sign_up_with_password, start_device_login, unlink_computer, unlink_this_computer,
 };
 pub use relay::{
@@ -371,6 +378,147 @@ pub enum PairingOutcome {
 
 pub fn generate_computer_keys() -> ComputerKeys {
     crypto::generate_computer_keys()
+}
+
+/// Long-lived P-256 ECDH HPKE sender key pair for a code-paired device (PROTOCOL.md §7.1).
+///
+/// # Secret handling
+///
+/// Serializing this type writes `private_key` in plaintext. The caller is
+/// responsible for storing any serialized representation securely (for example
+/// in a 0600-permissioned file or OS keychain). [`fmt::Debug`] redacts key
+/// material, and [`Drop`] zeroizes `private_key` in memory.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DeviceKeys {
+    private_key: Vec<u8>,
+    pub public_key: Vec<u8>,
+}
+
+impl DeviceKeys {
+    pub fn generate() -> Self {
+        let (private_key, public_key) = crypto::generate_device_key_bytes();
+        Self {
+            private_key,
+            public_key,
+        }
+    }
+
+    pub fn from_raw(mut private_key: Vec<u8>, public_key: Vec<u8>) -> Result<Self, LinkError> {
+        if let Err(err) = crypto::validate_p256_keypair(&private_key, &public_key) {
+            private_key.zeroize();
+            return Err(err);
+        }
+        Ok(Self {
+            private_key,
+            public_key,
+        })
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn derive_from_ikm(ikm: &[u8]) -> Self {
+        let (private_key, public_key) = crypto::derive_p256_keypair_bytes(ikm);
+        Self {
+            private_key,
+            public_key,
+        }
+    }
+
+    pub fn private_key_bytes(&self) -> &[u8] {
+        &self.private_key
+    }
+
+    pub fn public_key_hash(&self) -> String {
+        crypto::hash_b64(&self.public_key)
+    }
+}
+
+impl fmt::Debug for DeviceKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceKeys")
+            .field("private_key", &"[REDACTED]")
+            .field("public_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for DeviceKeys {
+    fn drop(&mut self) {
+        self.private_key.zeroize();
+    }
+}
+
+pub fn generate_device_keys() -> DeviceKeys {
+    DeviceKeys::generate()
+}
+
+/// Registered code-paired device identity, pinned computer public key, and long-lived device
+/// credential (`zhd_...`, PROTOCOL.md §10.2).
+///
+/// # Secret handling
+///
+/// Serializing this type writes `credential` in plaintext. The caller is
+/// responsible for storing any serialized representation securely (for example
+/// in a 0600-permissioned file). [`fmt::Debug`] redacts `credential` and
+/// `computer_public_key`, and [`Drop`] zeroizes `credential` in memory.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DeviceLink {
+    pub device_id: String,
+    pub computer_id: String,
+    pub computer_name: String,
+    pub computer_public_key: Vec<u8>,
+    pub credential: String,
+}
+
+impl fmt::Debug for DeviceLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceLink")
+            .field("device_id", &self.device_id)
+            .field("computer_id", &self.computer_id)
+            .field("computer_name", &self.computer_name)
+            .field("computer_public_key", &"[REDACTED]")
+            .field("credential", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl Drop for DeviceLink {
+    fn drop(&mut self) {
+        self.credential.zeroize();
+    }
+}
+
+/// Short-lived (60-second) single-use Connect access pass for opening one relay channel
+/// (PROTOCOL.md §4.5, §9.1).
+///
+/// # Secret handling
+///
+/// [`fmt::Debug`] redacts `token` and `computer_public_key`, and [`Drop`]
+/// zeroizes `token` in memory. Do not persist or reuse a pass.
+#[derive(Clone)]
+pub struct AccessPass {
+    pub token: String,
+    pub expires_at: i64,
+    pub computer_id: String,
+    pub computer_public_key: Vec<u8>,
+    pub device_id: String,
+}
+
+impl fmt::Debug for AccessPass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccessPass")
+            .field("token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("computer_id", &self.computer_id)
+            .field("computer_public_key", &"[REDACTED]")
+            .field("device_id", &self.device_id)
+            .finish()
+    }
+}
+
+impl Drop for AccessPass {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
 }
 
 pub(crate) fn b64(data: &[u8]) -> String {

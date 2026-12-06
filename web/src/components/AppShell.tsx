@@ -18,20 +18,23 @@ import {
   useTasks,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import type { Agent, Company, HarnessInfo, Run } from "../api/types";
-import { agentLine, type AgentsStateResult } from "../lib/agentsState";
+import { hasRemotes } from "../api/serverInfo";
+import type { Company } from "../api/types";
 import { pendingByAgent, totalCosts } from "../lib/governance";
-import { waitingFor } from "../lib/harness";
 import { formatMoneyE7 } from "../lib/money";
 import {
   dismissPwaUpdate,
   getPwaUpdateState,
   subscribePwaUpdate,
 } from "../lib/pwa";
+import { listRouteForDetailPath } from "../lib/routes";
+import { useAgentRows } from "../lib/useAgentRows";
 import { useAgentsState, useAgentsStateAttribute } from "../lib/useAgentsState";
 import { useNow, useThisMonth } from "../lib/useNow";
+import { AddComputerSheet } from "./AddComputerSheet";
 import { AgentFace } from "./AgentFace";
 import { CompanySwitcher } from "./CompanySwitcher";
+import { ComputerSwitcher } from "./ComputerSwitcher";
 import { MoreMenu } from "./MoreMenu";
 import { SetupSheet, useSetupSteps } from "./SetupSteps";
 import { UnsavedGuardProvider } from "./UnsavedGuard";
@@ -45,6 +48,11 @@ export function Mark({ running }: { running: boolean }) {
       <circle className="life" cx="12" cy="7.2" r="1.7" />
     </svg>
   );
+}
+
+/** Memory's list and one page are drawn; its change feed, search, proposals and new-page form are not yet. */
+function isDrawnMemory(path: string): boolean {
+  return path === "/memory" || path === "/memory/" || path.startsWith("/memory/page/");
 }
 
 const OPEN_TASK = (status: string) => status !== "done" && status !== "cancelled";
@@ -82,44 +90,19 @@ function NavCount({
   );
 }
 
-interface AgentRowData {
-  agent: Agent;
-  line: ReturnType<typeof agentLine>;
-}
-
-function useAgentRows(
-  agents: Agent[],
-  result: AgentsStateResult | null,
-  pending: ReturnType<typeof pendingByAgent>,
-  taskTitle: (id: string | null) => string | null,
-  now: number,
-  harnesses: readonly HarnessInfo[] | undefined,
-): AgentRowData[] {
-  return useMemo(() => {
-    const runningBy = new Map<string, Run>();
-    for (const run of result?.running ?? []) {
-      if (!runningBy.has(run.agent_id)) runningBy.set(run.agent_id, run);
-    }
-    return agents.map((agent) => {
-      const runningRun = runningBy.get(agent.id) ?? null;
-      return {
-        agent,
-        line: agentLine(agent, {
-          runningRun,
-          taskTitle: taskTitle(runningRun?.task_id ?? null),
-          pendingApprovals: pending.get(agent.id) ?? 0,
-          now,
-          waitingFor: agent.status === "active" ? waitingFor(agent, harnesses) : null,
-        }),
-      };
-    });
-  }, [agents, result, pending, taskTitle, now, harnesses]);
-}
-
 export function AppShell({ companies }: { companies: Company[] }) {
-  const { activeCompanyId, connection, reconnectNow } = useApi();
+  const {
+    activeCompanyId,
+    connection,
+    localConnection,
+    hosted,
+    isRemote,
+    selectComputer,
+    reconnectNow,
+  } = useApi();
   const [pwaUpdate, setPwaUpdate] = useState(() => getPwaUpdateState());
   const [setupOpen, setSetupOpen] = useState(false);
+  const [addComputerOpen, setAddComputerOpen] = useState(false);
   const location = useLocation();
   const navigate = useNavigate();
 
@@ -178,7 +161,15 @@ export function AppShell({ companies }: { companies: Company[] }) {
     return () => container.removeEventListener?.("message", onMessage);
   }, [navigate]);
 
+  const localDown =
+    isRemote &&
+    (localConnection.state === "reconnecting" ||
+      localConnection.state === "disconnected" ||
+      ((localConnection.state === "connecting" || localConnection.state === "authenticating") &&
+        localConnection.reconnectAttempt > 0));
+
   const showConnectionBanner =
+    localDown ||
     connection.state === "blocked" ||
     connection.state === "reconnecting" ||
     connection.state === "disconnected" ||
@@ -186,15 +177,19 @@ export function AppShell({ companies }: { companies: Company[] }) {
     connection.state === "authenticating";
 
   const isConnecting =
-    connection.state === "connecting" || connection.state === "authenticating";
+    !localDown &&
+    (connection.state === "connecting" || connection.state === "authenticating");
 
   const clock = useNow(connection.retryAt !== null);
   const retryIn =
     connection.retryAt !== null && connection.state === "reconnecting"
       ? ` Next try in ${Math.max(0, Math.ceil((connection.retryAt - clock) / 1000))}s.`
       : "";
-  const bannerMessage =
-    connection.problem && connection.state !== "connecting"
+  const bannerMessage = localDown
+    ? localConnection.state === "reconnecting" || localConnection.reconnectAttempt > 0
+      ? `Cannot reach this computer's zerohead server. Reconnecting (attempt ${localConnection.reconnectAttempt})… Cached data may be out of date.`
+      : "Cannot reach this computer's zerohead server. Cached data may be out of date."
+    : connection.problem && connection.state !== "connecting"
       ? `${connection.problem.title}. ${connection.problem.message}${retryIn} Cached data may be out of date.`
       : connection.state === "reconnecting"
       ? `Connection lost. Reconnecting (attempt ${connection.reconnectAttempt})… Cached data may be out of date.`
@@ -211,7 +206,10 @@ export function AppShell({ companies }: { companies: Company[] }) {
     isHome ||
     location.pathname === "/tasks" ||
     location.pathname.startsWith("/tasks/") ||
-    location.pathname === "/settings/agent-tools";
+    location.pathname === "/settings/agent-tools" ||
+    location.pathname === "/agents" ||
+    location.pathname.startsWith("/agents/") ||
+    isDrawnMemory(location.pathname);
   const openTasks = tasks ? tasks.filter((t) => OPEN_TASK(t.status)).length : null;
 
   const navItems = [
@@ -239,6 +237,7 @@ export function AppShell({ companies }: { companies: Company[] }) {
             <Mark running={anyRunning} />
             zerohead
           </Link>
+          <ComputerSwitcher onAddComputer={() => setAddComputerOpen(true)} />
           <CompanySwitcher companies={companies} />
 
           <nav className="nav" aria-label="Main navigation">
@@ -328,12 +327,27 @@ export function AppShell({ companies }: { companies: Company[] }) {
                 )}
                 <span>{bannerMessage}</span>
               </div>
-              {!isConnecting ? (
-                <Button size="sm" variant="secondary" onClick={reconnectNow}>
-                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                  Reconnect
-                </Button>
-              ) : null}
+              <div className="flex items-center gap-2">
+                {!isConnecting ? (
+                  <Button size="sm" variant="secondary" onClick={reconnectNow}>
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    Reconnect
+                  </Button>
+                ) : null}
+                {isRemote ? (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      selectComputer(null);
+                      const listRoute = listRouteForDetailPath(location.pathname);
+                      if (listRoute) void navigate(listRoute);
+                    }}
+                  >
+                    Switch back to This computer
+                  </Button>
+                ) : null}
+              </div>
             </div>
           ) : null}
 
@@ -390,7 +404,12 @@ export function AppShell({ companies }: { companies: Company[] }) {
               ) : null}
             </NavLink>
           ))}
-          <MoreMenu variant="tab" setupLeft={setup.steps ? setup.left : 0} onOpenSetup={() => setSetupOpen(true)} />
+          <MoreMenu
+            variant="tab"
+            setupLeft={setup.steps ? setup.left : 0}
+            onOpenSetup={() => setSetupOpen(true)}
+            onAddComputer={() => setAddComputerOpen(true)}
+          />
         </nav>
 
         {setup.steps ? (
@@ -400,6 +419,10 @@ export function AppShell({ companies }: { companies: Company[] }) {
             steps={setup.steps}
             onDismissNotifications={setup.dismissNotifications}
           />
+        ) : null}
+
+        {!hosted && hasRemotes(localConnection.server) ? (
+          <AddComputerSheet open={addComputerOpen} onOpenChange={setAddComputerOpen} />
         ) : null}
       </div>
     </UnsavedGuardProvider>

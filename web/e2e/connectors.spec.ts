@@ -276,7 +276,8 @@ for (const vp of VIEWPORTS) {
       await saveScreenshot(page, `${vp.name}-connector-calls-light.png`);
 
       await openSection(page, vp.isPhone, "Agents");
-      await page.getByRole("main").getByRole("link", { name: /Ada/ }).first().click();
+      await page.getByRole("main").getByRole("link", { name: /^Ada/ }).first().click();
+      await page.getByText("Details", { exact: true }).click();
       const granted = page.getByRole("list", { name: "Granted connectors" });
       await expect(granted).toContainText("Stand-in");
       await expect(granted).toContainText("Only echo");

@@ -7,12 +7,16 @@
 //! running server re-reads it every half second and starts, stops or swaps the link when the
 //! linked computer changes, so `zerohead disconnect` cuts the computer off even when the service
 //! cannot be reached. Nothing here starts a run or wakes an agent, and losing the relay never
-//! touches the engine.
+//! touches the engine. The proxy forwards an owner's request to another computer and does not
+//! wake an agent on this one.
 
 pub mod stored;
 
 pub(crate) mod pairing;
+pub(crate) mod proxy;
 pub(crate) mod remote;
+pub(crate) mod remotes;
+pub(crate) mod remotes_store;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -23,8 +27,8 @@ use std::time::Duration;
 use tokio::sync::{Notify, broadcast, mpsc};
 use zerohead_core::rpc::{ConnectDeviceParams, ConnectStatusResult};
 use zerohead_core::{
-    ConnectAccount, ConnectDevice, ConnectStatus, DeviceId, PushSubscription, RelayState, RpcError,
-    now_ms,
+    ConnectAccount, ConnectDevice, ConnectStatus, DeviceId, PushSubscription, RelayState,
+    RemoteComputer, RemoteId, RpcError, now_ms,
 };
 use zerohead_link::{
     ComputerLink, ConnectConfig, DevicePins, Link, LinkStatus, PushKeys, PushOutcome, Session,
@@ -86,6 +90,12 @@ pub(crate) struct Connect {
     linking: tokio::sync::Mutex<()>,
     store: Arc<Store>,
     events: broadcast::Sender<ConnectStatus>,
+    /// Full snapshots of remembered computers. Sent only to local signed-in connections.
+    remote_events: broadcast::Sender<Vec<RemoteComputer>>,
+    /// A remembered computer was removed. Proxied sockets for that id close.
+    removed: broadcast::Sender<RemoteId>,
+    /// One add, rename, or remove at a time, so two of them cannot both redeem and both save.
+    remotes_gate: tokio::sync::Mutex<()>,
     /// Refused Connect device IDs, read by the link as sockets open. The database is the truth;
     /// this copy is refreshed from it every [`RECONCILE_EVERY`].
     refused: Arc<Mutex<HashSet<String>>>,
@@ -104,6 +114,9 @@ impl Connect {
             linking: tokio::sync::Mutex::new(()),
             store,
             events: broadcast::channel(64).0,
+            remote_events: broadcast::channel(64).0,
+            removed: broadcast::channel(16).0,
+            remotes_gate: tokio::sync::Mutex::new(()),
             refused: Arc::new(Mutex::new(HashSet::new())),
             inner: Mutex::new(Inner {
                 service_url: None,
@@ -135,6 +148,26 @@ impl Connect {
     /// `connect.changed` events, for every signed-in connection.
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<ConnectStatus> {
         self.events.subscribe()
+    }
+
+    /// `remotes.changed` snapshots. The socket sends one only to a local signed-in connection.
+    pub(crate) fn subscribe_remotes(&self) -> broadcast::Receiver<Vec<RemoteComputer>> {
+        self.remote_events.subscribe()
+    }
+
+    /// Replaces what every local signed-in connection is showing. A lagged receiver keeps going:
+    /// the next snapshot is the whole list.
+    pub(crate) fn publish_remotes(&self, remotes: Vec<RemoteComputer>) {
+        let _ = self.remote_events.send(remotes);
+    }
+
+    /// Told when a remembered computer is removed, before the row is deleted.
+    pub(crate) fn subscribe_removed(&self) -> broadcast::Receiver<RemoteId> {
+        self.removed.subscribe()
+    }
+
+    pub(crate) fn publish_removed(&self, id: RemoteId) {
+        let _ = self.removed.send(id);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {

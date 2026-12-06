@@ -34,6 +34,18 @@ export function hasAgentOnboarding(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level the computer remembers other computers (`remotes.list`, `remotes.add_by_code`,
+ * `remotes.rename`, `remotes.remove`, `remotes.changed`, and `remote_id` on `auth.login`).
+ * Below it a client does not call those methods and does not send `remote_id`.
+ */
+export const REMOTES_API_LEVEL = 7;
+
+/** Whether the computer can remember other computers. */
+export function hasRemotes(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= REMOTES_API_LEVEL;
+}
+
+/**
  * From this level the computer can link itself to Connect from the app and show a pairing code
  * (`connect.account`, `connect.pair_start`, `connect.pair_cancel`, `connect.remove_device`).
  * Below it the app says to update the computer, and the command line still links it.
