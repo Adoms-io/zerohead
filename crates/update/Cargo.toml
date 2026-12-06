@@ -1,0 +1,32 @@
+[package]
+name = "zerohead-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Finding, checking and downloading a signed zerohead release (plan/10-auto-update.md)"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = "0.22"
+flate2 = "1"
+ring = "0.17"
+semver = "1"
+sha2.workspace = true
+tar = { version = "0.4", default-features = false }
+thiserror.workspace = true
+ureq = { workspace = true, features = ["rustls"] }
+url.workspace = true
+
+[features]
+# Switched on only when tests are built (the dev-dependency below, resolver 3). It adds
+# `Updater::for_test`, the only way to give another public key or another base address. A release
+# build never has it, reads no environment variable and has no setter (`tests/no_override.rs`).
+test-support = []
+
+[dev-dependencies]
+tempfile.workspace = true
+zerohead-update = { path = ".", features = ["test-support"] }
