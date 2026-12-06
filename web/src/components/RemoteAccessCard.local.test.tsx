@@ -44,7 +44,7 @@ describe("Remote access in the app the computer serves", () => {
     expect(await screen.findByText(/not linked to zerohead Connect/)).toBeInTheDocument();
     expect(screen.getByLabelText("Link command")).toHaveTextContent(/^zerohead connect$/);
     expect(screen.getByRole("button", { name: /Copy: Link command/ })).toBeInTheDocument();
-    expect(screen.getByText(/Replace <address> with the address of your Connect service/)).toBeInTheDocument();
+    expect(screen.queryByText(/Replace <address>/)).toBeNull();
   });
 
   it("linked: shows how to unlink, and who connects", async () => {

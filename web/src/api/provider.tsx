@@ -382,12 +382,12 @@ export function ApiProvider({
       return;
     }
 
-    const gen = switchGenRef.current;
+    // Client identity only: unpair and revoke bump `switchGenRef` (for late mutations) but keep
+    // the same local client, whose listeners must stay live for the next pairing.
     const isCurrentActive = () =>
-      switchGenRef.current === gen &&
-      (activeRemoteIdRef.current === null
+      activeRemoteIdRef.current === null
         ? client === localClient && remoteClientRef.current === null
-        : client === remoteClientRef.current);
+        : client === remoteClientRef.current;
 
     setConnection(client.getSnapshot());
 

@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
 import { KeyRound, Loader2 } from "lucide-react";
 import { useApi } from "../api/provider";
@@ -24,6 +24,12 @@ export function AddComputerSheet({ open, onOpenChange, onAdded }: AddComputerShe
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
   const submittingRef = useRef(false);
+  // Bumped each time the sheet closes: an add that finishes for a sheet since dismissed completes
+  // (the list is already updated) but must not call `onAdded` or close a reopened sheet.
+  const dismissalsRef = useRef(0);
+  useEffect(() => {
+    if (!open) dismissalsRef.current += 1;
+  }, [open]);
   const [error, setError] = useState<string | null>(null);
 
   function handleOpenChange(next: boolean) {
@@ -55,6 +61,7 @@ export function AddComputerSheet({ open, onOpenChange, onAdded }: AddComputerShe
     }
     const trimmedName = name.trim();
     submittingRef.current = true;
+    const dismissals = dismissalsRef.current;
     setBusy(true);
     setError(null);
     try {
@@ -62,10 +69,12 @@ export function AddComputerSheet({ open, onOpenChange, onAdded }: AddComputerShe
         code: trimmedCode,
         ...(trimmedName ? { name: trimmedName } : {}),
       });
-      setCode("");
-      setName("");
-      onOpenChange(false);
-      onAdded?.(remote);
+      if (dismissals === dismissalsRef.current) {
+        setCode("");
+        setName("");
+        onOpenChange(false);
+        onAdded?.(remote);
+      }
     } catch (err) {
       setError(formatErrorMessage(err, "Could not add that computer."));
     } finally {

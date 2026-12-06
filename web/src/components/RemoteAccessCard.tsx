@@ -297,9 +297,6 @@ function NotLinked() {
       </p>
       <CopyCommand command={linkCommand(hosted?.serviceUrl ?? null)} label="Link command" />
       <p className="text-xs text-[var(--text-muted)]">
-        {hosted
-          ? ""
-          : "Replace <address> with the address of your Connect service. "}
         It prints a link and a short code. Open the link in a browser signed in to your account,
         check that the code matches, and approve. The computer then keeps one outbound connection
         to the service; nothing on it accepts inbound connections.
