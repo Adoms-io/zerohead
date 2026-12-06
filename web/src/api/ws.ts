@@ -15,6 +15,8 @@ import type {
   MethodParams,
   MethodResult,
   NoParamMethod,
+  RemoteBinding,
+  RemoteId,
   Request as RpcRequest,
   Response as RpcResponse,
 } from "./types";
@@ -56,6 +58,12 @@ export interface RelayOptions {
 export interface ZeroheadClientOptions {
   url?: string;
   relay?: RelayOptions;
+  /** Binds this `/ws` connection to a remembered computer (`auth.login { token, remote_id }`). */
+  remoteId?: RemoteId;
+  /** Caps in-flight requests in channel messages (defaults to 16 when `relay` or `remoteId` is set). */
+  maxInFlight?: number;
+  /** The most one channel message carries when proxied; defaults to 1,048,551 B. */
+  frameBytes?: number;
   createSocket?: WebSocketFactory;
   baseReconnectMs?: number;
   maxReconnectMs?: number;
@@ -74,12 +82,14 @@ export interface ConnectionSnapshot {
   lastError: string | null;
   reconnectAttempt: number;
   lastConnectedAt: number | null;
-  /** Through the relay: why the computer cannot be reached, while it cannot. */
+  /** Through Connect or a local proxy: why the computer cannot be reached, while it cannot. */
   problem: Problem | null;
   /** When the next attempt starts (Unix ms), while one is scheduled. */
   retryAt: number | null;
   /** What the computer said about its version in its first answer. */
   server: ServerInfo | null;
+  /** When bound to a remembered computer, what `auth.login` said about that remote. */
+  remote: RemoteBinding | null;
 }
 
 interface PendingCall {
@@ -151,6 +161,7 @@ export function defaultWebSocketUrl(): string {
 export class ZeroheadClient {
   private readonly url: string;
   private readonly relay: RelayOptions | null;
+  private readonly remoteId: RemoteId | null;
   private readonly maxInFlight: number;
   private readonly frameBytes: number;
   private readonly createSocket: WebSocketFactory;
@@ -201,15 +212,18 @@ export class ZeroheadClient {
     problem: null,
     retryAt: null,
     server: null,
+    remote: null,
   };
 
   constructor(options: ZeroheadClientOptions = {}) {
     this.url = options.url ?? defaultWebSocketUrl();
     this.relay = options.relay ?? null;
-    this.maxInFlight = options.relay
-      ? (options.relay.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT)
+    this.remoteId = options.remoteId ?? null;
+    const proxied = this.relay !== null || this.remoteId !== null;
+    this.maxInFlight = proxied
+      ? (options.relay?.maxInFlight ?? options.maxInFlight ?? DEFAULT_MAX_IN_FLIGHT)
       : Number.POSITIVE_INFINITY;
-    this.frameBytes = options.relay?.frameBytes ?? DEFAULT_FRAME_BYTES;
+    this.frameBytes = options.relay?.frameBytes ?? options.frameBytes ?? DEFAULT_FRAME_BYTES;
     this.createSocket =
       options.createSocket ??
       ((wsUrl: string) => new WebSocket(wsUrl) as unknown as WebSocketLike);
@@ -221,6 +235,31 @@ export class ZeroheadClient {
     this.jitterRatio = options.jitterRatio ?? 0.25;
     this.random = options.random ?? Math.random;
     this.now = options.now ?? Date.now;
+  }
+
+  private get isProxied(): boolean {
+    return this.relay !== null || this.remoteId !== null;
+  }
+
+  getRemoteId(): RemoteId | null {
+    return this.remoteId;
+  }
+
+  /** Creates a sibling client bound to a remembered remote computer through the same local `/ws`. */
+  createRemote(remoteId: RemoteId): ZeroheadClient {
+    return new ZeroheadClient({
+      url: this.url,
+      remoteId,
+      createSocket: this.createSocket,
+      baseReconnectMs: this.baseReconnectMs,
+      maxReconnectMs: this.maxReconnectMs,
+      requestTimeoutMs: this.requestTimeoutMs,
+      livenessTimeoutMs: this.livenessTimeoutMs,
+      stableConnectionMs: this.stableConnectionMs,
+      jitterRatio: this.jitterRatio,
+      random: this.random,
+      now: this.now,
+    });
   }
 
   getSnapshot(): ConnectionSnapshot {
@@ -497,7 +536,7 @@ export class ZeroheadClient {
 
   /** How many channel messages a request takes: the computer counts those, not requests. */
   private weigh(method: string, params: unknown): number {
-    if (!this.relay) return 1;
+    if (!this.isProxied) return 1;
     const text = JSON.stringify({ id: String(this.nextId + 1), method, params });
     // UTF-8 takes at most 3 bytes for a UTF-16 unit, so a short text cannot be over one frame.
     if (text.length * 3 <= this.frameBytes) return 1;
@@ -568,7 +607,7 @@ export class ZeroheadClient {
       if (this.socket !== ws) return;
       this.socket = null;
       const { code, reason } = (event ?? {}) as { code?: unknown; reason?: unknown };
-      if (this.relay && typeof code === "number") {
+      if (this.isProxied && typeof code === "number") {
         this.handleRelayClose(code, typeof reason === "string" ? reason : "");
       } else {
         this.handleSocketLoss("Connection closed");
@@ -577,19 +616,29 @@ export class ZeroheadClient {
   }
 
   private authenticate(ws: WebSocketLike, token: string): void {
-    this.sendFrame("auth.login", { token }, ws)
+    const params = this.remoteId ? { token, remote_id: this.remoteId } : { token };
+    this.sendFrame("auth.login", params, ws)
       .then((result) => {
         if (this.socket !== ws) return;
-        this.becomeConnected(
-          ws,
-          (result as MethodResult<"auth.login">).device,
-          readServerInfo(result),
-        );
+        const login = result as MethodResult<"auth.login">;
+        if (this.remoteId) {
+          const remote = login.remote ?? null;
+          this.updateSnapshot({ remote });
+          // Local proxy entered proxy mode after Message 0; verifySession reads the remote's own
+          // ServerInfo and Device record, and checks version compatibility.
+          this.verifySession(ws, { deviceId: remote?.connect_device_id ?? "" });
+          return;
+        }
+        this.becomeConnected(ws, login.device, readServerInfo(login));
       })
       .catch((error: unknown) => {
         if (this.socket !== ws) return;
         if (error instanceof ApiError && error.code === "unauthenticated") {
           this.handleRevoked(error.message);
+          return;
+        }
+        if (this.remoteId && error instanceof ApiError && error.code === "not_found") {
+          this.stop(problemOf("device_removed"));
           return;
         }
         const message = error instanceof Error ? error.message : "Authentication failed";
@@ -618,7 +667,9 @@ export class ZeroheadClient {
           return;
         }
         const devices = (listed as MethodResult<"devices.list">).devices;
-        const found = devices.find((device) => device.connect_device_id === relay.deviceId);
+        const found = relay.deviceId
+          ? devices.find((device) => device.connect_device_id === relay.deviceId)
+          : undefined;
         this.becomeConnected(ws, found ? { ...found, name: relay.deviceName ?? found.name } : null, server);
       })
       .catch((error: unknown) => {
@@ -789,9 +840,9 @@ export class ZeroheadClient {
         const apiError = new ApiError(response.error);
         pending.reject(apiError);
         if (apiError.code === "unauthenticated" && pending.method !== "auth.login") {
-          // Through the relay there is no pairing to redo: the computer says this device is no
-          // longer one of its devices (refused or revoked while the session was open).
-          if (this.relay) this.stop(problemOf("refused"));
+          // Through the relay or a local proxy there is no local pairing to redo: the remote
+          // computer says this device is no longer one of its devices (refused or revoked).
+          if (this.isProxied) this.stop(problemOf("refused"));
           else this.handleRevoked(apiError.message);
         }
       }

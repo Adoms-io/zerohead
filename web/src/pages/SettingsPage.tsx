@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Link } from "react-router";
 import {
+  ArrowLeft,
   Bot,
   LogOut,
   RefreshCw,
@@ -16,6 +17,7 @@ import { hasHarnesses } from "../api/serverInfo";
 import type { Device } from "../api/types";
 import { ConnectionPill } from "../components/Badges";
 import { NotificationsCard } from "../components/NotificationsCard";
+import { OtherComputersCard } from "../components/OtherComputersCard";
 import { PairDeviceCard } from "../components/PairDeviceCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
 import { ThemeCard } from "../components/ThemeCard";
@@ -34,7 +36,16 @@ import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import { AGENT_TOOLS_PATH } from "../lib/harness";
 
 export function SettingsPage() {
-  const { client, connection, deviceId, unpairLocal, reconnectNow } = useApi();
+  const {
+    client,
+    connection,
+    deviceId,
+    isRemote,
+    activeRemote,
+    selectComputer,
+    unpairLocal,
+    reconnectNow,
+  } = useApi();
   const hosted = useHosted();
   const [confirmForget, setConfirmForget] = useState(false);
   const [sessionError, setSessionError] = useState<string | null>(null);
@@ -63,8 +74,8 @@ export function SettingsPage() {
     try {
       await revokeDevice.mutateAsync(device.id);
       setConfirmRevokeId(null);
-      // Hosted, the computer closes this session itself: the app says so, with what to do.
-      if (device.id === currentDeviceId && !hosted) {
+      // Hosted or proxied remote: the remote computer closes its session itself, never local sign-out.
+      if (device.id === currentDeviceId && !hosted && !isRemote) {
         unpairLocal();
       }
     } catch (err) {
@@ -102,7 +113,7 @@ export function SettingsPage() {
           <div>
             <dt className="text-xs text-[var(--text-muted)]">Server version</dt>
             <dd className="mt-0.5 font-mono text-xs text-[var(--text)]">
-              {hosted
+              {hosted || isRemote
                 ? connection.server?.version
                   ? `v${connection.server.version}`
                   : connection.server
@@ -126,7 +137,11 @@ export function SettingsPage() {
         </dl>
 
         <p className="break-all font-mono text-xs text-[var(--text-muted)]">
-          {hosted ? `${hosted.computer.name} through ${hosted.serviceUrl}` : client.getUrl()}
+          {hosted
+            ? `${hosted.computer.name} through ${hosted.serviceUrl}`
+            : isRemote
+              ? `${activeRemote?.name ?? connection.remote?.name ?? "Other computer"} through this computer`
+              : client.getUrl()}
         </p>
 
         {connection.lastError ? (
@@ -143,7 +158,12 @@ export function SettingsPage() {
             <Smartphone className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
             This device
           </h2>
-          {hosted ? null : (
+          {hosted ? null : isRemote ? (
+            <Button size="sm" variant="secondary" onClick={() => selectComputer(null)}>
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              Switch back to This computer
+            </Button>
+          ) : (
             <Button size="sm" variant="secondary" onClick={unpairLocal}>
               <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
               Sign out locally
@@ -242,7 +262,9 @@ export function SettingsPage() {
 
       <NotificationsCard />
 
-      {hosted ? null : <PairDeviceCard />}
+      {hosted || isRemote ? null : <PairDeviceCard />}
+
+      <OtherComputersCard />
 
       <RemoteAccessCard />
 
@@ -258,7 +280,7 @@ export function SettingsPage() {
           </span>
         </div>
 
-        {hosted ? null : (
+        {hosted || isRemote ? null : (
           <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]">
             <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text)]">
               <Terminal className="h-3.5 w-3.5" aria-hidden="true" />

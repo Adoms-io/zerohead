@@ -1,10 +1,12 @@
 import { lazy, Suspense, useEffect } from "react";
-import { Navigate, type RouteObject } from "react-router";
+import { Navigate, useLocation, useNavigate, type RouteObject } from "react-router";
 import { useCompanies } from "./api/hooks";
 import { useApi } from "./api/provider";
 import { AppShell } from "./components/AppShell";
+import { RemoteProblemView } from "./components/RemoteProblemView";
 import { Button, ErrorState, LoadingState } from "./components/ui";
 import { formatErrorMessage } from "./lib/errors";
+import { listRouteForDetailPath } from "./lib/routes";
 import { FirstCompanyPage } from "./pages/FirstCompanyPage";
 import { PairPage } from "./pages/PairPage";
 
@@ -120,7 +122,11 @@ function AuthenticatedShell() {
     reconnectNow,
     unpairLocal,
     hosted,
+    isRemote,
+    selectComputer,
   } = useApi();
+  const location = useLocation();
+  const navigate = useNavigate();
   const companiesQuery = useCompanies();
   const companies = companiesQuery.data;
 
@@ -147,6 +153,15 @@ function AuthenticatedShell() {
         <HostedProblemScreen />
       </Suspense>
     );
+  }
+
+  // Viewing a remembered remote computer through this computer's proxy: same rule, with
+  // "Switch back to This computer" always available.
+  if (
+    isRemote &&
+    (connection.state === "blocked" || (!companies && connection.state !== "connected"))
+  ) {
+    return <RemoteProblemView />;
   }
 
   // Only show full-screen loading on first connect before companies are loaded;
@@ -206,7 +221,7 @@ function AuthenticatedShell() {
   if (companiesQuery.isError && !companies) {
     return (
       <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] px-4">
-        <div className="w-full max-w-md">
+        <div className="w-full max-w-md space-y-3">
           <ErrorState
             title="Could not load companies"
             message={formatErrorMessage(
@@ -215,6 +230,21 @@ function AuthenticatedShell() {
             )}
             onRetry={() => void companiesQuery.refetch()}
           />
+          {isRemote ? (
+            <div className="flex justify-center">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
+                  selectComputer(null);
+                  const listRoute = listRouteForDetailPath(location.pathname);
+                  if (listRoute) void navigate(listRoute);
+                }}
+              >
+                Switch back to This computer
+              </Button>
+            </div>
+          ) : null}
         </div>
       </div>
     );
@@ -228,11 +258,11 @@ function AuthenticatedShell() {
 }
 
 function AuthGate() {
-  const { paired, connection } = useApi();
-  if (!paired || connection.state === "revoked") {
+  const { paired, connection, localConnection, activeRemoteId } = useApi();
+  if (!paired || localConnection.state === "revoked" || connection.state === "revoked") {
     return <PairPage />;
   }
-  return <AuthenticatedShell />;
+  return <AuthenticatedShell key={activeRemoteId ?? "local"} />;
 }
 
 export const appRoutes: RouteObject[] = [
