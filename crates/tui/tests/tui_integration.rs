@@ -642,7 +642,9 @@ async fn tui_m5_creates_agent_with_introduce_and_manages_projects_against_real_s
     type_into(&mut app, "Ada");
     assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
     type_into(&mut app, "Builds and tests changes");
+    // Enter in the field never reaches the button; Tab does.
     assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
 
     // Confirm creation -> emits exactly one CreateAgent with introduce: Some(true).
     let calls = match app.handle_key(key(KeyCode::Enter)) {
@@ -683,7 +685,7 @@ async fn tui_m5_creates_agent_with_introduce_and_manages_projects_against_real_s
         "introduce: true should create an introduction task for the new agent"
     );
 
-    // Switch to Projects (6) and create + edit a project.
+    // Switch to Projects (6) and create a project.
     let project_dir = dir.path().join("repo");
     std::fs::create_dir_all(&project_dir).unwrap();
     let project_path = project_dir.to_str().unwrap().to_owned();

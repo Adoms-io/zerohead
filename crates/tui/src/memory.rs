@@ -16,6 +16,7 @@ use zerohead_core::{
 };
 
 use crate::browse::Call;
+use crate::keys::{WritesOnPress, clamp_index, cycle, edit_line, enter_next, held_confirm};
 
 pub const WRITABLE_FOLDERS: [(&str, &str); 3] = [
     ("decisions", "decisions/ — Decisions"),
@@ -151,44 +152,6 @@ pub fn is_handoff_path(path: &str) -> bool {
 
 // ---- Helpers ---------------------------------------------------------------
 
-fn held_confirm(latched: &mut bool, code: KeyCode) -> bool {
-    if !*latched {
-        return false;
-    }
-    if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) {
-        true
-    } else {
-        *latched = false;
-        false
-    }
-}
-
-fn edit_line(buf: &mut String, key: KeyEvent, max_chars: usize) -> bool {
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        if key.code == KeyCode::Char('u') {
-            buf.clear();
-            return true;
-        }
-        return false;
-    }
-    if key.modifiers.contains(KeyModifiers::ALT) {
-        return false;
-    }
-    match key.code {
-        KeyCode::Backspace => {
-            buf.pop();
-            true
-        }
-        KeyCode::Char(ch) if !ch.is_control() => {
-            if buf.chars().count() < max_chars {
-                buf.push(ch);
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
 fn line_start(chars: &[char], at: usize) -> usize {
     chars[..at]
         .iter()
@@ -275,25 +238,6 @@ fn edit_content(text: &mut String, cursor: &mut usize, key: KeyEvent, max_chars:
     true
 }
 
-fn cycle(current: usize, len: usize, forward: bool) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    if forward {
-        (current + 1) % len
-    } else {
-        current.checked_sub(1).unwrap_or(len - 1)
-    }
-}
-
-fn clamp_index(index: &mut usize, len: usize) {
-    if len == 0 {
-        *index = 0;
-    } else if *index >= len {
-        *index = len - 1;
-    }
-}
-
 // ---- Inline page editor (create & edit) ------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,6 +251,12 @@ pub enum EditorFocus {
     KeepEditing,
     SaveAnyway,
     Cancel,
+}
+
+impl WritesOnPress for EditorFocus {
+    fn writes(self) -> bool {
+        matches!(self, Self::Save | Self::SaveAnyway | Self::LoadNew)
+    }
 }
 
 /// The page changed (or was deleted) while it was being edited. The owner's text is never
@@ -341,6 +291,9 @@ pub struct MemoryEditor {
     pub conflict: Option<EditorConflict>,
     /// One Esc on unsaved work only warns; a second Esc discards.
     pub esc_armed: bool,
+    /// "Load new version" asks first, as the app does: `Some(false)` is the question with Keep
+    /// editing chosen, `Some(true)` with Load chosen. Nothing is replaced until Load is pressed.
+    pub confirm_load: Option<bool>,
     pub submitting: bool,
     pub held: bool,
 }
@@ -363,6 +316,7 @@ impl MemoryEditor {
             error: None,
             conflict: None,
             esc_armed: false,
+            confirm_load: None,
             submitting: false,
             held: false,
         }
@@ -385,6 +339,7 @@ impl MemoryEditor {
             error: None,
             conflict: None,
             esc_armed: false,
+            confirm_load: None,
             submitting: false,
             held: false,
         }
@@ -1126,6 +1081,28 @@ fn editor_key(mem: &mut Memory, mut ed: MemoryEditor, key: KeyEvent) -> MemoryEf
         mem.overlay = Some(MemoryOverlay::Editor(Box::new(ed)));
         return MemoryEffect::Handled;
     }
+    if let Some(load) = ed.confirm_load {
+        match key.code {
+            KeyCode::Esc => ed.confirm_load = None,
+            code if is_toggle(code) => ed.confirm_load = Some(!load),
+            code if is_press(code) => {
+                ed.confirm_load = None;
+                if load && let Some(page) = ed.conflict.take().and_then(|c| c.latest) {
+                    ed.content = page.content.clone();
+                    ed.cursor = ed.content.chars().count();
+                    ed.original = page.content;
+                    ed.base_revision = page.revision;
+                    ed.error = None;
+                    ed.focus = EditorFocus::Content;
+                    // The same held press must not type into the text that was just loaded.
+                    ed.held = true;
+                }
+            }
+            _ => {}
+        }
+        mem.overlay = Some(MemoryOverlay::Editor(Box::new(ed)));
+        return MemoryEffect::Handled;
+    }
     if key.code == KeyCode::Esc {
         return try_close_editor(mem, ed);
     }
@@ -1183,8 +1160,9 @@ fn editor_key(mem: &mut Memory, mut ed: MemoryEditor, key: KeyEvent) -> MemoryEf
             }
         }
         EditorFocus::Note => {
+            // Enter never moves onto Save, Load new version or Save anyway: Tab goes there.
             if key.code == KeyCode::Enter {
-                ed.focus = ring[(idx + 1) % ring.len()];
+                ed.focus = enter_next(ed.focus, ring[(idx + 1) % ring.len()]);
             } else if edit_line(&mut ed.note, key, 300) {
                 ed.error = None;
             }
@@ -1205,14 +1183,8 @@ fn editor_key(mem: &mut Memory, mut ed: MemoryEditor, key: KeyEvent) -> MemoryEf
             return submit_write(mem, ed, base);
         }
         EditorFocus::LoadNew if is_press(key.code) => {
-            if let Some(page) = ed.conflict.take().and_then(|c| c.latest) {
-                ed.content = page.content.clone();
-                ed.cursor = ed.content.chars().count();
-                ed.original = page.content;
-                ed.base_revision = page.revision;
-                ed.error = None;
-                ed.focus = EditorFocus::Content;
-            }
+            // Asks first; the owner's text stays until Load new version is pressed in the question.
+            ed.confirm_load = Some(false);
         }
         EditorFocus::KeepEditing if is_press(key.code) => {
             ed.conflict = None;
@@ -1466,6 +1438,12 @@ pub fn page_written_finished(
     creating: bool,
     result: Result<MemoryWriteResult, (Option<ErrorCode>, String)>,
 ) -> WriteOutcome {
+    // The editor knows whether this is a new page; the call's base revision does not: Save
+    // anyway on a page deleted under the editor also sends "absent".
+    let creating = match &mem.overlay {
+        Some(MemoryOverlay::Editor(ed)) => ed.creating,
+        _ => creating,
+    };
     match result {
         Ok(written) => {
             let mut calls = Vec::new();
@@ -2155,6 +2133,8 @@ mod tests {
         );
         press(&mut mem, &v, KeyCode::Tab); // Note
         press(&mut mem, &v, KeyCode::Tab); // Load new version
+        press(&mut mem, &v, KeyCode::Enter); // asks first
+        press(&mut mem, &v, KeyCode::Tab); // Load new version, in the question
         assert!(is_handled(press(&mut mem, &v, KeyCode::Enter)));
         let Some(MemoryOverlay::Editor(ed)) = mem.overlay.as_ref() else {
             panic!("editor stays open");
@@ -2200,6 +2180,135 @@ mod tests {
             panic!("expected one write");
         };
         assert_eq!(params.base_revision.as_deref(), Some("absent"));
+    }
+
+    fn conflicted_editor(mem: &mut Memory, v: &MemoryView<'_>) {
+        press(mem, v, KeyCode::Char('e'));
+        type_text(mem, v, "+edit");
+        press(mem, v, KeyCode::Tab);
+        press(mem, v, KeyCode::Tab);
+        calls_of(press(mem, v, KeyCode::Enter));
+        page_written_finished(
+            mem,
+            "decisions/stack.md",
+            false,
+            Err((Some(ErrorCode::Conflict), "stale".into())),
+        );
+        page_read_finished(
+            mem,
+            "decisions/stack.md",
+            Ok(page("decisions/stack.md", "theirs", "rev7")),
+        );
+    }
+
+    fn editor_content(mem: &Memory) -> String {
+        let Some(MemoryOverlay::Editor(ed)) = mem.overlay.as_ref() else {
+            panic!("editor is open");
+        };
+        ed.content.clone()
+    }
+
+    #[test]
+    fn a_held_enter_in_the_note_field_never_saves_or_replaces_the_draft() {
+        let company = CompanyId::from("c1");
+        let v = view(&company, &[], &[]);
+        let mut mem = editing("decisions/stack.md", "mine", "rev1");
+        press(&mut mem, &v, KeyCode::Char('e'));
+        type_text(&mut mem, &v, "+edit");
+        press(&mut mem, &v, KeyCode::Tab); // Note
+        for repeat in 0..30 {
+            assert!(
+                is_handled(press(&mut mem, &v, KeyCode::Enter)),
+                "repeat {repeat} left the Note field and sent"
+            );
+        }
+        // The same inside a conflict: the draft survives a held Enter.
+        press(&mut mem, &v, KeyCode::Tab); // Save
+        calls_of(press(&mut mem, &v, KeyCode::Enter));
+        page_written_finished(
+            &mut mem,
+            "decisions/stack.md",
+            false,
+            Err((Some(ErrorCode::Conflict), "stale".into())),
+        );
+        page_read_finished(
+            &mut mem,
+            "decisions/stack.md",
+            Ok(page("decisions/stack.md", "theirs", "rev7")),
+        );
+        press(&mut mem, &v, KeyCode::Tab); // Note
+        for repeat in 0..30 {
+            assert!(
+                is_handled(press(&mut mem, &v, KeyCode::Enter)),
+                "repeat {repeat} left the Note field and sent"
+            );
+        }
+        assert_eq!(editor_content(&mem), "mine+edit");
+    }
+
+    #[test]
+    fn load_new_version_asks_first_and_keeps_the_text_until_confirmed() {
+        let company = CompanyId::from("c1");
+        let v = view(&company, &[], &[]);
+        let mut mem = editing("decisions/stack.md", "mine", "rev1");
+        conflicted_editor(&mut mem, &v);
+        press(&mut mem, &v, KeyCode::Tab); // Note
+        press(&mut mem, &v, KeyCode::Tab); // Load new version
+        // One press only asks. The owner's text is still there.
+        assert!(is_handled(press(&mut mem, &v, KeyCode::Enter)));
+        assert_eq!(editor_content(&mem), "mine+edit");
+        // The question starts on Keep editing: Enter keeps the text.
+        assert!(is_handled(press(&mut mem, &v, KeyCode::Enter)));
+        assert_eq!(editor_content(&mem), "mine+edit");
+        // Ask again, move to the confirming button, and load once.
+        press(&mut mem, &v, KeyCode::Enter);
+        assert_eq!(editor_content(&mem), "mine+edit");
+        press(&mut mem, &v, KeyCode::Tab);
+        assert!(is_handled(press(&mut mem, &v, KeyCode::Enter)));
+        let Some(MemoryOverlay::Editor(ed)) = mem.overlay.as_ref() else {
+            panic!("editor stays open");
+        };
+        assert_eq!(
+            (ed.content.as_str(), ed.base_revision.as_str()),
+            ("theirs", "rev7")
+        );
+        assert!(ed.conflict.is_none());
+    }
+
+    #[test]
+    fn save_anyway_on_a_deleted_page_says_saved_not_created() {
+        let company = CompanyId::from("c1");
+        let v = view(&company, &[], &[]);
+        let mut mem = editing("decisions/stack.md", "mine", "rev1");
+        press(&mut mem, &v, KeyCode::Char('e'));
+        press(&mut mem, &v, KeyCode::Tab);
+        press(&mut mem, &v, KeyCode::Tab);
+        calls_of(press(&mut mem, &v, KeyCode::Enter));
+        page_written_finished(
+            &mut mem,
+            "decisions/stack.md",
+            false,
+            Err((Some(ErrorCode::Conflict), "stale".into())),
+        );
+        page_read_finished(
+            &mut mem,
+            "decisions/stack.md",
+            Err((Some(ErrorCode::NotFound), "no such page".into())),
+        );
+        while !matches!(&mem.overlay, Some(MemoryOverlay::Editor(ed)) if ed.focus == EditorFocus::SaveAnyway)
+        {
+            press(&mut mem, &v, KeyCode::Tab);
+        }
+        calls_of(press(&mut mem, &v, KeyCode::Enter));
+        // The call sent the base "absent", which the runner reads as a create; the editor knows
+        // it is an edit.
+        let outcome = page_written_finished(
+            &mut mem,
+            "decisions/stack.md",
+            true,
+            Ok(write_result("abc", "decisions/stack.md")),
+        );
+        assert_eq!(outcome.notice.as_deref(), Some("Page saved."));
     }
 
     #[test]

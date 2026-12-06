@@ -1122,7 +1122,22 @@ fn render_editor(frame: &mut Frame, ed: &MemoryEditor, palette: &Palette) {
         }
     }
     add("Cancel", EditorFocus::Cancel);
-    tail.push(Line::from(buttons));
+    if let Some(load) = ed.confirm_load {
+        // The app's question, in its words. It starts on Keep editing.
+        for row in wrap_plain(
+            "Load the new version? This will replace your unsaved edits in the editor with the newest version of the page.",
+            width,
+        ) {
+            tail.push(text_line(row, palette));
+        }
+        tail.push(Line::from(vec![
+            button("Keep editing", !load, palette),
+            Span::raw(" "),
+            button("Load new version", load, palette),
+        ]));
+    } else {
+        tail.push(Line::from(buttons));
+    }
 
     let head_h = u16::try_from(head.len()).unwrap_or(u16::MAX);
     let tail_h = u16::try_from(wrapped_line_count(&tail, inner.width)).unwrap_or(u16::MAX);

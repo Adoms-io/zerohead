@@ -557,6 +557,12 @@ pub enum BudgetFocus {
     Cancel,
 }
 
+impl crate::keys::WritesOnPress for BudgetFocus {
+    fn writes(self) -> bool {
+        self == Self::Save
+    }
+}
+
 impl BudgetFocus {
     fn next(self) -> Self {
         match self {
@@ -664,7 +670,7 @@ impl BudgetDialog {
             _ => match self.focus {
                 BudgetFocus::Limit => {
                     if key.code == KeyCode::Enter {
-                        self.focus = self.focus.next();
+                        self.focus = crate::keys::enter_next(self.focus, self.focus.next());
                     } else if edit_text(&mut self.limit, key, 32) {
                         self.limit_error = None;
                         self.form_error = None;
@@ -673,7 +679,7 @@ impl BudgetDialog {
                 }
                 BudgetFocus::Warn => {
                     if key.code == KeyCode::Enter {
-                        self.focus = self.focus.next();
+                        self.focus = crate::keys::enter_next(self.focus, self.focus.next());
                     } else if edit_text(&mut self.warn, key, 8) {
                         self.warn_error = None;
                         self.form_error = None;
@@ -683,7 +689,9 @@ impl BudgetDialog {
                 BudgetFocus::HardStop => {
                     // Enter is Next, matching the key bar. Space and the arrows toggle.
                     match key.code {
-                        KeyCode::Enter => self.focus = self.focus.next(),
+                        KeyCode::Enter => {
+                            self.focus = crate::keys::enter_next(self.focus, self.focus.next());
+                        }
                         KeyCode::Char(' ')
                         | KeyCode::Left
                         | KeyCode::Right
@@ -698,7 +706,7 @@ impl BudgetDialog {
                 }
                 BudgetFocus::Reservation => {
                     if key.code == KeyCode::Enter {
-                        self.focus = self.focus.next();
+                        self.focus = crate::keys::enter_next(self.focus, self.focus.next());
                     } else if edit_text(&mut self.reservation, key, 32) {
                         self.reservation_error = None;
                         self.form_error = None;
@@ -801,6 +809,12 @@ pub enum TaskCreateFocus {
     Project,
     Submit,
     Cancel,
+}
+
+impl crate::keys::WritesOnPress for TaskCreateFocus {
+    fn writes(self) -> bool {
+        self == Self::Submit
+    }
 }
 
 impl TaskCreateFocus {
@@ -957,7 +971,7 @@ impl TaskCreateDialog {
             _ => match self.focus {
                 TaskCreateFocus::Title => {
                     if key.code == KeyCode::Enter {
-                        self.focus = self.focus.next();
+                        self.focus = crate::keys::enter_next(self.focus, self.focus.next());
                     } else if edit_text(&mut self.title, key, 200) {
                         self.title_error = None;
                         self.form_error = None;
@@ -966,7 +980,7 @@ impl TaskCreateDialog {
                 }
                 TaskCreateFocus::Description => {
                     if key.code == KeyCode::Enter {
-                        self.focus = self.focus.next();
+                        self.focus = crate::keys::enter_next(self.focus, self.focus.next());
                     } else if edit_text(&mut self.description, key, 4_000) {
                         self.form_error = None;
                     }
@@ -990,7 +1004,9 @@ impl TaskCreateDialog {
                             self.status =
                                 TASK_STATUSES[cycle_index(idx, TASK_STATUSES.len(), true)];
                         }
-                        KeyCode::Enter => self.focus = self.focus.next(),
+                        KeyCode::Enter => {
+                            self.focus = crate::keys::enter_next(self.focus, self.focus.next());
+                        }
                         _ => {}
                     }
                     DialogOutcome::None
@@ -1013,7 +1029,9 @@ impl TaskCreateDialog {
                             self.priority =
                                 TASK_PRIORITIES[cycle_index(idx, TASK_PRIORITIES.len(), true)];
                         }
-                        KeyCode::Enter => self.focus = self.focus.next(),
+                        KeyCode::Enter => {
+                            self.focus = crate::keys::enter_next(self.focus, self.focus.next());
+                        }
                         _ => {}
                     }
                     DialogOutcome::None
@@ -1028,7 +1046,9 @@ impl TaskCreateDialog {
                             let idx = TASK_KINDS.iter().position(|&k| k == self.kind).unwrap_or(0);
                             self.kind = TASK_KINDS[cycle_index(idx, TASK_KINDS.len(), true)];
                         }
-                        KeyCode::Enter => self.focus = self.focus.next(),
+                        KeyCode::Enter => {
+                            self.focus = crate::keys::enter_next(self.focus, self.focus.next());
+                        }
                         _ => {}
                     }
                     DialogOutcome::None
@@ -1046,7 +1066,9 @@ impl TaskCreateDialog {
                             self.assignee_index =
                                 cycle_index(self.assignee_index, self.assignee_options.len(), true);
                         }
-                        KeyCode::Enter => self.focus = self.focus.next(),
+                        KeyCode::Enter => {
+                            self.focus = crate::keys::enter_next(self.focus, self.focus.next());
+                        }
                         _ => {}
                     }
                     DialogOutcome::None
@@ -1061,7 +1083,9 @@ impl TaskCreateDialog {
                             self.project_index =
                                 cycle_index(self.project_index, self.project_options.len(), true);
                         }
-                        KeyCode::Enter => self.focus = self.focus.next(),
+                        KeyCode::Enter => {
+                            self.focus = crate::keys::enter_next(self.focus, self.focus.next());
+                        }
                         _ => {}
                     }
                     DialogOutcome::None
@@ -1553,6 +1577,48 @@ mod tests {
         assert_eq!(dialog.handle_key(key(KeyCode::Left)), DialogOutcome::None);
         let again = dialog.handle_key(key(KeyCode::Enter));
         assert!(matches!(again, DialogOutcome::CreateTask(_)), "{again:?}");
+    }
+
+    #[test]
+    fn a_held_enter_walks_no_form_onto_its_save_button() {
+        // Title typed, then the key stays down: no repeat may create the task.
+        let ada = sample_agent("a1", "Ada");
+        let mut task = TaskCreateDialog::new(CompanyId::from("c1"), &[ada], &[], true);
+        task.title = "Ship the notes".into();
+        for repeat in 0..40 {
+            let outcome = task.handle_key(key(KeyCode::Enter));
+            assert_eq!(
+                outcome,
+                DialogOutcome::None,
+                "repeat {repeat} created a task"
+            );
+        }
+        assert!(!task.submitting);
+
+        // The budget's fields are filled in already, so a held Enter must not save it either.
+        let mut budget = BudgetDialog::new(CompanyId::from("c1"), BudgetScope::Company, None, None);
+        budget.limit = "25".into();
+        for repeat in 0..40 {
+            let outcome = budget.handle_key(key(KeyCode::Enter));
+            assert_eq!(outcome, DialogOutcome::None, "repeat {repeat} set a budget");
+        }
+        assert!(!budget.submitting);
+
+        // Tab onto the button on purpose, and one press sends.
+        let mut task = TaskCreateDialog::new(
+            CompanyId::from("c1"),
+            &[sample_agent("a1", "Ada")],
+            &[],
+            true,
+        );
+        task.title = "Ship the notes".into();
+        task.focus = TaskCreateFocus::Project;
+        task.handle_key(key(KeyCode::Tab));
+        assert_eq!(task.focus, TaskCreateFocus::Submit);
+        assert!(matches!(
+            task.handle_key(key(KeyCode::Enter)),
+            DialogOutcome::CreateTask(_)
+        ));
     }
 
     #[test]

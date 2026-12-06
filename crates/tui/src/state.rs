@@ -1169,6 +1169,35 @@ pub fn next_month_reset_utc(now_ms: i64) -> String {
     format!("1 {}", MONTHS[(next_month as usize) - 1])
 }
 
+/// What a refused "Run now" says, in the app's words (`runNowErrorMessage`): a budget or spend
+/// fault names what ends the hold. Other errors keep the server's own text (`None`).
+pub fn run_now_error_message(code: ErrorCode, message: &str, now_ms: i64) -> Option<String> {
+    match code {
+        ErrorCode::BudgetFault => Some(
+            "Spend could not be recorded for this company, so no run can start. Open Spending > Budgets to review the fault and acknowledge it (missing spend is not reconstructed)."
+                .into(),
+        ),
+        ErrorCode::BudgetExceeded => {
+            let reason = message.trim();
+            let reason = if reason.is_empty() {
+                "A monthly budget holds this agent."
+            } else {
+                reason
+            };
+            let (year, month, _) = civil_from_days(now_ms.div_euclid(DAY_MS));
+            let (year, month) = if month == 12 {
+                (year + 1, 1)
+            } else {
+                (year, month + 1)
+            };
+            Some(format!(
+                "{reason} It stays held until the month rolls over ({year:04}-{month:02}-01 00:00 UTC) or you raise or remove the budget, or lower the amount held back per run (Spending > Budgets)."
+            ))
+        }
+        _ => None,
+    }
+}
+
 pub fn clock_time_utc(ms: i64, now_ms: i64) -> String {
     let days = ms.div_euclid(DAY_MS);
     let now_days = now_ms.div_euclid(DAY_MS);
@@ -3423,6 +3452,30 @@ fn update_unseen_failed(unseen: &mut Vec<Run>, run: &Run) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_refused_run_now_says_what_ends_the_hold_in_the_apps_words() {
+        // 2026-12-06 10:00 UTC: the hold ends when the month rolls over.
+        let now = 1_796_551_200_000;
+        let budget = run_now_error_message(
+            ErrorCode::BudgetExceeded,
+            "Ada's monthly budget is spent.",
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            budget,
+            "Ada's monthly budget is spent. It stays held until the month rolls over (2027-01-01 00:00 UTC) or you raise or remove the budget, or lower the amount held back per run (Spending > Budgets)."
+        );
+        let empty = run_now_error_message(ErrorCode::BudgetExceeded, "  ", now).unwrap();
+        assert!(empty.starts_with("A monthly budget holds this agent. It stays held"));
+        let fault = run_now_error_message(ErrorCode::BudgetFault, "raw server text", now).unwrap();
+        assert!(
+            fault.starts_with("Spend could not be recorded for this company, so no run can start.")
+        );
+        assert!(!fault.contains("raw server text"));
+        assert!(run_now_error_message(ErrorCode::NotFound, "no such agent", now).is_none());
+    }
+
     use super::*;
     use crossterm::event::{KeyCode, KeyModifiers};
     use zerohead_core::governance::{AgentHold, ApprovalStatus, BudgetScope};
@@ -4613,6 +4666,122 @@ mod tests {
                 .count();
         }
         assert_eq!(sent, 1);
+    }
+
+    /// The calls a held key may send: reads, loads, and the one permitted `runs.mark_seen` on
+    /// opening a failed run. Everything else writes or wakes.
+    fn is_read_only(call: &Call) -> bool {
+        matches!(
+            call,
+            Call::MarkSeen(_)
+                | Call::LoadComments(_)
+                | Call::LoadRunLog { .. }
+                | Call::LoadApprovals(_)
+                | Call::ReadMemoryPage(_)
+                | Call::SearchMemory(_)
+                | Call::LoadMemoryChanges(_)
+                | Call::LoadMemoryDiff(_)
+        )
+    }
+
+    #[test]
+    fn a_held_enter_or_space_sends_no_write_on_any_screen() {
+        use zerohead_core::governance::SpendFault;
+        use zerohead_core::{
+            Actor, Project, ProjectId, Task, TaskId, TaskKind, TaskPriority, TaskStatus,
+        };
+        let mut base = memory_app();
+        base.company_data
+            .agents
+            .push(make_agent("a2", "Bo", vec![]));
+        base.company_data.approvals = vec![make_approval("ap1", "a1", "Run migration")];
+        base.company_data.projects = vec![Project {
+            id: ProjectId::from("p1"),
+            name: "Web".into(),
+            path: "/tmp/web".into(),
+            environment: "local".into(),
+            created_at: 1,
+            updated_at: 1,
+        }];
+        base.company_data.projects_known = true;
+        base.company_data.tasks = vec![Task {
+            id: TaskId::from("t1"),
+            number: 1,
+            title: "Login redirect".into(),
+            description: String::new(),
+            status: TaskStatus::Todo,
+            kind: TaskKind::Work,
+            priority: TaskPriority::Medium,
+            project_id: None,
+            assignee_agent_id: Some(AgentId::from("a1")),
+            parent_task_id: None,
+            created_by: Actor::User,
+            checkout_run_id: None,
+            status_version: 1,
+            blocked_by: vec![],
+            created_at: 1,
+            updated_at: 1,
+        }];
+        let mut faulted = base.clone();
+        faulted.company_data.budgets.fault = Some(SpendFault {
+            raised_at: 1,
+            run_id: None,
+            detail: "could not write".into(),
+        });
+
+        // Every screen (the number keys), then a key that opens something on it, then the held key.
+        let screens = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
+        let openers = [
+            None,
+            Some('n'),
+            Some('e'),
+            Some('b'),
+            Some('a'),
+            Some('d'),
+            Some('R'),
+            Some('p'),
+            Some('w'),
+            Some('x'),
+            Some('u'),
+            Some('/'),
+            Some('v'),
+            Some('h'),
+            Some('l'),
+            Some('c'),
+        ];
+        for app in [&base, &faulted] {
+            for screen in screens {
+                for opener in openers {
+                    for held in [KeyCode::Enter, KeyCode::Char(' ')] {
+                        let mut app = app.clone();
+                        press(&mut app, KeyCode::Char(screen));
+                        // A second Enter on the list opens the first item (a task, an agent, a page),
+                        // which is what a held key does on its way.
+                        if let Some(ch) = opener {
+                            press(&mut app, KeyCode::Char(ch));
+                        }
+                        for repeat in 0..60 {
+                            let action = press(&mut app, held);
+                            let wrote = match &action {
+                                KeyAction::DecideApproval(_)
+                                | KeyAction::AcknowledgeFault(_)
+                                | KeyAction::SetBudget(_)
+                                | KeyAction::CreateTask(_)
+                                | KeyAction::CreateCompany(_) => true,
+                                KeyAction::Calls(calls) | KeyAction::ReloadWith(calls) => {
+                                    !calls.iter().all(is_read_only)
+                                }
+                                _ => false,
+                            };
+                            assert!(
+                                !wrote,
+                                "repeat {repeat} of {held:?} after {screen:?} then {opener:?} sent {action:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

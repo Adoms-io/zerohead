@@ -3593,6 +3593,155 @@ mod tests {
     }
 
     #[test]
+    fn renders_onboarding_steps_confirmations_and_a_long_manager_list_at_80x24_and_120x40() {
+        use crate::team::{
+            AdapterChangeConfirm, AgentFormDialog, AgentOnboardDialog, OnboardFocus, PauseConfirm,
+            TeamOverlay,
+        };
+        use zerohead_core::harness::{HarnessInfo, HarnessInstall, HarnessState};
+        use zerohead_core::{AdapterKind, Agent, AgentId, AgentStatus, CompanyId};
+
+        let mut app = sample_app();
+        app.api_level = 6;
+        app.screen = Screen::Team;
+        let template = app.company_data.agents[0].clone();
+        // Twelve agents: more than the manager list's room at 80x24.
+        for i in 0..12 {
+            let mut agent: Agent = template.clone();
+            agent.id = AgentId::from(format!("m{i}").as_str());
+            agent.name = format!("Agent{i:02}");
+            agent.title = "Engineer".into();
+            app.company_data.agents.push(agent);
+        }
+        app.harnesses = Some(vec![HarnessInfo {
+            harness: AdapterKind::ClaudeCode,
+            label: "Claude Code".into(),
+            program: "claude".into(),
+            state: HarnessState::Connected,
+            path: Some("/usr/local/bin/claude".into()),
+            version: Some("1.2.3".into()),
+            connected_at: Some(1),
+            settings_file: None,
+            check: None,
+            missing: false,
+            install: HarnessInstall {
+                supported: true,
+                command: String::new(),
+                vendor_url: String::new(),
+                run: None,
+            },
+        }]);
+
+        // The last step lists every agent: the wake sentence and both buttons stay in view,
+        // and the chosen option is scrolled into view.
+        let mut onboard = AgentOnboardDialog::new(
+            CompanyId::from("c1"),
+            &app.company_data.agents,
+            app.harnesses.as_deref(),
+        );
+        onboard.name = "Lin".into();
+        onboard.role = "Keeps docs up to date".into();
+        onboard.step_index = onboard.steps.len() - 1;
+        onboard.focus = OnboardFocus::Choice;
+        for chosen in [0, 6, onboard.manager_options.len() - 1] {
+            onboard.manager_index = chosen;
+            let label = onboard.manager_options[chosen].1.clone();
+            let name = label.split(' ').next().unwrap().to_owned();
+            app.team.overlay = Some(TeamOverlay::Onboard(Box::new(onboard.clone())));
+            for (w, h) in [(80, 24), (120, 40)] {
+                let text = render_text(&app, w, h, ColorMode::TrueColor);
+                if chosen == 6 {
+                    maybe_write_snapshot(&format!("agent-onboard-manager-{w}x{h}.txt"), &text);
+                }
+                assert!(text.contains("Creating wakes it once."), "{w}x{h}:\n{text}");
+                assert!(text.contains("Create agent"), "{w}x{h}:\n{text}");
+                assert!(text.contains("Back"), "{w}x{h}:\n{text}");
+                assert!(
+                    text.contains(&format!("◉ {name}")),
+                    "the chosen option {name} is scrolled into view at {w}x{h}:\n{text}"
+                );
+            }
+        }
+
+        // Long one-sentence roles wrap to two rows each: the chosen option is still in view.
+        let mut wordy = onboard.clone();
+        wordy.manager_options = (0..12)
+            .map(|i| {
+                (
+                    Some(AgentId::from(format!("w{i}").as_str())),
+                    format!(
+                        "Wordy{i:02} — Reads every incoming report, answers the routine ones and escalates the rest"
+                    ),
+                )
+            })
+            .collect();
+        wordy.manager_index = 11;
+        app.team.overlay = Some(TeamOverlay::Onboard(Box::new(wordy)));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("agent-onboard-manager-wordy-{w}x{h}.txt"), &text);
+            assert!(text.contains("◉ Wordy11"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Creating wakes it once."), "{w}x{h}:\n{text}");
+            assert!(text.contains("Create agent"), "{w}x{h}:\n{text}");
+        }
+
+        // "Meet <name>" after the create.
+        let mut met = onboard.clone();
+        let mut lin = template.clone();
+        lin.id = AgentId::from("lin");
+        lin.name = "Lin".into();
+        met.created = Some(lin);
+        met.focus = OnboardFocus::MeetOpen;
+        app.team.overlay = Some(TeamOverlay::Onboard(Box::new(met)));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("agent-onboard-meet-{w}x{h}.txt"), &text);
+            assert!(text.contains("Meet Lin"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Open Lin"), "{w}x{h}:\n{text}");
+        }
+
+        // Pause and Resume confirmations start on Go back.
+        for (status, verb) in [
+            (AgentStatus::Paused, "Pause"),
+            (AgentStatus::Active, "Resume"),
+        ] {
+            app.team.overlay = Some(TeamOverlay::Pause(PauseConfirm {
+                agent_id: AgentId::from("a1"),
+                agent_name: "Ada".into(),
+                next_status: status,
+                focus_confirm: false,
+                submitting: false,
+                held: false,
+                error: None,
+            }));
+            for (w, h) in [(80, 24), (120, 40)] {
+                let text = render_text(&app, w, h, ColorMode::TrueColor);
+                maybe_write_snapshot(&format!("agent-{}-{w}x{h}.txt", verb.to_lowercase()), &text);
+                assert!(text.contains(&format!("{verb} Ada?")), "{w}x{h}:\n{text}");
+                assert!(text.contains("Go back"), "{w}x{h}:\n{text}");
+            }
+        }
+
+        // "Change the adapter?" inside the edit form.
+        let mut form = AgentFormDialog::new_edit(
+            CompanyId::from("c1"),
+            &app.company_data.agents[0],
+            &app.company_data.agents,
+        );
+        form.confirm_adapter = Some(AdapterChangeConfirm {
+            next_kind: AdapterKind::Codex,
+            focus_confirm: false,
+        });
+        app.team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("agent-form-adapter-change-{w}x{h}.txt"), &text);
+            assert!(text.contains("Change the adapter?"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Keep current"), "{w}x{h}:\n{text}");
+        }
+    }
+
+    #[test]
     fn renders_memory_screens_at_80x24_and_120x40() {
         use crate::memory::{
             DeletePageConfirm, EditorConflict, MemoryEditor, MemoryOverlay, MemoryTab,
@@ -3819,6 +3968,20 @@ mod tests {
                 "Save anyway",
             ],
         );
+        edit.confirm_load = Some(false);
+        edit.focus = crate::memory::EditorFocus::LoadNew;
+        app.memory.overlay = Some(MemoryOverlay::Editor(Box::new(edit.clone())));
+        shot(
+            &app,
+            "editor-load-confirm",
+            &[
+                "Load the new version?",
+                "replace your unsaved edits",
+                "Keep editing",
+                "Load new version",
+            ],
+        );
+        edit.confirm_load = None;
         edit.conflict = None;
         edit.preview = true;
         app.memory.overlay = Some(MemoryOverlay::Editor(Box::new(edit)));

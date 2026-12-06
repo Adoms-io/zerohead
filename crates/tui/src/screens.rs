@@ -55,9 +55,7 @@ pub fn tasks_keybar(app: &AppState) -> String {
     if let Some(overlay) = &app.browse.overlay {
         return match overlay {
             Overlay::RunNow(_) => "Tab Move  Enter Confirm  Esc Cancel".into(),
-            Overlay::Details(_) => {
-                "Tab Move  ←→ Change  Space Block  Enter Save  R Run  Esc Close".into()
-            }
+            Overlay::Details(_) => "Tab to Save  ←→ Change  Space Block  R Run  Esc Close".into(),
         };
     }
     if app.browse.open_id.is_some() {

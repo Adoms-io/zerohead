@@ -15,6 +15,7 @@ use zerohead_core::{
 };
 
 use crate::browse::Call;
+use crate::keys::{WritesOnPress, clamp_index, cycle, edit_line, enter_next, held_confirm};
 use crate::state::{is_harness_adapter, waiting_for_harness};
 
 pub const ONBOARD_API_LEVEL: u32 = 6;
@@ -559,44 +560,6 @@ pub fn is_short_secret(value: &str) -> bool {
 
 // ---- Helpers ---------------------------------------------------------------
 
-fn held_confirm(latched: &mut bool, code: KeyCode) -> bool {
-    if !*latched {
-        return false;
-    }
-    if matches!(code, KeyCode::Enter | KeyCode::Char(' ')) {
-        true
-    } else {
-        *latched = false;
-        false
-    }
-}
-
-fn edit_line(buf: &mut String, key: KeyEvent, max_chars: usize) -> bool {
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        if key.code == KeyCode::Char('u') {
-            buf.clear();
-            return true;
-        }
-        return false;
-    }
-    if key.modifiers.contains(KeyModifiers::ALT) {
-        return false;
-    }
-    match key.code {
-        KeyCode::Backspace => {
-            buf.pop();
-            true
-        }
-        KeyCode::Char(ch) if !ch.is_control() => {
-            if buf.chars().count() < max_chars {
-                buf.push(ch);
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
 fn edit_multiline(buf: &mut String, key: KeyEvent, max_chars: usize) -> bool {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         if key.code == KeyCode::Char('u') {
@@ -629,25 +592,6 @@ fn edit_multiline(buf: &mut String, key: KeyEvent, max_chars: usize) -> bool {
     }
 }
 
-fn cycle(current: usize, len: usize, forward: bool) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    if forward {
-        (current + 1) % len
-    } else {
-        current.checked_sub(1).unwrap_or(len - 1)
-    }
-}
-
-fn clamp_index(index: &mut usize, len: usize) {
-    if len == 0 {
-        *index = 0;
-    } else if *index >= len {
-        *index = len - 1;
-    }
-}
-
 // ---- Step-by-step onboarding dialog (API level >= 6) -----------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -667,6 +611,12 @@ pub enum OnboardFocus {
     MoreSettings,
     MeetOpen,
     MeetDone,
+}
+
+impl WritesOnPress for OnboardFocus {
+    fn writes(self) -> bool {
+        self == Self::Primary
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1215,6 +1165,12 @@ pub enum ProjectFormFocus {
     Cancel,
 }
 
+impl WritesOnPress for ProjectFormFocus {
+    fn writes(self) -> bool {
+        self == Self::Save
+    }
+}
+
 impl ProjectFormFocus {
     fn next(self) -> Self {
         match self {
@@ -1595,9 +1551,15 @@ fn onboard_key(
         OnboardFocus::Role => {
             if key.code == KeyCode::Up {
                 d.focus = OnboardFocus::Name;
-            } else if key.code == KeyCode::Enter || key.code == KeyCode::Down {
+            } else if key.code == KeyCode::Down {
                 if !ring.is_empty() {
                     d.focus = ring[(idx + 1) % ring.len()];
+                }
+            } else if key.code == KeyCode::Enter {
+                // Enter never lands on Continue or Create agent: Tab goes there, so a held
+                // Enter cannot walk the steps or wake the agent.
+                if !ring.is_empty() {
+                    d.focus = enter_next(d.focus, ring[(idx + 1) % ring.len()]);
                 }
             } else if edit_line(&mut d.role, key, MAX_AGENT_TITLE_CHARS) {
                 d.error = None;
@@ -1633,7 +1595,7 @@ fn onboard_key(
                     d.error = None;
                 }
                 KeyCode::Enter if !ring.is_empty() => {
-                    d.focus = ring[(idx + 1) % ring.len()];
+                    d.focus = enter_next(d.focus, ring[(idx + 1) % ring.len()]);
                 }
                 _ => {}
             }
@@ -2311,14 +2273,15 @@ fn project_form_key(team: &mut Team, mut form: ProjectFormDialog, key: KeyEvent)
     match form.focus {
         ProjectFormFocus::Name => {
             if key.code == KeyCode::Enter {
-                form.focus = form.focus.next();
+                form.focus = enter_next(form.focus, form.focus.next());
             } else if edit_line(&mut form.name, key, 100) {
                 form.error = None;
             }
         }
         ProjectFormFocus::Path => {
             if key.code == KeyCode::Enter {
-                form.focus = form.focus.next();
+                // Enter never lands on Save: Tab goes there, so a held Enter cannot save.
+                form.focus = enter_next(form.focus, form.focus.next());
             } else if edit_line(&mut form.path, key, 1024) {
                 form.error = None;
             }
@@ -2667,9 +2630,10 @@ mod tests {
         for ch in "Writes tests".chars() {
             on_team_key(&mut team, key(KeyCode::Char(ch)), &view);
         }
-        // Enter in Role advances to Primary button, does NOT submit yet
+        // Enter in Role does nothing: it never lands on the button. Tab goes there.
         let eff = on_team_key(&mut team, key(KeyCode::Enter), &view);
         assert!(matches!(eff, Some(TeamEffect::Handled)));
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
 
         // Deliberate Enter on Primary sends agents.create { introduce: Some(true) }
         let eff = on_team_key(&mut team, key(KeyCode::Enter), &view);
@@ -2701,7 +2665,7 @@ mod tests {
             on_team_key(&mut team, key(KeyCode::Enter), &view),
             Some(TeamEffect::Handled)
         ));
-        // Another key clears the latch (Tab then BackTab back to Primary)
+        // Another key clears the latch (Tab then BackTab back to Create agent)
         on_team_key(&mut team, key(KeyCode::Tab), &view);
         on_team_key(&mut team, key(KeyCode::BackTab), &view);
         // Fresh deliberate Enter retries once
@@ -3052,5 +3016,337 @@ mod tests {
         on_team_key(&mut team, key(KeyCode::Enter), &view);
         assert!(team.overlay.is_none());
         assert_eq!(team.open_agent.as_deref(), Some("a-new"));
+    }
+
+    // ---- Fix round: a held key must never walk into a send -----------------
+
+    fn is_calls(effect: &Option<TeamEffect>) -> bool {
+        matches!(effect, Some(TeamEffect::Calls(_)))
+    }
+
+    fn type_text(team: &mut Team, view: &TeamView<'_>, text: &str) {
+        for ch in text.chars() {
+            on_team_key(team, key(KeyCode::Char(ch)), view);
+        }
+    }
+
+    #[test]
+    fn a_held_enter_in_the_onboarding_dialog_never_creates_or_wakes_an_agent() {
+        let company = CompanyId::from("c1");
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let one_tool = vec![make_harness(
+            AdapterKind::ClaudeCode,
+            "Claude Code",
+            HarnessState::Connected,
+        )];
+        let two_tools = vec![
+            make_harness(
+                AdapterKind::ClaudeCode,
+                "Claude Code",
+                HarnessState::Connected,
+            ),
+            make_harness(AdapterKind::Codex, "Codex", HarnessState::Connected),
+        ];
+        // One step (one tool, no agents) and three steps (two tools, one agent).
+        for (harnesses, agents) in [
+            (&one_tool, &[][..]),
+            (&two_tools, std::slice::from_ref(&ada)),
+        ] {
+            let view = TeamView {
+                company_id: &company,
+                api_level: 6,
+                agents,
+                projects: &[],
+                harnesses: Some(harnesses),
+            };
+            let mut team = Team::default();
+            on_team_key(&mut team, key(KeyCode::Char('n')), &view);
+            type_text(&mut team, &view, "Grace");
+            on_team_key(&mut team, key(KeyCode::Tab), &view);
+            type_text(&mut team, &view, "Writes tests");
+            // The key stays down: no number of repeats may send or leave the first step.
+            for repeat in 0..60 {
+                let effect = on_team_key(&mut team, key(KeyCode::Enter), &view);
+                assert!(
+                    !is_calls(&effect),
+                    "repeat {repeat} sent a call with {} tools",
+                    harnesses.len()
+                );
+            }
+            // Only deliberate steps get through: Tab to Continue, one Enter per step.
+            while !matches!(&team.overlay, Some(TeamOverlay::Onboard(d)) if d.is_last_step()) {
+                on_team_key(&mut team, key(KeyCode::Tab), &view);
+                on_team_key(&mut team, key(KeyCode::Enter), &view);
+                for _ in 0..60 {
+                    let effect = on_team_key(&mut team, key(KeyCode::Enter), &view);
+                    assert!(!is_calls(&effect), "a held Enter reached the last step");
+                }
+            }
+            for _ in 0..60 {
+                let effect = on_team_key(&mut team, key(KeyCode::Enter), &view);
+                assert!(!is_calls(&effect), "a held Enter created the agent");
+            }
+            on_team_key(&mut team, key(KeyCode::Tab), &view);
+            let effect = on_team_key(&mut team, key(KeyCode::Enter), &view);
+            assert!(
+                matches!(effect, Some(TeamEffect::Calls(ref c)) if matches!(c.as_slice(), [Call::CreateAgent(p)] if p.introduce == Some(true))),
+                "a deliberate Enter on Create agent sends once"
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_enter_on_projects_never_sends_project_update() {
+        let company = CompanyId::from("c1");
+        let proj = make_project("p1", "Web", "/tmp/web");
+        let view = TeamView {
+            company_id: &company,
+            api_level: 6,
+            agents: &[],
+            projects: std::slice::from_ref(&proj),
+            harnesses: None,
+        };
+        let mut team = Team::default();
+        let mut sends = 0;
+        for _ in 0..60 {
+            let effect = on_projects_key(&mut team, key(KeyCode::Enter), &view);
+            if is_calls(&effect) {
+                sends += 1;
+                // The answer arrives between two repeats.
+                project_saved(&mut team, false, Ok(proj.clone()));
+            }
+        }
+        assert_eq!(sends, 0, "a held Enter saved the project {sends} times");
+    }
+
+    #[test]
+    fn projects_and_run_now_send_once_for_a_fresh_press_after_another_key() {
+        let company = CompanyId::from("c1");
+        let proj = make_project("p1", "Web", "/tmp/web");
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let connected = vec![make_harness(
+            AdapterKind::ClaudeCode,
+            "Claude Code",
+            HarnessState::Connected,
+        )];
+        let view = TeamView {
+            company_id: &company,
+            api_level: 6,
+            agents: std::slice::from_ref(&ada),
+            projects: std::slice::from_ref(&proj),
+            harnesses: Some(&connected),
+        };
+
+        // Projects: Enter opens Edit, two Tabs reach Save, one Enter sends.
+        let mut team = Team::default();
+        on_projects_key(&mut team, key(KeyCode::Enter), &view);
+        on_projects_key(&mut team, key(KeyCode::Tab), &view);
+        on_projects_key(&mut team, key(KeyCode::Tab), &view);
+        assert!(is_calls(&on_projects_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        project_saved(&mut team, false, Err("busy".into()));
+        assert!(!is_calls(&on_projects_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        on_projects_key(&mut team, key(KeyCode::Tab), &view);
+        on_projects_key(&mut team, key(KeyCode::BackTab), &view);
+        assert!(is_calls(&on_projects_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        assert!(!is_calls(&on_projects_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+
+        // Run now: R, Tab to Confirm, Enter sends; failure; another key; Enter sends once.
+        let mut team = Team::default();
+        on_team_key(&mut team, key(KeyCode::Char('R')), &view);
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        assert!(is_calls(&on_team_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        run_now_finished(&mut team, Err("busy".into()));
+        assert!(!is_calls(&on_team_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        assert!(is_calls(&on_team_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        assert!(!is_calls(&on_team_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+    }
+
+    #[test]
+    fn pause_after_a_failure_needs_another_key_then_sends_once() {
+        let company = CompanyId::from("c1");
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let view = TeamView {
+            company_id: &company,
+            api_level: 6,
+            agents: std::slice::from_ref(&ada),
+            projects: &[],
+            harnesses: None,
+        };
+        let mut team = Team {
+            open_agent: Some("a1".into()),
+            ..Team::default()
+        };
+        on_team_key(&mut team, key(KeyCode::Char('p')), &view);
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        assert!(is_calls(&on_team_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        update_agent_finished(&mut team, Err("server busy".into()));
+        for _ in 0..5 {
+            assert!(!is_calls(&on_team_key(
+                &mut team,
+                key(KeyCode::Enter),
+                &view
+            )));
+            assert!(!is_calls(&on_team_key(
+                &mut team,
+                key(KeyCode::Char(' ')),
+                &view
+            )));
+        }
+        // Another key clears the latch; the focus must be back on Confirm for one press.
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        assert!(is_calls(&on_team_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+        assert!(!is_calls(&on_team_key(
+            &mut team,
+            key(KeyCode::Enter),
+            &view
+        )));
+    }
+
+    #[test]
+    fn the_full_agent_form_save_sends_once_per_press_for_create_and_edit() {
+        let company = CompanyId::from("c1");
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let view = TeamView {
+            company_id: &company,
+            api_level: 5,
+            agents: std::slice::from_ref(&ada),
+            projects: &[],
+            harnesses: None,
+        };
+
+        for creating in [true, false] {
+            let mut team = Team::default();
+            if creating {
+                on_team_key(&mut team, key(KeyCode::Char('n')), &view);
+                assert!(matches!(team.overlay, Some(TeamOverlay::AgentForm(_))));
+                type_text(&mut team, &view, "Grace");
+                on_team_key(&mut team, key(KeyCode::Tab), &view);
+                type_text(&mut team, &view, "Engineer");
+            } else {
+                team.open_agent = Some("a1".into());
+                on_team_key(&mut team, key(KeyCode::Char('e')), &view);
+                type_text(&mut team, &view, "x");
+            }
+            // A held Enter from the first field never reaches a send.
+            for _ in 0..80 {
+                assert!(!is_calls(&on_team_key(
+                    &mut team,
+                    key(KeyCode::Enter),
+                    &view
+                )));
+            }
+            // Focus Save on purpose: Shift-Tab from the first field is Cancel, then Save.
+            let focus_save = |team: &mut Team| {
+                if let Some(TeamOverlay::AgentForm(f)) = team.overlay.as_mut() {
+                    f.focus_index = f
+                        .fields()
+                        .iter()
+                        .position(|field| *field == AgentFormField::Save)
+                        .unwrap();
+                }
+            };
+            focus_save(&mut team);
+            assert!(is_calls(&on_team_key(
+                &mut team,
+                key(KeyCode::Enter),
+                &view
+            )));
+            assert!(!is_calls(&on_team_key(
+                &mut team,
+                key(KeyCode::Enter),
+                &view
+            )));
+            update_agent_finished(&mut team, Err("busy".into()));
+            create_agent_finished(&mut team, Err("busy".into()));
+            assert!(!is_calls(&on_team_key(
+                &mut team,
+                key(KeyCode::Enter),
+                &view
+            )));
+            // Another key, back onto Save, one fresh press sends exactly once.
+            on_team_key(&mut team, key(KeyCode::Tab), &view);
+            on_team_key(&mut team, key(KeyCode::BackTab), &view);
+            assert!(is_calls(&on_team_key(
+                &mut team,
+                key(KeyCode::Enter),
+                &view
+            )));
+            assert!(!is_calls(&on_team_key(
+                &mut team,
+                key(KeyCode::Enter),
+                &view
+            )));
+        }
     }
 }

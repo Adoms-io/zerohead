@@ -10,6 +10,7 @@ pub mod connectors;
 pub mod connectors_ui;
 pub mod follow;
 pub mod follow_ui;
+pub mod keys;
 pub mod memory;
 pub mod memory_ui;
 pub mod screens;
@@ -633,7 +634,7 @@ fn spawn_browse_call(
             let c = client.clone();
             let tx = action_tx.clone();
             tokio::spawn(async move {
-                let result = c.run_now(&params).await.map_err(format_tui_error);
+                let result = c.run_now(&params).await.map_err(run_now_error);
                 let _ = tx.send(ActionResult::RunNow { company_id, result });
             });
         }
@@ -871,6 +872,16 @@ fn spawn_browse_call(
             });
         }
     }
+}
+
+fn run_now_error(err: TuiError) -> String {
+    if let TuiError::Rpc { error, .. } = &err
+        && let Some(message) =
+            crate::state::run_now_error_message(error.code, &error.message, now_ms())
+    {
+        return message;
+    }
+    format_tui_error(err)
 }
 
 pub(crate) fn format_tui_error(err: TuiError) -> String {

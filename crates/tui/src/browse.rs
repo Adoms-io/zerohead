@@ -67,6 +67,12 @@ pub enum DetailsFocus {
     Cancel,
 }
 
+impl crate::keys::WritesOnPress for DetailsFocus {
+    fn writes(self) -> bool {
+        self == Self::Save
+    }
+}
+
 const DETAILS_ORDER: [DetailsFocus; 10] = [
     DetailsFocus::Title,
     DetailsFocus::Description,
@@ -834,7 +840,13 @@ fn details_key(
             Effect::Handled
         }
         KeyCode::Enter | KeyCode::Tab | KeyCode::Down => {
-            draft.focus = nudge(draft.focus, true);
+            let next = nudge(draft.focus, true);
+            // Enter never lands on Save: Tab goes there, so a held Enter cannot save.
+            draft.focus = if key.code == KeyCode::Enter {
+                crate::keys::enter_next(draft.focus, next)
+            } else {
+                next
+            };
             browse.overlay = Some(Overlay::Details(draft));
             Effect::Handled
         }
@@ -2013,6 +2025,30 @@ mod tests {
         ));
         assert!(!browse.extra.is_active());
         assert_eq!(browse.index, 0);
+    }
+
+    #[test]
+    fn a_held_enter_in_task_details_never_walks_onto_save() {
+        let login = task("t1", 1, "Login redirect", 20);
+        let world = world(vec![login], vec![], vec![]);
+        let view = world.view(2);
+        let mut browse = Browse::default();
+        press(&mut browse, KeyCode::Enter, &view);
+        press(&mut browse, KeyCode::Char('d'), &view);
+        tab(&mut browse, 2, &view); // Status
+        press(&mut browse, KeyCode::Right, &view); // a change to save
+        for repeat in 0..40 {
+            let effect = press(&mut browse, KeyCode::Enter, &view);
+            assert!(
+                !matches!(effect, Some(Effect::Calls(_))),
+                "repeat {repeat} saved the task"
+            );
+        }
+        // Enter stopped before Save. Tab onto it on purpose, and one press sends once.
+        assert_eq!(details(&browse).focus, DetailsFocus::Blockers);
+        tab(&mut browse, 1, &view);
+        assert_eq!(details(&browse).focus, DetailsFocus::Save);
+        assert_eq!(calls_of(press(&mut browse, KeyCode::Enter, &view)).len(), 1);
     }
 
     #[test]

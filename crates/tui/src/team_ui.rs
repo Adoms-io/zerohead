@@ -62,17 +62,19 @@ pub fn keybar(app: &AppState) -> String {
             TeamOverlay::Onboard(d) if d.created.is_some() => {
                 "Tab Switch  Enter Confirm  Esc Close".into()
             }
-            TeamOverlay::Onboard(_) => "Tab Move  ←→/↑↓ Pick  Enter Next/Confirm  Esc Close".into(),
+            TeamOverlay::Onboard(_) => {
+                "Tab to a button, Enter presses it  ←→/↑↓ Pick  Esc Close".into()
+            }
             TeamOverlay::AgentForm(f) if f.confirm_adapter.is_some() => {
                 "Tab Move  Enter Confirm  Esc Keep current".into()
             }
             TeamOverlay::AgentForm(_) => {
-                "Tab Move  ←→/Space Change  r Replace  x Remove  Enter Save  Esc Close".into()
+                "Tab to Save  ←→/Space Change  r Replace  x Remove  Esc Close".into()
             }
             TeamOverlay::RunNow(_) | TeamOverlay::Pause(_) => {
                 "Tab Move  Enter Confirm  Esc Go back".into()
             }
-            TeamOverlay::ProjectForm(_) => "Tab Move  Enter Next/Save  Esc Cancel".into(),
+            TeamOverlay::ProjectForm(_) => "Tab to Save  Enter Next field  Esc Cancel".into(),
         };
     }
     if app.screen == Screen::Projects {
@@ -747,6 +749,8 @@ fn render_onboard(frame: &mut Frame, d: &AgentOnboardDialog, palette: &Palette) 
     lines.push(bold(title, palette));
     lines.push(muted_line(subtitle, palette));
     lines.push(Line::raw(""));
+    // The row of the chosen option, so a long list scrolls to keep it in view.
+    let mut choice_row = 0;
 
     match d.current_step() {
         OnboardStep::Role => {
@@ -785,6 +789,9 @@ fn render_onboard(frame: &mut Frame, d: &AgentOnboardDialog, palette: &Palette) 
             } else {
                 for (i, tool) in d.connected_tools.iter().enumerate() {
                     let chosen = i == d.tool_index;
+                    if chosen {
+                        choice_row = lines.len();
+                    }
                     let mark = if chosen { "◉ " } else { "○ " };
                     let focused = d.focus == OnboardFocus::Choice && chosen;
                     lines.push(Line::from(Span::styled(
@@ -807,6 +814,9 @@ fn render_onboard(frame: &mut Frame, d: &AgentOnboardDialog, palette: &Palette) 
         OnboardStep::Manager => {
             for (i, (_, label)) in d.manager_options.iter().enumerate() {
                 let chosen = i == d.manager_index;
+                if chosen {
+                    choice_row = lines.len();
+                }
                 let mark = if chosen { "◉ " } else { "○ " };
                 let focused = d.focus == OnboardFocus::Choice && chosen;
                 lines.push(Line::from(Span::styled(
@@ -823,6 +833,9 @@ fn render_onboard(frame: &mut Frame, d: &AgentOnboardDialog, palette: &Palette) 
         }
     }
 
+    // Everything from here is pinned below the list: the wake sentence and the buttons stay in
+    // view however many agents there are.
+    let body_len = lines.len();
     if d.is_last_step() && !d.no_tool_available() {
         lines.push(Line::raw(""));
         lines.push(text_line(
@@ -868,7 +881,20 @@ fn render_onboard(frame: &mut Frame, d: &AgentOnboardDialog, palette: &Palette) 
         ));
     }
     lines.push(Line::from(actions));
-    paint_on(frame, inner, lines, 0, palette.raised_bg);
+    let foot = lines.split_off(body_len);
+    let foot_h = u16::try_from(wrapped_rows(&foot, inner.width)).unwrap_or(u16::MAX);
+    let parts = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(1),
+            Constraint::Length(foot_h.min(inner.height.saturating_sub(1))),
+        ])
+        .split(inner);
+    // `choice_row` counts lines, and a long label wraps to more than one row.
+    let choice_row = wrapped_rows(&lines[..choice_row.min(lines.len())], parts[0].width);
+    let scroll = into_view(choice_row, parts[0].height);
+    paint_on(frame, parts[0], lines, scroll, palette.raised_bg);
+    paint_on(frame, parts[1], foot, 0, palette.raised_bg);
 }
 
 fn render_agent_form(frame: &mut Frame, app: &AppState, form: &AgentFormDialog, palette: &Palette) {
