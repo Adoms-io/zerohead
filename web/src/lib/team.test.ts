@@ -5,6 +5,7 @@ import {
   leadsWords,
   reportsToWords,
   roleWords,
+  runDurationWords,
   runStateWords,
   spendWords,
   spentByAgent,
@@ -132,7 +133,7 @@ describe("teamSentence", () => {
   it("says who is at work when nothing needs the owner", () => {
     expect(teamSentence(counts({ working: 2 }))).toMatchObject({
       before: "Two agents are at work.",
-      sub: "Four agents in all. Nothing needs you.",
+      sub: "Four agents in all. No agent needs you.",
     });
     expect(teamSentence(counts({ total: 1, working: 1 })).before).toBe("One agent is at work.");
   });
@@ -140,7 +141,7 @@ describe("teamSentence", () => {
   it("says the team is quiet, and who is paused", () => {
     expect(teamSentence(counts({}))).toMatchObject({
       before: "Four agents are quiet.",
-      sub: "Nobody is working and nothing needs you.",
+      sub: "Nobody is working and no agent needs you.",
     });
     expect(teamSentence(counts({ total: 1 })).before).toBe("One agent is quiet.");
     expect(teamSentence(counts({ paused: 1 })).sub).toContain("one paused");
@@ -251,5 +252,14 @@ describe("trustWords", () => {
   it("says whether an agent's pages wait for review", () => {
     expect(trustWords("trusted").main).toBe("Writes pages directly");
     expect(trustWords("low").main).toBe("Pages wait for your review");
+  });
+});
+
+describe("runDurationWords", () => {
+  const at = (started: number | null, finished: number | null) => ({ started_at: started, finished_at: finished });
+  it("says how long a run took, and nothing when it took under a second", () => {
+    expect(runDurationWords(at(NOW - 90_000, NOW), NOW)).toBe("1m 30s");
+    expect(runDurationWords(at(NOW - 400, NOW), NOW)).toBe("");
+    expect(runDurationWords(at(null, null), NOW)).toBe("");
   });
 });

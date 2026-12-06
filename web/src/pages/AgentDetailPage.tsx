@@ -26,9 +26,9 @@ import { ToolNotice, useToolWaiting } from "../components/ToolNotice";
 import { useUnsavedGuard } from "../components/UnsavedGuard";
 import { ErrorState, InlineAlert, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
-import { ADAPTER_LABELS, formatDuration, formatHeartbeat, formatCostE7 } from "../lib/format";
+import { ADAPTER_LABELS, formatHeartbeat, formatCostE7 } from "../lib/format";
 import { agentHolds, pendingByAgent, runNowErrorMessage } from "../lib/governance";
-import { agentBudget, runStateWords, spendWords, spentByAgent, trustWords } from "../lib/team";
+import { agentBudget, runDurationWords, runStateWords, spendWords, spentByAgent, trustWords } from "../lib/team";
 import { useAgentLines } from "../lib/useAgentRows";
 import { useThisMonth } from "../lib/useNow";
 
@@ -119,6 +119,7 @@ export function AgentDetailPage() {
   const runs = runsQuery.data ?? [];
   const pending = pendingApprovalsQuery.data ?? [];
   const holds = agentHolds(agent, now, pendingByAgent(pending).get(agent.id) ?? 0);
+  const firstNeedsYou = holds.find((h) => h.tone !== "info")?.key;
   const budget = agentBudget(agent.id, state.budgets.budgets);
   const spend = spendWords(spentByAgent(costsQuery.data ?? []).get(agent.id), budget);
 
@@ -233,21 +234,36 @@ export function AgentDetailPage() {
 
           {holds.length > 0 ? (
             <ul className="slips" aria-label="Why this agent is not running">
-              {holds.map((hold) => (
-                <li key={hold.key} className="slip" data-hold-rule={hold.rule}>
-                  <div className="slip-body">
-                    <p className="slip-say">{hold.title}</p>
-                    <p className="slip-meta">{hold.ends}</p>
-                  </div>
-                  {hold.to && hold.toLabel ? (
-                    <div className="slip-acts">
-                      <Link to={hold.to} className="btn btn-main">
-                        {hold.toLabel}
-                      </Link>
+              {holds.map((hold) => {
+                const needsYou = hold.tone !== "info";
+                const link =
+                  hold.to && hold.toLabel ? (
+                    <Link
+                      to={hold.to}
+                      className={needsYou ? (hold.key === firstNeedsYou ? "btn btn-main" : "btn") : "btn btn-plain"}
+                    >
+                      {hold.toLabel}
+                    </Link>
+                  ) : null;
+                // A hold that lifts by itself is a note; only one that needs the owner is a slip,
+                // and only the first of those has the Main button (DESIGN.md: one per screen).
+                return needsYou ? (
+                  <li key={hold.key} className="slip" data-hold-rule={hold.rule}>
+                    <div className="slip-body">
+                      <p className="slip-say">{hold.title}</p>
+                      <p className="slip-meta">{hold.ends}</p>
                     </div>
-                  ) : null}
-                </li>
-              ))}
+                    {link ? <div className="slip-acts">{link}</div> : null}
+                  </li>
+                ) : (
+                  <li key={hold.key} className="hold-note" data-hold-rule={hold.rule}>
+                    <p className="home-note">
+                      {hold.title} {hold.ends}
+                    </p>
+                    {link}
+                  </li>
+                );
+              })}
             </ul>
           ) : null}
 
@@ -335,8 +351,9 @@ export function AgentDetailPage() {
                         <span className="task-main">
                           <span className="task-title">{title}</span>
                           <span className="task-sub">
-                            {task ? `Task ${task.number}. ` : ""}
-                            {formatDuration(run.started_at, run.finished_at, now)}
+                            {[task ? `Task ${task.number}` : null, runDurationWords(run, now) || null]
+                              .filter(Boolean)
+                              .join(". ")}
                           </span>
                         </span>
                         <span className="task-state" data-tone={stateOf.tone === "plain" ? undefined : stateOf.tone}>

@@ -58,6 +58,8 @@ export function MemoryPageViewPage() {
   const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
 
   const pageQuery = useMemoryPage(activeCompanyId, pagePath);
+  // Set when the owner undoes the change that wrote this page: the undo removes it.
+  const [undoneAway, setUndoneAway] = useState(false);
   const agentsQuery = useAgents(activeCompanyId);
   const proposalsQuery = useMemoryProposals(activeCompanyId);
   const historyQuery = useMemoryChanges(activeCompanyId, { path: pagePath });
@@ -398,6 +400,20 @@ export function MemoryPageViewPage() {
     );
   }
 
+  if (undoneAway) {
+    return shell(
+      <>
+        {crumbOf(crumbPath(pagePath))}
+        <h1 className="say">That page is gone.</h1>
+        <p className="sub">
+          You undid the change that wrote it, so the undo removed this page. The change is in the{" "}
+          <Link to={`/memory/changes?path=${encodeURIComponent(pagePath)}`}>Changes feed</Link>, and
+          undoing the undo brings the page back.
+        </p>
+      </>,
+    );
+  }
+
   if (pageQuery.isLoading) {
     return shell(
       <>
@@ -710,7 +726,7 @@ export function MemoryPageViewPage() {
           )}
 
           {!editing && activeCompanyId ? (
-            <PageHistory companyId={activeCompanyId} path={pagePath} now={now} />
+            <PageHistory companyId={activeCompanyId} path={pagePath} now={now} onPageRemoved={() => setUndoneAway(true)} />
           ) : null}
         </div>
       </div>
@@ -730,7 +746,7 @@ export function MemoryPageViewPage() {
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
         title="Delete memory page?"
-        description={`This deletes ${pagePath} from company memory. You can still restore it later by undoing the deletion in the page's history.`}
+        description={`This deletes ${pagePath} from company memory. You can still restore it later by undoing the deletion in the Changes feed.`}
         confirmLabel={deletePage.isPending ? "Deleting…" : "Delete page"}
         confirmVariant="danger"
         busy={deletePage.isPending}

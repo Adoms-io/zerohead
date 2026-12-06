@@ -224,6 +224,18 @@ a.tree-row:hover {
   padding: 8px 0;
 }
 
+/* A hold that lifts by itself: a plain note under the title, no card, no Main button. */
+.hold-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+}
+.hold-note .home-note {
+  flex: 1 1 230px;
+  border-top: 0;
+}
+
 /* ---------- Memory ---------- */
 .search-in {
   margin-left: auto;
@@ -235,7 +247,7 @@ a.tree-row:hover {
   background: transparent;
   color: var(--text);
   font: inherit;
-  font-size: 16px;
+  font-size: 13.5px;
 }
 .search-in::placeholder {
   color: var(--text-muted);
@@ -336,6 +348,7 @@ a.tree-row:hover {
     width: 100%;
     margin: 6px 0 0;
     height: 44px;
+    font-size: 16px; /* 16 px or the phone zooms in on focus */
   }
   .inline-link {
     min-height: 44px;

@@ -40,10 +40,13 @@ export function PageHistory({
   companyId,
   path,
   now,
+  onPageRemoved,
 }: {
   companyId: CompanyId;
   path: string;
   now: number;
+  /** Called after an undo of the change that wrote this page: the undo has removed it. */
+  onPageRemoved?: () => void;
 }) {
   const changes = useMemoryChanges(companyId, { path });
   const agentsQuery = useAgents(companyId);
@@ -78,8 +81,10 @@ export function PageHistory({
     setNotice(null);
     try {
       await undo.mutateAsync({ company_id: companyId, change_id: target.id });
+      const removesPage = target.paths.find((p) => p.path === path)?.action === "added";
       setTarget(null);
       setNotice("Change undone. A new undo entry has been added to the history.");
+      if (removesPage) onPageRemoved?.();
     } catch (err) {
       setUndoError(
         isApiError(err) && err.code === "conflict"

@@ -265,6 +265,9 @@ for (const vp of VIEWPORTS) {
       await expect(page.locator('main a[href^="/runs/"]')).toHaveCount(2, { timeout: 30_000 });
       await openSection(page, vp.isPhone, "Agents");
       await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
+      // The agent's own page no longer says it is held.
+      await page.getByRole("main").getByRole("link", { name: /^Ada/ }).click();
+      await expect(page.getByRole("heading", { name: "Ada", exact: true })).toBeVisible();
       await expect(page.getByRole("list", { name: "Why this agent is not running" })).toBeHidden();
       await openSpending(page, vp);
       await expect(page.getByTestId("company-spent")).toContainText("$0.60", { timeout: 20_000 });

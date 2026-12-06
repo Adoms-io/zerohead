@@ -62,7 +62,7 @@ describe("Team", () => {
     expect(rows[0]).toHaveAttribute("href", "/agents/agent-1");
     // The title says the state of the team: one agent is at work.
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("One agent is at work.");
-    expect(main().getByText(/Three agents in all\. Nothing needs you\./)).toBeInTheDocument();
+    expect(main().getByText(/Three agents in all\. No agent needs you\./)).toBeInTheDocument();
   });
 
   it("puts what needs the owner first in the title, in a count", async () => {
@@ -97,7 +97,6 @@ describe("One agent", () => {
   });
 
   it("says who wrote its instructions, and shows a secret only as a name that is set", async () => {
-    const secret = ["sk", "made", "up", String(Date.now())].join("-");
     const agent: Agent = {
       ...ADA,
       instructions: "Keep changes small.",
@@ -113,8 +112,44 @@ describe("One agent", () => {
     const instructions = within(await screen.findByTestId("agent-instructions"));
     expect(instructions.getByText("Keep changes small.")).toBeInTheDocument();
     expect(instructions.getByText(/Written by Ada on /)).toBeInTheDocument();
-    expect(screen.getByTestId("agent-settings")).toHaveTextContent("MADE_UP_TOKEN");
-    expect(document.body).not.toHaveTextContent(secret);
+    const settings = within(screen.getByTestId("agent-settings"));
+    // The name is there, with the word "set" and no value: the server never sends one.
+    const name = settings.getByText("MADE_UP_TOKEN");
+    expect(name.closest("li")).toHaveTextContent(/^MADE_UP_TOKEN\s*set$/);
+  });
+
+  it("says a hold that needs nothing from the owner as a plain note, with no card and no Main button", async () => {
+    const held: Agent = { ...ADA, limited_until: Date.now() + 600_000 };
+    await renderInShell({
+      entry: "/agents/agent-1",
+      routes: ROUTES,
+      handlers: { "agents.list": () => ({ agents: [held] }), "agents.get": () => ({ agent: held }) },
+    });
+    const holds = within(await screen.findByLabelText("Why this agent is not running"));
+    expect(holds.getByText(/Held by the hourly run limit/)).toBeInTheDocument();
+    expect(main().queryByRole("listitem", { name: /hourly/ })).toBeNull();
+    expect(document.querySelectorAll("main .slip")).toHaveLength(0);
+    expect(document.querySelectorAll("main .btn-main")).toHaveLength(0);
+  });
+
+  it("says a hold that needs the owner as a slip, and the page has one Main button even with two such holds", async () => {
+    const held: Agent = {
+      ...ADA,
+      budget_blocked: true,
+      hold_reason: "monthly budget reached",
+      holds: [
+        { type: "budget_reached", budget_id: "b-1", scope: "agent" },
+        { type: "budget_reached", budget_id: "b-2", scope: "company" },
+      ],
+    };
+    await renderInShell({
+      entry: "/agents/agent-1",
+      routes: ROUTES,
+      handlers: { "agents.list": () => ({ agents: [held] }), "agents.get": () => ({ agent: held }) },
+    });
+    await screen.findByLabelText("Why this agent is not running");
+    expect(document.querySelectorAll("main .slip")).toHaveLength(2);
+    expect(document.querySelectorAll("main .btn-main")).toHaveLength(1);
   });
 
   it("loading says one moment", async () => {

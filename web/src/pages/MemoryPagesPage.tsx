@@ -92,7 +92,7 @@ export function MemoryPagesPage() {
               {sub ? <p className="sub">{sub}</p> : null}
             </div>
             <div className="top-acts">
-              <Link to="/memory/new" className="btn btn-main">
+              <Link to="/memory/new" className="btn">
                 New page
               </Link>
             </div>

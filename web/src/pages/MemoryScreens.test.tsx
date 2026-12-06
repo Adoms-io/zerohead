@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { MemoryChange, MemoryPage } from "../api/types";
-import { ADA, NEVER_ANSWERED, renderInShell } from "../test/harness";
+import { ADA, NEVER_ANSWERED, RpcFailure, renderInShell } from "../test/harness";
 import { MemoryPageViewPage } from "./MemoryPageViewPage";
 import { MemoryPagesPage } from "./MemoryPagesPage";
 
@@ -62,6 +62,9 @@ describe("Memory", () => {
     expect(slips.getByText(/Ada/)).toBeInTheDocument();
     expect(slips.getByRole("link", { name: "Read it" })).toHaveAttribute("href", "/memory/proposals");
     expect(main().getByRole("list", { name: "Memory pages" })).toHaveTextContent("Database choice");
+    // One Main button on the screen: Read it. New page is a plain button.
+    expect(document.querySelectorAll("main .btn-main")).toHaveLength(1);
+    expect(main().getByRole("link", { name: "New page" })).not.toHaveClass("btn-main");
   });
 });
 
@@ -102,5 +105,42 @@ describe("One memory page", () => {
     await user.click(history.getAllByRole("button", { name: "Undo" })[0]!);
     await user.click(await within(await screen.findByRole("dialog", { name: "Undo this change?" })).findByRole("button", { name: "Undo change" }));
     await waitFor(() => expect(undone).toHaveLength(1));
+  });
+
+  it("Delete says where a deleted page can be brought back, and it is not the page's own history", async () => {
+    const user = userEvent.setup();
+    await renderInShell({ entry: `/memory/page/${PAGE.path}`, routes: ROUTES, handlers: handlers([]) });
+    await screen.findByRole("heading", { level: 1, name: "Database choice" });
+    await user.click(main().getByRole("button", { name: "Delete" }));
+    const dialog = await screen.findByRole("dialog", { name: "Delete memory page?" });
+    expect(dialog).toHaveTextContent("in the Changes feed");
+    expect(dialog).not.toHaveTextContent("in the page's history");
+  });
+
+  it("undoing the change that wrote the page does not end on an error screen", async () => {
+    const user = userEvent.setup();
+    let removed = false;
+    await renderInShell({
+      entry: `/memory/page/${PAGE.path}`,
+      routes: ROUTES,
+      handlers: {
+        ...handlers([]),
+        "memory.read": () => {
+          if (removed) throw new RpcFailure("not_found", "no such page");
+          return { page: PAGE };
+        },
+        "memory.changes": () => ({ changes: [change("1", "Record the choice", "added")], next_before: null }),
+        "memory.undo": () => {
+          removed = true;
+          return { change: change("3", "Undo", "modified") };
+        },
+      },
+    });
+    const history = within(await screen.findByRole("list", { name: "History of this page" }));
+    await user.click(history.getByRole("button", { name: "Undo" }));
+    await user.click(await within(await screen.findByRole("dialog", { name: "Undo this change?" })).findByRole("button", { name: "Undo change" }));
+    expect(await screen.findByText(/removed this page/i)).toBeInTheDocument();
+    expect(screen.queryByText("Could not load memory page")).toBeNull();
+    expect(main().getByRole("link", { name: /Memory/ })).toBeInTheDocument();
   });
 });

@@ -38,10 +38,6 @@ export const WRITABLE_MEMORY_FOLDERS = MEMORY_FOLDERS.filter(
   (folder) => folder.id !== "handoffs",
 );
 
-const KNOWN_FOLDER_ORDER = new Map<string, number>(
-  MEMORY_FOLDERS.map((folder, index) => [folder.id, index]),
-);
-
 export function getMemoryFolder(path: string): string {
   const slash = path.indexOf("/");
   return slash === -1 ? "" : path.slice(0, slash);
@@ -49,31 +45,6 @@ export function getMemoryFolder(path: string): string {
 
 export function isHandoffPath(path: string): boolean {
   return path.startsWith("handoffs/");
-}
-
-export function groupMemoryPagesByFolder(
-  pages: MemoryPageInfo[],
-): Array<{ folder: string; label: string; pages: MemoryPageInfo[] }> {
-  const buckets = new Map<string, MemoryPageInfo[]>();
-  for (const page of pages) {
-    const folder = getMemoryFolder(page.path) || "other";
-    const list = buckets.get(folder) ?? [];
-    list.push(page);
-    buckets.set(folder, list);
-  }
-
-  return Array.from(buckets.entries())
-    .sort(([a], [b]) => {
-      const aRank = KNOWN_FOLDER_ORDER.get(a) ?? 100;
-      const bRank = KNOWN_FOLDER_ORDER.get(b) ?? 100;
-      if (aRank !== bRank) return aRank - bRank;
-      return a.localeCompare(b);
-    })
-    .map(([folder, folderPages]) => ({
-      folder,
-      label: folder === "other" ? "Other" : `${folder}/`,
-      pages: folderPages.slice().sort((a, b) => a.path.localeCompare(b.path)),
-    }));
 }
 
 export function memoryPageHref(path: string): string {

@@ -1,5 +1,6 @@
 import type { Agent, Budget, CostSummaryRow, Run } from "../api/types";
 import { agoWords, countWord, shortDuration, type AgentLine } from "./agentsState";
+import { formatDuration } from "./format";
 import type { StateTone } from "./tasks";
 import { formatMoneyE7, sumE7 } from "./money";
 
@@ -152,7 +153,7 @@ export function teamSentence(c: TeamCounts): TeamSentence {
       before: `${cap(agents(c.working))} ${c.working === 1 ? "is" : "are"} at work.`,
       underlined: "",
       after: "",
-      sub: `${join(inAll, paused)}. Nothing needs you.`,
+      sub: `${join(inAll, paused)}. No agent needs you.`,
     };
   }
   return {
@@ -161,7 +162,7 @@ export function teamSentence(c: TeamCounts): TeamSentence {
     after: "",
     sub: paused
       ? `Nobody is working, ${paused}. Each reports to you, directly or through its manager.`
-      : "Nobody is working and nothing needs you.",
+      : "Nobody is working and no agent needs you.",
   };
 }
 
@@ -229,6 +230,13 @@ export function runStateWords(run: Run, now: number, seenMark = true): RunState 
     case "succeeded":
       return { text: `Finished ${ago}`, tone: "plain" };
   }
+}
+
+/** How long a run took, for a row's second line; nothing when it took under a second. */
+export function runDurationWords(run: Pick<Run, "started_at" | "finished_at">, now: number): string {
+  if (!run.started_at) return "";
+  const end = run.finished_at ?? now;
+  return end - run.started_at < 1000 ? "" : formatDuration(run.started_at, run.finished_at, now);
 }
 
 /** The memory trust setting in words. */
