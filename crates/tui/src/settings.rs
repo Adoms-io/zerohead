@@ -1,0 +1,2372 @@
+//! Settings and Agent tools (Milestone 8, `plan/09` §4): this device and the devices paired
+//! with this computer (Revoke), Remote access (Connect status, Refuse, Allow, Remove), Pair a
+//! device, Other computers (add by pairing code, switch, rename, remove) and Agent tools
+//! (`web/src/pages/SettingsPage.tsx`, `AgentToolsPage.tsx`, `PairDeviceCard.tsx`,
+//! `OtherComputersCard.tsx`, `AddComputerSheet.tsx`). Every call is one the app already makes,
+//! with the same arguments, and every write goes through a confirmation or a form under the
+//! key rules of `keys.rs`: Enter never lands on a button that writes, and a key still held after
+//! a send does nothing.
+//!
+//! What is typed as a secret (the pairing code of another computer, an account password) lives in
+//! a buffer that is wiped when it is dropped, prints as nothing, and is moved into the one call
+//! that needs it. The code that `connect.pair_start` returns lives in [`Shown`], which prints as
+//! nothing and is dropped when the owner leaves its screen.
+
+use std::collections::HashSet;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde_json::{Value, json};
+use zerohead_core::connect::{ConnectStatus, PairingPhase};
+use zerohead_core::connectors::Credential;
+use zerohead_core::harness::{HarnessInfo, HarnessState};
+use zerohead_core::rpc::{
+    ConnectAccountMode, ConnectDeviceParams, ConnectPairStartResult, ConnectStatusResult,
+    DevicesListResult, DevicesRevokeParams, Empty, HarnessConnectParams, HarnessInstallParams,
+    HarnessParams, HarnessResult, HarnessesResult, RemoteResult, RemotesListResult,
+    RemotesRemoveParams, RemotesRenameParams,
+};
+use zerohead_core::{AdapterKind, Device, DeviceId, RemoteComputer, RemoteId};
+
+use crate::client::RpcClient;
+use crate::confirm::{Confirm, ConfirmKey};
+use crate::connectors::Masked;
+use crate::keys::{WritesOnPress, edit_line, held_confirm};
+
+/// From this level a computer can pair a device by code (`PAIR_API_LEVEL`), and from this level
+/// it has agent tools (`HARNESS_API_LEVEL`).
+pub const PAIR_API_LEVEL: u32 = 5;
+pub const HARNESS_API_LEVEL: u32 = 4;
+
+/// What the server says for a remote session that asks to pair (`plan/08` §4.4).
+pub const ON_THE_COMPUTER: &str = "Do this on the computer itself.";
+// ---- Secrets -------------------------------------------------------------------
+//
+// What the owner types that must not outlive the call (a pairing code, a password) is a
+// `connectors::Masked`: one zeroizing buffer, printing as nothing, moved into the one call.
+
+/// The code `connect.pair_start` returned, and when it stops working. It prints as nothing; the
+/// link the answer also carries holds the code and is dropped at once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shown {
+    pub code: Credential,
+    pub expires_at: i64,
+    pub service_url: String,
+}
+
+// ---- A small form --------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum FieldKind {
+    Text {
+        value: String,
+        max: usize,
+    },
+    /// `reveal`: a pairing code is shown as it is typed; a password never is.
+    Secret {
+        buf: Masked,
+        reveal: bool,
+    },
+    Pick {
+        options: Vec<&'static str>,
+        index: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct FormField {
+    pub label: &'static str,
+    pub hint: Option<&'static str>,
+    pub kind: FieldKind,
+}
+
+impl FormField {
+    pub fn text(label: &'static str, hint: Option<&'static str>, value: &str, max: usize) -> Self {
+        Self {
+            label,
+            hint,
+            kind: FieldKind::Text {
+                value: value.to_owned(),
+                max,
+            },
+        }
+    }
+
+    pub fn secret(label: &'static str, hint: Option<&'static str>, reveal: bool) -> Self {
+        Self {
+            label,
+            hint,
+            kind: FieldKind::Secret {
+                buf: Masked::default(),
+                reveal,
+            },
+        }
+    }
+
+    pub fn text_value(&self) -> &str {
+        match &self.kind {
+            FieldKind::Text { value, .. } => value,
+            _ => "",
+        }
+    }
+}
+
+/// The focus of a form: its fields, then the button that sends, then the one that closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormFocus {
+    pub index: usize,
+    pub fields: usize,
+}
+
+impl WritesOnPress for FormFocus {
+    fn writes(self) -> bool {
+        self.index == self.fields
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Form<K> {
+    pub kind: K,
+    pub title: String,
+    pub intro: String,
+    pub fields: Vec<FormField>,
+    pub focus: usize,
+    pub submit_label: &'static str,
+    pub busy_label: &'static str,
+    pub submitting: bool,
+    /// The send was pressed. Enter and Space do nothing until another key.
+    pub held: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormKey {
+    Stay,
+    Close,
+    /// The owner pressed the send button, once. The caller builds the call (or rejects).
+    Send,
+}
+
+impl<K> Form<K> {
+    pub fn new(
+        kind: K,
+        title: impl Into<String>,
+        intro: impl Into<String>,
+        fields: Vec<FormField>,
+        submit_label: &'static str,
+        busy_label: &'static str,
+    ) -> Self {
+        Self {
+            kind,
+            title: title.into(),
+            intro: intro.into(),
+            fields,
+            focus: 0,
+            submit_label,
+            busy_label,
+            submitting: false,
+            held: false,
+            error: None,
+        }
+    }
+
+    fn at(&self, index: usize) -> FormFocus {
+        FormFocus {
+            index,
+            fields: self.fields.len(),
+        }
+    }
+
+    /// Rings: field 0..n, send (n), close (n + 1).
+    fn ring(&self) -> usize {
+        self.fields.len() + 2
+    }
+
+    pub fn on_send(&self) -> bool {
+        self.focus == self.fields.len()
+    }
+
+    pub fn on_close(&self) -> bool {
+        self.focus == self.fields.len() + 1
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> FormKey {
+        if self.submitting {
+            return FormKey::Stay;
+        }
+        if held_confirm(&mut self.held, key.code) {
+            return FormKey::Stay;
+        }
+        let n = self.fields.len();
+        match key.code {
+            KeyCode::Esc => return FormKey::Close,
+            KeyCode::Tab | KeyCode::Down => {
+                self.focus = (self.focus + 1) % self.ring();
+                return FormKey::Stay;
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                self.focus = self.focus.checked_sub(1).unwrap_or(self.ring() - 1);
+                return FormKey::Stay;
+            }
+            KeyCode::Enter => {
+                // Enter moves on, but never onto the button that sends (`keys::enter_next`).
+                if self.focus < n {
+                    let next = self.at(self.focus + 1);
+                    self.focus = crate::keys::enter_next(self.at(self.focus), next).index;
+                    return FormKey::Stay;
+                }
+                return self.press();
+            }
+            _ => {}
+        }
+        if self.focus >= n {
+            if matches!(key.code, KeyCode::Char(' ')) {
+                return self.press();
+            }
+            if matches!(key.code, KeyCode::Left | KeyCode::Right) {
+                self.focus = if self.on_send() { n + 1 } else { n };
+            }
+            return FormKey::Stay;
+        }
+        match &mut self.fields[self.focus].kind {
+            FieldKind::Text { value, max } => {
+                edit_line(value, key, *max);
+            }
+            FieldKind::Secret { buf, .. } => {
+                buf.type_key(key);
+            }
+            FieldKind::Pick { options, index } => match key.code {
+                KeyCode::Left => *index = crate::keys::cycle(*index, options.len(), false),
+                KeyCode::Right | KeyCode::Char(' ') => {
+                    *index = crate::keys::cycle(*index, options.len(), true)
+                }
+                _ => {}
+            },
+        }
+        FormKey::Stay
+    }
+
+    fn press(&mut self) -> FormKey {
+        if self.on_close() {
+            return FormKey::Close;
+        }
+        if self.on_send() {
+            self.submitting = true;
+            self.held = true;
+            self.error = None;
+            return FormKey::Send;
+        }
+        FormKey::Stay
+    }
+
+    /// A check that only rejects the form: say why, and let the next press send.
+    pub fn reject(&mut self, message: impl Into<String>) {
+        self.submitting = false;
+        self.held = false;
+        self.error = Some(message.into());
+    }
+
+    /// The call failed: the form stays, the secrets are already gone, and a fresh press is needed.
+    pub fn fail(&mut self, message: &str, secrets_gone: bool) {
+        self.submitting = false;
+        let text = message.trim();
+        let base = if text.is_empty() {
+            "That did not work. Nothing was changed.".to_owned()
+        } else {
+            text.to_owned()
+        };
+        self.error = Some(if secrets_gone {
+            format!("{base} Type it again; it is not kept here.")
+        } else {
+            base
+        });
+    }
+
+    pub fn wipe(&mut self) {
+        for field in &mut self.fields {
+            if let FieldKind::Secret { buf, .. } = &mut field.kind {
+                buf.wipe();
+            }
+        }
+    }
+
+    pub fn secret_mut(&mut self, index: usize) -> Option<&mut Masked> {
+        match &mut self.fields.get_mut(index)?.kind {
+            FieldKind::Secret { buf, .. } => Some(buf),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddKind {
+    AddComputer,
+    Rename(usize),
+    Account,
+    ToolPath(AdapterKind),
+}
+
+// ---- What is asked and answered -----------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingsCall {
+    LoadDevices,
+    LoadConnect,
+    Revoke {
+        device_id: DeviceId,
+    },
+    SetAllowed {
+        connect_device_id: String,
+        allowed: bool,
+    },
+    RemoveConnectDevice {
+        connect_device_id: String,
+    },
+    Account {
+        mode: ConnectAccountMode,
+        email: String,
+        name: Option<String>,
+        password: Credential,
+    },
+    PairStart,
+    PairCancel,
+    LoadTools,
+    CheckTool {
+        harness: AdapterKind,
+    },
+    ConnectTool {
+        harness: AdapterKind,
+        path: Option<String>,
+    },
+    DisconnectTool {
+        harness: AdapterKind,
+    },
+    InstallTool {
+        harness: AdapterKind,
+        command: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ComputersCall {
+    List,
+    Add {
+        code: Credential,
+        name: Option<String>,
+    },
+    Rename {
+        remote_id: RemoteId,
+        name: String,
+    },
+    Remove {
+        remote_id: RemoteId,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolAction {
+    Check,
+    Connect,
+    Disconnect,
+    Install,
+}
+
+#[derive(Debug, Clone)]
+pub enum SettingsResult {
+    Devices(Result<Vec<Device>, String>),
+    Connect(Result<Box<ConnectStatusResult>, String>),
+    Revoked {
+        device_id: DeviceId,
+        result: Result<(), String>,
+    },
+    /// `connect.refuse`, `connect.allow` and `connect.remove_device` all answer the new status.
+    Access(Result<Box<ConnectStatus>, String>),
+    Account(Result<Box<ConnectStatus>, String>),
+    PairStarted(Result<Box<Shown>, String>),
+    PairCancelled(Result<Box<ConnectStatus>, String>),
+    Tools(Result<Vec<HarnessInfo>, String>),
+    Tool {
+        harness: AdapterKind,
+        action: ToolAction,
+        result: Result<Box<(HarnessInfo, Option<String>)>, String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum ComputersResult {
+    Listed(Result<RemotesListResult, String>),
+    Added(Result<RemoteComputer, String>),
+    Renamed(Result<RemoteComputer, String>),
+    Removed {
+        remote_id: RemoteId,
+        result: Result<(), String>,
+    },
+}
+
+fn words(error: crate::TuiError) -> String {
+    crate::format_tui_error(error)
+}
+
+pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
+    match call {
+        SettingsCall::LoadDevices => SettingsResult::Devices(
+            client
+                .call::<_, DevicesListResult>("devices.list", &Empty {})
+                .await
+                .map(|r| r.devices)
+                .map_err(words),
+        ),
+        SettingsCall::LoadConnect => SettingsResult::Connect(
+            client
+                .call::<_, ConnectStatusResult>("connect.status", &Empty {})
+                .await
+                .map(Box::new)
+                .map_err(words),
+        ),
+        SettingsCall::Revoke { device_id } => SettingsResult::Revoked {
+            result: client
+                .call::<_, Empty>(
+                    "devices.revoke",
+                    &DevicesRevokeParams {
+                        device_id: device_id.clone(),
+                    },
+                )
+                .await
+                .map(|_| ())
+                .map_err(words),
+            device_id,
+        },
+        SettingsCall::SetAllowed {
+            connect_device_id,
+            allowed,
+        } => SettingsResult::Access(
+            client
+                .call::<_, ConnectStatusResult>(
+                    if allowed {
+                        "connect.allow"
+                    } else {
+                        "connect.refuse"
+                    },
+                    &ConnectDeviceParams { connect_device_id },
+                )
+                .await
+                .map(|r| Box::new(r.status))
+                .map_err(words),
+        ),
+        SettingsCall::RemoveConnectDevice { connect_device_id } => SettingsResult::Access(
+            client
+                .call::<_, ConnectStatusResult>(
+                    "connect.remove_device",
+                    &ConnectDeviceParams { connect_device_id },
+                )
+                .await
+                .map(|r| Box::new(r.status))
+                .map_err(words),
+        ),
+        SettingsCall::Account {
+            mode,
+            email,
+            name,
+            password,
+        } => {
+            // The password is in this request and nowhere else; the server reads it apart.
+            let mut params = json!({
+                "mode": match mode {
+                    ConnectAccountMode::SignIn => "sign_in",
+                    ConnectAccountMode::SignUp => "sign_up",
+                },
+                "email": email,
+                "password": password.expose(),
+            });
+            if let Some(name) = name {
+                params["name"] = Value::String(name);
+            }
+            SettingsResult::Account(
+                client
+                    .call::<_, ConnectStatusResult>("connect.account", &params)
+                    .await
+                    .map(|r| Box::new(r.status))
+                    .map_err(words),
+            )
+        }
+        SettingsCall::PairStart => SettingsResult::PairStarted(
+            client
+                .call::<_, ConnectPairStartResult>("connect.pair_start", &Empty {})
+                .await
+                .map(|answer| {
+                    // `link_url` carries the code in its address; only the code itself is kept.
+                    Box::new(Shown {
+                        code: Credential::new(answer.code),
+                        expires_at: answer.expires_at,
+                        service_url: answer.service_url,
+                    })
+                })
+                .map_err(words),
+        ),
+        SettingsCall::PairCancel => SettingsResult::PairCancelled(
+            client
+                .call::<_, ConnectStatusResult>("connect.pair_cancel", &Empty {})
+                .await
+                .map(|r| Box::new(r.status))
+                .map_err(words),
+        ),
+        SettingsCall::LoadTools => SettingsResult::Tools(
+            client
+                .call::<_, HarnessesResult>("harness.list", &Empty {})
+                .await
+                .map(|r| r.harnesses)
+                .map_err(words),
+        ),
+        SettingsCall::CheckTool { harness } => tool(
+            harness,
+            ToolAction::Check,
+            client
+                .call::<_, HarnessResult>(
+                    "harness.check",
+                    &HarnessConnectParams {
+                        harness,
+                        path: None,
+                    },
+                )
+                .await,
+        ),
+        SettingsCall::ConnectTool { harness, path } => tool(
+            harness,
+            ToolAction::Connect,
+            client
+                .call::<_, HarnessResult>(
+                    "harness.connect",
+                    &HarnessConnectParams { harness, path },
+                )
+                .await,
+        ),
+        SettingsCall::DisconnectTool { harness } => tool(
+            harness,
+            ToolAction::Disconnect,
+            client
+                .call::<_, HarnessResult>("harness.disconnect", &HarnessParams { harness })
+                .await,
+        ),
+        SettingsCall::InstallTool { harness, command } => tool(
+            harness,
+            ToolAction::Install,
+            client
+                .call::<_, HarnessResult>(
+                    "harness.install",
+                    &HarnessInstallParams {
+                        harness,
+                        confirm: Some(command),
+                    },
+                )
+                .await,
+        ),
+    }
+}
+
+fn tool(
+    harness: AdapterKind,
+    action: ToolAction,
+    result: Result<HarnessResult, crate::TuiError>,
+) -> SettingsResult {
+    SettingsResult::Tool {
+        harness,
+        action,
+        result: result
+            .map(|r| Box::new((r.harness, r.notice)))
+            .map_err(words),
+    }
+}
+
+/// `remotes.*` always goes to this computer's own control socket, never to a shown remote.
+pub async fn execute_computers(control: &RpcClient, call: ComputersCall) -> ComputersResult {
+    match call {
+        ComputersCall::List => ComputersResult::Listed(
+            control
+                .call::<_, RemotesListResult>("remotes.list", &Empty {})
+                .await
+                .map_err(words),
+        ),
+        ComputersCall::Add { code, name } => {
+            // The code is in this request and nowhere else; the server reads it apart.
+            let mut params = json!({ "code": code.expose() });
+            if let Some(name) = name {
+                params["name"] = Value::String(name);
+            }
+            ComputersResult::Added(
+                control
+                    .call::<_, RemoteResult>("remotes.add_by_code", &params)
+                    .await
+                    .map(|r| r.remote)
+                    .map_err(words),
+            )
+        }
+        ComputersCall::Rename { remote_id, name } => ComputersResult::Renamed(
+            control
+                .call::<_, RemoteResult>("remotes.rename", &RemotesRenameParams { remote_id, name })
+                .await
+                .map(|r| r.remote)
+                .map_err(words),
+        ),
+        ComputersCall::Remove { remote_id } => ComputersResult::Removed {
+            result: control
+                .call::<_, Empty>(
+                    "remotes.remove",
+                    &RemotesRemoveParams {
+                        remote_id: remote_id.clone(),
+                    },
+                )
+                .await
+                .map(|_| ())
+                .map_err(words),
+            remote_id,
+        },
+    }
+}
+
+// ---- State ------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Overview,
+    Device,
+    Access,
+    Pair,
+    Computers,
+    Tools,
+}
+
+impl Section {
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::Overview => "Settings",
+            Section::Device => "Paired devices",
+            Section::Access => "Remote access",
+            Section::Pair => "Pair a device",
+            Section::Computers => "Other computers",
+            Section::Tools => "Agent tools",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Load<T> {
+    pub data: Option<T>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub asked: bool,
+}
+
+impl<T> Default for Load<T> {
+    fn default() -> Self {
+        Self {
+            data: None,
+            loading: false,
+            error: None,
+            asked: false,
+        }
+    }
+}
+
+impl<T> Load<T> {
+    fn begin(&mut self) {
+        self.loading = true;
+        self.asked = true;
+        self.error = None;
+    }
+
+    fn done(&mut self, result: Result<T, String>, what: &str) {
+        self.loading = false;
+        match result {
+            Ok(data) => {
+                self.data = Some(data);
+                self.error = None;
+            }
+            Err(message) => {
+                self.error = Some(if message.trim().is_empty() {
+                    format!("Could not load {what}.")
+                } else {
+                    message
+                });
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectData {
+    pub status: ConnectStatus,
+    pub default_service_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmKind {
+    Revoke {
+        device_id: DeviceId,
+        own: bool,
+    },
+    Refuse {
+        connect_device_id: String,
+    },
+    RemoveConnect {
+        connect_device_id: String,
+        own: bool,
+    },
+    RemoveComputer {
+        remote_id: RemoteId,
+    },
+    Install {
+        harness: AdapterKind,
+        command: String,
+    },
+    Disconnect {
+        harness: AdapterKind,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum Overlay {
+    Confirm(Confirm<ConfirmKind>),
+    Form(Box<Form<AddKind>>),
+}
+
+/// What the screen needs from the rest of the app to decide keys.
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsView<'a> {
+    /// The level of the computer on show.
+    pub api_level: u32,
+    /// The level of this computer's own server, for `remotes.*`.
+    pub local_api_level: u32,
+    /// A remembered computer is on show.
+    pub remote: bool,
+    pub own_device_id: Option<&'a DeviceId>,
+    /// This device's ID at the Connect service, when it came through Connect.
+    pub own_connect_device_id: Option<&'a str>,
+    pub remotes: &'a [RemoteComputer],
+    pub active_remote: Option<&'a RemoteId>,
+    pub now_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SettingsEffect {
+    Handled,
+    Notice(String),
+    Calls(Vec<SettingsCall>),
+    Computers(Vec<ComputersCall>),
+    /// Show another computer (`None`: this one).
+    Switch(Option<RemoteId>),
+    Reload,
+}
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub section: Section,
+    pub index: usize,
+    pub devices: Load<Vec<Device>>,
+    pub connect: Load<ConnectData>,
+    pub tools: Load<Vec<HarnessInfo>>,
+    /// Tools already looked at once on open. A failed check is never asked again.
+    pub checked: HashSet<AdapterKind>,
+    pub overlay: Option<Overlay>,
+    pub shown: Option<Shown>,
+    /// A single-key action was sent; the same key does nothing until another one.
+    pub latch: Option<KeyCode>,
+    /// A call is in flight for this tool.
+    pub busy_tool: Option<AdapterKind>,
+    pub pair_busy: bool,
+    pub last_poll_ms: i64,
+    /// An outstanding rename or add whose answer should be reported once.
+    pub remotes_error: Option<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            section: Section::Overview,
+            index: 0,
+            devices: Load::default(),
+            connect: Load::default(),
+            tools: Load::default(),
+            checked: HashSet::new(),
+            overlay: None,
+            shown: None,
+            latch: None,
+            busy_tool: None,
+            pair_busy: false,
+            last_poll_ms: 0,
+            remotes_error: None,
+        }
+    }
+}
+
+/// The rows of the overview, as (section, key) in order.
+pub fn overview_rows(view: &SettingsView<'_>) -> Vec<(Section, char)> {
+    let mut rows = vec![(Section::Device, 'd'), (Section::Access, 'a')];
+    rows.push((Section::Pair, 'p'));
+    if view.local_api_level >= crate::computers::REMOTES_API_LEVEL {
+        rows.push((Section::Computers, 'o'));
+    }
+    if view.api_level >= HARNESS_API_LEVEL {
+        rows.push((Section::Tools, 't'));
+    }
+    rows
+}
+
+impl Settings {
+    pub fn is_capturing(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    /// Everything typed or shown that must not outlive the screen: the code on show, what was
+    /// typed in a form. Called when the owner leaves, and on a switch of computer.
+    pub fn forget_secrets(&mut self) {
+        self.shown = None;
+        if let Some(Overlay::Form(form)) = self.overlay.as_mut() {
+            form.wipe();
+        }
+        self.overlay = None;
+    }
+
+    /// The pairing code is shown only while the computer says that very code is waiting
+    /// (`PairDeviceCard`'s `showing`): a status that says nothing of it, or another, hides it.
+    pub fn code_on_show(&self) -> Option<&Shown> {
+        let shown = self.shown.as_ref()?;
+        let status = &self.connect.data.as_ref()?.status;
+        let pairing = status.pairing.as_ref()?;
+        (pairing.phase == PairingPhase::Waiting && pairing.expires_at == shown.expires_at)
+            .then_some(shown)
+    }
+
+    fn set_connect(&mut self, status: ConnectStatus, default_service_url: Option<String>) {
+        let default = default_service_url.or_else(|| {
+            self.connect
+                .data
+                .as_ref()
+                .and_then(|d| d.default_service_url.clone())
+        });
+        self.connect.data = Some(ConnectData {
+            status,
+            default_service_url: default,
+        });
+        self.connect.error = None;
+        self.connect.loading = false;
+        // The code is dropped the moment the status stops saying it waits.
+        let keep = self.code_on_show().is_some();
+        if !keep {
+            self.shown = None;
+        }
+    }
+
+    /// A `connect.changed` event: the status moved on.
+    pub fn note_connect_status(&mut self, status: &ConnectStatus) {
+        let default = self
+            .connect
+            .data
+            .as_ref()
+            .and_then(|d| d.default_service_url.clone());
+        self.set_connect(status.clone(), default);
+    }
+
+    /// What a section asks for when it opens, once.
+    pub fn open_calls(&mut self, section: Section, view: &SettingsView<'_>) -> Vec<SettingsCall> {
+        self.open_calls_for(section, view.api_level >= HARNESS_API_LEVEL)
+    }
+
+    /// Asks again for the devices and the Connect status of the section on show, never the tools.
+    fn reload_basic(&mut self) -> Vec<SettingsCall> {
+        self.devices.asked = false;
+        self.connect.asked = false;
+        self.open_calls_for(self.section, false)
+    }
+
+    fn open_calls_for(&mut self, section: Section, tools_ok: bool) -> Vec<SettingsCall> {
+        let mut calls = Vec::new();
+        let wants_devices = matches!(section, Section::Overview | Section::Device);
+        let wants_connect = matches!(section, Section::Overview | Section::Access | Section::Pair);
+        let wants_tools = matches!(section, Section::Overview | Section::Tools) && tools_ok;
+        if wants_devices && !self.devices.asked {
+            self.devices.begin();
+            calls.push(SettingsCall::LoadDevices);
+        }
+        if wants_connect && !self.connect.asked {
+            self.connect.begin();
+            calls.push(SettingsCall::LoadConnect);
+        }
+        if wants_tools && !self.tools.asked {
+            self.tools.begin();
+            calls.push(SettingsCall::LoadTools);
+        }
+        calls
+    }
+
+    /// Reads the loaded sections again (`r`).
+    pub fn reload_calls(&mut self, view: &SettingsView<'_>) -> Vec<SettingsCall> {
+        self.devices.asked = false;
+        self.connect.asked = false;
+        self.tools.asked = false;
+        self.open_calls(self.section, view)
+    }
+
+    pub fn go(&mut self, section: Section, view: &SettingsView<'_>) -> Vec<SettingsCall> {
+        if self.section == Section::Pair && section != Section::Pair {
+            self.shown = None;
+        }
+        self.section = section;
+        self.index = 0;
+        self.latch = None;
+        self.open_calls(section, view)
+    }
+
+    /// While an install runs, the tools are read again once a second (`useHarnesses`), only
+    /// while a screen that shows them is open.
+    pub fn poll(&mut self, now_ms: i64) -> Option<SettingsCall> {
+        let shows_tools = matches!(self.section, Section::Overview | Section::Tools);
+        let running = self.tools.data.as_ref().is_some_and(|tools| {
+            tools.iter().any(|t| {
+                t.install
+                    .run
+                    .as_ref()
+                    .is_some_and(|r| r.state == zerohead_core::harness::InstallState::Running)
+            })
+        });
+        if !shows_tools || !running || self.tools.loading || now_ms - self.last_poll_ms < 1_000 {
+            return None;
+        }
+        self.last_poll_ms = now_ms;
+        self.tools.loading = true;
+        Some(SettingsCall::LoadTools)
+    }
+
+    /// The tools that are on this computer and have not been looked at yet, once each.
+    fn unchecked_present(&mut self) -> Vec<SettingsCall> {
+        let Some(tools) = self.tools.data.as_ref() else {
+            return Vec::new();
+        };
+        let mut calls = Vec::new();
+        for tool in tools {
+            let present = tool.state != HarnessState::NotInstalled;
+            let known = tool.check.is_some();
+            if present && !known && self.checked.insert(tool.harness) {
+                calls.push(SettingsCall::CheckTool {
+                    harness: tool.harness,
+                });
+            }
+        }
+        calls
+    }
+
+    pub fn selected_tool(&self) -> Option<&HarnessInfo> {
+        self.tools.data.as_ref()?.get(self.index)
+    }
+
+    // ---- Answers -----------------------------------------------------------------
+
+    /// Applies an answer. Returns what to do next: a notice, more calls, or nothing.
+    pub fn apply(&mut self, result: SettingsResult) -> SettingsApplied {
+        let mut applied = SettingsApplied::default();
+        match result {
+            SettingsResult::Devices(result) => {
+                self.devices.done(result, "paired devices");
+                self.index_in_range();
+            }
+            SettingsResult::Connect(result) => match result {
+                Ok(answer) => {
+                    self.set_connect(answer.status, answer.default_service_url);
+                    self.index_in_range();
+                }
+                Err(message) => self.connect.done(Err(message), "the Remote access status"),
+            },
+            SettingsResult::Revoked { device_id, result } => match result {
+                Ok(()) => {
+                    self.close_overlay();
+                    applied.notice = Some("Device revoked.".into());
+                    applied.revoked = Some(device_id);
+                    applied.calls = self.reload_basic();
+                }
+                Err(message) => self.fail_overlay(&message),
+            },
+            SettingsResult::Access(result) => match result {
+                Ok(status) => {
+                    self.close_overlay();
+                    self.set_connect(*status, None);
+                    self.index_in_range();
+                }
+                Err(message) => {
+                    if self.overlay.is_some() {
+                        self.fail_overlay(&message);
+                    } else {
+                        applied.notice = Some(message);
+                    }
+                }
+            },
+            SettingsResult::Account(result) => match result {
+                Ok(status) => {
+                    self.close_overlay();
+                    self.set_connect(*status, None);
+                    applied.notice = Some("Signed in. This computer is linked.".into());
+                }
+                Err(message) => self.fail_overlay_with_secrets(&message),
+            },
+            SettingsResult::PairStarted(result) => {
+                self.pair_busy = false;
+                match result {
+                    Ok(shown) => {
+                        self.shown = Some(*shown);
+                        // The status that follows says the code waits; ask for it once.
+                        self.connect.asked = false;
+                        applied.calls = self.reload_basic();
+                    }
+                    Err(message) => {
+                        self.shown = None;
+                        applied.notice = Some(if message.trim().is_empty() {
+                            "Could not get a code.".into()
+                        } else {
+                            message
+                        });
+                    }
+                }
+            }
+            SettingsResult::PairCancelled(result) => {
+                self.pair_busy = false;
+                match result {
+                    Ok(status) => {
+                        self.set_connect(*status, None);
+                        self.shown = None;
+                    }
+                    Err(message) => {
+                        applied.notice = Some(if message.trim().is_empty() {
+                            "Could not take the code back.".into()
+                        } else {
+                            message
+                        });
+                    }
+                }
+            }
+            SettingsResult::Tools(result) => {
+                self.tools.done(result, "the agent tools");
+                self.index_in_range();
+                applied.calls = self.unchecked_present();
+            }
+            SettingsResult::Tool {
+                harness,
+                action,
+                result,
+            } => {
+                if self.busy_tool == Some(harness) {
+                    self.busy_tool = None;
+                }
+                match result {
+                    Ok(answer) => {
+                        let (info, notice) = *answer;
+                        if let Some(list) = self.tools.data.as_mut()
+                            && let Some(row) = list.iter_mut().find(|t| t.harness == harness)
+                        {
+                            *row = info;
+                        }
+                        if matches!(action, ToolAction::Install | ToolAction::Disconnect) {
+                            self.close_overlay();
+                        }
+                        applied.notice = notice;
+                        applied.agents_changed = !matches!(action, ToolAction::Check);
+                    }
+                    Err(message) => {
+                        if self.overlay.is_some() {
+                            self.fail_overlay(&message);
+                        } else {
+                            applied.notice = Some(if message.trim().is_empty() {
+                                "That did not work.".into()
+                            } else {
+                                message
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        applied
+    }
+
+    pub fn apply_computers(&mut self, result: &ComputersResult) -> Option<String> {
+        match result {
+            ComputersResult::Listed(Err(message)) => {
+                self.remotes_error = Some(message.clone());
+                None
+            }
+            ComputersResult::Listed(Ok(_)) => {
+                self.remotes_error = None;
+                None
+            }
+            ComputersResult::Added(Ok(remote)) => {
+                self.close_overlay();
+                Some(format!("Added {}.", crate::memory_ui::clean(&remote.name)))
+            }
+            ComputersResult::Renamed(Ok(remote)) => {
+                self.close_overlay();
+                Some(format!(
+                    "Renamed to {}.",
+                    crate::memory_ui::clean(&remote.name)
+                ))
+            }
+            ComputersResult::Removed { result: Ok(()), .. } => {
+                self.close_overlay();
+                Some("Computer removed.".into())
+            }
+            ComputersResult::Added(Err(message)) => {
+                self.fail_overlay_with_secrets(message);
+                None
+            }
+            ComputersResult::Renamed(Err(message))
+            | ComputersResult::Removed {
+                result: Err(message),
+                ..
+            } => {
+                self.fail_overlay(message);
+                None
+            }
+        }
+    }
+
+    fn close_overlay(&mut self) {
+        if let Some(Overlay::Form(form)) = self.overlay.as_mut() {
+            form.wipe();
+        }
+        self.overlay = None;
+    }
+
+    fn fail_overlay(&mut self, message: &str) {
+        match self.overlay.as_mut() {
+            Some(Overlay::Confirm(confirm)) => confirm.fail(message),
+            Some(Overlay::Form(form)) => form.fail(message, false),
+            None => {}
+        }
+    }
+
+    fn fail_overlay_with_secrets(&mut self, message: &str) {
+        if let Some(Overlay::Form(form)) = self.overlay.as_mut() {
+            form.wipe();
+            form.fail(message, true);
+        } else {
+            self.fail_overlay(message);
+        }
+    }
+
+    fn index_in_range(&mut self) {
+        let len = match self.section {
+            Section::Device => self.devices.data.as_ref().map_or(0, Vec::len),
+            Section::Access => self
+                .connect
+                .data
+                .as_ref()
+                .map_or(0, |d| d.status.devices.len()),
+            Section::Tools => self.tools.data.as_ref().map_or(0, Vec::len),
+            _ => return,
+        };
+        crate::keys::clamp_index(&mut self.index, len);
+    }
+
+    // ---- Keys --------------------------------------------------------------------
+
+    pub fn on_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
+        if self.overlay.is_some() {
+            return Some(self.overlay_key(key, view));
+        }
+        if let Some(latched) = self.latch {
+            // Enter and Space are one press of the same kind: a held one is swallowed whichever
+            // of the two comes next.
+            let pressing = |code: KeyCode| matches!(code, KeyCode::Enter | KeyCode::Char(' '));
+            if latched == key.code || (pressing(latched) && pressing(key.code)) {
+                return Some(SettingsEffect::Handled);
+            }
+            self.latch = None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return None;
+        }
+        // `r` reads what the open section shows again (and is how a failed load is retried).
+        if key.code == KeyCode::Char('r') {
+            self.latch = Some(key.code);
+            if self.section == Section::Computers {
+                return Some(SettingsEffect::Computers(vec![ComputersCall::List]));
+            }
+            let calls = self.reload_calls(view);
+            return Some(if calls.is_empty() {
+                SettingsEffect::Handled
+            } else {
+                SettingsEffect::Calls(calls)
+            });
+        }
+        // Moving inside a screen never leaves it by a global key.
+        match (self.section, key.code) {
+            (Section::Overview, _) => self.overview_key(key, view),
+            (_, KeyCode::Esc | KeyCode::Backspace) => {
+                let calls = self.go(Section::Overview, view);
+                Some(if calls.is_empty() {
+                    SettingsEffect::Handled
+                } else {
+                    SettingsEffect::Calls(calls)
+                })
+            }
+            (Section::Device, _) => self.device_key(key, view),
+            (Section::Access, _) => self.access_key(key, view),
+            (Section::Pair, _) => self.pair_key(key, view),
+            (Section::Computers, _) => self.computers_key(key, view),
+            (Section::Tools, _) => self.tools_key(key, view),
+        }
+    }
+
+    fn walk(&mut self, key: KeyCode, len: usize) -> bool {
+        match key {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.index = (self.index + 1).min(len.saturating_sub(1));
+                true
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.index = self.index.saturating_sub(1);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn overview_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
+        let rows = overview_rows(view);
+        if self.walk(key.code, rows.len()) {
+            return Some(SettingsEffect::Handled);
+        }
+        let target = match key.code {
+            KeyCode::Enter => rows.get(self.index).map(|(section, _)| *section),
+            KeyCode::Char(ch) => rows.iter().find(|(_, k)| *k == ch).map(|(s, _)| *s),
+            _ => None,
+        }?;
+        if target == Section::Pair && view.remote {
+            return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
+        }
+        self.latch = matches!(key.code, KeyCode::Enter).then_some(KeyCode::Enter);
+        let calls = self.go(target, view);
+        Some(if calls.is_empty() {
+            SettingsEffect::Handled
+        } else {
+            SettingsEffect::Calls(calls)
+        })
+    }
+
+    fn device_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
+        let devices = self.devices.data.clone().unwrap_or_default();
+        if self.walk(key.code, devices.len()) {
+            return Some(SettingsEffect::Handled);
+        }
+        if key.code != KeyCode::Char('x') {
+            return None;
+        }
+        let device = devices.get(self.index)?;
+        let own = !view.remote && view.own_device_id == Some(&device.id);
+        let mut body = format!(
+            "This removes {} from this computer's paired devices. It has to be paired again to come back.",
+            crate::memory_ui::clean(&device.name)
+        );
+        if device.connect_device_id.is_some() {
+            body.push_str(" Revoking also refuses this device on the computer, so it cannot come straight back with a new pass. Only Allow, in Remote access, lets it in again.");
+        }
+        if own {
+            body.push_str(" This is the device you are using: revoking it ends this session, and the terminal pairs again on its own with a new device.");
+        }
+        self.overlay = Some(Overlay::Confirm(Confirm::new(
+            ConfirmKind::Revoke {
+                device_id: device.id.clone(),
+                own,
+            },
+            "Revoke device?",
+            body,
+            "Confirm revoke",
+            "Revoking…",
+        )));
+        Some(SettingsEffect::Handled)
+    }
+
+    fn access_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
+        let devices = self
+            .connect
+            .data
+            .as_ref()
+            .map(|d| d.status.devices.clone())
+            .unwrap_or_default();
+        if self.walk(key.code, devices.len()) {
+            return Some(SettingsEffect::Handled);
+        }
+        let device = devices.get(self.index)?;
+        let own = view.own_connect_device_id == Some(device.connect_device_id.as_str());
+        match key.code {
+            KeyCode::Char('f') if device.refused => {
+                self.latch = Some(key.code);
+                Some(SettingsEffect::Calls(vec![SettingsCall::SetAllowed {
+                    connect_device_id: device.connect_device_id.clone(),
+                    allowed: true,
+                }]))
+            }
+            KeyCode::Char('f') if own => {
+                self.overlay = Some(Overlay::Confirm(Confirm::new(
+                    ConfirmKind::Refuse {
+                        connect_device_id: device.connect_device_id.clone(),
+                    },
+                    "Refuse your own device?",
+                    "This is the device you are using. Refusing it ends your session on this computer, and only Allow, from another device or with zerohead connect allow on the computer, lets it back in.",
+                    "Refuse and end my session",
+                    "Refusing…",
+                )));
+                Some(SettingsEffect::Handled)
+            }
+            KeyCode::Char('f') => {
+                self.latch = Some(key.code);
+                Some(SettingsEffect::Calls(vec![SettingsCall::SetAllowed {
+                    connect_device_id: device.connect_device_id.clone(),
+                    allowed: false,
+                }]))
+            }
+            KeyCode::Char('x') => {
+                if view.api_level < PAIR_API_LEVEL {
+                    return Some(SettingsEffect::Notice(
+                        "This computer runs a version of zerohead that cannot remove a device. Update it.".into(),
+                    ));
+                }
+                let mut body = String::new();
+                if own {
+                    body.push_str(
+                        "This is the device you are using: removing it ends your session. ",
+                    );
+                }
+                body.push_str("Removing keeps this device out and, if it was paired with a code, deletes it at the service. To use it again it has to be paired again.");
+                self.overlay = Some(Overlay::Confirm(Confirm::new(
+                    ConfirmKind::RemoveConnect {
+                        connect_device_id: device.connect_device_id.clone(),
+                        own,
+                    },
+                    "Remove this device?",
+                    body,
+                    "Remove for good",
+                    "Removing…",
+                )));
+                Some(SettingsEffect::Handled)
+            }
+            _ => None,
+        }
+    }
+
+    fn pair_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
+        if view.remote {
+            return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
+        }
+        let linked = self.connect.data.as_ref().is_some_and(|d| d.status.linked);
+        match key.code {
+            KeyCode::Char('l') if self.connect.data.is_some() && !linked => {
+                if view.api_level < PAIR_API_LEVEL {
+                    return Some(SettingsEffect::Handled);
+                }
+                self.overlay = Some(Overlay::Form(Box::new(account_form())));
+                Some(SettingsEffect::Handled)
+            }
+            KeyCode::Char('g') if linked && view.api_level >= PAIR_API_LEVEL => {
+                if self.pair_busy {
+                    return Some(SettingsEffect::Handled);
+                }
+                self.pair_busy = true;
+                self.latch = Some(key.code);
+                self.shown = None;
+                Some(SettingsEffect::Calls(vec![SettingsCall::PairStart]))
+            }
+            KeyCode::Char('x') | KeyCode::Char('d')
+                if linked
+                    && self
+                        .connect
+                        .data
+                        .as_ref()
+                        .is_some_and(|d| d.status.pairing.is_some()) =>
+            {
+                if self.pair_busy {
+                    return Some(SettingsEffect::Handled);
+                }
+                self.pair_busy = true;
+                self.latch = Some(key.code);
+                // The code goes from the screen as the call goes out.
+                self.shown = None;
+                Some(SettingsEffect::Calls(vec![SettingsCall::PairCancel]))
+            }
+            _ => None,
+        }
+    }
+
+    fn computers_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
+        // Row 0 is this computer, then the remembered ones.
+        let len = view.remotes.len() + 1;
+        if self.walk(key.code, len) {
+            return Some(SettingsEffect::Handled);
+        }
+        let remote = self.index.checked_sub(1).and_then(|i| view.remotes.get(i));
+        match key.code {
+            KeyCode::Char('n') => {
+                self.overlay = Some(Overlay::Form(Box::new(add_form())));
+                Some(SettingsEffect::Handled)
+            }
+            KeyCode::Enter => {
+                self.latch = Some(KeyCode::Enter);
+                let target = remote.map(|r| r.id.clone());
+                if target.as_ref() == view.active_remote {
+                    return Some(SettingsEffect::Notice(
+                        "That computer is already on show.".into(),
+                    ));
+                }
+                Some(SettingsEffect::Switch(target))
+            }
+            KeyCode::Char('e') => {
+                let remote = remote?;
+                self.overlay = Some(Overlay::Form(Box::new(rename_form(
+                    self.index - 1,
+                    &remote.name,
+                ))));
+                Some(SettingsEffect::Handled)
+            }
+            KeyCode::Char('x') => {
+                let remote = remote?;
+                self.overlay = Some(Overlay::Confirm(Confirm::new(
+                    ConfirmKind::RemoveComputer {
+                        remote_id: remote.id.clone(),
+                    },
+                    "Remove this computer?",
+                    format!(
+                        "This removes {} from this computer and disconnects it. To reach it again, add it with a new pairing code.",
+                        crate::memory_ui::clean(&remote.name)
+                    ),
+                    "Confirm remove",
+                    "Removing…",
+                )));
+                Some(SettingsEffect::Handled)
+            }
+            _ => None,
+        }
+    }
+
+    fn tools_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
+        let len = self.tools.data.as_ref().map_or(0, Vec::len);
+        if self.walk(key.code, len) {
+            return Some(SettingsEffect::Handled);
+        }
+        let tool = self.selected_tool()?.clone();
+        let busy = self.busy_tool.is_some();
+        let present = tool.state != HarnessState::NotInstalled;
+        let running = tool
+            .install
+            .run
+            .as_ref()
+            .is_some_and(|r| r.state == zerohead_core::harness::InstallState::Running);
+        let _ = view;
+        match key.code {
+            KeyCode::Char('c') if present => {
+                if busy {
+                    return Some(SettingsEffect::Handled);
+                }
+                self.busy_tool = Some(tool.harness);
+                self.latch = Some(key.code);
+                Some(SettingsEffect::Calls(vec![SettingsCall::CheckTool {
+                    harness: tool.harness,
+                }]))
+            }
+            KeyCode::Char('o') if present && tool.state != HarnessState::Connected => {
+                if busy {
+                    return Some(SettingsEffect::Handled);
+                }
+                self.busy_tool = Some(tool.harness);
+                self.latch = Some(key.code);
+                Some(SettingsEffect::Calls(vec![SettingsCall::ConnectTool {
+                    harness: tool.harness,
+                    path: None,
+                }]))
+            }
+            KeyCode::Char('i') if !present && tool.install.supported && !running => {
+                self.overlay = Some(Overlay::Confirm(Confirm::new(
+                    ConfirmKind::Install {
+                        harness: tool.harness,
+                        command: tool.install.command.clone(),
+                    },
+                    format!("Install {}?", crate::memory_ui::clean(&tool.label)),
+                    format!(
+                        "This runs the vendor's script on this computer, for you only, without sudo. zerohead does not check it.\n\n{}",
+                        crate::memory_ui::clean(&tool.install.command)
+                    ),
+                    "Run the installer",
+                    "Installing…",
+                )));
+                Some(SettingsEffect::Handled)
+            }
+            KeyCode::Char('d') if tool.state == HarnessState::Connected => {
+                self.overlay = Some(Overlay::Confirm(Confirm::new(
+                    ConfirmKind::Disconnect {
+                        harness: tool.harness,
+                    },
+                    format!("Disconnect {}?", crate::memory_ui::clean(&tool.label)),
+                    format!(
+                        "Agents that use {} will start no new run until you connect it again. A run that is going finishes.",
+                        crate::memory_ui::clean(&tool.label)
+                    ),
+                    "Disconnect",
+                    "Disconnecting…",
+                )));
+                Some(SettingsEffect::Handled)
+            }
+            KeyCode::Char('p') if !present => {
+                self.overlay = Some(Overlay::Form(Box::new(path_form(
+                    tool.harness,
+                    &tool.program,
+                ))));
+                Some(SettingsEffect::Handled)
+            }
+            _ => None,
+        }
+    }
+
+    fn overlay_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> SettingsEffect {
+        let Some(overlay) = self.overlay.take() else {
+            return SettingsEffect::Handled;
+        };
+        match overlay {
+            Overlay::Confirm(mut confirm) => match confirm.key(key) {
+                ConfirmKey::Stay => {
+                    self.overlay = Some(Overlay::Confirm(confirm));
+                    SettingsEffect::Handled
+                }
+                ConfirmKey::Close => {
+                    self.latch = None;
+                    SettingsEffect::Handled
+                }
+                ConfirmKey::Send => {
+                    // The press that sent is the held key: when the answer closes this, it must
+                    // not reach the screen under it (on Other computers Enter switches).
+                    self.latch = Some(key.code);
+                    let effect = match &confirm.kind {
+                        ConfirmKind::Revoke { device_id, .. } => {
+                            SettingsEffect::Calls(vec![SettingsCall::Revoke {
+                                device_id: device_id.clone(),
+                            }])
+                        }
+                        ConfirmKind::Refuse { connect_device_id } => {
+                            SettingsEffect::Calls(vec![SettingsCall::SetAllowed {
+                                connect_device_id: connect_device_id.clone(),
+                                allowed: false,
+                            }])
+                        }
+                        ConfirmKind::RemoveConnect {
+                            connect_device_id, ..
+                        } => SettingsEffect::Calls(vec![SettingsCall::RemoveConnectDevice {
+                            connect_device_id: connect_device_id.clone(),
+                        }]),
+                        ConfirmKind::RemoveComputer { remote_id } => {
+                            SettingsEffect::Computers(vec![ComputersCall::Remove {
+                                remote_id: remote_id.clone(),
+                            }])
+                        }
+                        ConfirmKind::Install { harness, command } => {
+                            self.busy_tool = Some(*harness);
+                            SettingsEffect::Calls(vec![SettingsCall::InstallTool {
+                                harness: *harness,
+                                command: command.clone(),
+                            }])
+                        }
+                        ConfirmKind::Disconnect { harness } => {
+                            self.busy_tool = Some(*harness);
+                            SettingsEffect::Calls(vec![SettingsCall::DisconnectTool {
+                                harness: *harness,
+                            }])
+                        }
+                    };
+                    self.overlay = Some(Overlay::Confirm(confirm));
+                    effect
+                }
+            },
+            Overlay::Form(form) => self.form_key(*form, key, view),
+        }
+    }
+
+    fn form_key(
+        &mut self,
+        mut form: Form<AddKind>,
+        key: KeyEvent,
+        view: &SettingsView<'_>,
+    ) -> SettingsEffect {
+        match form.key(key) {
+            FormKey::Stay => {
+                self.overlay = Some(Overlay::Form(Box::new(form)));
+                SettingsEffect::Handled
+            }
+            FormKey::Close => {
+                form.wipe();
+                self.latch = None;
+                SettingsEffect::Handled
+            }
+            FormKey::Send => {
+                let effect = match form.kind {
+                    AddKind::AddComputer => {
+                        let code_empty = form
+                            .secret_mut(0)
+                            .is_none_or(|s| s.reveal().trim().is_empty());
+                        if code_empty {
+                            form.reject("Type the pairing code the other computer shows.");
+                            SettingsEffect::Handled
+                        } else {
+                            let name = form.fields[1].text_value().trim().to_owned();
+                            let raw = form.secret_mut(0).map(Masked::take);
+                            match raw {
+                                Some(code) => SettingsEffect::Computers(vec![ComputersCall::Add {
+                                    code,
+                                    name: (!name.is_empty()).then_some(name),
+                                }]),
+                                None => SettingsEffect::Handled,
+                            }
+                        }
+                    }
+                    AddKind::Rename(i) => {
+                        let name = form.fields[0].text_value().trim().to_owned();
+                        match (name.is_empty(), view.remotes.get(i)) {
+                            (true, _) => {
+                                form.reject("A computer needs a name.");
+                                SettingsEffect::Handled
+                            }
+                            (false, None) => {
+                                form.reject("That computer is gone.");
+                                SettingsEffect::Handled
+                            }
+                            (false, Some(remote)) => {
+                                SettingsEffect::Computers(vec![ComputersCall::Rename {
+                                    remote_id: remote.id.clone(),
+                                    name,
+                                }])
+                            }
+                        }
+                    }
+                    AddKind::Account => {
+                        let sign_up =
+                            matches!(&form.fields[0].kind, FieldKind::Pick { index: 1, .. });
+                        let email = form.fields[1].text_value().trim().to_owned();
+                        let name = form.fields[2].text_value().trim().to_owned();
+                        let empty_password = form.secret_mut(3).is_none_or(|s| s.is_empty());
+                        if email.is_empty() || empty_password {
+                            form.reject("Type the email and the password.");
+                            SettingsEffect::Handled
+                        } else if sign_up && name.is_empty() {
+                            form.reject("A new account needs your name.");
+                            SettingsEffect::Handled
+                        } else {
+                            match form.secret_mut(3).map(Masked::take) {
+                                Some(password) => {
+                                    SettingsEffect::Calls(vec![SettingsCall::Account {
+                                        mode: if sign_up {
+                                            ConnectAccountMode::SignUp
+                                        } else {
+                                            ConnectAccountMode::SignIn
+                                        },
+                                        email,
+                                        name: sign_up.then_some(name),
+                                        password,
+                                    }])
+                                }
+                                None => SettingsEffect::Handled,
+                            }
+                        }
+                    }
+                    AddKind::ToolPath(harness) => {
+                        let path = form.fields[0].text_value().trim().to_owned();
+                        if path.is_empty() {
+                            form.reject("Type the full path to the program.");
+                            SettingsEffect::Handled
+                        } else if self.busy_tool.is_some() {
+                            SettingsEffect::Handled
+                        } else {
+                            self.busy_tool = Some(harness);
+                            SettingsEffect::Calls(vec![SettingsCall::ConnectTool {
+                                harness,
+                                path: Some(path),
+                            }])
+                        }
+                    }
+                };
+                // As with a confirmation: the press that sent is latched, so a held Enter does
+                // nothing once the form has closed. A form that only rejected sent nothing.
+                if !matches!(effect, SettingsEffect::Handled) {
+                    self.latch = Some(key.code);
+                }
+                self.overlay = Some(Overlay::Form(Box::new(form)));
+                effect
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct SettingsApplied {
+    pub notice: Option<String>,
+    pub calls: Vec<SettingsCall>,
+    pub revoked: Option<DeviceId>,
+    /// The harness list changed; the agents' own "not connected" lines should be read again.
+    pub agents_changed: bool,
+}
+
+pub fn account_form() -> Form<AddKind> {
+    Form::new(
+        AddKind::Account,
+        "Sign in to Connect",
+        "This links this computer to your Connect account, so another device can reach it. The password goes to the service once and is not kept.",
+        vec![
+            FormField {
+                label: "Account",
+                hint: Some("Left or Right to change"),
+                kind: FieldKind::Pick {
+                    options: vec!["Sign in", "Create account"],
+                    index: 0,
+                },
+            },
+            FormField::text("Email", None, "", 254),
+            FormField::text("Name", Some("only for a new account"), "", 80),
+            FormField::secret("Password", None, false),
+        ],
+        "Sign in and link",
+        "Signing in…",
+    )
+}
+
+pub fn add_form() -> Form<AddKind> {
+    Form::new(
+        AddKind::AddComputer,
+        "Add a computer",
+        "On the other computer open Settings, Pair a device, and press g for a code. Type it here. It is used once and not kept.",
+        vec![
+            FormField::secret("Pairing code", Some("like ABCDE-FGHJK"), true),
+            FormField::text("Name", Some("optional"), "", 80),
+        ],
+        "Add computer",
+        "Adding…",
+    )
+}
+
+pub fn rename_form(index: usize, current: &str) -> Form<AddKind> {
+    Form::new(
+        AddKind::Rename(index),
+        "Rename computer",
+        "The name is kept on this computer only.",
+        vec![FormField::text("Name", None, current, 80)],
+        "Save name",
+        "Saving…",
+    )
+}
+
+pub fn path_form(harness: AdapterKind, program: &str) -> Form<AddKind> {
+    let _ = program;
+    Form::new(
+        AddKind::ToolPath(harness),
+        "Connect from a path",
+        "Type the full path to the program when it is not on PATH. zerohead checks it, then connects it.",
+        vec![FormField::text("Path", None, "", 1024)],
+        "Connect",
+        "Connecting…",
+    )
+}
+
+/// Loaded Settings data for tests of the screens and of the key sweep: devices, a linked status
+/// with a code waiting, tools in every state, and one remembered computer.
+#[cfg(test)]
+pub(crate) mod sample {
+    use zerohead_core::connect::{
+        ConnectAccount, ConnectDevice, ConnectStatus, PairingPhase, PairingState, RelayState,
+    };
+    use zerohead_core::harness::{
+        HarnessCheck, HarnessInfo, HarnessInstall, HarnessInstallRun, HarnessState, InstallState,
+        SignIn,
+    };
+    use zerohead_core::{AdapterKind, Device, DeviceId, RemoteComputer, RemoteId};
+
+    use crate::state::AppState;
+
+    pub fn load_into(app: &mut AppState, now_ms: i64) {
+        app.api_level = 7;
+        app.computers.local_api_level = 7;
+        app.device_id = Some(DeviceId::from("dev1"));
+        app.computers.remotes = vec![RemoteComputer {
+            id: RemoteId::from("rem1"),
+            name: "Home".into(),
+            computer_id: "comp1".into(),
+            device_id: "cdev1".into(),
+            added_at: 1,
+            last_connected_at: Some(now_ms - 3_600_000),
+        }];
+        app.computers.loaded = true;
+        app.settings.devices.data = Some(vec![
+            Device {
+                id: DeviceId::from("dev1"),
+                name: "terminal".into(),
+                created_at: 1,
+                last_seen_at: Some(now_ms - 60_000),
+                connect_device_id: None,
+            },
+            Device {
+                id: DeviceId::from("dev2"),
+                name: "Phone".into(),
+                created_at: 1,
+                last_seen_at: Some(now_ms - 7_200_000),
+                connect_device_id: Some("cd2".into()),
+            },
+        ]);
+        app.settings.connect.data = Some(super::ConnectData {
+            status: ConnectStatus {
+                linked: true,
+                service_url: Some("https://connect.example".into()),
+                computer_id: Some("comp0".into()),
+                account: Some(ConnectAccount {
+                    user_id: "u1".into(),
+                    email: "owner@example.com".into(),
+                    name: "Owner".into(),
+                }),
+                relay: RelayState::Online,
+                detail: None,
+                retry_at: None,
+                devices: vec![
+                    ConnectDevice {
+                        connect_device_id: "cd2".into(),
+                        device_id: Some(DeviceId::from("dev2")),
+                        name: "Phone".into(),
+                        refused: false,
+                        sessions: 1,
+                        first_seen_at: 1,
+                        last_seen_at: Some(now_ms),
+                    },
+                    ConnectDevice {
+                        connect_device_id: "cd3".into(),
+                        device_id: None,
+                        name: "Old laptop".into(),
+                        refused: true,
+                        sessions: 0,
+                        first_seen_at: 1,
+                        last_seen_at: Some(now_ms - 86_400_000),
+                    },
+                ],
+                pairing: Some(PairingState {
+                    phase: PairingPhase::Waiting,
+                    expires_at: now_ms + 540_000,
+                    device_name: None,
+                    connect_device_id: None,
+                }),
+            },
+            default_service_url: Some("https://connect.example".into()),
+        });
+        let tool = |harness: AdapterKind, label: &str, state: HarnessState| HarnessInfo {
+            harness,
+            label: label.into(),
+            program: label.to_lowercase(),
+            state,
+            path: (state != HarnessState::NotInstalled).then(|| "/opt/bin/tool".into()),
+            version: (state != HarnessState::NotInstalled).then(|| "1.2.3".into()),
+            connected_at: None,
+            settings_file: None,
+            check: (state != HarnessState::NotInstalled).then(|| HarnessCheck {
+                version: Some("1.2.3".into()),
+                sign_in: SignIn::SignedIn,
+                note: Some("ok".into()),
+                problem: None,
+                checked_at: 1,
+            }),
+            missing: false,
+            install: HarnessInstall {
+                supported: true,
+                command: "curl -fsSL https://vendor.example/install | sh".into(),
+                vendor_url: "https://vendor.example".into(),
+                run: None,
+            },
+        };
+        let mut codex = tool(AdapterKind::Codex, "Codex", HarnessState::NotInstalled);
+        codex.install.run = Some(HarnessInstallRun {
+            state: InstallState::Running,
+            output: vec!["downloading".into()],
+            started_at: 1,
+            finished_at: None,
+            error: None,
+        });
+        app.settings.tools.data = Some(vec![
+            tool(
+                AdapterKind::ClaudeCode,
+                "Claude Code",
+                HarnessState::Connected,
+            ),
+            tool(AdapterKind::Cursor, "Cursor", HarnessState::NotConnected),
+            codex,
+        ]);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
+mod tests {
+    use super::*;
+    use zerohead_core::harness::{HarnessInstall, HarnessInstallRun};
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn view<'a>(remotes: &'a [RemoteComputer], local: u32, remote: bool) -> SettingsView<'a> {
+        SettingsView {
+            api_level: 7,
+            local_api_level: local,
+            remote,
+            own_device_id: None,
+            own_connect_device_id: None,
+            remotes,
+            active_remote: None,
+            now_ms: 0,
+        }
+    }
+
+    fn device(id: &str, name: &str) -> Device {
+        Device {
+            id: DeviceId::from(id),
+            name: name.into(),
+            created_at: 1,
+            last_seen_at: None,
+            connect_device_id: None,
+        }
+    }
+
+    fn tool(harness: AdapterKind, state: HarnessState, checked: bool) -> HarnessInfo {
+        HarnessInfo {
+            harness,
+            label: "Tool".into(),
+            program: "tool".into(),
+            state,
+            path: None,
+            version: None,
+            connected_at: None,
+            settings_file: None,
+            check: checked.then_some(zerohead_core::harness::HarnessCheck {
+                version: None,
+                sign_in: zerohead_core::harness::SignIn::Unknown,
+                note: None,
+                problem: None,
+                checked_at: 1,
+            }),
+            missing: false,
+            install: HarnessInstall {
+                supported: true,
+                command: "installer --run".into(),
+                vendor_url: String::new(),
+                run: None,
+            },
+        }
+    }
+
+    /// Types `text` into the focused field of the open form.
+    fn type_text(s: &mut Settings, text: &str, v: &SettingsView<'_>) {
+        for ch in text.chars() {
+            s.on_key(press(KeyCode::Char(ch)), v);
+        }
+    }
+
+    fn calls_of(effect: Option<SettingsEffect>) -> Vec<SettingsCall> {
+        match effect {
+            Some(SettingsEffect::Calls(calls)) => calls,
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn revoke_needs_a_confirmation_and_sends_once() {
+        let v = view(&[], 7, false);
+        let mut s = Settings::default();
+        s.devices.data = Some(vec![device("d1", "Phone")]);
+        s.section = Section::Device;
+        s.on_key(press(KeyCode::Char('x')), &v);
+        assert!(matches!(s.overlay, Some(Overlay::Confirm(_))));
+        // It opens on Go back: Enter closes and sends nothing.
+        assert_eq!(
+            s.on_key(press(KeyCode::Enter), &v),
+            Some(SettingsEffect::Handled)
+        );
+        assert!(s.overlay.is_none());
+        s.on_key(press(KeyCode::Char('x')), &v);
+        s.on_key(press(KeyCode::Tab), &v);
+        let sent = calls_of(s.on_key(press(KeyCode::Enter), &v));
+        assert_eq!(
+            sent,
+            vec![SettingsCall::Revoke {
+                device_id: DeviceId::from("d1")
+            }]
+        );
+        // The same press, held, sends nothing more.
+        for _ in 0..30 {
+            assert_eq!(
+                s.on_key(press(KeyCode::Enter), &v),
+                Some(SettingsEffect::Handled)
+            );
+            assert_eq!(
+                s.on_key(press(KeyCode::Char(' ')), &v),
+                Some(SettingsEffect::Handled)
+            );
+        }
+    }
+
+    #[test]
+    fn enter_never_lands_on_the_send_button_and_a_held_send_sends_once() {
+        let v = view(&[], 7, false);
+        let mut s = Settings::default();
+        s.section = Section::Computers;
+        s.on_key(press(KeyCode::Char('n')), &v);
+        let code = ["ZQXWV", "-", "98765"].join("");
+        type_text(&mut s, &code, &v);
+        // Enter on the last field would be the next press on the send button: it stays put.
+        s.on_key(press(KeyCode::Enter), &v);
+        s.on_key(press(KeyCode::Enter), &v);
+        s.on_key(press(KeyCode::Enter), &v);
+        let Some(Overlay::Form(form)) = s.overlay.as_ref() else {
+            panic!("the form closed");
+        };
+        assert!(!form.on_send(), "Enter moved onto the send button");
+        // Tab gets there, and one Enter sends once.
+        s.on_key(press(KeyCode::Tab), &v);
+        let sent = match s.on_key(press(KeyCode::Enter), &v) {
+            Some(SettingsEffect::Computers(calls)) => calls,
+            other => panic!("expected one add, got {other:?}"),
+        };
+        assert_eq!(sent.len(), 1);
+        match &sent[0] {
+            ComputersCall::Add { code: got, name } => {
+                assert_eq!(got.expose(), code);
+                assert_eq!(name, &None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // The code is not in the form, the state or anything it prints any more.
+        let shown = format!("{s:?} {sent:?}");
+        assert!(!shown.contains(&code), "{shown}");
+        for _ in 0..30 {
+            assert_eq!(
+                s.on_key(press(KeyCode::Enter), &v),
+                Some(SettingsEffect::Handled)
+            );
+        }
+        // A failed add says so, keeps the form and does not bring the code back.
+        s.apply_computers(&ComputersResult::Added(Err(
+            "That code was not accepted.".into()
+        )));
+        let Some(Overlay::Form(form)) = s.overlay.as_ref() else {
+            panic!("the form closed on an error");
+        };
+        assert!(form.error.as_deref().unwrap().contains("Type it again"));
+        assert!(!format!("{s:?}").contains(&code));
+    }
+
+    #[test]
+    fn an_empty_code_is_refused_without_a_call() {
+        let v = view(&[], 7, false);
+        let mut s = Settings::default();
+        s.section = Section::Computers;
+        s.on_key(press(KeyCode::Char('n')), &v);
+        s.on_key(press(KeyCode::Tab), &v);
+        s.on_key(press(KeyCode::Tab), &v);
+        assert_eq!(
+            s.on_key(press(KeyCode::Enter), &v),
+            Some(SettingsEffect::Handled)
+        );
+        let Some(Overlay::Form(form)) = s.overlay.as_ref() else {
+            panic!("closed");
+        };
+        assert!(form.error.is_some());
+        assert!(!form.submitting);
+    }
+
+    #[test]
+    fn a_password_is_sent_once_and_never_printed() {
+        let v = view(&[], 7, false);
+        let mut s = Settings::default();
+        s.connect.data = Some(ConnectData {
+            status: ConnectStatus {
+                linked: false,
+                service_url: None,
+                computer_id: None,
+                account: None,
+                relay: zerohead_core::connect::RelayState::NotLinked,
+                detail: None,
+                retry_at: None,
+                devices: vec![],
+                pairing: None,
+            },
+            default_service_url: None,
+        });
+        s.section = Section::Pair;
+        s.on_key(press(KeyCode::Char('l')), &v);
+        // Mode, email, name, password.
+        s.on_key(press(KeyCode::Tab), &v);
+        type_text(&mut s, "me@example.com", &v);
+        s.on_key(press(KeyCode::Tab), &v);
+        s.on_key(press(KeyCode::Tab), &v);
+        let password = ["correct", "-horse-", "battery"].join("");
+        type_text(&mut s, &password, &v);
+        assert!(!format!("{s:?}").contains(&password));
+        s.on_key(press(KeyCode::Tab), &v);
+        let sent = calls_of(s.on_key(press(KeyCode::Enter), &v));
+        assert_eq!(sent.len(), 1);
+        let shown = format!("{s:?} {sent:?}");
+        assert!(!shown.contains(&password), "{shown}");
+        match &sent[0] {
+            SettingsCall::Account {
+                mode,
+                email,
+                name,
+                password: got,
+            } => {
+                assert_eq!(*mode, ConnectAccountMode::SignIn);
+                assert_eq!(email, "me@example.com");
+                assert_eq!(name, &None);
+                assert_eq!(got.expose(), password.as_str());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn waiting(expires_at: i64) -> ConnectStatus {
+        ConnectStatus {
+            linked: true,
+            service_url: None,
+            computer_id: None,
+            account: None,
+            relay: zerohead_core::connect::RelayState::Online,
+            detail: None,
+            retry_at: None,
+            devices: vec![],
+            pairing: Some(zerohead_core::connect::PairingState {
+                phase: PairingPhase::Waiting,
+                expires_at,
+                device_name: None,
+                connect_device_id: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn the_pairing_code_shows_only_while_that_code_waits_and_is_dropped_on_leaving() {
+        let v = view(&[], 7, false);
+        let mut s = Settings::default();
+        s.section = Section::Pair;
+        let code = ["QWERT", "-", "YUIOP"].join("");
+        s.shown = Some(Shown {
+            code: Credential::new(code.clone()),
+            expires_at: 5_000,
+            service_url: "https://connect.example".into(),
+        });
+        assert!(!format!("{s:?}").contains(&code));
+        // No status yet, or one that names another code: nothing is shown.
+        assert!(s.code_on_show().is_none());
+        s.note_connect_status(&waiting(9_999));
+        assert!(s.code_on_show().is_none());
+        assert!(
+            s.shown.is_none(),
+            "a code the computer does not know is dropped"
+        );
+        s.shown = Some(Shown {
+            code: Credential::new(code.clone()),
+            expires_at: 5_000,
+            service_url: "https://connect.example".into(),
+        });
+        s.note_connect_status(&waiting(5_000));
+        assert!(s.code_on_show().is_some());
+        // The status moving on (used, expired, gone) drops it.
+        let mut gone = waiting(5_000);
+        gone.pairing = None;
+        s.note_connect_status(&gone);
+        assert!(s.code_on_show().is_none() && s.shown.is_none());
+        // Leaving the screen drops it too.
+        s.shown = Some(Shown {
+            code: Credential::new(code.clone()),
+            expires_at: 5_000,
+            service_url: String::new(),
+        });
+        s.go(Section::Overview, &v);
+        assert!(s.shown.is_none());
+    }
+
+    #[test]
+    fn each_tool_found_on_the_computer_is_checked_once() {
+        let mut s = Settings::default();
+        let tools = vec![
+            tool(AdapterKind::ClaudeCode, HarnessState::NotConnected, false),
+            tool(AdapterKind::Codex, HarnessState::NotInstalled, false),
+            tool(AdapterKind::Cursor, HarnessState::Connected, true),
+        ];
+        let applied = s.apply(SettingsResult::Tools(Ok(tools.clone())));
+        assert_eq!(
+            applied.calls,
+            vec![SettingsCall::CheckTool {
+                harness: AdapterKind::ClaudeCode
+            }]
+        );
+        // Reading the list again, and a failed check, ask for nothing more.
+        let again = s.apply(SettingsResult::Tools(Ok(tools)));
+        assert!(again.calls.is_empty());
+        let failed = s.apply(SettingsResult::Tool {
+            harness: AdapterKind::ClaudeCode,
+            action: ToolAction::Check,
+            result: Err("could not run".into()),
+        });
+        assert!(failed.calls.is_empty());
+    }
+
+    #[test]
+    fn install_shows_the_command_first_and_sends_it_once_and_never_for_an_installed_tool() {
+        let v = view(&[], 7, false);
+        let mut s = Settings::default();
+        s.section = Section::Tools;
+        s.tools.data = Some(vec![
+            tool(AdapterKind::Codex, HarnessState::NotInstalled, false),
+            tool(AdapterKind::ClaudeCode, HarnessState::Connected, true),
+        ]);
+        s.on_key(press(KeyCode::Char('i')), &v);
+        let Some(Overlay::Confirm(confirm)) = s.overlay.as_ref() else {
+            panic!("no confirmation");
+        };
+        assert!(confirm.body.contains("installer --run"));
+        s.on_key(press(KeyCode::Tab), &v);
+        let sent = calls_of(s.on_key(press(KeyCode::Enter), &v));
+        assert_eq!(
+            sent,
+            vec![SettingsCall::InstallTool {
+                harness: AdapterKind::Codex,
+                command: "installer --run".into()
+            }]
+        );
+        for _ in 0..20 {
+            assert!(calls_of(s.on_key(press(KeyCode::Enter), &v)).is_empty());
+        }
+        // An installed tool cannot be installed over.
+        s.overlay = None;
+        s.index = 1;
+        s.on_key(press(KeyCode::Char('i')), &v);
+        assert!(s.overlay.is_none());
+        // Disconnect is confirmed, and connecting a connected tool does nothing.
+        s.on_key(press(KeyCode::Char('d')), &v);
+        assert!(matches!(s.overlay, Some(Overlay::Confirm(_))));
+        s.overlay = None;
+        assert!(calls_of(s.on_key(press(KeyCode::Char('o')), &v)).is_empty());
+    }
+
+    #[test]
+    fn a_running_install_is_read_again_once_a_second_and_only_on_the_tools() {
+        let mut s = Settings::default();
+        let mut running = tool(AdapterKind::Codex, HarnessState::NotInstalled, false);
+        running.install.run = Some(HarnessInstallRun {
+            state: zerohead_core::harness::InstallState::Running,
+            output: vec![],
+            started_at: 1,
+            finished_at: None,
+            error: None,
+        });
+        s.tools.data = Some(vec![running]);
+        s.section = Section::Device;
+        assert_eq!(s.poll(10_000), None);
+        s.section = Section::Tools;
+        assert_eq!(s.poll(10_000), Some(SettingsCall::LoadTools));
+        s.tools.loading = false;
+        assert_eq!(s.poll(10_500), None, "once a second");
+        assert_eq!(s.poll(11_100), Some(SettingsCall::LoadTools));
+    }
+
+    #[test]
+    fn other_computers_are_hidden_below_level_7_and_pairing_is_for_the_computer_itself() {
+        let old = view(&[], 6, false);
+        assert!(
+            overview_rows(&old)
+                .iter()
+                .all(|(sec, _)| *sec != Section::Computers)
+        );
+        let new = view(&[], 7, false);
+        assert!(
+            overview_rows(&new)
+                .iter()
+                .any(|(sec, _)| *sec == Section::Computers)
+        );
+        // On a remembered computer, Pair a device says where to do it and opens nothing.
+        let remote = view(&[], 7, true);
+        let mut s = Settings::default();
+        let effect = s.on_key(press(KeyCode::Char('p')), &remote);
+        assert_eq!(effect, Some(SettingsEffect::Notice(ON_THE_COMPUTER.into())));
+        assert_eq!(s.section, Section::Overview);
+    }
+
+    #[test]
+    fn switching_names_the_target_and_refuses_the_one_on_show() {
+        let remotes = vec![RemoteComputer {
+            id: RemoteId::from("r1"),
+            name: "Home".into(),
+            computer_id: "c".into(),
+            device_id: "d".into(),
+            added_at: 1,
+            last_connected_at: None,
+        }];
+        let v = view(&remotes, 7, false);
+        let mut s = Settings::default();
+        s.section = Section::Computers;
+        // Row 0 is this computer, which is already on show.
+        assert!(matches!(
+            s.on_key(press(KeyCode::Enter), &v),
+            Some(SettingsEffect::Notice(_))
+        ));
+        s.latch = None;
+        s.on_key(press(KeyCode::Char('j')), &v);
+        assert_eq!(
+            s.on_key(press(KeyCode::Enter), &v),
+            Some(SettingsEffect::Switch(Some(RemoteId::from("r1"))))
+        );
+        // The same Enter, held, switches nothing again.
+        assert_eq!(
+            s.on_key(press(KeyCode::Enter), &v),
+            Some(SettingsEffect::Handled)
+        );
+        // Remove is confirmed first.
+        s.latch = None;
+        s.on_key(press(KeyCode::Char('x')), &v);
+        assert!(matches!(s.overlay, Some(Overlay::Confirm(_))));
+    }
+
+    #[test]
+    fn r_retries_a_failed_load_and_reads_the_open_section_again() {
+        let v = view(&[], 7, false);
+        let mut s = Settings::default();
+        s.section = Section::Device;
+        let first = s.open_calls(Section::Device, &v);
+        assert_eq!(first, vec![SettingsCall::LoadDevices]);
+        s.apply(SettingsResult::Devices(Err("could not load".into())));
+        assert!(s.devices.error.is_some());
+        // Nothing is asked again by itself; `r` asks once per press.
+        assert!(s.open_calls(Section::Device, &v).is_empty());
+        assert_eq!(
+            calls_of(s.on_key(press(KeyCode::Char('r')), &v)),
+            vec![SettingsCall::LoadDevices]
+        );
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('r')), &v),
+            Some(SettingsEffect::Handled),
+            "a held r asks once"
+        );
+        s.section = Section::Computers;
+        s.latch = None;
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('r')), &v),
+            Some(SettingsEffect::Computers(vec![ComputersCall::List]))
+        );
+    }
+
+    #[test]
+    fn taking_a_code_back_needs_a_code_to_take_back() {
+        let v = view(&[], 7, false);
+        let mut s = Settings::default();
+        s.section = Section::Pair;
+        let mut status = waiting(5_000);
+        status.pairing = None;
+        s.note_connect_status(&status);
+        assert_eq!(s.on_key(press(KeyCode::Char('x')), &v), None);
+        s.note_connect_status(&waiting(5_000));
+        assert_eq!(
+            calls_of(s.on_key(press(KeyCode::Char('x')), &v)),
+            vec![SettingsCall::PairCancel]
+        );
+    }
+}

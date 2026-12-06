@@ -377,3 +377,20 @@ fn harness_connect_adds_cursors_entry_under_the_users_home_and_disconnect_remove
     let text = std::fs::read_to_string(&settings).unwrap();
     assert!(!text.contains("zerohead"), "{text}");
 }
+
+#[test]
+fn tui_reports_missing_data_without_creating_data_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join("never-used");
+    let output = zerohead(&data, &["--port", "9", "tui"]).output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no zerohead data found"),
+        "expected missing data message, got: {stderr}"
+    );
+    assert!(
+        !data.exists(),
+        "tui must not create the data directory when no install exists"
+    );
+}

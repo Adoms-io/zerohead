@@ -1,0 +1,6102 @@
+//! Pure application state, agents' state rules (`web/src/lib/agentsState.ts`), navigation and
+//! live event reduction. Kept free of IO and drawing so it can be tested directly.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use jiff::tz::TimeZone;
+use zerohead_core::connect::{ConnectStatus, InstallEvent, InstallEventFrame, ServerInfo};
+use zerohead_core::governance::{
+    AgentHold, Approval, ApprovalDecision, ApprovalStatus, ApprovalsDecideParams, Budget,
+    BudgetScope, BudgetsAcknowledgeFaultParams, BudgetsListResult, BudgetsSetParams,
+    CostSummaryRow, SpendFault, TaskCostRow,
+};
+use zerohead_core::harness::{HarnessInfo, HarnessState};
+use zerohead_core::rpc::{
+    CompaniesCreateParams, HarnessWaiting, MemoryChangesResult, MemoryWriteResult,
+    TasksCreateParams,
+};
+use zerohead_core::{
+    AdapterKind, Agent, AgentId, AgentStatus, Company, CompanyId, ErrorCode, Event, EventFrame,
+    MemoryChange, MemoryPage, MemoryPageInfo, MemoryProposal, MemorySearchHit, Project, Run,
+    RunEvent, RunId, RunLogEntry, RunStatus, Task, TaskComment, TaskId,
+};
+
+use crate::browse::{self, Call};
+use crate::follow;
+
+use crate::actions::{
+    AcknowledgeDialog, ApproveDialog, BudgetDialog, Dialog, DialogOutcome, FirstCompanyForm,
+    TaskCreateDialog,
+};
+
+pub const NEEDS_SHOWN: usize = 3;
+const MAX_RUN_LOG_ENTRIES: usize = 2_000;
+const SEEN_MARK_API_LEVEL: u32 = 2;
+
+/// A connector's name, for sentences. The credential stays on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectorLabel {
+    pub slug: String,
+    pub name: String,
+}
+
+/// Scroll offset for a log. A live run stays at the bottom until the owner scrolls up.
+pub(crate) fn log_offset(app: &AppState, line_count: usize, height: u16) -> u16 {
+    let max = u16::try_from(line_count.saturating_sub(usize::from(height))).unwrap_or(u16::MAX);
+    app.scroll_rows.set(max);
+    if app.tail_follow {
+        max
+    } else {
+        app.scroll.min(max)
+    }
+}
+
+/// Keep events already received, add the ones a load brought, and keep the newest 2,000.
+pub(crate) fn merge_run_log(
+    existing: &mut Vec<RunLogEntry>,
+    incoming: impl IntoIterator<Item = RunLogEntry>,
+) {
+    existing.extend(incoming);
+    existing.sort_by_key(|entry| entry.seq);
+    existing.dedup_by_key(|entry| entry.seq);
+    if existing.len() > MAX_RUN_LOG_ENTRIES {
+        let drop_count = existing.len() - MAX_RUN_LOG_ENTRIES;
+        existing.drain(..drop_count);
+    }
+}
+const E7_PER_DOLLAR: i128 = 10_000_000;
+const DAY_MS: i64 = 86_400_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentsState {
+    Stopped,
+    Needs,
+    Working,
+    Quiet,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoppedBy {
+    SpendFault,
+    CompanyBudget,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum NeedItem {
+    SpendFault {
+        fault: SpendFault,
+    },
+    CompanyBudget {
+        budget: Option<Budget>,
+    },
+    ToolNotConnected {
+        tool: HarnessInfo,
+        agents: Vec<Agent>,
+        runs: HashMap<AgentId, u32>,
+    },
+    Approval {
+        approval: Approval,
+    },
+    HeldAgent {
+        agent: Agent,
+    },
+    Proposal {
+        proposal: MemoryProposal,
+    },
+    FailedRun {
+        run: Run,
+    },
+}
+
+pub struct AgentsStateInput<'a> {
+    pub agents: &'a [Agent],
+    pub approvals: &'a [Approval],
+    pub proposals: &'a [MemoryProposal],
+    pub budgets: &'a BudgetsListResult,
+    pub unseen_failed: &'a [Run],
+    pub runs: &'a [Run],
+    pub harnesses: Option<&'a [HarnessInfo]>,
+    pub harness_waiting: Option<&'a [HarnessWaiting]>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentsStateResult {
+    pub state: AgentsState,
+    pub stopped_by: Option<StoppedBy>,
+    pub needs: Vec<NeedItem>,
+    pub running: Vec<Run>,
+    pub running_agent_ids: Vec<AgentId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeSentence {
+    pub before: String,
+    pub underlined: String,
+    pub after: String,
+    pub sub: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaceRing {
+    Working,
+    You,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentLine {
+    pub text: String,
+    pub needs_you: bool,
+    pub ring: Option<FaceRing>,
+}
+
+pub struct AgentLineContext<'a> {
+    pub running_run: Option<&'a Run>,
+    pub task_title: Option<&'a str>,
+    pub pending_approvals: usize,
+    pub now_ms: i64,
+    pub waiting_for: Option<&'a HarnessInfo>,
+    /// Device zone for pause clocks. Tests pass a fixed offset.
+    pub zone: &'a TimeZone,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Home,
+    Tasks,
+    Team,
+    Memory,
+    Runs,
+    Projects,
+    Spending,
+    Connectors,
+    Activity,
+    Approvals,
+    Settings,
+}
+
+impl Screen {
+    pub const MORE: [Screen; 7] = [
+        Screen::Runs,
+        Screen::Projects,
+        Screen::Spending,
+        Screen::Connectors,
+        Screen::Activity,
+        Screen::Approvals,
+        Screen::Settings,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Screen::Home => "Home",
+            Screen::Tasks => "Tasks",
+            Screen::Team => "Team",
+            Screen::Memory => "Memory",
+            Screen::Runs => "Runs",
+            Screen::Projects => "Projects",
+            Screen::Spending => "Spending",
+            Screen::Connectors => "Connectors",
+            Screen::Activity => "Activity",
+            Screen::Approvals => "Approvals",
+            Screen::Settings => "Settings",
+        }
+    }
+
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Screen::Home => "1",
+            Screen::Tasks => "2",
+            Screen::Team => "3",
+            Screen::Memory => "4",
+            Screen::Runs => "5",
+            Screen::Projects => "6",
+            Screen::Spending => "7",
+            Screen::Connectors => "8",
+            Screen::Activity => "9",
+            Screen::Approvals => "0",
+            Screen::Settings => ",",
+        }
+    }
+
+    pub fn is_more(self) -> bool {
+        Self::MORE.contains(&self)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionStatus {
+    Connecting,
+    Connected,
+    Reconnecting,
+    Disconnected(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct CompanyData {
+    pub loaded: bool,
+    pub partial_error: bool,
+    pub agents: Vec<Agent>,
+    pub approvals: Vec<Approval>,
+    pub proposals: Vec<MemoryProposal>,
+    pub budgets: BudgetsListResult,
+    pub runs: Vec<Run>,
+    pub unseen_failed: Vec<Run>,
+    pub tasks: Vec<Task>,
+    pub projects: Vec<Project>,
+    pub memory_pages: Vec<MemoryPageInfo>,
+    pub costs: Option<Vec<CostSummaryRow>>,
+    /// One `costs.by_task` for the company. `None` below API level 3, or when that call failed.
+    pub task_costs: Option<Vec<TaskCostRow>>,
+    pub harness_waiting: Vec<HarnessWaiting>,
+    pub run_logs: HashMap<RunId, Vec<RunLogEntry>>,
+    /// Names from `connectors.list`. A failed call leaves this empty and is not an error.
+    pub connectors: Vec<ConnectorLabel>,
+    /// False until `projects.list` succeeds. An empty list with this true is "No project".
+    pub projects_known: bool,
+    /// One unfiltered `approvals.list`. Kept apart from Home's pending-only list.
+    pub decided: Option<Vec<Approval>>,
+    /// True once `approvals.list` succeeded for this company snapshot. Local decisions recorded
+    /// before visiting Approvals do not set this, so opening Approvals still loads history.
+    pub decided_loaded: bool,
+    /// The decided load failed and `decided` is still empty. Not the same as an empty list.
+    pub decided_failed: bool,
+}
+
+impl Default for CompanyData {
+    fn default() -> Self {
+        Self {
+            loaded: false,
+            partial_error: false,
+            agents: Vec::new(),
+            approvals: Vec::new(),
+            proposals: Vec::new(),
+            budgets: BudgetsListResult {
+                budgets: Vec::new(),
+                fault: None,
+            },
+            runs: Vec::new(),
+            unseen_failed: Vec::new(),
+            tasks: Vec::new(),
+            projects: Vec::new(),
+            memory_pages: Vec::new(),
+            costs: None,
+            task_costs: None,
+            harness_waiting: Vec::new(),
+            run_logs: HashMap::new(),
+            connectors: Vec::new(),
+            projects_known: false,
+            decided: None,
+            decided_loaded: false,
+            decided_failed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppState {
+    pub computer_label: String,
+    pub device_name: Option<String>,
+    pub server_info: Option<ServerInfo>,
+    pub connection: ConnectionStatus,
+    pub companies: Vec<Company>,
+    pub active_company_id: Option<CompanyId>,
+    pub company_data: CompanyData,
+    pub harnesses: Option<Vec<HarnessInfo>>,
+    pub screen: Screen,
+    pub first_company: FirstCompanyForm,
+    pub dialog: Option<Dialog>,
+    pub selected_need: usize,
+    pub status_notice: Option<String>,
+    pub more_open: bool,
+    pub more_index: usize,
+    pub company_picker_open: bool,
+    pub company_picker_index: usize,
+    pub help_open: bool,
+    pub show_all_needs: bool,
+    pub scroll: u16,
+    /// Follow the bottom of a live run log until the owner scrolls up.
+    pub tail_follow: bool,
+    /// The last painted maximum scroll, so an upward key starts from what is on screen.
+    pub scroll_rows: Cell<u16>,
+    pub running_line_tick: u64,
+    pub reduce_motion: bool,
+    /// Local zone for "Finished today" and pause clocks. UTC until `run` reads the system zone.
+    pub local_zone: TimeZone,
+    /// Last `connect.changed` payload. Settings is still a placeholder, so this is not drawn.
+    pub connect_status: Option<ConnectStatus>,
+    /// Server API level from login. 0 until `run` stores it, so tests do not mark runs seen.
+    pub api_level: u32,
+    pub browse: browse::Browse,
+    pub follow: follow::Follow,
+    pub team: crate::team::Team,
+    pub memory: crate::memory::Memory,
+    pub spending: crate::spending::Spending,
+    pub connectors: crate::connectors::Connectors,
+    pub activity: crate::activity::ActivityState,
+    pub settings: crate::settings::Settings,
+    pub computers: crate::computers::Computers,
+    /// This terminal's own device on the computer on show (to mark it in the devices list).
+    pub device_id: Option<zerohead_core::DeviceId>,
+    /// This computer's device ID at the Connect service on a remembered computer.
+    pub own_connect_device_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyAction {
+    None,
+    Quit,
+    Refresh,
+    SwitchCompany(CompanyId),
+    CreateCompany(CompaniesCreateParams),
+    DecideApproval(ApprovalsDecideParams),
+    AcknowledgeFault(BudgetsAcknowledgeFaultParams),
+    SetBudget(BudgetsSetParams),
+    CreateTask(TasksCreateParams),
+    Calls(Vec<Call>),
+    /// `r` on Memory: reload the company snapshot and also read what is open.
+    ReloadWith(Vec<Call>),
+    /// Show another computer (`None`: this one), or open the same one again.
+    SwitchComputer(Option<zerohead_core::RemoteId>),
+}
+
+#[derive(Debug, Clone)]
+pub enum ActionResult {
+    CreateCompany(Result<Company, String>),
+    DecideApproval(Result<Approval, (Option<ErrorCode>, String)>),
+    AcknowledgeFault(Result<(), (Option<ErrorCode>, String)>),
+    SetBudget(Result<Budget, String>),
+    CreateTask(Result<Task, String>),
+    Comment {
+        company_id: CompanyId,
+        result: Result<TaskComment, String>,
+    },
+    UpdateTask {
+        company_id: CompanyId,
+        result: Result<Task, String>,
+    },
+    RunNow {
+        company_id: CompanyId,
+        result: Result<(), String>,
+    },
+    MarkSeen {
+        company_id: CompanyId,
+        run_id: RunId,
+        result: Result<Run, (Option<ErrorCode>, String)>,
+    },
+    Comments {
+        company_id: CompanyId,
+        task_id: TaskId,
+        result: Result<Vec<TaskComment>, ()>,
+    },
+    CancelRun {
+        company_id: CompanyId,
+        result: Result<(), String>,
+    },
+    Approvals {
+        company_id: CompanyId,
+        result: Result<Vec<Approval>, ()>,
+    },
+    CreateAgent {
+        company_id: CompanyId,
+        result: Result<Agent, String>,
+    },
+    UpdateAgent {
+        company_id: CompanyId,
+        result: Result<Agent, String>,
+    },
+    CreateProject {
+        company_id: CompanyId,
+        result: Result<Project, String>,
+    },
+    UpdateProject {
+        company_id: CompanyId,
+        result: Result<Project, String>,
+    },
+    MemoryPageRead {
+        company_id: CompanyId,
+        path: String,
+        result: Result<MemoryPage, (Option<ErrorCode>, String)>,
+    },
+    MemoryPageWritten {
+        company_id: CompanyId,
+        path: String,
+        creating: bool,
+        result: Result<MemoryWriteResult, (Option<ErrorCode>, String)>,
+    },
+    MemoryPageDeleted {
+        company_id: CompanyId,
+        path: String,
+        result: Result<MemoryChange, (Option<ErrorCode>, String)>,
+    },
+    MemorySearchResults {
+        company_id: CompanyId,
+        query: String,
+        result: Result<Vec<MemorySearchHit>, String>,
+    },
+    MemoryChangesLoaded {
+        company_id: CompanyId,
+        append: bool,
+        path: Option<String>,
+        result: Result<MemoryChangesResult, String>,
+    },
+    MemoryDiffLoaded {
+        company_id: CompanyId,
+        change_id: String,
+        result: Result<String, String>,
+    },
+    MemoryChangeUndone {
+        company_id: CompanyId,
+        change_id: String,
+        result: Result<MemoryChange, (Option<ErrorCode>, String)>,
+    },
+    MemoryProposalApproved {
+        company_id: CompanyId,
+        proposal_id: String,
+        result: Result<MemoryChange, (Option<ErrorCode>, String)>,
+    },
+    MemoryProposalRejected {
+        company_id: CompanyId,
+        proposal_id: String,
+        result: Result<(), String>,
+    },
+    Spending {
+        company_id: CompanyId,
+        result: crate::spending::SpendResult,
+    },
+    Connectors {
+        company_id: CompanyId,
+        result: crate::connectors::ConnResult,
+    },
+    Activity {
+        company_id: CompanyId,
+        result: crate::activity::ActivityResult,
+    },
+    Settings(Box<crate::settings::SettingsResult>),
+    Computers(Box<crate::settings::ComputersResult>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActionPostEffect {
+    None,
+    SubscribeAndLoad(CompanyId),
+    RefreshCompanySummary,
+    Calls(Vec<Call>),
+    RefreshAndCalls(Vec<Call>),
+    SwitchComputer(Option<zerohead_core::RemoteId>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventSideEffect {
+    None,
+    RefreshCompanySummary,
+    LoadRunLog,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            computer_label: "This computer".into(),
+            device_name: None,
+            server_info: None,
+            connection: ConnectionStatus::Connecting,
+            companies: Vec::new(),
+            active_company_id: None,
+            company_data: CompanyData::default(),
+            harnesses: None,
+            screen: Screen::Home,
+            first_company: FirstCompanyForm::default(),
+            dialog: None,
+            selected_need: 0,
+            status_notice: None,
+            more_open: false,
+            more_index: 0,
+            company_picker_open: false,
+            company_picker_index: 0,
+            help_open: false,
+            show_all_needs: false,
+            scroll: 0,
+            tail_follow: false,
+            scroll_rows: Cell::new(0),
+            running_line_tick: 0,
+            reduce_motion: false,
+            local_zone: TimeZone::UTC,
+            connect_status: None,
+            api_level: 0,
+            browse: browse::Browse::default(),
+            follow: follow::Follow::default(),
+            team: crate::team::Team::default(),
+            memory: crate::memory::Memory::default(),
+            spending: crate::spending::Spending::default(),
+            connectors: crate::connectors::Connectors::default(),
+            activity: crate::activity::ActivityState::default(),
+            settings: crate::settings::Settings::default(),
+            computers: crate::computers::Computers::default(),
+            device_id: None,
+            own_connect_device_id: None,
+        }
+    }
+}
+
+/// What `r` should do for the current connection. Reconnecting ignores another `r`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshIntent {
+    Reload,
+    Reconnect,
+    Wait,
+}
+
+pub fn refresh_intent(status: &ConnectionStatus) -> RefreshIntent {
+    match status {
+        ConnectionStatus::Connected => RefreshIntent::Reload,
+        ConnectionStatus::Disconnected(_) => RefreshIntent::Reconnect,
+        ConnectionStatus::Connecting | ConnectionStatus::Reconnecting => RefreshIntent::Wait,
+    }
+}
+
+// ---- Holds & harnesses -----------------------------------------------------
+
+pub fn is_harness_adapter(adapter: AdapterKind) -> bool {
+    matches!(
+        adapter,
+        AdapterKind::ClaudeCode
+            | AdapterKind::Codex
+            | AdapterKind::Cursor
+            | AdapterKind::Opencode
+            | AdapterKind::Pi
+    )
+}
+
+pub fn held_by_company_budget(agent: &Agent) -> bool {
+    agent.holds.iter().any(|h| {
+        matches!(
+            h,
+            AgentHold::BudgetReached {
+                scope: BudgetScope::Company,
+                ..
+            }
+        )
+    })
+}
+
+pub fn held_by_own_budget(agent: &Agent) -> bool {
+    agent.holds.iter().any(|h| {
+        matches!(
+            h,
+            AgentHold::BudgetReached {
+                scope: BudgetScope::Agent,
+                ..
+            }
+        )
+    })
+}
+
+pub fn held_by_spend_fault(agent: &Agent) -> bool {
+    agent
+        .holds
+        .iter()
+        .any(|h| matches!(h, AgentHold::SpendFault))
+}
+
+pub fn waiting_for_harness<'a>(
+    agent: &Agent,
+    harnesses: Option<&'a [HarnessInfo]>,
+) -> Option<&'a HarnessInfo> {
+    if !is_harness_adapter(agent.adapter) {
+        return None;
+    }
+    let harnesses = harnesses?;
+    harnesses
+        .iter()
+        .find(|h| h.harness == agent.adapter && h.state != HarnessState::Connected)
+}
+
+pub fn unconnected_tools<'a>(
+    agents: &[Agent],
+    harnesses: Option<&'a [HarnessInfo]>,
+) -> Vec<(&'a HarnessInfo, Vec<Agent>)> {
+    let Some(harnesses) = harnesses else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for harness in harnesses {
+        if harness.state == HarnessState::Connected {
+            continue;
+        }
+        let waiting: Vec<Agent> = agents
+            .iter()
+            .filter(|agent| agent.status == AgentStatus::Active && agent.adapter == harness.harness)
+            .cloned()
+            .collect();
+        if !waiting.is_empty() {
+            out.push((harness, waiting));
+        }
+    }
+    out
+}
+
+// ---- Agents' state (matches web/src/lib/agentsState.ts) --------------------
+
+pub fn compute_agents_state(input: &AgentsStateInput<'_>) -> AgentsStateResult {
+    let agents = input.agents;
+    let fault = input.budgets.fault.as_ref();
+    let every_agent = |pred: fn(&Agent) -> bool| !agents.is_empty() && agents.iter().all(pred);
+
+    let stopped_by = if fault.is_some() || every_agent(held_by_spend_fault) {
+        Some(StoppedBy::SpendFault)
+    } else if every_agent(held_by_company_budget) {
+        Some(StoppedBy::CompanyBudget)
+    } else {
+        None
+    };
+
+    let mut needs = Vec::new();
+    match stopped_by {
+        Some(StoppedBy::SpendFault) => {
+            needs.push(NeedItem::SpendFault {
+                fault: fault.cloned().unwrap_or(SpendFault {
+                    raised_at: 0,
+                    run_id: None,
+                    detail: String::new(),
+                }),
+            });
+        }
+        Some(StoppedBy::CompanyBudget) => {
+            let budget = input
+                .budgets
+                .budgets
+                .iter()
+                .find(|b| b.scope == BudgetScope::Company)
+                .cloned();
+            needs.push(NeedItem::CompanyBudget { budget });
+        }
+        None => {}
+    }
+
+    for (harness, waiting_agents) in unconnected_tools(agents, input.harnesses) {
+        let mut runs_map = HashMap::new();
+        if let Some(rows) = input.harness_waiting {
+            for row in rows {
+                runs_map.insert(row.agent_id.clone(), row.runs);
+            }
+        }
+        needs.push(NeedItem::ToolNotConnected {
+            tool: harness.clone(),
+            agents: waiting_agents,
+            runs: runs_map,
+        });
+    }
+
+    let mut pending_approvals: Vec<&Approval> = input
+        .approvals
+        .iter()
+        .filter(|a| a.status == ApprovalStatus::Pending)
+        .collect();
+    pending_approvals.sort_by_key(|a| a.created_at);
+    for approval in pending_approvals {
+        needs.push(NeedItem::Approval {
+            approval: approval.clone(),
+        });
+    }
+
+    for agent in agents {
+        if held_by_own_budget(agent) {
+            needs.push(NeedItem::HeldAgent {
+                agent: agent.clone(),
+            });
+        }
+    }
+
+    let mut proposals: Vec<&MemoryProposal> = input.proposals.iter().collect();
+    proposals.sort_by_key(|p| p.created_at);
+    for proposal in proposals {
+        needs.push(NeedItem::Proposal {
+            proposal: proposal.clone(),
+        });
+    }
+
+    for run in input.unseen_failed {
+        if run.status == RunStatus::Failed && run.seen_at.is_none() {
+            needs.push(NeedItem::FailedRun { run: run.clone() });
+        }
+    }
+
+    let running: Vec<Run> = input
+        .runs
+        .iter()
+        .filter(|run| run.status == RunStatus::Running)
+        .cloned()
+        .collect();
+    let mut running_agent_ids = Vec::new();
+    for run in &running {
+        if !running_agent_ids.contains(&run.agent_id) {
+            running_agent_ids.push(run.agent_id.clone());
+        }
+    }
+
+    let state = if stopped_by.is_some() {
+        AgentsState::Stopped
+    } else if !needs.is_empty() {
+        AgentsState::Needs
+    } else if !running.is_empty() {
+        AgentsState::Working
+    } else {
+        AgentsState::Quiet
+    };
+
+    AgentsStateResult {
+        state,
+        stopped_by,
+        needs,
+        running,
+        running_agent_ids,
+    }
+}
+
+// ---- Words & formatting ----------------------------------------------------
+
+const NUMBER_WORDS: [&str; 13] = [
+    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve",
+];
+
+pub fn count_word(n: usize) -> String {
+    NUMBER_WORDS
+        .get(n)
+        .map(|s| (*s).to_owned())
+        .unwrap_or_else(|| n.to_string())
+}
+
+fn capitalize(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+fn names_of(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [a, b] => format!("{a} and {b}"),
+        many => format!("{} agents", capitalize(&count_word(many.len()))),
+    }
+}
+
+pub fn name_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        many => {
+            let head = &many[..many.len() - 1];
+            let last = &many[many.len() - 1];
+            format!("{} and {last}", head.join(", "))
+        }
+    }
+}
+
+pub fn waiting_words(label: &str, agents: &[Agent], runs: &HashMap<AgentId, u32>) -> String {
+    let counted: Vec<&Agent> = agents
+        .iter()
+        .filter(|agent| runs.get(&agent.id).copied().unwrap_or(0) > 0)
+        .collect();
+    if counted.is_empty() {
+        let names: Vec<String> = agents.iter().map(|a| a.name.clone()).collect();
+        let verb = if agents.len() == 1 { "waits" } else { "wait" };
+        return format!(
+            "{} {verb} for it and will not start a run.",
+            name_list(&names)
+        );
+    }
+    let parts: Vec<String> = counted
+        .iter()
+        .map(|agent| {
+            let n = runs.get(&agent.id).copied().unwrap_or(0);
+            let unit = if n == 1 { "run" } else { "runs" };
+            format!("{} has {n} {unit}", agent.name)
+        })
+        .collect();
+    let subject = if parts.len() == 1 {
+        parts[0].clone()
+    } else {
+        name_list(&parts)
+    };
+    format!(
+        "{subject} waiting for {label}. They start when you connect it; runs older than 7 days are dropped then."
+    )
+}
+
+pub fn home_sentence(
+    result: &AgentsStateResult,
+    agent_name: impl Fn(&AgentId) -> String,
+    now_ms: i64,
+) -> HomeSentence {
+    let working: Vec<String> = result.running_agent_ids.iter().map(agent_name).collect();
+    match result.state {
+        AgentsState::Stopped => {
+            let sub = match result.needs.first() {
+                Some(NeedItem::CompanyBudget {
+                    budget: Some(budget),
+                }) => format!(
+                    "{}'s {} budget is spent, so no agent will start a run.",
+                    month_name_utc(now_ms),
+                    format_money_e7(budget.limit_e7)
+                ),
+                Some(NeedItem::CompanyBudget { budget: None }) => {
+                    "The company's budget is spent, so no agent will start a run.".into()
+                }
+                _ => "Spend could not be recorded, so no agent will start a run until you acknowledge it.".into(),
+            };
+            HomeSentence {
+                before: "Everything is ".into(),
+                underlined: "stopped".into(),
+                after: ".".into(),
+                sub,
+            }
+        }
+        AgentsState::Needs => {
+            let n = result.needs.len();
+            let sub = if working.is_empty() {
+                "No agent is working right now.".into()
+            } else {
+                let verb = if working.len() == 1 { "keeps" } else { "keep" };
+                format!("{} {verb} working in the meantime.", names_of(&working))
+            };
+            HomeSentence {
+                before: String::new(),
+                underlined: format!(
+                    "{} {}",
+                    capitalize(&count_word(n)),
+                    if n == 1 { "thing" } else { "things" }
+                ),
+                after: if n == 1 {
+                    " needs you.".into()
+                } else {
+                    " need you.".into()
+                },
+                sub,
+            }
+        }
+        AgentsState::Working => {
+            let n = working.len();
+            let before = if n == 1 {
+                "One agent is at work.".into()
+            } else {
+                format!("{} agents are at work.", capitalize(&count_word(n)))
+            };
+            HomeSentence {
+                before,
+                underlined: String::new(),
+                after: String::new(),
+                sub: "Nothing needs you right now.".into(),
+            }
+        }
+        AgentsState::Quiet => HomeSentence {
+            before: "All quiet.".into(),
+            underlined: String::new(),
+            after: String::new(),
+            sub: "Nobody is working and nothing needs you.".into(),
+        },
+    }
+}
+
+pub fn agent_line(agent: &Agent, ctx: &AgentLineContext<'_>) -> AgentLine {
+    let you = |text: String| AgentLine {
+        text,
+        needs_you: true,
+        ring: Some(FaceRing::You),
+    };
+    let plain = |text: String| AgentLine {
+        text,
+        needs_you: false,
+        ring: None,
+    };
+
+    if let Some(tool) = ctx.waiting_for {
+        return you(format!("{} is not connected", tool.label));
+    }
+    if held_by_spend_fault(agent) {
+        return you("Held until you acknowledge".into());
+    }
+    if held_by_company_budget(agent) {
+        return you("Held, company budget used up".into());
+    }
+    if held_by_own_budget(agent) {
+        return you("Held, budget used up".into());
+    }
+    if ctx.pending_approvals > 0 {
+        return you("Waiting on you".into());
+    }
+    if ctx.running_run.is_some() {
+        return AgentLine {
+            text: ctx.task_title.unwrap_or("Working").to_owned(),
+            needs_you: false,
+            ring: Some(FaceRing::Working),
+        };
+    }
+
+    let usage_until = agent
+        .holds
+        .iter()
+        .find_map(|h| match h {
+            AgentHold::UsageExhausted { resets_at, .. } if *resets_at > ctx.now_ms => {
+                Some(*resets_at)
+            }
+            _ => None,
+        })
+        .or_else(|| agent.usage_limited_until.filter(|at| *at > ctx.now_ms));
+    if let Some(until) = usage_until {
+        return plain(format!(
+            "Paused until {}, usage window full",
+            clock_time(until, ctx.now_ms, ctx.zone)
+        ));
+    }
+
+    if agent
+        .holds
+        .iter()
+        .any(|h| matches!(h, AgentHold::BudgetReserved { .. }))
+    {
+        return plain("Waiting for room in the budget".into());
+    }
+
+    if let Some(until) = agent.limited_until.filter(|at| *at > ctx.now_ms) {
+        return plain(format!(
+            "Paused until {}, hourly run limit",
+            clock_time(until, ctx.now_ms, ctx.zone)
+        ));
+    }
+
+    let role = if agent.title.trim().is_empty() {
+        "Agent"
+    } else {
+        agent.title.trim()
+    };
+    let state_word = if agent.status == AgentStatus::Paused {
+        "paused"
+    } else {
+        "idle"
+    };
+    plain(format!("{role}, {state_word}"))
+}
+
+/// Sidebar count for one agent. The loader asks for pending, and decided approvals are
+/// dropped from the list; filter on status anyway so a decided row cannot be counted.
+pub fn pending_by_agent(approvals: &[Approval], agent_id: &str) -> usize {
+    approvals
+        .iter()
+        .filter(|approval| {
+            approval.agent_id.as_str() == agent_id && approval.status == ApprovalStatus::Pending
+        })
+        .count()
+}
+
+pub fn visible_needs(needs: &[NeedItem], show_all: bool) -> &[NeedItem] {
+    if show_all || needs.len() <= NEEDS_SHOWN {
+        needs
+    } else {
+        &needs[..NEEDS_SHOWN]
+    }
+}
+
+pub fn finished_today(runs: &[Run], now_ms: i64, max: usize, zone: &TimeZone) -> Vec<Run> {
+    let day_start = local_day_start_ms(now_ms, zone);
+    let mut done: Vec<Run> = runs
+        .iter()
+        .filter(|run| {
+            run.finished_at.is_some_and(|at| at >= day_start)
+                && run.status != RunStatus::Running
+                && run.status != RunStatus::Queued
+        })
+        .cloned()
+        .collect();
+    done.sort_by_key(|a| std::cmp::Reverse(a.finished_at.unwrap_or(0)));
+    done.truncate(max);
+    done
+}
+
+/// Exact integer formatting of `$0.0000001` units (`web/src/lib/money.ts`).
+pub fn format_money_e7(e7: i64) -> String {
+    let negative = e7 < 0;
+    let abs = (e7 as i128).abs();
+    let dollars = abs / E7_PER_DOLLAR;
+    let fraction = format!("{:07}", abs % E7_PER_DOLLAR);
+    let trimmed = fraction.trim_end_matches('0');
+    let decimals = if trimmed.len() < 2 {
+        &fraction[..2]
+    } else {
+        trimmed
+    };
+    let sign = if negative { "-" } else { "" };
+    format!(
+        "{sign}${}.{decimals}",
+        group_thousands(&dollars.to_string())
+    )
+}
+
+fn group_thousands(digits: &str) -> String {
+    let bytes = digits.as_bytes();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (idx, &b) in bytes.iter().enumerate() {
+        if idx > 0 && (bytes.len() - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+pub fn short_duration(from_ms: i64, to_ms: i64) -> String {
+    let min = ((to_ms - from_ms).max(0)) / 60_000;
+    if min < 1 {
+        return "Just started".into();
+    }
+    if min < 60 {
+        return format!("{min} min");
+    }
+    let h = min / 60;
+    let rest = min % 60;
+    if rest > 0 {
+        format!("{h} h {rest} min")
+    } else {
+        format!("{h} h")
+    }
+}
+
+pub fn short_ago(ms: i64, now_ms: i64) -> String {
+    let min = ((now_ms - ms).max(0)) / 60_000;
+    if min < 1 {
+        return "Just now".into();
+    }
+    if min < 60 {
+        return format!("{min} min ago");
+    }
+    let h = min / 60;
+    if h == 1 {
+        "1 hour ago".into()
+    } else {
+        format!("{h} hours ago")
+    }
+}
+
+pub fn ago_words(ms: i64, now_ms: i64) -> String {
+    let min = ((now_ms - ms).max(0)) / 60_000;
+    let plural = |n: i64, unit: &str| {
+        if n == 1 {
+            format!("{n} {unit} ago")
+        } else {
+            format!("{n} {unit}s ago")
+        }
+    };
+    if min < 1 {
+        "just now".into()
+    } else if min < 60 {
+        plural(min, "minute")
+    } else {
+        let h = min / 60;
+        if h < 24 {
+            plural(h, "hour")
+        } else {
+            plural(h / 24, "day")
+        }
+    }
+}
+
+pub fn proposal_title(proposal: &MemoryProposal) -> String {
+    if let Some(heading) = proposal
+        .content
+        .lines()
+        .find_map(|line| line.strip_prefix("# ").map(str::trim))
+        .filter(|h| !h.is_empty())
+    {
+        return heading.to_owned();
+    }
+    let file = proposal.path.rsplit('/').next().unwrap_or(&proposal.path);
+    strip_md_suffix(file)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&proposal.path)
+        .to_owned()
+}
+
+fn strip_md_suffix(file: &str) -> Option<&str> {
+    let (stem, ext) = file.rsplit_once('.')?;
+    if ext.eq_ignore_ascii_case("md") {
+        Some(stem)
+    } else {
+        None
+    }
+}
+
+pub fn as_sentence(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.ends_with(['.', '!', '?', '…']) {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}.")
+    }
+}
+
+// ---- UTC date helpers (Howard Hinnant's algorithm, matches engine/src/memory.rs) ----
+
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+const MONTHS_SHORT: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+}
+
+pub fn month_name_utc(ms: i64) -> &'static str {
+    let days = ms.div_euclid(DAY_MS);
+    let (_, month, _) = civil_from_days(days);
+    MONTHS[(month as usize).saturating_sub(1).min(11)]
+}
+
+pub fn next_month_reset_utc(now_ms: i64) -> String {
+    let days = now_ms.div_euclid(DAY_MS);
+    let (_, month, _) = civil_from_days(days);
+    let next_month = if month == 12 { 1 } else { month + 1 };
+    format!("1 {}", MONTHS[(next_month as usize) - 1])
+}
+
+/// What a refused "Run now" says, in the app's words (`runNowErrorMessage`): a budget or spend
+/// fault names what ends the hold. Other errors keep the server's own text (`None`).
+pub fn run_now_error_message(code: ErrorCode, message: &str, now_ms: i64) -> Option<String> {
+    match code {
+        ErrorCode::BudgetFault => Some(
+            "Spend could not be recorded for this company, so no run can start. Open Spending > Budgets to review the fault and acknowledge it (missing spend is not reconstructed)."
+                .into(),
+        ),
+        ErrorCode::BudgetExceeded => {
+            let reason = message.trim();
+            let reason = if reason.is_empty() {
+                "A monthly budget holds this agent."
+            } else {
+                reason
+            };
+            let (year, month, _) = civil_from_days(now_ms.div_euclid(DAY_MS));
+            let (year, month) = if month == 12 {
+                (year + 1, 1)
+            } else {
+                (year, month + 1)
+            };
+            Some(format!(
+                "{reason} It stays held until the month rolls over ({year:04}-{month:02}-01 00:00 UTC) or you raise or remove the budget, or lower the amount held back per run (Spending > Budgets)."
+            ))
+        }
+        _ => None,
+    }
+}
+
+pub fn clock_time_utc(ms: i64, now_ms: i64) -> String {
+    let days = ms.div_euclid(DAY_MS);
+    let now_days = now_ms.div_euclid(DAY_MS);
+    let secs = ms.rem_euclid(DAY_MS) / 1000;
+    let hour = secs / 3600;
+    let minute = (secs % 3600) / 60;
+    if days == now_days {
+        format!("{hour:02}:{minute:02} UTC")
+    } else {
+        let (_, month, day) = civil_from_days(days);
+        let mon = MONTHS_SHORT[(month as usize).saturating_sub(1).min(11)];
+        format!("{day} {mon} {hour:02}:{minute:02} UTC")
+    }
+}
+
+fn zoned_at(ms: i64, zone: &TimeZone) -> Option<jiff::ZonedDateTime> {
+    jiff::Timestamp::from_millisecond(ms)
+        .ok()
+        .map(|ts| ts.to_zoned_datetime(zone.clone()))
+}
+
+/// Local midnight at `now_ms` in `zone`, as Unix milliseconds. UTC midnight if the instant
+/// cannot be zoned.
+pub(crate) fn local_day_start_ms(now_ms: i64, zone: &TimeZone) -> i64 {
+    zoned_at(now_ms, zone)
+        .and_then(|zdt| zdt.start_of_day().ok())
+        .map(|start| start.timestamp().as_millisecond())
+        .unwrap_or_else(|| now_ms.div_euclid(DAY_MS) * DAY_MS)
+}
+
+/// "15:20", or "16 Jun 15:20" when it is not today. Unlabeled, in `zone`. Matches `clockTime`.
+pub fn clock_time(ms: i64, now_ms: i64, zone: &TimeZone) -> String {
+    let (Some(when), Some(now)) = (zoned_at(ms, zone), zoned_at(now_ms, zone)) else {
+        return clock_time_utc(ms, now_ms);
+    };
+    let time = format!("{:02}:{:02}", when.hour(), when.minute());
+    if when.date() == now.date() {
+        time
+    } else {
+        let month = (when.month() as usize).saturating_sub(1).min(11);
+        format!("{} {} {time}", when.day(), MONTHS_SHORT[month])
+    }
+}
+
+// ---- Plain-language latest step for Running now ----------------------------
+
+/// Plain-language live step from a running run's structured events (matching `plan/07` §3).
+/// Never shows pid, session, usage, stderr or raw JSON; falls back to `"Working."`.
+pub fn latest_step(entries: &[RunLogEntry]) -> String {
+    for entry in entries.iter().rev() {
+        match &entry.event {
+            RunEvent::ToolCall { name, summary } => {
+                if let Some(sentence) = describe_tool_live(name, summary) {
+                    return sentence;
+                }
+            }
+            RunEvent::Text { text } => {
+                let first_line = text.lines().map(str::trim).find(|line| !line.is_empty());
+                if let Some(line) = first_line
+                    && !looks_like_json(line)
+                {
+                    return shorten(line, 120);
+                }
+            }
+            _ => {}
+        }
+    }
+    "Working.".into()
+}
+
+fn looks_like_json(line: &str) -> bool {
+    (line.starts_with('{') && line.ends_with('}')) || (line.starts_with('[') && line.ends_with(']'))
+}
+
+fn shorten(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let cut: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", cut.trim_end())
+    }
+}
+
+fn describe_tool_live(name: &str, summary: &str) -> Option<String> {
+    let arg = summary.trim();
+    let lower = name.to_ascii_lowercase();
+    if let Some(tool) = lower
+        .strip_prefix("mcp__zerohead__")
+        .or_else(|| lower.strip_prefix("zerohead_"))
+    {
+        return Some(match tool {
+            "memory_read" if !arg.is_empty() => format!("Reading the memory page {arg}."),
+            "memory_read" => "Reading a memory page.".into(),
+            "memory_search" if !arg.is_empty() => format!("Searching the memory for {arg}."),
+            "memory_search" => "Searching the memory.".into(),
+            "memory_list" => "Looking through the memory pages.".into(),
+            "memory_write" if !arg.is_empty() => format!("Writing the memory page {arg}."),
+            "memory_write" => "Writing a memory page.".into(),
+            "task_get" => "Reading the task.".into(),
+            "task_list_mine" => "Looking at its tasks.".into(),
+            "task_comment" => "Commenting on the task.".into(),
+            "task_set_status" => "Updating the task status.".into(),
+            "task_create" => "Creating a task.".into(),
+            "approval_request" => "Asking for your approval.".into(),
+            "approval_run" => "Running the action you approved.".into(),
+            _ => return None,
+        });
+    }
+    match lower.as_str() {
+        "read" | "notebookread" => Some(if arg.is_empty() {
+            "Reading a file.".into()
+        } else {
+            format!("Reading {}.", shorten(arg, 60))
+        }),
+        "edit" | "multiedit" | "write" | "notebookedit" | "file_change" | "patch"
+        | "apply_patch" | "delete" => Some(if arg.is_empty() {
+            "Changing a file.".into()
+        } else {
+            format!("Changing {}.", shorten(arg, 60))
+        }),
+        "grep" | "glob" | "find" | "ls" | "list" => Some(if arg.is_empty() {
+            "Searching the code.".into()
+        } else {
+            format!("Searching the code for {}.", shorten(arg, 50))
+        }),
+        "bash" | "shell" | "command_execution" => Some(describe_command_live(arg)),
+        "webfetch" => Some(if arg.is_empty() {
+            "Reading a web page.".into()
+        } else {
+            format!("Reading the web page {}.", host_of(arg))
+        }),
+        "websearch" | "web_search" => Some(if arg.is_empty() {
+            "Searching the web.".into()
+        } else {
+            format!("Searching the web for {}.", shorten(arg, 50))
+        }),
+        "task" => Some(if arg.is_empty() {
+            "Starting a helper.".into()
+        } else {
+            format!("Starting a helper: {}.", shorten(arg, 60))
+        }),
+        _ => None,
+    }
+}
+
+fn describe_command_live(cmd: &str) -> String {
+    if cmd.is_empty() {
+        return "Running a command.".into();
+    }
+    // Check each segment separated by `&&`, `||`, or `;` for a test or build command word.
+    for segment in cmd.split("&&").flat_map(|s| s.split(';')) {
+        let words: Vec<&str> = segment
+            .split_whitespace()
+            .skip_while(|w| w.contains('=') || matches!(*w, "time" | "sudo" | "env"))
+            .collect();
+        if let Some(&first) = words.first() {
+            let second = words.get(1).copied().unwrap_or("");
+            if matches!(first, "pytest" | "vitest" | "jest")
+                || (matches!(first, "cargo" | "pnpm" | "npm" | "go")
+                    && (second == "test" || words.contains(&"test")))
+            {
+                return "Running the tests.".into();
+            }
+            if first == "make"
+                || (matches!(first, "cargo" | "pnpm" | "npm" | "go") && second == "build")
+            {
+                return "Building the project.".into();
+            }
+        }
+    }
+    let short = first_words(cmd);
+    if short.is_empty() {
+        "Running a command.".into()
+    } else {
+        format!("Running {short}.")
+    }
+}
+
+/// `/usr/bin/zsh -lc 'cargo test'` is `cargo test`. Same shape as `unwrapShell`.
+fn unwrap_shell(command: &str) -> &str {
+    let trimmed = command.trim();
+    let Some(rest) = strip_shell_prefix(trimmed) else {
+        return trimmed;
+    };
+    let rest = rest.trim_start();
+    let Some(flag) = rest.strip_prefix('-') else {
+        return trimmed;
+    };
+    let Some(c_at) = flag.find('c') else {
+        return trimmed;
+    };
+    if !flag[..c_at].bytes().all(|b| b.is_ascii_lowercase()) {
+        return trimmed;
+    }
+    let after = flag[c_at + 1..].trim_start();
+    let mut chars = after.chars();
+    let Some(quote) = chars.next() else {
+        return trimmed;
+    };
+    if quote != '\'' && quote != '"' {
+        return trimmed;
+    }
+    chars.as_str().strip_suffix(quote).unwrap_or(trimmed)
+}
+
+fn strip_shell_prefix(command: &str) -> Option<&str> {
+    let name = match command.split_once(char::is_whitespace) {
+        Some((head, _)) => head,
+        None => return None,
+    };
+    let base = name.rsplit('/').next().unwrap_or(name);
+    if !matches!(base, "bash" | "zsh" | "dash" | "ksh" | "sh") {
+        return None;
+    }
+    Some(&command[name.len()..])
+}
+
+fn assignment_name(word: &str) -> Option<&str> {
+    let (name, _) = word.split_once('=')?;
+    let mut bytes = name.bytes();
+    let first = bytes.next()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    if bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+fn is_secret_option(flag: &str) -> bool {
+    let name = flag.trim_start_matches('-');
+    let dashes = flag.len() - name.len();
+    if (dashes != 1 && dashes != 2) || name.is_empty() {
+        return false;
+    }
+    let body = name.to_ascii_lowercase().replace('_', "-");
+    matches!(
+        body.as_str(),
+        "token"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "api-key"
+            | "apikey"
+            | "auth"
+            | "access-token"
+            | "accesstoken"
+            | "p"
+    )
+}
+
+fn is_bearer(word: &str) -> bool {
+    word.eq_ignore_ascii_case("bearer")
+}
+
+/// Words of a command with secret-looking values removed. Matches `hideSecrets`.
+fn hide_secrets(words: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(words.len());
+    let mut index = 0;
+    while index < words.len() {
+        let word = words[index];
+        if let Some(name) = assignment_name(word) {
+            out.push(format!("{name}=…"));
+        } else if let Some((flag, _)) = word.split_once('=')
+            && is_secret_option(flag)
+        {
+            out.push(format!("{flag}=…"));
+        } else if is_bearer(word) || is_secret_option(word) {
+            out.push(word.to_owned());
+            if let Some(next) = words.get(index + 1)
+                && (is_bearer(word) || !next.starts_with('-'))
+            {
+                out.push("…".into());
+                index += 1;
+            }
+        } else {
+            out.push(redact_url_word(word));
+        }
+        index += 1;
+    }
+    out
+}
+
+fn redact_url_word(word: &str) -> String {
+    if word.contains("://") {
+        host_of(word)
+    } else {
+        word.to_owned()
+    }
+}
+
+/// Host of an http(s) URL, with userinfo and path removed. Anything else is shortened.
+fn host_of(url: &str) -> String {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let (rest, default_port) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (rest, Some("443"))
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (rest, Some("80"))
+    } else if lower.starts_with("https://") || lower.starts_with("http://") {
+        let rest = if lower.starts_with("https://") {
+            &trimmed["https://".len()..]
+        } else {
+            &trimmed["http://".len()..]
+        };
+        let port = if lower.starts_with("https://") {
+            Some("443")
+        } else {
+            Some("80")
+        };
+        (rest, port)
+    } else {
+        return shorten(trimmed, 40);
+    };
+    let hostport = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let hostport = hostport
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(hostport);
+    if hostport.is_empty() {
+        return shorten(trimmed, 40);
+    }
+    let host = if let Some(inner) = hostport.strip_prefix('[') {
+        inner.split(']').next().unwrap_or("").to_owned()
+    } else if let Some((name, port)) = hostport.rsplit_once(':') {
+        if default_port == Some(port) {
+            name.to_owned()
+        } else {
+            hostport.to_owned()
+        }
+    } else {
+        hostport.to_owned()
+    };
+    if host.is_empty() {
+        shorten(trimmed, 40)
+    } else {
+        host
+    }
+}
+
+/// First four words, secrets removed, cut at 48 characters. Matches `firstWords`.
+fn first_words(command: &str) -> String {
+    let parts = hide_secrets(&unwrap_shell(command).split_whitespace().collect::<Vec<_>>());
+    let head = parts.iter().take(4).cloned().collect::<Vec<_>>().join(" ");
+    let shown = if parts.len() > 4 {
+        format!("{head} …")
+    } else {
+        head
+    };
+    shorten(&shown, 48)
+}
+
+// ---- AppState methods ------------------------------------------------------
+
+fn calls_action(calls: Vec<Call>) -> KeyAction {
+    if calls.is_empty() {
+        KeyAction::None
+    } else {
+        KeyAction::Calls(calls)
+    }
+}
+
+fn run_view<'a>(
+    company_id: &'a CompanyId,
+    api_level: u32,
+    connected: bool,
+    data: &'a CompanyData,
+) -> follow::RunView<'a> {
+    follow::RunView {
+        company_id,
+        api_level,
+        connected,
+        runs: &data.runs,
+        unseen_failed: &data.unseen_failed,
+        tasks: &data.tasks,
+        agents: &data.agents,
+        approvals: &data.approvals,
+        decided: data.decided.as_deref(),
+        decided_failed: data.decided_failed,
+        run_logs: &data.run_logs,
+    }
+}
+
+impl AppState {
+    pub fn is_first_company(&self) -> bool {
+        matches!(self.connection, ConnectionStatus::Connected) && self.companies.is_empty()
+    }
+
+    pub fn apply_action_result(&mut self, result: ActionResult) -> ActionPostEffect {
+        match result {
+            ActionResult::CreateCompany(Ok(company)) => {
+                let id = company.id.clone();
+                self.first_company = FirstCompanyForm::default();
+                upsert_by_id(&mut self.companies, company, |c| &c.id, false);
+                self.active_company_id = Some(id.clone());
+                self.company_data = CompanyData::default();
+                self.browse = browse::Browse::default();
+                self.follow = follow::Follow::default();
+                self.team = crate::team::Team::default();
+                self.memory = crate::memory::Memory::default();
+                self.screen = Screen::Home;
+                self.scroll = 0;
+                self.selected_need = 0;
+                self.status_notice = None;
+                ActionPostEffect::SubscribeAndLoad(id)
+            }
+            ActionResult::CreateCompany(Err(msg)) => {
+                self.first_company.fail(msg);
+                ActionPostEffect::None
+            }
+            ActionResult::DecideApproval(Ok(approval)) => {
+                let notice = match &self.dialog {
+                    Some(Dialog::Approve(d)) => Some(d.decided_message()),
+                    _ => None,
+                };
+                self.dialog = None;
+                self.note_decided(approval);
+                self.status_notice = notice;
+                self.clamp_selected_need();
+                ActionPostEffect::None
+            }
+            ActionResult::DecideApproval(Err((code, msg))) => {
+                if let Some(Dialog::Approve(d)) = self.dialog.as_mut() {
+                    d.fail(code, &msg);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::AcknowledgeFault(Ok(())) => {
+                self.dialog = None;
+                self.company_data.budgets.fault = None;
+                self.status_notice = Some("Spend fault acknowledged. Runs can start again.".into());
+                self.clamp_selected_need();
+                ActionPostEffect::RefreshCompanySummary
+            }
+            ActionResult::AcknowledgeFault(Err((code, msg))) => {
+                if let Some(Dialog::AcknowledgeFault(d)) = self.dialog.as_mut() {
+                    d.fail(code, &msg);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::SetBudget(Ok(budget)) => {
+                let subject = match &self.dialog {
+                    Some(Dialog::Budget(d)) => d.subject.clone(),
+                    _ => "the company".into(),
+                };
+                self.dialog = None;
+                upsert_by_id(
+                    &mut self.company_data.budgets.budgets,
+                    budget.clone(),
+                    |b| &b.id,
+                    false,
+                );
+                self.status_notice = Some(format!(
+                    "Saved monthly budget of {} for {subject}.",
+                    format_money_e7(budget.limit_e7)
+                ));
+                self.clamp_selected_need();
+                ActionPostEffect::RefreshCompanySummary
+            }
+            ActionResult::SetBudget(Err(msg)) => {
+                if let Some(Dialog::Budget(d)) = self.dialog.as_mut() {
+                    d.fail(&msg);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::CreateTask(Ok(task)) => {
+                self.dialog = None;
+                let notice = format!("Created task #{}: {}.", task.number, task.title);
+                upsert_by_id(&mut self.company_data.tasks, task, |t| &t.id, false);
+                self.status_notice = Some(notice);
+                ActionPostEffect::None
+            }
+            ActionResult::CreateTask(Err(msg)) => {
+                if let Some(Dialog::CreateTask(d)) = self.dialog.as_mut() {
+                    d.fail(&msg);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::Comment { company_id, result } => {
+                if self.same_company(&company_id) {
+                    browse::comment_finished(&mut self.browse, result);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::UpdateTask { company_id, result } => {
+                if self.same_company(&company_id) {
+                    match result {
+                        Ok(task) => {
+                            browse::update_finished(&mut self.browse, true, String::new());
+                            upsert_by_id(
+                                &mut self.company_data.tasks,
+                                task,
+                                |task| &task.id,
+                                false,
+                            );
+                        }
+                        Err(message) => browse::update_finished(&mut self.browse, false, message),
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::RunNow { company_id, result } => {
+                if self.same_company(&company_id) {
+                    if matches!(self.team.overlay, Some(crate::team::TeamOverlay::RunNow(_))) {
+                        if let Some(notice) = crate::team::run_now_finished(&mut self.team, result)
+                        {
+                            self.status_notice = Some(notice);
+                        }
+                    } else {
+                        match result {
+                            Ok(()) => {
+                                let name = match &self.browse.overlay {
+                                    Some(browse::Overlay::RunNow(confirm)) => {
+                                        confirm.agent_name.clone()
+                                    }
+                                    _ => "The agent".into(),
+                                };
+                                browse::run_now_finished(&mut self.browse, true, String::new());
+                                self.status_notice = Some(format!("Wakeup queued for {name}."));
+                            }
+                            Err(message) => {
+                                browse::run_now_finished(&mut self.browse, false, message)
+                            }
+                        }
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MarkSeen {
+                company_id,
+                run_id,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    let settled = match &result {
+                        Ok(_) => true,
+                        Err((Some(ErrorCode::Internal), _)) | Err((None, _)) => false,
+                        Err((Some(_), _)) => true,
+                    };
+                    browse::mark_seen_finished(&mut self.browse, &run_id, settled);
+                    if let Ok(run) = result {
+                        if let Some(existing) = self
+                            .company_data
+                            .runs
+                            .iter_mut()
+                            .find(|item| item.id == run.id)
+                        {
+                            *existing = run.clone();
+                        }
+                        update_unseen_failed(&mut self.company_data.unseen_failed, &run);
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::Comments {
+                company_id,
+                task_id,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    browse::comments_loaded(&mut self.browse, &task_id, result);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::CancelRun { company_id, result } => {
+                if self.same_company(&company_id) {
+                    match result {
+                        Ok(()) => {
+                            follow::cancel_finished(&mut self.follow, true, String::new());
+                            self.status_notice = Some("Cancelling this run.".into());
+                        }
+                        Err(message) => follow::cancel_finished(&mut self.follow, false, message),
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::Approvals { company_id, result } => {
+                if self.same_company(&company_id) {
+                    self.follow.approvals_inflight = false;
+                    match result {
+                        Ok(list) => {
+                            let mut merged = list;
+                            if let Some(local) = self.company_data.decided.take() {
+                                for approval in local {
+                                    if approval.status == ApprovalStatus::Pending {
+                                        continue;
+                                    }
+                                    if let Some(slot) =
+                                        merged.iter_mut().find(|item| item.id == approval.id)
+                                    {
+                                        if slot.status == ApprovalStatus::Pending {
+                                            *slot = approval;
+                                        }
+                                    } else {
+                                        merged.insert(0, approval);
+                                    }
+                                }
+                            }
+                            self.company_data.decided = Some(merged);
+                            self.company_data.decided_loaded = true;
+                            self.company_data.decided_failed = false;
+                        }
+                        Err(()) => {
+                            if !self.company_data.decided_loaded {
+                                self.company_data.decided_failed = true;
+                            }
+                        }
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::CreateAgent { company_id, result } => {
+                if self.same_company(&company_id) {
+                    if let Ok(ref agent) = result {
+                        upsert_by_id(
+                            &mut self.company_data.agents,
+                            agent.clone(),
+                            |a| &a.id,
+                            false,
+                        );
+                    }
+                    if let Some(notice) = crate::team::create_agent_finished(&mut self.team, result)
+                    {
+                        self.status_notice = Some(notice);
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::UpdateAgent { company_id, result } => {
+                if self.same_company(&company_id) {
+                    if let Ok(ref agent) = result {
+                        upsert_by_id(
+                            &mut self.company_data.agents,
+                            agent.clone(),
+                            |a| &a.id,
+                            false,
+                        );
+                    }
+                    if let Some(notice) = crate::team::update_agent_finished(&mut self.team, result)
+                    {
+                        self.status_notice = Some(notice);
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::CreateProject { company_id, result } => {
+                if self.same_company(&company_id) {
+                    if let Ok(ref project) = result {
+                        upsert_by_id(
+                            &mut self.company_data.projects,
+                            project.clone(),
+                            |p| &p.id,
+                            false,
+                        );
+                        self.company_data.projects_known = true;
+                    }
+                    if let Some(notice) = crate::team::project_saved(&mut self.team, true, result) {
+                        self.status_notice = Some(notice);
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::UpdateProject { company_id, result } => {
+                if self.same_company(&company_id) {
+                    if let Ok(ref project) = result {
+                        upsert_by_id(
+                            &mut self.company_data.projects,
+                            project.clone(),
+                            |p| &p.id,
+                            false,
+                        );
+                        self.company_data.projects_known = true;
+                    }
+                    if let Some(notice) = crate::team::project_saved(&mut self.team, false, result)
+                    {
+                        self.status_notice = Some(notice);
+                    }
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemoryPageRead {
+                company_id,
+                path,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    crate::memory::page_read_finished(&mut self.memory, &path, result);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemoryPageWritten {
+                company_id,
+                path,
+                creating,
+                result,
+            } => {
+                if !self.same_company(&company_id) {
+                    return ActionPostEffect::None;
+                }
+                let outcome =
+                    crate::memory::page_written_finished(&mut self.memory, &path, creating, result);
+                let saved = outcome.notice.is_some();
+                if let Some(notice) = outcome.notice {
+                    self.status_notice = Some(notice);
+                }
+                match (saved, outcome.calls.is_empty()) {
+                    (true, true) => ActionPostEffect::RefreshCompanySummary,
+                    (true, false) => ActionPostEffect::RefreshAndCalls(outcome.calls),
+                    (false, false) => ActionPostEffect::Calls(outcome.calls),
+                    (false, true) => ActionPostEffect::None,
+                }
+            }
+            ActionResult::MemoryPageDeleted {
+                company_id,
+                path,
+                result,
+            } => {
+                if self.same_company(&company_id)
+                    && let Some(notice) =
+                        crate::memory::page_deleted_finished(&mut self.memory, &path, result)
+                {
+                    self.company_data
+                        .memory_pages
+                        .retain(|page| page.path != path);
+                    self.status_notice = Some(notice);
+                    return ActionPostEffect::RefreshCompanySummary;
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemorySearchResults {
+                company_id,
+                query,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    crate::memory::search_finished(&mut self.memory, &query, result);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemoryChangesLoaded {
+                company_id,
+                append,
+                path,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    crate::memory::changes_loaded(
+                        &mut self.memory,
+                        append,
+                        path.as_deref(),
+                        result,
+                    );
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemoryDiffLoaded {
+                company_id,
+                change_id,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    crate::memory::diff_loaded(&mut self.memory, &change_id, result);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemoryChangeUndone {
+                company_id,
+                change_id: _,
+                result,
+            } => {
+                if self.same_company(&company_id)
+                    && let Some((notice, calls)) =
+                        crate::memory::undo_finished(&mut self.memory, &company_id, result)
+                {
+                    self.status_notice = Some(notice);
+                    return if calls.is_empty() {
+                        ActionPostEffect::RefreshCompanySummary
+                    } else {
+                        ActionPostEffect::RefreshAndCalls(calls)
+                    };
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemoryProposalApproved {
+                company_id,
+                proposal_id,
+                result,
+            } => {
+                if self.same_company(&company_id)
+                    && let Some(notice) =
+                        crate::memory::proposal_approved(&mut self.memory, &proposal_id, result)
+                {
+                    self.company_data.proposals.retain(|p| p.id != proposal_id);
+                    self.status_notice = Some(notice);
+                    return ActionPostEffect::RefreshCompanySummary;
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemoryProposalRejected {
+                company_id,
+                proposal_id,
+                result,
+            } => {
+                if self.same_company(&company_id)
+                    && let Some(notice) =
+                        crate::memory::proposal_rejected(&mut self.memory, &proposal_id, result)
+                {
+                    self.company_data.proposals.retain(|p| p.id != proposal_id);
+                    self.status_notice = Some(notice);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::Spending { company_id, result } => {
+                if !self.same_company(&company_id) {
+                    return ActionPostEffect::None;
+                }
+                let applied = crate::spending::apply(&mut self.spending, result);
+                if let Some(id) = applied.removed_budget {
+                    self.company_data.budgets.budgets.retain(|b| b.id != id);
+                }
+                if let Some(notice) = applied.notice {
+                    self.status_notice = Some(notice);
+                }
+                let rows = self.spending.row_count(self.company_data.agents.len());
+                self.spending.index = self.spending.index.min(rows.saturating_sub(1));
+                if applied.refresh || applied.agents_changed {
+                    ActionPostEffect::RefreshCompanySummary
+                } else {
+                    ActionPostEffect::None
+                }
+            }
+            ActionResult::Connectors { company_id, result } => {
+                if !self.same_company(&company_id) {
+                    return ActionPostEffect::None;
+                }
+                let applied = crate::connectors::apply(&mut self.connectors, &company_id, result);
+                if let Some(notice) = applied.notice {
+                    self.status_notice = Some(notice);
+                }
+                if applied.calls.is_empty() {
+                    ActionPostEffect::None
+                } else {
+                    ActionPostEffect::Calls(
+                        applied
+                            .calls
+                            .into_iter()
+                            .map(|call| Call::Connectors {
+                                company_id: company_id.clone(),
+                                call,
+                            })
+                            .collect(),
+                    )
+                }
+            }
+            ActionResult::Activity { company_id, result } => {
+                if self.same_company(&company_id) {
+                    self.activity.apply(result);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::Settings(result) => {
+                let applied = self.settings.apply(*result);
+                if let Some(notice) = applied.notice {
+                    self.status_notice = Some(notice);
+                }
+                let calls: Vec<Call> = applied.calls.into_iter().map(Call::Settings).collect();
+                match (calls.is_empty(), applied.agents_changed) {
+                    (true, false) => ActionPostEffect::None,
+                    (true, true) => ActionPostEffect::RefreshCompanySummary,
+                    (false, false) => ActionPostEffect::Calls(calls),
+                    (false, true) => ActionPostEffect::RefreshAndCalls(calls),
+                }
+            }
+            ActionResult::Computers(result) => self.apply_computers_result(*result),
+        }
+    }
+
+    /// The answer of a `remotes.*` call, which went through this computer's control socket.
+    fn apply_computers_result(
+        &mut self,
+        result: crate::settings::ComputersResult,
+    ) -> ActionPostEffect {
+        use crate::settings::{ComputersCall, ComputersResult};
+        if let Some(notice) = self.settings.apply_computers(&result) {
+            self.status_notice = Some(notice);
+        }
+        match result {
+            ComputersResult::Listed(Ok(list)) => {
+                let gone = self.computers.set_list(list.remotes, Some(list.local_name));
+                if gone {
+                    self.status_notice =
+                        Some("That computer was removed. Showing This computer.".into());
+                    return ActionPostEffect::SwitchComputer(None);
+                }
+                ActionPostEffect::None
+            }
+            ComputersResult::Listed(Err(message)) => {
+                self.computers.error = Some(message);
+                ActionPostEffect::None
+            }
+            // Any change reads the list again, so the picker and the sidebar are right.
+            ComputersResult::Added(Ok(_))
+            | ComputersResult::Renamed(Ok(_))
+            | ComputersResult::Removed { result: Ok(()), .. } => {
+                ActionPostEffect::Calls(vec![Call::Computers(ComputersCall::List)])
+            }
+            _ => ActionPostEffect::None,
+        }
+    }
+
+    /// While an install runs and Settings shows the tools, they are read again once a second.
+    pub fn poll_settings(&mut self, now_ms: i64) -> Option<Call> {
+        if self.screen != Screen::Settings
+            || !matches!(self.connection, ConnectionStatus::Connected)
+            || self.computers.blocked()
+        {
+            return None;
+        }
+        self.settings.poll(now_ms).map(Call::Settings)
+    }
+
+    /// The computer on show stopped answering, or turned this device away.
+    pub fn show_computer_problem(&mut self, problem: crate::problems::Problem) {
+        let name = self.computers.active_name();
+        let device = self
+            .computers
+            .active_remote()
+            .map(|remote| remote.device_id.clone());
+        self.connection = ConnectionStatus::Disconnected(problem.title.clone());
+        self.computers.phase =
+            crate::computers::Phase::Problem(Box::new(crate::computers::ProblemView {
+                problem,
+                name,
+                connect_device_id: device,
+            }));
+    }
+
+    /// `remotes.changed` from this computer's control socket. True when the computer on show was
+    /// removed, so the owner must be brought back to this one.
+    pub fn apply_control_event(&mut self, frame: &InstallEventFrame) -> bool {
+        match &frame.event {
+            InstallEvent::RemotesChanged { remotes } => {
+                let gone = self.computers.set_list(remotes.clone(), None);
+                if gone {
+                    self.status_notice =
+                        Some("That computer was removed. Showing This computer.".into());
+                }
+                gone
+            }
+            InstallEvent::ConnectChanged { .. } => false,
+        }
+    }
+
+    fn same_company(&self, company_id: &CompanyId) -> bool {
+        self.active_company_id.as_ref() == Some(company_id)
+    }
+
+    pub fn task_view<'a>(&'a self, company_id: &'a CompanyId) -> browse::View<'a> {
+        browse::View {
+            company_id,
+            api_level: self.api_level,
+            connected: matches!(self.connection, ConnectionStatus::Connected),
+            tasks: &self.company_data.tasks,
+            runs: &self.company_data.runs,
+            unseen_failed: &self.company_data.unseen_failed,
+            approvals: &self.company_data.approvals,
+            agents: &self.company_data.agents,
+            projects: &self.company_data.projects,
+            projects_known: self.company_data.projects_known,
+            run_logs: &self.company_data.run_logs,
+        }
+    }
+
+    /// Calls to repeat after a snapshot replaces the open task's comments and logs.
+    /// A settled seen-mark is not sent again.
+    pub fn reload_open_task(&mut self) -> Vec<Call> {
+        let Some(company_id) = self.active_company_id.clone() else {
+            return Vec::new();
+        };
+        let view = browse::View {
+            company_id: &company_id,
+            api_level: self.api_level,
+            connected: matches!(self.connection, ConnectionStatus::Connected),
+            tasks: &self.company_data.tasks,
+            runs: &self.company_data.runs,
+            unseen_failed: &self.company_data.unseen_failed,
+            approvals: &self.company_data.approvals,
+            agents: &self.company_data.agents,
+            projects: &self.company_data.projects,
+            projects_known: self.company_data.projects_known,
+            run_logs: &self.company_data.run_logs,
+        };
+        browse::reload_open(&mut self.browse, &view)
+    }
+
+    /// Calls to repeat after a snapshot replaces company data.
+    /// A settled seen-mark is not sent again. A failed decided-load can be asked again.
+    pub fn after_snapshot(&mut self) -> Vec<Call> {
+        self.follow.approvals_inflight = false;
+        let mut calls = Vec::new();
+        if self.browse.open_id.is_some() {
+            calls.extend(self.reload_open_task());
+        }
+        if let KeyAction::Calls(more) = self.start_decided_load() {
+            calls.extend(more);
+        }
+        if let (Some(run_id), Some(company_id)) =
+            (self.follow.open_run.clone(), self.active_company_id.clone())
+        {
+            let connected = matches!(self.connection, ConnectionStatus::Connected);
+            let api_level = self.api_level;
+            let extra = {
+                let view = run_view(&company_id, api_level, connected, &self.company_data);
+                follow::reload_open_run(&mut self.browse, &view, &run_id)
+            };
+            calls.extend(extra);
+        }
+        calls
+    }
+
+    pub fn clamp_selected_need(&mut self) {
+        let len = self
+            .agents_state()
+            .map(|res| visible_needs(&res.needs, self.show_all_needs).len())
+            .unwrap_or(0);
+        if len == 0 {
+            self.selected_need = 0;
+        } else if self.selected_need >= len {
+            self.selected_need = len - 1;
+        }
+    }
+
+    pub fn agents_state(&self) -> Option<AgentsStateResult> {
+        if self.active_company_id.is_none() || !self.company_data.loaded {
+            return None;
+        }
+        Some(compute_agents_state(&AgentsStateInput {
+            agents: &self.company_data.agents,
+            approvals: &self.company_data.approvals,
+            proposals: &self.company_data.proposals,
+            budgets: &self.company_data.budgets,
+            unseen_failed: &self.company_data.unseen_failed,
+            runs: &self.company_data.runs,
+            harnesses: self.harnesses.as_deref(),
+            harness_waiting: Some(&self.company_data.harness_waiting),
+        }))
+    }
+
+    pub fn active_company(&self) -> Option<&Company> {
+        let id = self.active_company_id.as_ref()?;
+        self.companies.iter().find(|c| &c.id == id)
+    }
+
+    pub fn spend_line(&self) -> Option<String> {
+        let rows = self.company_data.costs.as_ref()?;
+        let mut counted_e7: i64 = 0;
+        let mut has_unpriced = false;
+        for row in rows {
+            counted_e7 = counted_e7
+                .saturating_add(row.cost_e7)
+                .saturating_add(row.estimated_cost_e7);
+            if row.unpriced_input_tokens > 0 || row.unpriced_output_tokens > 0 {
+                has_unpriced = true;
+            }
+        }
+        let budget = self
+            .company_data
+            .budgets
+            .budgets
+            .iter()
+            .find(|b| b.scope == BudgetScope::Company);
+        let amount = format_money_e7(counted_e7);
+        let unpriced = if has_unpriced { ", some unpriced" } else { "" };
+        Some(match budget {
+            Some(b) => format!(
+                "{amount} of {} this month{unpriced}",
+                format_money_e7(b.limit_e7)
+            ),
+            None => format!("{amount} this month{unpriced}"),
+        })
+    }
+
+    pub fn open_task_count(&self) -> Option<usize> {
+        if !self.company_data.loaded {
+            return None;
+        }
+        Some(
+            self.company_data
+                .tasks
+                .iter()
+                .filter(|t| !t.status.is_closed())
+                .count(),
+        )
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> KeyAction {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return KeyAction::Quit;
+        }
+
+        // A key still held after a switch of computer does nothing until another key.
+        if self.computers.swallow_held(key.code) {
+            return KeyAction::None;
+        }
+        if self.computers.picker.is_some() {
+            return self.picker_key(key);
+        }
+        // A computer that is connecting or has a problem has no screens to act on.
+        if self.computers.blocked() {
+            return self.blocked_key(key);
+        }
+
+        // First company screen owns all input until a company exists.
+        if self.is_first_company() {
+            // Esc leaves a computer that has no company to this one, or opens the switcher.
+            if key.code == KeyCode::Esc && self.computers.switcher_visible() {
+                self.computers.open_picker();
+                return KeyAction::None;
+            }
+            return match self.first_company.handle_key(key) {
+                Some(params) => KeyAction::CreateCompany(params),
+                None => KeyAction::None,
+            };
+        }
+
+        // Active modal dialog owns all input (except Ctrl-C above).
+        if let Some(dialog) = self.dialog.as_mut() {
+            return match dialog.handle_key(key) {
+                DialogOutcome::None => KeyAction::None,
+                DialogOutcome::Close => {
+                    self.dialog = None;
+                    KeyAction::None
+                }
+                DialogOutcome::DecideApproval(params) => KeyAction::DecideApproval(params),
+                DialogOutcome::AcknowledgeFault(params) => {
+                    self.hold_spending_key();
+                    KeyAction::AcknowledgeFault(params)
+                }
+                DialogOutcome::SetBudget(params) => {
+                    self.hold_spending_key();
+                    KeyAction::SetBudget(params)
+                }
+                DialogOutcome::CreateTask(params) => KeyAction::CreateTask(params),
+            };
+        }
+
+        // Help overlay intercepts everything except Esc / ? / q.
+        if self.help_open {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter | KeyCode::Backspace => {
+                    self.help_open = false;
+                }
+                KeyCode::Char('q') => return KeyAction::Quit,
+                _ => {}
+            }
+            return KeyAction::None;
+        }
+
+        // Company switcher overlay.
+        if self.company_picker_open {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('c') => self.company_picker_open = false,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if !self.companies.is_empty() {
+                        self.company_picker_index =
+                            (self.company_picker_index + 1) % self.companies.len();
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if !self.companies.is_empty() {
+                        self.company_picker_index = self
+                            .company_picker_index
+                            .checked_sub(1)
+                            .unwrap_or(self.companies.len() - 1);
+                    }
+                }
+                KeyCode::Enter => {
+                    self.company_picker_open = false;
+                    if let Some(company) = self.companies.get(self.company_picker_index) {
+                        let id = company.id.clone();
+                        if self.active_company_id.as_ref() != Some(&id) {
+                            return KeyAction::SwitchCompany(id);
+                        }
+                    }
+                }
+                KeyCode::Char('q') => return KeyAction::Quit,
+                _ => {}
+            }
+            return KeyAction::None;
+        }
+
+        // More menu overlay.
+        if self.more_open {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('m') => self.more_open = false,
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.more_index = (self.more_index + 1) % Screen::MORE.len();
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.more_index = self
+                        .more_index
+                        .checked_sub(1)
+                        .unwrap_or(Screen::MORE.len() - 1);
+                }
+                KeyCode::Enter => {
+                    let screen = Screen::MORE[self.more_index];
+                    self.more_open = false;
+                    return self.go_screen(screen);
+                }
+                KeyCode::Char('q') => return KeyAction::Quit,
+                code => {
+                    if let Some(screen) = screen_for_shortcut(code) {
+                        self.more_open = false;
+                        return self.go_screen(screen);
+                    }
+                }
+            }
+            return KeyAction::None;
+        }
+
+        if self.screen == Screen::Tasks
+            && let Some(action) = self.tasks_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Runs
+            && let Some(action) = self.runs_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Approvals
+            && let Some(action) = self.approvals_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Team
+            && let Some(action) = self.team_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Projects
+            && let Some(action) = self.projects_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Memory
+            && let Some(action) = self.memory_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Spending
+            && let Some(action) = self.spending_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Connectors
+            && let Some(action) = self.connectors_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Activity
+            && let Some(action) = self.activity_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Settings
+            && let Some(action) = self.settings_key(key)
+        {
+            return action;
+        }
+
+        // Home-specific actions (M2). None of these send an RPC directly: every mutating
+        // action opens a confirmation or form dialog first.
+        if self.screen == Screen::Home {
+            match key.code {
+                KeyCode::Esc => {
+                    self.status_notice = None;
+                    return KeyAction::None;
+                }
+                KeyCode::Char('a') => {
+                    self.open_approve_dialog();
+                    return KeyAction::None;
+                }
+                KeyCode::Char('b') => {
+                    self.open_budget_dialog();
+                    return KeyAction::None;
+                }
+                KeyCode::Char('K') => {
+                    self.open_acknowledge_dialog();
+                    return KeyAction::None;
+                }
+                KeyCode::Char('n') => {
+                    self.open_create_task_dialog(None);
+                    return KeyAction::None;
+                }
+                KeyCode::Enter => {
+                    return self.activate_selected_need();
+                }
+                KeyCode::Char('e') => {
+                    self.show_all_needs = !self.show_all_needs;
+                    self.clamp_selected_need();
+                    return KeyAction::None;
+                }
+                KeyCode::Char('J') => {
+                    self.scroll = self.scroll.saturating_add(1);
+                    return KeyAction::None;
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    let count = self.visible_need_count();
+                    if count > 0 && self.selected_need + 1 < count {
+                        self.selected_need += 1;
+                    } else {
+                        self.scroll = self.scroll.saturating_add(1);
+                    }
+                    return KeyAction::None;
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if self.scroll > 0 {
+                        self.scroll = self.scroll.saturating_sub(1);
+                    } else if self.selected_need > 0 {
+                        self.selected_need -= 1;
+                    } else if key.code == KeyCode::Char('k') && self.first_need_is_spend_fault() {
+                        self.open_acknowledge_dialog();
+                    }
+                    return KeyAction::None;
+                }
+                _ => {}
+            }
+        }
+
+        if self.viewing_log() {
+            match key.code {
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.nudge_scroll(1);
+                    return KeyAction::None;
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.nudge_scroll(-1);
+                    return KeyAction::None;
+                }
+                KeyCode::PageDown => {
+                    self.nudge_scroll(8);
+                    return KeyAction::None;
+                }
+                KeyCode::PageUp => {
+                    self.nudge_scroll(-8);
+                    return KeyAction::None;
+                }
+                KeyCode::Home => {
+                    self.tail_follow = false;
+                    self.scroll = 0;
+                    return KeyAction::None;
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    self.scroll = self.scroll_rows.get();
+                    self.tail_follow = self.is_live_log();
+                    return KeyAction::None;
+                }
+                _ => {}
+            }
+        }
+
+        match key.code {
+            KeyCode::Char('q') => KeyAction::Quit,
+            KeyCode::Char('?') => {
+                self.help_open = true;
+                KeyAction::None
+            }
+            KeyCode::Char('m') => {
+                self.more_open = true;
+                KeyAction::None
+            }
+            KeyCode::Char('c') => {
+                if self.companies.len() > 1 {
+                    self.company_picker_index = self
+                        .active_company_id
+                        .as_ref()
+                        .and_then(|id| self.companies.iter().position(|c| &c.id == id))
+                        .unwrap_or(0);
+                    self.company_picker_open = true;
+                }
+                KeyAction::None
+            }
+            KeyCode::Char('C') => {
+                self.computers.open_picker();
+                KeyAction::None
+            }
+            KeyCode::Char('r') => KeyAction::Refresh,
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.scroll = self.scroll.saturating_add(1);
+                KeyAction::None
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.scroll = self.scroll.saturating_sub(1);
+                KeyAction::None
+            }
+            KeyCode::PageDown => {
+                self.scroll = self.scroll.saturating_add(8);
+                KeyAction::None
+            }
+            KeyCode::PageUp => {
+                self.scroll = self.scroll.saturating_sub(8);
+                KeyAction::None
+            }
+            KeyCode::Home => {
+                self.scroll = 0;
+                self.selected_need = 0;
+                KeyAction::None
+            }
+            code => {
+                if let Some(screen) = screen_for_shortcut(code) {
+                    self.go_screen(screen)
+                } else {
+                    KeyAction::None
+                }
+            }
+        }
+    }
+
+    fn visible_need_count(&self) -> usize {
+        self.agents_state()
+            .map(|res| visible_needs(&res.needs, self.show_all_needs).len())
+            .unwrap_or(0)
+    }
+
+    fn first_need_is_spend_fault(&self) -> bool {
+        self.agents_state()
+            .is_some_and(|res| matches!(res.needs.first(), Some(NeedItem::SpendFault { .. })))
+    }
+
+    fn selected_visible_need(&self) -> Option<NeedItem> {
+        let res = self.agents_state()?;
+        let shown = visible_needs(&res.needs, self.show_all_needs);
+        let idx = self.selected_need.min(shown.len().saturating_sub(1));
+        shown.get(idx).cloned()
+    }
+
+    fn open_approve_for(&mut self, approval: Approval) {
+        let Some(company_id) = self.active_company_id.clone() else {
+            return;
+        };
+        let agent_name = self
+            .company_data
+            .agents
+            .iter()
+            .find(|a| a.id == approval.agent_id)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "An agent".into());
+        let task = approval
+            .task_id
+            .as_ref()
+            .and_then(|tid| self.company_data.tasks.iter().find(|t| &t.id == tid));
+        self.dialog = Some(Dialog::Approve(Box::new(ApproveDialog::new(
+            company_id, approval, agent_name, task,
+        ))));
+    }
+
+    fn open_approve_dialog(&mut self) {
+        if let Some(NeedItem::Approval { approval }) = self.selected_visible_need() {
+            self.open_approve_for(approval);
+            return;
+        }
+        let Some(res) = self.agents_state() else {
+            return;
+        };
+        if let Some(NeedItem::Approval { approval }) = res
+            .needs
+            .into_iter()
+            .find(|item| matches!(item, NeedItem::Approval { .. }))
+        {
+            self.open_approve_for(approval);
+        }
+    }
+
+    fn open_acknowledge_dialog(&mut self) {
+        let Some(company_id) = self.active_company_id.clone() else {
+            return;
+        };
+        let Some(res) = self.agents_state() else {
+            return;
+        };
+        if let Some(NeedItem::SpendFault { fault }) = res
+            .needs
+            .into_iter()
+            .find(|item| matches!(item, NeedItem::SpendFault { .. }))
+        {
+            self.dialog = Some(Dialog::AcknowledgeFault(AcknowledgeDialog::new(
+                company_id, fault,
+            )));
+        }
+    }
+
+    fn open_budget_for(&mut self, scope: BudgetScope, agent: Option<&Agent>) {
+        let Some(company_id) = self.active_company_id.clone() else {
+            return;
+        };
+        let existing = match (scope, agent) {
+            (BudgetScope::Company, _) => self
+                .company_data
+                .budgets
+                .budgets
+                .iter()
+                .find(|b| b.scope == BudgetScope::Company),
+            (BudgetScope::Agent, Some(a)) => self
+                .company_data
+                .budgets
+                .budgets
+                .iter()
+                .find(|b| b.scope == BudgetScope::Agent && b.agent_id.as_ref() == Some(&a.id)),
+            _ => None,
+        };
+        self.dialog = Some(Dialog::Budget(BudgetDialog::new(
+            company_id, scope, agent, existing,
+        )));
+    }
+
+    fn open_budget_dialog(&mut self) {
+        match self.selected_visible_need() {
+            Some(NeedItem::CompanyBudget { .. }) => {
+                self.open_budget_for(BudgetScope::Company, None);
+                return;
+            }
+            Some(NeedItem::HeldAgent { agent }) => {
+                self.open_budget_for(BudgetScope::Agent, Some(&agent));
+                return;
+            }
+            _ => {}
+        }
+        let Some(res) = self.agents_state() else {
+            return;
+        };
+        for item in res.needs {
+            match item {
+                NeedItem::CompanyBudget { .. } => {
+                    self.open_budget_for(BudgetScope::Company, None);
+                    return;
+                }
+                NeedItem::HeldAgent { agent } => {
+                    self.open_budget_for(BudgetScope::Agent, Some(&agent));
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn open_create_task_dialog(&mut self, parent: Option<TaskId>) {
+        self.open_create_task_dialog_with(parent, None);
+    }
+
+    fn open_create_task_dialog_with(&mut self, parent: Option<TaskId>, assignee: Option<&AgentId>) {
+        let Some(company_id) = self.active_company_id.clone() else {
+            return;
+        };
+        let parent_label = parent.as_ref().and_then(|id| {
+            self.company_data
+                .tasks
+                .iter()
+                .find(|task| &task.id == id)
+                .map(|task| format!("#{} {}", task.number, task.title))
+        });
+        let mut dialog = TaskCreateDialog::new(
+            company_id,
+            &self.company_data.agents,
+            &self.company_data.projects,
+            self.company_data.projects_known,
+        );
+        if let Some(agent_id) = assignee {
+            dialog.select_assignee(agent_id);
+        }
+        dialog.parent_task_id = parent;
+        dialog.parent_label = parent_label;
+        self.dialog = Some(Dialog::CreateTask(dialog));
+    }
+
+    fn tasks_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let open_before = self.browse.open_id.clone();
+        let effect = {
+            let view = browse::View {
+                company_id: &company_id,
+                api_level: self.api_level,
+                connected: matches!(self.connection, ConnectionStatus::Connected),
+                tasks: &self.company_data.tasks,
+                runs: &self.company_data.runs,
+                unseen_failed: &self.company_data.unseen_failed,
+                approvals: &self.company_data.approvals,
+                agents: &self.company_data.agents,
+                projects: &self.company_data.projects,
+                projects_known: self.company_data.projects_known,
+                run_logs: &self.company_data.run_logs,
+            };
+            browse::on_key(&mut self.browse, key, &view)?
+        };
+        if self.browse.open_id != open_before {
+            self.scroll = 0;
+            self.scroll_rows.set(0);
+            self.tail_follow = self.task_has_running_run();
+        }
+        Some(match effect {
+            browse::Effect::Handled => KeyAction::None,
+            browse::Effect::ClearNotice => {
+                self.status_notice = None;
+                KeyAction::None
+            }
+            browse::Effect::Calls(calls) => {
+                if calls.is_empty() {
+                    KeyAction::None
+                } else {
+                    KeyAction::Calls(calls)
+                }
+            }
+            browse::Effect::Look(id) => {
+                let action = self.go_screen(Screen::Approvals);
+                self.follow.open_approval = Some(id.to_string());
+                action
+            }
+            browse::Effect::OpenApprove(id) => {
+                if let Some(approval) = self
+                    .company_data
+                    .approvals
+                    .iter()
+                    .find(|approval| approval.id == id)
+                    .cloned()
+                {
+                    self.open_approve_for(approval);
+                }
+                KeyAction::None
+            }
+            browse::Effect::OpenCreate { parent } => {
+                self.open_create_task_dialog(parent);
+                KeyAction::None
+            }
+        })
+    }
+
+    fn activate_selected_need(&mut self) -> KeyAction {
+        let Some(item) = self.selected_visible_need() else {
+            return KeyAction::None;
+        };
+        match item {
+            NeedItem::SpendFault { fault } => {
+                if let Some(company_id) = self.active_company_id.clone() {
+                    self.dialog = Some(Dialog::AcknowledgeFault(AcknowledgeDialog::new(
+                        company_id, fault,
+                    )));
+                }
+                KeyAction::None
+            }
+            NeedItem::CompanyBudget { .. } => {
+                self.open_budget_for(BudgetScope::Company, None);
+                KeyAction::None
+            }
+            NeedItem::HeldAgent { agent } => {
+                self.open_budget_for(BudgetScope::Agent, Some(&agent));
+                KeyAction::None
+            }
+            NeedItem::Approval { approval } => {
+                self.open_approve_for(approval);
+                KeyAction::None
+            }
+            NeedItem::ToolNotConnected { .. } => {
+                self.screen = Screen::Settings;
+                self.scroll = 0;
+                self.status_notice = None;
+                let calls = self.settings_go(crate::settings::Section::Tools);
+                calls_action(calls)
+            }
+            NeedItem::Proposal { proposal } => {
+                self.memory.open_proposals_tab(Some(&proposal.id));
+                self.screen = Screen::Memory;
+                self.scroll = 0;
+                self.status_notice = None;
+                KeyAction::None
+            }
+            NeedItem::FailedRun { run } => {
+                self.screen = Screen::Runs;
+                self.follow.open_run = Some(run.id.to_string());
+                self.follow.raw = false;
+                self.scroll = 0;
+                self.scroll_rows.set(0);
+                self.tail_follow = run.status == RunStatus::Running;
+                self.status_notice = None;
+                let Some(company_id) = self.active_company_id.clone() else {
+                    return KeyAction::None;
+                };
+                let connected = matches!(self.connection, ConnectionStatus::Connected);
+                let calls = {
+                    let view = run_view(&company_id, self.api_level, connected, &self.company_data);
+                    follow::open_run_calls(&mut self.browse, &view, &run)
+                };
+                calls_action(calls)
+            }
+        }
+    }
+
+    fn note_decided(&mut self, approval: Approval) {
+        let id = approval.id.clone();
+        self.company_data
+            .approvals
+            .retain(|existing| existing.id != id);
+        let decided = self.company_data.decided.get_or_insert_with(Vec::new);
+        if let Some(existing) = decided.iter_mut().find(|item| item.id == id) {
+            *existing = approval;
+        } else {
+            decided.insert(0, approval);
+        }
+        if self.follow.open_approval.as_deref() == Some(id.as_str()) {
+            self.follow.open_approval = None;
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
+        }
+    }
+
+    fn note_unseen(&mut self, run: &Run) {
+        if self.api_level >= SEEN_MARK_API_LEVEL {
+            update_unseen_failed(&mut self.company_data.unseen_failed, run);
+        } else {
+            self.company_data
+                .unseen_failed
+                .retain(|existing| existing.id != run.id);
+        }
+    }
+
+    fn viewing_log(&self) -> bool {
+        match self.screen {
+            Screen::Tasks => {
+                self.browse.open_id.is_some()
+                    && self.browse.overlay.is_none()
+                    && !self.browse.comment_armed
+            }
+            Screen::Runs => self.follow.open_run.is_some() && self.follow.cancel.is_none(),
+            Screen::Approvals => self.follow.open_approval.is_some(),
+            Screen::Team => self.team.open_agent.is_some() && self.team.overlay.is_none(),
+            Screen::Memory => self.memory.is_viewing_detail(),
+            _ => false,
+        }
+    }
+
+    fn is_live_log(&self) -> bool {
+        match self.screen {
+            Screen::Tasks => self.task_has_running_run(),
+            Screen::Runs => self.open_run_is_running(),
+            _ => false,
+        }
+    }
+
+    fn nudge_scroll(&mut self, delta: i32) {
+        let max = self.scroll_rows.get();
+        let current = if self.tail_follow {
+            max
+        } else {
+            self.scroll.min(max)
+        };
+        if delta < 0 {
+            self.tail_follow = false;
+            let step = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
+            self.scroll = current.saturating_sub(step);
+        } else {
+            let step = u16::try_from(delta).unwrap_or(u16::MAX);
+            let next = current.saturating_add(step).min(max);
+            if next >= max && self.is_live_log() {
+                self.tail_follow = true;
+            }
+            self.scroll = next;
+        }
+    }
+
+    fn task_has_running_run(&self) -> bool {
+        let Some(id) = self.browse.open_id.as_deref() else {
+            return false;
+        };
+        self.company_data.runs.iter().any(|run| {
+            run.task_id.as_ref().is_some_and(|task| task.as_str() == id)
+                && run.status == RunStatus::Running
+        })
+    }
+
+    fn open_run_is_running(&self) -> bool {
+        let Some(id) = self.follow.open_run.as_deref() else {
+            return false;
+        };
+        self.company_data
+            .runs
+            .iter()
+            .chain(self.company_data.unseen_failed.iter())
+            .any(|run| run.id.as_str() == id && run.status == RunStatus::Running)
+    }
+
+    fn go_screen(&mut self, screen: Screen) -> KeyAction {
+        if self.screen == Screen::Runs && screen == Screen::Runs {
+            follow::close_run(&mut self.follow, &mut self.browse);
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
+            return KeyAction::None;
+        }
+        if self.screen == Screen::Approvals && screen == Screen::Approvals {
+            self.follow.open_approval = None;
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
+            return self.start_decided_load();
+        }
+        if self.screen == Screen::Team && screen == Screen::Team {
+            self.team.close_agent();
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
+            return KeyAction::None;
+        }
+        if self.screen == Screen::Memory && screen == Screen::Memory {
+            self.memory.leave_subscreen();
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
+            return KeyAction::None;
+        }
+        if self.screen == Screen::Connectors && screen == Screen::Connectors {
+            self.connectors.leave();
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
+            return KeyAction::None;
+        }
+        // Leaving a screen drops what was typed and not sent (a credential among it), and the
+        // pairing code on show.
+        if screen != Screen::Settings {
+            self.settings.forget_secrets();
+            self.settings.section = crate::settings::Section::Overview;
+            self.settings.latch = None;
+        }
+        if screen == Screen::Settings && self.screen == Screen::Settings {
+            let calls = self.settings_go(crate::settings::Section::Overview);
+            self.scroll = 0;
+            return calls_action(calls);
+        }
+        if screen != Screen::Connectors {
+            self.connectors.overlay = None;
+            self.connectors.latch = None;
+        }
+        if screen != Screen::Spending {
+            self.spending.overlay = None;
+            self.spending.held = false;
+        }
+        if screen != Screen::Memory {
+            self.memory.leave_subscreen();
+        }
+        if screen != Screen::Tasks {
+            browse::leave_task(&mut self.browse);
+        }
+        if screen != Screen::Runs {
+            follow::close_run(&mut self.follow, &mut self.browse);
+        }
+        if screen != Screen::Approvals {
+            self.follow.open_approval = None;
+        }
+        if screen != Screen::Team {
+            self.team.close_agent();
+        }
+        if screen != Screen::Projects
+            && matches!(
+                self.team.overlay,
+                Some(crate::team::TeamOverlay::ProjectForm(_))
+            )
+        {
+            self.team.close_overlay();
+        }
+        if self.screen != screen {
+            self.status_notice = None;
+        }
+        self.screen = screen;
+        self.scroll = 0;
+        self.tail_follow = false;
+        self.scroll_rows.set(0);
+        if screen == Screen::Approvals {
+            self.start_decided_load()
+        } else {
+            self.open_screen_calls(screen)
+        }
+    }
+
+    fn start_decided_load(&mut self) -> KeyAction {
+        if self.screen != Screen::Approvals || self.company_data.decided_loaded {
+            return KeyAction::None;
+        }
+        if self.company_data.decided_failed || self.follow.approvals_inflight {
+            return KeyAction::None;
+        }
+        let Some(company_id) = self.active_company_id.clone() else {
+            return KeyAction::None;
+        };
+        self.follow.approvals_inflight = true;
+        KeyAction::Calls(vec![follow::load_approvals(&company_id)])
+    }
+
+    fn runs_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let open_before = self.follow.open_run.clone();
+        let connected = matches!(self.connection, ConnectionStatus::Connected);
+        let effect = {
+            let view = run_view(&company_id, self.api_level, connected, &self.company_data);
+            follow::on_runs_key(&mut self.follow, &mut self.browse, key, &view)?
+        };
+        if self.follow.open_run != open_before {
+            self.scroll = 0;
+            self.scroll_rows.set(0);
+            self.tail_follow = self.open_run_is_running();
+        }
+        Some(self.map_follow(effect))
+    }
+
+    fn approvals_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let open_before = self.follow.open_approval.clone();
+        let connected = matches!(self.connection, ConnectionStatus::Connected);
+        let effect = {
+            let view = run_view(&company_id, self.api_level, connected, &self.company_data);
+            follow::on_approvals_key(&mut self.follow, key, &view)?
+        };
+        if self.follow.open_approval != open_before {
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
+        }
+        Some(self.map_follow(effect))
+    }
+
+    fn map_follow(&mut self, effect: follow::Effect) -> KeyAction {
+        match effect {
+            follow::Effect::Handled => KeyAction::None,
+            follow::Effect::ClearNotice => {
+                self.status_notice = None;
+                KeyAction::None
+            }
+            follow::Effect::Calls(calls) => calls_action(calls),
+            follow::Effect::OpenApprove { id, reject } => {
+                self.open_approve_id(&id, reject);
+                KeyAction::None
+            }
+        }
+    }
+
+    fn team_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let open_before = self.team.open_agent.clone();
+        let effect = {
+            let view = crate::team::TeamView {
+                company_id: &company_id,
+                api_level: self.api_level,
+                agents: &self.company_data.agents,
+                projects: &self.company_data.projects,
+                harnesses: self.harnesses.as_deref(),
+            };
+            crate::team::on_team_key(&mut self.team, key, &view)?
+        };
+        if self.team.open_agent != open_before {
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
+        }
+        Some(self.map_team(effect))
+    }
+
+    fn projects_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let effect = {
+            let view = crate::team::TeamView {
+                company_id: &company_id,
+                api_level: self.api_level,
+                agents: &self.company_data.agents,
+                projects: &self.company_data.projects,
+                harnesses: self.harnesses.as_deref(),
+            };
+            crate::team::on_projects_key(&mut self.team, key, &view)?
+        };
+        Some(self.map_team(effect))
+    }
+
+    fn memory_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let detail_before = self.memory.is_viewing_detail();
+        let effect = {
+            let view = crate::memory::MemoryView {
+                company_id: &company_id,
+                pages: &self.company_data.memory_pages,
+                proposals: &self.company_data.proposals,
+                agents: &self.company_data.agents,
+            };
+            crate::memory::on_key(&mut self.memory, key, &view)?
+        };
+        if self.memory.is_viewing_detail() != detail_before {
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
+        }
+        Some(match effect {
+            crate::memory::MemoryEffect::Handled => KeyAction::None,
+            crate::memory::MemoryEffect::ClearNotice => {
+                self.status_notice = None;
+                KeyAction::None
+            }
+            crate::memory::MemoryEffect::Calls(calls) => calls_action(calls),
+            crate::memory::MemoryEffect::Reload(calls) if calls.is_empty() => KeyAction::Refresh,
+            crate::memory::MemoryEffect::Reload(calls) => KeyAction::ReloadWith(calls),
+        })
+    }
+
+    /// A form that sent its call from Spending has closed or will close under a held Enter or
+    /// Space; that key must not open the next thing on the screen underneath.
+    fn hold_spending_key(&mut self) {
+        if self.screen == Screen::Spending {
+            self.spending.held = true;
+        }
+    }
+
+    fn spending_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let effect = {
+            let view = crate::spending::SpendView {
+                company_id: &company_id,
+                agents: &self.company_data.agents,
+                budgets: &self.company_data.budgets.budgets,
+                fault: self.company_data.budgets.fault.as_ref(),
+                now_ms: zerohead_core::now_ms(),
+            };
+            crate::spending::on_key(&mut self.spending, key, &view)?
+        };
+        let wrap = |calls: Vec<crate::spending::SpendCall>| -> Vec<Call> {
+            calls
+                .into_iter()
+                .map(|call| Call::Spending {
+                    company_id: company_id.clone(),
+                    call,
+                })
+                .collect()
+        };
+        Some(match effect {
+            crate::spending::SpendEffect::Handled => KeyAction::None,
+            crate::spending::SpendEffect::Notice(message) => {
+                self.status_notice = Some(message);
+                KeyAction::None
+            }
+            crate::spending::SpendEffect::Calls(calls) => calls_action(wrap(calls)),
+            crate::spending::SpendEffect::Reload(calls) if calls.is_empty() => KeyAction::Refresh,
+            crate::spending::SpendEffect::Reload(calls) => KeyAction::ReloadWith(wrap(calls)),
+            crate::spending::SpendEffect::OpenBudget(None) => {
+                self.open_budget_for(BudgetScope::Company, None);
+                KeyAction::None
+            }
+            crate::spending::SpendEffect::OpenBudget(Some(agent_id)) => {
+                let agent = self
+                    .company_data
+                    .agents
+                    .iter()
+                    .find(|a| a.id == agent_id)
+                    .cloned();
+                self.open_budget_for(BudgetScope::Agent, agent.as_ref());
+                KeyAction::None
+            }
+            crate::spending::SpendEffect::Acknowledge => {
+                if let Some(fault) = self.company_data.budgets.fault.clone() {
+                    self.dialog = Some(Dialog::AcknowledgeFault(AcknowledgeDialog::new(
+                        company_id, fault,
+                    )));
+                }
+                KeyAction::None
+            }
+        })
+    }
+
+    fn connectors_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let effect = {
+            let view = crate::connectors::ConnView {
+                company_id: &company_id,
+                agents: &self.company_data.agents,
+            };
+            crate::connectors::on_key(&mut self.connectors, key, &view)?
+        };
+        let wrap = |calls: Vec<crate::connectors::ConnCall>| -> Vec<Call> {
+            calls
+                .into_iter()
+                .map(|call| Call::Connectors {
+                    company_id: company_id.clone(),
+                    call,
+                })
+                .collect()
+        };
+        Some(match effect {
+            crate::connectors::ConnEffect::Handled => KeyAction::None,
+            crate::connectors::ConnEffect::Notice(message) => {
+                self.status_notice = Some(message);
+                KeyAction::None
+            }
+            crate::connectors::ConnEffect::Calls(calls) => calls_action(wrap(calls)),
+            crate::connectors::ConnEffect::Reload(calls) if calls.is_empty() => KeyAction::Refresh,
+            crate::connectors::ConnEffect::Reload(calls) => KeyAction::ReloadWith(wrap(calls)),
+        })
+    }
+
+    fn activity_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let effect = self.activity.on_key(key, &company_id)?;
+        Some(match effect {
+            crate::activity::ActivityEffect::Handled => KeyAction::None,
+            crate::activity::ActivityEffect::Calls(calls) => calls_action(
+                calls
+                    .into_iter()
+                    .map(|call| Call::Activity {
+                        company_id: company_id.clone(),
+                        call,
+                    })
+                    .collect(),
+            ),
+        })
+    }
+
+    /// What a screen asks for when the owner opens it, once.
+    fn open_screen_calls(&mut self, screen: Screen) -> KeyAction {
+        if screen == Screen::Settings {
+            let view = crate::settings_ui::view_from(
+                self.api_level,
+                &self.computers,
+                self.device_id.as_ref(),
+                self.own_connect_device_id.as_deref(),
+                zerohead_core::now_ms(),
+            );
+            let section = self.settings.section;
+            let calls = self.settings.open_calls(section, &view);
+            return calls_action(calls.into_iter().map(Call::Settings).collect());
+        }
+        let Some(company_id) = self.active_company_id.clone() else {
+            return KeyAction::None;
+        };
+        let calls: Vec<Call> = match screen {
+            Screen::Spending => self
+                .spending
+                .ensure_tab(&company_id, zerohead_core::now_ms())
+                .into_iter()
+                .map(|call| Call::Spending {
+                    company_id: company_id.clone(),
+                    call,
+                })
+                .collect(),
+            Screen::Connectors => self
+                .connectors
+                .ensure_loaded(&company_id)
+                .into_iter()
+                .map(|call| Call::Connectors {
+                    company_id: company_id.clone(),
+                    call,
+                })
+                .collect(),
+            Screen::Activity => self
+                .activity
+                .ensure_loaded(&company_id)
+                .into_iter()
+                .map(|call| Call::Activity {
+                    company_id: company_id.clone(),
+                    call,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        calls_action(calls)
+    }
+
+    fn settings_go(&mut self, section: crate::settings::Section) -> Vec<Call> {
+        let view = crate::settings_ui::view_from(
+            self.api_level,
+            &self.computers,
+            self.device_id.as_ref(),
+            self.own_connect_device_id.as_deref(),
+            zerohead_core::now_ms(),
+        );
+        self.settings
+            .go(section, &view)
+            .into_iter()
+            .map(Call::Settings)
+            .collect()
+    }
+
+    fn picker_key(&mut self, key: KeyEvent) -> KeyAction {
+        use crate::computers::PickerOutcome;
+        match self.computers.picker_key(key) {
+            PickerOutcome::Stay | PickerOutcome::Close => KeyAction::None,
+            PickerOutcome::Switch(target) => {
+                if target == self.computers.active {
+                    return KeyAction::None;
+                }
+                KeyAction::SwitchComputer(target)
+            }
+            PickerOutcome::OpenSettings { add } => {
+                self.screen = Screen::Settings;
+                self.scroll = 0;
+                let calls = self.settings_go(crate::settings::Section::Computers);
+                if add {
+                    self.settings.overlay = Some(crate::settings::Overlay::Form(Box::new(
+                        crate::settings::add_form(),
+                    )));
+                }
+                calls_action(calls)
+            }
+        }
+    }
+
+    fn blocked_key(&mut self, key: KeyEvent) -> KeyAction {
+        use crate::computers::{BlockedKey, blocked_key};
+        match blocked_key(&self.computers, key) {
+            BlockedKey::SwitchBack => KeyAction::SwitchComputer(None),
+            BlockedKey::Retry => {
+                // One dial per press: the repeats of this `r` land on the state that replaces
+                // this one, which carries the latch (`computers::fresh`).
+                self.computers.retry_held = true;
+                KeyAction::SwitchComputer(self.computers.active.clone())
+            }
+            BlockedKey::Handled => KeyAction::None,
+            BlockedKey::Pass => match key.code {
+                KeyCode::Char('q') => KeyAction::Quit,
+                KeyCode::Char('C') => {
+                    self.computers.open_picker();
+                    KeyAction::None
+                }
+                _ => KeyAction::None,
+            },
+        }
+    }
+
+    fn settings_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let view = crate::settings_ui::view_from(
+            self.api_level,
+            &self.computers,
+            self.device_id.as_ref(),
+            self.own_connect_device_id.as_deref(),
+            zerohead_core::now_ms(),
+        );
+        let effect = self.settings.on_key(key, &view)?;
+        Some(self.map_settings(effect))
+    }
+
+    fn map_settings(&mut self, effect: crate::settings::SettingsEffect) -> KeyAction {
+        use crate::settings::SettingsEffect;
+        match effect {
+            SettingsEffect::Handled => KeyAction::None,
+            SettingsEffect::Notice(message) => {
+                self.status_notice = Some(message);
+                KeyAction::None
+            }
+            SettingsEffect::Calls(calls) => {
+                calls_action(calls.into_iter().map(Call::Settings).collect())
+            }
+            SettingsEffect::Computers(calls) => {
+                calls_action(calls.into_iter().map(Call::Computers).collect())
+            }
+            SettingsEffect::Switch(target) => KeyAction::SwitchComputer(target),
+            SettingsEffect::Reload => KeyAction::Refresh,
+        }
+    }
+
+    fn map_team(&mut self, effect: crate::team::TeamEffect) -> KeyAction {
+        match effect {
+            crate::team::TeamEffect::Handled => KeyAction::None,
+            crate::team::TeamEffect::ClearNotice => {
+                self.status_notice = None;
+                KeyAction::None
+            }
+            crate::team::TeamEffect::Notice(message) => {
+                self.status_notice = Some(message);
+                KeyAction::None
+            }
+            crate::team::TeamEffect::Calls(calls) => calls_action(calls),
+            crate::team::TeamEffect::OpenCreateTaskFor(agent_id) => {
+                self.open_create_task_dialog_with(None, Some(&agent_id));
+                KeyAction::None
+            }
+        }
+    }
+
+    fn open_approve_id(&mut self, id: &zerohead_core::ApprovalId, reject: bool) {
+        let approval = self
+            .company_data
+            .approvals
+            .iter()
+            .find(|approval| &approval.id == id)
+            .cloned()
+            .or_else(|| {
+                self.company_data
+                    .decided
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|approval| &approval.id == id).cloned())
+            });
+        let Some(approval) = approval else {
+            return;
+        };
+        self.open_approve_for(approval);
+        if reject && let Some(Dialog::Approve(dialog)) = self.dialog.as_mut() {
+            dialog.decision = ApprovalDecision::Rejected;
+        }
+    }
+
+    pub fn apply_event(&mut self, frame: &EventFrame) -> EventSideEffect {
+        // Company-level events arrive regardless of active company.
+        match &frame.event {
+            Event::CompanyCreated { company } | Event::CompanyUpdated { company } => {
+                upsert_by_id(&mut self.companies, company.clone(), |c| &c.id, false);
+                return EventSideEffect::None;
+            }
+            _ => {}
+        }
+
+        if self.active_company_id.as_ref() != Some(&frame.company_id) {
+            return EventSideEffect::None;
+        }
+
+        match &frame.event {
+            Event::AgentCreated { agent } | Event::AgentUpdated { agent } => {
+                upsert_by_id(
+                    &mut self.company_data.agents,
+                    agent.clone(),
+                    |a| &a.id,
+                    false,
+                );
+                EventSideEffect::None
+            }
+            Event::TaskCreated { task } | Event::TaskUpdated { task } => {
+                upsert_by_id(&mut self.company_data.tasks, task.clone(), |t| &t.id, false);
+                EventSideEffect::None
+            }
+            Event::CommentCreated { comment } => {
+                browse::push_comment(&mut self.browse, comment.clone());
+                EventSideEffect::None
+            }
+            Event::ProjectCreated { project } | Event::ProjectUpdated { project } => {
+                upsert_by_id(
+                    &mut self.company_data.projects,
+                    project.clone(),
+                    |p| &p.id,
+                    false,
+                );
+                EventSideEffect::None
+            }
+            Event::RunStarted { run } => {
+                upsert_run(&mut self.company_data.runs, run.clone());
+                EventSideEffect::LoadRunLog
+            }
+            Event::RunUpdated { run } => {
+                replace_run(&mut self.company_data.runs, run);
+                self.note_unseen(run);
+                EventSideEffect::None
+            }
+            Event::RunFinished { run } => {
+                // Keep seen_at if a seen mark arrived earlier.
+                let mut merged = run.clone();
+                if merged.seen_at.is_none()
+                    && let Some(prev) = self.company_data.runs.iter().find(|r| r.id == merged.id)
+                {
+                    merged.seen_at = prev.seen_at;
+                }
+                upsert_run(&mut self.company_data.runs, merged.clone());
+                self.note_unseen(&merged);
+                EventSideEffect::RefreshCompanySummary
+            }
+            Event::RunEvent { run_id, entry } => {
+                let log = self
+                    .company_data
+                    .run_logs
+                    .entry(run_id.clone())
+                    .or_default();
+                merge_run_log(log, [entry.clone()]);
+                EventSideEffect::None
+            }
+            Event::ApprovalRequested { approval } | Event::ApprovalDecided { approval } => {
+                if approval.status != ApprovalStatus::Pending
+                    && let Some(Dialog::Approve(dialog)) = self.dialog.as_mut()
+                {
+                    dialog.note_counted(approval);
+                }
+                if approval.status == ApprovalStatus::Pending {
+                    upsert_by_id(
+                        &mut self.company_data.approvals,
+                        approval.clone(),
+                        |a| &a.id,
+                        true,
+                    );
+                } else {
+                    self.note_decided(approval.clone());
+                }
+                EventSideEffect::None
+            }
+            Event::MemoryProposalCreated { proposal } => {
+                upsert_by_id(
+                    &mut self.company_data.proposals,
+                    proposal.clone(),
+                    |p| &p.id,
+                    false,
+                );
+                EventSideEffect::None
+            }
+            Event::MemoryProposalResolved { proposal_id, .. } => {
+                self.company_data.proposals.retain(|p| p.id != *proposal_id);
+                EventSideEffect::None
+            }
+            Event::MemoryChanged { change } => {
+                self.memory.note_changed(change);
+                EventSideEffect::RefreshCompanySummary
+            }
+            Event::BudgetFaultRaised { fault } => {
+                self.company_data.budgets.fault = Some(fault.clone());
+                EventSideEffect::RefreshCompanySummary
+            }
+            Event::BudgetFaultCleared {} => {
+                self.company_data.budgets.fault = None;
+                EventSideEffect::RefreshCompanySummary
+            }
+            Event::BudgetIncident { incident } => {
+                self.spending.note_incident(incident);
+                EventSideEffect::RefreshCompanySummary
+            }
+            Event::UsageLimited { .. } | Event::UsageCleared { .. } => {
+                self.spending.note_usage_changed();
+                EventSideEffect::RefreshCompanySummary
+            }
+            Event::ConnectorCreated { .. }
+            | Event::ConnectorUpdated { .. }
+            | Event::ConnectorDeleted { .. }
+            | Event::ConnectorGranted { .. }
+            | Event::ConnectorRevoked { .. }
+            | Event::ConnectorCall { .. } => {
+                self.connectors.note_event(&frame.event);
+                EventSideEffect::None
+            }
+            _ => EventSideEffect::None,
+        }
+    }
+
+    pub fn apply_install_event(&mut self, frame: &InstallEventFrame) {
+        match &frame.event {
+            InstallEvent::ConnectChanged { status } => {
+                self.connect_status = Some((**status).clone());
+                self.settings.note_connect_status(status);
+            }
+            // The control socket carries the remembered computers (`apply_control_event`); a
+            // shown computer's own socket never needs them.
+            InstallEvent::RemotesChanged { .. } => {}
+        }
+    }
+}
+
+fn screen_for_shortcut(code: KeyCode) -> Option<Screen> {
+    match code {
+        KeyCode::Char('1') => Some(Screen::Home),
+        KeyCode::Char('2') => Some(Screen::Tasks),
+        KeyCode::Char('3') => Some(Screen::Team),
+        KeyCode::Char('4') => Some(Screen::Memory),
+        KeyCode::Char('5') => Some(Screen::Runs),
+        KeyCode::Char('6') => Some(Screen::Projects),
+        KeyCode::Char('7') => Some(Screen::Spending),
+        KeyCode::Char('8') => Some(Screen::Connectors),
+        KeyCode::Char('9') => Some(Screen::Activity),
+        KeyCode::Char('0') => Some(Screen::Approvals),
+        KeyCode::Char(',') => Some(Screen::Settings),
+        _ => None,
+    }
+}
+
+fn upsert_by_id<T, K: PartialEq>(
+    list: &mut Vec<T>,
+    item: T,
+    key: impl Fn(&T) -> &K,
+    prepend: bool,
+) {
+    if let Some(existing) = list.iter_mut().find(|existing| key(existing) == key(&item)) {
+        *existing = item;
+    } else if prepend {
+        list.insert(0, item);
+    } else {
+        list.push(item);
+    }
+}
+
+fn upsert_run(runs: &mut Vec<Run>, run: Run) {
+    upsert_by_id(runs, run, |r| &r.id, true);
+    if runs.len() > 100 {
+        runs.truncate(100);
+    }
+}
+
+fn replace_run(runs: &mut [Run], run: &Run) {
+    if let Some(existing) = runs.iter_mut().find(|r| r.id == run.id) {
+        *existing = run.clone();
+    }
+}
+
+fn update_unseen_failed(unseen: &mut Vec<Run>, run: &Run) {
+    if run.status == RunStatus::Failed && run.seen_at.is_none() {
+        upsert_by_id(unseen, run.clone(), |r| &r.id, true);
+    } else {
+        unseen.retain(|r| r.id != run.id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_refused_run_now_says_what_ends_the_hold_in_the_apps_words() {
+        // 2026-12-06 10:00 UTC: the hold ends when the month rolls over.
+        let now = 1_796_551_200_000;
+        let budget = run_now_error_message(
+            ErrorCode::BudgetExceeded,
+            "Ada's monthly budget is spent.",
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            budget,
+            "Ada's monthly budget is spent. It stays held until the month rolls over (2027-01-01 00:00 UTC) or you raise or remove the budget, or lower the amount held back per run (Spending > Budgets)."
+        );
+        let empty = run_now_error_message(ErrorCode::BudgetExceeded, "  ", now).unwrap();
+        assert!(empty.starts_with("A monthly budget holds this agent. It stays held"));
+        let fault = run_now_error_message(ErrorCode::BudgetFault, "raw server text", now).unwrap();
+        assert!(
+            fault.starts_with("Spend could not be recorded for this company, so no run can start.")
+        );
+        assert!(!fault.contains("raw server text"));
+        assert!(run_now_error_message(ErrorCode::NotFound, "no such agent", now).is_none());
+    }
+
+    use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+    use zerohead_core::governance::{AgentHold, ApprovalStatus, BudgetScope};
+    use zerohead_core::{
+        AdapterKind, AgentStatus, AgentTrust, ApprovalId, BudgetId, Event, MemoryAuthor, RunEvent,
+        RunStatus,
+    };
+
+    fn make_agent(id: &str, name: &str, holds: Vec<AgentHold>) -> Agent {
+        Agent {
+            id: AgentId::from(id),
+            name: name.into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: serde_json::json!({}),
+            status: AgentStatus::Active,
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            limited_until: None,
+            budget_blocked: false,
+            usage_limited_until: None,
+            hold_reason: None,
+            holds,
+            instructions: String::new(),
+            instructions_author: None,
+            instructions_updated_at: None,
+            created_at: 1_000,
+            updated_at: 1_000,
+        }
+    }
+
+    fn make_run(id: &str, agent_id: &str, status: RunStatus) -> Run {
+        Run {
+            id: RunId::from(id),
+            agent_id: AgentId::from(agent_id),
+            task_id: None,
+            status,
+            started_at: Some(1_000),
+            finished_at: (status != RunStatus::Running && status != RunStatus::Queued)
+                .then_some(61_000),
+            exit_code: Some(0),
+            error: None,
+            session_id: None,
+            result_text: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_e7: None,
+            estimated_cost_e7: None,
+            seen_at: None,
+            created_at: 1_000,
+            updated_at: 61_000,
+        }
+    }
+
+    fn make_approval(id: &str, agent_id: &str, title: &str) -> Approval {
+        Approval {
+            id: ApprovalId::from(id),
+            kind: "action".into(),
+            title: title.into(),
+            details: String::new(),
+            agent_id: AgentId::from(agent_id),
+            run_id: RunId::from("r1"),
+            task_id: None,
+            blocked_task: false,
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decided_at: None,
+            reason: None,
+            external: None,
+            created_at: 2_000,
+            updated_at: 2_000,
+        }
+    }
+
+    #[test]
+    fn agents_state_precedence_is_stopped_needs_working_quiet() {
+        let ada = make_agent("a1", "Ada", vec![]);
+        let budgets = BudgetsListResult {
+            budgets: vec![],
+            fault: None,
+        };
+
+        // Quiet
+        let quiet = compute_agents_state(&AgentsStateInput {
+            agents: std::slice::from_ref(&ada),
+            approvals: &[],
+            proposals: &[],
+            budgets: &budgets,
+            unseen_failed: &[],
+            runs: &[],
+            harnesses: None,
+            harness_waiting: None,
+        });
+        assert_eq!(quiet.state, AgentsState::Quiet);
+
+        // Working
+        let running = make_run("r1", "a1", RunStatus::Running);
+        let working = compute_agents_state(&AgentsStateInput {
+            agents: std::slice::from_ref(&ada),
+            approvals: &[],
+            proposals: &[],
+            budgets: &budgets,
+            unseen_failed: &[],
+            runs: std::slice::from_ref(&running),
+            harnesses: None,
+            harness_waiting: None,
+        });
+        assert_eq!(working.state, AgentsState::Working);
+        assert_eq!(working.running.len(), 1);
+
+        // Needs beats Working
+        let approval = make_approval("ap1", "a1", "Deploy to production");
+        let needs = compute_agents_state(&AgentsStateInput {
+            agents: std::slice::from_ref(&ada),
+            approvals: std::slice::from_ref(&approval),
+            proposals: &[],
+            budgets: &budgets,
+            unseen_failed: &[],
+            runs: std::slice::from_ref(&running),
+            harnesses: None,
+            harness_waiting: None,
+        });
+        assert_eq!(needs.state, AgentsState::Needs);
+        assert_eq!(needs.needs.len(), 1);
+
+        // Stopped beats Needs
+        let fault_budgets = BudgetsListResult {
+            budgets: vec![],
+            fault: Some(SpendFault {
+                raised_at: 100,
+                run_id: None,
+                detail: "disk full".into(),
+            }),
+        };
+        let stopped = compute_agents_state(&AgentsStateInput {
+            agents: std::slice::from_ref(&ada),
+            approvals: std::slice::from_ref(&approval),
+            proposals: &[],
+            budgets: &fault_budgets,
+            unseen_failed: &[],
+            runs: std::slice::from_ref(&running),
+            harnesses: None,
+            harness_waiting: None,
+        });
+        assert_eq!(stopped.state, AgentsState::Stopped);
+        assert_eq!(stopped.stopped_by, Some(StoppedBy::SpendFault));
+        assert!(matches!(stopped.needs[0], NeedItem::SpendFault { .. }));
+    }
+
+    #[test]
+    fn home_sentence_matches_agents_state_rules() {
+        let ada = make_agent("a1", "Ada", vec![]);
+        let name_of = |id: &AgentId| {
+            if id.as_str() == "a1" {
+                "Ada".to_owned()
+            } else {
+                "An agent".to_owned()
+            }
+        };
+        let now = 1_764_547_200_000; // 2025-12-01 00:00 UTC
+
+        let quiet = AgentsStateResult {
+            state: AgentsState::Quiet,
+            stopped_by: None,
+            needs: vec![],
+            running: vec![],
+            running_agent_ids: vec![],
+        };
+        let s = home_sentence(&quiet, name_of, now);
+        assert_eq!(s.before, "All quiet.");
+        assert_eq!(s.sub, "Nobody is working and nothing needs you.");
+
+        let working = AgentsStateResult {
+            state: AgentsState::Working,
+            stopped_by: None,
+            needs: vec![],
+            running: vec![make_run("r1", "a1", RunStatus::Running)],
+            running_agent_ids: vec![ada.id.clone()],
+        };
+        let s = home_sentence(&working, name_of, now);
+        assert_eq!(s.before, "One agent is at work.");
+        assert_eq!(s.sub, "Nothing needs you right now.");
+
+        let needs = AgentsStateResult {
+            state: AgentsState::Needs,
+            stopped_by: None,
+            needs: vec![
+                NeedItem::Approval {
+                    approval: make_approval("ap1", "a1", "Run migration"),
+                },
+                NeedItem::FailedRun {
+                    run: make_run("r2", "a1", RunStatus::Failed),
+                },
+            ],
+            running: vec![make_run("r1", "a1", RunStatus::Running)],
+            running_agent_ids: vec![ada.id.clone()],
+        };
+        let s = home_sentence(&needs, name_of, now);
+        assert_eq!(s.underlined, "Two things");
+        assert_eq!(s.after, " need you.");
+        assert_eq!(s.sub, "Ada keeps working in the meantime.");
+
+        let stopped = AgentsStateResult {
+            state: AgentsState::Stopped,
+            stopped_by: Some(StoppedBy::CompanyBudget),
+            needs: vec![NeedItem::CompanyBudget {
+                budget: Some(Budget {
+                    id: BudgetId::from("b1"),
+                    scope: BudgetScope::Company,
+                    agent_id: None,
+                    limit_e7: 500_000_000, // $50.00
+                    warn_percent: 80,
+                    hard_stop: true,
+                    reservation_e7: 5_000_000,
+                    created_at: 0,
+                    updated_at: 0,
+                }),
+            }],
+            running: vec![],
+            running_agent_ids: vec![],
+        };
+        let s = home_sentence(&stopped, name_of, now);
+        assert_eq!(s.before, "Everything is ");
+        assert_eq!(s.underlined, "stopped");
+        assert_eq!(s.after, ".");
+        assert!(s.sub.contains("$50.00"), "{}", s.sub);
+    }
+
+    #[test]
+    fn agent_line_prioritises_holds_and_waiting_over_running() {
+        let held = make_agent(
+            "a1",
+            "Ada",
+            vec![AgentHold::BudgetReached {
+                budget_id: BudgetId::from("b1"),
+                scope: BudgetScope::Agent,
+            }],
+        );
+        let run = make_run("r1", "a1", RunStatus::Running);
+        let line = agent_line(
+            &held,
+            &AgentLineContext {
+                running_run: Some(&run),
+                task_title: Some("Fix login"),
+                pending_approvals: 0,
+                now_ms: 100_000,
+                waiting_for: None,
+                zone: &TimeZone::UTC,
+            },
+        );
+        assert_eq!(line.text, "Held, budget used up");
+        assert!(line.needs_you);
+        assert_eq!(line.ring, Some(FaceRing::You));
+
+        let working = make_agent("a2", "Bo", vec![]);
+        let line = agent_line(
+            &working,
+            &AgentLineContext {
+                running_run: Some(&run),
+                task_title: Some("Fix login"),
+                pending_approvals: 0,
+                now_ms: 100_000,
+                waiting_for: None,
+                zone: &TimeZone::UTC,
+            },
+        );
+        assert_eq!(line.text, "Fix login");
+        assert!(!line.needs_you);
+        assert_eq!(line.ring, Some(FaceRing::Working));
+
+        let idle = make_agent("a3", "Cy", vec![]);
+        let line = agent_line(
+            &idle,
+            &AgentLineContext {
+                running_run: None,
+                task_title: None,
+                pending_approvals: 0,
+                now_ms: 100_000,
+                waiting_for: None,
+                zone: &TimeZone::UTC,
+            },
+        );
+        assert_eq!(line.text, "Engineer, idle");
+        assert!(!line.needs_you);
+        assert_eq!(line.ring, None);
+    }
+
+    #[test]
+    fn format_money_and_latest_step_behave_as_expected() {
+        assert_eq!(format_money_e7(125_000_000), "$12.50");
+        assert_eq!(format_money_e7(123_000), "$0.0123");
+        assert_eq!(format_money_e7(0), "$0.00");
+
+        let entries = vec![
+            RunLogEntry {
+                seq: 1,
+                at: 10,
+                event: RunEvent::Started { pid: 42 },
+            },
+            RunLogEntry {
+                seq: 2,
+                at: 20,
+                event: RunEvent::ToolCall {
+                    name: "Bash".into(),
+                    summary: "cargo test".into(),
+                },
+            },
+        ];
+        assert_eq!(latest_step(&entries), "Running the tests.");
+        assert_eq!(latest_step(&[]), "Working.");
+
+        let secret = vec![RunLogEntry {
+            seq: 1,
+            at: 1,
+            event: RunEvent::ToolCall {
+                name: "Bash".into(),
+                summary: "API_KEY=secret echo hello".into(),
+            },
+        }];
+        let line = latest_step(&secret);
+        assert!(!line.contains("secret"), "{line}");
+        assert!(line.contains("API_KEY="), "{line}");
+
+        let url = vec![RunLogEntry {
+            seq: 1,
+            at: 1,
+            event: RunEvent::ToolCall {
+                name: "WebFetch".into(),
+                summary: "https://user:pw@example.com/private/path".into(),
+            },
+        }];
+        let page = latest_step(&url);
+        assert!(page.contains("example.com"), "{page}");
+        assert!(!page.contains("pw"), "{page}");
+        assert!(!page.contains("private"), "{page}");
+    }
+
+    #[test]
+    fn proposal_title_strips_md_without_caring_about_case() {
+        let mut proposal = MemoryProposal {
+            id: "p".into(),
+            path: "knowledge/Refunds.MD".into(),
+            content: String::new(),
+            author: MemoryAuthor {
+                name: "Ada".into(),
+                id: "a1".into(),
+            },
+            message: String::new(),
+            created_at: 0,
+        };
+        assert_eq!(proposal_title(&proposal), "Refunds");
+        proposal.path = "knowledge/Refunds.Md".into();
+        assert_eq!(proposal_title(&proposal), "Refunds");
+        proposal.path = ".md".into();
+        assert_eq!(proposal_title(&proposal), ".md");
+    }
+
+    #[test]
+    fn sidebar_count_ignores_approvals_that_are_not_pending() {
+        let pending = make_approval("ap1", "a1", "One");
+        let mut decided = make_approval("ap2", "a1", "Two");
+        decided.status = ApprovalStatus::Approved;
+        assert_eq!(pending_by_agent(&[pending, decided], "a1"), 1);
+        assert_eq!(pending_by_agent(&[], "a1"), 0);
+    }
+
+    #[test]
+    fn finished_today_and_pause_clocks_follow_the_given_offset() {
+        use jiff::civil::date;
+        use jiff::tz::Offset;
+
+        let plus_ten = TimeZone::fixed(Offset::from_hours(10).unwrap());
+        let now = date(2024, 6, 15)
+            .at(12, 0, 0, 0)
+            .to_zoned_datetime(plus_ten.clone())
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+        // 2024-06-14 20:00 UTC is 2024-06-15 06:00 at UTC+10, so it is today there and not in UTC.
+        let mut early = make_run("r-early", "a1", RunStatus::Succeeded);
+        early.finished_at = Some(
+            date(2024, 6, 14)
+                .at(20, 0, 0, 0)
+                .to_zoned_datetime(TimeZone::UTC)
+                .unwrap()
+                .timestamp()
+                .as_millisecond(),
+        );
+        let local = finished_today(std::slice::from_ref(&early), now, 5, &plus_ten);
+        assert_eq!(local.len(), 1);
+        let utc = finished_today(std::slice::from_ref(&early), now, 5, &TimeZone::UTC);
+        assert!(utc.is_empty());
+
+        let until = date(2024, 6, 15)
+            .at(15, 20, 0, 0)
+            .to_zoned_datetime(plus_ten.clone())
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+        assert_eq!(clock_time(until, now, &plus_ten), "15:20");
+        let tomorrow = date(2024, 6, 16)
+            .at(15, 20, 0, 0)
+            .to_zoned_datetime(plus_ten.clone())
+            .unwrap()
+            .timestamp()
+            .as_millisecond();
+        assert_eq!(clock_time(tomorrow, now, &plus_ten), "16 Jun 15:20");
+        assert!(!clock_time(until, now, &plus_ten).contains("UTC"));
+    }
+
+    #[test]
+    fn refresh_intent_reconnects_only_when_disconnected() {
+        assert_eq!(
+            refresh_intent(&ConnectionStatus::Connected),
+            RefreshIntent::Reload
+        );
+        assert_eq!(
+            refresh_intent(&ConnectionStatus::Disconnected("closed".into())),
+            RefreshIntent::Reconnect
+        );
+        assert_eq!(
+            refresh_intent(&ConnectionStatus::Reconnecting),
+            RefreshIntent::Wait
+        );
+        assert_eq!(
+            refresh_intent(&ConnectionStatus::Connecting),
+            RefreshIntent::Wait
+        );
+    }
+
+    #[test]
+    fn connect_changed_is_stored_and_not_drawn_as_a_screen() {
+        use zerohead_core::connect::{ConnectStatus, InstallEvent, InstallEventFrame, RelayState};
+        let mut app = AppState::default();
+        let status = ConnectStatus {
+            linked: false,
+            service_url: None,
+            computer_id: None,
+            account: None,
+            relay: RelayState::NotLinked,
+            detail: None,
+            retry_at: None,
+            devices: vec![],
+            pairing: None,
+        };
+        app.apply_install_event(&InstallEventFrame {
+            seq: 1,
+            event: InstallEvent::ConnectChanged {
+                status: Box::new(status.clone()),
+            },
+        });
+        assert_eq!(app.connect_status, Some(status));
+        assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn key_navigation_switches_screens_and_more_menu() {
+        let mut app = AppState::default();
+        assert_eq!(app.screen, Screen::Home);
+
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert_eq!(app.screen, Screen::Tasks);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.more_open);
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!app.more_open);
+        assert_eq!(app.screen, Screen::Projects);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        assert_eq!(app.screen, Screen::Home);
+
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+            KeyAction::Quit
+        );
+    }
+
+    #[test]
+    fn live_events_update_company_state_in_place() {
+        let mut app = AppState {
+            active_company_id: Some(CompanyId::from("c1")),
+            api_level: 2,
+            company_data: CompanyData {
+                loaded: true,
+                agents: vec![make_agent("a1", "Ada", vec![])],
+                ..CompanyData::default()
+            },
+            ..AppState::default()
+        };
+        let started = EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 1,
+            event: Event::RunStarted {
+                run: make_run("r1", "a1", RunStatus::Running),
+            },
+        };
+        app.apply_event(&started);
+        assert_eq!(app.agents_state().unwrap().state, AgentsState::Working);
+
+        let failed = EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 2,
+            event: Event::RunFinished {
+                run: make_run("r1", "a1", RunStatus::Failed),
+            },
+        };
+        app.apply_event(&failed);
+        assert_eq!(app.agents_state().unwrap().state, AgentsState::Needs);
+        assert_eq!(app.company_data.unseen_failed.len(), 1);
+    }
+
+    #[test]
+    fn an_older_server_does_not_keep_a_failed_run_as_unseen() {
+        let mut app = AppState {
+            active_company_id: Some(CompanyId::from("c1")),
+            api_level: 0,
+            company_data: CompanyData {
+                loaded: true,
+                ..CompanyData::default()
+            },
+            ..AppState::default()
+        };
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 1,
+            event: Event::RunFinished {
+                run: make_run("r1", "a1", RunStatus::Failed),
+            },
+        });
+        assert!(app.company_data.unseen_failed.is_empty());
+    }
+
+    #[test]
+    fn deciding_the_open_approval_leaves_that_page_and_keeps_the_decision() {
+        let approval = make_approval("ap1", "a1", "Deploy");
+        let mut app = AppState {
+            screen: Screen::Approvals,
+            company_data: CompanyData {
+                loaded: true,
+                approvals: vec![approval.clone()],
+                ..CompanyData::default()
+            },
+            ..AppState::default()
+        };
+        app.follow.open_approval = Some("ap1".into());
+        let mut decided = approval;
+        decided.status = ApprovalStatus::Approved;
+        decided.decided_by = Some("user".into());
+        app.apply_action_result(ActionResult::DecideApproval(Ok(decided)));
+        assert!(app.follow.open_approval.is_none());
+        assert!(app.company_data.approvals.is_empty());
+        let stored = app.company_data.decided.as_ref().expect("decision kept");
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].status, ApprovalStatus::Approved);
+    }
+
+    #[test]
+    fn a_log_scroll_stays_on_the_page_and_a_live_run_follows_the_end() {
+        let mut app = AppState {
+            scroll: 50,
+            ..AppState::default()
+        };
+        assert_eq!(log_offset(&app, 10, 4), 6);
+        app.tail_follow = true;
+        app.scroll = 0;
+        assert_eq!(log_offset(&app, 10, 4), 6);
+    }
+
+    #[test]
+    fn a_loaded_log_keeps_events_already_received_and_drops_the_oldest() {
+        let live = RunLogEntry {
+            seq: 3,
+            at: 0,
+            event: RunEvent::Text {
+                text: "live".into(),
+            },
+        };
+        let mut existing = vec![
+            RunLogEntry {
+                seq: 1,
+                at: 0,
+                event: RunEvent::Text { text: "old".into() },
+            },
+            live.clone(),
+        ];
+        merge_run_log(
+            &mut existing,
+            [RunLogEntry {
+                seq: 2,
+                at: 0,
+                event: RunEvent::Text {
+                    text: "loaded".into(),
+                },
+            }],
+        );
+        assert_eq!(
+            existing.iter().map(|entry| entry.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+        let many: Vec<_> = (0..2_000)
+            .map(|seq| RunLogEntry {
+                seq,
+                at: 0,
+                event: RunEvent::Text { text: "x".into() },
+            })
+            .chain([RunLogEntry {
+                seq: 5_000,
+                at: 0,
+                event: RunEvent::Text {
+                    text: "live".into(),
+                },
+            }])
+            .collect();
+        merge_run_log(&mut existing, many);
+        assert_eq!(existing.len(), 2_000);
+        assert_eq!(existing.first().map(|entry| entry.seq), Some(1));
+        assert_eq!(existing.last().map(|entry| entry.seq), Some(5_000));
+    }
+
+    #[test]
+    fn first_company_screen_handles_input_and_transitions_on_create() {
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            companies: vec![],
+            ..AppState::default()
+        };
+        assert!(app.is_first_company());
+
+        // Typing 'q' into FirstCompany must NOT quit; it types 'q' into the company name.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert_eq!(app.first_company.name, "q");
+
+        // Ctrl-C always quits.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            KeyAction::Quit
+        );
+
+        app.first_company.name = "Acme".into();
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            KeyAction::CreateCompany(CompaniesCreateParams {
+                name: "Acme".into(),
+            })
+        );
+        // Repeated Enter while submitting does not send again.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+
+        let created = Company {
+            id: CompanyId::from("c1"),
+            name: "Acme".into(),
+            created_at: 1,
+            updated_at: 1,
+        };
+        assert_eq!(
+            app.apply_action_result(ActionResult::CreateCompany(Ok(created.clone()))),
+            ActionPostEffect::SubscribeAndLoad(CompanyId::from("c1"))
+        );
+        assert!(!app.is_first_company());
+        assert_eq!(app.active_company_id, Some(CompanyId::from("c1")));
+    }
+
+    #[test]
+    fn home_action_keys_open_dialogs_without_deciding_and_confirm_once() {
+        let company_id = CompanyId::from("c1");
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            vec![AgentHold::BudgetReached {
+                budget_id: BudgetId::from("b1"),
+                scope: BudgetScope::Agent,
+            }],
+        );
+        let approval = make_approval("ap1", "a1", "Deploy release");
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            companies: vec![Company {
+                id: company_id.clone(),
+                name: "Acme".into(),
+                created_at: 1,
+                updated_at: 1,
+            }],
+            active_company_id: Some(company_id.clone()),
+            company_data: CompanyData {
+                loaded: true,
+                agents: vec![ada],
+                approvals: vec![approval.clone()],
+                budgets: BudgetsListResult {
+                    budgets: vec![Budget {
+                        id: BudgetId::from("b1"),
+                        scope: BudgetScope::Agent,
+                        agent_id: Some(AgentId::from("a1")),
+                        limit_e7: 100_000_000,
+                        warn_percent: 80,
+                        hard_stop: true,
+                        reservation_e7: 5_000_000,
+                        created_at: 0,
+                        updated_at: 0,
+                    }],
+                    fault: Some(SpendFault {
+                        raised_at: 10,
+                        run_id: None,
+                        detail: "db locked".into(),
+                    }),
+                },
+                ..CompanyData::default()
+            },
+            ..AppState::default()
+        };
+
+        // Pressing 'a' opens Approve confirmation dialog — never sends approvals.decide immediately.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert!(matches!(app.dialog, Some(Dialog::Approve(_))));
+        // Esc closes without deciding.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert!(app.dialog.is_none());
+
+        // SpendFault is at index 0: pressing 'k' opens Acknowledge confirmation dialog.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert!(matches!(app.dialog, Some(Dialog::AcknowledgeFault(_))));
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+
+        // Pressing 'b' opens Raise budget dialog for held agent Ada.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        match &app.dialog {
+            Some(Dialog::Budget(b)) => assert_eq!(b.subject, "Ada"),
+            other => panic!("expected Budget dialog, got {other:?}"),
+        }
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+
+        // Pressing 'n' opens Create task dialog.
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert!(matches!(app.dialog, Some(Dialog::CreateTask(_))));
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+    }
+
+    fn failed_home(api_level: u32) -> AppState {
+        let company_id = CompanyId::from("c1");
+        let failed = make_run("r-fail", "a1", RunStatus::Failed);
+        AppState {
+            connection: ConnectionStatus::Connected,
+            companies: vec![Company {
+                id: company_id.clone(),
+                name: "Acme".into(),
+                created_at: 1,
+                updated_at: 1,
+            }],
+            active_company_id: Some(company_id),
+            api_level,
+            company_data: CompanyData {
+                loaded: true,
+                agents: vec![make_agent("a1", "Ada", vec![])],
+                runs: vec![failed.clone()],
+                unseen_failed: vec![failed],
+                ..CompanyData::default()
+            },
+            ..AppState::default()
+        }
+    }
+
+    #[test]
+    fn opening_a_failed_run_from_home_marks_it_seen_once() {
+        let mut app = failed_home(2);
+        match app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+            KeyAction::Calls(calls) => {
+                assert_eq!(
+                    calls
+                        .iter()
+                        .filter(|call| matches!(call, browse::Call::MarkSeen(_)))
+                        .count(),
+                    1
+                );
+            }
+            other => panic!("expected one mark seen, got {other:?}"),
+        }
+        assert_eq!(app.screen, Screen::Runs);
+        assert_eq!(app.follow.open_run.as_deref(), Some("r-fail"));
+    }
+
+    #[test]
+    fn the_runs_list_does_not_mark_seen() {
+        let mut app = failed_home(2);
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert_eq!(app.screen, Screen::Runs);
+        assert!(app.follow.open_run.is_none());
+    }
+
+    #[test]
+    fn an_older_server_opens_the_failed_run_without_marking_it() {
+        let mut app = failed_home(0);
+        match app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)) {
+            KeyAction::Calls(calls) => {
+                assert!(
+                    calls
+                        .iter()
+                        .all(|call| !matches!(call, browse::Call::MarkSeen(_)))
+                );
+            }
+            other => panic!("expected a log load and no mark seen, got {other:?}"),
+        }
+        assert_eq!(app.follow.open_run.as_deref(), Some("r-fail"));
+    }
+
+    #[test]
+    fn pressing_zero_loads_decided_approvals_once() {
+        let mut app = failed_home(2);
+        match app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE)) {
+            KeyAction::Calls(calls) => {
+                assert_eq!(calls.len(), 1);
+                match &calls[0] {
+                    browse::Call::LoadApprovals(params) => assert!(params.status.is_none()),
+                    other => panic!("expected approvals.list, got {other:?}"),
+                }
+            }
+            other => panic!("expected the decided load, got {other:?}"),
+        }
+        assert_eq!(app.screen, Screen::Approvals);
+        assert!(app.follow.approvals_inflight);
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+    }
+
+    #[test]
+    fn reject_and_approve_open_the_dialog_and_do_not_decide() {
+        let mut app = failed_home(2);
+        app.screen = Screen::Approvals;
+        app.company_data.decided = Some(vec![]);
+        app.company_data
+            .approvals
+            .push(make_approval("ap1", "a1", "Run database migration"));
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        match &app.dialog {
+            Some(Dialog::Approve(dialog)) => {
+                assert_eq!(dialog.decision, ApprovalDecision::Rejected);
+            }
+            other => panic!("expected a reject dialog, got {other:?}"),
+        }
+        app.dialog = None;
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        match &app.dialog {
+            Some(Dialog::Approve(dialog)) => {
+                assert_eq!(dialog.decision, ApprovalDecision::Approved);
+            }
+            other => panic!("expected an approve dialog, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_failed_decided_load_is_not_an_empty_list() {
+        let company_id = CompanyId::from("c1");
+        let mut app = failed_home(2);
+        app.screen = Screen::Approvals;
+        app.follow.approvals_inflight = true;
+        app.apply_action_result(ActionResult::Approvals {
+            company_id: company_id.clone(),
+            result: Err(()),
+        });
+        assert!(app.company_data.decided.is_none());
+        assert!(app.company_data.decided_failed);
+        assert!(!app.follow.approvals_inflight);
+
+        app.apply_action_result(ActionResult::Approvals {
+            company_id: company_id.clone(),
+            result: Ok(vec![]),
+        });
+        assert_eq!(app.company_data.decided.as_ref().map(Vec::len), Some(0));
+        assert!(!app.company_data.decided_failed);
+
+        app.apply_action_result(ActionResult::Approvals {
+            company_id,
+            result: Err(()),
+        });
+        assert!(app.company_data.decided.is_some());
+        assert!(!app.company_data.decided_failed);
+    }
+
+    #[test]
+    fn deciding_on_home_still_loads_decided_approvals_when_opening_approvals() {
+        let ap1 = make_approval("ap1", "a1", "Deploy");
+        let mut ap0 = make_approval("ap0", "a1", "Older approval");
+        ap0.status = ApprovalStatus::Rejected;
+        ap0.decided_by = Some("user".into());
+
+        let mut app = failed_home(2);
+        app.company_data.approvals = vec![ap1.clone()];
+
+        let mut approved = ap1.clone();
+        approved.status = ApprovalStatus::Approved;
+        approved.decided_by = Some("user".into());
+        app.apply_action_result(ActionResult::DecideApproval(Ok(approved)));
+        assert!(app.company_data.approvals.is_empty());
+
+        // Visiting Approvals must still ask the server for the historical decided list.
+        match app.handle_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE)) {
+            KeyAction::Calls(calls) => {
+                assert_eq!(calls.len(), 1);
+                assert!(matches!(calls[0], browse::Call::LoadApprovals(_)));
+            }
+            other => panic!("expected LoadApprovals after local decision, got {other:?}"),
+        }
+
+        // Even if the server response was slightly stale (ap1 still pending), local decision wins
+        // and historical ap0 is kept.
+        app.apply_action_result(ActionResult::Approvals {
+            company_id: CompanyId::from("c1"),
+            result: Ok(vec![ap1, ap0]),
+        });
+        let list = app.company_data.decided.as_ref().expect("decided loaded");
+        assert_eq!(list.len(), 2);
+        let kept_ap1 = list.iter().find(|a| a.id.as_str() == "ap1").unwrap();
+        assert_eq!(kept_ap1.status, ApprovalStatus::Approved);
+        assert!(list.iter().any(|a| a.id.as_str() == "ap0"));
+    }
+
+    #[test]
+    fn approval_decided_event_leaves_open_approval_and_resets_scroll() {
+        let ap1 = make_approval("ap1", "a1", "Deploy");
+        let ap2 = make_approval("ap2", "a1", "Migrate");
+        let mut app = failed_home(2);
+        app.screen = Screen::Approvals;
+        app.company_data.approvals = vec![ap1.clone(), ap2];
+        app.follow.open_approval = Some("ap1".into());
+        app.scroll = 7;
+
+        let mut decided = ap1;
+        decided.status = ApprovalStatus::Rejected;
+        decided.decided_by = Some("user".into());
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 9,
+            event: Event::ApprovalDecided { approval: decided },
+        });
+        assert!(app.follow.open_approval.is_none());
+        assert_eq!(app.scroll, 0);
+        // Keys now act on the list rather than being trapped in approval detail.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.follow.open_approval.as_deref(), Some("ap2"));
+    }
+
+    #[test]
+    fn finished_run_end_key_does_not_enable_tail_follow() {
+        let mut app = failed_home(2);
+        app.screen = Screen::Runs;
+        app.follow.open_run = Some("r-fail".into());
+        app.scroll_rows.set(20);
+        app.tail_follow = false;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT));
+        assert_eq!(app.scroll, 20);
+        assert!(!app.tail_follow, "finished run must not enable tail_follow");
+
+        app.scroll = 19;
+        app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.scroll, 20);
+        assert!(
+            !app.tail_follow,
+            "scrolling to bottom of finished run must not enable tail_follow"
+        );
+    }
+
+    #[test]
+    fn team_and_projects_never_mark_failed_runs_seen() {
+        let mut app = failed_home(6);
+        // Switch to Team (3) and open Ada (who has an unseen failed run)
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert_eq!(app.team.open_agent.as_deref(), Some("a1"));
+        assert!(app.browse.seen_inflight.is_empty());
+        assert_eq!(app.company_data.unseen_failed.len(), 1);
+
+        // Press n on agent detail -> opens Create task dialog pre-assigned to Ada, no RPC
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        match &app.dialog {
+            Some(Dialog::CreateTask(d)) => {
+                assert!(d.selected_assignee_label().starts_with("Ada"));
+            }
+            other => panic!("expected CreateTask dialog, got {other:?}"),
+        }
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            KeyAction::None
+        );
+
+        // Switch to Projects (6)
+        assert_eq!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('6'), KeyModifiers::NONE)),
+            KeyAction::None
+        );
+        assert!(app.browse.seen_inflight.is_empty());
+        assert_eq!(app.company_data.unseen_failed.len(), 1);
+    }
+
+    fn memory_app() -> AppState {
+        use zerohead_core::{MemoryAuthor, MemoryChange, MemoryPage, MemoryPageInfo};
+        let mut app = failed_home(6);
+        app.company_data.memory_pages = vec![MemoryPageInfo {
+            path: "decisions/stack.md".into(),
+            title: "Stack".into(),
+            changed_at: Some(1),
+            changed_by: None,
+        }];
+        app.company_data.proposals = vec![MemoryProposal {
+            id: "pr1".into(),
+            path: "knowledge/deploy.md".into(),
+            content: "# Deploy".into(),
+            author: MemoryAuthor {
+                id: "agent:a1".into(),
+                name: "Ada".into(),
+            },
+            message: "Add notes".into(),
+            created_at: 5,
+        }];
+        app.memory.pages_cache.insert(
+            "decisions/stack.md".into(),
+            MemoryPage {
+                path: "decisions/stack.md".into(),
+                title: "Stack".into(),
+                content: "# Stack".into(),
+                revision: "rev1".into(),
+                changed_at: Some(1),
+                changed_by: None,
+            },
+        );
+        app.memory.changes = vec![MemoryChange {
+            id: "abc12345".into(),
+            author_name: "You".into(),
+            author_id: "user".into(),
+            message: "Update stack".into(),
+            changed_at: 1,
+            paths: vec![],
+            changed: true,
+        }];
+        app.memory.changes_loaded = true;
+        app
+    }
+
+    fn press(app: &mut AppState, code: KeyCode) -> KeyAction {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn calls_in(action: &KeyAction) -> &[Call] {
+        match action {
+            KeyAction::Calls(calls) | KeyAction::ReloadWith(calls) => calls,
+            _ => &[],
+        }
+    }
+
+    #[test]
+    fn memory_screens_never_mark_failed_runs_seen() {
+        let mut app = memory_app();
+        // The failed run is unseen, and stays that way through every Memory screen and action.
+        let mut all_calls: Vec<Call> = Vec::new();
+        let mut run = |app: &mut AppState, code: KeyCode| {
+            let action = press(app, code);
+            all_calls.extend(calls_in(&action).iter().cloned());
+        };
+        run(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.screen, Screen::Memory);
+        run(&mut app, KeyCode::Enter); // open the page
+        run(&mut app, KeyCode::Char('r'));
+        run(&mut app, KeyCode::Char('h')); // its history
+        run(&mut app, KeyCode::Enter); // the change's diff
+        run(&mut app, KeyCode::Esc);
+        run(&mut app, KeyCode::Char('v'));
+        run(&mut app, KeyCode::Enter); // the proposal
+        run(&mut app, KeyCode::Char('a'));
+        run(&mut app, KeyCode::Esc);
+        run(&mut app, KeyCode::Char('d'));
+        run(&mut app, KeyCode::Esc);
+        run(&mut app, KeyCode::Char('/'));
+        for ch in "deploy".chars() {
+            run(&mut app, KeyCode::Char(ch));
+        }
+        run(&mut app, KeyCode::Enter);
+        assert!(
+            all_calls
+                .iter()
+                .all(|call| !matches!(call, Call::MarkSeen(_))),
+            "{all_calls:?}"
+        );
+        assert!(!all_calls.is_empty(), "the reads were sent");
+        assert!(app.browse.seen_inflight.is_empty());
+        assert_eq!(app.company_data.unseen_failed.len(), 1);
+    }
+
+    #[test]
+    fn typing_in_memory_never_quits_navigates_or_refreshes() {
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('4'));
+        // Search box.
+        press(&mut app, KeyCode::Char('/'));
+        for ch in "q1m?4rc".chars() {
+            assert_eq!(press(&mut app, KeyCode::Char(ch)), KeyAction::None);
+        }
+        assert_eq!(app.screen, Screen::Memory);
+        assert_eq!(app.memory.search_input, "q1m?4rc");
+        press(&mut app, KeyCode::Esc);
+        // Editor.
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Char('n'));
+        for ch in "q1m?4rc".chars() {
+            assert_eq!(press(&mut app, KeyCode::Char(ch)), KeyAction::None);
+        }
+        assert!(!app.more_open && !app.help_open);
+        assert_eq!(app.screen, Screen::Memory);
+        // Ctrl-C still quits from anywhere.
+        let quit = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(quit, KeyAction::Quit);
+    }
+
+    #[test]
+    fn a_held_enter_on_a_memory_confirmation_sends_once() {
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('4'));
+        press(&mut app, KeyCode::Enter); // the page
+        // Delete waits until the page has been read, so the revision it sends is current.
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.memory.overlay.is_none());
+        let page = app.memory.pages_cache["decisions/stack.md"].clone();
+        app.apply_action_result(ActionResult::MemoryPageRead {
+            company_id: CompanyId::from("c1"),
+            path: "decisions/stack.md".into(),
+            result: Ok(page),
+        });
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Tab); // to Delete page
+        let mut sent = 0;
+        for _ in 0..6 {
+            sent += calls_in(&press(&mut app, KeyCode::Enter))
+                .iter()
+                .filter(|c| matches!(c, Call::DeleteMemoryPage(_)))
+                .count();
+        }
+        assert_eq!(sent, 1);
+    }
+
+    /// The calls a held key may send: reads, loads, and the one permitted `runs.mark_seen` on
+    /// opening a failed run. Everything else writes or wakes.
+    fn is_read_only(call: &Call) -> bool {
+        matches!(
+            call,
+            Call::MarkSeen(_)
+                | Call::LoadComments(_)
+                | Call::LoadRunLog { .. }
+                | Call::LoadApprovals(_)
+                | Call::ReadMemoryPage(_)
+                | Call::SearchMemory(_)
+                | Call::LoadMemoryChanges(_)
+                | Call::LoadMemoryDiff(_)
+                | Call::Settings(
+                    crate::settings::SettingsCall::LoadDevices
+                        | crate::settings::SettingsCall::LoadConnect
+                        | crate::settings::SettingsCall::LoadTools,
+                )
+                | Call::Computers(crate::settings::ComputersCall::List)
+        )
+    }
+
+    fn m8_state() -> AppState {
+        use zerohead_core::{RemoteComputer, RemoteId};
+        let mut app = memory_app();
+        app.api_level = 7;
+        app.computers.local_api_level = 7;
+        app.computers.remotes = vec![RemoteComputer {
+            id: RemoteId::from("rem1"),
+            name: "Home".into(),
+            computer_id: "c1".into(),
+            device_id: "d1".into(),
+            added_at: 1,
+            last_connected_at: None,
+        }];
+        app
+    }
+
+    #[test]
+    fn the_switcher_opens_with_c_only_when_there_is_something_to_switch_to() {
+        let mut app = m8_state();
+        press(&mut app, KeyCode::Char('C'));
+        assert!(app.computers.picker.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.computers.picker.is_none());
+        // No remembered computer, or a computer older than level 7: no switcher at all.
+        let mut none = m8_state();
+        none.computers.remotes.clear();
+        press(&mut none, KeyCode::Char('C'));
+        assert!(none.computers.picker.is_none());
+        let mut old = m8_state();
+        old.computers.local_api_level = 6;
+        press(&mut old, KeyCode::Char('C'));
+        assert!(old.computers.picker.is_none());
+    }
+
+    #[test]
+    fn picking_a_computer_switches_once_and_a_held_enter_after_it_does_nothing() {
+        let mut app = m8_state();
+        press(&mut app, KeyCode::Char('C'));
+        press(&mut app, KeyCode::Char('j'));
+        let action = press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            action,
+            KeyAction::SwitchComputer(Some(zerohead_core::RemoteId::from("rem1")))
+        );
+        assert!(app.computers.picker.is_none());
+        // The new computer's state starts with the key held: Enter and Space send nothing, and
+        // any other key lets the next one through.
+        let next = crate::computers::fresh(&app, Some(zerohead_core::RemoteId::from("rem1")));
+        let mut next = next;
+        for _ in 0..30 {
+            assert_eq!(press(&mut next, KeyCode::Enter), KeyAction::None);
+            assert_eq!(press(&mut next, KeyCode::Char(' ')), KeyAction::None);
+        }
+        assert!(next.computers.held);
+        press(&mut next, KeyCode::Char('j'));
+        assert!(!next.computers.held);
+        // Picking the computer already on show switches nothing.
+        let mut here = m8_state();
+        press(&mut here, KeyCode::Char('C'));
+        assert_eq!(press(&mut here, KeyCode::Enter), KeyAction::None);
+    }
+
+    #[test]
+    fn a_computer_with_a_problem_has_no_screens_and_offers_the_way_back() {
+        let mut app = m8_state();
+        let id = zerohead_core::RemoteId::from("rem1");
+        let mut shown = crate::computers::problem_state(
+            &app,
+            Some(id.clone()),
+            "Home".into(),
+            crate::problems::classify_close(Some(4002), ""),
+            None,
+        );
+        shown.computers.held = false;
+        // A screen key does nothing; the way back and Try again are offered.
+        assert_eq!(press(&mut shown, KeyCode::Char('2')), KeyAction::None);
+        assert_eq!(shown.screen, Screen::Home);
+        assert_eq!(
+            press(&mut shown, KeyCode::Char('r')),
+            KeyAction::SwitchComputer(Some(id.clone()))
+        );
+        assert_eq!(
+            press(&mut shown, KeyCode::Char('s')),
+            KeyAction::SwitchComputer(None)
+        );
+        // What the owner has to act on is never retried.
+        let mut refused = crate::computers::problem_state(
+            &app,
+            Some(id),
+            "Home".into(),
+            crate::problems::classify_close(Some(4401), "device_refused"),
+            Some("d1".into()),
+        );
+        refused.computers.held = false;
+        assert_eq!(press(&mut refused, KeyCode::Char('r')), KeyAction::None);
+        assert_eq!(
+            press(&mut refused, KeyCode::Esc),
+            KeyAction::SwitchComputer(None)
+        );
+        assert_eq!(press(&mut refused, KeyCode::Char('q')), KeyAction::Quit);
+        app.computers.phase = crate::computers::Phase::Ready;
+    }
+
+    #[test]
+    fn a_remembered_computer_that_goes_away_brings_the_owner_back_to_this_one() {
+        use zerohead_core::connect::{InstallEvent, InstallEventFrame};
+        let mut app = m8_state();
+        app.computers.active = Some(zerohead_core::RemoteId::from("rem1"));
+        let other = InstallEventFrame {
+            seq: 1,
+            event: InstallEvent::RemotesChanged { remotes: vec![] },
+        };
+        assert!(app.apply_control_event(&other));
+        // A list that still has it changes nothing for the owner.
+        let mut still = m8_state();
+        still.computers.active = Some(zerohead_core::RemoteId::from("rem1"));
+        let same = InstallEventFrame {
+            seq: 2,
+            event: InstallEvent::RemotesChanged {
+                remotes: still.computers.remotes.clone(),
+            },
+        };
+        assert!(!still.apply_control_event(&same));
+    }
+
+    /// Nothing that writes, and no switch of computer: a switch closes everything on show and
+    /// dials another computer through the relay, so a held key must never reach one. Only the
+    /// press the owner makes on purpose may.
+    fn is_quiet(action: &KeyAction) -> bool {
+        match action {
+            KeyAction::None => true,
+            KeyAction::Calls(calls) | KeyAction::ReloadWith(calls) => {
+                calls.iter().all(is_read_only)
+            }
+            _ => false,
+        }
+    }
+
+    /// Nothing was sent, so a held key that walks on and then switches by a fresh Enter is the
+    /// owner's own presses (a confirmation closed by Go back, then Enter on a row).
+    fn writes_nothing(action: &KeyAction) -> bool {
+        is_quiet(action) || matches!(action, KeyAction::SwitchComputer(_))
+    }
+
+    /// The answer a server gives when a call succeeds, fed back as the program's loop does. The
+    /// follow-up reads it asks for are not sent: they are reads.
+    fn answer_ok(app: &mut AppState, action: &KeyAction) {
+        use crate::settings::{ComputersCall, ComputersResult, SettingsCall, SettingsResult};
+        use zerohead_core::RemoteComputer;
+        for call in calls_in(action) {
+            let status = || Box::new(app_status(app));
+            let result = match call {
+                Call::Settings(SettingsCall::Revoke { device_id }) => {
+                    ActionResult::Settings(Box::new(SettingsResult::Revoked {
+                        device_id: device_id.clone(),
+                        result: Ok(()),
+                    }))
+                }
+                Call::Settings(
+                    SettingsCall::SetAllowed { .. } | SettingsCall::RemoveConnectDevice { .. },
+                ) => ActionResult::Settings(Box::new(SettingsResult::Access(Ok(status())))),
+                Call::Settings(SettingsCall::Account { .. }) => {
+                    ActionResult::Settings(Box::new(SettingsResult::Account(Ok(status()))))
+                }
+                Call::Settings(SettingsCall::PairCancel) => {
+                    ActionResult::Settings(Box::new(SettingsResult::PairCancelled(Ok(status()))))
+                }
+                Call::Settings(
+                    SettingsCall::CheckTool { harness }
+                    | SettingsCall::ConnectTool { harness, .. }
+                    | SettingsCall::DisconnectTool { harness }
+                    | SettingsCall::InstallTool { harness, .. },
+                ) => {
+                    let action = match call {
+                        Call::Settings(SettingsCall::CheckTool { .. }) => {
+                            crate::settings::ToolAction::Check
+                        }
+                        Call::Settings(SettingsCall::ConnectTool { .. }) => {
+                            crate::settings::ToolAction::Connect
+                        }
+                        Call::Settings(SettingsCall::DisconnectTool { .. }) => {
+                            crate::settings::ToolAction::Disconnect
+                        }
+                        _ => crate::settings::ToolAction::Install,
+                    };
+                    let info = app
+                        .settings
+                        .tools
+                        .data
+                        .as_ref()
+                        .and_then(|tools| tools.iter().find(|t| t.harness == *harness))
+                        .cloned()
+                        .unwrap();
+                    ActionResult::Settings(Box::new(SettingsResult::Tool {
+                        harness: *harness,
+                        action,
+                        result: Ok(Box::new((info, None))),
+                    }))
+                }
+                Call::Computers(ComputersCall::Add { .. }) => ActionResult::Computers(Box::new(
+                    ComputersResult::Added(Ok(remote("rem9", "Added"))),
+                )),
+                Call::Computers(ComputersCall::Rename { remote_id, name }) => {
+                    ActionResult::Computers(Box::new(ComputersResult::Renamed(Ok(
+                        RemoteComputer {
+                            id: remote_id.clone(),
+                            ..remote("rem1", name)
+                        },
+                    ))))
+                }
+                Call::Computers(ComputersCall::Remove { remote_id }) => {
+                    ActionResult::Computers(Box::new(ComputersResult::Removed {
+                        remote_id: remote_id.clone(),
+                        result: Ok(()),
+                    }))
+                }
+                _ => continue,
+            };
+            let _ = app.apply_action_result(result);
+        }
+    }
+
+    fn app_status(app: &AppState) -> zerohead_core::connect::ConnectStatus {
+        app.settings
+            .connect
+            .data
+            .as_ref()
+            .map(|d| d.status.clone())
+            .unwrap()
+    }
+
+    fn remote(id: &str, name: &str) -> zerohead_core::RemoteComputer {
+        zerohead_core::RemoteComputer {
+            id: zerohead_core::RemoteId::from(id),
+            name: name.into(),
+            computer_id: "comp1".into(),
+            device_id: "cdev1".into(),
+            added_at: 1,
+            last_connected_at: None,
+        }
+    }
+
+    /// Every writing action of Settings, Agent tools and Other computers sits two keys deep and
+    /// needs data, so the sweep above (one opener per screen) cannot reach it: open a section,
+    /// choose a row, press the action, then hold Enter and Space.
+    #[test]
+    fn a_held_key_sends_nothing_after_any_settings_action() {
+        let mut base = memory_app();
+        crate::settings::sample::load_into(&mut base, zerohead_core::now_ms());
+        let sections: [(char, &[char]); 5] = [
+            ('t', &['c', 'o', 'i', 'd', 'p']),
+            ('d', &['x']),
+            ('a', &['f', 'x']),
+            ('p', &['g', 'x', 'l']),
+            ('o', &['n', 'e', 'x', 'r']),
+        ];
+        let mut sent = 0;
+        for (section, actions) in sections {
+            for action in actions {
+                for rows in 0..3 {
+                    for enter_as_action in [false, true] {
+                        let mut app = base.clone();
+                        press(&mut app, KeyCode::Char(','));
+                        press(&mut app, KeyCode::Char(section));
+                        for _ in 0..rows {
+                            press(&mut app, KeyCode::Char('j'));
+                        }
+                        let first = if enter_as_action {
+                            press(&mut app, KeyCode::Enter)
+                        } else {
+                            press(&mut app, KeyCode::Char(*action))
+                        };
+                        let sent_first = !is_quiet(&first);
+                        if sent_first {
+                            sent += 1;
+                        }
+                        // The call may have succeeded before the key repeats (a fast server).
+                        answer_ok(&mut app, &first);
+                        // The press itself may have sent one call. Held, it sends nothing more,
+                        // and switches nothing.
+                        for repeat in 0..60 {
+                            for held in [KeyCode::Enter, KeyCode::Char(' ')] {
+                                let next = press(&mut app, held);
+                                assert!(
+                                    if sent_first {
+                                        is_quiet(&next)
+                                    } else {
+                                        writes_nothing(&next)
+                                    },
+                                    "repeat {repeat} of {held:?} after {section}{action} on row {rows} sent {next:?}"
+                                );
+                            }
+                        }
+                        // A confirmation or form reached with Tab and pressed once sends at most
+                        // that once; the held key after it sends nothing.
+                        let mut app = base.clone();
+                        press(&mut app, KeyCode::Char(','));
+                        press(&mut app, KeyCode::Char(section));
+                        for _ in 0..rows {
+                            press(&mut app, KeyCode::Char('j'));
+                        }
+                        press(&mut app, KeyCode::Char(*action));
+                        for ch in "ab".chars() {
+                            press(&mut app, KeyCode::Char(ch));
+                        }
+                        let mut sent_at_button = false;
+                        for _ in 0..8 {
+                            press(&mut app, KeyCode::Tab);
+                            let at_button = press(&mut app, KeyCode::Enter);
+                            if !is_quiet(&at_button) {
+                                sent += 1;
+                                sent_at_button = true;
+                                answer_ok(&mut app, &at_button);
+                                break;
+                            }
+                        }
+                        for repeat in 0..60 {
+                            for held in [KeyCode::Enter, KeyCode::Char(' ')] {
+                                let next = press(&mut app, held);
+                                assert!(
+                                    if sent_at_button {
+                                        is_quiet(&next)
+                                    } else {
+                                        writes_nothing(&next)
+                                    },
+                                    "repeat {repeat} of {held:?} after Tab and Enter on {section}{action} row {rows} sent {next:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The sweep did reach writing actions (a sweep that never sends proves nothing).
+        assert!(sent > 20, "only {sent} presses sent anything");
+    }
+
+    /// Opens Settings → Other computers on the row of the remembered computer, in a state that
+    /// has the data the sample carries.
+    fn on_other_computers() -> AppState {
+        let mut app = memory_app();
+        crate::settings::sample::load_into(&mut app, zerohead_core::now_ms());
+        press(&mut app, KeyCode::Char(','));
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('j'));
+        app
+    }
+
+    #[test]
+    fn a_held_enter_after_a_renamed_computer_switches_nothing() {
+        let mut app = on_other_computers();
+        press(&mut app, KeyCode::Char('e'));
+        press(&mut app, KeyCode::Char('x'));
+        let mut sent = KeyAction::None;
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Tab);
+            sent = press(&mut app, KeyCode::Enter);
+            if !calls_in(&sent).is_empty() {
+                break;
+            }
+        }
+        assert!(!is_quiet(&sent), "the form never sent: {sent:?}");
+        answer_ok(&mut app, &sent);
+        assert!(app.settings.overlay.is_none(), "the form closes on success");
+        for repeat in 0..40 {
+            for held in [KeyCode::Enter, KeyCode::Char(' ')] {
+                let next = press(&mut app, held);
+                assert!(
+                    is_quiet(&next),
+                    "repeat {repeat} of {held:?} after the rename sent {next:?}"
+                );
+            }
+        }
+        // The next deliberate press, after another key, switches as it always did.
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('k'));
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            KeyAction::SwitchComputer(Some(_)) | KeyAction::None
+        ));
+    }
+
+    #[test]
+    fn a_held_enter_after_adding_or_removing_a_computer_switches_nothing() {
+        // Add: type a code, Tab to the name, Tab to Add computer, press it.
+        let mut app = on_other_computers();
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        let sent = press(&mut app, KeyCode::Enter);
+        assert!(!is_quiet(&sent), "the form never sent: {sent:?}");
+        answer_ok(&mut app, &sent);
+        for repeat in 0..40 {
+            let next = press(&mut app, KeyCode::Enter);
+            assert!(
+                is_quiet(&next),
+                "repeat {repeat} after the add sent {next:?}"
+            );
+        }
+        // Remove: confirm with Tab and Enter.
+        let mut app = on_other_computers();
+        press(&mut app, KeyCode::Char('x'));
+        let mut sent = KeyAction::None;
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Tab);
+            sent = press(&mut app, KeyCode::Enter);
+            if !calls_in(&sent).is_empty() {
+                break;
+            }
+        }
+        assert!(!is_quiet(&sent), "the confirmation never sent: {sent:?}");
+        answer_ok(&mut app, &sent);
+        for repeat in 0..40 {
+            let next = press(&mut app, KeyCode::Enter);
+            assert!(
+                is_quiet(&next),
+                "repeat {repeat} after the removal sent {next:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_r_on_a_problem_screen_dials_once() {
+        let mut app = m8_state();
+        let id = zerohead_core::RemoteId::from("rem1");
+        let problem = || crate::problems::classify_close(Some(1006), "");
+        let blocked = |app: &AppState| {
+            crate::computers::problem_state(
+                app,
+                Some(id.clone()),
+                "Home".into(),
+                problem(),
+                Some("d1".into()),
+            )
+        };
+        let mut shown = blocked(&app);
+        shown.computers.held = false;
+        assert_eq!(
+            press(&mut shown, KeyCode::Char('r')),
+            KeyAction::SwitchComputer(Some(id.clone()))
+        );
+        // The loop replaces the state with the one the dial ends in (here: a problem again).
+        let mut again = blocked(&shown);
+        again.computers.held = false;
+        for repeat in 0..40 {
+            assert_eq!(
+                press(&mut again, KeyCode::Char('r')),
+                KeyAction::None,
+                "repeat {repeat} of r dialled again"
+            );
+        }
+        // Another key ends the hold; the next deliberate r dials once more.
+        press(&mut again, KeyCode::Char('2'));
+        assert_eq!(
+            press(&mut again, KeyCode::Char('r')),
+            KeyAction::SwitchComputer(Some(id))
+        );
+        app.computers.phase = crate::computers::Phase::Ready;
+    }
+
+    #[test]
+    fn home_card_for_a_tool_that_is_not_connected_opens_agent_tools_on_enter() {
+        let mut app = memory_app();
+        crate::settings::sample::load_into(&mut app, zerohead_core::now_ms());
+        // An active agent that uses Cursor, which is not connected.
+        app.company_data.agents[0].adapter = AdapterKind::Cursor;
+        app.company_data.agents[0].status = AgentStatus::Active;
+        app.harnesses = app.settings.tools.data.clone();
+        app.company_data.approvals.clear();
+        app.company_data.unseen_failed.clear();
+        app.company_data.runs.clear();
+        app.settings.tools.data = None;
+        app.settings.tools.asked = false;
+        app.screen = Screen::Home;
+        let need = app.agents_state().unwrap().needs.first().cloned();
+        assert!(
+            matches!(need, Some(NeedItem::ToolNotConnected { .. })),
+            "{need:?}"
+        );
+        let action = press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Settings);
+        assert_eq!(app.settings.section, crate::settings::Section::Tools);
+        assert!(matches!(
+            &action,
+            KeyAction::Calls(calls)
+                if calls.iter().any(|c| matches!(c, Call::Settings(crate::settings::SettingsCall::LoadTools)))
+        ));
+    }
+
+    #[test]
+    fn a_held_enter_or_space_sends_no_write_on_any_screen() {
+        use zerohead_core::governance::SpendFault;
+        use zerohead_core::{
+            Actor, Project, ProjectId, Task, TaskId, TaskKind, TaskPriority, TaskStatus,
+        };
+        let mut base = memory_app();
+        base.company_data
+            .agents
+            .push(make_agent("a2", "Bo", vec![]));
+        base.company_data.approvals = vec![make_approval("ap1", "a1", "Run migration")];
+        base.company_data.projects = vec![Project {
+            id: ProjectId::from("p1"),
+            name: "Web".into(),
+            path: "/tmp/web".into(),
+            environment: "local".into(),
+            created_at: 1,
+            updated_at: 1,
+        }];
+        base.company_data.projects_known = true;
+        base.company_data.tasks = vec![Task {
+            id: TaskId::from("t1"),
+            number: 1,
+            title: "Login redirect".into(),
+            description: String::new(),
+            status: TaskStatus::Todo,
+            kind: TaskKind::Work,
+            priority: TaskPriority::Medium,
+            project_id: None,
+            assignee_agent_id: Some(AgentId::from("a1")),
+            parent_task_id: None,
+            created_by: Actor::User,
+            checkout_run_id: None,
+            status_version: 1,
+            blocked_by: vec![],
+            created_at: 1,
+            updated_at: 1,
+        }];
+        let mut faulted = base.clone();
+        faulted.company_data.budgets.fault = Some(SpendFault {
+            raised_at: 1,
+            run_id: None,
+            detail: "could not write".into(),
+        });
+
+        // Every screen (the number keys), then a key that opens something on it, then the held key.
+        let screens = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', ','];
+        let openers = [
+            None,
+            Some('n'),
+            Some('e'),
+            Some('b'),
+            Some('a'),
+            Some('d'),
+            Some('R'),
+            Some('p'),
+            Some('w'),
+            Some('x'),
+            Some('u'),
+            Some('/'),
+            Some('v'),
+            Some('h'),
+            Some('l'),
+            Some('c'),
+        ];
+        for app in [&base, &faulted] {
+            for screen in screens {
+                for opener in openers {
+                    for held in [KeyCode::Enter, KeyCode::Char(' ')] {
+                        let mut app = app.clone();
+                        press(&mut app, KeyCode::Char(screen));
+                        // A second Enter on the list opens the first item (a task, an agent, a page),
+                        // which is what a held key does on its way.
+                        if let Some(ch) = opener {
+                            press(&mut app, KeyCode::Char(ch));
+                        }
+                        for repeat in 0..60 {
+                            let action = press(&mut app, held);
+                            let wrote = match &action {
+                                KeyAction::DecideApproval(_)
+                                | KeyAction::AcknowledgeFault(_)
+                                | KeyAction::SetBudget(_)
+                                | KeyAction::CreateTask(_)
+                                | KeyAction::CreateCompany(_) => true,
+                                KeyAction::Calls(calls) | KeyAction::ReloadWith(calls) => {
+                                    !calls.iter().all(is_read_only)
+                                }
+                                _ => false,
+                            };
+                            assert!(
+                                !wrote,
+                                "repeat {repeat} of {held:?} after {screen:?} then {opener:?} sent {action:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn four_goes_back_to_the_list_and_home_opens_the_waiting_proposal() {
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('4'));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.memory.open_path.is_some());
+        press(&mut app, KeyCode::Char('4'));
+        assert!(app.memory.open_path.is_none());
+        assert_eq!(app.screen, Screen::Memory);
+
+        // Home's card for a proposal opens that proposal.
+        app.company_data.unseen_failed.clear();
+        app.company_data.runs.clear();
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(app.screen, Screen::Home);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Memory);
+        assert_eq!(app.memory.tab, crate::memory::MemoryTab::Proposals);
+        assert_eq!(app.memory.open_proposal.as_deref(), Some("pr1"));
+    }
+
+    #[test]
+    fn r_on_memory_reloads_the_snapshot_and_what_is_open() {
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(press(&mut app, KeyCode::Char('r')), KeyAction::Refresh);
+        press(&mut app, KeyCode::Enter);
+        match press(&mut app, KeyCode::Char('r')) {
+            KeyAction::ReloadWith(calls) => {
+                assert!(matches!(calls.as_slice(), [Call::ReadMemoryPage(_)]));
+            }
+            other => panic!("expected a reload with one read, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_memory_changed_event_marks_the_open_page_stale_and_feeds_the_list() {
+        use zerohead_core::{MemoryChange, MemoryChangedPath, MemoryPathAction};
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('4'));
+        press(&mut app, KeyCode::Enter);
+        let effect = app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 3,
+            event: Event::MemoryChanged {
+                change: MemoryChange {
+                    id: "fresh".into(),
+                    author_name: "Ada".into(),
+                    author_id: "agent:a1".into(),
+                    message: "Edit".into(),
+                    changed_at: 9,
+                    paths: vec![MemoryChangedPath {
+                        path: "decisions/stack.md".into(),
+                        action: MemoryPathAction::Modified,
+                    }],
+                    changed: true,
+                },
+            },
+        });
+        assert_eq!(effect, EventSideEffect::RefreshCompanySummary);
+        assert!(app.memory.page_stale);
+        assert_eq!(app.memory.changes[0].id, "fresh");
+    }
+
+    // ---- Milestone 7: Spending, Connectors, Activity ----
+
+    #[test]
+    fn spending_connectors_and_activity_load_once_and_never_mark_failed_runs_seen() {
+        let mut app = memory_app();
+        let mut all_calls: Vec<Call> = Vec::new();
+        let mut run = |app: &mut AppState, code: KeyCode| -> Vec<Call> {
+            let action = press(app, code);
+            let calls = calls_in(&action).to_vec();
+            all_calls.extend(calls.iter().cloned());
+            calls
+        };
+        // Spending asks for the incidents once.
+        let first = run(&mut app, KeyCode::Char('7'));
+        assert_eq!(app.screen, Screen::Spending);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(matches!(
+            &first[0],
+            Call::Spending {
+                call: crate::spending::SpendCall::Incidents(_),
+                ..
+            }
+        ));
+        run(&mut app, KeyCode::Char('1'));
+        assert!(
+            run(&mut app, KeyCode::Char('7')).is_empty(),
+            "the incidents are not asked for twice"
+        );
+        // The tabs load what they show.
+        assert_eq!(run(&mut app, KeyCode::Char('o')).len(), 1);
+        assert_eq!(run(&mut app, KeyCode::Char('u')).len(), 1);
+        // Connectors: the list, the grants and the presets, once.
+        let conn = run(&mut app, KeyCode::Char('8'));
+        assert_eq!(conn.len(), 3, "{conn:?}");
+        run(&mut app, KeyCode::Char('1'));
+        assert!(run(&mut app, KeyCode::Char('8')).is_empty());
+        // Activity: the first page.
+        let act = run(&mut app, KeyCode::Char('9'));
+        assert!(matches!(
+            act.as_slice(),
+            [Call::Activity {
+                call: crate::activity::ActivityCall::List { limit: 50, .. },
+                ..
+            }]
+        ));
+        assert!(
+            all_calls
+                .iter()
+                .all(|call| !matches!(call, Call::MarkSeen(_))),
+            "{all_calls:?}"
+        );
+        assert!(app.browse.seen_inflight.is_empty());
+        assert_eq!(app.company_data.unseen_failed.len(), 1);
+    }
+
+    #[test]
+    fn a_result_for_another_company_is_dropped_and_the_budget_form_asks_before_it_sends() {
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('7'));
+        // An answer that belongs to another company changes nothing.
+        let other = zerohead_core::CompanyId::from("other");
+        app.apply_action_result(ActionResult::Spending {
+            company_id: other,
+            result: crate::spending::SpendResult::Usage(Ok(vec![])),
+        });
+        assert!(app.spending.windows.is_none());
+        // Enter on the company row opens the form; nothing is sent by opening it.
+        let action = press(&mut app, KeyCode::Enter);
+        assert_eq!(action, KeyAction::None);
+        assert!(matches!(app.dialog, Some(Dialog::Budget(_))));
+    }
+
+    #[test]
+    fn k_acknowledges_only_through_the_confirmation_dialog() {
+        let mut app = memory_app();
+        app.company_data.budgets.fault = Some(zerohead_core::governance::SpendFault {
+            raised_at: 1,
+            run_id: None,
+            detail: "Locked.".into(),
+        });
+        press(&mut app, KeyCode::Char('7'));
+        let action = press(&mut app, KeyCode::Char('K'));
+        assert_eq!(
+            action,
+            KeyAction::None,
+            "no acknowledge call from opening the dialog"
+        );
+        assert!(matches!(app.dialog, Some(Dialog::AcknowledgeFault(_))));
+    }
+
+    #[test]
+    fn events_keep_connectors_spending_and_the_company_in_step() {
+        use zerohead_core::connectors::{Connector, ConnectorApproval, ConnectorAuth};
+        use zerohead_core::{ConnectorId, EventFrame};
+        let mut app = memory_app();
+        let company_id = app.active_company_id.clone().unwrap();
+        app.connectors.list = Some(vec![]);
+        let frame = |event: Event| EventFrame {
+            company_id: company_id.clone(),
+            seq: 1,
+            event,
+        };
+        let connector = Connector {
+            id: ConnectorId::from("k1"),
+            slug: "demo".into(),
+            name: "Demo".into(),
+            url: "https://example.test/".into(),
+            auth: ConnectorAuth::None,
+            headers: Default::default(),
+            enabled: true,
+            approval: ConnectorApproval::Always,
+            preset: None,
+            credential_set: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let effect = app.apply_event(&frame(Event::ConnectorCreated { connector }));
+        assert_eq!(effect, EventSideEffect::None);
+        assert_eq!(app.connectors.list.as_ref().unwrap().len(), 1);
+        // A usage event marks loaded windows stale and asks for the company summary.
+        app.spending.windows = Some(vec![]);
+        let effect = app.apply_event(&frame(Event::UsageCleared {
+            adapter: AdapterKind::ClaudeCode,
+        }));
+        assert_eq!(effect, EventSideEffect::RefreshCompanySummary);
+        assert!(app.spending.windows_stale);
+    }
+
+    #[test]
+    fn a_connector_form_forgets_a_typed_credential_when_it_goes_back_or_closes() {
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('8'));
+        app.connectors.list = Some(vec![]);
+        app.connectors.presets = Some(vec![zerohead_core::connectors::ConnectorPreset {
+            id: "github".into(),
+            name: "GitHub".into(),
+            status: zerohead_core::connectors::ConnectorPresetStatus::Ready,
+            status_note: String::new(),
+            servers: vec![zerohead_core::connectors::ConnectorPresetServer {
+                slug: "github".into(),
+                name: "GitHub".into(),
+                url: "https://example.test/mcp/".into(),
+            }],
+            auth: zerohead_core::connectors::ConnectorAuth::Bearer,
+            credential: String::new(),
+            headers: Default::default(),
+            read_tools: vec![],
+            write_tools: vec![],
+            docs: vec![],
+            unconfirmed: vec![],
+        }]);
+        let secret = ["made", "up", "3"].join("-");
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Enter);
+        for ch in secret.chars() {
+            // Typing digits and letters never navigates: the form owns the keys.
+            press(&mut app, KeyCode::Char(ch));
+        }
+        assert_eq!(app.screen, Screen::Connectors);
+        assert!(!format!("{:?}", app.connectors).contains(&secret));
+        press(&mut app, KeyCode::Esc); // back to the choice
+        press(&mut app, KeyCode::Esc); // close
+        assert!(app.connectors.overlay.is_none());
+        assert!(!format!("{:?}", app.connectors).contains(&secret));
+    }
+
+    // ---- Fix round for review 61: a held key on the M7 screens ----
+
+    fn company_budget() -> Budget {
+        Budget {
+            id: BudgetId::from("b1"),
+            scope: BudgetScope::Company,
+            agent_id: None,
+            limit_e7: 250_000_000,
+            warn_percent: 80,
+            hard_stop: true,
+            reservation_e7: 5_000_000,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    fn held_enter_opens_nothing(app: &mut AppState, what: &str) {
+        for repeat in 0..40 {
+            let action = press(app, KeyCode::Enter);
+            assert_eq!(action, KeyAction::None, "{what}: repeat {repeat}");
+            assert!(
+                app.dialog.is_none(),
+                "{what}: repeat {repeat} opened a form"
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_enter_after_a_saved_budget_on_spending_reopens_nothing_and_sends_nothing() {
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('7'));
+        press(&mut app, KeyCode::Enter);
+        for ch in "25".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        // Save is reached with Tab (Warn, Hard stop, Reservation, Save), never by Enter.
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Tab);
+        }
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            KeyAction::SetBudget(_)
+        ));
+        app.apply_action_result(ActionResult::SetBudget(Ok(company_budget())));
+        held_enter_opens_nothing(&mut app, "after the save");
+        // Another key frees the screen; the next Enter opens the form again.
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.dialog, Some(Dialog::Budget(_))));
+    }
+
+    #[test]
+    fn a_held_enter_after_an_acknowledged_fault_on_spending_opens_nothing() {
+        let mut app = memory_app();
+        app.company_data.budgets.fault = Some(zerohead_core::governance::SpendFault {
+            raised_at: 1,
+            run_id: None,
+            detail: "Locked.".into(),
+        });
+        press(&mut app, KeyCode::Char('7'));
+        press(&mut app, KeyCode::Char('K'));
+        press(&mut app, KeyCode::Tab); // Acknowledge
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            KeyAction::AcknowledgeFault(_)
+        ));
+        app.apply_action_result(ActionResult::AcknowledgeFault(Ok(())));
+        held_enter_opens_nothing(&mut app, "after the acknowledgement");
+    }
+
+    #[test]
+    fn a_held_enter_after_removing_a_budget_or_clearing_a_window_does_nothing() {
+        let mut app = memory_app();
+        let company_id = app.active_company_id.clone().unwrap();
+        app.company_data.budgets.budgets = vec![company_budget()];
+        press(&mut app, KeyCode::Char('7'));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(
+            calls_in(&press(&mut app, KeyCode::Enter)),
+            [Call::Spending {
+                call: crate::spending::SpendCall::DeleteBudget(_),
+                ..
+            }]
+        ));
+        app.apply_action_result(ActionResult::Spending {
+            company_id: company_id.clone(),
+            result: crate::spending::SpendResult::BudgetDeleted {
+                budget_id: BudgetId::from("b1"),
+                result: Ok(()),
+            },
+        });
+        held_enter_opens_nothing(&mut app, "after the removal");
+
+        // A full window, cleared.
+        app.spending.windows = Some(vec![zerohead_core::governance::UsageWindow {
+            adapter: AdapterKind::ClaudeCode,
+            label: "five_hour".into(),
+            used_pct: 100.0,
+            resets_at: Some(zerohead_core::now_ms() + 3_600_000),
+            observed_at: zerohead_core::now_ms(),
+        }]);
+        press(&mut app, KeyCode::Char('u'));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Tab);
+        assert!(matches!(
+            calls_in(&press(&mut app, KeyCode::Enter)),
+            [Call::Spending {
+                call: crate::spending::SpendCall::ClearWindow(_),
+                ..
+            }]
+        ));
+        app.apply_action_result(ActionResult::Spending {
+            company_id,
+            result: crate::spending::SpendResult::WindowCleared(Ok(vec![])),
+        });
+        for held in [KeyCode::Enter, KeyCode::Char(' ')] {
+            for _ in 0..40 {
+                let action = press(&mut app, held);
+                assert!(calls_in(&action).is_empty(), "{action:?}");
+                assert!(app.spending.overlay.is_none());
+            }
+        }
+    }
+
+    /// A company with data on the three M7 screens, every tool asking first, so that a first
+    /// press on a tool row only opens a question.
+    fn m7_app() -> AppState {
+        use zerohead_core::connectors::{
+            Connector, ConnectorApproval, ConnectorAuth, ConnectorGrant, ConnectorGrantScope,
+            ConnectorPreset, ConnectorPresetServer, ConnectorPresetStatus, ConnectorTestResult,
+            ConnectorToolInfo,
+        };
+        use zerohead_core::{BudgetScope, ConnectorId};
+        let mut app = memory_app();
+        app.company_data.agents.push(make_agent("a2", "Bo", vec![]));
+        app.company_data.budgets.budgets = vec![company_budget()];
+        app.spending.incidents_loaded = true;
+        app.spending.windows = Some(vec![zerohead_core::governance::UsageWindow {
+            adapter: AdapterKind::ClaudeCode,
+            label: "five_hour".into(),
+            used_pct: 100.0,
+            resets_at: Some(zerohead_core::now_ms() + 3_600_000),
+            observed_at: zerohead_core::now_ms(),
+        }]);
+        let _ = BudgetScope::Company;
+        let connector = |id: &str, name: &str| Connector {
+            id: ConnectorId::from(id),
+            slug: name.to_lowercase(),
+            name: name.into(),
+            url: "https://example.test/mcp".into(),
+            auth: ConnectorAuth::Bearer,
+            headers: Default::default(),
+            enabled: true,
+            approval: ConnectorApproval::Always,
+            preset: None,
+            credential_set: true,
+            created_at: 1,
+            updated_at: 1,
+        };
+        app.connectors.list = Some(vec![connector("k1", "Demo"), connector("k2", "Other")]);
+        app.connectors.grants = Some(vec![ConnectorGrant {
+            agent_id: AgentId::from("a1"),
+            connector_id: ConnectorId::from("k1"),
+            scope: ConnectorGrantScope::Connector,
+            created_at: 1,
+        }]);
+        app.connectors.presets = Some(vec![ConnectorPreset {
+            id: "github".into(),
+            name: "GitHub".into(),
+            status: ConnectorPresetStatus::Ready,
+            status_note: String::new(),
+            servers: vec![ConnectorPresetServer {
+                slug: "github".into(),
+                name: "GitHub".into(),
+                url: "https://example.test/mcp/".into(),
+            }],
+            auth: ConnectorAuth::Bearer,
+            credential: String::new(),
+            headers: Default::default(),
+            read_tools: vec![],
+            write_tools: vec![],
+            docs: vec![],
+            unconfirmed: vec![],
+        }]);
+        app.connectors.tests.insert(
+            ConnectorId::from("k1"),
+            crate::connectors::TestState::Done(Box::new(ConnectorTestResult {
+                ok: true,
+                error: None,
+                tools: vec![ConnectorToolInfo {
+                    name: "alpha".into(),
+                    exposed_name: "x_demo_alpha".into(),
+                    description: "does a thing".into(),
+                    needs_approval: true,
+                }],
+                skipped: vec![],
+                skipped_total: 0,
+            })),
+        );
+        app.connectors.calls.insert(
+            ConnectorId::from("k1"),
+            crate::connectors::CallLog {
+                loaded: true,
+                ..Default::default()
+            },
+        );
+        app
+    }
+
+    /// What a held key on a M7 screen may send: only reads of what the screen shows.
+    fn m7_read_only(call: &Call) -> bool {
+        use crate::connectors::ConnCall;
+        use crate::spending::SpendCall;
+        match call {
+            Call::Spending { call, .. } => matches!(
+                call,
+                SpendCall::Incidents(_) | SpendCall::Costs { .. } | SpendCall::Usage
+            ),
+            Call::Connectors { call, .. } => matches!(
+                call,
+                ConnCall::List(_) | ConnCall::Presets | ConnCall::Grants(_) | ConnCall::Calls(_)
+            ),
+            Call::Activity { .. } => true,
+            other => is_read_only(other),
+        }
+    }
+
+    #[test]
+    fn a_held_enter_or_space_sends_no_write_on_the_spending_connectors_and_activity_screens() {
+        let mut faulted = m7_app();
+        faulted.company_data.budgets.fault = Some(zerohead_core::governance::SpendFault {
+            raised_at: 1,
+            run_id: None,
+            detail: "Locked.".into(),
+        });
+        let c = KeyCode::Char;
+        let e = KeyCode::Enter;
+        let tab = KeyCode::Tab;
+        // Each row: a screen, then the keys that bring up something, then the held key.
+        let scripts: Vec<Vec<KeyCode>> = vec![
+            // Spending
+            vec![c('7')],
+            vec![c('7'), e],
+            vec![c('7'), c('j'), e],
+            vec![c('7'), c('x')],
+            vec![c('7'), c('K')],
+            vec![c('7'), c('k')],
+            vec![c('7'), c('o')],
+            vec![c('7'), c('o'), c('f')],
+            vec![c('7'), c('u')],
+            vec![c('7'), c('u'), c('x')],
+            vec![c('7'), c('b'), c('L')],
+            // Connectors
+            vec![c('8')],
+            vec![c('8'), c('n')],
+            vec![c('8'), c('n'), e],
+            vec![c('8'), c('n'), e, c('z'), c('z')],
+            vec![c('8'), c('n'), c('j'), e],
+            vec![
+                c('8'),
+                c('n'),
+                c('j'),
+                e,
+                c('a'),
+                tab,
+                c('b'),
+                tab,
+                c('c'),
+                tab,
+                tab,
+                c('d'),
+            ],
+            vec![c('8'), c('x')],
+            vec![c('8'), e],
+            vec![c('8'), e, c('t')],
+            vec![c('8'), e, c('g')],
+            vec![c('8'), e, c('g'), KeyCode::Right],
+            vec![c('8'), e, c('x')],
+            vec![c('8'), e, c('j'), c('x')],
+            vec![c('8'), e, c('D')],
+            vec![c('8'), e, c('o')],
+            vec![c('8'), e, c('C')],
+            vec![c('8'), e, c('C'), c('z'), c('z')],
+            vec![c('8'), e, c('A')],
+            vec![c('8'), e, c('L')],
+            // Activity
+            vec![c('9')],
+            vec![c('9'), c('L')],
+        ];
+        for app in [m7_app(), faulted] {
+            for script in &scripts {
+                for held in [KeyCode::Enter, KeyCode::Char(' ')] {
+                    let mut app = app.clone();
+                    for code in script {
+                        press(&mut app, *code);
+                    }
+                    for repeat in 0..60 {
+                        let action = press(&mut app, held);
+                        let wrote = match &action {
+                            KeyAction::DecideApproval(_)
+                            | KeyAction::AcknowledgeFault(_)
+                            | KeyAction::SetBudget(_)
+                            | KeyAction::CreateTask(_)
+                            | KeyAction::CreateCompany(_) => true,
+                            KeyAction::Calls(calls) | KeyAction::ReloadWith(calls) => {
+                                !calls.iter().all(m7_read_only)
+                            }
+                            _ => false,
+                        };
+                        assert!(
+                            !wrote,
+                            "repeat {repeat} of {held:?} after {script:?} sent {action:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

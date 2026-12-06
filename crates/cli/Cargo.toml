@@ -21,6 +21,7 @@ zerohead-link.workspace = true
 zerohead-runner.workspace = true
 zerohead-server.workspace = true
 zerohead-store.workspace = true
+zerohead-tui.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 etcetera.workspace = true
