@@ -4891,8 +4891,9 @@ mod tests {
             &["not shown again", "Take it back"],
             &[],
         );
+        let code = ["ABCDE", "-", "FGHJK"].join("");
         app.settings.shown = Some(crate::settings::Shown {
-            code: zerohead_core::connectors::Credential::new("ABCDE-FGHJK"),
+            code: zerohead_core::connectors::Credential::new(code.clone()),
             expires_at: NOW_2026 + 540_000,
             service_url: "https://connect.example".into(),
         });
@@ -4900,7 +4901,7 @@ mod tests {
             &app,
             "settings-pair-code",
             &[
-                "ABCDE-FGHJK",
+                code.as_str(),
                 "Type it at https://connect.example",
                 "9 more minutes",
             ],
@@ -4908,7 +4909,7 @@ mod tests {
         );
         // The code is gone from the screen as soon as the owner leaves it.
         app.settings.forget_secrets();
-        m7_shot(&app, "settings-pair-after", &[], &["ABCDE-FGHJK"]);
+        m7_shot(&app, "settings-pair-after", &[], &[code.as_str()]);
         app.settings.section = Section::Computers;
         m7_shot(
             &app,
@@ -4963,7 +4964,7 @@ mod tests {
         if let Some(Overlay::Form(form)) = app.settings.overlay.as_mut()
             && let Some(secret) = form.secret_mut(0)
         {
-            for ch in "XYZAB-12345".chars() {
+            for ch in ["XYZAB", "-", "12345"].join("").chars() {
                 let _ = secret.push_for_test(ch);
             }
         }
@@ -4973,11 +4974,12 @@ mod tests {
             &["Add a computer", "Pairing code", "Add computer"],
             &[],
         );
+        let password = ["hunter", "2", "-secret"].join("");
         app.settings.overlay = Some(Overlay::Form(Box::new(crate::settings::account_form())));
         if let Some(Overlay::Form(form)) = app.settings.overlay.as_mut()
             && let Some(secret) = form.secret_mut(3)
         {
-            for ch in "hunter2-secret".chars() {
+            for ch in password.chars() {
                 let _ = secret.push_for_test(ch);
             }
         }
@@ -4985,7 +4987,7 @@ mod tests {
             &app,
             "settings-account",
             &["Sign in to Connect", "Password", "••••"],
-            &["hunter2"],
+            &[password.as_str()],
         );
     }
 

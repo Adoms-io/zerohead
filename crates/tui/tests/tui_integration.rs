@@ -92,6 +92,39 @@ async fn tui_auto_pairs_reuses_credential_and_re_pairs_after_revocation() {
     server.shutdown().await;
 }
 
+/// After this terminal's device is revoked, the shown socket's reconnect and the control socket's
+/// retry both find the saved token refused. They must not each pair a device: one pairs, and the
+/// other uses what the first saved (`client.rs`, `PAIRING`).
+#[tokio::test(flavor = "multi_thread")]
+async fn two_reconnects_after_a_revocation_pair_one_device_not_two() {
+    let (dir, server) = start_test_server().await;
+    let home = dir.path().join("data");
+    let addr = server.address();
+
+    let (first, login, _events, _flags) = RpcClient::connect_local(&home, addr).await.unwrap();
+    drop(first);
+    assert!(server.store().delete_device(&login.device.id).unwrap());
+    assert!(server.store().list_devices().unwrap().is_empty());
+
+    let (a, b, c) = tokio::join!(
+        RpcClient::connect_local(&home, addr),
+        RpcClient::connect_local(&home, addr),
+        RpcClient::connect_local(&home, addr),
+    );
+    let (a, la, _, _) = a.unwrap();
+    let (b, lb, _, _) = b.unwrap();
+    let (c, lc, _, _) = c.unwrap();
+    assert_eq!(la.device.id, lb.device.id);
+    assert_eq!(la.device.id, lc.device.id);
+    assert_eq!(
+        server.store().list_devices().unwrap().len(),
+        1,
+        "each reconnect paired a device of its own"
+    );
+    drop((a, b, c));
+    server.shutdown().await;
+}
+
 #[tokio::test]
 async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() {
     let (dir, server) = start_test_server().await;

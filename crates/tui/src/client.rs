@@ -49,6 +49,8 @@ use crate::state::{self, CompanyData, ConnectorLabel, unconnected_tools};
 const SEEN_MARK_API_LEVEL: u32 = 2;
 const TASK_COSTS_API_LEVEL: u32 = 3;
 const HARNESS_API_LEVEL: u32 = 4;
+/// Held while this terminal pairs itself as a device of the local server (`connect_local`).
+static PAIRING: Mutex<()> = Mutex::const_new(());
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 /// A connector test connects, then lists tools, each with its own 15 second limit on the server.
 const SLOW_CALL_TIMEOUT: Duration = Duration::from_secs(45);
@@ -247,18 +249,28 @@ impl RpcClient {
         ),
         TuiError,
     > {
-        let saved = auth::load_device(home)?;
-        if let Some(device) = saved {
+        let mut refused = None;
+        if let Some(device) = auth::load_device(home)? {
             match Self::connect_with_token(addr, &device.token).await {
                 Ok(connected) => return Ok(connected),
+                // Saved device was revoked or DB was reset: pair again, once (below).
                 Err(TuiError::Rpc { error, .. }) if error.code == ErrorCode::Unauthenticated => {
-                    // Saved device was revoked or DB was reset: fall through and re-pair once.
-                    let _ = auth::remove_device(home);
+                    refused = Some(device.token);
                 }
                 Err(other) => return Err(other),
             }
         }
 
+        // One pairing at a time. A revocation closes the shown socket and the control socket
+        // together, and both reconnect: the one that waits here finds the token the other saved
+        // and uses it, instead of pairing a second device.
+        let _pairing = PAIRING.lock().await;
+        if let Some(device) = auth::load_device(home)?
+            && refused.as_deref() != Some(device.token.as_str())
+        {
+            return Self::connect_with_token(addr, &device.token).await;
+        }
+        let _ = auth::remove_device(home);
         let home_owned = home.to_path_buf();
         let name = auth::default_device_name();
         let paired =

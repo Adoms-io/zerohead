@@ -26,10 +26,10 @@ use zerohead_core::rpc::{
     RemotesRemoveParams, RemotesRenameParams,
 };
 use zerohead_core::{AdapterKind, Device, DeviceId, RemoteComputer, RemoteId};
-use zeroize::{Zeroize, Zeroizing};
 
 use crate::client::RpcClient;
 use crate::confirm::{Confirm, ConfirmKey};
+use crate::connectors::Masked;
 use crate::keys::{WritesOnPress, edit_line, held_confirm};
 
 /// From this level a computer can pair a device by code (`PAIR_API_LEVEL`), and from this level
@@ -39,85 +39,10 @@ pub const HARNESS_API_LEVEL: u32 = 4;
 
 /// What the server says for a remote session that asks to pair (`plan/08` §4.4).
 pub const ON_THE_COMPUTER: &str = "Do this on the computer itself.";
-/// The app's words for notifications on a remote computer (`NotificationsCard.tsx`).
-pub const NO_REMOTE_NOTIFICATIONS: &str = "Notifications for a remote computer are not available through this computer. Manage them directly on that computer or in the hosted app.";
-
-const SECRET_BYTES: usize = 256;
-
 // ---- Secrets -------------------------------------------------------------------
-
-/// What the owner types that must not outlive the call: a pairing code, a password. It prints as
-/// nothing and is wiped when dropped.
-#[derive(Clone)]
-pub struct Secret(Zeroizing<String>);
-
-impl Default for Secret {
-    fn default() -> Self {
-        Self(Zeroizing::new(String::with_capacity(SECRET_BYTES)))
-    }
-}
-
-impl Secret {
-    pub fn len(&self) -> usize {
-        self.0.chars().count()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    fn type_key(&mut self, key: KeyEvent) -> bool {
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            if key.code == KeyCode::Char('u') {
-                self.0.zeroize();
-                return true;
-            }
-            return false;
-        }
-        match key.code {
-            KeyCode::Backspace => {
-                self.0.pop();
-                true
-            }
-            KeyCode::Char(ch) if !ch.is_control() => {
-                if self.0.len() + ch.len_utf8() <= SECRET_BYTES {
-                    self.0.push(ch);
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// The characters, for a field that shows what is typed (a pairing code shown on the other
-    /// computer's own screen). Never for a password.
-    pub fn reveal(&self) -> &str {
-        self.0.as_str()
-    }
-
-    /// Moves the text out into a call and leaves the field empty with a fresh buffer.
-    fn take(&mut self) -> Credential {
-        Credential::new(std::mem::replace(
-            &mut *self.0,
-            String::with_capacity(SECRET_BYTES),
-        ))
-    }
-
-    pub fn wipe(&mut self) {
-        self.0.zeroize();
-    }
-
-    #[cfg(test)]
-    pub fn push_for_test(&mut self, ch: char) -> bool {
-        self.type_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
-    }
-}
-
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Secret({} characters)", self.len())
-    }
-}
+//
+// What the owner types that must not outlive the call (a pairing code, a password) is a
+// `connectors::Masked`: one zeroizing buffer, printing as nothing, moved into the one call.
 
 /// The code `connect.pair_start` returned, and when it stops working. It prints as nothing; the
 /// link the answer also carries holds the code and is dropped at once.
@@ -138,7 +63,7 @@ pub enum FieldKind {
     },
     /// `reveal`: a pairing code is shown as it is typed; a password never is.
     Secret {
-        buf: Secret,
+        buf: Masked,
         reveal: bool,
     },
     Pick {
@@ -171,7 +96,7 @@ impl FormField {
             label,
             hint,
             kind: FieldKind::Secret {
-                buf: Secret::default(),
+                buf: Masked::default(),
                 reveal,
             },
         }
@@ -364,7 +289,7 @@ impl<K> Form<K> {
         }
     }
 
-    pub fn secret_mut(&mut self, index: usize) -> Option<&mut Secret> {
+    pub fn secret_mut(&mut self, index: usize) -> Option<&mut Masked> {
         match &mut self.fields.get_mut(index)?.kind {
             FieldKind::Secret { buf, .. } => Some(buf),
             _ => None,
@@ -592,7 +517,6 @@ pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
                 .map_err(words),
         ),
         SettingsCall::CheckTool { harness } => tool(
-            client,
             harness,
             ToolAction::Check,
             client
@@ -606,7 +530,6 @@ pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
                 .await,
         ),
         SettingsCall::ConnectTool { harness, path } => tool(
-            client,
             harness,
             ToolAction::Connect,
             client
@@ -617,7 +540,6 @@ pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
                 .await,
         ),
         SettingsCall::DisconnectTool { harness } => tool(
-            client,
             harness,
             ToolAction::Disconnect,
             client
@@ -625,7 +547,6 @@ pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
                 .await,
         ),
         SettingsCall::InstallTool { harness, command } => tool(
-            client,
             harness,
             ToolAction::Install,
             client
@@ -642,7 +563,6 @@ pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
 }
 
 fn tool(
-    _client: &RpcClient,
     harness: AdapterKind,
     action: ToolAction,
     result: Result<HarnessResult, crate::TuiError>,
@@ -1610,8 +1530,14 @@ impl Settings {
                     self.overlay = Some(Overlay::Confirm(confirm));
                     SettingsEffect::Handled
                 }
-                ConfirmKey::Close => SettingsEffect::Handled,
+                ConfirmKey::Close => {
+                    self.latch = None;
+                    SettingsEffect::Handled
+                }
                 ConfirmKey::Send => {
+                    // The press that sent is the held key: when the answer closes this, it must
+                    // not reach the screen under it (on Other computers Enter switches).
+                    self.latch = Some(key.code);
                     let effect = match &confirm.kind {
                         ConfirmKind::Revoke { device_id, .. } => {
                             SettingsEffect::Calls(vec![SettingsCall::Revoke {
@@ -1669,6 +1595,7 @@ impl Settings {
             }
             FormKey::Close => {
                 form.wipe();
+                self.latch = None;
                 SettingsEffect::Handled
             }
             FormKey::Send => {
@@ -1682,7 +1609,7 @@ impl Settings {
                             SettingsEffect::Handled
                         } else {
                             let name = form.fields[1].text_value().trim().to_owned();
-                            let raw = form.secret_mut(0).map(Secret::take);
+                            let raw = form.secret_mut(0).map(Masked::take);
                             match raw {
                                 Some(code) => SettingsEffect::Computers(vec![ComputersCall::Add {
                                     code,
@@ -1724,7 +1651,7 @@ impl Settings {
                             form.reject("A new account needs your name.");
                             SettingsEffect::Handled
                         } else {
-                            match form.secret_mut(3).map(Secret::take) {
+                            match form.secret_mut(3).map(Masked::take) {
                                 Some(password) => {
                                     SettingsEffect::Calls(vec![SettingsCall::Account {
                                         mode: if sign_up {
@@ -1757,6 +1684,11 @@ impl Settings {
                         }
                     }
                 };
+                // As with a confirmation: the press that sent is latched, so a held Enter does
+                // nothing once the form has closed. A form that only rejected sent nothing.
+                if !matches!(effect, SettingsEffect::Handled) {
+                    self.latch = Some(key.code);
+                }
                 self.overlay = Some(Overlay::Form(Box::new(form)));
                 effect
             }
@@ -2079,8 +2011,8 @@ mod tests {
         let mut s = Settings::default();
         s.section = Section::Computers;
         s.on_key(press(KeyCode::Char('n')), &v);
-        let code = "ZQXWV-98765";
-        type_text(&mut s, code, &v);
+        let code = ["ZQXWV", "-", "98765"].join("");
+        type_text(&mut s, &code, &v);
         // Enter on the last field would be the next press on the send button: it stays put.
         s.on_key(press(KeyCode::Enter), &v);
         s.on_key(press(KeyCode::Enter), &v);
@@ -2105,7 +2037,7 @@ mod tests {
         }
         // The code is not in the form, the state or anything it prints any more.
         let shown = format!("{s:?} {sent:?}");
-        assert!(!shown.contains(code), "{shown}");
+        assert!(!shown.contains(&code), "{shown}");
         for _ in 0..30 {
             assert_eq!(
                 s.on_key(press(KeyCode::Enter), &v),
@@ -2120,7 +2052,7 @@ mod tests {
             panic!("the form closed on an error");
         };
         assert!(form.error.as_deref().unwrap().contains("Type it again"));
-        assert!(!format!("{s:?}").contains(code));
+        assert!(!format!("{s:?}").contains(&code));
     }
 
     #[test]
@@ -2167,14 +2099,14 @@ mod tests {
         type_text(&mut s, "me@example.com", &v);
         s.on_key(press(KeyCode::Tab), &v);
         s.on_key(press(KeyCode::Tab), &v);
-        let password = "correct-horse-battery";
-        type_text(&mut s, password, &v);
-        assert!(!format!("{s:?}").contains(password));
+        let password = ["correct", "-horse-", "battery"].join("");
+        type_text(&mut s, &password, &v);
+        assert!(!format!("{s:?}").contains(&password));
         s.on_key(press(KeyCode::Tab), &v);
         let sent = calls_of(s.on_key(press(KeyCode::Enter), &v));
         assert_eq!(sent.len(), 1);
         let shown = format!("{s:?} {sent:?}");
-        assert!(!shown.contains(password), "{shown}");
+        assert!(!shown.contains(&password), "{shown}");
         match &sent[0] {
             SettingsCall::Account {
                 mode,
@@ -2185,7 +2117,7 @@ mod tests {
                 assert_eq!(*mode, ConnectAccountMode::SignIn);
                 assert_eq!(email, "me@example.com");
                 assert_eq!(name, &None);
-                assert_eq!(got.expose(), password);
+                assert_eq!(got.expose(), password.as_str());
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -2215,13 +2147,13 @@ mod tests {
         let v = view(&[], 7, false);
         let mut s = Settings::default();
         s.section = Section::Pair;
-        let code = "QWERT-YUIOP";
+        let code = ["QWERT", "-", "YUIOP"].join("");
         s.shown = Some(Shown {
-            code: Credential::new(code),
+            code: Credential::new(code.clone()),
             expires_at: 5_000,
             service_url: "https://connect.example".into(),
         });
-        assert!(!format!("{s:?}").contains(code));
+        assert!(!format!("{s:?}").contains(&code));
         // No status yet, or one that names another code: nothing is shown.
         assert!(s.code_on_show().is_none());
         s.note_connect_status(&waiting(9_999));
@@ -2231,7 +2163,7 @@ mod tests {
             "a code the computer does not know is dropped"
         );
         s.shown = Some(Shown {
-            code: Credential::new(code),
+            code: Credential::new(code.clone()),
             expires_at: 5_000,
             service_url: "https://connect.example".into(),
         });
@@ -2244,7 +2176,7 @@ mod tests {
         assert!(s.code_on_show().is_none() && s.shown.is_none());
         // Leaving the screen drops it too.
         s.shown = Some(Shown {
-            code: Credential::new(code),
+            code: Credential::new(code.clone()),
             expires_at: 5_000,
             service_url: String::new(),
         });

@@ -66,6 +66,9 @@ pub struct Computers {
     pub picker: Option<usize>,
     /// Enter and Space after a switch do nothing until another key.
     pub held: bool,
+    /// `r` on a problem view dialled; a held `r` does nothing until another key. It is carried
+    /// into the state that replaces the shown one, which is where the next `r` would land.
+    pub retry_held: bool,
 }
 
 impl Default for Computers {
@@ -80,6 +83,7 @@ impl Default for Computers {
             phase: Phase::Ready,
             picker: None,
             held: false,
+            retry_held: false,
         }
     }
 }
@@ -204,8 +208,15 @@ impl Computers {
         }
     }
 
-    /// A held Enter or Space after a switch does nothing until another key.
+    /// A held Enter or Space after a switch, or a held `r` after a retry, does nothing until
+    /// another key.
     pub fn swallow_held(&mut self, code: KeyCode) -> bool {
+        if self.retry_held {
+            if code == KeyCode::Char('r') {
+                return true;
+            }
+            self.retry_held = false;
+        }
         if !self.held {
             return false;
         }

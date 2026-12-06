@@ -3428,7 +3428,12 @@ impl AppState {
         use crate::computers::{BlockedKey, blocked_key};
         match blocked_key(&self.computers, key) {
             BlockedKey::SwitchBack => KeyAction::SwitchComputer(None),
-            BlockedKey::Retry => KeyAction::SwitchComputer(self.computers.active.clone()),
+            BlockedKey::Retry => {
+                // One dial per press: the repeats of this `r` land on the state that replaces
+                // this one, which carries the latch (`computers::fresh`).
+                self.computers.retry_held = true;
+                KeyAction::SwitchComputer(self.computers.active.clone())
+            }
             BlockedKey::Handled => KeyAction::None,
             BlockedKey::Pass => match key.code {
                 KeyCode::Char('q') => KeyAction::Quit,
@@ -5079,16 +5084,120 @@ mod tests {
         assert!(!still.apply_control_event(&same));
     }
 
-    /// Nothing that writes. Showing another computer opens a socket and changes nothing, and the
-    /// state that replaces the shown one starts with the key held (`Computers::held`), so a held
-    /// Enter cannot switch twice; here the app is not replaced, so it counts as quiet.
+    /// Nothing that writes, and no switch of computer: a switch closes everything on show and
+    /// dials another computer through the relay, so a held key must never reach one. Only the
+    /// press the owner makes on purpose may.
     fn is_quiet(action: &KeyAction) -> bool {
         match action {
-            KeyAction::None | KeyAction::SwitchComputer(_) => true,
+            KeyAction::None => true,
             KeyAction::Calls(calls) | KeyAction::ReloadWith(calls) => {
                 calls.iter().all(is_read_only)
             }
             _ => false,
+        }
+    }
+
+    /// Nothing was sent, so a held key that walks on and then switches by a fresh Enter is the
+    /// owner's own presses (a confirmation closed by Go back, then Enter on a row).
+    fn writes_nothing(action: &KeyAction) -> bool {
+        is_quiet(action) || matches!(action, KeyAction::SwitchComputer(_))
+    }
+
+    /// The answer a server gives when a call succeeds, fed back as the program's loop does. The
+    /// follow-up reads it asks for are not sent: they are reads.
+    fn answer_ok(app: &mut AppState, action: &KeyAction) {
+        use crate::settings::{ComputersCall, ComputersResult, SettingsCall, SettingsResult};
+        use zerohead_core::RemoteComputer;
+        for call in calls_in(action) {
+            let status = || Box::new(app_status(app));
+            let result = match call {
+                Call::Settings(SettingsCall::Revoke { device_id }) => {
+                    ActionResult::Settings(Box::new(SettingsResult::Revoked {
+                        device_id: device_id.clone(),
+                        result: Ok(()),
+                    }))
+                }
+                Call::Settings(
+                    SettingsCall::SetAllowed { .. } | SettingsCall::RemoveConnectDevice { .. },
+                ) => ActionResult::Settings(Box::new(SettingsResult::Access(Ok(status())))),
+                Call::Settings(SettingsCall::Account { .. }) => {
+                    ActionResult::Settings(Box::new(SettingsResult::Account(Ok(status()))))
+                }
+                Call::Settings(SettingsCall::PairCancel) => {
+                    ActionResult::Settings(Box::new(SettingsResult::PairCancelled(Ok(status()))))
+                }
+                Call::Settings(
+                    SettingsCall::CheckTool { harness }
+                    | SettingsCall::ConnectTool { harness, .. }
+                    | SettingsCall::DisconnectTool { harness }
+                    | SettingsCall::InstallTool { harness, .. },
+                ) => {
+                    let action = match call {
+                        Call::Settings(SettingsCall::CheckTool { .. }) => {
+                            crate::settings::ToolAction::Check
+                        }
+                        Call::Settings(SettingsCall::ConnectTool { .. }) => {
+                            crate::settings::ToolAction::Connect
+                        }
+                        Call::Settings(SettingsCall::DisconnectTool { .. }) => {
+                            crate::settings::ToolAction::Disconnect
+                        }
+                        _ => crate::settings::ToolAction::Install,
+                    };
+                    let info = app
+                        .settings
+                        .tools
+                        .data
+                        .as_ref()
+                        .and_then(|tools| tools.iter().find(|t| t.harness == *harness))
+                        .cloned()
+                        .unwrap();
+                    ActionResult::Settings(Box::new(SettingsResult::Tool {
+                        harness: *harness,
+                        action,
+                        result: Ok(Box::new((info, None))),
+                    }))
+                }
+                Call::Computers(ComputersCall::Add { .. }) => ActionResult::Computers(Box::new(
+                    ComputersResult::Added(Ok(remote("rem9", "Added"))),
+                )),
+                Call::Computers(ComputersCall::Rename { remote_id, name }) => {
+                    ActionResult::Computers(Box::new(ComputersResult::Renamed(Ok(
+                        RemoteComputer {
+                            id: remote_id.clone(),
+                            ..remote("rem1", name)
+                        },
+                    ))))
+                }
+                Call::Computers(ComputersCall::Remove { remote_id }) => {
+                    ActionResult::Computers(Box::new(ComputersResult::Removed {
+                        remote_id: remote_id.clone(),
+                        result: Ok(()),
+                    }))
+                }
+                _ => continue,
+            };
+            let _ = app.apply_action_result(result);
+        }
+    }
+
+    fn app_status(app: &AppState) -> zerohead_core::connect::ConnectStatus {
+        app.settings
+            .connect
+            .data
+            .as_ref()
+            .map(|d| d.status.clone())
+            .unwrap()
+    }
+
+    fn remote(id: &str, name: &str) -> zerohead_core::RemoteComputer {
+        zerohead_core::RemoteComputer {
+            id: zerohead_core::RemoteId::from(id),
+            name: name.into(),
+            computer_id: "comp1".into(),
+            device_id: "cdev1".into(),
+            added_at: 1,
+            last_connected_at: None,
         }
     }
 
@@ -5122,15 +5231,23 @@ mod tests {
                         } else {
                             press(&mut app, KeyCode::Char(*action))
                         };
-                        if !is_quiet(&first) {
+                        let sent_first = !is_quiet(&first);
+                        if sent_first {
                             sent += 1;
                         }
-                        // The press itself may have sent one call. Held, it sends nothing more.
+                        // The call may have succeeded before the key repeats (a fast server).
+                        answer_ok(&mut app, &first);
+                        // The press itself may have sent one call. Held, it sends nothing more,
+                        // and switches nothing.
                         for repeat in 0..60 {
                             for held in [KeyCode::Enter, KeyCode::Char(' ')] {
                                 let next = press(&mut app, held);
                                 assert!(
-                                    is_quiet(&next),
+                                    if sent_first {
+                                        is_quiet(&next)
+                                    } else {
+                                        writes_nothing(&next)
+                                    },
                                     "repeat {repeat} of {held:?} after {section}{action} on row {rows} sent {next:?}"
                                 );
                             }
@@ -5147,11 +5264,14 @@ mod tests {
                         for ch in "ab".chars() {
                             press(&mut app, KeyCode::Char(ch));
                         }
+                        let mut sent_at_button = false;
                         for _ in 0..8 {
                             press(&mut app, KeyCode::Tab);
                             let at_button = press(&mut app, KeyCode::Enter);
                             if !is_quiet(&at_button) {
                                 sent += 1;
+                                sent_at_button = true;
+                                answer_ok(&mut app, &at_button);
                                 break;
                             }
                         }
@@ -5159,7 +5279,11 @@ mod tests {
                             for held in [KeyCode::Enter, KeyCode::Char(' ')] {
                                 let next = press(&mut app, held);
                                 assert!(
-                                    is_quiet(&next),
+                                    if sent_at_button {
+                                        is_quiet(&next)
+                                    } else {
+                                        writes_nothing(&next)
+                                    },
                                     "repeat {repeat} of {held:?} after Tab and Enter on {section}{action} row {rows} sent {next:?}"
                                 );
                             }
@@ -5170,6 +5294,130 @@ mod tests {
         }
         // The sweep did reach writing actions (a sweep that never sends proves nothing).
         assert!(sent > 20, "only {sent} presses sent anything");
+    }
+
+    /// Opens Settings → Other computers on the row of the remembered computer, in a state that
+    /// has the data the sample carries.
+    fn on_other_computers() -> AppState {
+        let mut app = memory_app();
+        crate::settings::sample::load_into(&mut app, zerohead_core::now_ms());
+        press(&mut app, KeyCode::Char(','));
+        press(&mut app, KeyCode::Char('o'));
+        press(&mut app, KeyCode::Char('j'));
+        app
+    }
+
+    #[test]
+    fn a_held_enter_after_a_renamed_computer_switches_nothing() {
+        let mut app = on_other_computers();
+        press(&mut app, KeyCode::Char('e'));
+        press(&mut app, KeyCode::Char('x'));
+        let mut sent = KeyAction::None;
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Tab);
+            sent = press(&mut app, KeyCode::Enter);
+            if !calls_in(&sent).is_empty() {
+                break;
+            }
+        }
+        assert!(!is_quiet(&sent), "the form never sent: {sent:?}");
+        answer_ok(&mut app, &sent);
+        assert!(app.settings.overlay.is_none(), "the form closes on success");
+        for repeat in 0..40 {
+            for held in [KeyCode::Enter, KeyCode::Char(' ')] {
+                let next = press(&mut app, held);
+                assert!(
+                    is_quiet(&next),
+                    "repeat {repeat} of {held:?} after the rename sent {next:?}"
+                );
+            }
+        }
+        // The next deliberate press, after another key, switches as it always did.
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('k'));
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            KeyAction::SwitchComputer(Some(_)) | KeyAction::None
+        ));
+    }
+
+    #[test]
+    fn a_held_enter_after_adding_or_removing_a_computer_switches_nothing() {
+        // Add: type a code, Tab to the name, Tab to Add computer, press it.
+        let mut app = on_other_computers();
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        let sent = press(&mut app, KeyCode::Enter);
+        assert!(!is_quiet(&sent), "the form never sent: {sent:?}");
+        answer_ok(&mut app, &sent);
+        for repeat in 0..40 {
+            let next = press(&mut app, KeyCode::Enter);
+            assert!(
+                is_quiet(&next),
+                "repeat {repeat} after the add sent {next:?}"
+            );
+        }
+        // Remove: confirm with Tab and Enter.
+        let mut app = on_other_computers();
+        press(&mut app, KeyCode::Char('x'));
+        let mut sent = KeyAction::None;
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Tab);
+            sent = press(&mut app, KeyCode::Enter);
+            if !calls_in(&sent).is_empty() {
+                break;
+            }
+        }
+        assert!(!is_quiet(&sent), "the confirmation never sent: {sent:?}");
+        answer_ok(&mut app, &sent);
+        for repeat in 0..40 {
+            let next = press(&mut app, KeyCode::Enter);
+            assert!(
+                is_quiet(&next),
+                "repeat {repeat} after the removal sent {next:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_r_on_a_problem_screen_dials_once() {
+        let mut app = m8_state();
+        let id = zerohead_core::RemoteId::from("rem1");
+        let problem = || crate::problems::classify_close(Some(1006), "");
+        let blocked = |app: &AppState| {
+            crate::computers::problem_state(
+                app,
+                Some(id.clone()),
+                "Home".into(),
+                problem(),
+                Some("d1".into()),
+            )
+        };
+        let mut shown = blocked(&app);
+        shown.computers.held = false;
+        assert_eq!(
+            press(&mut shown, KeyCode::Char('r')),
+            KeyAction::SwitchComputer(Some(id.clone()))
+        );
+        // The loop replaces the state with the one the dial ends in (here: a problem again).
+        let mut again = blocked(&shown);
+        again.computers.held = false;
+        for repeat in 0..40 {
+            assert_eq!(
+                press(&mut again, KeyCode::Char('r')),
+                KeyAction::None,
+                "repeat {repeat} of r dialled again"
+            );
+        }
+        // Another key ends the hold; the next deliberate r dials once more.
+        press(&mut again, KeyCode::Char('2'));
+        assert_eq!(
+            press(&mut again, KeyCode::Char('r')),
+            KeyAction::SwitchComputer(Some(id))
+        );
+        app.computers.phase = crate::computers::Phase::Ready;
     }
 
     #[test]

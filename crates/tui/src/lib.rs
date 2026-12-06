@@ -16,6 +16,7 @@ pub mod memory;
 pub mod memory_ui;
 pub mod problems;
 pub mod screens;
+mod session;
 pub mod settings;
 pub mod settings_ui;
 pub mod spending;
@@ -42,6 +43,7 @@ use zerohead_core::harness::HarnessInfo;
 use zerohead_core::{Event, RemoteId, RpcError, RunId, RunLogEntry, now_ms};
 
 use crate::client::{RpcClient, ServerMessage, SocketFlags};
+use crate::session::Session;
 use crate::state::{
     ActionPostEffect, ActionResult, AppState, CompanyData, ConnectionStatus, EventSideEffect,
     KeyAction, RefreshIntent, refresh_intent,
@@ -185,7 +187,7 @@ struct RefreshGate {
 async fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     opened: computers::Opened,
-    mut control: RpcClient,
+    control: RpcClient,
     control_rx: mpsc::Receiver<ServerMessage>,
     app: &mut AppState,
     mode: ColorMode,
@@ -195,74 +197,7 @@ async fn event_loop(
     let mut input = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let (mut action_tx, mut action_rx) = mpsc::unbounded_channel::<ActionResult>();
-    let (mut note_tx, mut note_rx) = mpsc::unbounded_channel::<LoopNote>();
-    let api_level_start = opened.api_level;
-    let mut client = opened.client;
-    let mut events = Some(opened.events);
-    let mut flags = opened.flags;
-    let mut api_level = api_level_start;
-    let mut control_events = Some(control_rx);
-    let mut control_retry: u32 = 0;
-    let mut generation: u64 = 0;
-    // Counts switches of computer. A note that carries an older one is dropped.
-    let mut epoch: u64 = 0;
-    let mut gate = RefreshGate {
-        inflight: false,
-        pending: false,
-        subscribe: false,
-    };
-    let mut reconnecting = false;
-    // One automatic reconnect per drop. A failed attempt leaves Disconnected until `r`.
-    let mut auto_used = false;
-
-    // Shows another computer. Everything of the old one is closed and its channels are replaced
-    // before anything of the new one can be shown: a late answer finds no receiver.
-    macro_rules! switch_to {
-        ($target:expr) => {{
-            let target: Option<RemoteId> = $target;
-            client.close();
-            events = None;
-            let (atx, arx) = mpsc::unbounded_channel::<ActionResult>();
-            action_tx = atx;
-            action_rx = arx;
-            let (ntx, nrx) = mpsc::unbounded_channel::<LoopNote>();
-            note_tx = ntx;
-            note_rx = nrx;
-            gate = RefreshGate {
-                inflight: false,
-                pending: false,
-                subscribe: false,
-            };
-            reconnecting = false;
-            auto_used = false;
-            generation = generation.wrapping_add(1);
-            epoch = epoch.wrapping_add(1);
-            let name = computer_name(app, target.as_ref());
-            let next = computers::connecting_state(app, target.clone(), name);
-            *app = next;
-            let tx = note_tx.clone();
-            let open_home = home.clone();
-            let open_epoch = epoch;
-            tokio::spawn(async move {
-                let result =
-                    Box::new(computers::open_computer(&open_home, addr, target.clone()).await);
-                let note = LoopNote::Opened {
-                    epoch: open_epoch,
-                    target,
-                    result,
-                };
-                // Nobody is listening any more (another switch came first): do not leave the
-                // socket of a computer nobody shows open.
-                if let Err(rejected) = tx.send(note)
-                    && let LoopNote::Opened { result, .. } = rejected.0
-                    && let Ok(opened) = *result
-                {
-                    opened.client.close();
-                }
-            });
-        }};
-    }
+    let mut s = Session::new(opened, control, control_rx);
 
     loop {
         terminal.draw(|frame| ui::render(frame, app, now_ms(), mode))?;
@@ -272,45 +207,33 @@ async fn event_loop(
                 if !app.reduce_motion {
                     app.running_line_tick = app.running_line_tick.wrapping_add(1);
                 }
-                if flags.overflow.swap(false, Ordering::Relaxed) {
+                if s.flags.overflow.swap(false, Ordering::Relaxed) {
                     request_refresh(
-                        &client, app, api_level, generation, false, &note_tx, &mut gate,
+                        &s.client, app, s.api_level, s.generation, false, &s.note_tx, &mut s.gate,
                     );
                 }
-                if flags.closed.swap(false, Ordering::Relaxed) {
+                if s.flags.closed.swap(false, Ordering::Relaxed) {
                     on_socket_closed(
-                        app, &flags, &mut reconnecting, &mut auto_used, &home, addr, &note_tx,
-                        epoch,
+                        app, &s.flags, &mut s.reconnecting, &mut s.auto_used, &home, addr, &s.note_tx,
+                        s.epoch,
                     );
                 }
                 if let Some(call) = app.poll_settings(now_ms()) {
                     spawn_browse_call(
-                        &client, &control, call, &action_tx, &note_tx, generation,
+                        &s.client, &s.control, call, &s.action_tx, &s.note_tx, s.generation,
                     );
                 }
                 // This computer's own socket dropped: try again every few seconds.
-                if control_events.is_none() {
-                    control_retry = control_retry.saturating_sub(1);
-                    if control_retry == 0 {
-                        control_retry = 20;
-                        let tx = note_tx.clone();
-                        let retry_home = home.clone();
-                        tokio::spawn(async move {
-                            let result = match RpcClient::connect_local(&retry_home, addr).await {
-                                Ok((client, _login, events, _flags)) => Ok((client, events)),
-                                Err(error) => Err(format_tui_error(error)),
-                            };
-                            let _ = tx.send(LoopNote::Control { result });
-                        });
-                    }
+                if s.control_events.is_none() {
+                    s.tick_control(&home, addr);
                 }
             }
-            maybe_note = note_rx.recv() => {
+            maybe_note = s.note_rx.recv() => {
                 let Some(note) = maybe_note else { break };
                 match note {
                     LoopNote::Snapshot { generation: note_gen, harnesses, data } => {
-                        gate.inflight = false;
-                        if note_gen == generation {
+                        s.gate.inflight = false;
+                        if note_gen == s.generation {
                             if let Some(harnesses) = harnesses {
                                 app.harnesses = harnesses;
                             }
@@ -338,19 +261,19 @@ async fn event_loop(
                                 app.company_data = data;
                                 for call in app.after_snapshot() {
                                     spawn_browse_call(
-                                        &client, &control, call, &action_tx, &note_tx, generation,
+                                        &s.client, &s.control, call, &s.action_tx, &s.note_tx, s.generation,
                                     );
                                 }
                             }
                         }
-                        if gate.pending || note_gen != generation {
+                        if s.gate.pending || note_gen != s.generation {
                             request_refresh(
-                                &client, app, api_level, generation, false, &note_tx, &mut gate,
+                                &s.client, app, s.api_level, s.generation, false, &s.note_tx, &mut s.gate,
                             );
                         }
                     }
                     LoopNote::RunLog { generation: note_gen, run_id, entries } => {
-                        if note_gen == generation
+                        if note_gen == s.generation
                             && let Some(entries) = entries
                         {
                             let log = app.company_data.run_logs.entry(run_id).or_default();
@@ -358,122 +281,47 @@ async fn event_loop(
                         }
                     }
                     LoopNote::Reconnect { epoch: note_epoch, result } => {
-                        if note_epoch != epoch {
-                            if let Ok((stale, _, _)) = result {
-                                stale.close();
-                            }
-                            continue;
-                        }
-                        reconnecting = false;
-                        match result {
-                            Ok((new_client, new_events, new_flags)) => {
-                                client.close();
-                                client = new_client;
-                                events = Some(new_events);
-                                flags = new_flags;
-                                app.connection = ConnectionStatus::Connected;
-                                auto_used = false;
-                                request_refresh(
-                                    &client, app, api_level, generation, true, &note_tx, &mut gate,
-                                );
-                            }
-                            Err(Reconnect::Words(message)) => {
-                                events = None;
-                                app.connection = ConnectionStatus::Disconnected(message);
-                            }
-                            Err(Reconnect::Problem(problem)) => {
-                                events = None;
-                                app.show_computer_problem(*problem);
-                            }
-                        }
+                        s.on_reconnect(app, note_epoch, result);
                     }
                     LoopNote::Opened { epoch: note_epoch, target, result } => {
-                        if note_epoch != epoch {
-                            if let Ok(stale) = *result {
-                                stale.client.close();
-                            }
-                            continue;
-                        }
-                        match *result {
-                            Ok(opened) => {
-                                let next = computers::state_for(app, &opened, target);
-                                *app = next;
-                                client = opened.client;
-                                events = Some(opened.events);
-                                flags = opened.flags;
-                                api_level = opened.api_level;
-                            }
-                            Err(error) => {
-                                let (name, device) = remote_facts(app, target.as_ref());
-                                let problem = match error {
-                                    computers::OpenError::Problem(problem) => *problem,
-                                    computers::OpenError::Tui(error) => problems::Problem {
-                                        message: format_tui_error(error),
-                                        ..problems::problem_of(problems::ProblemKind::Protocol)
-                                    },
-                                };
-                                let next =
-                                    computers::problem_state(app, target, name, problem, device);
-                                *app = next;
-                            }
-                        }
+                        s.on_opened(app, note_epoch, target, *result);
                     }
-                    LoopNote::Control { result } => match result {
-                        Ok((new_control, new_events)) => {
-                            control.close();
-                            control = new_control;
-                            control_events = Some(new_events);
-                            control_retry = 0;
-                            if app.computers.supported() {
-                                spawn_browse_call(
-                                    &client,
-                                    &control,
-                                    crate::browse::Call::Computers(
-                                        crate::settings::ComputersCall::List,
-                                    ),
-                                    &action_tx,
-                                    &note_tx,
-                                    generation,
-                                );
-                            }
-                        }
-                        Err(_) => control_retry = 20,
-                    },
+                    LoopNote::Control { result } => s.on_control(app, result),
                 }
             }
-            maybe_action = action_rx.recv() => {
+            maybe_action = s.action_rx.recv() => {
                 if let Some(result) = maybe_action {
                     match app.apply_action_result(result) {
                         ActionPostEffect::None => {}
                         ActionPostEffect::SubscribeAndLoad(_) => {
-                            generation = generation.wrapping_add(1);
+                            s.generation = s.generation.wrapping_add(1);
                             request_refresh(
-                                &client, app, api_level, generation, true, &note_tx, &mut gate,
+                                &s.client, app, s.api_level, s.generation, true, &s.note_tx, &mut s.gate,
                             );
                         }
                         ActionPostEffect::RefreshCompanySummary => {
                             request_refresh(
-                                &client, app, api_level, generation, false, &note_tx, &mut gate,
+                                &s.client, app, s.api_level, s.generation, false, &s.note_tx, &mut s.gate,
                             );
                         }
                         ActionPostEffect::Calls(calls) => {
                             for call in calls {
                                 spawn_browse_call(
-                                    &client, &control, call, &action_tx, &note_tx, generation,
+                                    &s.client, &s.control, call, &s.action_tx, &s.note_tx, s.generation,
                                 );
                             }
                         }
                         ActionPostEffect::RefreshAndCalls(calls) => {
                             request_refresh(
-                                &client, app, api_level, generation, false, &note_tx, &mut gate,
+                                &s.client, app, s.api_level, s.generation, false, &s.note_tx, &mut s.gate,
                             );
                             for call in calls {
                                 spawn_browse_call(
-                                    &client, &control, call, &action_tx, &note_tx, generation,
+                                    &s.client, &s.control, call, &s.action_tx, &s.note_tx, s.generation,
                                 );
                             }
                         }
-                        ActionPostEffect::SwitchComputer(target) => switch_to!(target),
+                        ActionPostEffect::SwitchComputer(target) => s.switch(app, target, &home, addr),
                     }
                 }
             }
@@ -489,22 +337,22 @@ async fn event_loop(
                         KeyAction::None => {}
                         KeyAction::SwitchComputer(target) => {
                             if target != app.computers.active || app.computers.blocked() {
-                                switch_to!(target);
+                                s.switch(app, target, &home, addr);
                             }
                         }
                         KeyAction::Refresh => match refresh_intent(&app.connection) {
                             RefreshIntent::Reload => request_refresh(
-                                &client, app, api_level, generation, false, &note_tx, &mut gate,
+                                &s.client, app, s.api_level, s.generation, false, &s.note_tx, &mut s.gate,
                             ),
                             RefreshIntent::Reconnect => begin_reconnect(
-                                app, &mut reconnecting, &home, addr, &note_tx, epoch,
+                                app, &mut s.reconnecting, &home, addr, &s.note_tx, s.epoch,
                             ),
                             RefreshIntent::Wait => {}
                         },
                         KeyAction::SwitchCompany(next_id) => {
-                            generation = generation.wrapping_add(1);
+                            s.generation = s.generation.wrapping_add(1);
                             if let Some(prev_id) = app.active_company_id.clone() {
-                                let old = client.clone();
+                                let old = s.client.clone();
                                 tokio::spawn(async move {
                                     let _ = old.unsubscribe_company(&prev_id).await;
                                 });
@@ -523,20 +371,20 @@ async fn event_loop(
                             app.show_all_needs = false;
                             app.status_notice = None;
                             request_refresh(
-                                &client, app, api_level, generation, true, &note_tx, &mut gate,
+                                &s.client, app, s.api_level, s.generation, true, &s.note_tx, &mut s.gate,
                             );
                         }
                         KeyAction::CreateCompany(params) => {
-                            let c = client.clone();
-                            let tx = action_tx.clone();
+                            let c = s.client.clone();
+                            let tx = s.action_tx.clone();
                             tokio::spawn(async move {
                                 let res = c.create_company(&params).await.map_err(format_tui_error);
                                 let _ = tx.send(ActionResult::CreateCompany(res));
                             });
                         }
                         KeyAction::DecideApproval(params) => {
-                            let c = client.clone();
-                            let tx = action_tx.clone();
+                            let c = s.client.clone();
+                            let tx = s.action_tx.clone();
                             tokio::spawn(async move {
                                 let res = c
                                     .decide_approval(&params)
@@ -546,8 +394,8 @@ async fn event_loop(
                             });
                         }
                         KeyAction::AcknowledgeFault(params) => {
-                            let c = client.clone();
-                            let tx = action_tx.clone();
+                            let c = s.client.clone();
+                            let tx = s.action_tx.clone();
                             tokio::spawn(async move {
                                 let res = c
                                     .acknowledge_spend_fault(&params)
@@ -557,16 +405,16 @@ async fn event_loop(
                             });
                         }
                         KeyAction::SetBudget(params) => {
-                            let c = client.clone();
-                            let tx = action_tx.clone();
+                            let c = s.client.clone();
+                            let tx = s.action_tx.clone();
                             tokio::spawn(async move {
                                 let res = c.set_budget(&params).await.map_err(format_tui_error);
                                 let _ = tx.send(ActionResult::SetBudget(res));
                             });
                         }
                         KeyAction::CreateTask(params) => {
-                            let c = client.clone();
-                            let tx = action_tx.clone();
+                            let c = s.client.clone();
+                            let tx = s.action_tx.clone();
                             tokio::spawn(async move {
                                 let res = c.create_task(&params).await.map_err(format_tui_error);
                                 let _ = tx.send(ActionResult::CreateTask(res));
@@ -575,7 +423,7 @@ async fn event_loop(
                         KeyAction::Calls(calls) => {
                             for call in calls {
                                 spawn_browse_call(
-                                    &client, &control, call, &action_tx, &note_tx, generation,
+                                    &s.client, &s.control, call, &s.action_tx, &s.note_tx, s.generation,
                                 );
                             }
                         }
@@ -583,18 +431,18 @@ async fn event_loop(
                             match refresh_intent(&app.connection) {
                                 RefreshIntent::Reload => {
                                     request_refresh(
-                                        &client, app, api_level, generation, false, &note_tx,
-                                        &mut gate,
+                                        &s.client, app, s.api_level, s.generation, false, &s.note_tx,
+                                        &mut s.gate,
                                     );
                                     for call in calls {
                                         spawn_browse_call(
-                                            &client, &control, call, &action_tx, &note_tx,
-                                            generation,
+                                            &s.client, &s.control, call, &s.action_tx, &s.note_tx,
+                                            s.generation,
                                         );
                                     }
                                 }
                                 RefreshIntent::Reconnect => begin_reconnect(
-                                    app, &mut reconnecting, &home, addr, &note_tx, epoch,
+                                    app, &mut s.reconnecting, &home, addr, &s.note_tx, s.epoch,
                                 ),
                                 RefreshIntent::Wait => {}
                             }
@@ -602,31 +450,18 @@ async fn event_loop(
                     }
                 }
             }
-            maybe_control = async {
-                match control_events.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
+            maybe_control = session::next_message(&mut s.control_events) => {
                 match maybe_control {
                     Some(ServerMessage::InstallEvent(frame)) => {
                         if app.apply_control_event(&frame) {
-                            switch_to!(None);
+                            s.switch(app, None, &home, addr);
                         }
                     }
                     Some(ServerMessage::Event(_)) => {}
-                    Some(ServerMessage::Closed) | None => {
-                        control_events = None;
-                        control_retry = 4;
-                    }
+                    Some(ServerMessage::Closed) | None => s.control_closed(),
                 }
             }
-            maybe_msg = async {
-                match events.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
+            maybe_msg = session::next_message(&mut s.events) => {
                 match maybe_msg {
                     Some(ServerMessage::Event(frame)) => {
                         let effect = app.apply_event(&frame);
@@ -637,9 +472,9 @@ async fn event_loop(
                                     && let Some(company_id) = app.active_company_id.clone()
                                 {
                                     let run_id = run.id.clone();
-                                    let loader = client.clone();
-                                    let tx = note_tx.clone();
-                                    let note_gen = generation;
+                                    let loader = s.client.clone();
+                                    let tx = s.note_tx.clone();
+                                    let note_gen = s.generation;
                                     tokio::spawn(async move {
                                         let entries = loader.load_run_log(&company_id, &run_id).await.ok();
                                         let _ = tx.send(LoopNote::RunLog {
@@ -652,17 +487,17 @@ async fn event_loop(
                             }
                             EventSideEffect::RefreshCompanySummary => {
                                 request_refresh(
-                                    &client, app, api_level, generation, false, &note_tx, &mut gate,
+                                    &s.client, app, s.api_level, s.generation, false, &s.note_tx, &mut s.gate,
                                 );
                             }
                         }
                     }
                     Some(ServerMessage::InstallEvent(frame)) => app.apply_install_event(&frame),
                     Some(ServerMessage::Closed) | None => {
-                        events = None;
+                        s.events = None;
                         on_socket_closed(
-                            app, &flags, &mut reconnecting, &mut auto_used, &home, addr, &note_tx,
-                            epoch,
+                            app, &s.flags, &mut s.reconnecting, &mut s.auto_used, &home, addr, &s.note_tx,
+                            s.epoch,
                         );
                     }
                 }
@@ -670,8 +505,8 @@ async fn event_loop(
         }
     }
 
-    client.close();
-    control.close();
+    s.client.close();
+    s.control.close();
     Ok(())
 }
 

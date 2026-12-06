@@ -57,22 +57,51 @@ impl Masked {
         self.0.is_empty()
     }
 
-    fn push(&mut self, ch: char) {
-        if self.0.len() + ch.len_utf8() <= SECRET_BYTES {
-            self.0.push(ch);
+    /// Types one key into the buffer: a character, Backspace, Ctrl-U (clear). `false` when the
+    /// key is not an editing key.
+    pub fn type_key(&mut self, key: KeyEvent) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if key.code == KeyCode::Char('u') {
+                self.wipe();
+                return true;
+            }
+            return false;
+        }
+        if key.modifiers.contains(KeyModifiers::ALT) {
+            return false;
+        }
+        match key.code {
+            KeyCode::Backspace => {
+                self.0.pop();
+                true
+            }
+            KeyCode::Char(ch) if !ch.is_control() => {
+                if self.0.len() + ch.len_utf8() <= SECRET_BYTES {
+                    self.0.push(ch);
+                }
+                true
+            }
+            _ => false,
         }
     }
 
-    fn pop(&mut self) {
-        self.0.pop();
+    /// The characters, for a field that shows what is typed (a pairing code shown on the other
+    /// computer's own screen). Never for a password.
+    pub fn reveal(&self) -> &str {
+        self.0.as_str()
     }
 
-    fn clear(&mut self) {
+    pub fn wipe(&mut self) {
         self.0.zeroize();
     }
 
+    #[cfg(test)]
+    pub fn push_for_test(&mut self, ch: char) -> bool {
+        self.type_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+    }
+
     /// Moves the text out and leaves the field empty, with a fresh buffer.
-    fn take(&mut self) -> Credential {
+    pub(crate) fn take(&mut self) -> Credential {
         Credential::new(std::mem::replace(
             &mut *self.0,
             String::with_capacity(SECRET_BYTES),
@@ -199,30 +228,6 @@ fn valid_slug(slug: &str) -> bool {
 }
 
 // ---- Editing helpers -------------------------------------------------------
-
-fn edit_secret(secret: &mut Masked, key: KeyEvent) -> bool {
-    if key.modifiers.contains(KeyModifiers::CONTROL) {
-        if key.code == KeyCode::Char('u') {
-            secret.clear();
-            return true;
-        }
-        return false;
-    }
-    if key.modifiers.contains(KeyModifiers::ALT) {
-        return false;
-    }
-    match key.code {
-        KeyCode::Backspace => {
-            secret.pop();
-            true
-        }
-        KeyCode::Char(ch) if !ch.is_control() => {
-            secret.push(ch);
-            true
-        }
-        _ => false,
-    }
-}
 
 fn is_cycle_key(code: KeyCode) -> Option<bool> {
     match code {
@@ -359,7 +364,7 @@ impl AddFlow {
         self.preset = preset;
         self.server_index = 0;
         self.error = None;
-        self.credential.clear();
+        self.credential.wipe();
         self.credential_sent = false;
         self.focus = self.ring()[0];
     }
@@ -367,7 +372,7 @@ impl AddFlow {
     fn back(&mut self) {
         self.step = AddStep::Choose;
         self.error = None;
-        self.credential.clear();
+        self.credential.wipe();
         self.credential_sent = false;
     }
 
@@ -1691,7 +1696,7 @@ fn replace_key(
                 if key.code == KeyCode::Enter {
                     // Never onto Save: Tab reaches it.
                     form.focus = enter_next(form.focus, ReplaceFocus::Save);
-                } else if edit_secret(&mut form.credential, key) {
+                } else if form.credential.type_key(key) {
                     form.credential_sent = false;
                     form.error = None;
                 }
@@ -1802,7 +1807,7 @@ fn add_key(
                 AddFocus::Credential => {
                     if key.code == KeyCode::Enter {
                         flow.enter_next();
-                    } else if edit_secret(&mut flow.credential, key) {
+                    } else if flow.credential.type_key(key) {
                         flow.credential_sent = false;
                         flow.error = None;
                     }
