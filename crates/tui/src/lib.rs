@@ -6,6 +6,8 @@ pub mod browse;
 pub mod client;
 pub mod follow;
 pub mod follow_ui;
+pub mod memory;
+pub mod memory_ui;
 pub mod screens;
 pub mod state;
 pub mod tasks_model;
@@ -280,6 +282,19 @@ async fn event_loop(
                                 &client, app, api_level, generation, false, &note_tx, &mut gate,
                             );
                         }
+                        ActionPostEffect::Calls(calls) => {
+                            for call in calls {
+                                spawn_browse_call(&client, call, &action_tx, &note_tx, generation);
+                            }
+                        }
+                        ActionPostEffect::RefreshAndCalls(calls) => {
+                            request_refresh(
+                                &client, app, api_level, generation, false, &note_tx, &mut gate,
+                            );
+                            for call in calls {
+                                spawn_browse_call(&client, call, &action_tx, &note_tx, generation);
+                            }
+                        }
                     }
                 }
             }
@@ -315,6 +330,7 @@ async fn event_loop(
                             app.browse = crate::browse::Browse::default();
                             app.follow = crate::follow::Follow::default();
                             app.team = crate::team::Team::default();
+                            app.memory = crate::memory::Memory::default();
                             app.scroll = 0;
                             app.selected_need = 0;
                             app.show_all_needs = false;
@@ -372,6 +388,25 @@ async fn event_loop(
                         KeyAction::Calls(calls) => {
                             for call in calls {
                                 spawn_browse_call(&client, call, &action_tx, &note_tx, generation);
+                            }
+                        }
+                        KeyAction::ReloadWith(calls) => {
+                            match refresh_intent(&app.connection) {
+                                RefreshIntent::Reload => {
+                                    request_refresh(
+                                        &client, app, api_level, generation, false, &note_tx,
+                                        &mut gate,
+                                    );
+                                    for call in calls {
+                                        spawn_browse_call(
+                                            &client, call, &action_tx, &note_tx, generation,
+                                        );
+                                    }
+                                }
+                                RefreshIntent::Reconnect => begin_reconnect(
+                                    app, &mut reconnecting, &home, addr, &note_tx,
+                                ),
+                                RefreshIntent::Wait => {}
                             }
                         }
                     }
@@ -649,6 +684,157 @@ fn spawn_browse_call(
             tokio::spawn(async move {
                 let result = c.update_project(&params).await.map_err(format_tui_error);
                 let _ = tx.send(ActionResult::UpdateProject { company_id, result });
+            });
+        }
+        Call::ReadMemoryPage(params) => {
+            let company_id = params.company_id.clone();
+            let path = params.path.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c
+                    .read_memory_page(&params)
+                    .await
+                    .map_err(rpc_code_and_message);
+                let _ = tx.send(ActionResult::MemoryPageRead {
+                    company_id,
+                    path,
+                    result,
+                });
+            });
+        }
+        Call::WriteMemoryPage(params) => {
+            let company_id = params.company_id.clone();
+            let path = params.path.clone();
+            let creating = params.base_revision.as_deref() == Some("absent");
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c
+                    .write_memory_page(&params)
+                    .await
+                    .map_err(rpc_code_and_message);
+                let _ = tx.send(ActionResult::MemoryPageWritten {
+                    company_id,
+                    path,
+                    creating,
+                    result,
+                });
+            });
+        }
+        Call::DeleteMemoryPage(params) => {
+            let company_id = params.company_id.clone();
+            let path = params.path.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c
+                    .delete_memory_page(&params)
+                    .await
+                    .map_err(rpc_code_and_message);
+                let _ = tx.send(ActionResult::MemoryPageDeleted {
+                    company_id,
+                    path,
+                    result,
+                });
+            });
+        }
+        Call::SearchMemory(params) => {
+            let company_id = params.company_id.clone();
+            let query = params.query.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.search_memory(&params).await.map_err(format_tui_error);
+                let _ = tx.send(ActionResult::MemorySearchResults {
+                    company_id,
+                    query,
+                    result,
+                });
+            });
+        }
+        Call::LoadMemoryChanges(params) => {
+            let company_id = params.company_id.clone();
+            let append = params.before.is_some();
+            let path = params.path.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c
+                    .load_memory_changes(&params)
+                    .await
+                    .map_err(format_tui_error);
+                let _ = tx.send(ActionResult::MemoryChangesLoaded {
+                    company_id,
+                    append,
+                    path,
+                    result,
+                });
+            });
+        }
+        Call::LoadMemoryDiff(params) => {
+            let company_id = params.company_id.clone();
+            let change_id = params.change_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c.load_memory_diff(&params).await.map_err(format_tui_error);
+                let _ = tx.send(ActionResult::MemoryDiffLoaded {
+                    company_id,
+                    change_id,
+                    result,
+                });
+            });
+        }
+        Call::UndoMemoryChange(params) => {
+            let company_id = params.company_id.clone();
+            let change_id = params.change_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c
+                    .undo_memory_change(&params)
+                    .await
+                    .map_err(rpc_code_and_message);
+                let _ = tx.send(ActionResult::MemoryChangeUndone {
+                    company_id,
+                    change_id,
+                    result,
+                });
+            });
+        }
+        Call::ApproveMemoryProposal(params) => {
+            let company_id = params.company_id.clone();
+            let proposal_id = params.proposal_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c
+                    .approve_memory_proposal(&params)
+                    .await
+                    .map_err(rpc_code_and_message);
+                let _ = tx.send(ActionResult::MemoryProposalApproved {
+                    company_id,
+                    proposal_id,
+                    result,
+                });
+            });
+        }
+        Call::RejectMemoryProposal(params) => {
+            let company_id = params.company_id.clone();
+            let proposal_id = params.proposal_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c
+                    .reject_memory_proposal(&params)
+                    .await
+                    .map_err(format_tui_error);
+                let _ = tx.send(ActionResult::MemoryProposalRejected {
+                    company_id,
+                    proposal_id,
+                    result,
+                });
             });
         }
     }

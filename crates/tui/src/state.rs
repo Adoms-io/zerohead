@@ -13,11 +13,14 @@ use zerohead_core::governance::{
     CostSummaryRow, SpendFault, TaskCostRow,
 };
 use zerohead_core::harness::{HarnessInfo, HarnessState};
-use zerohead_core::rpc::{CompaniesCreateParams, HarnessWaiting, TasksCreateParams};
+use zerohead_core::rpc::{
+    CompaniesCreateParams, HarnessWaiting, MemoryChangesResult, MemoryWriteResult,
+    TasksCreateParams,
+};
 use zerohead_core::{
     AdapterKind, Agent, AgentId, AgentStatus, Company, CompanyId, ErrorCode, Event, EventFrame,
-    MemoryPageInfo, MemoryProposal, Project, Run, RunEvent, RunId, RunLogEntry, RunStatus, Task,
-    TaskComment, TaskId,
+    MemoryChange, MemoryPage, MemoryPageInfo, MemoryProposal, MemorySearchHit, Project, Run,
+    RunEvent, RunId, RunLogEntry, RunStatus, Task, TaskComment, TaskId,
 };
 
 use crate::browse::{self, Call};
@@ -327,6 +330,7 @@ pub struct AppState {
     pub browse: browse::Browse,
     pub follow: follow::Follow,
     pub team: crate::team::Team,
+    pub memory: crate::memory::Memory,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -341,6 +345,8 @@ pub enum KeyAction {
     SetBudget(BudgetsSetParams),
     CreateTask(TasksCreateParams),
     Calls(Vec<Call>),
+    /// `r` on Memory: reload the company snapshot and also read what is open.
+    ReloadWith(Vec<Call>),
 }
 
 #[derive(Debug, Clone)]
@@ -396,13 +402,62 @@ pub enum ActionResult {
         company_id: CompanyId,
         result: Result<Project, String>,
     },
+    MemoryPageRead {
+        company_id: CompanyId,
+        path: String,
+        result: Result<MemoryPage, (Option<ErrorCode>, String)>,
+    },
+    MemoryPageWritten {
+        company_id: CompanyId,
+        path: String,
+        creating: bool,
+        result: Result<MemoryWriteResult, (Option<ErrorCode>, String)>,
+    },
+    MemoryPageDeleted {
+        company_id: CompanyId,
+        path: String,
+        result: Result<MemoryChange, (Option<ErrorCode>, String)>,
+    },
+    MemorySearchResults {
+        company_id: CompanyId,
+        query: String,
+        result: Result<Vec<MemorySearchHit>, String>,
+    },
+    MemoryChangesLoaded {
+        company_id: CompanyId,
+        append: bool,
+        path: Option<String>,
+        result: Result<MemoryChangesResult, String>,
+    },
+    MemoryDiffLoaded {
+        company_id: CompanyId,
+        change_id: String,
+        result: Result<String, String>,
+    },
+    MemoryChangeUndone {
+        company_id: CompanyId,
+        change_id: String,
+        result: Result<MemoryChange, (Option<ErrorCode>, String)>,
+    },
+    MemoryProposalApproved {
+        company_id: CompanyId,
+        proposal_id: String,
+        result: Result<MemoryChange, (Option<ErrorCode>, String)>,
+    },
+    MemoryProposalRejected {
+        company_id: CompanyId,
+        proposal_id: String,
+        result: Result<(), String>,
+    },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ActionPostEffect {
     None,
     SubscribeAndLoad(CompanyId),
     RefreshCompanySummary,
+    Calls(Vec<Call>),
+    RefreshAndCalls(Vec<Call>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -445,6 +500,7 @@ impl Default for AppState {
             browse: browse::Browse::default(),
             follow: follow::Follow::default(),
             team: crate::team::Team::default(),
+            memory: crate::memory::Memory::default(),
         }
     }
 }
@@ -1497,6 +1553,7 @@ impl AppState {
                 self.browse = browse::Browse::default();
                 self.follow = follow::Follow::default();
                 self.team = crate::team::Team::default();
+                self.memory = crate::memory::Memory::default();
                 self.screen = Screen::Home;
                 self.scroll = 0;
                 self.selected_need = 0;
@@ -1777,6 +1834,138 @@ impl AppState {
                 }
                 ActionPostEffect::None
             }
+            ActionResult::MemoryPageRead {
+                company_id,
+                path,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    crate::memory::page_read_finished(&mut self.memory, &path, result);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemoryPageWritten {
+                company_id,
+                path,
+                creating,
+                result,
+            } => {
+                if !self.same_company(&company_id) {
+                    return ActionPostEffect::None;
+                }
+                let outcome =
+                    crate::memory::page_written_finished(&mut self.memory, &path, creating, result);
+                let saved = outcome.notice.is_some();
+                if let Some(notice) = outcome.notice {
+                    self.status_notice = Some(notice);
+                }
+                match (saved, outcome.calls.is_empty()) {
+                    (true, true) => ActionPostEffect::RefreshCompanySummary,
+                    (true, false) => ActionPostEffect::RefreshAndCalls(outcome.calls),
+                    (false, false) => ActionPostEffect::Calls(outcome.calls),
+                    (false, true) => ActionPostEffect::None,
+                }
+            }
+            ActionResult::MemoryPageDeleted {
+                company_id,
+                path,
+                result,
+            } => {
+                if self.same_company(&company_id)
+                    && let Some(notice) =
+                        crate::memory::page_deleted_finished(&mut self.memory, &path, result)
+                {
+                    self.company_data
+                        .memory_pages
+                        .retain(|page| page.path != path);
+                    self.status_notice = Some(notice);
+                    return ActionPostEffect::RefreshCompanySummary;
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemorySearchResults {
+                company_id,
+                query,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    crate::memory::search_finished(&mut self.memory, &query, result);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemoryChangesLoaded {
+                company_id,
+                append,
+                path,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    crate::memory::changes_loaded(
+                        &mut self.memory,
+                        append,
+                        path.as_deref(),
+                        result,
+                    );
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemoryDiffLoaded {
+                company_id,
+                change_id,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    crate::memory::diff_loaded(&mut self.memory, &change_id, result);
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemoryChangeUndone {
+                company_id,
+                change_id: _,
+                result,
+            } => {
+                if self.same_company(&company_id)
+                    && let Some((notice, calls)) =
+                        crate::memory::undo_finished(&mut self.memory, &company_id, result)
+                {
+                    self.status_notice = Some(notice);
+                    return if calls.is_empty() {
+                        ActionPostEffect::RefreshCompanySummary
+                    } else {
+                        ActionPostEffect::RefreshAndCalls(calls)
+                    };
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemoryProposalApproved {
+                company_id,
+                proposal_id,
+                result,
+            } => {
+                if self.same_company(&company_id)
+                    && let Some(notice) =
+                        crate::memory::proposal_approved(&mut self.memory, &proposal_id, result)
+                {
+                    self.company_data.proposals.retain(|p| p.id != proposal_id);
+                    self.status_notice = Some(notice);
+                    return ActionPostEffect::RefreshCompanySummary;
+                }
+                ActionPostEffect::None
+            }
+            ActionResult::MemoryProposalRejected {
+                company_id,
+                proposal_id,
+                result,
+            } => {
+                if self.same_company(&company_id)
+                    && let Some(notice) =
+                        crate::memory::proposal_rejected(&mut self.memory, &proposal_id, result)
+                {
+                    self.company_data.proposals.retain(|p| p.id != proposal_id);
+                    self.status_notice = Some(notice);
+                }
+                ActionPostEffect::None
+            }
         }
     }
 
@@ -2046,6 +2235,11 @@ impl AppState {
         }
         if self.screen == Screen::Projects
             && let Some(action) = self.projects_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Memory
+            && let Some(action) = self.memory_key(key)
         {
             return action;
         }
@@ -2442,7 +2636,8 @@ impl AppState {
                 self.status_notice = None;
                 KeyAction::None
             }
-            NeedItem::Proposal { .. } => {
+            NeedItem::Proposal { proposal } => {
+                self.memory.open_proposals_tab(Some(&proposal.id));
                 self.screen = Screen::Memory;
                 self.scroll = 0;
                 self.status_notice = None;
@@ -2508,6 +2703,7 @@ impl AppState {
             Screen::Runs => self.follow.open_run.is_some() && self.follow.cancel.is_none(),
             Screen::Approvals => self.follow.open_approval.is_some(),
             Screen::Team => self.team.open_agent.is_some() && self.team.overlay.is_none(),
+            Screen::Memory => self.memory.is_viewing_detail(),
             _ => false,
         }
     }
@@ -2583,6 +2779,16 @@ impl AppState {
             self.tail_follow = false;
             self.scroll_rows.set(0);
             return KeyAction::None;
+        }
+        if self.screen == Screen::Memory && screen == Screen::Memory {
+            self.memory.leave_subscreen();
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
+            return KeyAction::None;
+        }
+        if screen != Screen::Memory {
+            self.memory.leave_subscreen();
         }
         if screen != Screen::Tasks {
             browse::leave_task(&mut self.browse);
@@ -2713,6 +2919,35 @@ impl AppState {
             crate::team::on_projects_key(&mut self.team, key, &view)?
         };
         Some(self.map_team(effect))
+    }
+
+    fn memory_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let detail_before = self.memory.is_viewing_detail();
+        let effect = {
+            let view = crate::memory::MemoryView {
+                company_id: &company_id,
+                pages: &self.company_data.memory_pages,
+                proposals: &self.company_data.proposals,
+                agents: &self.company_data.agents,
+            };
+            crate::memory::on_key(&mut self.memory, key, &view)?
+        };
+        if self.memory.is_viewing_detail() != detail_before {
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
+        }
+        Some(match effect {
+            crate::memory::MemoryEffect::Handled => KeyAction::None,
+            crate::memory::MemoryEffect::ClearNotice => {
+                self.status_notice = None;
+                KeyAction::None
+            }
+            crate::memory::MemoryEffect::Calls(calls) => calls_action(calls),
+            crate::memory::MemoryEffect::Reload(calls) if calls.is_empty() => KeyAction::Refresh,
+            crate::memory::MemoryEffect::Reload(calls) => KeyAction::ReloadWith(calls),
+        })
     }
 
     fn map_team(&mut self, effect: crate::team::TeamEffect) -> KeyAction {
@@ -2858,7 +3093,10 @@ impl AppState {
                 self.company_data.proposals.retain(|p| p.id != *proposal_id);
                 EventSideEffect::None
             }
-            Event::MemoryChanged { .. } => EventSideEffect::RefreshCompanySummary,
+            Event::MemoryChanged { change } => {
+                self.memory.note_changed(change);
+                EventSideEffect::RefreshCompanySummary
+            }
             Event::BudgetFaultRaised { fault } => {
                 self.company_data.budgets.fault = Some(fault.clone());
                 EventSideEffect::RefreshCompanySummary
@@ -3981,5 +4219,213 @@ mod tests {
         );
         assert!(app.browse.seen_inflight.is_empty());
         assert_eq!(app.company_data.unseen_failed.len(), 1);
+    }
+
+    fn memory_app() -> AppState {
+        use zerohead_core::{MemoryAuthor, MemoryChange, MemoryPage, MemoryPageInfo};
+        let mut app = failed_home(6);
+        app.company_data.memory_pages = vec![MemoryPageInfo {
+            path: "decisions/stack.md".into(),
+            title: "Stack".into(),
+            changed_at: Some(1),
+            changed_by: None,
+        }];
+        app.company_data.proposals = vec![MemoryProposal {
+            id: "pr1".into(),
+            path: "knowledge/deploy.md".into(),
+            content: "# Deploy".into(),
+            author: MemoryAuthor {
+                id: "agent:a1".into(),
+                name: "Ada".into(),
+            },
+            message: "Add notes".into(),
+            created_at: 5,
+        }];
+        app.memory.pages_cache.insert(
+            "decisions/stack.md".into(),
+            MemoryPage {
+                path: "decisions/stack.md".into(),
+                title: "Stack".into(),
+                content: "# Stack".into(),
+                revision: "rev1".into(),
+                changed_at: Some(1),
+                changed_by: None,
+            },
+        );
+        app.memory.changes = vec![MemoryChange {
+            id: "abc12345".into(),
+            author_name: "You".into(),
+            author_id: "user".into(),
+            message: "Update stack".into(),
+            changed_at: 1,
+            paths: vec![],
+            changed: true,
+        }];
+        app.memory.changes_loaded = true;
+        app
+    }
+
+    fn press(app: &mut AppState, code: KeyCode) -> KeyAction {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn calls_in(action: &KeyAction) -> &[Call] {
+        match action {
+            KeyAction::Calls(calls) | KeyAction::ReloadWith(calls) => calls,
+            _ => &[],
+        }
+    }
+
+    #[test]
+    fn memory_screens_never_mark_failed_runs_seen() {
+        let mut app = memory_app();
+        // The failed run is unseen, and stays that way through every Memory screen and action.
+        let mut all_calls: Vec<Call> = Vec::new();
+        let mut run = |app: &mut AppState, code: KeyCode| {
+            let action = press(app, code);
+            all_calls.extend(calls_in(&action).iter().cloned());
+        };
+        run(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.screen, Screen::Memory);
+        run(&mut app, KeyCode::Enter); // open the page
+        run(&mut app, KeyCode::Char('r'));
+        run(&mut app, KeyCode::Char('h')); // its history
+        run(&mut app, KeyCode::Enter); // the change's diff
+        run(&mut app, KeyCode::Esc);
+        run(&mut app, KeyCode::Char('v'));
+        run(&mut app, KeyCode::Enter); // the proposal
+        run(&mut app, KeyCode::Char('a'));
+        run(&mut app, KeyCode::Esc);
+        run(&mut app, KeyCode::Char('d'));
+        run(&mut app, KeyCode::Esc);
+        run(&mut app, KeyCode::Char('/'));
+        for ch in "deploy".chars() {
+            run(&mut app, KeyCode::Char(ch));
+        }
+        run(&mut app, KeyCode::Enter);
+        assert!(
+            all_calls
+                .iter()
+                .all(|call| !matches!(call, Call::MarkSeen(_))),
+            "{all_calls:?}"
+        );
+        assert!(!all_calls.is_empty(), "the reads were sent");
+        assert!(app.browse.seen_inflight.is_empty());
+        assert_eq!(app.company_data.unseen_failed.len(), 1);
+    }
+
+    #[test]
+    fn typing_in_memory_never_quits_navigates_or_refreshes() {
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('4'));
+        // Search box.
+        press(&mut app, KeyCode::Char('/'));
+        for ch in "q1m?4rc".chars() {
+            assert_eq!(press(&mut app, KeyCode::Char(ch)), KeyAction::None);
+        }
+        assert_eq!(app.screen, Screen::Memory);
+        assert_eq!(app.memory.search_input, "q1m?4rc");
+        press(&mut app, KeyCode::Esc);
+        // Editor.
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Char('n'));
+        for ch in "q1m?4rc".chars() {
+            assert_eq!(press(&mut app, KeyCode::Char(ch)), KeyAction::None);
+        }
+        assert!(!app.more_open && !app.help_open);
+        assert_eq!(app.screen, Screen::Memory);
+        // Ctrl-C still quits from anywhere.
+        let quit = app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(quit, KeyAction::Quit);
+    }
+
+    #[test]
+    fn a_held_enter_on_a_memory_confirmation_sends_once() {
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('4'));
+        press(&mut app, KeyCode::Enter); // the page
+        // Delete waits until the page has been read, so the revision it sends is current.
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.memory.overlay.is_none());
+        let page = app.memory.pages_cache["decisions/stack.md"].clone();
+        app.apply_action_result(ActionResult::MemoryPageRead {
+            company_id: CompanyId::from("c1"),
+            path: "decisions/stack.md".into(),
+            result: Ok(page),
+        });
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Tab); // to Delete page
+        let mut sent = 0;
+        for _ in 0..6 {
+            sent += calls_in(&press(&mut app, KeyCode::Enter))
+                .iter()
+                .filter(|c| matches!(c, Call::DeleteMemoryPage(_)))
+                .count();
+        }
+        assert_eq!(sent, 1);
+    }
+
+    #[test]
+    fn four_goes_back_to_the_list_and_home_opens_the_waiting_proposal() {
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('4'));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.memory.open_path.is_some());
+        press(&mut app, KeyCode::Char('4'));
+        assert!(app.memory.open_path.is_none());
+        assert_eq!(app.screen, Screen::Memory);
+
+        // Home's card for a proposal opens that proposal.
+        app.company_data.unseen_failed.clear();
+        app.company_data.runs.clear();
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(app.screen, Screen::Home);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Memory);
+        assert_eq!(app.memory.tab, crate::memory::MemoryTab::Proposals);
+        assert_eq!(app.memory.open_proposal.as_deref(), Some("pr1"));
+    }
+
+    #[test]
+    fn r_on_memory_reloads_the_snapshot_and_what_is_open() {
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(press(&mut app, KeyCode::Char('r')), KeyAction::Refresh);
+        press(&mut app, KeyCode::Enter);
+        match press(&mut app, KeyCode::Char('r')) {
+            KeyAction::ReloadWith(calls) => {
+                assert!(matches!(calls.as_slice(), [Call::ReadMemoryPage(_)]));
+            }
+            other => panic!("expected a reload with one read, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_memory_changed_event_marks_the_open_page_stale_and_feeds_the_list() {
+        use zerohead_core::{MemoryChange, MemoryChangedPath, MemoryPathAction};
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('4'));
+        press(&mut app, KeyCode::Enter);
+        let effect = app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 3,
+            event: Event::MemoryChanged {
+                change: MemoryChange {
+                    id: "fresh".into(),
+                    author_name: "Ada".into(),
+                    author_id: "agent:a1".into(),
+                    message: "Edit".into(),
+                    changed_at: 9,
+                    paths: vec![MemoryChangedPath {
+                        path: "decisions/stack.md".into(),
+                        action: MemoryPathAction::Modified,
+                    }],
+                    changed: true,
+                },
+            },
+        });
+        assert_eq!(effect, EventSideEffect::RefreshCompanySummary);
+        assert!(app.memory.page_stale);
+        assert_eq!(app.memory.changes[0].id, "fresh");
     }
 }

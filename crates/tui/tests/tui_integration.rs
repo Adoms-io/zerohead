@@ -712,3 +712,240 @@ async fn tui_m5_creates_agent_with_introduce_and_manages_projects_against_real_s
 
     server.shutdown().await;
 }
+
+/// Runs one Memory call the way the event loop does, and returns what the screen is told.
+async fn run_memory_call(
+    client: &RpcClient,
+    company_id: &zerohead_core::CompanyId,
+    call: zerohead_tui::browse::Call,
+) -> ActionResult {
+    use zerohead_tui::browse::Call;
+    fn coded(err: zerohead_tui::TuiError) -> (Option<zerohead_core::ErrorCode>, String) {
+        match err {
+            zerohead_tui::TuiError::Rpc { error, .. } => (Some(error.code), error.message),
+            other => (None, other.to_string()),
+        }
+    }
+    let company_id = company_id.clone();
+    match call {
+        Call::ReadMemoryPage(p) => ActionResult::MemoryPageRead {
+            company_id,
+            path: p.path.clone(),
+            result: client.read_memory_page(&p).await.map_err(coded),
+        },
+        Call::WriteMemoryPage(p) => ActionResult::MemoryPageWritten {
+            company_id,
+            path: p.path.clone(),
+            creating: p.base_revision.as_deref() == Some("absent"),
+            result: client.write_memory_page(&p).await.map_err(coded),
+        },
+        Call::DeleteMemoryPage(p) => ActionResult::MemoryPageDeleted {
+            company_id,
+            path: p.path.clone(),
+            result: client.delete_memory_page(&p).await.map_err(coded),
+        },
+        other => panic!("not a call this test runs: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn tui_m6_creates_edits_and_deletes_a_memory_page_against_real_server() {
+    let (dir, server) = start_test_server().await;
+    let home = dir.path().join("data");
+    let addr = server.address();
+
+    let (client, login, _events, _flags) = RpcClient::connect_local(&home, addr).await.unwrap();
+    let api_level = login.server.as_ref().map(|s| s.api_level).unwrap_or(0);
+    let company = client
+        .create_company(&CompaniesCreateParams {
+            name: "Acme".into(),
+        })
+        .await
+        .unwrap();
+    let company_id = company.id.clone();
+    client.subscribe_company(&company_id).await.unwrap();
+    let harnesses = client.load_harnesses(api_level).await.unwrap();
+    let snapshot = client
+        .load_company_snapshot(&company_id, api_level, harnesses.as_deref())
+        .await
+        .unwrap();
+    let mut app = AppState {
+        device_name: Some(login.device.name),
+        server_info: login.server,
+        connection: ConnectionStatus::Connected,
+        companies: vec![company],
+        active_company_id: Some(company_id.clone()),
+        company_data: snapshot,
+        harnesses,
+        api_level,
+        ..AppState::default()
+    };
+    let read_page = |path: &str| {
+        let client = client.clone();
+        let company_id = company_id.clone();
+        let path = path.to_owned();
+        async move {
+            client
+                .read_memory_page(&zerohead_core::rpc::MemoryReadParams { company_id, path })
+                .await
+        }
+    };
+
+    // Create: Memory (4), n, name it, write, add a note, Save.
+    assert_eq!(app.handle_key(key(KeyCode::Char('4'))), KeyAction::None);
+    assert_eq!(app.handle_key(key(KeyCode::Char('n'))), KeyAction::None);
+    type_into(&mut app, "plans");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+    type_into(&mut app, "# Plans");
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+    type_into(&mut app, "First draft.");
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
+    type_into(&mut app, "start the plans");
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
+    let calls = match app.handle_key(key(KeyCode::Enter)) {
+        KeyAction::Calls(calls) => calls,
+        other => panic!("expected the write, got {other:?}"),
+    };
+    assert_eq!(calls.len(), 1);
+    // A held Enter sends nothing more.
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+    let written = run_memory_call(&client, &company_id, calls.into_iter().next().unwrap()).await;
+    let effect = app.apply_action_result(written);
+    let ActionPostEffect::RefreshAndCalls(reads) = effect else {
+        panic!("expected a refresh and a read, got {effect:?}");
+    };
+    for call in reads {
+        let result = run_memory_call(&client, &company_id, call).await;
+        app.apply_action_result(result);
+    }
+    assert_eq!(
+        app.status_notice.as_deref(),
+        Some("Created decisions/plans.md.")
+    );
+    assert_eq!(app.memory.open_path.as_deref(), Some("decisions/plans.md"));
+    let created = read_page("decisions/plans.md").await.unwrap();
+    assert_eq!(created.content, "# Plans\nFirst draft.");
+    let changes = client
+        .load_memory_changes(&zerohead_core::rpc::MemoryChangesParams {
+            company_id: company_id.clone(),
+            limit: Some(5),
+            before: None,
+            path: Some("decisions/plans.md".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(changes.changes[0].message, "start the plans");
+
+    // Edit: e, add a line, Save. The revision sent is the one the page was read at.
+    assert_eq!(app.handle_key(key(KeyCode::Char('e'))), KeyAction::None);
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+    type_into(&mut app, "Second line.");
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
+    let calls = match app.handle_key(key(KeyCode::Enter)) {
+        KeyAction::Calls(calls) => calls,
+        other => panic!("expected the write, got {other:?}"),
+    };
+    let edit = match &calls[0] {
+        zerohead_tui::browse::Call::WriteMemoryPage(p) => p.clone(),
+        other => panic!("expected a write, got {other:?}"),
+    };
+    assert_eq!(
+        edit.base_revision.as_deref(),
+        Some(created.revision.as_str())
+    );
+    // Someone else saves first, so ours is a conflict on the real server.
+    client
+        .write_memory_page(&zerohead_core::rpc::MemoryWriteParams {
+            company_id: company_id.clone(),
+            path: "decisions/plans.md".into(),
+            content: "# Plans\nTheirs.".into(),
+            message: None,
+            base_revision: Some(created.revision.clone()),
+        })
+        .await
+        .unwrap();
+    let result = run_memory_call(&client, &company_id, calls.into_iter().next().unwrap()).await;
+    let ActionPostEffect::Calls(reads) = app.apply_action_result(result) else {
+        panic!("a conflict reads the page once");
+    };
+    assert_eq!(reads.len(), 1);
+    let result = run_memory_call(&client, &company_id, reads.into_iter().next().unwrap()).await;
+    app.apply_action_result(result);
+    // The text is still there, and Save anyway writes it on top of what is there now.
+    let Some(zerohead_tui::memory::MemoryOverlay::Editor(editor)) = app.memory.overlay.as_ref()
+    else {
+        panic!("the editor stays open");
+    };
+    assert!(editor.content.ends_with("Second line."));
+    assert!(editor.conflict.as_ref().is_some_and(|c| c.latest.is_some()));
+    for _ in 0..8 {
+        let Some(zerohead_tui::memory::MemoryOverlay::Editor(editor)) = app.memory.overlay.as_ref()
+        else {
+            panic!("the editor stays open");
+        };
+        if editor.focus == zerohead_tui::memory::EditorFocus::SaveAnyway {
+            break;
+        }
+        assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
+    }
+    let calls = match app.handle_key(key(KeyCode::Enter)) {
+        KeyAction::Calls(calls) => calls,
+        other => panic!("expected the write, got {other:?}"),
+    };
+    let result = run_memory_call(&client, &company_id, calls.into_iter().next().unwrap()).await;
+    let effect = app.apply_action_result(result);
+    let ActionPostEffect::RefreshAndCalls(reads) = effect else {
+        panic!("expected a refresh and a read, got {effect:?}");
+    };
+    for call in reads {
+        let result = run_memory_call(&client, &company_id, call).await;
+        app.apply_action_result(result);
+    }
+    assert_eq!(app.status_notice.as_deref(), Some("Page saved."));
+    let edited = read_page("decisions/plans.md").await.unwrap();
+    assert!(
+        edited.content.contains("Second line."),
+        "{}",
+        edited.content
+    );
+
+    // Delete: x asks first; Go back does nothing; Delete page sends once.
+    assert_eq!(app.handle_key(key(KeyCode::Char('x'))), KeyAction::None);
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+    assert!(
+        read_page("decisions/plans.md").await.is_ok(),
+        "Go back deletes nothing"
+    );
+    assert_eq!(app.handle_key(key(KeyCode::Char('x'))), KeyAction::None);
+    assert_eq!(app.handle_key(key(KeyCode::Tab)), KeyAction::None);
+    let calls = match app.handle_key(key(KeyCode::Enter)) {
+        KeyAction::Calls(calls) => calls,
+        other => panic!("expected the delete, got {other:?}"),
+    };
+    assert_eq!(calls.len(), 1);
+    assert_eq!(app.handle_key(key(KeyCode::Enter)), KeyAction::None);
+    let result = run_memory_call(&client, &company_id, calls.into_iter().next().unwrap()).await;
+    assert_eq!(
+        app.apply_action_result(result),
+        ActionPostEffect::RefreshCompanySummary
+    );
+    assert_eq!(
+        app.status_notice.as_deref(),
+        Some("Deleted decisions/plans.md.")
+    );
+    assert!(app.memory.open_path.is_none());
+    assert!(read_page("decisions/plans.md").await.is_err());
+    let listed = client
+        .load_company_snapshot(&company_id, api_level, app.harnesses.as_deref())
+        .await
+        .unwrap();
+    assert!(
+        listed
+            .memory_pages
+            .iter()
+            .all(|p| p.path != "decisions/plans.md")
+    );
+
+    server.shutdown().await;
+}

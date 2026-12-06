@@ -506,6 +506,10 @@ fn render_main(
         crate::team_ui::render(frame, inner, app, now_ms, palette);
         return;
     }
+    if app.screen == Screen::Memory {
+        crate::memory_ui::render(frame, inner, app, now_ms, palette);
+        return;
+    }
     if app.screen != Screen::Home {
         render_placeholder_screen(frame, inner, app.screen, palette);
         return;
@@ -1228,6 +1232,13 @@ fn render_keybar(
     } else if app.screen == Screen::Team || app.screen == Screen::Projects {
         let bar = crate::team_ui::keybar(app);
         if app.team.overlay.is_some() {
+            bar
+        } else {
+            format!("{bar}  r Refresh  q Quit")
+        }
+    } else if app.screen == Screen::Memory {
+        let bar = crate::memory_ui::keybar(app);
+        if app.memory.is_capturing_text() {
             bar
         } else {
             format!("{bar}  r Refresh  q Quit")
@@ -3551,5 +3562,431 @@ mod tests {
             assert!(text.contains("Edit Web app"), "{w}x{h}:\n{text}");
             assert!(text.contains("Save project"), "{w}x{h}:\n{text}");
         }
+    }
+
+    #[test]
+    fn renders_memory_screens_at_80x24_and_120x40() {
+        use crate::memory::{
+            DeletePageConfirm, EditorConflict, MemoryEditor, MemoryOverlay, MemoryTab,
+            ProposalConfirmFocus, ProposalDecisionConfirm, UndoChangeConfirm,
+        };
+        use zerohead_core::{
+            MemoryAuthor, MemoryChange, MemoryChangedPath, MemoryPage, MemoryPageInfo,
+            MemoryPathAction, MemoryProposal, MemorySearchHit, MemorySnippetPart,
+        };
+
+        let mut app = sample_app();
+        let author = |id: &str, name: &str| MemoryAuthor {
+            id: id.into(),
+            name: name.into(),
+        };
+        let info = |path: &str, title: &str, who: MemoryAuthor, at: i64| MemoryPageInfo {
+            path: path.into(),
+            title: title.into(),
+            changed_at: Some(at),
+            changed_by: Some(who),
+        };
+        app.company_data.memory_pages = vec![
+            info(
+                "decisions/stack.md",
+                "Stack choices",
+                author("user", "You"),
+                100_000,
+            ),
+            info(
+                "decisions/billing.md",
+                "Billing provider",
+                author("agent:a1", "Ada"),
+                150_000,
+            ),
+            info(
+                "skills/release.md",
+                "How to cut a release",
+                author("agent:a1", "Ada"),
+                120_000,
+            ),
+            info(
+                "knowledge/architecture.md",
+                "Architecture of the server and the web app, with a very long title that has to be cut",
+                author("user", "You"),
+                90_000,
+            ),
+            info(
+                "handoffs/task-12.md",
+                "Handoff for task 12",
+                author("system", "zerohead"),
+                180_000,
+            ),
+        ];
+        let hostile = format!(
+            "# Stack choices\n\nWe use **Rust** and `axum`.\n\n- one\n  - nested\n1. first\n> quoted\n\nSee [the docs](https://example.com/docs){}\n\n```\nlet x = 1;\n```\n",
+            "\u{1b}]0;owned\u{7}\u{1b}[31m"
+        );
+        app.memory.pages_cache.insert(
+            "decisions/stack.md".into(),
+            MemoryPage {
+                path: "decisions/stack.md".into(),
+                title: "Stack choices".into(),
+                content: hostile,
+                revision: "rev1".into(),
+                changed_at: Some(100_000),
+                changed_by: Some(author("user", "You")),
+            },
+        );
+        let change = |id: &str, msg: &str, path: &str, action: MemoryPathAction| MemoryChange {
+            id: id.into(),
+            author_name: "Ada".into(),
+            author_id: "agent:a1".into(),
+            message: msg.into(),
+            changed_at: 170_000,
+            paths: vec![MemoryChangedPath {
+                path: path.into(),
+                action,
+            }],
+            changed: true,
+        };
+        app.memory.changes = vec![
+            change(
+                "1111111122223333",
+                "Update stack choices",
+                "decisions/stack.md",
+                MemoryPathAction::Modified,
+            ),
+            change(
+                "aaaaaaaabbbbcccc",
+                "Add the release skill",
+                "skills/release.md",
+                MemoryPathAction::Added,
+            ),
+            change(
+                "9999999988887777",
+                "Remove an old note",
+                "knowledge/old.md",
+                MemoryPathAction::Deleted,
+            ),
+        ];
+        app.memory.changes_loaded = true;
+        app.memory.changes_next_before = Some("9999999988887777".into());
+        app.memory.diffs_cache.insert(
+            "1111111122223333".into(),
+            "diff --git a/decisions/stack.md b/decisions/stack.md\n--- a/decisions/stack.md\n+++ b/decisions/stack.md\n@@ -1,2 +1,2 @@\n # Stack choices\n-We use Go.\n+We use Rust.\n".into(),
+        );
+        app.company_data.proposals = vec![
+            MemoryProposal {
+                id: "pr1".into(),
+                path: "knowledge/deploy.md".into(),
+                content: "# Deploying\n\nRun the release script, then check the site.".into(),
+                author: author("agent:a1", "Ada"),
+                message: "Add deployment notes".into(),
+                created_at: 175_000,
+            },
+            MemoryProposal {
+                id: "pr2".into(),
+                path: "decisions/stack.md".into(),
+                content: "# Stack choices\n\nWe use Rust.".into(),
+                author: author("agent:a1", "Ada"),
+                message: "Record the language choice".into(),
+                created_at: 160_000,
+            },
+        ];
+        app.screen = Screen::Memory;
+
+        let sizes = [(80u16, 24u16), (120, 40)];
+        let shot = |app: &AppState, name: &str, must: &[&str]| {
+            for (w, h) in sizes {
+                let text = render_text(app, w, h, ColorMode::TrueColor);
+                maybe_write_snapshot(&format!("memory-{name}-{w}x{h}.txt"), &text);
+                assert!(
+                    !text.contains('\u{1b}'),
+                    "{name} {w}x{h}: escape reached the screen"
+                );
+                for needle in must {
+                    assert!(
+                        text.contains(needle),
+                        "{name} {w}x{h}: missing {needle:?}\n{text}"
+                    );
+                }
+            }
+        };
+
+        // Pages list: grouped, one selected, long title cut, handoffs noted, proposals waiting.
+        shot(
+            &app,
+            "pages",
+            &[
+                "Memory",
+                "5 pages in company memory",
+                "decisions/ (2)",
+                "Stack choices",
+                "Written by zerohead",
+                "2 waiting",
+                "n New",
+            ],
+        );
+
+        // Readable page: Markdown drawn, a hostile escape sequence drawn as harmless text.
+        app.memory.open_path = Some("decisions/stack.md".into());
+        shot(
+            &app,
+            "page",
+            &[
+                "Memory / decisions/stack.md",
+                "Stack choices",
+                "Rust",
+                "the docs (https://example.com/docs)",
+                "e Edit",
+            ],
+        );
+        app.memory.page_stale = true;
+        shot(&app, "page-stale", &["Press r to reload."]);
+        app.memory.page_stale = false;
+
+        // Editor: new page (with Will be saved as), edit, edit with a conflict.
+        let mut ed = MemoryEditor::new_create(CompanyId::from("c1"));
+        ed.file_name = "release-notes".into();
+        ed.content = "# Release notes\n\nWhat changed.".into();
+        ed.cursor = ed.content.chars().count();
+        ed.focus = crate::memory::EditorFocus::Content;
+        app.memory.overlay = Some(MemoryOverlay::Editor(Box::new(ed.clone())));
+        shot(
+            &app,
+            "editor-new",
+            &[
+                "New memory page",
+                "Will be saved as decisions/release-notes.md",
+                "Create page",
+                "Change note",
+            ],
+        );
+
+        let page = app.memory.pages_cache["decisions/stack.md"].clone();
+        let mut edit = MemoryEditor::new_edit(CompanyId::from("c1"), &page);
+        edit.esc_armed = true;
+        app.memory.overlay = Some(MemoryOverlay::Editor(Box::new(edit.clone())));
+        shot(
+            &app,
+            "editor-edit",
+            &[
+                "Edit decisions/stack.md",
+                "Save page",
+                "Press Esc again to discard",
+            ],
+        );
+        edit.esc_armed = false;
+        edit.conflict = Some(EditorConflict {
+            deleted: false,
+            latest: Some(page.clone()),
+            fetching: false,
+            fetch_error: None,
+        });
+        edit.focus = crate::memory::EditorFocus::SaveAnyway;
+        app.memory.overlay = Some(MemoryOverlay::Editor(Box::new(edit.clone())));
+        shot(
+            &app,
+            "editor-conflict",
+            &[
+                "changed while you were editing",
+                "Load new version",
+                "Keep editing",
+                "Save anyway",
+            ],
+        );
+        edit.conflict = None;
+        edit.preview = true;
+        app.memory.overlay = Some(MemoryOverlay::Editor(Box::new(edit)));
+        shot(
+            &app,
+            "editor-preview",
+            &["Preview (Ctrl-P to write)", "Rust"],
+        );
+
+        // Delete confirmation.
+        app.memory.overlay = Some(MemoryOverlay::Delete(DeletePageConfirm {
+            path: "decisions/stack.md".into(),
+            base_revision: Some("rev1".into()),
+            focus_confirm: false,
+            submitting: false,
+            held: false,
+            error: Some(
+                "This page changed since you opened it. Reload the page before deleting.".into(),
+            ),
+        }));
+        shot(
+            &app,
+            "delete",
+            &[
+                "Delete memory page?",
+                "Go back",
+                "Delete page",
+                "before deleting.",
+            ],
+        );
+        app.memory.overlay = None;
+        app.memory.open_path = None;
+
+        // Search: typing, results, none found.
+        app.memory.tab = MemoryTab::Search;
+        app.memory.search_focused = true;
+        app.memory.search_input = "stack".into();
+        shot(&app, "search-typing", &["Search: stack_", "Enter Search"]);
+        app.memory.search_focused = false;
+        app.memory.search_query = "stack".into();
+        app.memory.search_hits = vec![
+            MemorySearchHit {
+                path: "decisions/stack.md".into(),
+                title: "Stack choices".into(),
+                snippet: vec![
+                    MemorySnippetPart {
+                        text: "We use Rust and the ".into(),
+                        matched: false,
+                    },
+                    MemorySnippetPart {
+                        text: "stack".into(),
+                        matched: true,
+                    },
+                    MemorySnippetPart {
+                        text: " is small".into(),
+                        matched: false,
+                    },
+                ],
+                score: 1.0,
+            },
+            MemorySearchHit {
+                path: "knowledge/architecture.md".into(),
+                title: "Architecture".into(),
+                snippet: vec![],
+                score: 0.5,
+            },
+        ];
+        shot(
+            &app,
+            "search-results",
+            &[
+                "2 results for \"stack\"",
+                "decisions/stack.md",
+                "Enter Open",
+            ],
+        );
+        app.memory.search_hits.clear();
+        shot(&app, "search-none", &["No matching pages"]);
+
+        // Change feed, one change's diff, filtered by a page, and the Undo question.
+        app.memory.tab = MemoryTab::Changes;
+        shot(
+            &app,
+            "changes",
+            &[
+                "Every commit to company memory",
+                "Update stack choices",
+                "Press L to load older changes.",
+                "Enter Diff",
+            ],
+        );
+        app.memory.open_change = Some("1111111122223333".into());
+        shot(
+            &app,
+            "change-diff",
+            &[
+                "Memory / Changes / 11111111",
+                "-We use Go.",
+                "+We use Rust.",
+                "u Undo",
+            ],
+        );
+        app.memory.overlay = Some(MemoryOverlay::Undo(UndoChangeConfirm {
+            change_id: "1111111122223333".into(),
+            message: "Update stack choices".into(),
+            focus_confirm: true,
+            submitting: false,
+            held: false,
+            error: None,
+        }));
+        shot(
+            &app,
+            "undo",
+            &["Undo this change?", "Update stack choices", "Undo change"],
+        );
+        app.memory.overlay = None;
+        app.memory.open_change = None;
+        app.memory.changes_path_filter = Some("decisions/stack.md".into());
+        shot(
+            &app,
+            "changes-filtered",
+            &[
+                "Showing changes touching decisions/stack.md",
+                "x All changes",
+            ],
+        );
+        app.memory.changes_path_filter = None;
+
+        // Proposals: the list (amber for what waits), a proposal in full, both questions.
+        app.memory.tab = MemoryTab::Proposals;
+        shot(
+            &app,
+            "proposals",
+            &[
+                "Memory changes from low-trust agents",
+                "knowledge/deploy.md",
+                "New page",
+                "Update",
+                "a Approve",
+            ],
+        );
+        app.memory.open_proposal = Some("pr1".into());
+        shot(
+            &app,
+            "proposal",
+            &[
+                "Needs review",
+                "Add deployment notes",
+                "Proposed by Ada",
+                "Deploying",
+                "d Reject",
+            ],
+        );
+        app.memory.proposal_raw = true;
+        shot(&app, "proposal-raw", &["# Deploying", "View: Raw Markdown"]);
+        app.memory.overlay = Some(MemoryOverlay::ProposalDecision(ProposalDecisionConfirm {
+            proposal_id: "pr1".into(),
+            path: "knowledge/deploy.md".into(),
+            approve: true,
+            focus: ProposalConfirmFocus::Cancel,
+            submitting: false,
+            held: false,
+            error: None,
+        }));
+        shot(
+            &app,
+            "approve",
+            &["Approve proposal?", "knowledge/deploy.md", "Go back"],
+        );
+        app.memory.overlay = Some(MemoryOverlay::ProposalDecision(ProposalDecisionConfirm {
+            proposal_id: "pr1".into(),
+            path: "knowledge/deploy.md".into(),
+            approve: false,
+            focus: ProposalConfirmFocus::Confirm,
+            submitting: false,
+            held: false,
+            error: Some("This page changed after the proposal was made. Reject it and let the agent propose again.".into()),
+        }));
+        shot(
+            &app,
+            "reject",
+            &[
+                "Reject proposal?",
+                "Reject proposal",
+                "Go back",
+                "propose again.",
+            ],
+        );
+        app.memory.overlay = None;
+        app.memory.open_proposal = None;
+
+        // Empty states.
+        app.company_data.proposals.clear();
+        shot(&app, "proposals-empty", &["No pending proposals"]);
+        app.company_data.memory_pages.clear();
+        app.memory.tab = MemoryTab::Pages;
+        shot(&app, "pages-empty", &["Company memory is empty", "Press n"]);
     }
 }

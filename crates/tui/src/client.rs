@@ -25,16 +25,21 @@ use zerohead_core::rpc::{
     AgentResult, AgentsCreateParams, AgentsListParams, AgentsListResult, AgentsRunNowParams,
     AgentsUpdateParams, AuthLoginParams, AuthLoginResult, CommentResult, CompaniesCreateParams,
     CompaniesListResult, CompanyResult, Empty, EventsSubscribeParams, EventsUnsubscribeParams,
-    HarnessWaitingParams, HarnessWaitingResult, HarnessesResult, MemoryListParams,
-    MemoryListResult, MemoryProposalsParams, MemoryProposalsResult, ProjectResult,
-    ProjectsCreateParams, ProjectsListParams, ProjectsListResult, ProjectsUpdateParams, RunResult,
-    RunsCancelParams, RunsListParams, RunsListResult, RunsLogParams, RunsLogResult,
-    RunsMarkSeenParams, TaskResult, TasksCommentParams, TasksCommentsParams, TasksCommentsResult,
-    TasksCreateParams, TasksListParams, TasksListResult, TasksUpdateParams,
+    HarnessWaitingParams, HarnessWaitingResult, HarnessesResult, MemoryApproveParams,
+    MemoryChangeDiffParams, MemoryChangeDiffResult, MemoryChangeResult, MemoryChangesParams,
+    MemoryChangesResult, MemoryDeleteParams, MemoryListParams, MemoryListResult, MemoryPageResult,
+    MemoryProposalsParams, MemoryProposalsResult, MemoryReadParams, MemoryRejectParams,
+    MemorySearchParams, MemorySearchResult, MemoryUndoParams, MemoryWriteParams, MemoryWriteResult,
+    ProjectResult, ProjectsCreateParams, ProjectsListParams, ProjectsListResult,
+    ProjectsUpdateParams, RunResult, RunsCancelParams, RunsListParams, RunsListResult,
+    RunsLogParams, RunsLogResult, RunsMarkSeenParams, TaskResult, TasksCommentParams,
+    TasksCommentsParams, TasksCommentsResult, TasksCreateParams, TasksListParams, TasksListResult,
+    TasksUpdateParams,
 };
 use zerohead_core::{
-    Agent, Company, CompanyId, ErrorCode, EventFrame, InstallEventFrame, Project, Request,
-    Response, Run, RunId, RunLogEntry, RunStatus, Task, TaskComment,
+    Agent, Company, CompanyId, ErrorCode, EventFrame, InstallEventFrame, MemoryChange, MemoryPage,
+    MemorySearchHit, Project, Request, Response, Run, RunId, RunLogEntry, RunStatus, Task,
+    TaskComment,
 };
 
 use crate::TuiError;
@@ -323,6 +328,76 @@ impl RpcClient {
     pub async fn update_project(&self, params: &ProjectsUpdateParams) -> Result<Project, TuiError> {
         let result: ProjectResult = self.call("projects.update", params).await?;
         Ok(result.project)
+    }
+
+    pub async fn read_memory_page(
+        &self,
+        params: &MemoryReadParams,
+    ) -> Result<MemoryPage, TuiError> {
+        let result: MemoryPageResult = self.call("memory.read", params).await?;
+        Ok(result.page)
+    }
+
+    pub async fn write_memory_page(
+        &self,
+        params: &MemoryWriteParams,
+    ) -> Result<MemoryWriteResult, TuiError> {
+        self.call("memory.write", params).await
+    }
+
+    pub async fn delete_memory_page(
+        &self,
+        params: &MemoryDeleteParams,
+    ) -> Result<MemoryChange, TuiError> {
+        let result: MemoryChangeResult = self.call("memory.delete", params).await?;
+        Ok(result.change)
+    }
+
+    pub async fn search_memory(
+        &self,
+        params: &MemorySearchParams,
+    ) -> Result<Vec<MemorySearchHit>, TuiError> {
+        let result: MemorySearchResult = self.call("memory.search", params).await?;
+        Ok(result.hits)
+    }
+
+    pub async fn load_memory_changes(
+        &self,
+        params: &MemoryChangesParams,
+    ) -> Result<MemoryChangesResult, TuiError> {
+        self.call("memory.changes", params).await
+    }
+
+    pub async fn load_memory_diff(
+        &self,
+        params: &MemoryChangeDiffParams,
+    ) -> Result<String, TuiError> {
+        let result: MemoryChangeDiffResult = self.call("memory.change_diff", params).await?;
+        Ok(result.diff)
+    }
+
+    pub async fn undo_memory_change(
+        &self,
+        params: &MemoryUndoParams,
+    ) -> Result<MemoryChange, TuiError> {
+        let result: MemoryChangeResult = self.call("memory.undo", params).await?;
+        Ok(result.change)
+    }
+
+    pub async fn approve_memory_proposal(
+        &self,
+        params: &MemoryApproveParams,
+    ) -> Result<MemoryChange, TuiError> {
+        let result: MemoryChangeResult = self.call("memory.approve", params).await?;
+        Ok(result.change)
+    }
+
+    pub async fn reject_memory_proposal(
+        &self,
+        params: &MemoryRejectParams,
+    ) -> Result<(), TuiError> {
+        let _: Empty = self.call("memory.reject", params).await?;
+        Ok(())
     }
 
     pub async fn load_harnesses(

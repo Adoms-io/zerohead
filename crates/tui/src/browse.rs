@@ -7,9 +7,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use jiff::tz::TimeZone;
 use zerohead_core::governance::{ApprovalStatus, ApprovalsListParams};
 use zerohead_core::rpc::{
-    AgentsCreateParams, AgentsRunNowParams, AgentsUpdateParams, ProjectsCreateParams,
-    ProjectsUpdateParams, RunsCancelParams, RunsMarkSeenParams, TasksCommentParams,
-    TasksCommentsParams, TasksUpdateParams,
+    AgentsCreateParams, AgentsRunNowParams, AgentsUpdateParams, MemoryApproveParams,
+    MemoryChangeDiffParams, MemoryChangesParams, MemoryDeleteParams, MemoryReadParams,
+    MemoryRejectParams, MemorySearchParams, MemoryUndoParams, MemoryWriteParams,
+    ProjectsCreateParams, ProjectsUpdateParams, RunsCancelParams, RunsMarkSeenParams,
+    TasksCommentParams, TasksCommentsParams, TasksUpdateParams,
 };
 use zerohead_core::{
     Agent, AgentId, AgentStatus, Approval, ApprovalId, CompanyId, Project, ProjectId, Run, RunId,
@@ -184,6 +186,15 @@ pub enum Call {
     UpdateAgent(AgentsUpdateParams),
     CreateProject(ProjectsCreateParams),
     UpdateProject(ProjectsUpdateParams),
+    ReadMemoryPage(MemoryReadParams),
+    WriteMemoryPage(MemoryWriteParams),
+    DeleteMemoryPage(MemoryDeleteParams),
+    SearchMemory(MemorySearchParams),
+    LoadMemoryChanges(MemoryChangesParams),
+    LoadMemoryDiff(MemoryChangeDiffParams),
+    UndoMemoryChange(MemoryUndoParams),
+    ApproveMemoryProposal(MemoryApproveParams),
+    RejectMemoryProposal(MemoryRejectParams),
 }
 
 #[derive(Debug, Clone)]
