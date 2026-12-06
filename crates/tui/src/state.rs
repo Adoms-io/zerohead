@@ -334,6 +334,12 @@ pub struct AppState {
     pub spending: crate::spending::Spending,
     pub connectors: crate::connectors::Connectors,
     pub activity: crate::activity::ActivityState,
+    pub settings: crate::settings::Settings,
+    pub computers: crate::computers::Computers,
+    /// This terminal's own device on the computer on show (to mark it in the devices list).
+    pub device_id: Option<zerohead_core::DeviceId>,
+    /// This computer's device ID at the Connect service on a remembered computer.
+    pub own_connect_device_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -350,6 +356,8 @@ pub enum KeyAction {
     Calls(Vec<Call>),
     /// `r` on Memory: reload the company snapshot and also read what is open.
     ReloadWith(Vec<Call>),
+    /// Show another computer (`None`: this one), or open the same one again.
+    SwitchComputer(Option<zerohead_core::RemoteId>),
 }
 
 #[derive(Debug, Clone)]
@@ -464,6 +472,8 @@ pub enum ActionResult {
         company_id: CompanyId,
         result: crate::activity::ActivityResult,
     },
+    Settings(Box<crate::settings::SettingsResult>),
+    Computers(Box<crate::settings::ComputersResult>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -473,6 +483,7 @@ pub enum ActionPostEffect {
     RefreshCompanySummary,
     Calls(Vec<Call>),
     RefreshAndCalls(Vec<Call>),
+    SwitchComputer(Option<zerohead_core::RemoteId>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -519,6 +530,10 @@ impl Default for AppState {
             spending: crate::spending::Spending::default(),
             connectors: crate::connectors::Connectors::default(),
             activity: crate::activity::ActivityState::default(),
+            settings: crate::settings::Settings::default(),
+            computers: crate::computers::Computers::default(),
+            device_id: None,
+            own_connect_device_id: None,
         }
     }
 }
@@ -2061,6 +2076,96 @@ impl AppState {
                 }
                 ActionPostEffect::None
             }
+            ActionResult::Settings(result) => {
+                let applied = self.settings.apply(*result);
+                if let Some(notice) = applied.notice {
+                    self.status_notice = Some(notice);
+                }
+                let calls: Vec<Call> = applied.calls.into_iter().map(Call::Settings).collect();
+                match (calls.is_empty(), applied.agents_changed) {
+                    (true, false) => ActionPostEffect::None,
+                    (true, true) => ActionPostEffect::RefreshCompanySummary,
+                    (false, false) => ActionPostEffect::Calls(calls),
+                    (false, true) => ActionPostEffect::RefreshAndCalls(calls),
+                }
+            }
+            ActionResult::Computers(result) => self.apply_computers_result(*result),
+        }
+    }
+
+    /// The answer of a `remotes.*` call, which went through this computer's control socket.
+    fn apply_computers_result(
+        &mut self,
+        result: crate::settings::ComputersResult,
+    ) -> ActionPostEffect {
+        use crate::settings::{ComputersCall, ComputersResult};
+        if let Some(notice) = self.settings.apply_computers(&result) {
+            self.status_notice = Some(notice);
+        }
+        match result {
+            ComputersResult::Listed(Ok(list)) => {
+                let gone = self.computers.set_list(list.remotes, Some(list.local_name));
+                if gone {
+                    self.status_notice =
+                        Some("That computer was removed. Showing This computer.".into());
+                    return ActionPostEffect::SwitchComputer(None);
+                }
+                ActionPostEffect::None
+            }
+            ComputersResult::Listed(Err(message)) => {
+                self.computers.error = Some(message);
+                ActionPostEffect::None
+            }
+            // Any change reads the list again, so the picker and the sidebar are right.
+            ComputersResult::Added(Ok(_))
+            | ComputersResult::Renamed(Ok(_))
+            | ComputersResult::Removed { result: Ok(()), .. } => {
+                ActionPostEffect::Calls(vec![Call::Computers(ComputersCall::List)])
+            }
+            _ => ActionPostEffect::None,
+        }
+    }
+
+    /// While an install runs and Settings shows the tools, they are read again once a second.
+    pub fn poll_settings(&mut self, now_ms: i64) -> Option<Call> {
+        if self.screen != Screen::Settings
+            || !matches!(self.connection, ConnectionStatus::Connected)
+            || self.computers.blocked()
+        {
+            return None;
+        }
+        self.settings.poll(now_ms).map(Call::Settings)
+    }
+
+    /// The computer on show stopped answering, or turned this device away.
+    pub fn show_computer_problem(&mut self, problem: crate::problems::Problem) {
+        let name = self.computers.active_name();
+        let device = self
+            .computers
+            .active_remote()
+            .map(|remote| remote.device_id.clone());
+        self.connection = ConnectionStatus::Disconnected(problem.title.clone());
+        self.computers.phase =
+            crate::computers::Phase::Problem(Box::new(crate::computers::ProblemView {
+                problem,
+                name,
+                connect_device_id: device,
+            }));
+    }
+
+    /// `remotes.changed` from this computer's control socket. True when the computer on show was
+    /// removed, so the owner must be brought back to this one.
+    pub fn apply_control_event(&mut self, frame: &InstallEventFrame) -> bool {
+        match &frame.event {
+            InstallEvent::RemotesChanged { remotes } => {
+                let gone = self.computers.set_list(remotes.clone(), None);
+                if gone {
+                    self.status_notice =
+                        Some("That computer was removed. Showing This computer.".into());
+                }
+                gone
+            }
+            InstallEvent::ConnectChanged { .. } => false,
         }
     }
 
@@ -2211,8 +2316,25 @@ impl AppState {
             return KeyAction::Quit;
         }
 
+        // A key still held after a switch of computer does nothing until another key.
+        if self.computers.swallow_held(key.code) {
+            return KeyAction::None;
+        }
+        if self.computers.picker.is_some() {
+            return self.picker_key(key);
+        }
+        // A computer that is connecting or has a problem has no screens to act on.
+        if self.computers.blocked() {
+            return self.blocked_key(key);
+        }
+
         // First company screen owns all input until a company exists.
         if self.is_first_company() {
+            // Esc leaves a computer that has no company to this one, or opens the switcher.
+            if key.code == KeyCode::Esc && self.computers.switcher_visible() {
+                self.computers.open_picker();
+                return KeyAction::None;
+            }
             return match self.first_company.handle_key(key) {
                 Some(params) => KeyAction::CreateCompany(params),
                 None => KeyAction::None,
@@ -2359,6 +2481,11 @@ impl AppState {
         {
             return action;
         }
+        if self.screen == Screen::Settings
+            && let Some(action) = self.settings_key(key)
+        {
+            return action;
+        }
 
         // Home-specific actions (M2). None of these send an RPC directly: every mutating
         // action opens a confirmation or form dialog first.
@@ -2470,6 +2597,10 @@ impl AppState {
                         .unwrap_or(0);
                     self.company_picker_open = true;
                 }
+                KeyAction::None
+            }
+            KeyCode::Char('C') => {
+                self.computers.open_picker();
                 KeyAction::None
             }
             KeyCode::Char('r') => KeyAction::Refresh,
@@ -2750,7 +2881,8 @@ impl AppState {
                 self.screen = Screen::Settings;
                 self.scroll = 0;
                 self.status_notice = None;
-                KeyAction::None
+                let calls = self.settings_go(crate::settings::Section::Tools);
+                calls_action(calls)
             }
             NeedItem::Proposal { proposal } => {
                 self.memory.open_proposals_tab(Some(&proposal.id));
@@ -2910,7 +3042,18 @@ impl AppState {
             self.scroll_rows.set(0);
             return KeyAction::None;
         }
-        // Leaving a screen drops what was typed and not sent (a credential among it).
+        // Leaving a screen drops what was typed and not sent (a credential among it), and the
+        // pairing code on show.
+        if screen != Screen::Settings {
+            self.settings.forget_secrets();
+            self.settings.section = crate::settings::Section::Overview;
+            self.settings.latch = None;
+        }
+        if screen == Screen::Settings && self.screen == Screen::Settings {
+            let calls = self.settings_go(crate::settings::Section::Overview);
+            self.scroll = 0;
+            return calls_action(calls);
+        }
         if screen != Screen::Connectors {
             self.connectors.overlay = None;
             self.connectors.latch = None;
@@ -3194,6 +3337,18 @@ impl AppState {
 
     /// What a screen asks for when the owner opens it, once.
     fn open_screen_calls(&mut self, screen: Screen) -> KeyAction {
+        if screen == Screen::Settings {
+            let view = crate::settings_ui::view_from(
+                self.api_level,
+                &self.computers,
+                self.device_id.as_ref(),
+                self.own_connect_device_id.as_deref(),
+                zerohead_core::now_ms(),
+            );
+            let section = self.settings.section;
+            let calls = self.settings.open_calls(section, &view);
+            return calls_action(calls.into_iter().map(Call::Settings).collect());
+        }
         let Some(company_id) = self.active_company_id.clone() else {
             return KeyAction::None;
         };
@@ -3228,6 +3383,93 @@ impl AppState {
             _ => Vec::new(),
         };
         calls_action(calls)
+    }
+
+    fn settings_go(&mut self, section: crate::settings::Section) -> Vec<Call> {
+        let view = crate::settings_ui::view_from(
+            self.api_level,
+            &self.computers,
+            self.device_id.as_ref(),
+            self.own_connect_device_id.as_deref(),
+            zerohead_core::now_ms(),
+        );
+        self.settings
+            .go(section, &view)
+            .into_iter()
+            .map(Call::Settings)
+            .collect()
+    }
+
+    fn picker_key(&mut self, key: KeyEvent) -> KeyAction {
+        use crate::computers::PickerOutcome;
+        match self.computers.picker_key(key) {
+            PickerOutcome::Stay | PickerOutcome::Close => KeyAction::None,
+            PickerOutcome::Switch(target) => {
+                if target == self.computers.active {
+                    return KeyAction::None;
+                }
+                KeyAction::SwitchComputer(target)
+            }
+            PickerOutcome::OpenSettings { add } => {
+                self.screen = Screen::Settings;
+                self.scroll = 0;
+                let calls = self.settings_go(crate::settings::Section::Computers);
+                if add {
+                    self.settings.overlay = Some(crate::settings::Overlay::Form(Box::new(
+                        crate::settings::add_form(),
+                    )));
+                }
+                calls_action(calls)
+            }
+        }
+    }
+
+    fn blocked_key(&mut self, key: KeyEvent) -> KeyAction {
+        use crate::computers::{BlockedKey, blocked_key};
+        match blocked_key(&self.computers, key) {
+            BlockedKey::SwitchBack => KeyAction::SwitchComputer(None),
+            BlockedKey::Retry => KeyAction::SwitchComputer(self.computers.active.clone()),
+            BlockedKey::Handled => KeyAction::None,
+            BlockedKey::Pass => match key.code {
+                KeyCode::Char('q') => KeyAction::Quit,
+                KeyCode::Char('C') => {
+                    self.computers.open_picker();
+                    KeyAction::None
+                }
+                _ => KeyAction::None,
+            },
+        }
+    }
+
+    fn settings_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let view = crate::settings_ui::view_from(
+            self.api_level,
+            &self.computers,
+            self.device_id.as_ref(),
+            self.own_connect_device_id.as_deref(),
+            zerohead_core::now_ms(),
+        );
+        let effect = self.settings.on_key(key, &view)?;
+        Some(self.map_settings(effect))
+    }
+
+    fn map_settings(&mut self, effect: crate::settings::SettingsEffect) -> KeyAction {
+        use crate::settings::SettingsEffect;
+        match effect {
+            SettingsEffect::Handled => KeyAction::None,
+            SettingsEffect::Notice(message) => {
+                self.status_notice = Some(message);
+                KeyAction::None
+            }
+            SettingsEffect::Calls(calls) => {
+                calls_action(calls.into_iter().map(Call::Settings).collect())
+            }
+            SettingsEffect::Computers(calls) => {
+                calls_action(calls.into_iter().map(Call::Computers).collect())
+            }
+            SettingsEffect::Switch(target) => KeyAction::SwitchComputer(target),
+            SettingsEffect::Reload => KeyAction::Refresh,
+        }
     }
 
     fn map_team(&mut self, effect: crate::team::TeamEffect) -> KeyAction {
@@ -3410,8 +3652,10 @@ impl AppState {
         match &frame.event {
             InstallEvent::ConnectChanged { status } => {
                 self.connect_status = Some((**status).clone());
+                self.settings.note_connect_status(status);
             }
-            // Milestone 8 reads this; until then it is ignored.
+            // The control socket carries the remembered computers (`apply_control_event`); a
+            // shown computer's own socket never needs them.
             InstallEvent::RemotesChanged { .. } => {}
         }
     }
@@ -4701,7 +4945,260 @@ mod tests {
                 | Call::SearchMemory(_)
                 | Call::LoadMemoryChanges(_)
                 | Call::LoadMemoryDiff(_)
+                | Call::Settings(
+                    crate::settings::SettingsCall::LoadDevices
+                        | crate::settings::SettingsCall::LoadConnect
+                        | crate::settings::SettingsCall::LoadTools,
+                )
+                | Call::Computers(crate::settings::ComputersCall::List)
         )
+    }
+
+    fn m8_state() -> AppState {
+        use zerohead_core::{RemoteComputer, RemoteId};
+        let mut app = memory_app();
+        app.api_level = 7;
+        app.computers.local_api_level = 7;
+        app.computers.remotes = vec![RemoteComputer {
+            id: RemoteId::from("rem1"),
+            name: "Home".into(),
+            computer_id: "c1".into(),
+            device_id: "d1".into(),
+            added_at: 1,
+            last_connected_at: None,
+        }];
+        app
+    }
+
+    #[test]
+    fn the_switcher_opens_with_c_only_when_there_is_something_to_switch_to() {
+        let mut app = m8_state();
+        press(&mut app, KeyCode::Char('C'));
+        assert!(app.computers.picker.is_some());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.computers.picker.is_none());
+        // No remembered computer, or a computer older than level 7: no switcher at all.
+        let mut none = m8_state();
+        none.computers.remotes.clear();
+        press(&mut none, KeyCode::Char('C'));
+        assert!(none.computers.picker.is_none());
+        let mut old = m8_state();
+        old.computers.local_api_level = 6;
+        press(&mut old, KeyCode::Char('C'));
+        assert!(old.computers.picker.is_none());
+    }
+
+    #[test]
+    fn picking_a_computer_switches_once_and_a_held_enter_after_it_does_nothing() {
+        let mut app = m8_state();
+        press(&mut app, KeyCode::Char('C'));
+        press(&mut app, KeyCode::Char('j'));
+        let action = press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            action,
+            KeyAction::SwitchComputer(Some(zerohead_core::RemoteId::from("rem1")))
+        );
+        assert!(app.computers.picker.is_none());
+        // The new computer's state starts with the key held: Enter and Space send nothing, and
+        // any other key lets the next one through.
+        let next = crate::computers::fresh(&app, Some(zerohead_core::RemoteId::from("rem1")));
+        let mut next = next;
+        for _ in 0..30 {
+            assert_eq!(press(&mut next, KeyCode::Enter), KeyAction::None);
+            assert_eq!(press(&mut next, KeyCode::Char(' ')), KeyAction::None);
+        }
+        assert!(next.computers.held);
+        press(&mut next, KeyCode::Char('j'));
+        assert!(!next.computers.held);
+        // Picking the computer already on show switches nothing.
+        let mut here = m8_state();
+        press(&mut here, KeyCode::Char('C'));
+        assert_eq!(press(&mut here, KeyCode::Enter), KeyAction::None);
+    }
+
+    #[test]
+    fn a_computer_with_a_problem_has_no_screens_and_offers_the_way_back() {
+        let mut app = m8_state();
+        let id = zerohead_core::RemoteId::from("rem1");
+        let mut shown = crate::computers::problem_state(
+            &app,
+            Some(id.clone()),
+            "Home".into(),
+            crate::problems::classify_close(Some(4002), ""),
+            None,
+        );
+        shown.computers.held = false;
+        // A screen key does nothing; the way back and Try again are offered.
+        assert_eq!(press(&mut shown, KeyCode::Char('2')), KeyAction::None);
+        assert_eq!(shown.screen, Screen::Home);
+        assert_eq!(
+            press(&mut shown, KeyCode::Char('r')),
+            KeyAction::SwitchComputer(Some(id.clone()))
+        );
+        assert_eq!(
+            press(&mut shown, KeyCode::Char('s')),
+            KeyAction::SwitchComputer(None)
+        );
+        // What the owner has to act on is never retried.
+        let mut refused = crate::computers::problem_state(
+            &app,
+            Some(id),
+            "Home".into(),
+            crate::problems::classify_close(Some(4401), "device_refused"),
+            Some("d1".into()),
+        );
+        refused.computers.held = false;
+        assert_eq!(press(&mut refused, KeyCode::Char('r')), KeyAction::None);
+        assert_eq!(
+            press(&mut refused, KeyCode::Esc),
+            KeyAction::SwitchComputer(None)
+        );
+        assert_eq!(press(&mut refused, KeyCode::Char('q')), KeyAction::Quit);
+        app.computers.phase = crate::computers::Phase::Ready;
+    }
+
+    #[test]
+    fn a_remembered_computer_that_goes_away_brings_the_owner_back_to_this_one() {
+        use zerohead_core::connect::{InstallEvent, InstallEventFrame};
+        let mut app = m8_state();
+        app.computers.active = Some(zerohead_core::RemoteId::from("rem1"));
+        let other = InstallEventFrame {
+            seq: 1,
+            event: InstallEvent::RemotesChanged { remotes: vec![] },
+        };
+        assert!(app.apply_control_event(&other));
+        // A list that still has it changes nothing for the owner.
+        let mut still = m8_state();
+        still.computers.active = Some(zerohead_core::RemoteId::from("rem1"));
+        let same = InstallEventFrame {
+            seq: 2,
+            event: InstallEvent::RemotesChanged {
+                remotes: still.computers.remotes.clone(),
+            },
+        };
+        assert!(!still.apply_control_event(&same));
+    }
+
+    /// Nothing that writes. Showing another computer opens a socket and changes nothing, and the
+    /// state that replaces the shown one starts with the key held (`Computers::held`), so a held
+    /// Enter cannot switch twice; here the app is not replaced, so it counts as quiet.
+    fn is_quiet(action: &KeyAction) -> bool {
+        match action {
+            KeyAction::None | KeyAction::SwitchComputer(_) => true,
+            KeyAction::Calls(calls) | KeyAction::ReloadWith(calls) => {
+                calls.iter().all(is_read_only)
+            }
+            _ => false,
+        }
+    }
+
+    /// Every writing action of Settings, Agent tools and Other computers sits two keys deep and
+    /// needs data, so the sweep above (one opener per screen) cannot reach it: open a section,
+    /// choose a row, press the action, then hold Enter and Space.
+    #[test]
+    fn a_held_key_sends_nothing_after_any_settings_action() {
+        let mut base = memory_app();
+        crate::settings::sample::load_into(&mut base, zerohead_core::now_ms());
+        let sections: [(char, &[char]); 5] = [
+            ('t', &['c', 'o', 'i', 'd', 'p']),
+            ('d', &['x']),
+            ('a', &['f', 'x']),
+            ('p', &['g', 'x', 'l']),
+            ('o', &['n', 'e', 'x', 'r']),
+        ];
+        let mut sent = 0;
+        for (section, actions) in sections {
+            for action in actions {
+                for rows in 0..3 {
+                    for enter_as_action in [false, true] {
+                        let mut app = base.clone();
+                        press(&mut app, KeyCode::Char(','));
+                        press(&mut app, KeyCode::Char(section));
+                        for _ in 0..rows {
+                            press(&mut app, KeyCode::Char('j'));
+                        }
+                        let first = if enter_as_action {
+                            press(&mut app, KeyCode::Enter)
+                        } else {
+                            press(&mut app, KeyCode::Char(*action))
+                        };
+                        if !is_quiet(&first) {
+                            sent += 1;
+                        }
+                        // The press itself may have sent one call. Held, it sends nothing more.
+                        for repeat in 0..60 {
+                            for held in [KeyCode::Enter, KeyCode::Char(' ')] {
+                                let next = press(&mut app, held);
+                                assert!(
+                                    is_quiet(&next),
+                                    "repeat {repeat} of {held:?} after {section}{action} on row {rows} sent {next:?}"
+                                );
+                            }
+                        }
+                        // A confirmation or form reached with Tab and pressed once sends at most
+                        // that once; the held key after it sends nothing.
+                        let mut app = base.clone();
+                        press(&mut app, KeyCode::Char(','));
+                        press(&mut app, KeyCode::Char(section));
+                        for _ in 0..rows {
+                            press(&mut app, KeyCode::Char('j'));
+                        }
+                        press(&mut app, KeyCode::Char(*action));
+                        for ch in "ab".chars() {
+                            press(&mut app, KeyCode::Char(ch));
+                        }
+                        for _ in 0..8 {
+                            press(&mut app, KeyCode::Tab);
+                            let at_button = press(&mut app, KeyCode::Enter);
+                            if !is_quiet(&at_button) {
+                                sent += 1;
+                                break;
+                            }
+                        }
+                        for repeat in 0..60 {
+                            for held in [KeyCode::Enter, KeyCode::Char(' ')] {
+                                let next = press(&mut app, held);
+                                assert!(
+                                    is_quiet(&next),
+                                    "repeat {repeat} of {held:?} after Tab and Enter on {section}{action} row {rows} sent {next:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // The sweep did reach writing actions (a sweep that never sends proves nothing).
+        assert!(sent > 20, "only {sent} presses sent anything");
+    }
+
+    #[test]
+    fn home_card_for_a_tool_that_is_not_connected_opens_agent_tools_on_enter() {
+        let mut app = memory_app();
+        crate::settings::sample::load_into(&mut app, zerohead_core::now_ms());
+        // An active agent that uses Cursor, which is not connected.
+        app.company_data.agents[0].adapter = AdapterKind::Cursor;
+        app.company_data.agents[0].status = AgentStatus::Active;
+        app.harnesses = app.settings.tools.data.clone();
+        app.company_data.approvals.clear();
+        app.company_data.unseen_failed.clear();
+        app.company_data.runs.clear();
+        app.settings.tools.data = None;
+        app.settings.tools.asked = false;
+        app.screen = Screen::Home;
+        let need = app.agents_state().unwrap().needs.first().cloned();
+        assert!(
+            matches!(need, Some(NeedItem::ToolNotConnected { .. })),
+            "{need:?}"
+        );
+        let action = press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Settings);
+        assert_eq!(app.settings.section, crate::settings::Section::Tools);
+        assert!(matches!(
+            &action,
+            KeyAction::Calls(calls)
+                if calls.iter().any(|c| matches!(c, Call::Settings(crate::settings::SettingsCall::LoadTools)))
+        ));
     }
 
     #[test]
@@ -4750,7 +5247,7 @@ mod tests {
         });
 
         // Every screen (the number keys), then a key that opens something on it, then the held key.
-        let screens = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'];
+        let screens = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0', ','];
         let openers = [
             None,
             Some('n'),

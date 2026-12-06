@@ -38,8 +38,8 @@ use zerohead_core::rpc::{
 };
 use zerohead_core::{
     Agent, Company, CompanyId, ErrorCode, EventFrame, InstallEventFrame, MemoryChange, MemoryPage,
-    MemorySearchHit, Project, Request, Response, Run, RunId, RunLogEntry, RunStatus, Task,
-    TaskComment,
+    MemorySearchHit, Project, RemoteId, Request, Response, Run, RunId, RunLogEntry, RunStatus,
+    Task, TaskComment,
 };
 
 use crate::TuiError;
@@ -68,6 +68,15 @@ type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, TuiErr
 pub struct SocketFlags {
     pub overflow: AtomicBool,
     pub closed: AtomicBool,
+    /// The code and reason of the close frame the other side sent, when it sent one.
+    pub close: std::sync::Mutex<Option<(u16, String)>>,
+}
+
+impl SocketFlags {
+    /// What the socket was closed with, once it has been. Taken, so it is read once.
+    pub fn take_close(&self) -> Option<(u16, String)> {
+        self.close.lock().ok().and_then(|mut close| close.take())
+    }
 }
 
 fn deliver(event_tx: &mpsc::Sender<ServerMessage>, flags: &SocketFlags, message: ServerMessage) {
@@ -78,11 +87,32 @@ fn deliver(event_tx: &mpsc::Sender<ServerMessage>, flags: &SocketFlags, message:
     }
 }
 
+/// The reader and writer tasks of one socket. The last clone of a client to be dropped ends
+/// them, so a socket nobody can use any more (a result sent to a channel that was replaced)
+/// does not stay open.
+struct TaskGuard([tokio::task::AbortHandle; 2]);
+
+impl TaskGuard {
+    fn abort(&self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for TaskGuard {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 #[derive(Clone)]
 pub struct RpcClient {
     outbound: mpsc::UnboundedSender<String>,
     pending: PendingMap,
     next_id: Arc<AtomicU64>,
+    /// The reader and writer tasks, so `close` can end the socket.
+    tasks: Arc<TaskGuard>,
 }
 
 impl RpcClient {
@@ -90,6 +120,25 @@ impl RpcClient {
     pub async fn connect_with_token(
         addr: SocketAddr,
         token: &str,
+    ) -> Result<
+        (
+            Self,
+            AuthLoginResult,
+            mpsc::Receiver<ServerMessage>,
+            Arc<SocketFlags>,
+        ),
+        TuiError,
+    > {
+        Self::connect_bound(addr, token, None).await
+    }
+
+    /// Connects and signs in, bound to a remembered computer when `remote_id` is given
+    /// (`plan/08` §4.1). The local server dials that computer before it answers, so the answer
+    /// can be slow, and a failed dial is a close frame whose code says why (`TuiError::Closed`).
+    pub async fn connect_bound(
+        addr: SocketAddr,
+        token: &str,
+        remote_id: Option<RemoteId>,
     ) -> Result<
         (
             Self,
@@ -117,17 +166,26 @@ impl RpcClient {
                 }
             }
         });
+        let write_abort = write_task.abort_handle();
 
         let pending_reader = Arc::clone(&pending);
         let flags_reader = Arc::clone(&flags);
-        tokio::spawn(async move {
+        let read_task = tokio::spawn(async move {
             while let Some(item) = reader.next().await {
                 match item {
                     Ok(Message::Text(text)) => {
                         dispatch_frame(text.as_str(), &pending_reader, &event_tx, &flags_reader)
                             .await;
                     }
-                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(Message::Close(frame)) => {
+                        if let Some(frame) = frame
+                            && let Ok(mut close) = flags_reader.close.lock()
+                        {
+                            *close = Some((u16::from(frame.code), frame.reason.to_string()));
+                        }
+                        break;
+                    }
+                    Err(_) => break,
                     Ok(_) => {}
                 }
             }
@@ -144,17 +202,33 @@ impl RpcClient {
             outbound: outbound_tx,
             pending,
             next_id: Arc::new(AtomicU64::new(0)),
+            tasks: Arc::new(TaskGuard([read_task.abort_handle(), write_abort])),
         };
 
-        let login: AuthLoginResult = client
-            .call(
-                "auth.login",
-                &AuthLoginParams {
-                    token: token.to_owned(),
-                    remote_id: None,
-                },
-            )
-            .await?;
+        let bound = remote_id.is_some();
+        let params = AuthLoginParams {
+            token: token.to_owned(),
+            remote_id,
+        };
+        let limit = if bound {
+            SLOW_CALL_TIMEOUT
+        } else {
+            CALL_TIMEOUT
+        };
+        let login: AuthLoginResult = match client.call_within("auth.login", &params, limit).await {
+            Ok(login) => login,
+            // The dial failed: the server closed the socket with the reason as the code.
+            Err(TuiError::ConnectionClosed) if bound => {
+                // The reader records a close frame before it fails the waiting calls.
+                let (code, reason) = flags.take_close().unwrap_or((1006, String::new()));
+                client.close();
+                return Err(TuiError::Closed { code, reason });
+            }
+            Err(error) => {
+                client.close();
+                return Err(error);
+            }
+        };
 
         Ok((client, login, event_rx, flags))
     }
@@ -192,6 +266,12 @@ impl RpcClient {
                 .await
                 .map_err(|error| TuiError::Protocol(format!("pairing task failed: {error}")))??;
         Self::connect_with_token(addr, &paired.token).await
+    }
+
+    /// Ends the socket: both of its tasks stop and the connection is dropped. Every clone of
+    /// this client is closed with it, and any request still waiting fails.
+    pub fn close(&self) {
+        self.tasks.abort();
     }
 
     pub async fn call<P: Serialize, R: DeserializeOwned>(

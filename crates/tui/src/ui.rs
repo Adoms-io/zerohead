@@ -60,6 +60,7 @@ pub fn render(frame: &mut Frame, app: &AppState, now_ms: i64, mode: ColorMode) {
     if app.is_first_company() {
         render_first_company(frame, body_area, app, &palette);
         render_first_company_keybar(frame, keybar_area, &palette);
+        crate::computers::render_picker(frame, area, &app.computers, &palette);
         return;
     }
 
@@ -97,6 +98,8 @@ pub fn render(frame: &mut Frame, app: &AppState, now_ms: i64, mode: ColorMode) {
         render_dialog(frame, area, dialog, now_ms, &palette);
     } else if app.more_open {
         render_more_overlay(frame, area, app, &palette);
+    } else if app.computers.picker.is_some() {
+        crate::computers::render_picker(frame, area, &app.computers, &palette);
     } else if app.company_picker_open {
         render_company_picker(frame, area, app, &palette);
     } else if app.help_open {
@@ -144,6 +147,12 @@ fn render_narrow(
             },
         ),
     ];
+    if app.computers.is_remote() {
+        spans.push(Span::styled(
+            format!("@{} ", truncate(&app.computers.active_name(), 14)),
+            Style::default().fg(palette.text_secondary),
+        ));
+    }
     for screen in [Screen::Home, Screen::Tasks, Screen::Team, Screen::Memory] {
         let active = app.screen == screen;
         let style = nav_style(palette, active);
@@ -179,6 +188,16 @@ fn render_narrow(
     frame.render_widget(Paragraph::new(line_str).style(line_style), rows[1]);
 
     render_main(frame, rows[2], app, result, now_ms, palette);
+}
+
+/// The computer's line in the sidebar: its name, and the key that switches once there is
+/// something to switch to.
+fn computer_line(app: &AppState) -> String {
+    if app.computers.switcher_visible() {
+        format!("{} [C]", app.computers.active_name())
+    } else {
+        app.computer_label.clone()
+    }
 }
 
 fn render_sidebar(
@@ -252,7 +271,7 @@ fn render_sidebar(
             ),
         ]),
         Line::from(Span::styled(
-            truncate(&app.computer_label, inner.width as usize),
+            truncate(&computer_line(app), inner.width as usize),
             Style::default().fg(palette.text_muted),
         )),
         Line::from(Span::styled(
@@ -494,6 +513,15 @@ fn render_main(
         return;
     }
 
+    // A computer that is connecting, or has a problem, has no screens (`plan/08` §6.3).
+    if app.computers.blocked() {
+        crate::computers::render_blocked(frame, inner, app, palette);
+        return;
+    }
+    if app.screen == Screen::Settings {
+        crate::settings_ui::render(frame, inner, app, now_ms, palette);
+        return;
+    }
     if app.screen == Screen::Tasks {
         crate::screens::render_tasks(frame, inner, app, now_ms, palette);
         return;
@@ -522,32 +550,8 @@ fn render_main(
         crate::activity::render(frame, inner, app, now_ms, palette);
         return;
     }
-    if app.screen != Screen::Home {
-        render_placeholder_screen(frame, inner, app.screen, palette);
-        return;
-    }
 
     render_home(frame, inner, app, result, now_ms, palette);
-}
-
-fn render_placeholder_screen(frame: &mut Frame, area: Rect, screen: Screen, palette: &Palette) {
-    let lines = vec![
-        Line::from(Span::styled(
-            screen.label(),
-            Style::default()
-                .fg(palette.text)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::raw(""),
-        Line::from(Span::styled(
-            "Not built yet.",
-            Style::default().fg(palette.text_secondary),
-        )),
-    ];
-    let p = Paragraph::new(lines)
-        .style(Style::default().bg(palette.page_bg))
-        .wrap(Wrap { trim: false });
-    frame.render_widget(p, area);
 }
 
 fn render_home(
@@ -870,7 +874,7 @@ fn push_need_card(
             ]));
         }
         NeedItem::ToolNotConnected { tool, agents, runs } => {
-            action_hint = "[Enter] Open Settings";
+            action_hint = "[Enter] Open Agent tools";
             let extra = if tool.state == HarnessState::NotInstalled {
                 " Install it first, then connect it."
             } else {
@@ -1191,7 +1195,20 @@ fn render_keybar(
     result: Option<&AgentsStateResult>,
     palette: &Palette,
 ) {
-    let text = if app.dialog.is_some() {
+    let text = if app.computers.picker.is_some() {
+        "j/k Move  Enter Open  Esc Close".to_owned()
+    } else if app.computers.blocked() {
+        let mut parts = vec![];
+        if matches!(&app.computers.phase, crate::computers::Phase::Problem(view) if view.problem.retry == crate::problems::Retry::Later)
+        {
+            parts.push("r Try again");
+        }
+        if app.computers.is_remote() {
+            parts.push("s Back to This computer");
+        }
+        parts.extend(["C Computers", "q Quit"]);
+        parts.join("  ")
+    } else if app.dialog.is_some() {
         "Tab/↑↓ Move  ←→/Space Toggle  Enter Confirm/Next  Esc Cancel  Ctrl-C Quit".to_owned()
     } else if app.screen == Screen::Home {
         let mut parts = vec!["1-4 Nav"];
@@ -1223,6 +1240,9 @@ fn render_keybar(
         parts.push("m More");
         if app.companies.len() > 1 {
             parts.push("c Company");
+        }
+        if app.computers.switcher_visible() {
+            parts.push("C Computers");
         }
         parts.push("? Help");
         parts.push("q Quit");
@@ -1271,6 +1291,15 @@ fn render_keybar(
         }
     } else if app.screen == Screen::Activity {
         format!("{}  q Quit", crate::activity::keybar(app))
+    } else if app.screen == Screen::Settings {
+        let bar = crate::settings_ui::keybar(app);
+        if app.settings.is_capturing() {
+            bar
+        } else if app.computers.switcher_visible() {
+            format!("{bar}  C Computers  q Quit")
+        } else {
+            format!("{bar}  q Quit")
+        }
     } else {
         let mut parts = vec!["1-4 Nav", "m More"];
         if app.companies.len() > 1 {
@@ -2156,7 +2185,7 @@ fn render_company_picker(frame: &mut Frame, area: Rect, app: &AppState, palette:
 }
 
 fn render_help_overlay(frame: &mut Frame, area: Rect, palette: &Palette) {
-    let popup = centered_rect(58, 17, area);
+    let popup = centered_rect(58, 18, area);
     frame.render_widget(Clear, popup);
     let block = Block::default()
         .title(" Keys ")
@@ -2174,6 +2203,7 @@ fn render_help_overlay(frame: &mut Frame, area: Rect, palette: &Palette) {
         Line::from("Enter           Home: open or act on selected card"),
         Line::from("e               Expand / collapse Home needs"),
         Line::from("c               Switch company"),
+        Line::from("C               Switch computer (when others are added)"),
         Line::from("j / k  ↑ / ↓    Select Home card or scroll"),
         Line::from("r               Refresh from server"),
         Line::from("? / Esc         Toggle or close help"),
@@ -2380,7 +2410,7 @@ mod tests {
         let text = buffer_text(&narrow);
         assert!(text.contains("One thing needs you."), "60x20:\n{text}");
 
-        // Settings still shows a one-line "Not built yet" placeholder.
+        // Settings is a real screen now (Milestone 8).
         app.screen = Screen::Settings;
         let mut tasks_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         tasks_term
@@ -2388,7 +2418,8 @@ mod tests {
             .unwrap();
         let text = buffer_text(&tasks_term);
         assert!(text.contains("Settings"), "{text}");
-        assert!(text.contains("Not built yet"), "{text}");
+        assert!(!text.contains("Not built yet"), "{text}");
+        assert!(text.contains("Paired devices"), "{text}");
     }
 
     #[test]
@@ -4811,5 +4842,217 @@ mod tests {
         m7_shot(&app, "activity-more", &["L Load more"], &[]);
         app.activity.index = 49;
         m7_shot(&app, "activity-more-bottom", &["Showing 50"], &[]);
+    }
+
+    // ---- Milestone 8: Settings, Agent tools, computers ---------------------------------
+
+    fn m8_app() -> AppState {
+        let mut app = sample_app();
+        crate::settings::sample::load_into(&mut app, NOW_2026);
+        app.screen = Screen::Settings;
+        app
+    }
+
+    #[test]
+    fn renders_settings_screens_at_80x24_and_120x40() {
+        use crate::settings::{Overlay, Section};
+        let mut app = m8_app();
+        m7_shot(
+            &app,
+            "settings-overview",
+            &[
+                "Settings",
+                "Paired devices",
+                "Remote access",
+                "Agent tools",
+                "Other computers",
+                "1 of 3 connected",
+            ],
+            &["Not built yet"],
+        );
+        app.settings.section = Section::Device;
+        m7_shot(
+            &app,
+            "settings-devices",
+            &["Phone", "(this terminal)", "via Connect"],
+            &[],
+        );
+        app.settings.section = Section::Access;
+        m7_shot(
+            &app,
+            "settings-access",
+            &["owner@example.com", "online", "Old laptop", "refused"],
+            &[],
+        );
+        app.settings.section = Section::Pair;
+        m7_shot(
+            &app,
+            "settings-pair-waiting",
+            &["not shown again", "Take it back"],
+            &[],
+        );
+        app.settings.shown = Some(crate::settings::Shown {
+            code: zerohead_core::connectors::Credential::new("ABCDE-FGHJK"),
+            expires_at: NOW_2026 + 540_000,
+            service_url: "https://connect.example".into(),
+        });
+        m7_shot(
+            &app,
+            "settings-pair-code",
+            &[
+                "ABCDE-FGHJK",
+                "Type it at https://connect.example",
+                "9 more minutes",
+            ],
+            &[],
+        );
+        // The code is gone from the screen as soon as the owner leaves it.
+        app.settings.forget_secrets();
+        m7_shot(&app, "settings-pair-after", &[], &["ABCDE-FGHJK"]);
+        app.settings.section = Section::Computers;
+        m7_shot(
+            &app,
+            "settings-computers",
+            &["This computer", "Home", "last opened"],
+            &[],
+        );
+        app.settings.section = Section::Tools;
+        app.settings.index = 1;
+        m7_shot(
+            &app,
+            "settings-tools",
+            &[
+                "Claude Code",
+                "Cursor",
+                "not connected",
+                "No agent runs through it",
+                "Codex",
+                "not installed",
+            ],
+            &[],
+        );
+        app.settings.index = 2;
+        m7_shot(
+            &app,
+            "settings-tools-installing",
+            &["Installing…", "downloading"],
+            &[],
+        );
+
+        // Confirmations and forms.
+        app.settings.section = Section::Device;
+        app.settings.index = 1;
+        app.settings.overlay = Some(Overlay::Confirm(crate::confirm::Confirm::new(
+            crate::settings::ConfirmKind::Revoke {
+                device_id: zerohead_core::DeviceId::from("dev2"),
+                own: false,
+            },
+            "Revoke device?",
+            "This removes Phone from this computer's paired devices.",
+            "Confirm revoke",
+            "Revoking…",
+        )));
+        m7_shot(
+            &app,
+            "settings-revoke-confirm",
+            &["Revoke device?", "Go back", "Confirm revoke"],
+            &[],
+        );
+        app.settings.section = Section::Computers;
+        app.settings.overlay = Some(Overlay::Form(Box::new(crate::settings::add_form())));
+        if let Some(Overlay::Form(form)) = app.settings.overlay.as_mut()
+            && let Some(secret) = form.secret_mut(0)
+        {
+            for ch in "XYZAB-12345".chars() {
+                let _ = secret.push_for_test(ch);
+            }
+        }
+        m7_shot(
+            &app,
+            "settings-add-computer",
+            &["Add a computer", "Pairing code", "Add computer"],
+            &[],
+        );
+        app.settings.overlay = Some(Overlay::Form(Box::new(crate::settings::account_form())));
+        if let Some(Overlay::Form(form)) = app.settings.overlay.as_mut()
+            && let Some(secret) = form.secret_mut(3)
+        {
+            for ch in "hunter2-secret".chars() {
+                let _ = secret.push_for_test(ch);
+            }
+        }
+        m7_shot(
+            &app,
+            "settings-account",
+            &["Sign in to Connect", "Password", "••••"],
+            &["hunter2"],
+        );
+    }
+
+    #[test]
+    fn renders_the_switcher_and_the_computer_that_is_not_ready_at_80x24_and_120x40() {
+        use crate::computers::{Phase, ProblemView};
+        use crate::problems::{ProblemKind, problem_of};
+        let mut app = m8_app();
+        app.screen = Screen::Home;
+        m7_shot(&app, "computers-sidebar", &["[C]"], &[]);
+        app.computers.open_picker();
+        m7_shot(
+            &app,
+            "computers-picker",
+            &[
+                "Switch computer",
+                "This computer",
+                "Home",
+                "Add a computer",
+                "Manage computers",
+            ],
+            &[],
+        );
+        app.computers.picker = None;
+        app.computers.active = Some(zerohead_core::RemoteId::from("rem1"));
+        app.computers.phase = Phase::Connecting("Home".into());
+        m7_shot(
+            &app,
+            "computers-connecting",
+            &["Connecting to Home", "Switch back"],
+            &[],
+        );
+        app.computers.phase = Phase::Problem(Box::new(ProblemView {
+            problem: problem_of(ProblemKind::Refused),
+            name: "Home".into(),
+            connect_device_id: Some("cdev1".into()),
+        }));
+        m7_shot(
+            &app,
+            "computers-refused",
+            &[
+                "Home",
+                "refused",
+                "zerohead connect allow cdev1",
+                "Switch back",
+            ],
+            &["Try again"],
+        );
+        app.computers.phase = Phase::Problem(Box::new(ProblemView {
+            problem: problem_of(ProblemKind::ComputerOffline),
+            name: "Home".into(),
+            connect_device_id: None,
+        }));
+        m7_shot(
+            &app,
+            "computers-offline",
+            &["Your computer is offline", "r Try again"],
+            &[],
+        );
+        // Nothing is shown while the switcher is hidden: no remembered computers, or level below 7.
+        let mut quiet = m8_app();
+        quiet.screen = Screen::Home;
+        quiet.computers.remotes.clear();
+        m7_shot(&quiet, "computers-hidden-no-remotes", &[], &["[C]"]);
+        let mut old = m8_app();
+        old.screen = Screen::Home;
+        old.computers.local_api_level = 6;
+        m7_shot(&old, "computers-hidden-below-7", &[], &["[C]"]);
     }
 }

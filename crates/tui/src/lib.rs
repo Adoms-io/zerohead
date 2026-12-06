@@ -5,6 +5,7 @@ pub mod activity;
 pub mod auth;
 pub mod browse;
 pub mod client;
+pub mod computers;
 pub mod confirm;
 pub mod connectors;
 pub mod connectors_ui;
@@ -13,7 +14,10 @@ pub mod follow_ui;
 pub mod keys;
 pub mod memory;
 pub mod memory_ui;
+pub mod problems;
 pub mod screens;
+pub mod settings;
+pub mod settings_ui;
 pub mod spending;
 pub mod spending_ui;
 pub mod state;
@@ -35,7 +39,7 @@ use futures_util::StreamExt;
 use thiserror::Error;
 use tokio::sync::mpsc;
 use zerohead_core::harness::HarnessInfo;
-use zerohead_core::{Event, RpcError, RunId, RunLogEntry, now_ms};
+use zerohead_core::{Event, RemoteId, RpcError, RunId, RunLogEntry, now_ms};
 
 use crate::client::{RpcClient, ServerMessage, SocketFlags};
 use crate::state::{
@@ -60,6 +64,10 @@ pub enum TuiError {
     Rpc { method: String, error: RpcError },
     #[error("connection closed")]
     ConnectionClosed,
+    /// The server closed the socket with this code and reason (a remembered computer that could
+    /// not be reached, `plan/08` §4.3).
+    #[error("connection closed ({code} {reason})")]
+    Closed { code: u16, reason: String },
     #[error("protocol error: {0}")]
     Protocol(String),
     #[error("store error: {0}")]
@@ -85,44 +93,46 @@ pub async fn run(options: TuiOptions) -> Result<(), TuiError> {
     let Target::Local { home, addr } = options.target;
 
     // Sign in before taking over the terminal so connection/pairing errors print cleanly.
-    let (client, login, server_rx, flags) = RpcClient::connect_local(&home, addr).await?;
-    let api_level = login.server.as_ref().map(|s| s.api_level).unwrap_or(0);
+    let opened = match computers::open_computer(&home, addr, None).await {
+        Ok(opened) => opened,
+        Err(computers::OpenError::Tui(error)) => return Err(error),
+        Err(computers::OpenError::Problem(problem)) => {
+            return Err(TuiError::Protocol(format!(
+                "{}. {}",
+                problem.title, problem.message
+            )));
+        }
+    };
+    // This computer's own socket, kept for `remotes.*` and `remotes.changed` while another
+    // computer is on show (`plan/08` §6.3).
+    let (control, _login, control_rx, _control_flags) =
+        RpcClient::connect_local(&home, addr).await?;
 
-    let companies = client.load_companies().await?;
-    let harnesses = client.load_harnesses(api_level).await?;
-
-    let mut app = AppState {
-        device_name: Some(login.device.name),
-        server_info: login.server,
-        connection: ConnectionStatus::Connected,
-        companies,
-        harnesses,
+    let base = AppState {
         reduce_motion: options.reduce_motion
             || std::env::var("ZEROHEAD_NO_MOTION")
                 .ok()
                 .is_some_and(|v| !v.is_empty() && v != "0"),
         local_zone: jiff::tz::TimeZone::system(),
-        api_level,
         ..AppState::default()
     };
-
-    if let Some(first) = app.companies.first().cloned() {
-        app.active_company_id = Some(first.id.clone());
-        client.subscribe_company(&first.id).await?;
-        app.company_data = client
-            .load_company_snapshot(&first.id, api_level, app.harnesses.as_deref())
-            .await?;
+    let mut app = computers::state_for(&base, &opened, None);
+    app.computers.local_api_level = opened.api_level;
+    app.computers.held = false;
+    if opened.api_level >= computers::REMOTES_API_LEVEL
+        && let Ok(list) = computers::load_remotes(&control).await
+    {
+        app.computers.set_list(list.remotes, Some(list.local_name));
     }
 
     let mode = ColorMode::detect();
     let mut terminal = ratatui::init();
     let result = event_loop(
         &mut terminal,
-        client,
-        server_rx,
-        flags,
+        opened,
+        control,
+        control_rx,
         &mut app,
-        api_level,
         mode,
         home,
         addr,
@@ -144,8 +154,25 @@ enum LoopNote {
         entries: Option<Vec<RunLogEntry>>,
     },
     Reconnect {
-        result: Result<(RpcClient, mpsc::Receiver<ServerMessage>, Arc<SocketFlags>), String>,
+        epoch: u64,
+        result: Result<(RpcClient, mpsc::Receiver<ServerMessage>, Arc<SocketFlags>), Reconnect>,
     },
+    /// A computer opened for a switch (or a retry), read as far as its first screen.
+    Opened {
+        epoch: u64,
+        target: Option<RemoteId>,
+        result: Box<Result<computers::Opened, computers::OpenError>>,
+    },
+    /// This computer's control socket opened again.
+    Control {
+        result: Result<(RpcClient, mpsc::Receiver<ServerMessage>), String>,
+    },
+}
+
+/// Why a reconnect failed: in words, or as a problem a remembered computer's close code names.
+enum Reconnect {
+    Words(String),
+    Problem(Box<problems::Problem>),
 }
 
 struct RefreshGate {
@@ -157,11 +184,10 @@ struct RefreshGate {
 #[allow(clippy::too_many_arguments)]
 async fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
-    mut client: RpcClient,
-    server_rx: mpsc::Receiver<ServerMessage>,
-    mut flags: Arc<SocketFlags>,
+    opened: computers::Opened,
+    mut control: RpcClient,
+    control_rx: mpsc::Receiver<ServerMessage>,
     app: &mut AppState,
-    api_level: u32,
     mode: ColorMode,
     home: PathBuf,
     addr: SocketAddr,
@@ -169,10 +195,18 @@ async fn event_loop(
     let mut input = EventStream::new();
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let (action_tx, mut action_rx) = mpsc::unbounded_channel::<ActionResult>();
-    let (note_tx, mut note_rx) = mpsc::unbounded_channel::<LoopNote>();
-    let mut events = Some(server_rx);
+    let (mut action_tx, mut action_rx) = mpsc::unbounded_channel::<ActionResult>();
+    let (mut note_tx, mut note_rx) = mpsc::unbounded_channel::<LoopNote>();
+    let api_level_start = opened.api_level;
+    let mut client = opened.client;
+    let mut events = Some(opened.events);
+    let mut flags = opened.flags;
+    let mut api_level = api_level_start;
+    let mut control_events = Some(control_rx);
+    let mut control_retry: u32 = 0;
     let mut generation: u64 = 0;
+    // Counts switches of computer. A note that carries an older one is dropped.
+    let mut epoch: u64 = 0;
     let mut gate = RefreshGate {
         inflight: false,
         pending: false,
@@ -181,6 +215,54 @@ async fn event_loop(
     let mut reconnecting = false;
     // One automatic reconnect per drop. A failed attempt leaves Disconnected until `r`.
     let mut auto_used = false;
+
+    // Shows another computer. Everything of the old one is closed and its channels are replaced
+    // before anything of the new one can be shown: a late answer finds no receiver.
+    macro_rules! switch_to {
+        ($target:expr) => {{
+            let target: Option<RemoteId> = $target;
+            client.close();
+            events = None;
+            let (atx, arx) = mpsc::unbounded_channel::<ActionResult>();
+            action_tx = atx;
+            action_rx = arx;
+            let (ntx, nrx) = mpsc::unbounded_channel::<LoopNote>();
+            note_tx = ntx;
+            note_rx = nrx;
+            gate = RefreshGate {
+                inflight: false,
+                pending: false,
+                subscribe: false,
+            };
+            reconnecting = false;
+            auto_used = false;
+            generation = generation.wrapping_add(1);
+            epoch = epoch.wrapping_add(1);
+            let name = computer_name(app, target.as_ref());
+            let next = computers::connecting_state(app, target.clone(), name);
+            *app = next;
+            let tx = note_tx.clone();
+            let open_home = home.clone();
+            let open_epoch = epoch;
+            tokio::spawn(async move {
+                let result =
+                    Box::new(computers::open_computer(&open_home, addr, target.clone()).await);
+                let note = LoopNote::Opened {
+                    epoch: open_epoch,
+                    target,
+                    result,
+                };
+                // Nobody is listening any more (another switch came first): do not leave the
+                // socket of a computer nobody shows open.
+                if let Err(rejected) = tx.send(note)
+                    && let LoopNote::Opened { result, .. } = rejected.0
+                    && let Ok(opened) = *result
+                {
+                    opened.client.close();
+                }
+            });
+        }};
+    }
 
     loop {
         terminal.draw(|frame| ui::render(frame, app, now_ms(), mode))?;
@@ -197,8 +279,30 @@ async fn event_loop(
                 }
                 if flags.closed.swap(false, Ordering::Relaxed) {
                     on_socket_closed(
-                        app, &mut reconnecting, &mut auto_used, &home, addr, &note_tx,
+                        app, &flags, &mut reconnecting, &mut auto_used, &home, addr, &note_tx,
+                        epoch,
                     );
+                }
+                if let Some(call) = app.poll_settings(now_ms()) {
+                    spawn_browse_call(
+                        &client, &control, call, &action_tx, &note_tx, generation,
+                    );
+                }
+                // This computer's own socket dropped: try again every few seconds.
+                if control_events.is_none() {
+                    control_retry = control_retry.saturating_sub(1);
+                    if control_retry == 0 {
+                        control_retry = 20;
+                        let tx = note_tx.clone();
+                        let retry_home = home.clone();
+                        tokio::spawn(async move {
+                            let result = match RpcClient::connect_local(&retry_home, addr).await {
+                                Ok((client, _login, events, _flags)) => Ok((client, events)),
+                                Err(error) => Err(format_tui_error(error)),
+                            };
+                            let _ = tx.send(LoopNote::Control { result });
+                        });
+                    }
                 }
             }
             maybe_note = note_rx.recv() => {
@@ -234,7 +338,7 @@ async fn event_loop(
                                 app.company_data = data;
                                 for call in app.after_snapshot() {
                                     spawn_browse_call(
-                                        &client, call, &action_tx, &note_tx, generation,
+                                        &client, &control, call, &action_tx, &note_tx, generation,
                                     );
                                 }
                             }
@@ -253,10 +357,17 @@ async fn event_loop(
                             crate::state::merge_run_log(log, entries);
                         }
                     }
-                    LoopNote::Reconnect { result } => {
+                    LoopNote::Reconnect { epoch: note_epoch, result } => {
+                        if note_epoch != epoch {
+                            if let Ok((stale, _, _)) = result {
+                                stale.close();
+                            }
+                            continue;
+                        }
                         reconnecting = false;
                         match result {
                             Ok((new_client, new_events, new_flags)) => {
+                                client.close();
                                 client = new_client;
                                 events = Some(new_events);
                                 flags = new_flags;
@@ -266,12 +377,68 @@ async fn event_loop(
                                     &client, app, api_level, generation, true, &note_tx, &mut gate,
                                 );
                             }
-                            Err(message) => {
+                            Err(Reconnect::Words(message)) => {
                                 events = None;
                                 app.connection = ConnectionStatus::Disconnected(message);
                             }
+                            Err(Reconnect::Problem(problem)) => {
+                                events = None;
+                                app.show_computer_problem(*problem);
+                            }
                         }
                     }
+                    LoopNote::Opened { epoch: note_epoch, target, result } => {
+                        if note_epoch != epoch {
+                            if let Ok(stale) = *result {
+                                stale.client.close();
+                            }
+                            continue;
+                        }
+                        match *result {
+                            Ok(opened) => {
+                                let next = computers::state_for(app, &opened, target);
+                                *app = next;
+                                client = opened.client;
+                                events = Some(opened.events);
+                                flags = opened.flags;
+                                api_level = opened.api_level;
+                            }
+                            Err(error) => {
+                                let (name, device) = remote_facts(app, target.as_ref());
+                                let problem = match error {
+                                    computers::OpenError::Problem(problem) => *problem,
+                                    computers::OpenError::Tui(error) => problems::Problem {
+                                        message: format_tui_error(error),
+                                        ..problems::problem_of(problems::ProblemKind::Protocol)
+                                    },
+                                };
+                                let next =
+                                    computers::problem_state(app, target, name, problem, device);
+                                *app = next;
+                            }
+                        }
+                    }
+                    LoopNote::Control { result } => match result {
+                        Ok((new_control, new_events)) => {
+                            control.close();
+                            control = new_control;
+                            control_events = Some(new_events);
+                            control_retry = 0;
+                            if app.computers.supported() {
+                                spawn_browse_call(
+                                    &client,
+                                    &control,
+                                    crate::browse::Call::Computers(
+                                        crate::settings::ComputersCall::List,
+                                    ),
+                                    &action_tx,
+                                    &note_tx,
+                                    generation,
+                                );
+                            }
+                        }
+                        Err(_) => control_retry = 20,
+                    },
                 }
             }
             maybe_action = action_rx.recv() => {
@@ -291,7 +458,9 @@ async fn event_loop(
                         }
                         ActionPostEffect::Calls(calls) => {
                             for call in calls {
-                                spawn_browse_call(&client, call, &action_tx, &note_tx, generation);
+                                spawn_browse_call(
+                                    &client, &control, call, &action_tx, &note_tx, generation,
+                                );
                             }
                         }
                         ActionPostEffect::RefreshAndCalls(calls) => {
@@ -299,9 +468,12 @@ async fn event_loop(
                                 &client, app, api_level, generation, false, &note_tx, &mut gate,
                             );
                             for call in calls {
-                                spawn_browse_call(&client, call, &action_tx, &note_tx, generation);
+                                spawn_browse_call(
+                                    &client, &control, call, &action_tx, &note_tx, generation,
+                                );
                             }
                         }
+                        ActionPostEffect::SwitchComputer(target) => switch_to!(target),
                     }
                 }
             }
@@ -315,12 +487,17 @@ async fn event_loop(
                     match app.handle_key(key) {
                         KeyAction::Quit => break,
                         KeyAction::None => {}
+                        KeyAction::SwitchComputer(target) => {
+                            if target != app.computers.active || app.computers.blocked() {
+                                switch_to!(target);
+                            }
+                        }
                         KeyAction::Refresh => match refresh_intent(&app.connection) {
                             RefreshIntent::Reload => request_refresh(
                                 &client, app, api_level, generation, false, &note_tx, &mut gate,
                             ),
                             RefreshIntent::Reconnect => begin_reconnect(
-                                app, &mut reconnecting, &home, addr, &note_tx,
+                                app, &mut reconnecting, &home, addr, &note_tx, epoch,
                             ),
                             RefreshIntent::Wait => {}
                         },
@@ -397,7 +574,9 @@ async fn event_loop(
                         }
                         KeyAction::Calls(calls) => {
                             for call in calls {
-                                spawn_browse_call(&client, call, &action_tx, &note_tx, generation);
+                                spawn_browse_call(
+                                    &client, &control, call, &action_tx, &note_tx, generation,
+                                );
                             }
                         }
                         KeyAction::ReloadWith(calls) => {
@@ -409,16 +588,36 @@ async fn event_loop(
                                     );
                                     for call in calls {
                                         spawn_browse_call(
-                                            &client, call, &action_tx, &note_tx, generation,
+                                            &client, &control, call, &action_tx, &note_tx,
+                                            generation,
                                         );
                                     }
                                 }
                                 RefreshIntent::Reconnect => begin_reconnect(
-                                    app, &mut reconnecting, &home, addr, &note_tx,
+                                    app, &mut reconnecting, &home, addr, &note_tx, epoch,
                                 ),
                                 RefreshIntent::Wait => {}
                             }
                         }
+                    }
+                }
+            }
+            maybe_control = async {
+                match control_events.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match maybe_control {
+                    Some(ServerMessage::InstallEvent(frame)) => {
+                        if app.apply_control_event(&frame) {
+                            switch_to!(None);
+                        }
+                    }
+                    Some(ServerMessage::Event(_)) => {}
+                    Some(ServerMessage::Closed) | None => {
+                        control_events = None;
+                        control_retry = 4;
                     }
                 }
             }
@@ -462,7 +661,8 @@ async fn event_loop(
                     Some(ServerMessage::Closed) | None => {
                         events = None;
                         on_socket_closed(
-                            app, &mut reconnecting, &mut auto_used, &home, addr, &note_tx,
+                            app, &flags, &mut reconnecting, &mut auto_used, &home, addr, &note_tx,
+                            epoch,
                         );
                     }
                 }
@@ -470,17 +670,60 @@ async fn event_loop(
         }
     }
 
+    client.close();
+    control.close();
     Ok(())
 }
 
+/// The name a computer is shown under while it opens.
+fn computer_name(app: &AppState, target: Option<&RemoteId>) -> String {
+    match target {
+        None => "This computer".into(),
+        Some(id) => app
+            .computers
+            .remotes
+            .iter()
+            .find(|remote| &remote.id == id)
+            .map_or_else(|| "that computer".into(), |remote| remote.name.clone()),
+    }
+}
+
+/// What a problem view names: the computer, and the device ID `zerohead connect allow` needs.
+fn remote_facts(app: &AppState, target: Option<&RemoteId>) -> (String, Option<String>) {
+    let name = computer_name(app, target);
+    let device = target.and_then(|id| {
+        app.computers
+            .remotes
+            .iter()
+            .find(|remote| &remote.id == id)
+            .map(|remote| remote.device_id.clone())
+    });
+    (name, device)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn on_socket_closed(
     app: &mut AppState,
+    flags: &SocketFlags,
     reconnecting: &mut bool,
     auto_used: &mut bool,
     home: &std::path::Path,
     addr: SocketAddr,
     note_tx: &mpsc::UnboundedSender<LoopNote>,
+    epoch: u64,
 ) {
+    if app.computers.blocked() {
+        return;
+    }
+    // A remembered computer says why in the close frame: show that, and let the owner choose.
+    if app.computers.is_remote() {
+        let problem = match flags.take_close() {
+            Some((code, reason)) => problems::classify_close(Some(code), &reason),
+            None => problems::classify_close(None, ""),
+        };
+        app.show_computer_problem(problem);
+        return;
+    }
     if *reconnecting || matches!(app.connection, ConnectionStatus::Disconnected(_)) {
         return;
     }
@@ -489,7 +732,7 @@ fn on_socket_closed(
         return;
     }
     *auto_used = true;
-    begin_reconnect(app, reconnecting, home, addr, note_tx);
+    begin_reconnect(app, reconnecting, home, addr, note_tx, epoch);
 }
 
 fn begin_reconnect(
@@ -498,6 +741,7 @@ fn begin_reconnect(
     home: &std::path::Path,
     addr: SocketAddr,
     note_tx: &mpsc::UnboundedSender<LoopNote>,
+    epoch: u64,
 ) {
     if *reconnecting {
         return;
@@ -505,14 +749,37 @@ fn begin_reconnect(
     *reconnecting = true;
     app.connection = ConnectionStatus::Reconnecting;
     let home = home.to_path_buf();
+    let target = app.computers.active.clone();
     let tx = note_tx.clone();
     tokio::spawn(async move {
-        let result = match RpcClient::connect_local(&home, addr).await {
-            Ok((client, _login, events, flags)) => Ok((client, events, flags)),
-            Err(error) => Err(format_tui_error(error)),
+        let result = match target {
+            None => RpcClient::connect_local(&home, addr)
+                .await
+                .map(|(client, _login, events, flags)| (client, events, flags))
+                .map_err(|error| Reconnect::Words(format_tui_error(error))),
+            Some(id) => reconnect_bound(&home, addr, id).await,
         };
-        let _ = tx.send(LoopNote::Reconnect { result });
+        let _ = tx.send(LoopNote::Reconnect { epoch, result });
     });
+}
+
+async fn reconnect_bound(
+    home: &std::path::Path,
+    addr: SocketAddr,
+    id: RemoteId,
+) -> Result<(RpcClient, mpsc::Receiver<ServerMessage>, Arc<SocketFlags>), Reconnect> {
+    let token = match auth::load_device(home) {
+        Ok(Some(device)) => device.token,
+        Ok(None) => return Err(Reconnect::Words("this terminal is not signed in".into())),
+        Err(error) => return Err(Reconnect::Words(format_tui_error(error))),
+    };
+    match RpcClient::connect_bound(addr, &token, Some(id)).await {
+        Ok((client, _login, events, flags)) => Ok((client, events, flags)),
+        Err(TuiError::Closed { code, reason }) => Err(Reconnect::Problem(Box::new(
+            problems::classify_close(Some(code), &reason),
+        ))),
+        Err(error) => Err(Reconnect::Words(format_tui_error(error))),
+    }
 }
 
 /// One company snapshot in flight. A newer request waits and runs when this one finishes,
@@ -568,6 +835,7 @@ fn request_refresh(
 
 fn spawn_browse_call(
     client: &crate::client::RpcClient,
+    control: &crate::client::RpcClient,
     call: crate::browse::Call,
     action_tx: &mpsc::UnboundedSender<ActionResult>,
     note_tx: &mpsc::UnboundedSender<LoopNote>,
@@ -575,6 +843,22 @@ fn spawn_browse_call(
 ) {
     use crate::browse::Call;
     match call {
+        Call::Settings(call) => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::settings::execute(&c, call).await;
+                let _ = tx.send(ActionResult::Settings(Box::new(result)));
+            });
+        }
+        Call::Computers(call) => {
+            let c = control.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::settings::execute_computers(&c, call).await;
+                let _ = tx.send(ActionResult::Computers(Box::new(result)));
+            });
+        }
         Call::Spending { company_id, call } => {
             let c = client.clone();
             let tx = action_tx.clone();
