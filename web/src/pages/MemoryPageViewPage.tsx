@@ -2,28 +2,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router";
-import {
-  AlertTriangle,
-  ArrowLeft,
-  Eye,
-  History,
-  Info,
-  Pencil,
-  RefreshCw,
-  Save,
-  Trash2,
-} from "lucide-react";
+import { AlertTriangle, Eye, Pencil, RefreshCw, Save } from "lucide-react";
 import { queryKeys } from "../api/events";
 import {
   useAgents,
   useDeleteMemoryPage,
+  useMemoryChanges,
   useMemoryPage,
+  useMemoryProposals,
   useWriteMemoryPage,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { isApiError, type MemoryChange, type MemoryPage } from "../api/types";
+import { AgentFace } from "../components/AgentFace";
 import { useUnsavedGuard } from "../components/UnsavedGuard";
 import { ConfirmDialog } from "../components/memory/ConfirmDialog";
+import { PageHistory } from "../components/memory/PageHistory";
 import { SafeMarkdown } from "../components/memory/SafeMarkdown";
 import {
   Button,
@@ -32,16 +26,20 @@ import {
   Field,
   InlineAlert,
   Input,
-  LoadingState,
   OfflineState,
   Textarea,
 } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
-import { formatRelativeTime, formatTimestamp } from "../lib/format";
+import { agoWords } from "../lib/agentsState";
+import { formatTimestamp } from "../lib/format";
+import { useNow } from "../lib/useNow";
 import {
+  crumbPath,
   decodeMemoryPageSplat,
   formatMemoryAuthor,
+  formatProposalAuthor,
   isHandoffPath,
+  withoutTitleHeading,
 } from "../lib/memory";
 
 interface EditConflict {
@@ -60,7 +58,12 @@ export function MemoryPageViewPage() {
   const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
 
   const pageQuery = useMemoryPage(activeCompanyId, pagePath);
+  // Set when the owner undoes the change that wrote this page: the undo removes it.
+  const [undoneAway, setUndoneAway] = useState(false);
   const agentsQuery = useAgents(activeCompanyId);
+  const proposalsQuery = useMemoryProposals(activeCompanyId);
+  const historyQuery = useMemoryChanges(activeCompanyId, { path: pagePath });
+  const now = useNow(true, 30_000);
   const writePage = useWriteMemoryPage();
   const deletePage = useDeleteMemoryPage();
 
@@ -378,53 +381,68 @@ export function MemoryPageViewPage() {
     }
   }
 
+  const shell = (children: React.ReactNode) => (
+    <div className="home memory-page">
+      <div className="home-body">
+        <div className="col">{children}</div>
+      </div>
+    </div>
+  );
+  const crumbOf = (leaf: string) => (
+    <p className="crumb">
+      <Link to="/memory">Memory</Link> / {leaf}
+    </p>
+  );
+
   if (!pagePath) {
-    return (
-      <ErrorState
-        title="No page specified"
-        message="Choose a page from the Memory pages list."
-      />
+    return shell(
+      <ErrorState title="No page specified" message="Choose a page from the Memory pages list." />,
+    );
+  }
+
+  if (undoneAway) {
+    return shell(
+      <>
+        {crumbOf(crumbPath(pagePath))}
+        <h1 className="say">That page is gone.</h1>
+        <p className="sub">
+          You undid the change that wrote it, so the undo removed this page. The change is in the{" "}
+          <Link to={`/memory/changes?path=${encodeURIComponent(pagePath)}`}>Changes feed</Link>, and
+          undoing the undo brings the page back.
+        </p>
+      </>,
     );
   }
 
   if (pageQuery.isLoading) {
-    return <LoadingState label="Loading page…" />;
+    return shell(
+      <>
+        {crumbOf(crumbPath(pagePath))}
+        <h1 className="say">One moment.</h1>
+        <p className="sub">Loading this page.</p>
+      </>,
+    );
   }
 
   if (!page && !pageQuery.isError && connection.state !== "connected") {
-    return (
-      <div className="space-y-4">
-        <Link
-          to="/memory"
-          className="inline-flex min-h-11 items-center gap-1.5 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          Back to pages
-        </Link>
+    return shell(
+      <>
+        {crumbOf(crumbPath(pagePath))}
         <OfflineState resource="this page" onReconnect={reconnectNow} />
-      </div>
+      </>,
     );
   }
 
   if ((pageQuery.isError || !page) && !editing) {
-    return (
-      <div className="space-y-4">
-        <Link
-          to="/memory"
-          className="inline-flex min-h-11 items-center gap-1.5 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          Back to pages
-        </Link>
+    return shell(
+      <>
+        {crumbOf(crumbPath(pagePath))}
         <ErrorState
           title="Could not load memory page"
-          message={formatErrorMessage(
-            pageQuery.error,
-            "This page may have been deleted or moved.",
-          )}
+          message={formatErrorMessage(pageQuery.error, "This page may have been deleted or moved.")}
           onRetry={() => void pageQuery.refetch()}
         />
-      </div>
+      </>,
     );
   }
 
@@ -433,10 +451,10 @@ export function MemoryPageViewPage() {
   const lastAuthor = page?.changed_by
     ? formatMemoryAuthor(page.changed_by.id, page.changed_by.name, agentsById)
     : null;
+  const waiting = (proposalsQuery.data ?? []).filter((p) => p.path === pagePath);
+  const changeCount = (historyQuery.data?.pages ?? []).reduce((n, p) => n + p.changes.length, 0);
   const canLoadNewVersion =
-    conflict?.kind === "updated" &&
-    conflict.status === "ready" &&
-    conflict.latestPage !== null;
+    conflict?.kind === "updated" && conflict.status === "ready" && conflict.latestPage !== null;
   const canSaveAnyway =
     conflict !== null &&
     conflict.status === "ready" &&
@@ -444,263 +462,274 @@ export function MemoryPageViewPage() {
     !writePage.isPending;
 
   return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Link
-          to="/memory"
-          className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-1 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          Pages
-        </Link>
+    <div className="home memory-page">
+      <div className="home-body">
+        <div className="col">
+          <header className="top">
+            <div className="top-text">
+              {crumbOf(crumbPath(pagePath))}
+              <h1 className="say say-name">{page?.title ?? pagePath}</h1>
+              <p className="meta-row">
+                {lastAuthor ? (
+                  <span className="who">
+                    <AgentFace name={lastAuthor} small />
+                    {lastAuthor}
+                  </span>
+                ) : null}
+                {changedAt !== null ? (
+                  <time dateTime={new Date(changedAt).toISOString()} title={formatTimestamp(changedAt)}>
+                    Changed {agoWords(changedAt, now)}
+                  </time>
+                ) : null}
+                {historyQuery.data ? (
+                  <span>
+                    {changeCount}
+                    {historyQuery.hasNextPage ? "+" : ""} {changeCount === 1 && !historyQuery.hasNextPage ? "change" : "changes"}
+                  </span>
+                ) : null}
+              </p>
+            </div>
+            {!editing ? (
+              <div className="top-acts">
+                <button type="button" className="btn" onClick={startEditing}>
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-plain"
+                  onClick={() => {
+                    setDeleteError(null);
+                    setDeleteOpen(true);
+                  }}
+                >
+                  Delete
+                </button>
+              </div>
+            ) : null}
+          </header>
 
-        {!editing ? (
-          <div className="flex flex-wrap items-center gap-2">
-            <Link to={`/memory/changes?path=${encodeURIComponent(pagePath)}`}>
-              <Button size="sm" variant="secondary">
-                <History className="h-3.5 w-3.5" aria-hidden="true" />
-                History
-              </Button>
-            </Link>
-            <Button size="sm" variant="secondary" onClick={startEditing}>
-              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-              Edit
-            </Button>
-            <Button
-              size="sm"
-              variant="danger"
-              onClick={() => {
-                setDeleteError(null);
-                setDeleteOpen(true);
-              }}
-            >
-              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-              Delete
-            </Button>
-          </div>
-        ) : null}
-      </div>
+          {isHandoff ? (
+            <p className="home-note" role="note">
+              This handoff page is written automatically by zerohead and is replaced after each run
+              on this task.
+            </p>
+          ) : null}
 
-      <div className="space-y-1">
-        <h1 className="text-lg font-semibold tracking-tight text-[var(--text)] break-words sm:text-xl">
-          {page?.title ?? pagePath}
-        </h1>
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[var(--text-muted)]">
-          <span className="font-mono break-all">{pagePath}</span>
-          {changedAt !== null && lastAuthor ? (
-            <span>
-              Last changed by{" "}
-              <strong className="font-medium text-[var(--text-secondary)]">
-                {lastAuthor}
-              </strong>{" "}
-              ·{" "}
-              <time
-                dateTime={new Date(changedAt).toISOString()}
-                title={formatTimestamp(changedAt)}
-              >
-                {formatRelativeTime(changedAt)}
-              </time>
-            </span>
+          {notice ? (
+            <InlineAlert tone="success" className="mt-4">
+              {notice}
+            </InlineAlert>
+          ) : null}
+
+          {waiting.length > 0 && !editing ? (
+            <ul className="slips" aria-label="Changes waiting for your review">
+              {waiting.map((proposal) => (
+                <li key={proposal.id} className="slip">
+                  <div className="slip-body">
+                    <p className="slip-say">
+                      <b>{formatProposalAuthor(proposal.author, agentsById)}</b> proposes a change to this page.
+                    </p>
+                    <p className="slip-meta">
+                      Agents read this version until you approve the change.
+                    </p>
+                  </div>
+                  <div className="slip-acts">
+                    <Link to="/memory/proposals" className="btn btn-main">
+                      Read it
+                    </Link>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+
+              {editing ? (
+                <Card className="page-edit p-4">
+                  <form onSubmit={handleSave} className="space-y-4">
+                    {conflict ? (
+                      <div
+                        role="alert"
+                        data-testid="memory-edit-conflict"
+                        className="space-y-2.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-subtle)] p-3 text-xs text-[var(--text)]"
+                      >
+                        <p className="flex items-center gap-1.5 font-medium text-[var(--text)]">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          {conflict.kind === "deleted"
+                            ? "This page was deleted while you were editing."
+                            : "This page changed while you were editing."}
+                        </p>
+                        <p className="text-[var(--text-secondary)]">
+                          {conflict.kind === "deleted"
+                            ? "Your text has not been changed. You can keep editing or save anyway to recreate the page."
+                            : conflict.status === "loading"
+                              ? "Your text has not been changed. Fetching the new version…"
+                              : conflict.status === "error"
+                                ? "Your text has not been changed, but the new version could not be loaded."
+                                : "Your text has not been changed. Load the new version, keep editing your draft, or save anyway on top of the latest version."}
+                        </p>
+                        {conflict.status === "error" && conflict.fetchError ? (
+                          <p className="font-medium text-[var(--danger)]">
+                            {conflict.fetchError}
+                          </p>
+                        ) : null}
+                        <div className="flex flex-wrap gap-2">
+                          {conflict.kind === "updated" ? (
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              disabled={!canLoadNewVersion || writePage.isPending}
+                              onClick={() => setConfirmLoadOpen(true)}
+                            >
+                              {conflict.status === "loading"
+                                ? "Loading new version…"
+                                : "Load the new version"}
+                            </Button>
+                          ) : null}
+                          {conflict.status === "error" ? (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              disabled={writePage.isPending}
+                              onClick={() => void fetchLatestVersion(conflict.kind)}
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                              Retry fetch
+                            </Button>
+                          ) : null}
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            disabled={writePage.isPending}
+                            onClick={() => {
+                              dismissedRevisionRef.current =
+                                conflict.latestPage?.revision ?? null;
+                              setConflict(null);
+                            }}
+                          >
+                            Keep editing
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            disabled={!canSaveAnyway}
+                            onClick={handleSaveAnyway}
+                          >
+                            {writePage.isPending ? "Saving…" : "Save anyway"}
+                          </Button>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-sm font-medium text-[var(--text)]">Content</span>
+                      <div
+                        role="group"
+                        aria-label="Editor view"
+                        className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={editorMode === "write"}
+                          onClick={() => setEditorMode("write")}
+                          className={`inline-flex min-h-11 sm:min-h-9 items-center gap-1.5 rounded-md px-3 text-xs font-medium cursor-pointer ${
+                            editorMode === "write"
+                              ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
+                              : "text-[var(--text-secondary)] hover:text-[var(--text)]"
+                          }`}
+                        >
+                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                          Write
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={editorMode === "preview"}
+                          onClick={() => setEditorMode("preview")}
+                          className={`inline-flex min-h-11 sm:min-h-9 items-center gap-1.5 rounded-md px-3 text-xs font-medium cursor-pointer ${
+                            editorMode === "preview"
+                              ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
+                              : "text-[var(--text-secondary)] hover:text-[var(--text)]"
+                          }`}
+                        >
+                          <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                          Preview
+                        </button>
+                      </div>
+                    </div>
+
+                    {editorMode === "write" ? (
+                      <Field label="Markdown content" htmlFor="memory-edit-content">
+                        <Textarea
+                          id="memory-edit-content"
+                          rows={14}
+                          className="font-mono text-base leading-relaxed"
+                          value={draft}
+                          onChange={(e) => setDraft(e.target.value)}
+                          disabled={writePage.isPending}
+                        />
+                      </Field>
+                    ) : (
+                      <div
+                        aria-label="Markdown preview"
+                        className="min-h-[240px] rounded-lg border border-[var(--border)] bg-[var(--bg)] p-4"
+                      >
+                        {draft.trim() ? (
+                          <SafeMarkdown content={draft} />
+                        ) : (
+                          <p className="text-sm text-[var(--text-muted)]">Nothing to preview yet.</p>
+                        )}
+                      </div>
+                    )}
+
+                    <Field
+                      label="Change note (optional)"
+                      htmlFor="memory-edit-note"
+                      hint="Recorded in the memory change feed."
+                    >
+                      <Input
+                        id="memory-edit-note"
+                        placeholder={`Update ${pagePath}`}
+                        value={note}
+                        onChange={(e) => setNote(e.target.value)}
+                        disabled={writePage.isPending}
+                      />
+                    </Field>
+
+                    {saveError ? <InlineAlert>{saveError}</InlineAlert> : null}
+
+                    <div className="flex flex-wrap justify-end gap-2 pt-1">
+                      <Button
+                        variant="ghost"
+                        disabled={writePage.isPending}
+                        onClick={handleCancelEdit}
+                      >
+                        Cancel
+                      </Button>
+                      <Button
+                        type="submit"
+                        variant="primary"
+                        disabled={writePage.isPending || conflict !== null}
+                      >
+                        <Save className="h-4 w-4" aria-hidden="true" />
+                        {writePage.isPending ? "Saving…" : "Save page"}
+                      </Button>
+                    </div>
+                  </form>
+                </Card>
+          ) : (
+            <article className="page-body" aria-label="Page content">
+              {page && page.content.trim() ? (
+                <SafeMarkdown content={withoutTitleHeading(page.content, page.title)} />
+              ) : (
+                <p className="home-note">This page is empty.</p>
+              )}
+            </article>
+          )}
+
+          {!editing && activeCompanyId ? (
+            <PageHistory companyId={activeCompanyId} path={pagePath} now={now} onPageRemoved={() => setUndoneAway(true)} />
           ) : null}
         </div>
       </div>
-
-      {isHandoff ? (
-        <div
-          role="note"
-          className="flex items-start gap-2.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-3.5 py-2.5 text-xs text-[var(--text-secondary)]"
-        >
-          <Info className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent)]" aria-hidden="true" />
-          <p>
-            This handoff page is written automatically by zerohead and is replaced
-            after each run on this task.
-          </p>
-        </div>
-      ) : null}
-
-      {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
-
-      {editing ? (
-        <Card className="p-4">
-          <form onSubmit={handleSave} className="space-y-4">
-            {conflict ? (
-              <div
-                role="alert"
-                data-testid="memory-edit-conflict"
-                className="space-y-2.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-subtle)] p-3 text-xs text-[var(--text)]"
-              >
-                <p className="flex items-center gap-1.5 font-medium text-[var(--text)]">
-                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  {conflict.kind === "deleted"
-                    ? "This page was deleted while you were editing."
-                    : "This page changed while you were editing."}
-                </p>
-                <p className="text-[var(--text-secondary)]">
-                  {conflict.kind === "deleted"
-                    ? "Your text has not been changed. You can keep editing or save anyway to recreate the page."
-                    : conflict.status === "loading"
-                      ? "Your text has not been changed. Fetching the new version…"
-                      : conflict.status === "error"
-                        ? "Your text has not been changed, but the new version could not be loaded."
-                        : "Your text has not been changed. Load the new version, keep editing your draft, or save anyway on top of the latest version."}
-                </p>
-                {conflict.status === "error" && conflict.fetchError ? (
-                  <p className="font-medium text-[var(--danger)]">
-                    {conflict.fetchError}
-                  </p>
-                ) : null}
-                <div className="flex flex-wrap gap-2">
-                  {conflict.kind === "updated" ? (
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      disabled={!canLoadNewVersion || writePage.isPending}
-                      onClick={() => setConfirmLoadOpen(true)}
-                    >
-                      {conflict.status === "loading"
-                        ? "Loading new version…"
-                        : "Load the new version"}
-                    </Button>
-                  ) : null}
-                  {conflict.status === "error" ? (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      disabled={writePage.isPending}
-                      onClick={() => void fetchLatestVersion(conflict.kind)}
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                      Retry fetch
-                    </Button>
-                  ) : null}
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    disabled={writePage.isPending}
-                    onClick={() => {
-                      dismissedRevisionRef.current =
-                        conflict.latestPage?.revision ?? null;
-                      setConflict(null);
-                    }}
-                  >
-                    Keep editing
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    disabled={!canSaveAnyway}
-                    onClick={handleSaveAnyway}
-                  >
-                    {writePage.isPending ? "Saving…" : "Save anyway"}
-                  </Button>
-                </div>
-              </div>
-            ) : null}
-
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-sm font-medium text-[var(--text)]">Content</span>
-              <div
-                role="group"
-                aria-label="Editor view"
-                className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-0.5"
-              >
-                <button
-                  type="button"
-                  aria-pressed={editorMode === "write"}
-                  onClick={() => setEditorMode("write")}
-                  className={`inline-flex min-h-11 sm:min-h-9 items-center gap-1.5 rounded-md px-3 text-xs font-medium cursor-pointer ${
-                    editorMode === "write"
-                      ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
-                      : "text-[var(--text-secondary)] hover:text-[var(--text)]"
-                  }`}
-                >
-                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                  Write
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={editorMode === "preview"}
-                  onClick={() => setEditorMode("preview")}
-                  className={`inline-flex min-h-11 sm:min-h-9 items-center gap-1.5 rounded-md px-3 text-xs font-medium cursor-pointer ${
-                    editorMode === "preview"
-                      ? "bg-[var(--surface)] text-[var(--text)] shadow-xs"
-                      : "text-[var(--text-secondary)] hover:text-[var(--text)]"
-                  }`}
-                >
-                  <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                  Preview
-                </button>
-              </div>
-            </div>
-
-            {editorMode === "write" ? (
-              <Field label="Markdown content" htmlFor="memory-edit-content">
-                <Textarea
-                  id="memory-edit-content"
-                  rows={14}
-                  className="font-mono text-base leading-relaxed"
-                  value={draft}
-                  onChange={(e) => setDraft(e.target.value)}
-                  disabled={writePage.isPending}
-                />
-              </Field>
-            ) : (
-              <div
-                aria-label="Markdown preview"
-                className="min-h-[240px] rounded-lg border border-[var(--border)] bg-[var(--bg)] p-4"
-              >
-                {draft.trim() ? (
-                  <SafeMarkdown content={draft} />
-                ) : (
-                  <p className="text-sm text-[var(--text-muted)]">Nothing to preview yet.</p>
-                )}
-              </div>
-            )}
-
-            <Field
-              label="Change note (optional)"
-              htmlFor="memory-edit-note"
-              hint="Recorded in the memory change feed."
-            >
-              <Input
-                id="memory-edit-note"
-                placeholder={`Update ${pagePath}`}
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-                disabled={writePage.isPending}
-              />
-            </Field>
-
-            {saveError ? <InlineAlert>{saveError}</InlineAlert> : null}
-
-            <div className="flex flex-wrap justify-end gap-2 pt-1">
-              <Button
-                variant="ghost"
-                disabled={writePage.isPending}
-                onClick={handleCancelEdit}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="submit"
-                variant="primary"
-                disabled={writePage.isPending || conflict !== null}
-              >
-                <Save className="h-4 w-4" aria-hidden="true" />
-                {writePage.isPending ? "Saving…" : "Save page"}
-              </Button>
-            </div>
-          </form>
-        </Card>
-      ) : (
-        <Card className="p-4 sm:p-6">
-          {page && page.content.trim() ? (
-            <SafeMarkdown content={page.content} />
-          ) : (
-            <p className="text-sm text-[var(--text-muted)]">This page is empty.</p>
-          )}
-        </Card>
-      )}
 
       <ConfirmDialog
         open={confirmLoadOpen}

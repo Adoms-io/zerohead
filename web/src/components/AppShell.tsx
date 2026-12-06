@@ -19,10 +19,8 @@ import {
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { hasRemotes } from "../api/serverInfo";
-import type { Agent, Company, HarnessInfo, Run } from "../api/types";
-import { agentLine, type AgentsStateResult } from "../lib/agentsState";
+import type { Company } from "../api/types";
 import { pendingByAgent, totalCosts } from "../lib/governance";
-import { waitingFor } from "../lib/harness";
 import { formatMoneyE7 } from "../lib/money";
 import {
   dismissPwaUpdate,
@@ -30,6 +28,7 @@ import {
   subscribePwaUpdate,
 } from "../lib/pwa";
 import { listRouteForDetailPath } from "../lib/routes";
+import { useAgentRows } from "../lib/useAgentRows";
 import { useAgentsState, useAgentsStateAttribute } from "../lib/useAgentsState";
 import { useNow, useThisMonth } from "../lib/useNow";
 import { AddComputerSheet } from "./AddComputerSheet";
@@ -49,6 +48,11 @@ export function Mark({ running }: { running: boolean }) {
       <circle className="life" cx="12" cy="7.2" r="1.7" />
     </svg>
   );
+}
+
+/** Memory's list and one page are drawn; its change feed, search, proposals and new-page form are not yet. */
+function isDrawnMemory(path: string): boolean {
+  return path === "/memory" || path === "/memory/" || path.startsWith("/memory/page/");
 }
 
 const OPEN_TASK = (status: string) => status !== "done" && status !== "cancelled";
@@ -84,40 +88,6 @@ function NavCount({
       <span className="sr-only">{` ${words}`}</span>
     </>
   );
-}
-
-interface AgentRowData {
-  agent: Agent;
-  line: ReturnType<typeof agentLine>;
-}
-
-function useAgentRows(
-  agents: Agent[],
-  result: AgentsStateResult | null,
-  pending: ReturnType<typeof pendingByAgent>,
-  taskTitle: (id: string | null) => string | null,
-  now: number,
-  harnesses: readonly HarnessInfo[] | undefined,
-): AgentRowData[] {
-  return useMemo(() => {
-    const runningBy = new Map<string, Run>();
-    for (const run of result?.running ?? []) {
-      if (!runningBy.has(run.agent_id)) runningBy.set(run.agent_id, run);
-    }
-    return agents.map((agent) => {
-      const runningRun = runningBy.get(agent.id) ?? null;
-      return {
-        agent,
-        line: agentLine(agent, {
-          runningRun,
-          taskTitle: taskTitle(runningRun?.task_id ?? null),
-          pendingApprovals: pending.get(agent.id) ?? 0,
-          now,
-          waitingFor: agent.status === "active" ? waitingFor(agent, harnesses) : null,
-        }),
-      };
-    });
-  }, [agents, result, pending, taskTitle, now, harnesses]);
 }
 
 export function AppShell({ companies }: { companies: Company[] }) {
@@ -236,7 +206,10 @@ export function AppShell({ companies }: { companies: Company[] }) {
     isHome ||
     location.pathname === "/tasks" ||
     location.pathname.startsWith("/tasks/") ||
-    location.pathname === "/settings/agent-tools";
+    location.pathname === "/settings/agent-tools" ||
+    location.pathname === "/agents" ||
+    location.pathname.startsWith("/agents/") ||
+    isDrawnMemory(location.pathname);
   const openTasks = tasks ? tasks.filter((t) => OPEN_TASK(t.status)).length : null;
 
   const navItems = [

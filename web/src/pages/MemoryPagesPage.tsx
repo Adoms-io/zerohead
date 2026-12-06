@@ -1,193 +1,249 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
-import { BookOpen, ChevronRight, FileText, Folder, Plus } from "lucide-react";
-import { useAgents, useMemoryPages } from "../api/hooks";
+import { useAgents, useMemoryPages, useMemoryProposals, useMemorySearch } from "../api/hooks";
 import { useApi } from "../api/provider";
-import {
-  Button,
-  EmptyState,
-  ErrorState,
-  LoadingState,
-  OfflineState,
-  PageHeader,
-} from "../components/ui";
+import { ErrorState, OfflineState } from "../components/ui";
+import { agoWords, asSentence, proposalTitle } from "../lib/agentsState";
 import { formatErrorMessage } from "../lib/errors";
-import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import {
-  MEMORY_FOLDERS,
+  PAGES_SHOWN,
   formatMemoryAuthor,
-  groupMemoryPagesByFolder,
+  formatProposalAuthor,
   memoryPageHref,
+  memorySentence,
+  pagesByRecency,
 } from "../lib/memory";
+import { useNow } from "../lib/useNow";
+import { SearchSnippet } from "../components/memory/SearchSnippet";
 
-const FOLDER_META = new Map<string, { title: string; description: string }>(
-  MEMORY_FOLDERS.map((f) => [f.id, { title: f.title, description: f.description }]),
-);
+const DEBOUNCE_MS = 250;
+const SLIPS_SHOWN = 3;
 
+/**
+ * Memory: one sentence that says its state, the proposals that wait for the owner (amber), the
+ * pages newest first and a search. The change feed, search results page and the proposals'
+ * review screen are one link away.
+ */
 export function MemoryPagesPage() {
-  const { activeCompanyId, connection, reconnectNow } = useApi();
-  const pagesQuery = useMemoryPages(activeCompanyId);
-  const agentsQuery = useAgents(activeCompanyId);
+  const { activeCompanyId: companyId, connection, reconnectNow } = useApi();
+  const pagesQuery = useMemoryPages(companyId);
+  const proposalsQuery = useMemoryProposals(companyId);
+  const agentsQuery = useAgents(companyId);
+  const now = useNow(true, 30_000);
 
-  const pages = pagesQuery.data ?? [];
-  const agentsById = useMemo(
-    () => new Map((agentsQuery.data ?? []).map((a) => [a.id, a])),
-    [agentsQuery.data],
+  const [input, setInput] = useState("");
+  const [query, setQuery] = useState("");
+  const [showAll, setShowAll] = useState(false);
+  const [showAllSlips, setShowAllSlips] = useState(false);
+  useEffect(() => {
+    const trimmed = input.trim();
+    if (!trimmed) {
+      setQuery("");
+      return;
+    }
+    const timer = window.setTimeout(() => setQuery(trimmed), DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [input]);
+  const search = useMemorySearch(companyId, query);
+
+  const pages = useMemo(() => pagesByRecency(pagesQuery.data ?? []), [pagesQuery.data]);
+  const proposals = useMemo(
+    () => [...(proposalsQuery.data ?? [])].sort((a, b) => a.created_at - b.created_at),
+    [proposalsQuery.data],
   );
-  const groups = useMemo(() => groupMemoryPagesByFolder(pages), [pages]);
+  const agentsById = useMemo(() => new Map((agentsQuery.data ?? []).map((a) => [a.id, a])), [agentsQuery.data]);
+  const existing = useMemo(() => new Set(pages.map((p) => p.path)), [pages]);
+  const waitingPaths = useMemo(() => new Set(proposals.map((p) => p.path)), [proposals]);
 
-  const isOfflineUnloaded =
-    pagesQuery.data === undefined &&
-    !pagesQuery.isError &&
-    connection.state !== "connected";
+  const loaded = pagesQuery.data !== undefined;
+  const offline = !loaded && !pagesQuery.isError && connection.state !== "connected";
+  const loading = !loaded && !pagesQuery.isError && !offline;
+  const sentence = loaded ? memorySentence(pages.length, proposals.length) : null;
+  let sub: string | undefined = sentence?.sub;
+  if (loading) sub = "Loading your memory.";
+  if (offline) sub = "Not connected to zerohead yet, so there is nothing to show.";
+
+  const searching = query.length > 0;
+  const hits = search.data ?? [];
+  const shownPages = showAll ? pages : pages.slice(0, PAGES_SHOWN);
+  const shownSlips = showAllSlips ? proposals : proposals.slice(0, SLIPS_SHOWN);
+
+  if (!companyId) return null;
 
   return (
-    <div>
-      <PageHeader
-        title="Memory"
-        subtitle={
-          pagesQuery.data
-            ? `${pages.length} page${pages.length === 1 ? "" : "s"} in company memory`
-            : "Living Markdown knowledge shared with your agents."
-        }
-        actions={
-          <Link to="/memory/new">
-            <Button variant="primary" size="sm">
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              New page
-            </Button>
-          </Link>
-        }
-      />
+    <div className="home memory-page">
+      <div className="home-body">
+        <div className="col">
+          <header className="top">
+            <div className="top-text">
+              <h1 className="say">
+                {sentence ? (
+                  <>
+                    {sentence.before}
+                    {sentence.underlined ? <u>{sentence.underlined}</u> : null}
+                    {sentence.after}
+                  </>
+                ) : loading ? (
+                  "One moment."
+                ) : (
+                  "Memory"
+                )}
+              </h1>
+              {sub ? <p className="sub">{sub}</p> : null}
+            </div>
+            <div className="top-acts">
+              <Link to="/memory/new" className="btn">
+                New page
+              </Link>
+            </div>
+          </header>
 
-      {pagesQuery.isLoading ? (
-        <LoadingState label="Loading memory pages…" />
-      ) : isOfflineUnloaded ? (
-        <OfflineState resource="memory pages" onReconnect={reconnectNow} />
-      ) : pagesQuery.isError ? (
-        <ErrorState
-          title="Could not load memory pages"
-          message={formatErrorMessage(
-            pagesQuery.error,
-            "Could not load company memory.",
-          )}
-          onRetry={() => void pagesQuery.refetch()}
-        />
-      ) : pages.length === 0 ? (
-        <EmptyState
-          icon={<BookOpen className="h-5 w-5" aria-hidden="true" />}
-          title="Company memory is empty"
-          description="Memory holds decisions, skills, codebase knowledge and automatic task handoffs in git. Agents read it before each run and add to it as they work."
-          action={
-            <Link to="/memory/new">
-              <Button variant="primary">
-                <Plus className="h-4 w-4" aria-hidden="true" />
-                Write the first page
-              </Button>
+          {shownSlips.length > 0 ? (
+            <ul className="slips" aria-label="Memory pages waiting for your review">
+              {shownSlips.map((proposal) => {
+                const author = formatProposalAuthor(proposal.author, agentsById);
+                const title = proposalTitle(proposal);
+                const isUpdate = existing.has(proposal.path);
+                return (
+                  <li key={proposal.id} className="slip">
+                    <div className="slip-body">
+                      <p className="slip-say">
+                        <b>{author}</b>{" "}
+                        {isUpdate
+                          ? `proposes a change to the memory page ${title}.`
+                          : `wrote a memory page, ${title}.`}
+                      </p>
+                      <p className="slip-meta">
+                        {isUpdate
+                          ? "Agents read the old page until you approve the change."
+                          : "It waits for your review before agents can read it."}{" "}
+                        {asSentence(`Proposed ${agoWords(proposal.created_at, now)}`)}
+                      </p>
+                    </div>
+                    <div className="slip-acts">
+                      <Link to="/memory/proposals" className="btn btn-main">
+                        Read it
+                      </Link>
+                    </div>
+                  </li>
+                );
+              })}
+              {proposals.length > SLIPS_SHOWN && !showAllSlips ? (
+                <li>
+                  <button type="button" className="link-btn" onClick={() => setShowAllSlips(true)}>
+                    Show all {proposals.length}
+                  </button>
+                </li>
+              ) : null}
+            </ul>
+          ) : null}
+
+          <nav className="filters" aria-label="Memory">
+            <Link to="/memory" className="filter" aria-current="true">
+              Pages
+              {loaded ? <span className="filter-count">{pages.length}</span> : null}
             </Link>
-          }
-        />
-      ) : (
-        <div className="space-y-5">
-          {groups.map((group) => {
-            const meta = FOLDER_META.get(group.folder);
-            return (
-              <section
-                key={group.folder}
-                aria-label={group.label}
-                className="space-y-2"
-              >
-                <div className="flex flex-wrap items-baseline justify-between gap-2 px-0.5">
-                  <div className="flex items-center gap-2">
-                    <Folder
-                      className="h-4 w-4 shrink-0 text-[var(--accent)]"
-                      aria-hidden="true"
-                    />
-                    <h2 className="font-mono text-sm font-semibold text-[var(--text)]">
-                      {group.label}
-                    </h2>
-                    <span className="rounded-full bg-[var(--surface-subtle)] px-2 py-0.5 text-xs font-medium text-[var(--text-muted)] tabular-nums">
-                      {group.pages.length}
-                    </span>
-                  </div>
-                  {group.folder === "handoffs" ? (
-                    <span className="text-xs text-[var(--text-muted)]">
-                      Written by zerohead; replaced after each run
-                    </span>
-                  ) : meta ? (
-                    <span className="hidden text-xs text-[var(--text-muted)] sm:inline">
-                      {meta.description}
-                    </span>
-                  ) : null}
-                </div>
+            <Link to="/memory/changes" className="filter">
+              Changes
+            </Link>
+            <Link to="/memory/proposals" className="filter">
+              Waiting for review
+              {proposalsQuery.data ? (
+                <span className="filter-count" data-you={proposals.length > 0 ? "true" : undefined}>
+                  {proposals.length}
+                </span>
+              ) : null}
+            </Link>
+            <input
+              className="search-in"
+              type="search"
+              placeholder="Search memory"
+              aria-label="Search memory"
+              autoComplete="off"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+            />
+          </nav>
 
-                <ul className="divide-y divide-[var(--border)] overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-                  {group.pages.map((page) => {
-                    const author = page.changed_by
-                      ? formatMemoryAuthor(
-                          page.changed_by.id,
-                          page.changed_by.name,
-                          agentsById,
-                        )
-                      : null;
-                    const changedAt = page.changed_at ?? null;
-                    return (
-                      <li key={page.path}>
-                        <Link
-                          to={memoryPageHref(page.path)}
-                          className="flex min-h-14 items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-[var(--surface-hover)]"
-                        >
-                          <div className="min-w-0 flex-1 space-y-0.5">
-                            <div className="flex items-center gap-2">
-                              <FileText
-                                className="h-4 w-4 shrink-0 text-[var(--text-muted)]"
-                                aria-hidden="true"
-                              />
-                              <span className="truncate text-sm font-medium text-[var(--text)]">
-                                {page.title}
-                              </span>
-                            </div>
-                            <p className="truncate pl-6 font-mono text-xs text-[var(--text-muted)]">
-                              {page.path}
-                            </p>
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-2">
-                            {changedAt !== null ? (
-                              <span className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
-                                {author ? (
-                                  <span className="hidden max-w-[120px] truncate sm:inline">
-                                    {author} ·
-                                  </span>
-                                ) : null}
-                                <time
-                                  dateTime={new Date(changedAt).toISOString()}
-                                  title={
-                                    author
-                                      ? `${author} · ${formatTimestamp(changedAt)}`
-                                      : formatTimestamp(changedAt)
-                                  }
-                                  className="tabular-nums"
-                                >
-                                  {formatRelativeTime(changedAt)}
-                                </time>
-                              </span>
-                            ) : null}
-                            <ChevronRight
-                              className="h-4 w-4 text-[var(--text-muted)]"
-                              aria-hidden="true"
-                            />
-                          </div>
-                        </Link>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </section>
-            );
-          })}
+          {offline ? (
+            <OfflineState resource="memory pages" onReconnect={reconnectNow} />
+          ) : pagesQuery.isError ? (
+            <ErrorState
+              title="Could not load memory pages"
+              message={formatErrorMessage(pagesQuery.error, "Could not load company memory.")}
+              onRetry={() => void pagesQuery.refetch()}
+            />
+          ) : searching ? (
+            search.isLoading ? (
+              <p className="home-note" role="status">
+                Searching memory.
+              </p>
+            ) : search.isError ? (
+              <ErrorState
+                title="Search failed"
+                message={formatErrorMessage(search.error, "Could not search memory.")}
+                onRetry={() => void search.refetch()}
+              />
+            ) : hits.length === 0 ? (
+              <p className="home-note" role="status">
+                No page matches “{query}”.
+              </p>
+            ) : (
+              <ul className="task-list" aria-label={`Pages matching ${query}`}>
+                {hits.map((hit) => (
+                  <li key={hit.path}>
+                    <Link to={memoryPageHref(hit.path)} className="task-row">
+                      <span className="task-main">
+                        <span className="task-title">{hit.title}</span>
+                        <span className="path">{hit.path}</span>
+                        {hit.snippet.length > 0 ? <SearchSnippet parts={hit.snippet} /> : null}
+                      </span>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )
+          ) : loading || pages.length === 0 ? null : (
+            <>
+              <ul className="task-list" aria-label="Memory pages">
+                {shownPages.map((page) => {
+                  const author = page.changed_by
+                    ? formatMemoryAuthor(page.changed_by.id, page.changed_by.name, agentsById)
+                    : null;
+                  const waiting = waitingPaths.has(page.path);
+                  return (
+                    <li key={page.path}>
+                      <Link to={memoryPageHref(page.path)} className="task-row">
+                        <span className="task-main">
+                          <span className="task-title">{page.title}</span>
+                          <span className="path">{page.path}</span>
+                        </span>
+                        <span className="task-state" data-tone={waiting ? "you" : undefined}>
+                          {waiting ? (
+                            <>
+                              <span className="dot" data-tone="you" aria-hidden="true" />
+                              A change waits for review
+                            </>
+                          ) : page.changed_at ? (
+                            `${author ? `${author}, ` : ""}${agoWords(page.changed_at, now)}`
+                          ) : null}
+                        </span>
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ul>
+              {pages.length > PAGES_SHOWN && !showAll ? (
+                <p className="raw">
+                  <button type="button" onClick={() => setShowAll(true)}>
+                    Show all {pages.length}
+                  </button>
+                </p>
+              ) : null}
+            </>
+          )}
         </div>
-      )}
+      </div>
     </div>
   );
 }

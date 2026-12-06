@@ -66,7 +66,8 @@ for (const size of SIZES) {
       );
       await page.getByRole("button", { name: "Create agent" }).click();
       await expect(page.getByRole("dialog")).toBeHidden();
-      await expect(page.getByRole("button", { name: "Run Ada now" })).toBeDisabled();
+      await page.getByRole("main").getByRole("link", { name: /^Ada/ }).click();
+      await expect(page.getByRole("button", { name: "Run now" })).toBeDisabled();
       await expect(page.getByRole("main").getByTestId("tool-notice")).toContainText(
         "Connect Claude Code first.",
       );
