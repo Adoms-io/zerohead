@@ -78,6 +78,7 @@ yet verified live (`plan/06-build-log.md`).
 | `plan/05-technical-design.md` | The contract code is built against: layout, conventions, client protocol, schema, adapter interface, engine rules |
 | `plan/06-build-log.md` | Status of each layer, decisions made during the build, and what isn't verified live |
 | `plan/07-design-system-app-and-site.md` | The redesign: the agents' state, app structure and screens, the shared `design/` package, the website and its docs (Nuxt, Nuxt Studio), and the order of work. `plan/07-mockups/` holds the approved pictures |
+| `plan/10-auto-update.md` | Approved 2026-12-07, being built: how an installed zerohead updates itself (finding a release, signed releases, swap and rollback through the service, holding runs so none is cut short, the owner's modes) and the owner's answers (§10) |
 | `plan/09-terminal-ui.md` | Terminal UI design (`zerohead tui`, `ratatui` + `crossterm`), local `/ws` auto-pairing, screen map, terminal colour mapping, small-terminal layouts and milestones |
 | `plan/08-host-and-client.md` | One zerohead install acting as both host and client to other computers (pairing code only, single configured `ZEROHEAD_CONNECT_URL`, `connect-remotes.json` `0o600`, no push over proxy, local `/ws` proxy) |
 | `PRODUCT.md` | What zerohead is, who it is for, its voice and principles. Read it before any design or copy work |
