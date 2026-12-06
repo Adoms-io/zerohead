@@ -4,7 +4,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
-use crate::connect::ConnectStatus;
+use crate::connect::{ConnectStatus, RemoteBinding, RemoteComputer};
 use crate::connectors::*;
 use crate::governance::*;
 use crate::harness::HarnessInfo;
@@ -125,7 +125,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 81] = [
+pub const METHODS: [&str; 85] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -201,6 +201,10 @@ pub const METHODS: [&str; 81] = [
     "connect.pair_start",
     "connect.pair_cancel",
     "connect.remove_device",
+    "remotes.list",
+    "remotes.add_by_code",
+    "remotes.rename",
+    "remotes.remove",
     "harness.list",
     "harness.check",
     "harness.connect",
@@ -267,6 +271,10 @@ pub struct Empty {}
 pub struct AuthLoginParams {
     /// The device token returned by `POST /api/pair`.
     pub token: String,
+    /// Binds this connection to a remembered computer. Omitted: this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub remote_id: Option<RemoteId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -278,6 +286,10 @@ pub struct AuthLoginResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub server: Option<crate::connect::ServerInfo>,
+    /// Set when this connection is bound to a remembered computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub remote: Option<RemoteBinding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -967,6 +979,49 @@ pub enum ConnectAccountMode {
     SignUp,
 }
 
+/// `remotes.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RemotesListResult {
+    pub remotes: Vec<RemoteComputer>,
+    /// This computer's own name (`ZEROHEAD_COMPUTER_NAME`, else `COMPUTERNAME`, else `HOSTNAME`,
+    /// else "This computer").
+    pub local_name: String,
+}
+
+/// `remotes.add_by_code`. `code` is read apart from the other fields before they are parsed, so
+/// an error cannot quote it. It is a field here so the web app's type for the call is complete.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct RemotesAddByCodeParams {
+    pub code: String,
+    /// The name to show. Omitted: the other computer's own name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// `remotes.add_by_code` and `remotes.rename`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RemoteResult {
+    pub remote: RemoteComputer,
+}
+
+/// `remotes.rename`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RemotesRenameParams {
+    pub remote_id: RemoteId,
+    pub name: String,
+}
+
+/// `remotes.remove`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct RemotesRemoveParams {
+    pub remote_id: RemoteId,
+}
+
 /// What `connect.pair_start` returns: the code, once, and where to enter it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -1145,6 +1200,14 @@ pub struct Methods {
     pub connect_pair_cancel: MethodDef<Empty, ConnectStatusResult>,
     #[ts(rename = "connect.remove_device")]
     pub connect_remove_device: MethodDef<ConnectDeviceParams, ConnectStatusResult>,
+    #[ts(rename = "remotes.list")]
+    pub remotes_list: MethodDef<Empty, RemotesListResult>,
+    #[ts(rename = "remotes.add_by_code")]
+    pub remotes_add_by_code: MethodDef<RemotesAddByCodeParams, RemoteResult>,
+    #[ts(rename = "remotes.rename")]
+    pub remotes_rename: MethodDef<RemotesRenameParams, RemoteResult>,
+    #[ts(rename = "remotes.remove")]
+    pub remotes_remove: MethodDef<RemotesRemoveParams, Empty>,
     #[ts(rename = "harness.list")]
     pub harness_list: MethodDef<Empty, HarnessesResult>,
     #[ts(rename = "harness.check")]

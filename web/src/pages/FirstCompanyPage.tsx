@@ -1,16 +1,28 @@
 import { useState } from "react";
 import type { FormEvent } from "react";
-import { ArrowRight, Building2 } from "lucide-react";
+import { ArrowLeft, ArrowRight, Building2 } from "lucide-react";
+import { useLocation, useNavigate } from "react-router";
 import { useCreateCompany } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { Button, Card, Field, Input } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
+import { listRouteForDetailPath } from "../lib/routes";
 
 export function FirstCompanyPage() {
-  const { setActiveCompanyId, connection } = useApi();
+  const { setActiveCompanyId, connection, isRemote, activeRemote, selectComputer } = useApi();
+  const location = useLocation();
+  const navigate = useNavigate();
   const createCompany = useCreateCompany();
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
+
+  function handleSwitchBack() {
+    selectComputer(null);
+    const listRoute = listRouteForDetailPath(location.pathname);
+    if (listRoute) {
+      void navigate(listRoute);
+    }
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -86,6 +98,16 @@ export function FirstCompanyPage() {
             </Button>
           </form>
         </Card>
+
+        {isRemote ? (
+          <div className="flex items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+            <span>On {activeRemote?.name ?? connection.remote?.name ?? "another computer"}</span>
+            <Button size="sm" variant="secondary" onClick={handleSwitchBack}>
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              Switch back to This computer
+            </Button>
+          </div>
+        ) : null}
       </div>
     </div>
   );

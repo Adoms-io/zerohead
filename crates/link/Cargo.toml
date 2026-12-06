@@ -3,7 +3,7 @@ name = "zerohead-link"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Computer-side client for zerohead Connect"
+description = "Computer and code-paired device client for zerohead Connect"
 
 [features]
 # A stand-in Connect service and a test device, for the tests of crates that embed the link.

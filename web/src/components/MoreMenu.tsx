@@ -1,16 +1,24 @@
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import {
   Activity,
+  Check,
   ClipboardCheck,
   Ellipsis,
   FolderGit2,
   ListChecks,
+  Monitor,
   Play,
   Plug,
+  Plus,
   Settings,
   Wallet,
 } from "lucide-react";
-import { Link, useLocation } from "react-router";
+import { Link, useLocation, useNavigate } from "react-router";
+import { useApi } from "../api/provider";
+import { hasRemotes } from "../api/serverInfo";
+import type { RemoteId } from "../api/types";
+import { listRouteForDetailPath } from "../lib/routes";
+import { useUnsavedGuard } from "./UnsavedGuard";
 
 /** What More holds (plan/07 §3), in this order. */
 export const MORE_ITEMS = [
@@ -30,19 +38,43 @@ export function isMorePath(pathname: string): boolean {
 /**
  * The More menu: the screens that are not in the main four. `variant` picks the trigger's look
  * (a sidebar item, or a tab of the phone's bottom bar). `setupLeft` adds the setup steps on the
- * phone, where the sidebar's foot is not shown.
+ * phone, where the sidebar's foot is not shown; on the phone the computer switcher also sits here
+ * so the top agent strip stays untouched.
  */
 export function MoreMenu({
   variant,
   setupLeft = 0,
   onOpenSetup,
+  onAddComputer,
 }: {
   variant: "side" | "tab";
   setupLeft?: number;
   onOpenSetup?: () => void;
+  onAddComputer?: () => void;
 }) {
   const { pathname } = useLocation();
+  const navigate = useNavigate();
+  const { hosted, localConnection, remotes, activeRemoteId, selectComputer } = useApi();
+  const { confirmLeave } = useUnsavedGuard();
   const current = isMorePath(pathname);
+
+  const showPhoneComputers =
+    variant === "tab" &&
+    !hosted &&
+    hasRemotes(localConnection.server) &&
+    (remotes.length > 0 || activeRemoteId !== null);
+
+  function switchComputer(nextId: RemoteId | null) {
+    if (nextId === activeRemoteId) return;
+    confirmLeave(() => {
+      selectComputer(nextId);
+      const listRoute = listRouteForDetailPath(pathname);
+      if (listRoute) {
+        void navigate(listRoute);
+      }
+    });
+  }
+
   return (
     <DropdownMenu.Root modal={false}>
       <DropdownMenu.Trigger asChild>
@@ -84,6 +116,46 @@ export function MoreMenu({
               <ListChecks className="icon" aria-hidden="true" />
               {setupLeft} setup {setupLeft === 1 ? "step" : "steps"} left
             </DropdownMenu.Item>
+          ) : null}
+          {showPhoneComputers ? (
+            <>
+              <DropdownMenu.Separator className="menu-sep" />
+              <DropdownMenu.Label className="menu-label">Computer</DropdownMenu.Label>
+              <DropdownMenu.Item
+                className="menu-item"
+                data-current={activeRemoteId === null ? "true" : undefined}
+                onSelect={() => switchComputer(null)}
+              >
+                <Monitor className="icon" aria-hidden="true" />
+                <span className="computer-menu-label">This computer</span>
+                {activeRemoteId === null ? (
+                  <Check className="menu-check" aria-hidden="true" />
+                ) : null}
+              </DropdownMenu.Item>
+              {remotes.map((remote) => {
+                const selected = remote.id === activeRemoteId;
+                return (
+                  <DropdownMenu.Item
+                    key={remote.id}
+                    className="menu-item"
+                    data-current={selected ? "true" : undefined}
+                    onSelect={() => switchComputer(remote.id)}
+                  >
+                    <Monitor className="icon" aria-hidden="true" />
+                    <span className="computer-menu-label">{remote.name}</span>
+                    {selected ? (
+                      <Check className="menu-check" aria-hidden="true" />
+                    ) : null}
+                  </DropdownMenu.Item>
+                );
+              })}
+              {onAddComputer ? (
+                <DropdownMenu.Item className="menu-item" onSelect={onAddComputer}>
+                  <Plus className="icon" aria-hidden="true" />
+                  Add a computer…
+                </DropdownMenu.Item>
+              ) : null}
+            </>
           ) : null}
         </DropdownMenu.Content>
       </DropdownMenu.Portal>

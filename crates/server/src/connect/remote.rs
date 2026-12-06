@@ -136,7 +136,7 @@ async fn write_batches(
 }
 
 /// One message as channel messages: flag byte, then at most [`MAX_PIECE`] bytes each.
-fn pieces(bytes: Vec<u8>) -> Vec<Vec<u8>> {
+pub(crate) fn pieces(bytes: Vec<u8>) -> Vec<Vec<u8>> {
     if bytes.is_empty() {
         return vec![vec![LAST]];
     }
@@ -204,7 +204,16 @@ pub(crate) async fn serve(
     parts: SessionParts,
 ) -> ((u16, &'static str), RemoteTransport) {
     let mut transport = RemoteTransport::new(parts);
-    let ended = ws::serve(&mut transport, state, ws::Session::signed_in(device), None).await;
+    let ended = match ws::serve(&mut transport, state, ws::Session::signed_in(device), None).await {
+        ws::Stop::Ended(ended) => ended,
+        // A relay session is already signed in, so it never binds a proxy. Dropping a handoff
+        // here would be a bug in that rule; close the channel and end the session normally.
+        ws::Stop::Proxy(handoff) => {
+            handoff.channel.close().await;
+            ws::Ended::Gone
+        }
+        ws::Stop::Close { .. } => ws::Ended::Gone,
+    };
     let code = transport.refused.unwrap_or(match ended {
         // The device's entry is gone: it was refused or revoked on this computer.
         Ended::Revoked => (4401, zerohead_link::DEVICE_REFUSED),

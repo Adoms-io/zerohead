@@ -14,6 +14,7 @@ use hpke::{
 use p256::{
     EncodedPoint,
     ecdsa::{Signature, VerifyingKey, signature::Verifier},
+    elliptic_curve::sec1::ToEncodedPoint,
 };
 use rand::rngs::OsRng;
 use serde::Deserialize;
@@ -52,6 +53,43 @@ pub fn generate_computer_keys() -> ComputerKeys {
         private_key: sk.to_bytes().to_vec(),
         public_key: pk.to_bytes().to_vec(),
     }
+}
+
+pub(crate) fn generate_device_key_bytes() -> (Vec<u8>, Vec<u8>) {
+    let (sk, pk) = KemSuite::gen_keypair(&mut OsRng);
+    (sk.to_bytes().to_vec(), pk.to_bytes().to_vec())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn derive_p256_keypair_bytes(ikm: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let (sk, pk) = KemSuite::derive_keypair(ikm);
+    (sk.to_bytes().to_vec(), pk.to_bytes().to_vec())
+}
+
+pub(crate) fn validate_p256_public_key(
+    bytes: &[u8],
+) -> Result<<KemSuite as Kem>::PublicKey, LinkError> {
+    if bytes.len() != 65 || bytes[0] != 0x04 {
+        return Err(LinkError::Crypto);
+    }
+    <KemSuite as Kem>::PublicKey::from_bytes(bytes).map_err(|_| LinkError::Crypto)
+}
+
+pub(crate) fn validate_p256_keypair(
+    private_key: &[u8],
+    public_key: &[u8],
+) -> Result<(), LinkError> {
+    if private_key.len() != 32 {
+        return Err(LinkError::Crypto);
+    }
+    let secret = p256::SecretKey::from_slice(private_key).map_err(|_| LinkError::Crypto)?;
+    let expected_pub = secret.public_key().to_encoded_point(false);
+    if expected_pub.as_bytes() != public_key {
+        return Err(LinkError::Crypto);
+    }
+    validate_p256_public_key(public_key)?;
+    <KemSuite as Kem>::PrivateKey::from_bytes(private_key).map_err(|_| LinkError::Crypto)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -239,6 +277,10 @@ impl SecureChannel {
 
     fn fail<T>(&mut self) -> Result<T, LinkError> {
         self.failed = true;
+        // `hpke` 0.12 `AeadCtxR` has no `Zeroize` and no wipe. Dropping it wipes
+        // the exporter secret, base nonce, and sequence counter via their field
+        // `Drop`s. The AES-GCM key schedule is not wiped: `hpke` does not enable
+        // `aes-gcm`'s `zeroize` feature. `DeviceCrypto::wipe` has the same limit.
         self.receiver.take();
         self.c2d_key.zeroize();
         self.c2d_nonce.zeroize();
