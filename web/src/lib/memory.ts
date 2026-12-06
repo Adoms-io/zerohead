@@ -2,8 +2,10 @@ import type {
   Agent,
   AgentId,
   MemoryAuthor,
+  MemoryChange,
   MemoryPageInfo,
 } from "../api/types";
+import { countWord } from "./agentsState";
 
 export const MEMORY_FOLDERS = [
   {
@@ -185,4 +187,88 @@ export function normalizeNewMemoryPath(
     }
   }
   return { path: `${cleanFolder}/${cleanName}`, error: null };
+}
+
+// ---- The Memory screens (plan/07 §3) -------------------------------------------------
+
+/** The pages newest change first (a page with no change yet last), then by path. */
+export function pagesByRecency(pages: readonly MemoryPageInfo[]): MemoryPageInfo[] {
+  return [...pages].sort(
+    (a, b) => (b.changed_at ?? 0) - (a.changed_at ?? 0) || a.path.localeCompare(b.path),
+  );
+}
+
+/** The list shows this many pages, then "Show all N". */
+export const PAGES_SHOWN = 8;
+
+export interface MemorySentence {
+  /** The title in three parts: `underlined` is the count that needs the owner (amber). */
+  before: string;
+  underlined: string;
+  after: string;
+  sub: string;
+}
+
+function cap(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/**
+ * The title says the state of memory; counts are words up to twelve, then digits. A page that
+ * waits for review comes first, because it needs the owner.
+ */
+export function memorySentence(pages: number, proposals: number): MemorySentence {
+  const pageWords = `${countWord(pages)} ${pages === 1 ? "page" : "pages"}`;
+  if (proposals > 0) {
+    return {
+      before: "",
+      underlined: `${cap(countWord(proposals))} ${proposals === 1 ? "page waits" : "pages wait"}`,
+      after: " for your review.",
+      sub:
+        pages === 0
+          ? "Agents cannot read it until you approve it."
+          : `${cap(pageWords)} in memory besides. Agents cannot read what waits until you approve it.`,
+    };
+  }
+  if (pages === 0) {
+    return {
+      before: "Memory is empty.",
+      underlined: "",
+      after: "",
+      sub: "Write a page, or let an agent write one as it works.",
+    };
+  }
+  return {
+    before: `${cap(pageWords)} in memory.`,
+    underlined: "",
+    after: "",
+    sub: "Your agents read them before they work.",
+  };
+}
+
+/** The crumb path split for display: "support / refund-policy.md". */
+export function crumbPath(path: string): string {
+  return path.split("/").join(" / ");
+}
+
+/**
+ * What one change did to a page, as a sentence's end: "wrote the page" (added), "changed the page",
+ * "deleted the page". A change that touched other pages too says so.
+ */
+export function changeToPageWords(change: Pick<MemoryChange, "paths">, path: string): string {
+  const mine = change.paths.find((p) => p.path === path);
+  const others = change.paths.length - (mine ? 1 : 0);
+  const verb =
+    mine?.action === "added" ? "wrote the page" : mine?.action === "deleted" ? "deleted the page" : "changed the page";
+  return others > 0 ? `${verb}, and ${others === 1 ? "1 other page" : `${others} other pages`}` : verb;
+}
+
+/**
+ * A page's text without its first heading when that heading is the title the screen already
+ * shows as its own title, so the title is not said twice. Any other text is left as it is.
+ */
+export function withoutTitleHeading(content: string, title: string | null | undefined): string {
+  const match = /^\s*#[ \t]+(.+?)[ \t]*(?:\r?\n|$)/.exec(content);
+  if (!match || !title || match[1]!.trim() !== title.trim()) return content;
+  return content.slice(match[0].length).replace(/^\s*\n/, "");
 }

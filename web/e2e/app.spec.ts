@@ -282,7 +282,7 @@ for (const vp of VIEWPORTS) {
 
       // 4. Create an agent using the built fake agent binary
       await openSection(page, vp.isPhone, "Agents");
-      await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
+      await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
       await page.getByRole("button", { name: "New agent" }).click();
       await page.getByRole("button", { name: "More settings" }).click();
       await page.getByLabel("Name").fill("Ada");
@@ -384,9 +384,10 @@ for (const vp of VIEWPORTS) {
 
       // 9. Visit Agent Detail
       await openSection(page, vp.isPhone, "Agents");
-      await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
+      await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
       await page.locator('main a[href^="/agents/"]').filter({ hasText: "Ada" }).first().click();
       await expect(page.getByRole("heading", { name: "Ada", exact: true })).toBeVisible();
+      await page.getByText("Details", { exact: true }).click();
       await expect(page.getByText("Assigned tasks (1)")).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-agent-detail`, vp);
       await saveScreenshot(page, `${vp.name}-agent-detail-light.png`);
@@ -561,10 +562,10 @@ for (const vp of VIEWPORTS) {
 
       // 1. Owner writes a page, edits it, finds it by search, and sees both changes in the feed
       await openSection(page, vp.isPhone, "Memory");
-      await expect(page.getByText("Company memory is empty")).toBeVisible();
+      await expect(page.getByRole("heading", { name: "Memory is empty." })).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-memory-empty`, vp);
 
-      await page.getByRole("button", { name: "Write the first page" }).click();
+      await page.getByRole("main").getByRole("link", { name: "New page" }).click();
       await expect(
         page.getByRole("heading", { name: "New memory page", exact: true }),
       ).toBeVisible();
@@ -592,7 +593,7 @@ for (const vp of VIEWPORTS) {
       await expect(
         page.getByRole("heading", { name: "Database Choice", exact: true }).first(),
       ).toBeVisible();
-      await expect(page.getByText("decisions/database.md")).toBeVisible();
+      await expect(page.getByText("decisions / database.md")).toBeVisible();
       expect(await page.locator("main img").count()).toBe(0);
       expect(await page.locator("main script").count()).toBe(0);
       const imgAsLink = page.getByRole("link", { name: "Architecture diagram" });
@@ -751,11 +752,8 @@ for (const vp of VIEWPORTS) {
       );
 
       // Find it by search: word appears inside a Markdown link [snapshots](https://example.com/backups)
-      await page
-        .locator('nav[aria-label="Memory sections"]')
-        .getByRole("link", { name: "Search" })
-        .click();
-      await page.getByLabel("Search memory pages").fill("snapshots");
+      await page.getByRole("main").getByRole("link", { name: "Memory", exact: true }).click();
+      await page.getByLabel("Search memory").fill("snapshots");
       await expect(page.getByText("Database Choice")).toBeVisible();
       await expect(page.getByText("decisions/database.md")).toBeVisible();
       await expect(page.locator("main mark", { hasText: "snapshots" })).toBeVisible();
@@ -767,7 +765,7 @@ for (const vp of VIEWPORTS) {
 
       // Verify both owner changes appear in the change feed
       await page
-        .locator('nav[aria-label="Memory sections"]')
+        .getByRole("navigation", { name: "Memory", exact: true })
         .getByRole("link", { name: "Changes" })
         .click();
       const changesFeed = page.getByRole("list", { name: "Memory change feed" });
@@ -828,14 +826,15 @@ for (const vp of VIEWPORTS) {
       await page.getByRole("main").getByRole("link", { name: /Document runtime notes/ }).click();
       await expect(page.getByRole("link", { name: "Handoff" })).toBeVisible();
       await page.getByRole("link", { name: "Handoff" }).click();
-      await expect(page.getByText("handoffs/task-1.md")).toBeVisible();
+      await expect(page.getByText("handoffs / task-1.md")).toBeVisible();
       await expect(
         page.getByText(/written automatically by zerohead and is replaced after each run/i),
       ).toBeVisible();
 
       // 3. Owner opens the agent's change, sees the diff, undoes it, and the page is gone
+      await page.getByRole("main").getByRole("link", { name: "Memory", exact: true }).click();
       await page
-        .locator('nav[aria-label="Memory sections"]')
+        .getByRole("navigation", { name: "Memory", exact: true })
         .getByRole("link", { name: "Changes" })
         .click();
       const agentChangeItem = page
@@ -886,8 +885,7 @@ for (const vp of VIEWPORTS) {
 
       // Confirm agent detail screen shows trust level
       await page.getByRole("main").getByRole("link", { name: /Junior/ }).first().click();
-      await expect(page.getByText("Low trust")).toBeVisible();
-      await expect(page.getByText("Low (waits for approval)")).toBeVisible();
+      await expect(page.getByText("Pages wait for your review")).toBeVisible();
 
       // Assign a task to Junior to trigger a proposal
       await openSection(page, vp.isPhone, "Tasks");
@@ -912,8 +910,8 @@ for (const vp of VIEWPORTS) {
 
       await openSection(page, vp.isPhone, "Memory");
       await page
-        .locator('nav[aria-label="Memory sections"]')
-        .getByRole("link", { name: /Proposals/ })
+        .getByRole("navigation", { name: "Memory", exact: true })
+        .getByRole("link", { name: /Waiting for review/ })
         .click();
       await expect(page.getByText("knowledge/fake-agent-note.md")).toBeVisible();
       await expect(page.getByText("Record note from fake agent")).toBeVisible();
@@ -936,7 +934,7 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByText("Fake Agent Note")).toBeVisible();
 
       await page
-        .locator('nav[aria-label="Memory sections"]')
+        .getByRole("navigation", { name: "Memory", exact: true })
         .getByRole("link", { name: "Changes" })
         .click();
       await expect(

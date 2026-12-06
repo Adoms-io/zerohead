@@ -1,17 +1,11 @@
 import { useMemo, useState } from "react";
 import { Link, useParams } from "react-router";
-import {
-  ArrowLeft,
-  Clock,
-  PauseCircle,
-  Pencil,
-  Play,
-  PlayCircle,
-} from "lucide-react";
+import { AlertTriangle, CornerDownLeft } from "lucide-react";
 import {
   useAgent,
   useAgents,
   useApprovals,
+  useCostsSummary,
   useCreateTask,
   useProjects,
   useRunAgentNow,
@@ -20,51 +14,45 @@ import {
   useUpdateAgent,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
+import { hasSeenMark } from "../api/serverInfo";
+import { AgentFace } from "../components/AgentFace";
 import { AgentForm } from "../components/AgentForm";
 import { AgentSettingsView } from "../components/agent/AgentSettingsView";
-import { useUnsavedGuard } from "../components/UnsavedGuard";
-import { AgentStatusBadge, AgentTrustBadge } from "../components/Badges";
-import { HoldNotice } from "../components/governance/HoldNotice";
+import { AgentTasksCard } from "../components/agent/AgentTasksCard";
+import { AgentConnectorsCard } from "../components/connectors/AgentConnectorsCard";
 import { Sheet } from "../components/Sheet";
 import { TaskCreateForm } from "../components/TaskCreateForm";
-import { AgentRunsCard } from "../components/agent/AgentRunsCard";
-import { AgentConnectorsCard } from "../components/connectors/AgentConnectorsCard";
-import { AgentTasksCard } from "../components/agent/AgentTasksCard";
-import {
-  Button,
-  Card,
-  ErrorState,
-  InlineAlert,
-  LoadingState,
-  OfflineState,
-} from "../components/ui";
 import { ToolNotice, useToolWaiting } from "../components/ToolNotice";
+import { useUnsavedGuard } from "../components/UnsavedGuard";
+import { ErrorState, InlineAlert, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
+import { ADAPTER_LABELS, formatDuration, formatHeartbeat, formatCostE7 } from "../lib/format";
 import { agentHolds, pendingByAgent, runNowErrorMessage } from "../lib/governance";
-import {
-  ADAPTER_LABELS,
-  formatHeartbeat,
-  getAdapterConfigRecord,
-} from "../lib/format";
+import { agentBudget, runStateWords, spendWords, spentByAgent, trustWords } from "../lib/team";
+import { useAgentLines } from "../lib/useAgentRows";
+import { useThisMonth } from "../lib/useNow";
 
+/**
+ * One agent: who it is and what it does now, what needs the owner (a hold, an approval), its
+ * instructions, its settings (a secret is only ever "set"), what it spends and its recent runs.
+ * Every other control of the old page (assigned tasks, direct reports, connectors) is under
+ * Details. The box at the bottom opens the new-task form for this agent and sends nothing.
+ */
 export function AgentDetailPage() {
   const { agentId } = useParams<{ agentId: string }>();
   const { activeCompanyId, connection, reconnectNow } = useApi();
 
   const agentQuery = useAgent(activeCompanyId, agentId ?? null);
   const agentsQuery = useAgents(activeCompanyId);
-  const tasksQuery = useTasks(
-    activeCompanyId,
-    agentId ? { assignee_agent_id: agentId } : undefined,
-  );
+  const tasksQuery = useTasks(activeCompanyId, agentId ? { assignee_agent_id: agentId } : undefined);
   const allTasksQuery = useTasks(activeCompanyId);
   const projectsQuery = useProjects(activeCompanyId);
-  const runsQuery = useRuns(
-    activeCompanyId,
-    agentId ? { agent_id: agentId } : undefined,
-  );
-
+  const runsQuery = useRuns(activeCompanyId, agentId ? { agent_id: agentId, limit: 20 } : undefined);
   const pendingApprovalsQuery = useApprovals(activeCompanyId, "pending");
+  const month = useThisMonth();
+  const costsQuery = useCostsSummary(activeCompanyId, month, "agent");
+  const { state, rows, now } = useAgentLines(activeCompanyId);
+
   const updateAgent = useUpdateAgent();
   const { confirmLeave } = useUnsavedGuard();
   const runAgentNow = useRunAgentNow();
@@ -72,81 +60,76 @@ export function AgentDetailPage() {
   const createTask = useCreateTask();
 
   const [editOpen, setEditOpen] = useState(false);
-  const [taskOpen, setTaskOpen] = useState(false);
+  const [taskTitle, setTaskTitle] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const agents = agentsQuery.data ?? [];
   const allTasks = allTasksQuery.data ?? [];
   const projects = projectsQuery.data ?? [];
-  const tasksById = useMemo(
-    () => new Map(allTasks.map((t) => [t.id, t])),
-    [allTasks],
-  );
-
-  if (agentQuery.isLoading) {
-    return <LoadingState label="Loading agent…" />;
-  }
+  const tasksById = useMemo(() => new Map(allTasks.map((t) => [t.id, t])), [allTasks]);
+  const seenMark = hasSeenMark(connection.server);
 
   const agent = agentQuery.data;
+  const crumb = (
+    <p className="crumb">
+      <Link to="/agents">Team</Link> / {agent?.name ?? "…"}
+    </p>
+  );
 
   if (!agent && !agentQuery.isError && connection.state !== "connected") {
     return (
-      <div className="space-y-4">
-        <Link
-          to="/agents"
-          className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          Back to agents
-        </Link>
-        <OfflineState resource="this agent" onReconnect={reconnectNow} />
+      <div className="home">
+        <div className="home-body">
+          <div className="col">
+            {crumb}
+            <h1 className="say">One moment.</h1>
+            <OfflineState resource="this agent" onReconnect={reconnectNow} />
+          </div>
+        </div>
       </div>
     );
   }
-
   if (agentQuery.isError || !agent || !activeCompanyId) {
     return (
-      <div className="space-y-4">
-        <Link
-          to="/agents"
-          className="inline-flex min-h-10 items-center gap-1.5 text-sm text-[var(--text-muted)] hover:text-[var(--text)]"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          Back to agents
-        </Link>
-        <ErrorState
-          title="Could not load agent"
-          message={formatErrorMessage(agentQuery.error, "This agent may not exist.")}
-          onRetry={() => void agentQuery.refetch()}
-        />
+      <div className="home">
+        <div className="home-body">
+          <div className="col">
+            {crumb}
+            <h1 className="say">{agentQuery.isError ? "Could not load this agent." : "One moment."}</h1>
+            {agentQuery.isError ? (
+              <ErrorState
+                title="Could not load agent"
+                message={formatErrorMessage(agentQuery.error, "This agent may not exist.")}
+                onRetry={() => void agentQuery.refetch()}
+              />
+            ) : (
+              <p className="sub">Loading this agent.</p>
+            )}
+          </div>
+        </div>
       </div>
     );
   }
 
-  const manager = agent.reports_to
-    ? agents.find((a) => a.id === agent.reports_to) ?? null
-    : null;
+  const line = rows.find((r) => r.agent.id === agent.id)?.line ?? null;
+  const manager = agent.reports_to ? (agents.find((a) => a.id === agent.reports_to) ?? null) : null;
   const directReports = agents.filter((a) => a.reports_to === agent.id);
-  const cfg = getAdapterConfigRecord(agent.adapter_config);
-  const model = typeof cfg.model === "string" ? cfg.model : null;
-  const assignedTasks = tasksQuery.data ?? [];
   const runs = runsQuery.data ?? [];
+  const pending = pendingApprovalsQuery.data ?? [];
+  const holds = agentHolds(agent, now, pendingByAgent(pending).get(agent.id) ?? 0);
+  const budget = agentBudget(agent.id, state.budgets.budgets);
+  const spend = spendWords(spentByAgent(costsQuery.data ?? []).get(agent.id), budget);
 
   const writtenByAgent = (() => {
     const author = agent.instructions_author;
     if (!agent.instructions || !author?.startsWith("agent:")) return null;
     const authorId = author.slice("agent:".length);
     const authorName =
-      authorId === agent.id
-        ? agent.name
-        : (agents.find((a) => a.id === authorId)?.name ?? agent.name);
+      authorId === agent.id ? agent.name : (agents.find((a) => a.id === authorId)?.name ?? agent.name);
     const at = agent.instructions_updated_at ?? agent.updated_at;
-    const date = new Date(at).toLocaleDateString("en-GB", {
-      day: "numeric",
-      month: "long",
-      year: "numeric",
-    });
+    const date = new Date(at).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
     return { name: authorName, date };
   })();
 
@@ -154,12 +137,11 @@ export function AgentDetailPage() {
     if (!activeCompanyId || !agent) return;
     setActionError(null);
     setNotice(null);
-    const next = agent.status === "active" ? "paused" : "active";
     try {
       await updateAgent.mutateAsync({
         company_id: activeCompanyId,
         agent_id: agent.id,
-        status: next,
+        status: agent.status === "active" ? "paused" : "active",
       });
     } catch (err) {
       setActionError(formatErrorMessage(err, "Could not update agent status."));
@@ -171,210 +153,277 @@ export function AgentDetailPage() {
     setActionError(null);
     setNotice(null);
     try {
-      await runAgentNow.mutateAsync({
-        company_id: activeCompanyId,
-        agent_id: agent.id,
-      });
+      await runAgentNow.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id });
       setNotice(`Wakeup queued for ${agent.name}.`);
     } catch (err) {
       setActionError(runNowErrorMessage(err, "Could not run agent."));
     }
   }
 
+  const model = (() => {
+    const value = (agent.adapter_config as Record<string, unknown> | null)?.model;
+    return typeof value === "string" && value ? value : null;
+  })();
+  const trust = trustWords(agent.trust);
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <Link
-          to="/agents"
-          className="inline-flex min-h-10 items-center gap-1.5 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
-        >
-          <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          Agents
-        </Link>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            variant="secondary"
-            disabled={updateAgent.isPending}
-            onClick={() => void toggleStatus()}
-          >
-            {agent.status === "active" ? (
-              <>
-                <PauseCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                Pause
-              </>
-            ) : (
-              <>
-                <PlayCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                Resume
-              </>
-            )}
-          </Button>
-
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={() => setEditOpen(true)}
-          >
-            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-            Edit
-          </Button>
-
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={agent.status === "paused" || runAgentNow.isPending || Boolean(toolWaiting)}
-            onClick={() => void handleRunNow()}
-          >
-            <Play className="h-3.5 w-3.5" aria-hidden="true" />
-            Run now
-          </Button>
-        </div>
-      </div>
-
-      {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
-      <ToolNotice adapter={agent.adapter} who={agent.name} />
-      {actionError ? <InlineAlert>{actionError}</InlineAlert> : null}
-
-      <HoldNotice
-        holds={agentHolds(
-          agent,
-          Date.now(),
-          pendingByAgent(pendingApprovalsQuery.data).get(agent.id) ?? 0,
-        )}
-      />
-
-      <Card className="space-y-3 p-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <h1 className="text-lg font-semibold text-[var(--text)] break-words">
-            {agent.name}
-          </h1>
-          <span className="text-sm text-[var(--text-muted)] break-words">
-            {agent.title}
-          </span>
-          <AgentStatusBadge status={agent.status} />
-          <AgentTrustBadge trust={agent.trust} />
-        </div>
-
-        <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
-          <div>
-            <dt className="text-xs text-[var(--text-muted)]">Adapter</dt>
-            <dd className="mt-0.5 font-medium text-[var(--text)]">
-              {ADAPTER_LABELS[agent.adapter]}
-              {model ? ` (${model})` : ""}
-            </dd>
-          </div>
-          <div>
-            <dt className="text-xs text-[var(--text-muted)]">Memory trust</dt>
-            <dd className="mt-0.5 font-medium text-[var(--text)]">
-              {agent.trust === "trusted"
-                ? "Trusted (writes directly)"
-                : "Low (waits for approval)"}
-            </dd>
-          </div>
-          <div>
-            <dt className="text-xs text-[var(--text-muted)]">Heartbeat</dt>
-            <dd className="mt-0.5 inline-flex items-center gap-1 font-medium text-[var(--text)]">
-              <Clock className="h-3.5 w-3.5 text-[var(--text-muted)]" aria-hidden="true" />
-              {formatHeartbeat(agent.heartbeat_interval_s)}
-            </dd>
-          </div>
-          <div>
-            <dt className="text-xs text-[var(--text-muted)]">Reports to</dt>
-            <dd className="mt-0.5 font-medium text-[var(--text)]">
-              {manager ? (
-                <Link
-                  to={`/agents/${manager.id}`}
-                  className="text-[var(--accent-text)] hover:underline"
-                >
-                  {manager.name}
-                </Link>
-              ) : (
-                "Top of org"
-              )}
-            </dd>
-          </div>
-        </dl>
-
-        <div className="border-t border-[var(--border)] pt-3">
-          <h2 className="mb-1.5 text-xs font-medium text-[var(--text-muted)]">
-            Adapter settings
-          </h2>
-          <AgentSettingsView agent={agent} />
-        </div>
-
-        {agent.instructions ? (
-          <div className="border-t border-[var(--border)] pt-3" data-testid="agent-instructions">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="text-xs font-medium text-[var(--text-muted)]">
-                Instructions
-              </h2>
-              {writtenByAgent ? (
-                <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]">
-                  <span>
-                    Written by {writtenByAgent.name} on {writtenByAgent.date}
+    <div className="home agent-page">
+      <div className="home-body">
+        <div className="col">
+          <header className="top">
+            <div className="top-text">
+              {crumb}
+              <h1 className="say say-name">{agent.name}</h1>
+              <p className="meta-row">
+                <span className="who">
+                  <AgentFace name={agent.name} ring={line?.ring ?? null} small />
+                  {agent.title.trim() || "Agent"}
+                </span>
+                {line ? (
+                  <span className="doing" data-you={line.needsYou ? "true" : undefined}>
+                    {line.text}
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setEditOpen(true)}
-                    className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg px-2 text-xs font-medium text-[var(--text)] underline underline-offset-2 hover:bg-[var(--surface-hover)] sm:min-h-8 sm:min-w-0 cursor-pointer"
-                  >
-                    Edit
-                  </button>
-                </div>
-              ) : null}
+                ) : null}
+                <span>
+                  {ADAPTER_LABELS[agent.adapter]}
+                  {model ? `, ${model}` : ""}
+                </span>
+                <span>
+                  {manager ? (
+                    <>
+                      Reports to <Link to={`/agents/${manager.id}`}>{manager.name}</Link>
+                    </>
+                  ) : (
+                    "Reports to you"
+                  )}
+                </span>
+                {spend ? <span>{spend}{budget ? " this month" : ""}</span> : null}
+              </p>
             </div>
-            <p className="mt-1 whitespace-pre-wrap break-words text-sm text-[var(--text-secondary)]">
-              {agent.instructions}
-            </p>
-          </div>
-        ) : null}
+            <div className="top-acts">
+              <button
+                type="button"
+                className="btn"
+                disabled={agent.status === "paused" || runAgentNow.isPending || Boolean(toolWaiting)}
+                onClick={() => void handleRunNow()}
+              >
+                Run now
+              </button>
+              <button
+                type="button"
+                className="btn btn-plain"
+                disabled={updateAgent.isPending}
+                onClick={() => void toggleStatus()}
+              >
+                {agent.status === "active" ? "Pause" : "Resume"}
+              </button>
+              <button type="button" className="btn btn-plain" onClick={() => setEditOpen(true)}>
+                Edit
+              </button>
+            </div>
+          </header>
 
-        {directReports.length > 0 ? (
-          <div className="border-t border-[var(--border)] pt-3">
-            <h2 className="text-xs font-medium text-[var(--text-muted)]">
-              Direct reports
-            </h2>
-            <div className="mt-1.5 flex flex-wrap gap-1.5">
-              {directReports.map((child) => (
-                <Link
-                  key={child.id}
-                  to={`/agents/${child.id}`}
-                  className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1 text-xs font-medium text-[var(--text)] hover:bg-[var(--surface-hover)]"
-                >
-                  {child.name}
-                  <span className="text-[var(--text-muted)]">{child.title}</span>
-                </Link>
+          {notice ? (
+            <InlineAlert tone="success" className="mt-4">
+              {notice}
+            </InlineAlert>
+          ) : null}
+          <ToolNotice adapter={agent.adapter} who={agent.name} className="home-note" />
+          {actionError ? <InlineAlert className="mt-4">{actionError}</InlineAlert> : null}
+
+          {holds.length > 0 ? (
+            <ul className="slips" aria-label="Why this agent is not running">
+              {holds.map((hold) => (
+                <li key={hold.key} className="slip" data-hold-rule={hold.rule}>
+                  <div className="slip-body">
+                    <p className="slip-say">{hold.title}</p>
+                    <p className="slip-meta">{hold.ends}</p>
+                  </div>
+                  {hold.to && hold.toLabel ? (
+                    <div className="slip-acts">
+                      <Link to={hold.to} className="btn btn-main">
+                        {hold.toLabel}
+                      </Link>
+                    </div>
+                  ) : null}
+                </li>
               ))}
+            </ul>
+          ) : null}
+
+          <section data-testid="agent-instructions">
+            <h2 className="label">Instructions</h2>
+            <div className="prose-box">
+              {agent.instructions ? (
+                <p>{agent.instructions}</p>
+              ) : (
+                <p>
+                  No instructions yet. {agent.name} works from the task and from company memory
+                  alone.
+                </p>
+              )}
+              {writtenByAgent ? (
+                <p className="prose-by">
+                  Written by {writtenByAgent.name} on {writtenByAgent.date}
+                </p>
+              ) : null}
+              <button type="button" className="inline-link" onClick={() => setEditOpen(true)}>
+                Edit instructions
+              </button>
             </div>
-          </div>
-        ) : null}
-      </Card>
+          </section>
 
-      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2">
-        <AgentTasksCard
-          agentName={agent.name}
-          tasks={assignedTasks}
-          loading={tasksQuery.isLoading}
-          onAssignTask={() => setTaskOpen(true)}
-        />
+          <section aria-labelledby="agent-settings-title">
+            <h2 className="label" id="agent-settings-title">
+              Settings
+            </h2>
+            <dl className="facts">
+              <div className="fact">
+                <dt>Runs with</dt>
+                <dd>{ADAPTER_LABELS[agent.adapter]}</dd>
+              </div>
+              <div className="fact">
+                <dt>Wakes</dt>
+                <dd>{formatHeartbeat(agent.heartbeat_interval_s)}</dd>
+              </div>
+              <div className="fact">
+                <dt>Memory</dt>
+                <dd>
+                  {trust.main} <span>{trust.note}</span>
+                </dd>
+              </div>
+              <div className="fact">
+                <dt>Budget</dt>
+                <dd>
+                  {budget ? (
+                    <>
+                      {spend ?? ""} <span>{budget.hard_stop ? "stops runs at the limit" : "warns at the limit"}</span>
+                    </>
+                  ) : (
+                    <>
+                      No budget of its own <Link to="/budgets">Open budgets</Link>
+                    </>
+                  )}
+                </dd>
+              </div>
+            </dl>
+            <AgentSettingsView agent={agent} />
+          </section>
 
-        <AgentRunsCard
-          agentName={agent.name}
-          runs={runs}
-          tasksById={tasksById}
-          loading={runsQuery.isLoading}
-        />
+          <section aria-labelledby="agent-runs-title">
+            <h2 className="label" id="agent-runs-title">
+              Recent runs
+            </h2>
+            {runsQuery.isLoading ? (
+              <p className="home-note">Loading its runs.</p>
+            ) : runs.length === 0 ? (
+              <p className="home-note">{agent.name} has not run yet.</p>
+            ) : (
+              <ul className="task-list agent-runs" aria-label="Recent runs">
+                {runs.map((run) => {
+                  const task = run.task_id ? tasksById.get(run.task_id) : null;
+                  const stateOf = runStateWords(run, now, seenMark);
+                  const cost = formatCostE7(run.cost_e7) ?? (run.estimated_cost_e7 ? `${formatCostE7(run.estimated_cost_e7)} (estimate)` : null);
+                  const title = task
+                    ? task.title
+                    : run.task_id
+                      ? `Task ${run.task_id.slice(0, 8)}`
+                      : "A general wake-up";
+                  return (
+                    <li key={run.id}>
+                      <Link to={`/runs/${run.id}`} className="task-row">
+                        <span className="task-main">
+                          <span className="task-title">{title}</span>
+                          <span className="task-sub">
+                            {task ? `Task ${task.number}. ` : ""}
+                            {formatDuration(run.started_at, run.finished_at, now)}
+                          </span>
+                        </span>
+                        <span className="task-state" data-tone={stateOf.tone === "plain" ? undefined : stateOf.tone}>
+                          {stateOf.alert ? (
+                            <AlertTriangle className="alert-icon" aria-hidden="true" />
+                          ) : (
+                            <span
+                              className="dot"
+                              data-tone={stateOf.tone === "plain" ? undefined : stateOf.tone}
+                              aria-hidden="true"
+                            />
+                          )}
+                          {stateOf.text}
+                        </span>
+                        <span className="task-cost" aria-hidden={cost ? undefined : true}>
+                          {cost ?? ""}
+                        </span>
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+
+          <details className="task-details">
+            <summary>Details</summary>
+            <div className="agent-more">
+              <AgentTasksCard
+                agentName={agent.name}
+                tasks={tasksQuery.data ?? []}
+                loading={tasksQuery.isLoading}
+                onAssignTask={() => setTaskTitle("")}
+              />
+              {directReports.length > 0 ? (
+                <section>
+                  <h2 className="label">Direct reports</h2>
+                  <ul className="task-list">
+                    {directReports.map((child) => (
+                      <li key={child.id}>
+                        <Link to={`/agents/${child.id}`} className="task-row">
+                          <span className="task-main">
+                            <span className="task-title">{child.name}</span>
+                            <span className="task-sub">{child.title}</span>
+                          </span>
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              ) : null}
+              <AgentConnectorsCard agentId={agent.id} />
+            </div>
+          </details>
+        </div>
       </div>
 
-      <AgentConnectorsCard agentId={agent.id} />
+      <div className="home-dock">
+        <div className="col">
+          <form
+            className="write"
+            onSubmit={(e) => {
+              e.preventDefault();
+              setTaskTitle(draft.trim());
+            }}
+          >
+            <label className="sr-only" htmlFor="agent-new-task">
+              {`Give ${agent.name} a task`}
+            </label>
+            <input
+              id="agent-new-task"
+              type="text"
+              placeholder={`Give ${agent.name} a task`}
+              autoComplete="off"
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+            />
+            <button type="submit" className="icon-btn" aria-label="Create the task">
+              <CornerDownLeft className="icon" aria-hidden="true" />
+            </button>
+          </form>
+        </div>
+      </div>
 
       <Sheet
         open={editOpen}
-        onOpenChange={(open) =>
-          open ? setEditOpen(true) : confirmLeave(() => setEditOpen(false))
-        }
+        onOpenChange={(open) => (open ? setEditOpen(true) : confirmLeave(() => setEditOpen(false)))}
         title={`Edit ${agent.name}`}
       >
         <AgentForm
@@ -392,8 +441,10 @@ export function AgentDetailPage() {
       </Sheet>
 
       <Sheet
-        open={taskOpen}
-        onOpenChange={setTaskOpen}
+        open={taskTitle !== null}
+        onOpenChange={(open) => {
+          if (!open) setTaskTitle(null);
+        }}
         title={`New task for ${agent.name}`}
       >
         <TaskCreateForm
@@ -402,12 +453,14 @@ export function AgentDetailPage() {
           projects={projects}
           tasks={allTasks}
           defaultAssigneeId={agent.id}
+          defaultTitle={taskTitle ?? ""}
           submitting={createTask.isPending}
           onSubmit={async (params) => {
             await createTask.mutateAsync(params);
-            setTaskOpen(false);
+            setDraft("");
+            setTaskTitle(null);
           }}
-          onCancel={() => setTaskOpen(false)}
+          onCancel={() => setTaskTitle(null)}
         />
       </Sheet>
     </div>

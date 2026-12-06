@@ -469,9 +469,9 @@ describe("NewAgentDialog and agent onboarding", () => {
     const writtenLine = await screen.findByText(/Written by Ada on 2 December 2026/);
     expect(writtenLine).toBeInTheDocument();
 
-    // Click Edit next to the Written by line to open the existing form.
+    // Click Edit instructions under the Written by line to open the existing form.
     const instrSection = writtenLine.closest("[data-testid='agent-instructions']")!;
-    await user.click(within(instrSection as HTMLElement).getByRole("button", { name: "Edit" }));
+    await user.click(within(instrSection as HTMLElement).getByRole("button", { name: "Edit instructions" }));
 
     const field = await screen.findByLabelText("Instructions");
     await user.clear(field);

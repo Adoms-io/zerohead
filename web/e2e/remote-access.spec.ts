@@ -25,7 +25,7 @@ for (const vp of VIEWPORTS) {
       const card = page.getByTestId("remote-access");
       await expect(card).toBeVisible();
       await expect(card).toContainText("not linked to zerohead Connect");
-      await expect(card.getByLabel("Link command", { exact: true })).toHaveText("zerohead connect --url <address>");
+      await expect(card.getByLabel("Link command", { exact: true })).toHaveText("zerohead connect");
       await expect(card.getByRole("button", { name: /Copy: Link command/ })).toBeVisible();
       await expect(card).toContainText("Replace <address> with the address of your Connect service");
       await expect(card).not.toContainText("zerohead disconnect");

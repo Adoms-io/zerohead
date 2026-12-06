@@ -69,7 +69,7 @@ for (const vp of VIEWPORTS) {
       });
 
       await openSection(page, vp.isPhone, "Team");
-      await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
+      await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
       await expect(page.getByRole("main").getByRole("link", { name: /Ada/ })).toBeVisible();
 
       // Open the full-screen step-by-step onboarding flow.
@@ -163,7 +163,7 @@ for (const vp of VIEWPORTS) {
       await rpc(page, "harness.disconnect", { harness: "opencode" });
       await rpc(page, "harness.disconnect", { harness: "pi" });
       await page.goto(`${server.baseUrl}/agents`);
-      await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
+      await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
       await page.getByRole("button", { name: "New agent" }).click();
       const threeDialog = page.getByRole("dialog");
       await threeDialog.getByLabel("Name").fill("Cy");
@@ -185,7 +185,7 @@ for (const vp of VIEWPORTS) {
       await rpc(page, "harness.disconnect", { harness: "cursor" });
       await rpc(page, "harness.disconnect", { harness: "codex" });
       await page.reload();
-      await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
+      await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
       await page.getByRole("button", { name: "New agent" }).click();
       const oneDialog = page.getByRole("dialog");
       await expect(oneDialog.getByText("1 of 2")).toBeVisible();
@@ -252,7 +252,7 @@ test("records a short desktop video of the full-screen New agent flow", async ({
     });
 
     await openSection(page, false, "Team");
-    await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
+    await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
     await page.waitForTimeout(350);
 
     await page.getByRole("button", { name: "New agent" }).click();

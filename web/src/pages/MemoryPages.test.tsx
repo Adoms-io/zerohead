@@ -184,11 +184,18 @@ describe("Memory screens", () => {
       sockets[0]!.triggerOpen();
     });
 
-    // Useful empty state with first-page button
-    expect(await screen.findByText("Company memory is empty")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: /Write the first page/i }),
-    ).toBeInTheDocument();
+    // A page that waits for review is what the title says, and its slip is on the screen
+    const title = () => screen.getByRole("heading", { level: 1 });
+    await waitFor(() => expect(title()).toHaveTextContent("One page waits for your review."));
+    const slips = within(screen.getByRole("main")).getByRole("list", {
+      name: "Memory pages waiting for your review",
+    });
+    expect(slips).toHaveTextContent("Junior wrote a memory page, Draft.");
+    expect(within(slips).getByRole("link", { name: "Read it" })).toHaveAttribute(
+      "href",
+      "/memory/proposals",
+    );
+    expect(within(screen.getByRole("main")).getByRole("link", { name: "New page" })).toBeInTheDocument();
 
     // A proposal needs the owner: it is counted on Home (desktop + phone)
     expect(screen.getByTestId("needs-count-desktop")).toHaveTextContent("1");
@@ -245,6 +252,8 @@ describe("Memory screens", () => {
       expect(screen.queryByTestId("needs-count-desktop")).toBeNull();
       expect(screen.queryByTestId("needs-count-mobile")).toBeNull();
     });
+    // Nothing waits and nothing is written: memory says it is empty
+    await waitFor(() => expect(title()).toHaveTextContent("Memory is empty."));
 
     // Populate pages with server-supplied changed_at & changed_by (no memory.changes call needed)
     const now = Date.now() - 30_000;
@@ -285,12 +294,13 @@ describe("Memory screens", () => {
     });
 
     expect(await screen.findByText("Tech Stack")).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "decisions/" })).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "handoffs/" })).toBeInTheDocument();
-    expect(within(screen.getByRole("main")).getByText(/Ada/)).toBeInTheDocument();
-    expect(
-      screen.getByText(/Written by zerohead; replaced after each run/i),
-    ).toBeInTheDocument();
+    await waitFor(() => expect(title()).toHaveTextContent("Two pages in memory."));
+    const list = within(screen.getByRole("main")).getByRole("list", { name: "Memory pages" });
+    expect(within(list).getAllByRole("link")).toHaveLength(2);
+    expect(within(list).getByText("decisions/stack.md")).toBeInTheDocument();
+    expect(within(list).getByText("handoffs/task-1.md")).toBeInTheDocument();
+    expect(within(list).getByText(/^Ada, /)).toBeInTheDocument();
+    expect(within(list).getByText(/^zerohead, /)).toBeInTheDocument();
     expect(changesCalls).toBe(0);
   });
 
@@ -363,9 +373,8 @@ describe("Memory screens", () => {
     expect(screen.queryByText("Tasks page")).toBeNull();
     expect(screen.getByLabelText("Markdown content")).toHaveValue(expectedDraft);
 
-    // 3. Memory tab (Search) asks first; staying keeps text
-    const memNav = screen.getByRole("navigation", { name: "Memory sections" });
-    await user.click(within(memNav).getByRole("link", { name: "Search" }));
+    // 3. The crumb back to Memory asks first; staying keeps text
+    await user.click(within(screen.getByRole("main")).getByRole("link", { name: "Memory" }));
     const tabDialog = await screen.findByRole("dialog");
     await user.click(within(tabDialog).getByRole("button", { name: "Keep editing" }));
     expect(screen.getByLabelText("Markdown content")).toHaveValue(expectedDraft);
@@ -499,7 +508,7 @@ describe("Memory screens", () => {
     await user.type(screen.getByLabelText("File name"), "fresh");
     await user.click(screen.getByRole("button", { name: "Create page" }));
 
-    expect(await screen.findByText("decisions/fresh.md")).toBeInTheDocument();
+    expect(await screen.findByText(/decisions \/ fresh\.md/)).toBeInTheDocument();
     expect(writesSent[1]?.base_revision).toBe("absent");
   });
 
@@ -591,7 +600,8 @@ describe("Memory screens", () => {
     });
 
     expect(await screen.findByText("Original content.")).toBeInTheDocument();
-    expect(screen.getByText(/Last changed by/i)).toHaveTextContent("You");
+    expect(within(screen.getByRole("main")).getByText(/^Changed /)).toBeInTheDocument();
+    expect(within(screen.getByRole("main")).getAllByText("You").length).toBeGreaterThan(0);
 
     await user.click(screen.getByRole("button", { name: "Edit" }));
     const textarea = screen.getByLabelText("Markdown content");

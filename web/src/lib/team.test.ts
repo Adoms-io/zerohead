@@ -1,0 +1,255 @@
+import { describe, expect, it } from "vitest";
+import type { Agent, Budget, CostSummaryRow, Run } from "../api/types";
+import {
+  agentBudget,
+  leadsWords,
+  reportsToWords,
+  roleWords,
+  runStateWords,
+  spendWords,
+  spentByAgent,
+  teamCounts,
+  teamRows,
+  teamSentence,
+  trustWords,
+} from "./team";
+
+const NOW = Date.UTC(2026, 11, 6, 12, 0, 0);
+
+function agent(id: string, name: string, extra: Partial<Agent> = {}): Agent {
+  return {
+    id,
+    name,
+    title: "Engineer",
+    reports_to: null,
+    adapter: "claude_code",
+    adapter_config: {},
+    status: "active",
+    trust: "trusted",
+    heartbeat_interval_s: null,
+    instructions: "",
+    created_at: 1,
+    updated_at: 1,
+    ...extra,
+  };
+}
+
+describe("teamRows", () => {
+  it("puts each manager above its reports, oldest first", () => {
+    const rows = teamRows([
+      agent("dee", "Dee", { created_at: 4 }),
+      agent("cy", "Cy", { created_at: 3, reports_to: "ada" }),
+      agent("bo", "Bo", { created_at: 2, reports_to: "ada" }),
+      agent("ada", "Ada", { created_at: 1 }),
+    ]);
+    expect(rows.map((r) => [r.agent.name, r.depth])).toEqual([
+      ["Ada", 0],
+      ["Bo", 1],
+      ["Cy", 1],
+      ["Dee", 0],
+    ]);
+    expect(rows[1]!.manager?.name).toBe("Ada");
+    expect(rows[0]!.reports.map((a) => a.name)).toEqual(["Bo", "Cy"]);
+  });
+
+  it("goes down as many levels as there are", () => {
+    const rows = teamRows([
+      agent("a", "A", { created_at: 1 }),
+      agent("b", "B", { created_at: 2, reports_to: "a" }),
+      agent("c", "C", { created_at: 3, reports_to: "b" }),
+    ]);
+    expect(rows.map((r) => r.depth)).toEqual([0, 1, 2]);
+  });
+
+  it("shows an agent whose manager is not in the company at the top", () => {
+    const rows = teamRows([agent("a", "A", { reports_to: "gone" })]);
+    expect(rows.map((r) => [r.agent.name, r.depth, r.manager])).toEqual([["A", 0, null]]);
+  });
+
+  it("loses nobody when a chain of managers loops back on itself", () => {
+    const rows = teamRows([
+      agent("a", "A", { created_at: 1, reports_to: "b" }),
+      agent("b", "B", { created_at: 2, reports_to: "a" }),
+      agent("c", "C", { created_at: 3, reports_to: "c" }),
+    ]);
+    expect(rows.map((r) => r.agent.name).sort()).toEqual(["A", "B", "C"]);
+    expect(rows).toHaveLength(3);
+  });
+
+  it("orders agents made at the same time by name, so the order does not move", () => {
+    const rows = teamRows([agent("2", "Bo"), agent("1", "Ada")]);
+    expect(rows.map((r) => r.agent.name)).toEqual(["Ada", "Bo"]);
+  });
+});
+
+describe("words about reporting lines", () => {
+  it("says who an agent leads", () => {
+    expect(leadsWords([])).toBeNull();
+    expect(leadsWords([{ name: "Bo" }])).toBe("Leads Bo.");
+    expect(leadsWords([{ name: "Bo" }, { name: "Cy" }])).toBe("Leads Bo and Cy.");
+    expect(leadsWords([{ name: "Bo" }, { name: "Cy" }, { name: "Dee" }])).toBe("Leads Bo, Cy and Dee.");
+    expect(leadsWords([{ name: "Bo" }, { name: "Cy" }, { name: "Dee" }, { name: "Ed" }])).toBe(
+      "Leads Bo, Cy and 2 more.",
+    );
+  });
+
+  it("says who an agent reports to", () => {
+    expect(reportsToWords(null)).toBe("Reports to you");
+    expect(reportsToWords({ name: "Ada" })).toBe("Reports to Ada");
+  });
+});
+
+describe("roleWords", () => {
+  it("ends the role with a full stop only when more follows", () => {
+    expect(roleWords("Engineer")).toBe("Engineer");
+    expect(roleWords("Engineer", null, null)).toBe("Engineer");
+    expect(roleWords("Engineer", "Reports to Ada.", "Leads Bo.")).toBe("Engineer. Reports to Ada. Leads Bo.");
+    expect(roleWords("Head of Ops.", "Leads Bo.")).toBe("Head of Ops. Leads Bo.");
+    expect(roleWords("  ", "Leads Bo.")).toBe("Agent. Leads Bo.");
+  });
+});
+
+describe("teamSentence", () => {
+  const counts = (c: Partial<ReturnType<typeof teamCounts>>) => ({ total: 4, needsYou: 0, working: 0, paused: 0, ...c });
+
+  it("says there are no agents, and what to do", () => {
+    expect(teamSentence(counts({ total: 0 }))).toMatchObject({
+      before: "No agents yet.",
+      sub: "Add one, give it a role, and it picks up tasks.",
+    });
+  });
+
+  it("puts what needs the owner first, the count underlined", () => {
+    expect(teamSentence(counts({ needsYou: 2, working: 1 }))).toEqual({
+      before: "",
+      underlined: "Two agents",
+      after: " need you.",
+      sub: "Four agents in all, one working.",
+    });
+    expect(teamSentence(counts({ needsYou: 1 }))).toMatchObject({ underlined: "One agent", after: " needs you." });
+  });
+
+  it("says who is at work when nothing needs the owner", () => {
+    expect(teamSentence(counts({ working: 2 }))).toMatchObject({
+      before: "Two agents are at work.",
+      sub: "Four agents in all. Nothing needs you.",
+    });
+    expect(teamSentence(counts({ total: 1, working: 1 })).before).toBe("One agent is at work.");
+  });
+
+  it("says the team is quiet, and who is paused", () => {
+    expect(teamSentence(counts({}))).toMatchObject({
+      before: "Four agents are quiet.",
+      sub: "Nobody is working and nothing needs you.",
+    });
+    expect(teamSentence(counts({ total: 1 })).before).toBe("One agent is quiet.");
+    expect(teamSentence(counts({ paused: 1 })).sub).toContain("one paused");
+  });
+
+  it("counts in words up to twelve, then digits", () => {
+    expect(teamSentence(counts({ total: 13, working: 12 })).before).toBe("Twelve agents are at work.");
+    expect(teamSentence(counts({ total: 13, needsYou: 13 })).underlined).toBe("13 agents");
+  });
+
+  it("counts from each agent's own line", () => {
+    expect(
+      teamCounts([
+        { agent: { status: "active" }, line: { needsYou: true, ring: "you" } },
+        { agent: { status: "active" }, line: { needsYou: false, ring: "working" } },
+        { agent: { status: "paused" }, line: { needsYou: false, ring: null } },
+      ]),
+    ).toEqual({ total: 3, needsYou: 1, working: 1, paused: 1 });
+  });
+});
+
+describe("spend against a budget", () => {
+  const budget = (agentId: string, scope: Budget["scope"] = "agent"): Budget => ({
+    id: `b-${agentId}`,
+    scope,
+    agent_id: scope === "agent" ? agentId : null,
+    limit_e7: 500_000_000,
+    warn_percent: 80,
+    hard_stop: true,
+    reservation_e7: 0,
+    created_at: 1,
+    updated_at: 1,
+  });
+  const row = (agentId: string, cost: number, estimate = 0): CostSummaryRow => ({
+    agent_id: agentId,
+    cost_e7: cost,
+    estimated_cost_e7: estimate,
+    unpriced_input_tokens: 0,
+    unpriced_output_tokens: 0,
+  });
+
+  it("finds an agent's own budget, never the company's", () => {
+    expect(agentBudget("a", [budget("a"), budget("b")])?.id).toBe("b-a");
+    expect(agentBudget("a", [budget("x", "company")])).toBeNull();
+  });
+
+  it("adds an agent's priced spend and its estimate, exactly", () => {
+    const spent = spentByAgent([row("a", 124_000_000, 3_000_000), row("b", 1)]);
+    expect(spent.get("a")).toBe(127_000_000);
+    expect(spent.get("b")).toBe(1);
+  });
+
+  it("says spend of a budget, spend alone, or nothing", () => {
+    expect(spendWords(124_000_000, budget("a"))).toBe("$12.40 of $50.00");
+    expect(spendWords(undefined, budget("a"))).toBe("$0.00 of $50.00");
+    expect(spendWords(124_000_000, null)).toBe("$12.40 this month");
+    expect(spendWords(undefined, null)).toBeNull();
+    expect(spendWords(0, null)).toBeNull();
+  });
+});
+
+describe("runStateWords", () => {
+  const run = (status: Run["status"], extra: Partial<Run> = {}): Run => ({
+    id: "r",
+    agent_id: "a",
+    task_id: null,
+    status,
+    started_at: NOW - 180_000,
+    finished_at: status === "running" ? null : NOW - 600_000,
+    exit_code: null,
+    error: null,
+    session_id: null,
+    result_text: null,
+    input_tokens: null,
+    output_tokens: null,
+    cost_e7: null,
+    created_at: NOW - 180_000,
+    updated_at: NOW - 600_000,
+    ...extra,
+  });
+
+  it("says how long a run has gone on, in water", () => {
+    expect(runStateWords(run("running"), NOW)).toEqual({ text: "Running, 3 min", tone: "alive" });
+  });
+
+  it("says a failed run the owner has not opened in amber, and an opened one with an alert", () => {
+    expect(runStateWords(run("failed"), NOW)).toEqual({ text: "Failed", tone: "you" });
+    expect(runStateWords(run("failed", { seen_at: NOW }), NOW)).toEqual({
+      text: "Failed 10 minutes ago",
+      tone: "plain",
+      alert: true,
+    });
+  });
+
+  it("does not make a failure amber on a computer without the seen mark", () => {
+    expect(runStateWords(run("failed"), NOW, false).tone).toBe("plain");
+  });
+
+  it("says how a finished, stopped or timed out run ended", () => {
+    expect(runStateWords(run("succeeded"), NOW).text).toBe("Finished 10 minutes ago");
+    expect(runStateWords(run("cancelled"), NOW).text).toBe("Stopped 10 minutes ago");
+    expect(runStateWords(run("timed_out"), NOW).text).toBe("Timed out 10 minutes ago");
+    expect(runStateWords(run("queued"), NOW).text).toBe("Starting");
+  });
+});
+
+describe("trustWords", () => {
+  it("says whether an agent's pages wait for review", () => {
+    expect(trustWords("trusted").main).toBe("Writes pages directly");
+    expect(trustWords("low").main).toBe("Pages wait for your review");
+  });
+});
