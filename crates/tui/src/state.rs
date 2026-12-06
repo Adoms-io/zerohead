@@ -331,6 +331,9 @@ pub struct AppState {
     pub follow: follow::Follow,
     pub team: crate::team::Team,
     pub memory: crate::memory::Memory,
+    pub spending: crate::spending::Spending,
+    pub connectors: crate::connectors::Connectors,
+    pub activity: crate::activity::ActivityState,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -449,6 +452,18 @@ pub enum ActionResult {
         proposal_id: String,
         result: Result<(), String>,
     },
+    Spending {
+        company_id: CompanyId,
+        result: crate::spending::SpendResult,
+    },
+    Connectors {
+        company_id: CompanyId,
+        result: crate::connectors::ConnResult,
+    },
+    Activity {
+        company_id: CompanyId,
+        result: crate::activity::ActivityResult,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -501,6 +516,9 @@ impl Default for AppState {
             follow: follow::Follow::default(),
             team: crate::team::Team::default(),
             memory: crate::memory::Memory::default(),
+            spending: crate::spending::Spending::default(),
+            connectors: crate::connectors::Connectors::default(),
+            activity: crate::activity::ActivityState::default(),
         }
     }
 }
@@ -1125,7 +1143,7 @@ const MONTHS_SHORT: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -1966,6 +1984,54 @@ impl AppState {
                 }
                 ActionPostEffect::None
             }
+            ActionResult::Spending { company_id, result } => {
+                if !self.same_company(&company_id) {
+                    return ActionPostEffect::None;
+                }
+                let applied = crate::spending::apply(&mut self.spending, result);
+                if let Some(id) = applied.removed_budget {
+                    self.company_data.budgets.budgets.retain(|b| b.id != id);
+                }
+                if let Some(notice) = applied.notice {
+                    self.status_notice = Some(notice);
+                }
+                let rows = self.spending.row_count(self.company_data.agents.len());
+                self.spending.index = self.spending.index.min(rows.saturating_sub(1));
+                if applied.refresh || applied.agents_changed {
+                    ActionPostEffect::RefreshCompanySummary
+                } else {
+                    ActionPostEffect::None
+                }
+            }
+            ActionResult::Connectors { company_id, result } => {
+                if !self.same_company(&company_id) {
+                    return ActionPostEffect::None;
+                }
+                let applied = crate::connectors::apply(&mut self.connectors, &company_id, result);
+                if let Some(notice) = applied.notice {
+                    self.status_notice = Some(notice);
+                }
+                if applied.calls.is_empty() {
+                    ActionPostEffect::None
+                } else {
+                    ActionPostEffect::Calls(
+                        applied
+                            .calls
+                            .into_iter()
+                            .map(|call| Call::Connectors {
+                                company_id: company_id.clone(),
+                                call,
+                            })
+                            .collect(),
+                    )
+                }
+            }
+            ActionResult::Activity { company_id, result } => {
+                if self.same_company(&company_id) {
+                    self.activity.apply(result);
+                }
+                ActionPostEffect::None
+            }
         }
     }
 
@@ -2240,6 +2306,21 @@ impl AppState {
         }
         if self.screen == Screen::Memory
             && let Some(action) = self.memory_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Spending
+            && let Some(action) = self.spending_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Connectors
+            && let Some(action) = self.connectors_key(key)
+        {
+            return action;
+        }
+        if self.screen == Screen::Activity
+            && let Some(action) = self.activity_key(key)
         {
             return action;
         }
@@ -2787,6 +2868,21 @@ impl AppState {
             self.scroll_rows.set(0);
             return KeyAction::None;
         }
+        if self.screen == Screen::Connectors && screen == Screen::Connectors {
+            self.connectors.leave();
+            self.scroll = 0;
+            self.tail_follow = false;
+            self.scroll_rows.set(0);
+            return KeyAction::None;
+        }
+        // Leaving a screen drops what was typed and not sent (a credential among it).
+        if screen != Screen::Connectors {
+            self.connectors.overlay = None;
+            self.connectors.latch = None;
+        }
+        if screen != Screen::Spending {
+            self.spending.overlay = None;
+        }
         if screen != Screen::Memory {
             self.memory.leave_subscreen();
         }
@@ -2820,7 +2916,7 @@ impl AppState {
         if screen == Screen::Approvals {
             self.start_decided_load()
         } else {
-            KeyAction::None
+            self.open_screen_calls(screen)
         }
     }
 
@@ -2948,6 +3044,146 @@ impl AppState {
             crate::memory::MemoryEffect::Reload(calls) if calls.is_empty() => KeyAction::Refresh,
             crate::memory::MemoryEffect::Reload(calls) => KeyAction::ReloadWith(calls),
         })
+    }
+
+    fn spending_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let effect = {
+            let view = crate::spending::SpendView {
+                company_id: &company_id,
+                agents: &self.company_data.agents,
+                budgets: &self.company_data.budgets.budgets,
+                fault: self.company_data.budgets.fault.as_ref(),
+                now_ms: zerohead_core::now_ms(),
+            };
+            crate::spending::on_key(&mut self.spending, key, &view)?
+        };
+        let wrap = |calls: Vec<crate::spending::SpendCall>| -> Vec<Call> {
+            calls
+                .into_iter()
+                .map(|call| Call::Spending {
+                    company_id: company_id.clone(),
+                    call,
+                })
+                .collect()
+        };
+        Some(match effect {
+            crate::spending::SpendEffect::Handled => KeyAction::None,
+            crate::spending::SpendEffect::Notice(message) => {
+                self.status_notice = Some(message);
+                KeyAction::None
+            }
+            crate::spending::SpendEffect::Calls(calls) => calls_action(wrap(calls)),
+            crate::spending::SpendEffect::Reload(calls) if calls.is_empty() => KeyAction::Refresh,
+            crate::spending::SpendEffect::Reload(calls) => KeyAction::ReloadWith(wrap(calls)),
+            crate::spending::SpendEffect::OpenBudget(None) => {
+                self.open_budget_for(BudgetScope::Company, None);
+                KeyAction::None
+            }
+            crate::spending::SpendEffect::OpenBudget(Some(agent_id)) => {
+                let agent = self
+                    .company_data
+                    .agents
+                    .iter()
+                    .find(|a| a.id == agent_id)
+                    .cloned();
+                self.open_budget_for(BudgetScope::Agent, agent.as_ref());
+                KeyAction::None
+            }
+            crate::spending::SpendEffect::Acknowledge => {
+                if let Some(fault) = self.company_data.budgets.fault.clone() {
+                    self.dialog = Some(Dialog::AcknowledgeFault(AcknowledgeDialog::new(
+                        company_id, fault,
+                    )));
+                }
+                KeyAction::None
+            }
+        })
+    }
+
+    fn connectors_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let effect = {
+            let view = crate::connectors::ConnView {
+                company_id: &company_id,
+                agents: &self.company_data.agents,
+            };
+            crate::connectors::on_key(&mut self.connectors, key, &view)?
+        };
+        let wrap = |calls: Vec<crate::connectors::ConnCall>| -> Vec<Call> {
+            calls
+                .into_iter()
+                .map(|call| Call::Connectors {
+                    company_id: company_id.clone(),
+                    call,
+                })
+                .collect()
+        };
+        Some(match effect {
+            crate::connectors::ConnEffect::Handled => KeyAction::None,
+            crate::connectors::ConnEffect::Notice(message) => {
+                self.status_notice = Some(message);
+                KeyAction::None
+            }
+            crate::connectors::ConnEffect::Calls(calls) => calls_action(wrap(calls)),
+            crate::connectors::ConnEffect::Reload(calls) if calls.is_empty() => KeyAction::Refresh,
+            crate::connectors::ConnEffect::Reload(calls) => KeyAction::ReloadWith(wrap(calls)),
+        })
+    }
+
+    fn activity_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
+        let company_id = self.active_company_id.clone()?;
+        let effect = self.activity.on_key(key, &company_id)?;
+        Some(match effect {
+            crate::activity::ActivityEffect::Handled => KeyAction::None,
+            crate::activity::ActivityEffect::Calls(calls) => calls_action(
+                calls
+                    .into_iter()
+                    .map(|call| Call::Activity {
+                        company_id: company_id.clone(),
+                        call,
+                    })
+                    .collect(),
+            ),
+        })
+    }
+
+    /// What a screen asks for when the owner opens it, once.
+    fn open_screen_calls(&mut self, screen: Screen) -> KeyAction {
+        let Some(company_id) = self.active_company_id.clone() else {
+            return KeyAction::None;
+        };
+        let calls: Vec<Call> = match screen {
+            Screen::Spending => self
+                .spending
+                .ensure_tab(&company_id, zerohead_core::now_ms())
+                .into_iter()
+                .map(|call| Call::Spending {
+                    company_id: company_id.clone(),
+                    call,
+                })
+                .collect(),
+            Screen::Connectors => self
+                .connectors
+                .ensure_loaded(&company_id)
+                .into_iter()
+                .map(|call| Call::Connectors {
+                    company_id: company_id.clone(),
+                    call,
+                })
+                .collect(),
+            Screen::Activity => self
+                .activity
+                .ensure_loaded(&company_id)
+                .into_iter()
+                .map(|call| Call::Activity {
+                    company_id: company_id.clone(),
+                    call,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        calls_action(calls)
     }
 
     fn map_team(&mut self, effect: crate::team::TeamEffect) -> KeyAction {
@@ -3105,9 +3341,23 @@ impl AppState {
                 self.company_data.budgets.fault = None;
                 EventSideEffect::RefreshCompanySummary
             }
-            Event::BudgetIncident { .. }
-            | Event::UsageLimited { .. }
-            | Event::UsageCleared { .. } => EventSideEffect::RefreshCompanySummary,
+            Event::BudgetIncident { incident } => {
+                self.spending.note_incident(incident);
+                EventSideEffect::RefreshCompanySummary
+            }
+            Event::UsageLimited { .. } | Event::UsageCleared { .. } => {
+                self.spending.note_usage_changed();
+                EventSideEffect::RefreshCompanySummary
+            }
+            Event::ConnectorCreated { .. }
+            | Event::ConnectorUpdated { .. }
+            | Event::ConnectorDeleted { .. }
+            | Event::ConnectorGranted { .. }
+            | Event::ConnectorRevoked { .. }
+            | Event::ConnectorCall { .. } => {
+                self.connectors.note_event(&frame.event);
+                EventSideEffect::None
+            }
             _ => EventSideEffect::None,
         }
     }
@@ -4427,5 +4677,171 @@ mod tests {
         assert_eq!(effect, EventSideEffect::RefreshCompanySummary);
         assert!(app.memory.page_stale);
         assert_eq!(app.memory.changes[0].id, "fresh");
+    }
+
+    // ---- Milestone 7: Spending, Connectors, Activity ----
+
+    #[test]
+    fn spending_connectors_and_activity_load_once_and_never_mark_failed_runs_seen() {
+        let mut app = memory_app();
+        let mut all_calls: Vec<Call> = Vec::new();
+        let mut run = |app: &mut AppState, code: KeyCode| -> Vec<Call> {
+            let action = press(app, code);
+            let calls = calls_in(&action).to_vec();
+            all_calls.extend(calls.iter().cloned());
+            calls
+        };
+        // Spending asks for the incidents once.
+        let first = run(&mut app, KeyCode::Char('7'));
+        assert_eq!(app.screen, Screen::Spending);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(matches!(
+            &first[0],
+            Call::Spending {
+                call: crate::spending::SpendCall::Incidents(_),
+                ..
+            }
+        ));
+        run(&mut app, KeyCode::Char('1'));
+        assert!(
+            run(&mut app, KeyCode::Char('7')).is_empty(),
+            "the incidents are not asked for twice"
+        );
+        // The tabs load what they show.
+        assert_eq!(run(&mut app, KeyCode::Char('o')).len(), 1);
+        assert_eq!(run(&mut app, KeyCode::Char('u')).len(), 1);
+        // Connectors: the list, the grants and the presets, once.
+        let conn = run(&mut app, KeyCode::Char('8'));
+        assert_eq!(conn.len(), 3, "{conn:?}");
+        run(&mut app, KeyCode::Char('1'));
+        assert!(run(&mut app, KeyCode::Char('8')).is_empty());
+        // Activity: the first page.
+        let act = run(&mut app, KeyCode::Char('9'));
+        assert!(matches!(
+            act.as_slice(),
+            [Call::Activity {
+                call: crate::activity::ActivityCall::List { limit: 50, .. },
+                ..
+            }]
+        ));
+        assert!(
+            all_calls
+                .iter()
+                .all(|call| !matches!(call, Call::MarkSeen(_))),
+            "{all_calls:?}"
+        );
+        assert!(app.browse.seen_inflight.is_empty());
+        assert_eq!(app.company_data.unseen_failed.len(), 1);
+    }
+
+    #[test]
+    fn a_result_for_another_company_is_dropped_and_the_budget_form_asks_before_it_sends() {
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('7'));
+        // An answer that belongs to another company changes nothing.
+        let other = zerohead_core::CompanyId::from("other");
+        app.apply_action_result(ActionResult::Spending {
+            company_id: other,
+            result: crate::spending::SpendResult::Usage(Ok(vec![])),
+        });
+        assert!(app.spending.windows.is_none());
+        // Enter on the company row opens the form; nothing is sent by opening it.
+        let action = press(&mut app, KeyCode::Enter);
+        assert_eq!(action, KeyAction::None);
+        assert!(matches!(app.dialog, Some(Dialog::Budget(_))));
+    }
+
+    #[test]
+    fn k_acknowledges_only_through_the_confirmation_dialog() {
+        let mut app = memory_app();
+        app.company_data.budgets.fault = Some(zerohead_core::governance::SpendFault {
+            raised_at: 1,
+            run_id: None,
+            detail: "Locked.".into(),
+        });
+        press(&mut app, KeyCode::Char('7'));
+        let action = press(&mut app, KeyCode::Char('K'));
+        assert_eq!(
+            action,
+            KeyAction::None,
+            "no acknowledge call from opening the dialog"
+        );
+        assert!(matches!(app.dialog, Some(Dialog::AcknowledgeFault(_))));
+    }
+
+    #[test]
+    fn events_keep_connectors_spending_and_the_company_in_step() {
+        use zerohead_core::connectors::{Connector, ConnectorApproval, ConnectorAuth};
+        use zerohead_core::{ConnectorId, EventFrame};
+        let mut app = memory_app();
+        let company_id = app.active_company_id.clone().unwrap();
+        app.connectors.list = Some(vec![]);
+        let frame = |event: Event| EventFrame {
+            company_id: company_id.clone(),
+            seq: 1,
+            event,
+        };
+        let connector = Connector {
+            id: ConnectorId::from("k1"),
+            slug: "demo".into(),
+            name: "Demo".into(),
+            url: "https://example.test/".into(),
+            auth: ConnectorAuth::None,
+            headers: Default::default(),
+            enabled: true,
+            approval: ConnectorApproval::Always,
+            preset: None,
+            credential_set: false,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let effect = app.apply_event(&frame(Event::ConnectorCreated { connector }));
+        assert_eq!(effect, EventSideEffect::None);
+        assert_eq!(app.connectors.list.as_ref().unwrap().len(), 1);
+        // A usage event marks loaded windows stale and asks for the company summary.
+        app.spending.windows = Some(vec![]);
+        let effect = app.apply_event(&frame(Event::UsageCleared {
+            adapter: AdapterKind::ClaudeCode,
+        }));
+        assert_eq!(effect, EventSideEffect::RefreshCompanySummary);
+        assert!(app.spending.windows_stale);
+    }
+
+    #[test]
+    fn a_connector_form_forgets_a_typed_credential_when_it_goes_back_or_closes() {
+        let mut app = memory_app();
+        press(&mut app, KeyCode::Char('8'));
+        app.connectors.list = Some(vec![]);
+        app.connectors.presets = Some(vec![zerohead_core::connectors::ConnectorPreset {
+            id: "github".into(),
+            name: "GitHub".into(),
+            status: zerohead_core::connectors::ConnectorPresetStatus::Ready,
+            status_note: String::new(),
+            servers: vec![zerohead_core::connectors::ConnectorPresetServer {
+                slug: "github".into(),
+                name: "GitHub".into(),
+                url: "https://example.test/mcp/".into(),
+            }],
+            auth: zerohead_core::connectors::ConnectorAuth::Bearer,
+            credential: String::new(),
+            headers: Default::default(),
+            read_tools: vec![],
+            write_tools: vec![],
+            docs: vec![],
+            unconfirmed: vec![],
+        }]);
+        let secret = ["made", "up", "3"].join("-");
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Enter);
+        for ch in secret.chars() {
+            // Typing digits and letters never navigates: the form owns the keys.
+            press(&mut app, KeyCode::Char(ch));
+        }
+        assert_eq!(app.screen, Screen::Connectors);
+        assert!(!format!("{:?}", app.connectors).contains(&secret));
+        press(&mut app, KeyCode::Esc); // back to the choice
+        press(&mut app, KeyCode::Esc); // close
+        assert!(app.connectors.overlay.is_none());
+        assert!(!format!("{:?}", app.connectors).contains(&secret));
     }
 }

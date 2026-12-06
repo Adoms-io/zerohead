@@ -510,6 +510,18 @@ fn render_main(
         crate::memory_ui::render(frame, inner, app, now_ms, palette);
         return;
     }
+    if app.screen == Screen::Spending {
+        crate::spending_ui::render(frame, inner, app, now_ms, palette);
+        return;
+    }
+    if app.screen == Screen::Connectors {
+        crate::connectors_ui::render(frame, inner, app, now_ms, palette);
+        return;
+    }
+    if app.screen == Screen::Activity {
+        crate::activity::render(frame, inner, app, now_ms, palette);
+        return;
+    }
     if app.screen != Screen::Home {
         render_placeholder_screen(frame, inner, app.screen, palette);
         return;
@@ -1243,6 +1255,22 @@ fn render_keybar(
         } else {
             format!("{bar}  r Refresh  q Quit")
         }
+    } else if app.screen == Screen::Spending {
+        let bar = crate::spending_ui::keybar(app);
+        if app.spending.is_capturing() {
+            bar
+        } else {
+            format!("{bar}  r Refresh  q Quit")
+        }
+    } else if app.screen == Screen::Connectors {
+        let bar = crate::connectors_ui::keybar(app);
+        if app.connectors.is_capturing() {
+            bar
+        } else {
+            format!("{bar}  q Quit")
+        }
+    } else if app.screen == Screen::Activity {
+        format!("{}  q Quit", crate::activity::keybar(app))
     } else {
         let mut parts = vec!["1-4 Nav", "m More"];
         if app.companies.len() > 1 {
@@ -2352,14 +2380,14 @@ mod tests {
         let text = buffer_text(&narrow);
         assert!(text.contains("One thing needs you."), "60x20:\n{text}");
 
-        // Other screens show a one-line "Not built yet" placeholder.
-        app.screen = Screen::Spending;
+        // Settings still shows a one-line "Not built yet" placeholder.
+        app.screen = Screen::Settings;
         let mut tasks_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         tasks_term
             .draw(|frame| render(frame, &app, 190_000, ColorMode::Ansi256))
             .unwrap();
         let text = buffer_text(&tasks_term);
-        assert!(text.contains("Spending"), "{text}");
+        assert!(text.contains("Settings"), "{text}");
         assert!(text.contains("Not built yet"), "{text}");
     }
 
@@ -3988,5 +4016,620 @@ mod tests {
         app.company_data.memory_pages.clear();
         app.memory.tab = MemoryTab::Pages;
         shot(&app, "pages-empty", &["Company memory is empty", "Press n"]);
+    }
+
+    const NOW_2026: i64 = 1_796_558_400_000; // 2026-12-06 12:00 UTC
+
+    fn render_text_at(app: &AppState, width: u16, height: u16, now_ms: i64) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| render(frame, app, now_ms, ColorMode::TrueColor))
+            .unwrap();
+        buffer_text(&terminal)
+    }
+
+    /// Renders at both sizes, writes the snapshots, and checks what must (and must not) show.
+    fn m7_shot(app: &AppState, name: &str, must: &[&str], never: &[&str]) {
+        for (w, h) in [(80u16, 24u16), (120, 40)] {
+            let text = render_text_at(app, w, h, NOW_2026);
+            maybe_write_snapshot(&format!("{name}-{w}x{h}.txt"), &text);
+            assert!(!text.contains('\u{1b}'), "{name} {w}x{h}: escape on screen");
+            for needle in must {
+                assert!(
+                    text.contains(needle),
+                    "{name} {w}x{h}: missing {needle:?}\n{text}"
+                );
+            }
+            for needle in never {
+                assert!(
+                    !text.contains(needle),
+                    "{name} {w}x{h}: shows {needle:?}\n{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn renders_spending_screens_at_80x24_and_120x40() {
+        use crate::spending::SpendTab;
+        use zerohead_core::governance::{
+            Budget, BudgetIncident, BudgetIncidentKind, BudgetScope, CostSummaryRow, SpendFault,
+            UsageWindow,
+        };
+        use zerohead_core::{BudgetId, IncidentId};
+
+        let mut app = sample_app();
+        app.screen = Screen::Spending;
+        let mut bob = app.company_data.agents[0].clone();
+        bob.id = AgentId::from("a2");
+        bob.name = "Bob".into();
+        app.company_data.agents.push(bob);
+        app.company_data.budgets.budgets = vec![
+            Budget {
+                id: BudgetId::from("b1"),
+                scope: BudgetScope::Company,
+                agent_id: None,
+                limit_e7: 250_000_000,
+                warn_percent: 80,
+                hard_stop: true,
+                reservation_e7: 5_000_000,
+                created_at: 1,
+                updated_at: 1,
+            },
+            Budget {
+                id: BudgetId::from("b2"),
+                scope: BudgetScope::Agent,
+                agent_id: Some(AgentId::from("a1")),
+                limit_e7: 100_000_000,
+                warn_percent: 80,
+                hard_stop: true,
+                reservation_e7: 5_000_000,
+                created_at: 1,
+                updated_at: 1,
+            },
+        ];
+        app.company_data.budgets.fault = Some(SpendFault {
+            raised_at: NOW_2026 - 3_600_000,
+            run_id: None,
+            detail: "The database was locked while recording a run.".into(),
+        });
+        let cost = |agent: Option<&str>, day: Option<&str>, c: i64, e: i64, tin: i64, tout: i64| {
+            CostSummaryRow {
+                agent_id: agent.map(AgentId::from),
+                day: day.map(str::to_owned),
+                cost_e7: c,
+                estimated_cost_e7: e,
+                unpriced_input_tokens: tin,
+                unpriced_output_tokens: tout,
+            }
+        };
+        // Ada: priced $8.50 and an estimate. Bob: only unpriced usage, never shown as $0.00.
+        app.company_data.costs = Some(vec![
+            cost(Some("a1"), None, 85_000_000, 5_000_000, 0, 0),
+            cost(Some("a2"), None, 0, 0, 120_000, 4_500),
+        ]);
+        app.spending.incidents = vec![BudgetIncident {
+            id: IncidentId::from("i1"),
+            budget_id: BudgetId::from("b2"),
+            budget_scope: BudgetScope::Agent,
+            budget_agent_id: Some(AgentId::from("a1")),
+            agent_id: Some(AgentId::from("a1")),
+            kind: BudgetIncidentKind::Warning,
+            month: "2026-12".into(),
+            spend_e7: 82_000_000,
+            limit_e7: 100_000_000,
+            reservation_e7: 5_000_000,
+            created_at: NOW_2026 - 7_200_000,
+        }];
+        app.spending.incidents_loaded = true;
+
+        m7_shot(
+            &app,
+            "spending-budgets",
+            &[
+                "Spending",
+                "December 2026",
+                "Spend could not be recorded",
+                "K Acknowledge",
+            ],
+            &[],
+        );
+        // The full-size screen shows the unpriced agent without a dollar figure.
+        let big = render_text_at(&app, 120, 40, NOW_2026);
+        assert!(big.contains("no priced usage"), "{big}");
+        assert!(big.contains("120,000 in / 4,500 out"), "{big}");
+        assert!(big.contains("$8.50"), "{big}");
+        assert!(
+            !big.contains("$0.00"),
+            "unpriced usage became $0.00:\n{big}"
+        );
+        assert!(big.contains("Warning") || big.contains("warns at"), "{big}");
+
+        // A selected agent row scrolls into view on the small screen.
+        app.spending.index = 2;
+        m7_shot(&app, "spending-budgets-agent", &["Bob"], &["$0.00"]);
+
+        // Costs.
+        app.spending.tab = SpendTab::Costs;
+        app.spending.costs_for = Some(app.spending.period);
+        app.spending.by_agent = app.company_data.costs.clone().unwrap();
+        app.spending.by_day = vec![
+            cost(None, Some("2026-12-05"), 40_000_000, 0, 0, 0),
+            cost(
+                None,
+                Some("2026-12-06"),
+                45_000_000,
+                5_000_000,
+                120_000,
+                4_500,
+            ),
+        ];
+        m7_shot(
+            &app,
+            "spending-costs",
+            &["Priced total", "By agent", "Ada", "Bob"],
+            &["$0.00"],
+        );
+        let big = render_text_at(&app, 120, 40, NOW_2026);
+        assert!(big.contains("By day"), "{big}");
+        assert!(big.contains("2026-12-06"), "{big}");
+
+        // Usage: one full window holds agents and says so; one is clear.
+        app.spending.tab = SpendTab::Usage;
+        app.spending.windows = Some(vec![
+            UsageWindow {
+                adapter: AdapterKind::ClaudeCode,
+                label: "five_hour".into(),
+                used_pct: 42.0,
+                resets_at: Some(NOW_2026 + 3_600_000),
+                observed_at: NOW_2026 - 60_000,
+            },
+            UsageWindow {
+                adapter: AdapterKind::ClaudeCode,
+                label: "seven_day".into(),
+                used_pct: 100.0,
+                resets_at: Some(NOW_2026 + 86_400_000),
+                observed_at: NOW_2026 - 60_000,
+            },
+        ]);
+        app.spending.window_index = 1;
+        m7_shot(
+            &app,
+            "spending-usage",
+            &[
+                "Five-hour window",
+                "Seven-day window",
+                "This window is full",
+                "x Clear",
+            ],
+            &[],
+        );
+
+        // Clear a window: the confirmation, starting on Go back.
+        app.spending.overlay = Some(crate::confirm::Confirm::new(
+            crate::spending::SpendConfirm::ClearWindow {
+                adapter: AdapterKind::ClaudeCode,
+                label: "seven_day".into(),
+            },
+            "Clear this limit?",
+            "Clear the seven-day window limit for Claude Code?",
+            "Clear limit",
+            "Clearing…",
+        ));
+        m7_shot(
+            &app,
+            "spending-clear-confirm",
+            &["Clear this limit?", "Go back", "Clear limit"],
+            &[],
+        );
+        app.spending.overlay = None;
+
+        // Empty states.
+        app.spending.windows = Some(vec![]);
+        m7_shot(
+            &app,
+            "spending-usage-empty",
+            &["No usage windows reported yet"],
+            &[],
+        );
+        app.spending.tab = SpendTab::Costs;
+        app.spending.by_agent.clear();
+        app.spending.by_day.clear();
+        m7_shot(
+            &app,
+            "spending-costs-empty",
+            &["No usage in this period"],
+            &[],
+        );
+    }
+
+    fn m7_connector(id: &str, name: &str) -> zerohead_core::connectors::Connector {
+        use zerohead_core::connectors::{Connector, ConnectorApproval, ConnectorAuth};
+        Connector {
+            id: zerohead_core::ConnectorId::from(id),
+            slug: crate::connectors::suggest_slug(name),
+            name: name.into(),
+            url: "https://example.test/mcp/".into(),
+            auth: ConnectorAuth::Bearer,
+            headers: Default::default(),
+            enabled: true,
+            approval: ConnectorApproval::Always,
+            preset: None,
+            credential_set: true,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    fn m7_preset(id: &str, name: &str, ready: bool) -> zerohead_core::connectors::ConnectorPreset {
+        use zerohead_core::connectors::{
+            ConnectorAuth, ConnectorPreset, ConnectorPresetServer, ConnectorPresetStatus,
+        };
+        ConnectorPreset {
+            id: id.into(),
+            name: name.into(),
+            status: if ready {
+                ConnectorPresetStatus::Ready
+            } else {
+                ConnectorPresetStatus::WaitingOnOauth
+            },
+            status_note: "Works with a personal access token.".into(),
+            servers: vec![ConnectorPresetServer {
+                slug: id.into(),
+                name: name.into(),
+                url: "https://example.test/mcp/".into(),
+            }],
+            auth: ConnectorAuth::Bearer,
+            credential: "A personal access token.".into(),
+            headers: Default::default(),
+            read_tools: vec![],
+            write_tools: vec![],
+            docs: vec![],
+            unconfirmed: vec![],
+        }
+    }
+
+    #[test]
+    fn renders_connectors_screens_at_80x24_and_120x40_and_never_shows_a_credential() {
+        use crate::connectors::{AddFocus, CallLog, ConnOverlay, TestState};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use zerohead_core::connectors::{
+            ConnectorApproval, ConnectorCall, ConnectorCallStatus, ConnectorGrant,
+            ConnectorGrantScope, ConnectorTestResult, ConnectorToolInfo,
+        };
+        use zerohead_core::{ConnectorCallId, ConnectorId};
+
+        // Made up when the test runs, so no source line looks like a secret.
+        let secret = ["made", "up", "9"].join("-");
+
+        let mut app = sample_app();
+        app.screen = Screen::Connectors;
+        // Loading, then empty.
+        m7_shot(&app, "connectors-loading", &["Loading connectors."], &[]);
+        app.connectors.list = Some(vec![]);
+        app.connectors.grants = Some(vec![]);
+        app.connectors.presets = Some(vec![
+            m7_preset("github", "GitHub", true),
+            m7_preset("slack", "Slack", false),
+        ]);
+        m7_shot(&app, "connectors-empty", &["No connectors yet", "n"], &[]);
+
+        // A list of two.
+        let mut tool_rule = m7_connector("k1", "GitHub");
+        tool_rule.approval = ConnectorApproval::Always.with_tool("list_issues", false);
+        let mut second = m7_connector("k2", "Docs search");
+        second.credential_set = false;
+        app.connectors.list = Some(vec![tool_rule, second]);
+        app.connectors.grants = Some(vec![ConnectorGrant {
+            agent_id: AgentId::from("a1"),
+            connector_id: ConnectorId::from("k1"),
+            scope: ConnectorGrantScope::Connector,
+            created_at: 1,
+        }]);
+        m7_shot(
+            &app,
+            "connectors-list",
+            &[
+                "GitHub",
+                "Docs search",
+                "credential saved",
+                "credential missing",
+                "1 agent may use it",
+            ],
+            &[],
+        );
+
+        // One connector: tested, with tools, a grant and calls.
+        app.connectors.open = Some(ConnectorId::from("k1"));
+        app.connectors.tests.insert(
+            ConnectorId::from("k1"),
+            TestState::Done(Box::new(ConnectorTestResult {
+                ok: true,
+                error: None,
+                tools: vec![
+                    ConnectorToolInfo {
+                        name: "list_issues".into(),
+                        exposed_name: "x_github_list_issues".into(),
+                        description: "Lists issues.\u{1b}[31m  Reads only.".into(),
+                        needs_approval: false,
+                    },
+                    ConnectorToolInfo {
+                        name: "create_issue".into(),
+                        exposed_name: "x_github_create_issue".into(),
+                        description: "Opens an issue.".into(),
+                        needs_approval: true,
+                    },
+                ],
+                skipped: vec![],
+                skipped_total: 0,
+            })),
+        );
+        app.connectors.calls.insert(
+            ConnectorId::from("k1"),
+            CallLog {
+                items: vec![
+                    ConnectorCall {
+                        id: ConnectorCallId::from("c1"),
+                        run_id: None,
+                        agent_id: AgentId::from("a1"),
+                        exposed_name: "x_github_create_issue".into(),
+                        connector_id: Some(ConnectorId::from("k1")),
+                        tool: Some("create_issue".into()),
+                        started_at: NOW_2026 - 120_000,
+                        duration_ms: 400,
+                        status: ConnectorCallStatus::NeedsApproval,
+                        detail: None,
+                        approved: false,
+                        approval_id: None,
+                        arguments_digest: "d".into(),
+                        arguments_summary: "title: Fix the build".into(),
+                        result_summary: None,
+                        result_bytes: None,
+                        created_at: NOW_2026 - 120_000,
+                    },
+                    ConnectorCall {
+                        id: ConnectorCallId::from("c0"),
+                        run_id: None,
+                        agent_id: AgentId::from("a1"),
+                        exposed_name: "x_github_list_issues".into(),
+                        connector_id: Some(ConnectorId::from("k1")),
+                        tool: Some("list_issues".into()),
+                        started_at: NOW_2026 - 3_600_000,
+                        duration_ms: 90,
+                        status: ConnectorCallStatus::Ok,
+                        detail: None,
+                        approved: false,
+                        approval_id: None,
+                        arguments_digest: "e".into(),
+                        arguments_summary: "state: open".into(),
+                        result_summary: Some("12 issues".into()),
+                        result_bytes: Some(2048),
+                        created_at: NOW_2026 - 3_600_000,
+                    },
+                ],
+                next: Some(ConnectorCallId::from("c0")),
+                loaded: true,
+                loading: false,
+                error: None,
+            },
+        );
+        m7_shot(
+            &app,
+            "connectors-detail",
+            &[
+                "GitHub",
+                "list_issues",
+                "create_issue",
+                "Who may use it",
+                "Ada",
+            ],
+            &[],
+        );
+        let big = render_text_at(&app, 120, 40, NOW_2026);
+        assert!(
+            big.contains("no approval needed") && big.contains("asks you first"),
+            "{big}"
+        );
+        assert!(big.contains("Waiting for your approval"), "{big}");
+        assert!(big.contains("L Load older calls"), "{big}");
+
+        // Test failures say why in words.
+        app.connectors.tests.insert(
+            ConnectorId::from("k1"),
+            TestState::Done(Box::new(ConnectorTestResult {
+                ok: false,
+                error: Some(zerohead_core::connectors::ConnectorTestError {
+                    kind: "unauthorized".into(),
+                    stage: "connect".into(),
+                    detail: "HTTP 401".into(),
+                }),
+                tools: vec![],
+                skipped: vec![],
+                skipped_total: 0,
+            })),
+        );
+        m7_shot(
+            &app,
+            "connectors-test-failed",
+            &["The server refused the credential."],
+            &[],
+        );
+        app.connectors
+            .tests
+            .insert(ConnectorId::from("k1"), TestState::Running);
+        m7_shot(&app, "connectors-testing", &["Testing"], &[]);
+        app.connectors.tests.remove(&ConnectorId::from("k1"));
+        app.connectors.open = None;
+
+        // Add: choose, preset fields with a typed credential, custom fields.
+        let company = app.active_company_id.clone().unwrap();
+        let agents = app.company_data.agents.clone();
+        let view = crate::connectors::ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let press = |c: &mut crate::connectors::Connectors, code: KeyCode| {
+            crate::connectors::on_key(c, KeyEvent::new(code, KeyModifiers::NONE), &view)
+        };
+        press(&mut app.connectors, KeyCode::Char('n'));
+        assert!(matches!(app.connectors.overlay, Some(ConnOverlay::Add(_))));
+        m7_shot(
+            &app,
+            "connectors-add-choose",
+            &["Add a connector", "GitHub", "Any other MCP server"],
+            &[],
+        );
+        press(&mut app.connectors, KeyCode::Enter); // GitHub
+        for ch in secret.chars() {
+            press(&mut app.connectors, KeyCode::Char(ch));
+        }
+        m7_shot(
+            &app,
+            "connectors-add-preset",
+            &["Credential", "•••", "Add connector"],
+            &[secret.as_str()],
+        );
+        // Sent: the credential is out of the state and the frame says to type it again on failure.
+        press(&mut app.connectors, KeyCode::Tab);
+        let sent = press(&mut app.connectors, KeyCode::Enter);
+        assert!(matches!(
+            sent,
+            Some(crate::connectors::ConnEffect::Calls(_))
+        ));
+        let frame = render_text_at(&app, 80, 24, NOW_2026);
+        assert!(!frame.contains(&secret), "{frame}");
+        assert!(!format!("{:?}", app.connectors).contains(&secret));
+        crate::connectors::apply(
+            &mut app.connectors,
+            &company,
+            crate::connectors::ConnResult::Created(Err("That address was refused.".into())),
+        );
+        m7_shot(
+            &app,
+            "connectors-add-failed",
+            &["type it again"],
+            &[secret.as_str()],
+        );
+        // Back to Choose, then the custom form.
+        press(&mut app.connectors, KeyCode::Esc);
+        press(&mut app.connectors, KeyCode::Down);
+        press(&mut app.connectors, KeyCode::Down);
+        press(&mut app.connectors, KeyCode::Enter);
+        m7_shot(
+            &app,
+            "connectors-add-custom",
+            &["Short name", "Address", "Sign-in"],
+            &[],
+        );
+        let _ = AddFocus::Add;
+        app.connectors.overlay = None;
+
+        // Confirmations.
+        app.connectors.open = Some(ConnectorId::from("k1"));
+        press(&mut app.connectors, KeyCode::Char('D'));
+        m7_shot(
+            &app,
+            "connectors-remove-confirm",
+            &["Remove this connector?", "Go back", "Remove connector"],
+            &[],
+        );
+        app.connectors.overlay = None;
+        // Grant form.
+        press(&mut app.connectors, KeyCode::Char('g'));
+        m7_shot(
+            &app,
+            "connectors-grant",
+            &["Give an agent access", "Every tool", "Give access"],
+            &[],
+        );
+    }
+
+    #[test]
+    fn renders_activity_at_80x24_and_120x40() {
+        use zerohead_core::{Activity, ActivityId, Actor};
+        let mut app = sample_app();
+        app.screen = Screen::Activity;
+        m7_shot(&app, "activity-loading", &["Loading activity."], &[]);
+        app.activity.loaded = true;
+        app.activity.limit = 50;
+        m7_shot(&app, "activity-empty", &["No activity yet"], &[]);
+        let entry = |n: i64,
+                     actor: Actor,
+                     action: &str,
+                     kind: &str,
+                     id: &str,
+                     details: serde_json::Value| Activity {
+            id: ActivityId::from(format!("act{n}")),
+            actor,
+            action: action.into(),
+            entity_type: kind.into(),
+            entity_id: id.into(),
+            details,
+            created_at: NOW_2026 - n * 60_000,
+        };
+        app.activity.items = vec![
+            entry(
+                1,
+                Actor::User,
+                "task.created",
+                "task",
+                "t-unknown",
+                serde_json::json!({"title": "Write the docs"}),
+            ),
+            entry(
+                2,
+                Actor::Agent(AgentId::from("a1")),
+                "tool.task_comment",
+                "task",
+                "t-unknown",
+                serde_json::json!({"empty": ""}),
+            ),
+            entry(
+                3,
+                Actor::System,
+                "run.started",
+                "run",
+                "r2-long-identifier",
+                serde_json::json!({}),
+            ),
+            entry(
+                4,
+                Actor::User,
+                "memory.updated",
+                "memory",
+                "decisions/stack.md",
+                serde_json::json!({"note": "ok\u{1b}[31m"}),
+            ),
+        ];
+        m7_shot(
+            &app,
+            "activity-list",
+            &[
+                "Activity",
+                "You",
+                "Ada",
+                "System",
+                "tool.task_comment",
+                "Run r2-long-",
+                "decisions/stack.md",
+            ],
+            &[],
+        );
+        // Paging: a full page offers "Load more"; the first page is 50 entries.
+        app.activity.items = (0..50)
+            .map(|n| {
+                entry(
+                    n,
+                    Actor::User,
+                    "task.created",
+                    "task",
+                    "t",
+                    serde_json::json!({}),
+                )
+            })
+            .collect();
+        m7_shot(&app, "activity-more", &["L Load more"], &[]);
+        app.activity.index = 49;
+        m7_shot(&app, "activity-more-bottom", &["Showing 50"], &[]);
     }
 }

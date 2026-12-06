@@ -4694,6 +4694,7 @@ dependencies = [
 name = "zerohead-tui"
 version = "0.1.2"
 dependencies = [
+ "axum",
  "crossterm",
  "futures-util",
  "jiff",
@@ -4712,6 +4713,7 @@ dependencies = [
  "zerohead-runner",
  "zerohead-server",
  "zerohead-store",
+ "zeroize",
 ]
 
 [[package]]

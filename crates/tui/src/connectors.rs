@@ -1,0 +1,2202 @@
+//! Connectors (Milestone 7): the list, one connector, adding one, testing it, per-tool approval,
+//! grants and the call log. Pure state, rules and key handling, with the calls it asks for; no
+//! drawing (`connectors_ui.rs`). Every call is one the web app makes
+//! (`web/src/pages/ConnectorsPage.tsx`, `ConnectorDetailPage.tsx`, `AddConnectorForm.tsx`).
+//!
+//! A credential is typed into a masked field, moved into the call when the owner sends it, and
+//! is not in this state afterwards. It never prints (`Masked`, `Credential`), is never drawn
+//! (a dot per character), and is never returned by the server.
+
+use std::collections::{BTreeSet, HashMap};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use zerohead_core::connectors::{
+    Connector, ConnectorApproval, ConnectorAuth, ConnectorCall, ConnectorCallStatus,
+    ConnectorGrant, ConnectorGrantResult, ConnectorGrantScope, ConnectorPreset,
+    ConnectorPresetStatus, ConnectorResult, ConnectorTestResult, ConnectorsCallsParams,
+    ConnectorsCallsResult, ConnectorsCreateParams, ConnectorsDeleteParams, ConnectorsGrantParams,
+    ConnectorsGrantsParams, ConnectorsGrantsResult, ConnectorsListParams, ConnectorsListResult,
+    ConnectorsPresetsResult, ConnectorsRevokeParams, ConnectorsSetToolApprovalParams,
+    ConnectorsTestParams, Credential,
+};
+use zerohead_core::rpc::Empty;
+use zerohead_core::{Agent, AgentId, CompanyId, ConnectorCallId, ConnectorId, ErrorCode, Event};
+use zeroize::Zeroizing;
+
+use crate::client::RpcClient;
+use crate::confirm::{Confirm, ConfirmKey};
+
+/// The calls page of the app.
+pub const CALLS_PAGE: u32 = 20;
+const MAX_TEXT: usize = 200;
+
+// ---- The credential --------------------------------------------------------
+
+/// What the owner types as a credential. It prints as nothing, is wiped when dropped, and
+/// leaves only through [`Masked::take`], into the call.
+#[derive(Clone, Default)]
+pub struct Masked(Zeroizing<String>);
+
+impl Masked {
+    pub fn len(&self) -> usize {
+        self.0.chars().count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn push(&mut self, ch: char) {
+        if self.len() < 8192 {
+            self.0.push(ch);
+        }
+    }
+
+    fn pop(&mut self) {
+        self.0.pop();
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Moves the text out and leaves the field empty.
+    fn take(&mut self) -> Credential {
+        Credential::new(std::mem::take(&mut *self.0))
+    }
+}
+
+impl std::fmt::Debug for Masked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Masked({} characters)", self.len())
+    }
+}
+
+// ---- Words (`web/src/lib/connectors.ts`) -------------------------------------
+
+pub fn describe_auth(auth: &ConnectorAuth) -> String {
+    match auth {
+        ConnectorAuth::None => "No credential".into(),
+        ConnectorAuth::Bearer => "Bearer token".into(),
+        ConnectorAuth::Header { name } => format!("Header {name}"),
+    }
+}
+
+pub fn describe_approval(rule: &ConnectorApproval) -> String {
+    match rule {
+        ConnectorApproval::Always => "Every call needs your approval.".into(),
+        ConnectorApproval::Never => "No call needs your approval.".into(),
+        ConnectorApproval::Only(tools) if tools.is_empty() => "No call needs your approval.".into(),
+        ConnectorApproval::Only(tools) => format!(
+            "Only these need your approval: {}.",
+            tools.iter().cloned().collect::<Vec<_>>().join(", ")
+        ),
+        ConnectorApproval::AllExcept(tools) if tools.is_empty() => {
+            "Every call needs your approval.".into()
+        }
+        ConnectorApproval::AllExcept(tools) => format!(
+            "Everything needs your approval except: {}.",
+            tools.iter().cloned().collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
+pub fn describe_scope(scope: &ConnectorGrantScope) -> String {
+    match scope {
+        ConnectorGrantScope::Connector => "Every tool".into(),
+        ConnectorGrantScope::Tools(tools) => format!(
+            "Only {}",
+            tools.iter().cloned().collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
+pub fn call_status_label(status: ConnectorCallStatus) -> &'static str {
+    match status {
+        ConnectorCallStatus::Ok => "Done",
+        ConnectorCallStatus::ToolError => "The tool reported an error",
+        ConnectorCallStatus::Denied => "Refused",
+        ConnectorCallStatus::NeedsApproval => "Waiting for your approval",
+        ConnectorCallStatus::Failed => "Failed",
+        ConnectorCallStatus::TimedOut => "Timed out",
+        ConnectorCallStatus::Cancelled => "Cancelled",
+    }
+}
+
+/// The failure in zerohead's words, then the detail the gateway wrote (never a secret).
+pub fn describe_test_failure(kind: &str, detail: &str) -> String {
+    let lead = match kind {
+        "timed_out" => "The server took too long.",
+        "cancelled" => "The test was cancelled.",
+        "unauthorized" => "The server refused the credential.",
+        "unreachable" => "The server could not be reached.",
+        "protocol" => "The server did not answer the way an MCP server does.",
+        "too_large" => "The server sent more than zerohead accepts.",
+        "unsupported" => "The server asked for something this version cannot do.",
+        _ => "The test failed.",
+    };
+    if detail.is_empty() {
+        lead.into()
+    } else {
+        format!("{lead} {detail}")
+    }
+}
+
+/// Text from an outside server, on one line and cut (`capOutsideText`).
+pub fn cap_outside_text(text: &str, max: usize) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > max {
+        let cut: String = flat.chars().take(max.saturating_sub(1)).collect();
+        format!("{cut}…")
+    } else {
+        flat
+    }
+}
+
+/// `My GitHub Server` becomes `mygithubserv`: lowercase letters and digits, 12 at most, and no
+/// leading digit.
+pub fn suggest_slug(name: &str) -> String {
+    let slug: String = name
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        .collect();
+    slug.trim_start_matches(|c: char| c.is_ascii_digit())
+        .chars()
+        .take(12)
+        .collect()
+}
+
+/// Tool names typed as a list: commas or spaces, no empty entries, no repeats.
+pub fn parse_tool_names(text: &str) -> BTreeSet<String> {
+    text.split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn valid_slug(slug: &str) -> bool {
+    let mut chars = slug.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && slug.len() <= 12
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+}
+
+// ---- Editing helpers -------------------------------------------------------
+
+fn edit_text(buf: &mut String, key: KeyEvent, max: usize) -> bool {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        if key.code == KeyCode::Char('u') {
+            buf.clear();
+            return true;
+        }
+        return false;
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        return false;
+    }
+    match key.code {
+        KeyCode::Backspace => {
+            buf.pop();
+            true
+        }
+        KeyCode::Char(ch) if !ch.is_control() => {
+            if buf.chars().count() < max {
+                buf.push(ch);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn edit_secret(secret: &mut Masked, key: KeyEvent) -> bool {
+    if key.modifiers.contains(KeyModifiers::CONTROL) {
+        if key.code == KeyCode::Char('u') {
+            secret.clear();
+            return true;
+        }
+        return false;
+    }
+    if key.modifiers.contains(KeyModifiers::ALT) {
+        return false;
+    }
+    match key.code {
+        KeyCode::Backspace => {
+            secret.pop();
+            true
+        }
+        KeyCode::Char(ch) if !ch.is_control() => {
+            secret.push(ch);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn cycle(index: usize, len: usize, forward: bool) -> usize {
+    if len == 0 {
+        0
+    } else if forward {
+        (index + 1) % len
+    } else {
+        index.checked_sub(1).unwrap_or(len - 1)
+    }
+}
+
+fn is_cycle_key(code: KeyCode) -> Option<bool> {
+    match code {
+        KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => Some(true),
+        KeyCode::Left | KeyCode::Char('h') => Some(false),
+        _ => None,
+    }
+}
+
+// ---- Add a connector ---------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddStep {
+    Choose,
+    Fields,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddFocus {
+    Server,
+    Name,
+    Slug,
+    Url,
+    Auth,
+    HeaderName,
+    Credential,
+    Add,
+    Back,
+}
+
+/// Bearer token, a header of its own, or none (`AddConnectorForm.tsx`).
+pub const AUTH_CHOICES: [&str; 3] = ["Bearer token", "A header of its own", "None"];
+
+#[derive(Debug, Clone)]
+pub struct AddFlow {
+    pub step: AddStep,
+    /// Choose: the presets, then "Any other MCP server".
+    pub choose_index: usize,
+    /// `None` is a custom server.
+    pub preset: Option<ConnectorPreset>,
+    pub server_index: usize,
+    pub name: String,
+    pub slug: String,
+    pub slug_touched: bool,
+    pub url: String,
+    pub auth_index: usize,
+    pub header_name: String,
+    pub credential: Masked,
+    /// The credential was sent and is no longer here: type it again after a failure.
+    pub credential_sent: bool,
+    pub focus: AddFocus,
+    pub error: Option<String>,
+    pub submitting: bool,
+    pub held: bool,
+}
+
+impl AddFlow {
+    fn new() -> Self {
+        Self {
+            step: AddStep::Choose,
+            choose_index: 0,
+            preset: None,
+            server_index: 0,
+            name: String::new(),
+            slug: String::new(),
+            slug_touched: false,
+            url: String::new(),
+            auth_index: 0,
+            header_name: String::new(),
+            credential: Masked::default(),
+            credential_sent: false,
+            focus: AddFocus::Name,
+            error: None,
+            submitting: false,
+            held: false,
+        }
+    }
+
+    pub fn needs_credential(&self) -> bool {
+        match &self.preset {
+            Some(preset) => preset.auth != ConnectorAuth::None,
+            None => self.auth_index != 2,
+        }
+    }
+
+    pub fn ring(&self) -> Vec<AddFocus> {
+        let mut ring = Vec::new();
+        match &self.preset {
+            Some(preset) => {
+                if preset.servers.len() > 1 {
+                    ring.push(AddFocus::Server);
+                }
+            }
+            None => {
+                ring.extend([
+                    AddFocus::Name,
+                    AddFocus::Slug,
+                    AddFocus::Url,
+                    AddFocus::Auth,
+                ]);
+                if self.auth_index == 1 {
+                    ring.push(AddFocus::HeaderName);
+                }
+            }
+        }
+        if self.needs_credential() {
+            ring.push(AddFocus::Credential);
+        }
+        ring.extend([AddFocus::Add, AddFocus::Back]);
+        ring
+    }
+
+    fn move_focus(&mut self, forward: bool) {
+        let ring = self.ring();
+        let at = ring.iter().position(|f| *f == self.focus).unwrap_or(0);
+        self.focus = ring[cycle(at, ring.len(), forward)];
+    }
+
+    fn open_fields(&mut self, preset: Option<ConnectorPreset>) {
+        self.step = AddStep::Fields;
+        self.preset = preset;
+        self.server_index = 0;
+        self.error = None;
+        self.credential.clear();
+        self.credential_sent = false;
+        self.focus = self.ring()[0];
+    }
+
+    fn back(&mut self) {
+        self.step = AddStep::Choose;
+        self.error = None;
+        self.credential.clear();
+        self.credential_sent = false;
+    }
+
+    pub fn fail(&mut self, message: &str) {
+        self.submitting = false;
+        let text = message.trim();
+        self.error = Some(format!(
+            "{} Nothing was added. The credential is not kept here; type it again.",
+            if text.is_empty() {
+                "Could not add the connector."
+            } else {
+                text
+            }
+        ));
+    }
+
+    /// Checks the fields as the web form does, then moves the credential into the call. The
+    /// field is empty afterwards.
+    fn submit(&mut self, company_id: &CompanyId) -> Option<ConnectorsCreateParams> {
+        self.error = None;
+        let params = match &self.preset {
+            Some(preset) => {
+                let server = preset
+                    .servers
+                    .get(self.server_index)
+                    .map(|s| s.slug.clone());
+                ConnectorsCreateParams {
+                    company_id: company_id.clone(),
+                    preset_id: Some(preset.id.clone()),
+                    preset_server: server,
+                    slug: None,
+                    name: None,
+                    url: None,
+                    auth: None,
+                    credential: None,
+                    headers: None,
+                    approval: None,
+                }
+            }
+            None => {
+                let name = self.name.trim().to_owned();
+                if name.is_empty() {
+                    self.error = Some("Give the connector a name.".into());
+                    return None;
+                }
+                if !valid_slug(&self.slug) {
+                    self.error = Some(
+                        "The short name is 1 to 12 lowercase letters and digits, starting with a letter."
+                            .into(),
+                    );
+                    return None;
+                }
+                let url = self.url.trim().to_owned();
+                if url.is_empty() {
+                    self.error = Some("Give the server's address.".into());
+                    return None;
+                }
+                let auth = match self.auth_index {
+                    0 => ConnectorAuth::Bearer,
+                    1 => {
+                        let header = self.header_name.trim().to_owned();
+                        if header.is_empty() {
+                            self.error = Some("Give the header's name.".into());
+                            return None;
+                        }
+                        ConnectorAuth::Header { name: header }
+                    }
+                    _ => ConnectorAuth::None,
+                };
+                ConnectorsCreateParams {
+                    company_id: company_id.clone(),
+                    preset_id: None,
+                    preset_server: None,
+                    slug: Some(self.slug.clone()),
+                    name: Some(name),
+                    url: Some(url),
+                    auth: Some(auth),
+                    credential: None,
+                    headers: None,
+                    approval: None,
+                }
+            }
+        };
+        let mut params = params;
+        if self.needs_credential() && self.credential.is_empty() {
+            self.error = Some("Type the credential.".into());
+            return None;
+        }
+        if self.needs_credential() {
+            params.credential = Some(self.credential.take());
+            self.credential_sent = true;
+        }
+        self.submitting = true;
+        self.held = true;
+        Some(params)
+    }
+}
+
+// ---- Grant access ----------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrantFocus {
+    Agent,
+    Scope,
+    Tools,
+    Grant,
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+pub struct GrantForm {
+    pub connector_id: ConnectorId,
+    pub agent_index: usize,
+    /// Every tool of the connector, or only the named ones.
+    pub whole: bool,
+    pub tools: String,
+    pub focus: GrantFocus,
+    pub error: Option<String>,
+    pub submitting: bool,
+    pub held: bool,
+}
+
+impl GrantForm {
+    fn ring(&self) -> Vec<GrantFocus> {
+        let mut ring = vec![GrantFocus::Agent, GrantFocus::Scope];
+        if !self.whole {
+            ring.push(GrantFocus::Tools);
+        }
+        ring.extend([GrantFocus::Grant, GrantFocus::Cancel]);
+        ring
+    }
+
+    fn move_focus(&mut self, forward: bool) {
+        let ring = self.ring();
+        let at = ring.iter().position(|f| *f == self.focus).unwrap_or(0);
+        self.focus = ring[cycle(at, ring.len(), forward)];
+    }
+
+    fn submit(
+        &mut self,
+        company_id: &CompanyId,
+        agents: &[Agent],
+    ) -> Option<ConnectorsGrantParams> {
+        self.error = None;
+        let Some(agent) = agents.get(self.agent_index) else {
+            self.error = Some("Choose an agent.".into());
+            return None;
+        };
+        let scope = if self.whole {
+            ConnectorGrantScope::Connector
+        } else {
+            let tools = parse_tool_names(&self.tools);
+            if tools.is_empty() {
+                self.error = Some("Name at least one tool, or grant the whole connector.".into());
+                return None;
+            }
+            ConnectorGrantScope::Tools(tools)
+        };
+        self.submitting = true;
+        self.held = true;
+        Some(ConnectorsGrantParams {
+            company_id: company_id.clone(),
+            connector_id: self.connector_id.clone(),
+            agent_id: agent.id.clone(),
+            scope,
+        })
+    }
+
+    pub fn fail(&mut self, message: &str) {
+        self.submitting = false;
+        let text = message.trim();
+        self.error = Some(if text.is_empty() {
+            "Could not grant access.".into()
+        } else {
+            text.to_owned()
+        });
+    }
+}
+
+// ---- State -----------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnConfirm {
+    Delete {
+        connector_id: ConnectorId,
+        name: String,
+    },
+    Revoke {
+        connector_id: ConnectorId,
+        agent_id: AgentId,
+    },
+    /// Switching a tool's approval off lets agents call it without asking.
+    ApprovalOff {
+        connector_id: ConnectorId,
+        tool: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum ConnOverlay {
+    Add(Box<AddFlow>),
+    Grant(GrantForm),
+    Confirm(Confirm<ConnConfirm>),
+}
+
+#[derive(Debug, Clone)]
+pub enum TestState {
+    Running,
+    Failed(String),
+    Done(Box<ConnectorTestResult>),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CallLog {
+    pub items: Vec<ConnectorCall>,
+    pub next: Option<ConnectorCallId>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+/// One selectable row on a connector's page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetailRow {
+    Tool(String),
+    Grant(AgentId),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Connectors {
+    pub list: Option<Vec<Connector>>,
+    pub list_loading: bool,
+    pub list_error: Option<String>,
+    pub presets: Option<Vec<ConnectorPreset>>,
+    pub presets_loading: bool,
+    pub presets_error: Option<String>,
+    pub grants: Option<Vec<ConnectorGrant>>,
+    pub index: usize,
+    pub open: Option<ConnectorId>,
+    pub detail_index: usize,
+    pub tests: HashMap<ConnectorId, TestState>,
+    pub calls: HashMap<ConnectorId, CallLog>,
+    pub overlay: Option<ConnOverlay>,
+    /// The key that sent the last call. The same key is ignored until another one arrives.
+    pub latch: Option<KeyCode>,
+}
+
+impl Connectors {
+    pub fn is_capturing(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    pub fn is_viewing_detail(&self) -> bool {
+        self.open.is_some() && self.overlay.is_none()
+    }
+
+    pub fn open_connector(&self) -> Option<&Connector> {
+        let id = self.open.as_ref()?;
+        self.list.as_ref()?.iter().find(|c| &c.id == id)
+    }
+
+    pub fn grants_of<'a>(
+        &'a self,
+        id: &'a ConnectorId,
+    ) -> impl Iterator<Item = &'a ConnectorGrant> {
+        self.grants
+            .iter()
+            .flatten()
+            .filter(move |g| &g.connector_id == id)
+    }
+
+    pub fn grant_count(&self, id: &ConnectorId) -> usize {
+        self.grants_of(id).count()
+    }
+
+    pub fn detail_rows(&self) -> Vec<DetailRow> {
+        let Some(id) = self.open.as_ref() else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        if let Some(TestState::Done(result)) = self.tests.get(id) {
+            rows.extend(result.tools.iter().map(|t| DetailRow::Tool(t.name.clone())));
+        }
+        rows.extend(
+            self.grants_of(id)
+                .map(|g| DetailRow::Grant(g.agent_id.clone())),
+        );
+        rows
+    }
+
+    /// What the screen needs when it opens: the list, the grants and the presets, once each.
+    pub fn ensure_loaded(&mut self, company_id: &CompanyId) -> Vec<ConnCall> {
+        let mut calls = Vec::new();
+        if self.list.is_none() && !self.list_loading {
+            self.list_loading = true;
+            self.list_error = None;
+            calls.push(ConnCall::List(ConnectorsListParams {
+                company_id: company_id.clone(),
+            }));
+            calls.push(ConnCall::Grants(ConnectorsGrantsParams {
+                company_id: company_id.clone(),
+                connector_id: None,
+                agent_id: None,
+            }));
+        }
+        if self.presets.is_none() && !self.presets_loading {
+            self.presets_loading = true;
+            self.presets_error = None;
+            calls.push(ConnCall::Presets);
+        }
+        calls
+    }
+
+    fn ensure_calls(&mut self, company_id: &CompanyId, id: &ConnectorId) -> Vec<ConnCall> {
+        let log = self.calls.entry(id.clone()).or_default();
+        if log.loaded || log.loading {
+            return Vec::new();
+        }
+        log.loading = true;
+        log.error = None;
+        vec![ConnCall::Calls(calls_params(company_id, id, None))]
+    }
+
+    /// `r`: ask again for what the page shows.
+    pub fn reload(&mut self, company_id: &CompanyId) -> Vec<ConnCall> {
+        self.list = None;
+        self.list_loading = false;
+        self.grants = None;
+        self.presets = None;
+        self.presets_loading = false;
+        let mut calls = self.ensure_loaded(company_id);
+        if let Some(id) = self.open.clone() {
+            self.calls.remove(&id);
+            calls.extend(self.ensure_calls(company_id, &id));
+        }
+        calls
+    }
+
+    /// Keeps what is on screen honest from the server's events, without asking again.
+    pub fn note_event(&mut self, event: &Event) {
+        match event {
+            Event::ConnectorCreated { connector } | Event::ConnectorUpdated { connector } => {
+                if let Some(list) = self.list.as_mut() {
+                    upsert(list, connector.clone(), |c| &c.id);
+                }
+            }
+            Event::ConnectorDeleted { connector_id } => {
+                if let Some(list) = self.list.as_mut() {
+                    list.retain(|c| &c.id != connector_id);
+                }
+                if let Some(grants) = self.grants.as_mut() {
+                    grants.retain(|g| &g.connector_id != connector_id);
+                }
+                self.tests.remove(connector_id);
+                self.calls.remove(connector_id);
+                if self.open.as_ref() == Some(connector_id) {
+                    self.close_detail();
+                }
+                if let Some(ConnOverlay::Confirm(c)) = self.overlay.as_ref()
+                    && matches!(&c.kind, ConnConfirm::Delete { connector_id: id, .. } if id == connector_id)
+                {
+                    self.overlay = None;
+                }
+            }
+            Event::ConnectorGranted { grant } => {
+                if let Some(grants) = self.grants.as_mut() {
+                    grants.retain(|g| {
+                        !(g.connector_id == grant.connector_id && g.agent_id == grant.agent_id)
+                    });
+                    grants.push(grant.clone());
+                }
+            }
+            Event::ConnectorRevoked {
+                connector_id,
+                agent_id,
+            } => {
+                if let Some(grants) = self.grants.as_mut() {
+                    grants
+                        .retain(|g| !(&g.connector_id == connector_id && &g.agent_id == agent_id));
+                }
+            }
+            Event::ConnectorCall { call } => {
+                if let Some(id) = call.connector_id.as_ref()
+                    && let Some(log) = self.calls.get_mut(id)
+                    && log.loaded
+                {
+                    log.items.retain(|c| c.id != call.id);
+                    log.items.insert(0, call.clone());
+                }
+            }
+            _ => {}
+        }
+        self.clamp();
+    }
+
+    fn close_detail(&mut self) {
+        self.open = None;
+        self.detail_index = 0;
+        self.overlay = None;
+    }
+
+    pub fn leave(&mut self) {
+        self.close_detail();
+        self.latch = None;
+    }
+
+    fn clamp(&mut self) {
+        let count = self.list.as_ref().map_or(0, Vec::len);
+        self.index = self.index.min(count.saturating_sub(1));
+        let rows = self.detail_rows().len();
+        self.detail_index = self.detail_index.min(rows.saturating_sub(1));
+        if self.open.is_some() && self.open_connector().is_none() && self.list.is_some() {
+            self.close_detail();
+        }
+    }
+}
+
+fn upsert<T, K: PartialEq>(list: &mut Vec<T>, item: T, key: impl Fn(&T) -> &K) {
+    if let Some(existing) = list.iter_mut().find(|e| key(e) == key(&item)) {
+        *existing = item;
+    } else {
+        list.push(item);
+    }
+}
+
+fn calls_params(
+    company_id: &CompanyId,
+    id: &ConnectorId,
+    before: Option<ConnectorCallId>,
+) -> ConnectorsCallsParams {
+    ConnectorsCallsParams {
+        company_id: company_id.clone(),
+        connector_id: Some(id.clone()),
+        agent_id: None,
+        limit: Some(CALLS_PAGE),
+        before,
+    }
+}
+
+// ---- Calls and their answers -------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnCall {
+    List(ConnectorsListParams),
+    Presets,
+    Grants(ConnectorsGrantsParams),
+    Calls(ConnectorsCallsParams),
+    Create(Box<ConnectorsCreateParams>),
+    Test(ConnectorsTestParams),
+    SetToolApproval(ConnectorsSetToolApprovalParams),
+    Grant(ConnectorsGrantParams),
+    Revoke(ConnectorsRevokeParams),
+    Delete(ConnectorsDeleteParams),
+}
+
+type Coded = (Option<ErrorCode>, String);
+
+#[derive(Debug, Clone)]
+pub enum ConnResult {
+    List(Result<Vec<Connector>, String>),
+    Presets(Result<Vec<ConnectorPreset>, String>),
+    Grants(Result<Vec<ConnectorGrant>, String>),
+    Calls {
+        connector_id: ConnectorId,
+        append: bool,
+        result: Result<ConnectorsCallsResult, String>,
+    },
+    Created(Result<Connector, String>),
+    Tested {
+        connector_id: ConnectorId,
+        result: Result<ConnectorTestResult, String>,
+    },
+    ApprovalSet {
+        tool: String,
+        result: Result<Connector, String>,
+    },
+    Granted(Result<ConnectorGrant, String>),
+    Revoked {
+        connector_id: ConnectorId,
+        agent_id: AgentId,
+        result: Result<(), Coded>,
+    },
+    Deleted {
+        connector_id: ConnectorId,
+        result: Result<(), Coded>,
+    },
+}
+
+pub async fn execute(client: &RpcClient, call: ConnCall) -> ConnResult {
+    use crate::{format_tui_error as fe, rpc_code_and_message as coded};
+    match call {
+        ConnCall::List(p) => ConnResult::List(
+            client
+                .call::<_, ConnectorsListResult>("connectors.list", &p)
+                .await
+                .map(|r| r.connectors)
+                .map_err(fe),
+        ),
+        ConnCall::Presets => ConnResult::Presets(
+            client
+                .call::<_, ConnectorsPresetsResult>("connectors.presets", &Empty {})
+                .await
+                .map(|r| r.presets)
+                .map_err(fe),
+        ),
+        ConnCall::Grants(p) => ConnResult::Grants(
+            client
+                .call::<_, ConnectorsGrantsResult>("connectors.grants", &p)
+                .await
+                .map(|r| r.grants)
+                .map_err(fe),
+        ),
+        ConnCall::Calls(p) => ConnResult::Calls {
+            connector_id: p
+                .connector_id
+                .clone()
+                .unwrap_or_else(|| ConnectorId::from("")),
+            append: p.before.is_some(),
+            result: client.call("connectors.calls", &p).await.map_err(fe),
+        },
+        ConnCall::Create(p) => ConnResult::Created(
+            client
+                .call::<_, ConnectorResult>("connectors.create", &*p)
+                .await
+                .map(|r| r.connector)
+                .map_err(fe),
+        ),
+        ConnCall::Test(p) => ConnResult::Tested {
+            connector_id: p.connector_id.clone(),
+            result: client.call_slow("connectors.test", &p).await.map_err(fe),
+        },
+        ConnCall::SetToolApproval(p) => ConnResult::ApprovalSet {
+            tool: p.tool.clone(),
+            result: client
+                .call::<_, ConnectorResult>("connectors.set_tool_approval", &p)
+                .await
+                .map(|r| r.connector)
+                .map_err(fe),
+        },
+        ConnCall::Grant(p) => ConnResult::Granted(
+            client
+                .call::<_, ConnectorGrantResult>("connectors.grant", &p)
+                .await
+                .map(|r| r.grant)
+                .map_err(fe),
+        ),
+        ConnCall::Revoke(p) => ConnResult::Revoked {
+            connector_id: p.connector_id.clone(),
+            agent_id: p.agent_id.clone(),
+            result: client
+                .call::<_, Empty>("connectors.revoke", &p)
+                .await
+                .map(|_| ())
+                .map_err(coded),
+        },
+        ConnCall::Delete(p) => ConnResult::Deleted {
+            connector_id: p.connector_id.clone(),
+            result: client
+                .call::<_, Empty>("connectors.delete", &p)
+                .await
+                .map(|_| ())
+                .map_err(coded),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Applied {
+    pub notice: Option<String>,
+    /// Calls to send next (the call log of a connector that was just added).
+    pub calls: Vec<ConnCall>,
+}
+
+fn message_or(message: &str, fallback: &str) -> String {
+    if message.trim().is_empty() {
+        fallback.to_owned()
+    } else {
+        message.trim().to_owned()
+    }
+}
+
+pub fn apply(c: &mut Connectors, company_id: &CompanyId, result: ConnResult) -> Applied {
+    let mut applied = Applied::default();
+    match result {
+        ConnResult::List(result) => {
+            c.list_loading = false;
+            match result {
+                Ok(list) => {
+                    c.list = Some(list);
+                    c.list_error = None;
+                    c.clamp();
+                }
+                Err(message) => {
+                    c.list_error = Some(message_or(&message, "Could not load connectors."));
+                }
+            }
+        }
+        ConnResult::Presets(result) => {
+            c.presets_loading = false;
+            match result {
+                Ok(list) => {
+                    c.presets = Some(list);
+                    c.presets_error = None;
+                }
+                Err(message) => {
+                    c.presets_error = Some(message_or(&message, "Could not load presets."));
+                }
+            }
+        }
+        ConnResult::Grants(result) => {
+            if let Ok(list) = result {
+                c.grants = Some(list);
+                c.clamp();
+            }
+        }
+        ConnResult::Calls {
+            connector_id,
+            append,
+            result,
+        } => {
+            let log = c.calls.entry(connector_id).or_default();
+            log.loading = false;
+            match result {
+                Ok(page) => {
+                    if append {
+                        for call in page.calls {
+                            if !log.items.iter().any(|i| i.id == call.id) {
+                                log.items.push(call);
+                            }
+                        }
+                    } else {
+                        log.items = page.calls;
+                    }
+                    log.next = page.next_before;
+                    log.loaded = true;
+                    log.error = None;
+                }
+                Err(message) => {
+                    log.error = Some(message_or(&message, "Could not load the calls."));
+                }
+            }
+        }
+        ConnResult::Created(result) => match result {
+            Ok(connector) => {
+                c.overlay = None;
+                let id = connector.id.clone();
+                if let Some(list) = c.list.as_mut() {
+                    upsert(list, connector.clone(), |x| &x.id);
+                }
+                c.index = c
+                    .list
+                    .as_ref()
+                    .and_then(|l| l.iter().position(|x| x.id == id))
+                    .unwrap_or(0);
+                c.open = Some(id.clone());
+                c.detail_index = 0;
+                applied.notice = Some(format!(
+                    "Added {}. No agent may use it until you grant access.",
+                    crate::memory_ui::clean(&connector.name)
+                ));
+                applied.calls = c.ensure_calls(company_id, &id);
+            }
+            Err(message) => {
+                if let Some(ConnOverlay::Add(flow)) = c.overlay.as_mut() {
+                    flow.fail(&message);
+                }
+            }
+        },
+        ConnResult::Tested {
+            connector_id,
+            result,
+        } => {
+            c.tests.insert(
+                connector_id,
+                match result {
+                    Ok(done) => TestState::Done(Box::new(done)),
+                    Err(message) => {
+                        TestState::Failed(message_or(&message, "Could not test the connector."))
+                    }
+                },
+            );
+            c.clamp();
+        }
+        ConnResult::ApprovalSet { tool, result } => match result {
+            Ok(connector) => {
+                if let Some(ConnOverlay::Confirm(confirm)) = c.overlay.as_ref()
+                    && matches!(&confirm.kind, ConnConfirm::ApprovalOff { .. })
+                {
+                    c.overlay = None;
+                }
+                let needs = connector.approval.needs_approval(&tool);
+                if let Some(list) = c.list.as_mut() {
+                    upsert(list, connector, |x| &x.id);
+                }
+                applied.notice = Some(format!(
+                    "{tool}: {}.",
+                    if needs {
+                        "needs your approval"
+                    } else {
+                        "no approval needed"
+                    }
+                ));
+            }
+            Err(message) => {
+                let text = format!(
+                    "{} The setting is unchanged.",
+                    message_or(&message, "Could not change the approval setting.")
+                );
+                if let Some(ConnOverlay::Confirm(confirm)) = c.overlay.as_mut() {
+                    confirm.fail(&text);
+                } else {
+                    applied.notice = Some(text);
+                }
+            }
+        },
+        ConnResult::Granted(result) => match result {
+            Ok(grant) => {
+                c.overlay = None;
+                if let Some(grants) = c.grants.as_mut() {
+                    grants.retain(|g| {
+                        !(g.connector_id == grant.connector_id && g.agent_id == grant.agent_id)
+                    });
+                    grants.push(grant);
+                }
+                applied.notice = Some("Access granted.".into());
+            }
+            Err(message) => {
+                if let Some(ConnOverlay::Grant(form)) = c.overlay.as_mut() {
+                    form.fail(&message);
+                }
+            }
+        },
+        ConnResult::Revoked {
+            connector_id,
+            agent_id,
+            result,
+        } => match result {
+            Ok(()) => {
+                c.overlay = None;
+                if let Some(grants) = c.grants.as_mut() {
+                    grants.retain(|g| !(g.connector_id == connector_id && g.agent_id == agent_id));
+                }
+                applied.notice = Some("Access taken away.".into());
+                c.clamp();
+            }
+            Err((_, message)) => {
+                if let Some(ConnOverlay::Confirm(confirm)) = c.overlay.as_mut() {
+                    confirm.fail(&message_or(&message, "Could not take the access away."));
+                }
+            }
+        },
+        ConnResult::Deleted {
+            connector_id,
+            result,
+        } => match result {
+            Ok(()) => {
+                c.overlay = None;
+                if let Some(list) = c.list.as_mut() {
+                    list.retain(|x| x.id != connector_id);
+                }
+                if let Some(grants) = c.grants.as_mut() {
+                    grants.retain(|g| g.connector_id != connector_id);
+                }
+                c.tests.remove(&connector_id);
+                c.calls.remove(&connector_id);
+                if c.open.as_ref() == Some(&connector_id) {
+                    c.close_detail();
+                }
+                c.clamp();
+                applied.notice = Some("Connector removed. The history of its calls stays.".into());
+            }
+            Err((code, message)) => {
+                if let Some(ConnOverlay::Confirm(confirm)) = c.overlay.as_mut() {
+                    confirm.fail(&if code == Some(ErrorCode::NotFound) {
+                        "This connector was already removed.".to_owned()
+                    } else {
+                        message_or(&message, "Could not remove the connector.")
+                    });
+                }
+            }
+        },
+    }
+    applied
+}
+
+// ---- Keys ------------------------------------------------------------------
+
+pub struct ConnView<'a> {
+    pub company_id: &'a CompanyId,
+    pub agents: &'a [Agent],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnEffect {
+    Handled,
+    Notice(String),
+    Calls(Vec<ConnCall>),
+    /// `r`: reload the company snapshot and these.
+    Reload(Vec<ConnCall>),
+}
+
+pub fn on_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<ConnEffect> {
+    if c.overlay.is_some() {
+        return Some(overlay_key(c, key, view));
+    }
+    // A key that sent a call is ignored while it is held; any other key frees it.
+    if let Some(latched) = c.latch {
+        if latched == key.code {
+            return Some(ConnEffect::Handled);
+        }
+        c.latch = None;
+    }
+    if c.open.is_some() {
+        detail_key(c, key, view)
+    } else {
+        list_key(c, key, view)
+    }
+}
+
+fn send(c: &mut Connectors, key: KeyEvent, calls: Vec<ConnCall>) -> ConnEffect {
+    c.latch = Some(key.code);
+    ConnEffect::Calls(calls)
+}
+
+fn open_add(c: &mut Connectors) -> ConnEffect {
+    if c.presets.is_none() {
+        return ConnEffect::Notice(match c.presets_error.as_deref() {
+            Some(error) => format!("{error} Press r to try again."),
+            None => "The presets are still loading.".into(),
+        });
+    }
+    c.overlay = Some(ConnOverlay::Add(Box::new(AddFlow::new())));
+    ConnEffect::Handled
+}
+
+fn list_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<ConnEffect> {
+    let count = c.list.as_ref().map_or(0, Vec::len);
+    match key.code {
+        KeyCode::Char('r') => Some(ConnEffect::Reload(c.reload(view.company_id))),
+        KeyCode::Char('j') | KeyCode::Down => {
+            c.index = (c.index + 1).min(count.saturating_sub(1));
+            Some(ConnEffect::Handled)
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            c.index = c.index.saturating_sub(1);
+            Some(ConnEffect::Handled)
+        }
+        KeyCode::Char('n') => Some(open_add(c)),
+        KeyCode::Enter => {
+            let connector = c.list.as_ref()?.get(c.index)?.clone();
+            c.open = Some(connector.id.clone());
+            c.detail_index = 0;
+            let calls = c.ensure_calls(view.company_id, &connector.id);
+            Some(if calls.is_empty() {
+                ConnEffect::Handled
+            } else {
+                ConnEffect::Calls(calls)
+            })
+        }
+        KeyCode::Char('x') => {
+            let connector = c.list.as_ref()?.get(c.index)?.clone();
+            c.overlay = Some(ConnOverlay::Confirm(delete_confirm(&connector)));
+            Some(ConnEffect::Handled)
+        }
+        _ => None,
+    }
+}
+
+fn delete_confirm(connector: &Connector) -> Confirm<ConnConfirm> {
+    Confirm::new(
+        ConnConfirm::Delete {
+            connector_id: connector.id.clone(),
+            name: connector.name.clone(),
+        },
+        "Remove this connector?",
+        format!(
+            "Remove {}? Its credential and every grant are deleted, and approvals waiting on it stop working. The history of its calls stays.",
+            crate::memory_ui::clean(&connector.name)
+        ),
+        "Remove connector",
+        "Removing…",
+    )
+}
+
+fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<ConnEffect> {
+    let id = c.open.clone()?;
+    let rows = c.detail_rows();
+    match key.code {
+        KeyCode::Esc | KeyCode::Backspace => {
+            c.close_detail();
+            Some(ConnEffect::Handled)
+        }
+        KeyCode::Char('r') => Some(ConnEffect::Reload(c.reload(view.company_id))),
+        KeyCode::Char('j') | KeyCode::Down => {
+            c.detail_index = (c.detail_index + 1).min(rows.len().saturating_sub(1));
+            Some(ConnEffect::Handled)
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            c.detail_index = c.detail_index.saturating_sub(1);
+            Some(ConnEffect::Handled)
+        }
+        KeyCode::Char('t') => {
+            if matches!(c.tests.get(&id), Some(TestState::Running)) {
+                return Some(ConnEffect::Handled);
+            }
+            c.tests.insert(id.clone(), TestState::Running);
+            Some(send(
+                c,
+                key,
+                vec![ConnCall::Test(ConnectorsTestParams {
+                    company_id: view.company_id.clone(),
+                    connector_id: id,
+                })],
+            ))
+        }
+        KeyCode::Char(' ') | KeyCode::Enter => {
+            let Some(DetailRow::Tool(tool)) = rows.get(c.detail_index) else {
+                return Some(ConnEffect::Handled);
+            };
+            let connector = c.open_connector()?.clone();
+            let needs = connector.approval.needs_approval(tool);
+            if needs {
+                // Switching approval off lets agents call the tool without asking: confirm.
+                c.overlay = Some(ConnOverlay::Confirm(Confirm::new(
+                    ConnConfirm::ApprovalOff {
+                        connector_id: id,
+                        tool: tool.clone(),
+                    },
+                    "Stop asking for approval?",
+                    format!(
+                        "After this, an agent that may use {} can call {} without asking you first.",
+                        crate::memory_ui::clean(&connector.name),
+                        crate::memory_ui::clean(tool)
+                    ),
+                    "Stop asking",
+                    "Saving…",
+                )));
+                return Some(ConnEffect::Handled);
+            }
+            Some(send(
+                c,
+                key,
+                vec![ConnCall::SetToolApproval(approval_params(
+                    view.company_id,
+                    &id,
+                    tool,
+                    true,
+                ))],
+            ))
+        }
+        KeyCode::Char('g') => {
+            if view.agents.is_empty() {
+                return Some(ConnEffect::Notice(
+                    "There is no agent to give access to yet.".into(),
+                ));
+            }
+            c.overlay = Some(ConnOverlay::Grant(GrantForm {
+                connector_id: id,
+                agent_index: 0,
+                whole: true,
+                tools: String::new(),
+                focus: GrantFocus::Agent,
+                error: None,
+                submitting: false,
+                held: false,
+            }));
+            Some(ConnEffect::Handled)
+        }
+        KeyCode::Char('x') => {
+            let Some(DetailRow::Grant(agent_id)) = rows.get(c.detail_index) else {
+                return Some(ConnEffect::Notice(
+                    "Select an agent under Who may use it, then press x to take its access away."
+                        .into(),
+                ));
+            };
+            let name = view
+                .agents
+                .iter()
+                .find(|a| &a.id == agent_id)
+                .map_or("this agent".to_owned(), |a| {
+                    crate::memory_ui::clean(&a.name)
+                });
+            c.overlay = Some(ConnOverlay::Confirm(Confirm::new(
+                ConnConfirm::Revoke {
+                    connector_id: id,
+                    agent_id: agent_id.clone(),
+                },
+                "Take this access away?",
+                format!("{name} will no longer see or call this connector's tools."),
+                "Take access away",
+                "Revoking…",
+            )));
+            Some(ConnEffect::Handled)
+        }
+        KeyCode::Char('D') => {
+            let connector = c.open_connector()?.clone();
+            c.overlay = Some(ConnOverlay::Confirm(delete_confirm(&connector)));
+            Some(ConnEffect::Handled)
+        }
+        KeyCode::Char('L') => {
+            let log = c.calls.get_mut(&id)?;
+            let next = log.next.clone()?;
+            if log.loading {
+                return Some(ConnEffect::Handled);
+            }
+            log.loading = true;
+            Some(ConnEffect::Calls(vec![ConnCall::Calls(calls_params(
+                view.company_id,
+                &id,
+                Some(next),
+            ))]))
+        }
+        _ => None,
+    }
+}
+
+fn approval_params(
+    company_id: &CompanyId,
+    connector_id: &ConnectorId,
+    tool: &str,
+    needs_approval: bool,
+) -> ConnectorsSetToolApprovalParams {
+    ConnectorsSetToolApprovalParams {
+        company_id: company_id.clone(),
+        connector_id: connector_id.clone(),
+        tool: tool.to_owned(),
+        needs_approval,
+    }
+}
+
+fn overlay_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> ConnEffect {
+    let Some(overlay) = c.overlay.take() else {
+        return ConnEffect::Handled;
+    };
+    match overlay {
+        ConnOverlay::Confirm(mut confirm) => match confirm.key(key) {
+            ConfirmKey::Stay => {
+                c.overlay = Some(ConnOverlay::Confirm(confirm));
+                ConnEffect::Handled
+            }
+            ConfirmKey::Close => ConnEffect::Handled,
+            ConfirmKey::Send => {
+                let call = match &confirm.kind {
+                    ConnConfirm::Delete { connector_id, .. } => {
+                        ConnCall::Delete(ConnectorsDeleteParams {
+                            company_id: view.company_id.clone(),
+                            connector_id: connector_id.clone(),
+                        })
+                    }
+                    ConnConfirm::Revoke {
+                        connector_id,
+                        agent_id,
+                    } => ConnCall::Revoke(ConnectorsRevokeParams {
+                        company_id: view.company_id.clone(),
+                        connector_id: connector_id.clone(),
+                        agent_id: agent_id.clone(),
+                    }),
+                    ConnConfirm::ApprovalOff { connector_id, tool } => ConnCall::SetToolApproval(
+                        approval_params(view.company_id, connector_id, tool, false),
+                    ),
+                };
+                c.overlay = Some(ConnOverlay::Confirm(confirm));
+                ConnEffect::Calls(vec![call])
+            }
+        },
+        ConnOverlay::Add(flow) => add_key(c, *flow, key, view),
+        ConnOverlay::Grant(form) => grant_key(c, form, key, view),
+    }
+}
+
+fn add_key(
+    c: &mut Connectors,
+    mut flow: AddFlow,
+    key: KeyEvent,
+    view: &ConnView<'_>,
+) -> ConnEffect {
+    if flow.submitting {
+        c.overlay = Some(ConnOverlay::Add(Box::new(flow)));
+        return ConnEffect::Handled;
+    }
+    if flow.held {
+        if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+            c.overlay = Some(ConnOverlay::Add(Box::new(flow)));
+            return ConnEffect::Handled;
+        }
+        flow.held = false;
+    }
+    let presets: &[ConnectorPreset] = c.presets.as_deref().unwrap_or(&[]);
+    let mut effect = ConnEffect::Handled;
+    match flow.step {
+        AddStep::Choose => match key.code {
+            KeyCode::Esc => return ConnEffect::Handled,
+            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
+                flow.choose_index = cycle(flow.choose_index, presets.len() + 1, true);
+            }
+            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => {
+                flow.choose_index = cycle(flow.choose_index, presets.len() + 1, false);
+            }
+            KeyCode::Enter => match presets.get(flow.choose_index) {
+                Some(preset) if preset.status == ConnectorPresetStatus::Ready => {
+                    flow.open_fields(Some(preset.clone()));
+                }
+                Some(_) => {
+                    flow.error = Some("This one cannot be added yet.".into());
+                }
+                None => flow.open_fields(None),
+            },
+            _ => {}
+        },
+        AddStep::Fields => match key.code {
+            KeyCode::Esc => flow.back(),
+            KeyCode::Tab | KeyCode::Down => flow.move_focus(true),
+            KeyCode::BackTab | KeyCode::Up => flow.move_focus(false),
+            _ => match flow.focus {
+                AddFocus::Server => {
+                    if let (Some(forward), Some(preset)) = (is_cycle_key(key.code), &flow.preset) {
+                        flow.server_index = cycle(flow.server_index, preset.servers.len(), forward);
+                    } else if key.code == KeyCode::Enter {
+                        flow.move_focus(true);
+                    }
+                }
+                AddFocus::Auth => {
+                    if let Some(forward) = is_cycle_key(key.code) {
+                        flow.auth_index = cycle(flow.auth_index, AUTH_CHOICES.len(), forward);
+                        flow.error = None;
+                    } else if key.code == KeyCode::Enter {
+                        flow.move_focus(true);
+                    }
+                }
+                AddFocus::Name | AddFocus::Slug | AddFocus::Url | AddFocus::HeaderName => {
+                    if key.code == KeyCode::Enter {
+                        flow.move_focus(true);
+                    } else {
+                        match flow.focus {
+                            AddFocus::Name => {
+                                if edit_text(&mut flow.name, key, 64) && !flow.slug_touched {
+                                    flow.slug = suggest_slug(&flow.name);
+                                }
+                            }
+                            AddFocus::Slug => {
+                                if edit_text(&mut flow.slug, key, 12) {
+                                    flow.slug.make_ascii_lowercase();
+                                    flow.slug_touched = true;
+                                }
+                            }
+                            AddFocus::Url => {
+                                edit_text(&mut flow.url, key, MAX_TEXT);
+                            }
+                            _ => {
+                                edit_text(&mut flow.header_name, key, 64);
+                            }
+                        }
+                        flow.error = None;
+                    }
+                }
+                AddFocus::Credential => {
+                    if key.code == KeyCode::Enter {
+                        flow.move_focus(true);
+                    } else if edit_secret(&mut flow.credential, key) {
+                        flow.credential_sent = false;
+                        flow.error = None;
+                    }
+                }
+                AddFocus::Add => {
+                    if matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+                        && let Some(params) = flow.submit(view.company_id)
+                    {
+                        effect = ConnEffect::Calls(vec![ConnCall::Create(Box::new(params))]);
+                    }
+                }
+                AddFocus::Back => {
+                    if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                        flow.back();
+                    }
+                }
+            },
+        },
+    }
+    c.overlay = Some(ConnOverlay::Add(Box::new(flow)));
+    effect
+}
+
+fn grant_key(
+    c: &mut Connectors,
+    mut form: GrantForm,
+    key: KeyEvent,
+    view: &ConnView<'_>,
+) -> ConnEffect {
+    if form.submitting {
+        c.overlay = Some(ConnOverlay::Grant(form));
+        return ConnEffect::Handled;
+    }
+    if form.held {
+        if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+            c.overlay = Some(ConnOverlay::Grant(form));
+            return ConnEffect::Handled;
+        }
+        form.held = false;
+    }
+    let mut effect = ConnEffect::Handled;
+    match key.code {
+        KeyCode::Esc => return ConnEffect::Handled,
+        KeyCode::Tab | KeyCode::Down => form.move_focus(true),
+        KeyCode::BackTab | KeyCode::Up => form.move_focus(false),
+        _ => match form.focus {
+            GrantFocus::Agent => {
+                if let Some(forward) = is_cycle_key(key.code) {
+                    form.agent_index = cycle(form.agent_index, view.agents.len(), forward);
+                } else if key.code == KeyCode::Enter {
+                    form.move_focus(true);
+                }
+            }
+            GrantFocus::Scope => {
+                if is_cycle_key(key.code).is_some() {
+                    form.whole = !form.whole;
+                } else if key.code == KeyCode::Enter {
+                    form.move_focus(true);
+                }
+            }
+            GrantFocus::Tools => {
+                if key.code == KeyCode::Enter {
+                    form.move_focus(true);
+                } else if edit_text(&mut form.tools, key, MAX_TEXT) {
+                    form.error = None;
+                }
+            }
+            GrantFocus::Grant => {
+                if matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+                    && let Some(params) = form.submit(view.company_id, view.agents)
+                {
+                    effect = ConnEffect::Calls(vec![ConnCall::Grant(params)]);
+                }
+            }
+            GrantFocus::Cancel => {
+                if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                    return ConnEffect::Handled;
+                }
+            }
+        },
+    }
+    c.overlay = Some(ConnOverlay::Grant(form));
+    effect
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use zerohead_core::connectors::ConnectorPresetServer;
+    use zerohead_core::{AdapterKind, AgentStatus, AgentTrust};
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn type_text(c: &mut Connectors, view: &ConnView<'_>, text: &str) {
+        for ch in text.chars() {
+            on_key(c, press(KeyCode::Char(ch)), view);
+        }
+    }
+
+    fn agent(id: &str, name: &str) -> Agent {
+        Agent {
+            id: AgentId::from(id),
+            name: name.into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: serde_json::json!({}),
+            status: AgentStatus::Active,
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            limited_until: None,
+            budget_blocked: false,
+            usage_limited_until: None,
+            hold_reason: None,
+            holds: vec![],
+            instructions: String::new(),
+            instructions_author: None,
+            instructions_updated_at: None,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    pub(crate) fn connector(id: &str, name: &str, approval: ConnectorApproval) -> Connector {
+        Connector {
+            id: ConnectorId::from(id),
+            slug: suggest_slug(name),
+            name: name.into(),
+            url: "http://127.0.0.1:9/mcp".into(),
+            auth: ConnectorAuth::Bearer,
+            headers: BTreeMap::new(),
+            enabled: true,
+            approval,
+            preset: None,
+            credential_set: true,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    fn preset(id: &str, status: ConnectorPresetStatus) -> ConnectorPreset {
+        ConnectorPreset {
+            id: id.into(),
+            name: "GitHub".into(),
+            status,
+            status_note: "Works with a token.".into(),
+            servers: vec![ConnectorPresetServer {
+                slug: "github".into(),
+                name: "GitHub".into(),
+                url: "https://example.test/mcp/".into(),
+            }],
+            auth: ConnectorAuth::Bearer,
+            credential: "A token.".into(),
+            headers: BTreeMap::new(),
+            read_tools: vec![],
+            write_tools: vec![],
+            docs: vec![],
+            unconfirmed: vec![],
+        }
+    }
+
+    fn tested(tools: &[&str]) -> ConnectorTestResult {
+        ConnectorTestResult {
+            ok: true,
+            error: None,
+            tools: tools
+                .iter()
+                .map(|t| zerohead_core::connectors::ConnectorToolInfo {
+                    name: (*t).into(),
+                    exposed_name: format!("x_demo_{t}"),
+                    description: "does a thing".into(),
+                    needs_approval: true,
+                })
+                .collect(),
+            skipped: vec![],
+            skipped_total: 0,
+        }
+    }
+
+    fn loaded(approval: ConnectorApproval) -> Connectors {
+        Connectors {
+            list: Some(vec![connector("k1", "Demo", approval)]),
+            grants: Some(vec![]),
+            presets: Some(vec![preset("github", ConnectorPresetStatus::Ready)]),
+            ..Connectors::default()
+        }
+    }
+
+    #[test]
+    fn slugs_and_tool_lists_follow_the_web_forms() {
+        assert_eq!(suggest_slug("My GitHub Server"), "mygithubserv");
+        assert_eq!(suggest_slug("123 abc"), "abc");
+        assert_eq!(suggest_slug("!!!"), "");
+        assert!(valid_slug("abc12"));
+        assert!(!valid_slug("1abc") && !valid_slug("") && !valid_slug("ABC") && !valid_slug("a_b"));
+        let tools = parse_tool_names("a, b  a,,c");
+        assert_eq!(tools.into_iter().collect::<Vec<_>>(), vec!["a", "b", "c"]);
+        assert_eq!(cap_outside_text("a  b\n c", 280), "a b c");
+        assert_eq!(cap_outside_text("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn the_screen_loads_the_list_grants_and_presets_once() {
+        let company = CompanyId::from("c1");
+        let mut c = Connectors::default();
+        let calls = c.ensure_loaded(&company);
+        assert_eq!(calls.len(), 3);
+        assert!(matches!(calls[0], ConnCall::List(_)));
+        assert!(matches!(calls[1], ConnCall::Grants(_)));
+        assert!(matches!(calls[2], ConnCall::Presets));
+        assert!(c.ensure_loaded(&company).is_empty());
+    }
+
+    #[test]
+    fn a_credential_goes_into_the_call_once_and_is_not_in_the_state_after() {
+        // Made up when the test runs, so no source line looks like a secret.
+        let secret = ["made", "up", "1"].join("-");
+        let company = CompanyId::from("c1");
+        let agents: Vec<Agent> = vec![];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Char('n')), &view),
+            Some(ConnEffect::Handled)
+        );
+        // Choose the preset, then the fields: the credential, then Add.
+        on_key(&mut c, press(KeyCode::Enter), &view);
+        type_text(&mut c, &view, &secret);
+        {
+            let Some(ConnOverlay::Add(flow)) = c.overlay.as_ref() else {
+                panic!("the add form should be open");
+            };
+            assert_eq!(flow.credential.len(), secret.chars().count());
+            // It never prints, not even in a debug dump of everything.
+            assert!(!format!("{c:?}").contains(&secret));
+        }
+        on_key(&mut c, press(KeyCode::Tab), &view); // Add
+        let sent = on_key(&mut c, press(KeyCode::Enter), &view);
+        let Some(ConnEffect::Calls(calls)) = sent else {
+            panic!("the form should send one call");
+        };
+        assert_eq!(calls.len(), 1);
+        let ConnCall::Create(params) = &calls[0] else {
+            panic!("expected a create call");
+        };
+        assert_eq!(params.preset_id.as_deref(), Some("github"));
+        assert_eq!(params.preset_server.as_deref(), Some("github"));
+        assert_eq!(
+            params.credential.as_ref().map(Credential::expose),
+            Some(secret.as_str())
+        );
+        // The call's own debug output hides it too.
+        assert!(!format!("{calls:?}").contains(&secret));
+        // After sending, the state holds none of it, and a held Enter sends nothing more.
+        assert!(!format!("{c:?}").contains(&secret));
+        for code in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Enter] {
+            assert_eq!(
+                on_key(&mut c, press(code), &view),
+                Some(ConnEffect::Handled)
+            );
+        }
+        let Some(ConnOverlay::Add(flow)) = c.overlay.as_ref() else {
+            panic!("the form stays while the call is in flight");
+        };
+        assert!(flow.credential.is_empty() && flow.credential_sent && flow.submitting);
+        // A failure keeps the form, says to type the credential again, and sends nothing itself.
+        let applied = apply(
+            &mut c,
+            &company,
+            ConnResult::Created(Err("The address was refused.".into())),
+        );
+        assert_eq!(applied, Applied::default());
+        let Some(ConnOverlay::Add(flow)) = c.overlay.as_ref() else {
+            panic!("the form stays after a failure");
+        };
+        assert!(!flow.submitting);
+        assert!(flow.error.as_deref().unwrap().contains("type it again"));
+        assert!(flow.credential.is_empty());
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Enter), &view),
+            Some(ConnEffect::Handled)
+        );
+    }
+
+    #[test]
+    fn a_custom_connector_is_checked_before_anything_is_sent() {
+        let company = CompanyId::from("c1");
+        let agents: Vec<Agent> = vec![];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        c.presets = Some(vec![preset("github", ConnectorPresetStatus::Ready)]);
+        on_key(&mut c, press(KeyCode::Char('n')), &view);
+        on_key(&mut c, press(KeyCode::Down), &view); // Any other MCP server
+        on_key(&mut c, press(KeyCode::Enter), &view);
+        // Name types the short name by itself.
+        type_text(&mut c, &view, "My Demo");
+        {
+            let Some(ConnOverlay::Add(flow)) = c.overlay.as_ref() else {
+                panic!("form")
+            };
+            assert_eq!(flow.slug, "mydemo");
+        }
+        // Skip ahead to Add with nothing else filled in: nothing is sent, and it says why.
+        for _ in 0..5 {
+            on_key(&mut c, press(KeyCode::Tab), &view);
+        }
+        let Some(ConnOverlay::Add(flow)) = c.overlay.as_ref() else {
+            panic!("form")
+        };
+        assert_eq!(flow.focus, AddFocus::Add);
+        let effect = on_key(&mut c, press(KeyCode::Enter), &view);
+        assert_eq!(effect, Some(ConnEffect::Handled));
+        let Some(ConnOverlay::Add(flow)) = c.overlay.as_ref() else {
+            panic!("form")
+        };
+        assert_eq!(flow.error.as_deref(), Some("Give the server's address."));
+        assert!(!flow.submitting);
+    }
+
+    #[test]
+    fn a_preset_that_waits_on_a_sign_in_cannot_be_added() {
+        let company = CompanyId::from("c1");
+        let agents: Vec<Agent> = vec![];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        c.presets = Some(vec![preset("slack", ConnectorPresetStatus::WaitingOnOauth)]);
+        on_key(&mut c, press(KeyCode::Char('n')), &view);
+        on_key(&mut c, press(KeyCode::Enter), &view);
+        let Some(ConnOverlay::Add(flow)) = c.overlay.as_ref() else {
+            panic!("form")
+        };
+        assert_eq!(flow.step, AddStep::Choose);
+        assert!(flow.error.is_some());
+    }
+
+    #[test]
+    fn test_sends_once_while_held_and_not_while_running() {
+        let company = CompanyId::from("c1");
+        let agents: Vec<Agent> = vec![];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        on_key(&mut c, press(KeyCode::Enter), &view); // open
+        c.calls.insert(
+            ConnectorId::from("k1"),
+            CallLog {
+                loaded: true,
+                ..CallLog::default()
+            },
+        );
+        let first = on_key(&mut c, press(KeyCode::Char('t')), &view);
+        assert_eq!(
+            first,
+            Some(ConnEffect::Calls(vec![ConnCall::Test(
+                ConnectorsTestParams {
+                    company_id: company.clone(),
+                    connector_id: ConnectorId::from("k1"),
+                }
+            )]))
+        );
+        // A held key repeats `t`: nothing more is sent, running or not.
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Char('t')), &view),
+            Some(ConnEffect::Handled)
+        );
+        apply(
+            &mut c,
+            &company,
+            ConnResult::Tested {
+                connector_id: ConnectorId::from("k1"),
+                result: Ok(tested(&["alpha"])),
+            },
+        );
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Char('t')), &view),
+            Some(ConnEffect::Handled)
+        );
+        // Another key frees it, and a deliberate press tests again.
+        on_key(&mut c, press(KeyCode::Char('j')), &view);
+        assert!(matches!(
+            on_key(&mut c, press(KeyCode::Char('t')), &view),
+            Some(ConnEffect::Calls(_))
+        ));
+    }
+
+    #[test]
+    fn approval_on_is_one_call_and_off_asks_first() {
+        let company = CompanyId::from("c1");
+        let agents: Vec<Agent> = vec![];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        on_key(&mut c, press(KeyCode::Enter), &view);
+        c.calls.insert(
+            ConnectorId::from("k1"),
+            CallLog {
+                loaded: true,
+                ..CallLog::default()
+            },
+        );
+        c.tests.insert(
+            ConnectorId::from("k1"),
+            TestState::Done(Box::new(tested(&["alpha", "beta"]))),
+        );
+        // The rule is "every call": turning it off is a confirmation first.
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Char(' ')), &view),
+            Some(ConnEffect::Handled)
+        );
+        assert!(matches!(c.overlay, Some(ConnOverlay::Confirm(_))));
+        // Enter on Go back closes and sends nothing.
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Enter), &view),
+            Some(ConnEffect::Handled)
+        );
+        assert!(c.overlay.is_none());
+        on_key(&mut c, press(KeyCode::Char(' ')), &view);
+        on_key(&mut c, press(KeyCode::Tab), &view);
+        let sent = on_key(&mut c, press(KeyCode::Enter), &view);
+        assert_eq!(
+            sent,
+            Some(ConnEffect::Calls(vec![ConnCall::SetToolApproval(
+                ConnectorsSetToolApprovalParams {
+                    company_id: company.clone(),
+                    connector_id: ConnectorId::from("k1"),
+                    tool: "alpha".into(),
+                    needs_approval: false,
+                }
+            )]))
+        );
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Enter), &view),
+            Some(ConnEffect::Handled)
+        );
+        // The answer closes the dialog and the rule now exempts alpha only.
+        let mut updated = connector(
+            "k1",
+            "Demo",
+            ConnectorApproval::Always.with_tool("alpha", false),
+        );
+        updated.updated_at = 2;
+        apply(
+            &mut c,
+            &company,
+            ConnResult::ApprovalSet {
+                tool: "alpha".into(),
+                result: Ok(updated),
+            },
+        );
+        assert!(c.overlay.is_none());
+        let rule = &c.open_connector().unwrap().approval;
+        assert!(!rule.needs_approval("alpha") && rule.needs_approval("beta"));
+        // Turning it back on is a single call with no confirmation, once per press.
+        c.latch = None;
+        let on = on_key(&mut c, press(KeyCode::Char(' ')), &view);
+        assert_eq!(
+            on,
+            Some(ConnEffect::Calls(vec![ConnCall::SetToolApproval(
+                ConnectorsSetToolApprovalParams {
+                    company_id: company.clone(),
+                    connector_id: ConnectorId::from("k1"),
+                    tool: "alpha".into(),
+                    needs_approval: true,
+                }
+            )]))
+        );
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Char(' ')), &view),
+            Some(ConnEffect::Handled)
+        );
+    }
+
+    #[test]
+    fn grant_and_revoke_are_one_call_per_press_and_revoke_asks_first() {
+        let company = CompanyId::from("c1");
+        let agents = vec![agent("a1", "Ada"), agent("a2", "Bob")];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        on_key(&mut c, press(KeyCode::Enter), &view);
+        c.calls.insert(
+            ConnectorId::from("k1"),
+            CallLog {
+                loaded: true,
+                ..CallLog::default()
+            },
+        );
+        on_key(&mut c, press(KeyCode::Char('g')), &view);
+        // Pick Bob, name two tools.
+        on_key(&mut c, press(KeyCode::Right), &view);
+        on_key(&mut c, press(KeyCode::Tab), &view); // scope
+        on_key(&mut c, press(KeyCode::Char(' ')), &view); // only named tools
+        on_key(&mut c, press(KeyCode::Tab), &view); // tools
+        // No tool named: nothing is sent.
+        on_key(&mut c, press(KeyCode::Tab), &view); // Grant
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Enter), &view),
+            Some(ConnEffect::Handled)
+        );
+        let Some(ConnOverlay::Grant(form)) = c.overlay.as_ref() else {
+            panic!("form")
+        };
+        assert!(form.error.is_some() && !form.submitting);
+        on_key(&mut c, press(KeyCode::BackTab), &view);
+        type_text(&mut c, &view, "read_file, list_dir");
+        on_key(&mut c, press(KeyCode::Tab), &view);
+        let sent = on_key(&mut c, press(KeyCode::Enter), &view);
+        let Some(ConnEffect::Calls(calls)) = sent else {
+            panic!("one grant call")
+        };
+        assert_eq!(
+            calls,
+            vec![ConnCall::Grant(ConnectorsGrantParams {
+                company_id: company.clone(),
+                connector_id: ConnectorId::from("k1"),
+                agent_id: AgentId::from("a2"),
+                scope: ConnectorGrantScope::Tools(parse_tool_names("read_file list_dir")),
+            })]
+        );
+        for code in [KeyCode::Enter, KeyCode::Char(' ')] {
+            assert_eq!(
+                on_key(&mut c, press(code), &view),
+                Some(ConnEffect::Handled)
+            );
+        }
+        let grant = ConnectorGrant {
+            agent_id: AgentId::from("a2"),
+            connector_id: ConnectorId::from("k1"),
+            scope: ConnectorGrantScope::Connector,
+            created_at: 1,
+        };
+        apply(&mut c, &company, ConnResult::Granted(Ok(grant)));
+        assert!(c.overlay.is_none());
+        assert_eq!(c.grant_count(&ConnectorId::from("k1")), 1);
+
+        // Revoke: x on the grant row asks, then sends once.
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Char('x')), &view),
+            Some(ConnEffect::Handled)
+        );
+        assert!(matches!(c.overlay, Some(ConnOverlay::Confirm(_))));
+        on_key(&mut c, press(KeyCode::Tab), &view);
+        let revoke = on_key(&mut c, press(KeyCode::Enter), &view);
+        assert_eq!(
+            revoke,
+            Some(ConnEffect::Calls(vec![ConnCall::Revoke(
+                ConnectorsRevokeParams {
+                    company_id: company.clone(),
+                    connector_id: ConnectorId::from("k1"),
+                    agent_id: AgentId::from("a2"),
+                }
+            )]))
+        );
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Enter), &view),
+            Some(ConnEffect::Handled)
+        );
+    }
+
+    #[test]
+    fn removing_a_connector_asks_first_and_sends_one_delete() {
+        let company = CompanyId::from("c1");
+        let agents: Vec<Agent> = vec![];
+        let view = ConnView {
+            company_id: &company,
+            agents: &agents,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Char('x')), &view),
+            Some(ConnEffect::Handled)
+        );
+        // Esc closes: nothing was sent.
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Esc), &view),
+            Some(ConnEffect::Handled)
+        );
+        assert!(c.overlay.is_none());
+        on_key(&mut c, press(KeyCode::Char('x')), &view);
+        on_key(&mut c, press(KeyCode::Tab), &view);
+        let sent = on_key(&mut c, press(KeyCode::Enter), &view);
+        assert_eq!(
+            sent,
+            Some(ConnEffect::Calls(vec![ConnCall::Delete(
+                ConnectorsDeleteParams {
+                    company_id: company.clone(),
+                    connector_id: ConnectorId::from("k1"),
+                }
+            )]))
+        );
+        for code in [KeyCode::Enter, KeyCode::Char(' ')] {
+            assert_eq!(
+                on_key(&mut c, press(code), &view),
+                Some(ConnEffect::Handled)
+            );
+        }
+        apply(
+            &mut c,
+            &company,
+            ConnResult::Deleted {
+                connector_id: ConnectorId::from("k1"),
+                result: Ok(()),
+            },
+        );
+        assert!(c.overlay.is_none());
+        assert!(c.list.as_ref().unwrap().is_empty());
+    }
+
+    #[test]
+    fn events_keep_the_list_the_grants_and_the_call_log_in_step() {
+        let company = CompanyId::from("c1");
+        let mut c = loaded(ConnectorApproval::Always);
+        c.open = Some(ConnectorId::from("k1"));
+        c.calls.insert(
+            ConnectorId::from("k1"),
+            CallLog {
+                loaded: true,
+                ..CallLog::default()
+            },
+        );
+        c.note_event(&Event::ConnectorCreated {
+            connector: connector("k2", "Other", ConnectorApproval::Never),
+        });
+        assert_eq!(c.list.as_ref().unwrap().len(), 2);
+        c.note_event(&Event::ConnectorGranted {
+            grant: ConnectorGrant {
+                agent_id: AgentId::from("a1"),
+                connector_id: ConnectorId::from("k1"),
+                scope: ConnectorGrantScope::Connector,
+                created_at: 1,
+            },
+        });
+        assert_eq!(c.grant_count(&ConnectorId::from("k1")), 1);
+        c.note_event(&Event::ConnectorRevoked {
+            connector_id: ConnectorId::from("k1"),
+            agent_id: AgentId::from("a1"),
+        });
+        assert_eq!(c.grant_count(&ConnectorId::from("k1")), 0);
+        // Deleting the open connector closes its page.
+        c.note_event(&Event::ConnectorDeleted {
+            connector_id: ConnectorId::from("k1"),
+        });
+        assert!(c.open.is_none());
+        let _ = company;
+    }
+}

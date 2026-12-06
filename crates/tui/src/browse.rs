@@ -171,6 +171,20 @@ pub struct TaskBoard<'a> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Call {
+    /// Spending, Connectors and Activity (Milestone 7) keep their own calls and results; each is
+    /// sent for one company and its answer is dropped if the owner has switched company.
+    Spending {
+        company_id: CompanyId,
+        call: crate::spending::SpendCall,
+    },
+    Connectors {
+        company_id: CompanyId,
+        call: crate::connectors::ConnCall,
+    },
+    Activity {
+        company_id: CompanyId,
+        call: crate::activity::ActivityCall,
+    },
     Comment(TasksCommentParams),
     UpdateTask(TasksUpdateParams),
     RunNow(AgentsRunNowParams),

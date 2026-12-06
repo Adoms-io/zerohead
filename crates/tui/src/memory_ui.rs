@@ -43,12 +43,12 @@ pub fn clean(text: &str) -> String {
     out
 }
 
-fn cell_width(ch: char) -> usize {
+pub(crate) fn cell_width(ch: char) -> usize {
     Span::raw(ch.to_string()).width()
 }
 
 /// `text` cut to `width` cells, with an ellipsis when it was cut.
-fn fit(text: &str, width: usize) -> String {
+pub(crate) fn fit(text: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
@@ -70,7 +70,7 @@ fn fit(text: &str, width: usize) -> String {
 }
 
 /// One row of styled pieces cut to `width` cells.
-fn fit_spans(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
+pub(crate) fn fit_spans(spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
     let total: usize = spans.iter().map(Span::width).sum();
     if total <= width {
         return Line::from(spans);
@@ -866,7 +866,7 @@ fn render_overlay(frame: &mut Frame, overlay: &MemoryOverlay, palette: &Palette)
     }
 }
 
-fn popup_block(title: String, palette: &Palette) -> Block<'static> {
+pub(crate) fn popup_block(title: String, palette: &Palette) -> Block<'static> {
     Block::default()
         .title(title)
         .borders(Borders::ALL)
@@ -1180,7 +1180,7 @@ fn render_editor(frame: &mut Frame, ed: &MemoryEditor, palette: &Palette) {
     paint_on(frame, body, lines, 0, palette.raised_bg);
 }
 
-fn confirm_popup(
+pub(crate) fn confirm_popup(
     frame: &mut Frame,
     title: &str,
     body: &str,
@@ -1225,7 +1225,7 @@ fn confirm_popup(
     paint_on(frame, inner, lines, 0, palette.raised_bg);
 }
 
-fn status_of<'a>(
+pub(crate) fn status_of<'a>(
     error: &'a Option<String>,
     submitting: bool,
     busy: &'a str,
@@ -1495,7 +1495,7 @@ fn render_diff(diff: &str, palette: &Palette) -> Vec<Line<'static>> {
 // ---- Style and layout helpers ----------------------------------------------
 
 /// Words wrapped to `width` cells, one string per row (an unbroken word is cut).
-fn wrap_plain(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut rows = Vec::new();
     let mut current = String::new();
@@ -1525,15 +1525,15 @@ fn wrap_plain(text: &str, width: usize) -> Vec<String> {
     rows
 }
 
-fn text_style(palette: &Palette) -> Style {
+pub(crate) fn text_style(palette: &Palette) -> Style {
     Style::default().fg(palette.text)
 }
 
-fn secondary_style(palette: &Palette) -> Style {
+pub(crate) fn secondary_style(palette: &Palette) -> Style {
     Style::default().fg(palette.text_secondary)
 }
 
-fn muted_style(palette: &Palette) -> Style {
+pub(crate) fn muted_style(palette: &Palette) -> Style {
     if palette.is_plain {
         Style::default().add_modifier(Modifier::DIM)
     } else {
@@ -1541,7 +1541,7 @@ fn muted_style(palette: &Palette) -> Style {
     }
 }
 
-fn amber_style(palette: &Palette) -> Style {
+pub(crate) fn amber_style(palette: &Palette) -> Style {
     if palette.is_plain {
         Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
     } else {
@@ -1549,22 +1549,22 @@ fn amber_style(palette: &Palette) -> Style {
     }
 }
 
-fn bold(text: &str, palette: &Palette) -> Line<'static> {
+pub(crate) fn bold(text: &str, palette: &Palette) -> Line<'static> {
     Line::from(Span::styled(
         text.to_owned(),
         text_style(palette).add_modifier(Modifier::BOLD),
     ))
 }
 
-fn text_line(text: impl Into<String>, palette: &Palette) -> Line<'static> {
+pub(crate) fn text_line(text: impl Into<String>, palette: &Palette) -> Line<'static> {
     Line::from(Span::styled(text.into(), text_style(palette)))
 }
 
-fn muted_line(text: impl Into<String>, palette: &Palette) -> Line<'static> {
+pub(crate) fn muted_line(text: impl Into<String>, palette: &Palette) -> Line<'static> {
     Line::from(Span::styled(text.into(), muted_style(palette)))
 }
 
-fn field_label(label: &str, focused: bool, palette: &Palette) -> Line<'static> {
+pub(crate) fn field_label(label: &str, focused: bool, palette: &Palette) -> Line<'static> {
     let style = if focused {
         text_style(palette).add_modifier(Modifier::BOLD)
     } else {
@@ -1573,7 +1573,12 @@ fn field_label(label: &str, focused: bool, palette: &Palette) -> Line<'static> {
     Line::from(Span::styled(label.to_owned(), style))
 }
 
-fn input_value(value: &str, placeholder: &str, focused: bool, palette: &Palette) -> Line<'static> {
+pub(crate) fn input_value(
+    value: &str,
+    placeholder: &str,
+    focused: bool,
+    palette: &Palette,
+) -> Line<'static> {
     if value.is_empty() && !focused {
         return Line::from(Span::styled(
             format!("  {placeholder}"),
@@ -1590,7 +1595,7 @@ fn input_value(value: &str, placeholder: &str, focused: bool, palette: &Palette)
     Line::from(Span::styled(format!("{prefix}{value}{cursor}"), style))
 }
 
-fn picker_value(value: &str, focused: bool, palette: &Palette) -> Line<'static> {
+pub(crate) fn picker_value(value: &str, focused: bool, palette: &Palette) -> Line<'static> {
     let (text, style) = if focused {
         (
             format!("▸ < {value} >"),
@@ -1602,7 +1607,7 @@ fn picker_value(value: &str, focused: bool, palette: &Palette) -> Line<'static> 
     Line::from(Span::styled(text, style))
 }
 
-fn button(label: &str, focused: bool, palette: &Palette) -> Span<'static> {
+pub(crate) fn button(label: &str, focused: bool, palette: &Palette) -> Span<'static> {
     if focused {
         Span::styled(
             format!("▸ [ {label} ]"),
@@ -1613,13 +1618,13 @@ fn button(label: &str, focused: bool, palette: &Palette) -> Span<'static> {
     }
 }
 
-fn centered(width: u16, height: u16, area: Rect) -> Rect {
+pub(crate) fn centered(width: u16, height: u16, area: Rect) -> Rect {
     let x = area.x + area.width.saturating_sub(width) / 2;
     let y = area.y + area.height.saturating_sub(height) / 2;
     Rect::new(x, y, width.min(area.width), height.min(area.height))
 }
 
-fn inset(rect: Rect) -> Rect {
+pub(crate) fn inset(rect: Rect) -> Rect {
     Rect::new(
         rect.x.saturating_add(1),
         rect.y.saturating_add(1),
@@ -1630,7 +1635,7 @@ fn inset(rect: Rect) -> Rect {
 
 /// First visible row so the selected item (`row`, `rows` tall) stays in view. Every list row is
 /// one screen row, so a source row index is a screen row index.
-fn into_view(row: usize, height: u16, rows: usize) -> u16 {
+pub(crate) fn into_view(row: usize, height: u16, rows: usize) -> u16 {
     let h = usize::from(height);
     let end = row + rows;
     if h == 0 || end <= h {
@@ -1640,11 +1645,23 @@ fn into_view(row: usize, height: u16, rows: usize) -> u16 {
     }
 }
 
-fn paint(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, scroll: u16, palette: &Palette) {
+pub(crate) fn paint(
+    frame: &mut Frame,
+    area: Rect,
+    lines: Vec<Line<'static>>,
+    scroll: u16,
+    palette: &Palette,
+) {
     paint_on(frame, area, lines, scroll, palette.page_bg);
 }
 
-fn paint_on(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>, scroll: u16, bg: Color) {
+pub(crate) fn paint_on(
+    frame: &mut Frame,
+    area: Rect,
+    lines: Vec<Line<'static>>,
+    scroll: u16,
+    bg: Color,
+) {
     let paragraph = Paragraph::new(lines)
         .style(Style::default().bg(bg))
         .wrap(Wrap { trim: false })

@@ -1,14 +1,20 @@
 //! Terminal user interface for zerohead (`plan/09-terminal-ui.md`).
 
 pub mod actions;
+pub mod activity;
 pub mod auth;
 pub mod browse;
 pub mod client;
+pub mod confirm;
+pub mod connectors;
+pub mod connectors_ui;
 pub mod follow;
 pub mod follow_ui;
 pub mod memory;
 pub mod memory_ui;
 pub mod screens;
+pub mod spending;
+pub mod spending_ui;
 pub mod state;
 pub mod tasks_model;
 pub mod team;
@@ -331,6 +337,9 @@ async fn event_loop(
                             app.follow = crate::follow::Follow::default();
                             app.team = crate::team::Team::default();
                             app.memory = crate::memory::Memory::default();
+                            app.spending = crate::spending::Spending::default();
+                            app.connectors = crate::connectors::Connectors::default();
+                            app.activity = crate::activity::ActivityState::default();
                             app.scroll = 0;
                             app.selected_need = 0;
                             app.show_all_needs = false;
@@ -565,6 +574,30 @@ fn spawn_browse_call(
 ) {
     use crate::browse::Call;
     match call {
+        Call::Spending { company_id, call } => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::spending::execute(&c, call).await;
+                let _ = tx.send(ActionResult::Spending { company_id, result });
+            });
+        }
+        Call::Connectors { company_id, call } => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::connectors::execute(&c, call).await;
+                let _ = tx.send(ActionResult::Connectors { company_id, result });
+            });
+        }
+        Call::Activity { company_id, call } => {
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = crate::activity::execute(&c, call).await;
+                let _ = tx.send(ActionResult::Activity { company_id, result });
+            });
+        }
         Call::LoadRunLog { company_id, run_id } => {
             let loader = client.clone();
             let tx = note_tx.clone();
@@ -840,14 +873,14 @@ fn spawn_browse_call(
     }
 }
 
-fn format_tui_error(err: TuiError) -> String {
+pub(crate) fn format_tui_error(err: TuiError) -> String {
     match err {
         TuiError::Rpc { error, .. } => error.message,
         other => other.to_string(),
     }
 }
 
-fn rpc_code_and_message(err: TuiError) -> (Option<zerohead_core::ErrorCode>, String) {
+pub(crate) fn rpc_code_and_message(err: TuiError) -> (Option<zerohead_core::ErrorCode>, String) {
     match err {
         TuiError::Rpc { error, .. } => (Some(error.code), error.message),
         other => (None, other.to_string()),

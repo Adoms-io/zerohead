@@ -22,11 +22,13 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 tracing.workspace = true
+zeroize = "1"
 ureq.workspace = true
 # Local offset only. Rust std has no time zone. Fixed offsets in tests; the system zone in `run`.
 jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 
 [dev-dependencies]
+axum.workspace = true
 tempfile.workspace = true
 zerohead-engine.workspace = true
 zerohead-fake-agent.workspace = true

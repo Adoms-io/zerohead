@@ -50,6 +50,8 @@ const SEEN_MARK_API_LEVEL: u32 = 2;
 const TASK_COSTS_API_LEVEL: u32 = 3;
 const HARNESS_API_LEVEL: u32 = 4;
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+/// A connector test connects, then lists tools, each with its own 15 second limit on the server.
+const SLOW_CALL_TIMEOUT: Duration = Duration::from_secs(45);
 
 #[derive(Debug, Clone)]
 pub enum ServerMessage {
@@ -196,6 +198,24 @@ impl RpcClient {
         method: &str,
         params: &P,
     ) -> Result<R, TuiError> {
+        self.call_within(method, params, CALL_TIMEOUT).await
+    }
+
+    /// `connectors.test`, which waits on an outside server.
+    pub async fn call_slow<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, TuiError> {
+        self.call_within(method, params, SLOW_CALL_TIMEOUT).await
+    }
+
+    async fn call_within<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+        limit: Duration,
+    ) -> Result<R, TuiError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let id_str = id.to_string();
         let params_val = serde_json::to_value(params)
@@ -216,7 +236,7 @@ impl RpcClient {
             return Err(TuiError::ConnectionClosed);
         }
 
-        let result = match tokio::time::timeout(CALL_TIMEOUT, rx).await {
+        let result = match tokio::time::timeout(limit, rx).await {
             Ok(Ok(Ok(value))) => Ok(value),
             Ok(Ok(Err(error))) => Err(error),
             Ok(Err(_)) => Err(TuiError::ConnectionClosed),
