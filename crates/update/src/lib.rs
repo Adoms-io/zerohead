@@ -1,0 +1,622 @@
+//! Finding and fetching a signed zerohead release (`plan/10-auto-update.md`, milestone 2).
+//!
+//! A library only. It reads `latest/<platform>` from a base address, compares versions, verifies
+//! the release's signed statement against the keys built into the program (`keys`), downloads
+//! the archive within its limits, checks its SHA-256 against the signed one, unpacks the program
+//! and checks that it runs and says `zerohead <version>`. It never replaces any program and
+//! never touches an installed one: the caller names the folder it may write into.
+//!
+//! * [`Updater::check`] asks, and answers an [`Outcome`] (§2, §3 steps 1 and 2). Nothing is
+//!   downloaded.
+//! * [`Updater::download`] takes the [`Release`] a check found and leaves one file, the checked
+//!   program, in the folder (§3 steps 3 and 4). On any failure it leaves nothing.
+//!
+//! Neither call returns an error the owner must act on: every result has the plain words of §3 and
+//! §6 (`Display`), and [`Outcome::skip_version`] / [`Failure::skip_version`] say which version
+//! must not be tried again until a later one appears.
+//!
+//! There is no environment variable, no setting and no setter for the keys or the address: a
+//! release build uses `keys::BUILT_IN` and [`DEFAULT_BASE_URL`]. With the `test-support` feature
+//! (tests only) `Updater::for_test` takes both.
+//!
+//! The calls are blocking; an async caller runs them on a blocking thread.
+
+pub mod keys;
+mod statement;
+
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use semver::Version;
+use sha2::{Digest, Sha256};
+use statement::Statement;
+
+/// Where releases are served from (the same place `install.sh` reads).
+pub const DEFAULT_BASE_URL: &str = "https://zerohead.app/download";
+
+/// The platform this program is built for, as the bucket and the statement name it.
+pub const PLATFORM: &str = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    "linux-x86_64"
+} else {
+    "unsupported"
+};
+
+/// While the archive downloads (§4). A leftover one is deleted at the next try.
+pub const DOWNLOAD_FILE: &str = ".zerohead.download";
+/// The checked program (§4), once it is whole.
+pub const NEW_FILE: &str = ".zerohead.new";
+
+/// Limits and timeouts. The defaults are the ones in `plan/10` §2 and §3.
+#[derive(Debug, Clone)]
+pub struct Tuning {
+    /// To connect.
+    pub connect: Duration,
+    /// For `latest/` or a statement, connecting to the last byte.
+    pub small_total: Duration,
+    /// For the archive, connecting to the last byte.
+    pub archive_total: Duration,
+    /// For the unpacked program to say its version.
+    pub run_check: Duration,
+    /// Bytes: `latest/` and a statement are a few hundred.
+    pub max_small: u64,
+    /// Bytes of the archive.
+    pub max_archive: u64,
+    /// Bytes of the unpacked program.
+    pub max_program: u64,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Tuning {
+            connect: Duration::from_secs(10),
+            small_total: Duration::from_secs(30),
+            archive_total: Duration::from_secs(15 * 60),
+            run_check: Duration::from_secs(10),
+            max_small: 4 * 1024,
+            max_archive: 200 * 1024 * 1024,
+            max_program: 400 * 1024 * 1024,
+        }
+    }
+}
+
+/// Why an [`Updater`] cannot be made.
+#[derive(Debug, thiserror::Error)]
+pub enum SetupError {
+    #[error("zerohead has no updates for this kind of computer yet")]
+    UnsupportedPlatform,
+    #[error("the running version {0:?} is not a version number")]
+    BadVersion(String),
+}
+
+/// A release found and verified: its signed statement is good and agrees with `latest/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    version: Version,
+    file: String,
+    sha256: String,
+}
+
+impl Release {
+    pub fn version(&self) -> &Version {
+        &self.version
+    }
+    /// The archive's name, `zerohead-<version>-<platform>.tar.gz`.
+    pub fn file(&self) -> &str {
+        &self.file
+    }
+    /// The archive's SHA-256 (lowercase hex), as signed.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+}
+
+/// The answer of [`Updater::check`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// `latest/` names the running version or an older one. The updater never moves back.
+    UpToDate,
+    /// A later release, signed by zerohead.
+    Available(Release),
+    /// A later version is named but its statement is missing, malformed, signed with an unknown
+    /// key or badly, or disagrees with `latest/`. Not tried again until a later version appears.
+    NotSigned { version: Version },
+    /// `latest/` is not an answer the program understands. Nothing to do; asked again at the next
+    /// check.
+    CouldNotRead,
+    /// Refused connection, timeout, a status other than 200 or a body that is too large.
+    CouldNotReach { host: String },
+}
+
+impl Outcome {
+    /// The version that must not be tried again until a later one appears.
+    pub fn skip_version(&self) -> Option<&Version> {
+        match self {
+            Outcome::NotSigned { version } => Some(version),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Outcome::UpToDate => write!(f, "Up to date."),
+            Outcome::Available(release) => write!(f, "{} is available.", release.version),
+            Outcome::NotSigned { version } => not_signed(f, version),
+            Outcome::CouldNotRead => write!(f, "Could not read the list of releases."),
+            Outcome::CouldNotReach { host } => write!(f, "Could not reach {host}."),
+        }
+    }
+}
+
+/// Why [`Updater::download`] left nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Failure {
+    /// The archive's checksum is not the signed one. Not tried again until a later version.
+    NotSigned { version: Version },
+    /// The archive is over the size limit, or has no program in it, or the program does not run
+    /// or says another version. Not tried again until a later version.
+    BadRelease { version: Version, why: String },
+    /// Connection, timeout, a status other than 200, or a body cut short. Tried again later.
+    CouldNotReach { host: String },
+    /// The folder could not be written. Tried again later.
+    Disk { why: String },
+}
+
+impl Failure {
+    /// The version that must not be tried again until a later one appears.
+    pub fn skip_version(&self) -> Option<&Version> {
+        match self {
+            Failure::NotSigned { version } | Failure::BadRelease { version, .. } => Some(version),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::NotSigned { version } => not_signed(f, version),
+            Failure::BadRelease { version, why } => write!(
+                f,
+                "The download of {version} could not be used ({why}), so nothing was changed."
+            ),
+            Failure::CouldNotReach { host } => write!(f, "Could not reach {host}."),
+            Failure::Disk { why } => write!(f, "Could not write the download ({why})."),
+        }
+    }
+}
+
+fn not_signed(f: &mut std::fmt::Formatter<'_>, version: &Version) -> std::fmt::Result {
+    write!(
+        f,
+        "The download of {version} is not signed by zerohead, so nothing was changed."
+    )
+}
+
+/// A downloaded release that passed every check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fetched {
+    pub version: Version,
+    /// `<folder>/.zerohead.new`, executable, and the only file left in the folder.
+    pub program: PathBuf,
+}
+
+pub struct Updater {
+    base: String,
+    host: String,
+    platform: String,
+    current: Version,
+    keys: Vec<[u8; 32]>,
+    tuning: Tuning,
+}
+
+impl Updater {
+    /// The updater of a release build: the built-in keys, the default address, this platform.
+    pub fn new(current: &str) -> Result<Updater, SetupError> {
+        if PLATFORM == "unsupported" {
+            return Err(SetupError::UnsupportedPlatform);
+        }
+        Updater::build(current, DEFAULT_BASE_URL, PLATFORM, keys::BUILT_IN.to_vec())
+    }
+
+    /// Another address for the downloads' limits and timeouts (they weaken nothing about trust).
+    pub fn with_tuning(mut self, tuning: Tuning) -> Updater {
+        self.tuning = tuning;
+        self
+    }
+
+    /// Only for tests: any `keys` (at most two), a plain-http loopback `base`.
+    #[cfg(feature = "test-support")]
+    pub fn for_test(current: &str, base: &str, keys: &[[u8; 32]]) -> Updater {
+        let url = url::Url::parse(base).expect("a base address");
+        let loopback = match url.host() {
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            _ => false,
+        };
+        assert!(
+            url.scheme() == "https" || loopback,
+            "a test talks to loopback only"
+        );
+        Updater::build(current, base, "linux-x86_64", keys.to_vec()).expect("a test updater")
+    }
+
+    fn build(
+        current: &str,
+        base: &str,
+        platform: &str,
+        keys: Vec<[u8; 32]>,
+    ) -> Result<Updater, SetupError> {
+        assert!(keys.len() <= keys::MOST_KEYS, "at most two keys");
+        let current =
+            Version::parse(current).map_err(|_| SetupError::BadVersion(current.to_owned()))?;
+        let host = url::Url::parse(base)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+            .unwrap_or_else(|| "the download site".to_owned());
+        Ok(Updater {
+            base: base.trim_end_matches('/').to_owned(),
+            host,
+            platform: platform.to_owned(),
+            current,
+            keys,
+            tuning: Tuning::default(),
+        })
+    }
+
+    /// Whether a later signed release exists (`plan/10` §2 and §3, steps 1 and 2). Downloads no
+    /// archive and changes nothing.
+    pub fn check(&self) -> Outcome {
+        let Some(latest_bytes) = self.get_small(&format!("latest/{}", self.platform)) else {
+            return Outcome::CouldNotReach {
+                host: self.host.clone(),
+            };
+        };
+        let Some(latest) = Latest::parse(&latest_bytes, &self.platform) else {
+            return Outcome::CouldNotRead;
+        };
+        if latest.version <= self.current {
+            return Outcome::UpToDate;
+        }
+        let version = latest.version.clone();
+        let not_signed = || Outcome::NotSigned {
+            version: version.clone(),
+        };
+        let path = format!("releases/{version}/{}.signed", latest.file);
+        let statement = match self.get_small_status(&path) {
+            Fetch::Body(bytes) => bytes,
+            // A release published before signing existed has no statement.
+            Fetch::Status(404) => return not_signed(),
+            Fetch::Status(_) | Fetch::Failed => {
+                return Outcome::CouldNotReach {
+                    host: self.host.clone(),
+                };
+            }
+        };
+        let Some(statement) = Statement::parse(&statement) else {
+            return not_signed();
+        };
+        let agrees = statement.platform == self.platform
+            && statement.version == version.to_string()
+            && statement.file == latest.file
+            && statement.sha256 == latest.sha256
+            && is_sha256(&statement.sha256);
+        if !agrees || !statement.signed_by(&self.keys) {
+            return not_signed();
+        }
+        Outcome::Available(Release {
+            version,
+            file: latest.file,
+            sha256: statement.sha256,
+        })
+    }
+
+    /// Downloads `release` into `dir` and leaves `dir/.zerohead.new`, a program whose archive
+    /// matched the signed checksum and that ran and said `zerohead <version>`. `dir` must exist.
+    /// Anything it downloaded is deleted on every failure; a download a crash left is deleted
+    /// first. Only `.zerohead.download` and `.zerohead.new` in `dir` are touched.
+    pub fn download(&self, release: &Release, dir: &Path) -> Result<Fetched, Failure> {
+        let archive_path = dir.join(DOWNLOAD_FILE);
+        let program_path = dir.join(NEW_FILE);
+        let mut cleanup = Cleanup(vec![archive_path.clone(), program_path.clone()]);
+        cleanup.run();
+
+        let skip = |why: &str| Failure::BadRelease {
+            version: release.version.clone(),
+            why: why.to_owned(),
+        };
+        let disk = |error: io::Error| Failure::Disk {
+            why: error.to_string(),
+        };
+
+        let url = format!(
+            "{}/releases/{}/{}",
+            self.base, release.version, release.file
+        );
+        let response = self
+            .agent(self.tuning.archive_total)
+            .get(&url)
+            .call()
+            .map_err(|_| self.unreachable())?;
+        if response.status().as_u16() != 200 {
+            return Err(self.unreachable());
+        }
+        let max = self.tuning.max_archive;
+        let mut response = response;
+        let too_large = || skip("the archive is over the size limit");
+        if response.body().content_length().is_some_and(|n| n > max) {
+            return Err(too_large());
+        }
+        let mut reader = response.body_mut().as_reader().take(max + 1);
+        let mut file = File::create(&archive_path).map_err(disk)?;
+        let mut hash = Sha256::new();
+        let mut size = 0u64;
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            // A body cut short or a timeout is the network's: tried again later.
+            let n = reader.read(&mut chunk).map_err(|_| self.unreachable())?;
+            if n == 0 {
+                break;
+            }
+            size += n as u64;
+            if size > max {
+                return Err(too_large());
+            }
+            hash.update(&chunk[..n]);
+            file.write_all(&chunk[..n]).map_err(disk)?;
+        }
+        file.sync_all().map_err(disk)?;
+        drop(file);
+        if hex(&hash.finalize()) != release.sha256 {
+            return Err(Failure::NotSigned {
+                version: release.version.clone(),
+            });
+        }
+
+        let inside = format!("zerohead-{}-{}/zerohead", release.version, self.platform);
+        match unpack(
+            &archive_path,
+            &inside,
+            &program_path,
+            self.tuning.max_program,
+        ) {
+            Ok(true) => {}
+            Ok(false) => return Err(skip("the archive has no program in it")),
+            Err(Unpack::Bad) => return Err(skip("the archive could not be unpacked")),
+            Err(Unpack::Disk(error)) => return Err(disk(error)),
+        }
+        let _ = fs::remove_file(&archive_path);
+        match self.program_says(&program_path) {
+            Some(said) if said == format!("zerohead {}", release.version) => {}
+            Some(_) => return Err(skip("the program says another version")),
+            None => return Err(skip("the program does not run")),
+        }
+        cleanup.0.pop(); // keep `.zerohead.new`
+        Ok(Fetched {
+            version: release.version.clone(),
+            program: program_path,
+        })
+    }
+
+    fn unreachable(&self) -> Failure {
+        Failure::CouldNotReach {
+            host: self.host.clone(),
+        }
+    }
+
+    fn agent(&self, total: Duration) -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(self.tuning.connect))
+            .timeout_global(Some(total))
+            .user_agent("zerohead")
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build()
+            .new_agent()
+    }
+
+    fn get_small(&self, path: &str) -> Option<Vec<u8>> {
+        match self.get_small_status(path) {
+            Fetch::Body(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    fn get_small_status(&self, path: &str) -> Fetch {
+        let url = format!("{}/{path}", self.base);
+        let Ok(mut response) = self.agent(self.tuning.small_total).get(&url).call() else {
+            return Fetch::Failed;
+        };
+        let status = response.status().as_u16();
+        if status != 200 {
+            return Fetch::Status(status);
+        }
+        match response
+            .body_mut()
+            .with_config()
+            .limit(self.tuning.max_small)
+            .read_to_vec()
+        {
+            Ok(bytes) => Fetch::Body(bytes),
+            Err(_) => Fetch::Failed,
+        }
+    }
+
+    /// What `<program> --version` printed, trimmed; `None` when it did not run, failed, or ran
+    /// out of time (then it is killed).
+    fn program_says(&self, program: &Path) -> Option<String> {
+        let mut child = spawn_retrying(program)?;
+        let mut stdout = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut said = Vec::new();
+            let _ = (&mut stdout).take(4096).read_to_end(&mut said);
+            said
+        });
+        let deadline = Instant::now() + self.tuning.run_check;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let said = reader.join().ok()?;
+        if !status?.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&said).trim().to_owned())
+    }
+}
+
+enum Fetch {
+    Body(Vec<u8>),
+    Status(u16),
+    Failed,
+}
+
+/// `latest/<platform>`: `version=`, `file=`, `sha256=` lines, and nothing the program does not
+/// know. Only a pointer: nothing is trusted until the statement agrees with it.
+struct Latest {
+    version: Version,
+    file: String,
+    sha256: String,
+}
+
+impl Latest {
+    fn parse(bytes: &[u8], platform: &str) -> Option<Latest> {
+        let text = std::str::from_utf8(bytes).ok()?;
+        let (mut version, mut file, mut sha256) = (None, None, None);
+        for line in text.lines().filter(|line| !line.is_empty()) {
+            let (name, value) = line.split_once('=')?;
+            let slot = match name {
+                "version" => &mut version,
+                "file" => &mut file,
+                "sha256" => &mut sha256,
+                _ => return None,
+            };
+            if slot.replace(value.to_owned()).is_some() {
+                return None;
+            }
+        }
+        let (version, file, sha256) = (version?, file?, sha256?);
+        // Three numbers, as `scripts/release-plan.sh` allows nothing else.
+        let parsed = Version::parse(&version).ok()?;
+        if parsed.to_string() != version || !parsed.pre.is_empty() || !parsed.build.is_empty() {
+            return None;
+        }
+        if file != format!("zerohead-{version}-{platform}.tar.gz") || !is_sha256(&sha256) {
+            return None;
+        }
+        Some(Latest {
+            version: parsed,
+            file,
+            sha256,
+        })
+    }
+}
+
+fn is_sha256(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
+}
+
+/// Deletes its files when it runs or is dropped.
+struct Cleanup(Vec<PathBuf>);
+
+impl Cleanup {
+    fn run(&self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        self.run();
+    }
+}
+
+enum Unpack {
+    /// Not a gzip tar, or an entry the `tar` crate cannot read.
+    Bad,
+    Disk(io::Error),
+}
+
+/// Copies the one regular file called `inside` out of the archive into `to` (mode 0755). Nothing
+/// else is unpacked. `Ok(false)` when the archive has no such file.
+fn unpack(archive: &Path, inside: &str, to: &Path, max: u64) -> Result<bool, Unpack> {
+    let file = File::open(archive).map_err(Unpack::Disk)?;
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    for entry in tar.entries().map_err(|_| Unpack::Bad)? {
+        let entry = entry.map_err(|_| Unpack::Bad)?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        if entry.path().map_err(|_| Unpack::Bad)?.as_ref() != Path::new(inside) {
+            continue;
+        }
+        let mut out = File::create(to).map_err(Unpack::Disk)?;
+        let copied = io::copy(&mut entry.take(max + 1), &mut out).map_err(|_| Unpack::Bad)?;
+        if copied > max {
+            return Err(Unpack::Bad);
+        }
+        out.sync_all().map_err(Unpack::Disk)?;
+        drop(out);
+        make_executable(to).map_err(Unpack::Disk)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[cfg(unix)]
+fn make_executable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Starts `<program> --version`. A program written a moment ago can be "text file busy" while
+/// another thread's fork still holds the file open for writing; that passes in milliseconds.
+fn spawn_retrying(program: &Path) -> Option<std::process::Child> {
+    for _ in 0..50 {
+        match Command::new(program)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => return Some(child),
+            Err(error) if error.raw_os_error() == Some(26) => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}

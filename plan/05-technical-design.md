@@ -17,13 +17,14 @@ crates/
   engine/           zerohead-engine      wakeups, scheduler, task checkout, run lifecycle, budgets, approvals
   server/           zerohead-server      HTTP + WebSocket API, agent tool endpoint (MCP), pairing, static web app
   link/             zerohead-link        zerohead Connect client: relay socket and end-to-end encryption
+  update/           zerohead-update      finding a signed release, verifying its statement (Ed25519, built-in keys), downloading and checking the program (`plan/10`). A library: no database, no server methods, no swap of any program
   cli/              zerohead             the binary: serve, pair, status, service, connect
   fake-agent/       zerohead-fake-agent  test-only fake agent CLI, and a library that finds its built binary
 web/                React PWA (pnpm)
 connect/            Connect service: accounts and relay (TypeScript, Cloudflare Workers)
 ```
 
-Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `runner` depends on `core`. `memory` depends on nothing in the workspace. `engine` uses `store`, `runner` and `memory`; `server` also uses `memory` for its error mapping and `connectors` for the gateway to outside servers. `connectors` depends on nothing in the workspace. `link` depends on nothing in the workspace; `server` and `cli` use it. `connect` (TypeScript) is outside the Cargo workspace. `fake-agent` depends on nothing in the workspace and is only a dev-dependency.
+Dependency direction: `core` ← `store` ← `engine` ← `server` ← `cli`. `runner` depends on `core`. `memory` depends on nothing in the workspace. `engine` uses `store`, `runner` and `memory`; `server` also uses `memory` for its error mapping and `connectors` for the gateway to outside servers. `connectors` depends on nothing in the workspace. `link` depends on nothing in the workspace; `server` and `cli` use it. `update` depends on nothing in the workspace (`cli` and `server` will use it, `plan/10` M3–M5). `connect` (TypeScript) is outside the Cargo workspace. `fake-agent` depends on nothing in the workspace and is only a dev-dependency.
 
 ## 2. Conventions
 

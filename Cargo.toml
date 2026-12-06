@@ -20,6 +20,7 @@ zerohead-connectors = { path = "crates/connectors" }
 zerohead-server = { path = "crates/server" }
 zerohead-link = { path = "crates/link" }
 zerohead-tui = { path = "crates/tui" }
+zerohead-update = { path = "crates/update" }
 zerohead-fake-agent = { path = "crates/fake-agent" }
 
 anyhow = "1"
