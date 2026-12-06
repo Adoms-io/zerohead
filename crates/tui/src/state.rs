@@ -3407,8 +3407,13 @@ impl AppState {
     }
 
     pub fn apply_install_event(&mut self, frame: &InstallEventFrame) {
-        let InstallEvent::ConnectChanged { status } = &frame.event;
-        self.connect_status = Some(status.clone());
+        match &frame.event {
+            InstallEvent::ConnectChanged { status } => {
+                self.connect_status = Some((**status).clone());
+            }
+            // Milestone 8 reads this; until then it is ignored.
+            InstallEvent::RemotesChanged { .. } => {}
+        }
     }
 }
 
@@ -3940,7 +3945,7 @@ mod tests {
         app.apply_install_event(&InstallEventFrame {
             seq: 1,
             event: InstallEvent::ConnectChanged {
-                status: status.clone(),
+                status: Box::new(status.clone()),
             },
         });
         assert_eq!(app.connect_status, Some(status));

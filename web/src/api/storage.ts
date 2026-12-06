@@ -1,8 +1,10 @@
-import type { CompanyId, DeviceId } from "./types";
+import type { CompanyId, DeviceId, RemoteId } from "./types";
 
 const TOKEN_KEY = "zerohead.device_token";
 const DEVICE_ID_KEY = "zerohead.device_id";
 const COMPANY_ID_KEY = "zerohead.active_company_id";
+const ACTIVE_COMPUTER_KEY = "zerohead.active_computer";
+export const LOCAL_COMPUTER_STORAGE_VALUE = "local";
 
 export function readStorage(key: string): string | null {
   try {
@@ -42,12 +44,37 @@ export function clearStoredCredentials(): void {
   writeStorage(DEVICE_ID_KEY, null);
 }
 
-export function getStoredCompanyId(): CompanyId | null {
-  return readStorage(COMPANY_ID_KEY);
+function companyIdKey(remoteId?: RemoteId | null): string {
+  return remoteId ? `${COMPANY_ID_KEY}.${remoteId}` : COMPANY_ID_KEY;
 }
 
-export function setStoredCompanyId(companyId: CompanyId | null): void {
-  writeStorage(COMPANY_ID_KEY, companyId);
+export function getStoredCompanyId(remoteId?: RemoteId | null): CompanyId | null {
+  return readStorage(companyIdKey(remoteId));
+}
+
+export function setStoredCompanyId(
+  companyId: CompanyId | null,
+  remoteId?: RemoteId | null,
+): void {
+  writeStorage(companyIdKey(remoteId), companyId);
+}
+
+export function clearStoredRemoteCompanyId(remoteId: RemoteId): void {
+  writeStorage(companyIdKey(remoteId), null);
+}
+
+export function getStoredActiveComputer(): RemoteId | null {
+  const value = readStorage(ACTIVE_COMPUTER_KEY);
+  if (!value || value === LOCAL_COMPUTER_STORAGE_VALUE) return null;
+  return value;
+}
+
+export function setStoredActiveComputer(remoteId: RemoteId | null): void {
+  writeStorage(ACTIVE_COMPUTER_KEY, remoteId ?? LOCAL_COMPUTER_STORAGE_VALUE);
+}
+
+export function clearStoredActiveComputer(): void {
+  writeStorage(ACTIVE_COMPUTER_KEY, null);
 }
 
 export function getDefaultDeviceName(): string {

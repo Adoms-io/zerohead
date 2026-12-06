@@ -1,7 +1,7 @@
 use crate::{
-    AccountInfo, AccountSession, ComputerKeys, ComputerLink, ConnectConfig, DeviceLogin, LinkError,
-    LoginPoll, PairingCode, PairingOutcome, PairingProgress, PollState, PushKeys, PushOutcome,
-    RegisteredDevice, b64,
+    AccessPass, AccountInfo, AccountSession, ComputerKeys, ComputerLink, ConnectConfig, DeviceKeys,
+    DeviceLink, DeviceLogin, LinkError, LoginPoll, PairingCode, PairingOutcome, PairingProgress,
+    PollState, PushKeys, PushOutcome, RegisteredDevice, b64,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ pub(crate) async fn read_bounded_body(
     Ok(buf)
 }
 
-fn percent_encode_path_segment(segment: &str) -> String {
+pub(crate) fn percent_encode_path_segment(segment: &str) -> String {
     let mut encoded = String::with_capacity(segment.len());
     let dot_segment = segment == "." || segment == "..";
     for &byte in segment.as_bytes() {
@@ -667,5 +667,200 @@ impl PairingOutcome {
     /// Whether the code can still be used.
     pub fn is_open(self) -> bool {
         self == Self::Pending
+    }
+}
+
+// Code-paired device routes (PROTOCOL.md §4.5, §10.2, §10.3).
+
+fn map_device_error(status: u16, raw: &[u8]) -> LinkError {
+    if status >= 500 || (300..400).contains(&status) {
+        return LinkError::Request;
+    }
+    if status == 401 {
+        return LinkError::Unlinked;
+    }
+    match parse_code(raw).as_deref() {
+        Some("unauthenticated") => LinkError::Unlinked,
+        Some(
+            code @ ("invalid_pairing_code"
+            | "too_many_paired_devices"
+            | "rate_limited"
+            | "computer_not_found"
+            | "device_not_found"
+            | "device_not_registered"),
+        ) => LinkError::Refused(code.to_owned()),
+        Some(_) => LinkError::Rejected,
+        None if (400..500).contains(&status) => LinkError::Rejected,
+        _ => LinkError::Request,
+    }
+}
+
+#[derive(Deserialize)]
+struct RedeemDeviceRecord {
+    id: String,
+    #[serde(default)]
+    computer_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RedeemComputerRecord {
+    id: String,
+    name: String,
+    public_key: String,
+}
+
+#[derive(Deserialize)]
+struct RedeemResponse {
+    device: RedeemDeviceRecord,
+    computer: RedeemComputerRecord,
+    credential: Option<String>,
+}
+
+/// `POST /v1/pairing/redeem`: redeems a computer's pairing code with this device's public key
+/// (PROTOCOL.md §10.2). Sends no browser headers so Connect returns the `zhd_...` device
+/// credential in the response body.
+pub async fn redeem_pairing_code(
+    cfg: &ConnectConfig,
+    code: &str,
+    name: &str,
+    keys: &DeviceKeys,
+) -> Result<DeviceLink, LinkError> {
+    crate::crypto::validate_p256_public_key(&keys.public_key)?;
+    let url = cfg.endpoint("v1/pairing/redeem")?;
+    let res = cfg
+        .client
+        .post(url)
+        .json(&serde_json::json!({
+            "code": code,
+            "name": name,
+            "public_key": b64(&keys.public_key),
+        }))
+        .send()
+        .await
+        .map_err(|_| LinkError::Request)?;
+    let status = res.status();
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    let bytes = read_bounded_body(res, MAX_HTTP_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        return Err(map_device_error(status.as_u16(), &bytes));
+    }
+    let parsed: RedeemResponse =
+        serde_json::from_slice(&bytes).map_err(|_| LinkError::InvalidResponse)?;
+    let credential = parsed
+        .credential
+        .filter(|c| !c.trim().is_empty())
+        .ok_or(LinkError::InvalidResponse)?;
+    if parsed.device.id.is_empty() || parsed.computer.id.is_empty() {
+        return Err(LinkError::InvalidResponse);
+    }
+    if let Some(ref dev_computer_id) = parsed.device.computer_id
+        && dev_computer_id != &parsed.computer.id
+    {
+        return Err(LinkError::InvalidResponse);
+    }
+    let computer_public_key = URL_SAFE_NO_PAD
+        .decode(&parsed.computer.public_key)
+        .map_err(|_| LinkError::InvalidResponse)?;
+    crate::crypto::validate_p256_public_key(&computer_public_key)
+        .map_err(|_| LinkError::InvalidResponse)?;
+    Ok(DeviceLink {
+        device_id: parsed.device.id,
+        computer_id: parsed.computer.id,
+        computer_name: parsed.computer.name,
+        computer_public_key,
+        credential,
+    })
+}
+
+#[derive(Deserialize)]
+struct AccessPassResponse {
+    token: String,
+    expires_at: i64,
+    computer_id: String,
+    computer_public_key: String,
+    device_id: String,
+}
+
+/// `POST /v1/computers/:computerId/access-pass`: fetches a fresh 60-second single-use access
+/// pass using a code-paired device credential (PROTOCOL.md §4.5, §10.3).
+pub async fn fetch_access_pass(
+    cfg: &ConnectConfig,
+    link: &DeviceLink,
+) -> Result<AccessPass, LinkError> {
+    if link.computer_id.is_empty() || link.device_id.is_empty() || link.credential.is_empty() {
+        return Err(LinkError::InvalidConfiguration);
+    }
+    let encoded_id = percent_encode_path_segment(&link.computer_id);
+    let url = cfg.endpoint(&format!("v1/computers/{encoded_id}/access-pass"))?;
+    let res = cfg
+        .client
+        .post(url)
+        .bearer_auth(&link.credential)
+        .json(&serde_json::json!({ "device_id": link.device_id }))
+        .send()
+        .await
+        .map_err(|_| LinkError::Request)?;
+    let status = res.status();
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    if status.as_u16() == 401 {
+        return Err(LinkError::Unlinked);
+    }
+    let bytes = read_bounded_body(res, MAX_HTTP_RESPONSE_BYTES).await?;
+    if !status.is_success() {
+        return Err(map_device_error(status.as_u16(), &bytes));
+    }
+    let parsed: AccessPassResponse =
+        serde_json::from_slice(&bytes).map_err(|_| LinkError::InvalidResponse)?;
+    if parsed.token.trim().is_empty()
+        || parsed.computer_id.is_empty()
+        || parsed.device_id.is_empty()
+    {
+        return Err(LinkError::InvalidResponse);
+    }
+    let computer_public_key = URL_SAFE_NO_PAD
+        .decode(&parsed.computer_public_key)
+        .map_err(|_| LinkError::InvalidResponse)?;
+    Ok(AccessPass {
+        token: parsed.token,
+        expires_at: parsed.expires_at,
+        computer_id: parsed.computer_id,
+        computer_public_key,
+        device_id: parsed.device_id,
+    })
+}
+
+/// `DELETE /v1/devices/me`: removes this code-paired device at the service (PROTOCOL.md §10.2).
+/// `Ok` also when the service returns `401` (already removed or computer unlinked).
+pub async fn delete_paired_device_self(
+    cfg: &ConnectConfig,
+    link: &DeviceLink,
+) -> Result<(), LinkError> {
+    if link.credential.is_empty() {
+        return Err(LinkError::InvalidConfiguration);
+    }
+    let url = cfg.endpoint("v1/devices/me")?;
+    let res = cfg
+        .client
+        .delete(url)
+        .bearer_auth(&link.credential)
+        .send()
+        .await
+        .map_err(|_| LinkError::Request)?;
+    let status = res.status();
+    if status.is_redirection() {
+        return Err(LinkError::Request);
+    }
+    if status.as_u16() == 401 {
+        return Ok(());
+    }
+    let bytes = read_bounded_body(res, MAX_HTTP_RESPONSE_BYTES).await?;
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(map_device_error(status.as_u16(), &bytes))
     }
 }

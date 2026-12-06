@@ -45,6 +45,7 @@ macro_rules! id {
 id!(
     CompanyId,
     DeviceId,
+    RemoteId,
     ProjectId,
     AgentId,
     TaskId,

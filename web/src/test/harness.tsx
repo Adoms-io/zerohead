@@ -62,6 +62,7 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "connectors.calls": { calls: [] },
   "devices.list": { devices: [SAMPLE_DEVICE] },
   "harness.list": { harnesses: [] },
+  "remotes.list": { remotes: [], local_name: "This computer" },
 };
 
 /**
@@ -72,7 +73,7 @@ export async function renderInShell(options: {
   entry: string;
   routes: RouteObject[];
   handlers: RpcHandlers;
-  /** The computer's `api_level` in its answer to `auth.login` (default: this server's, 6). */
+  /** The computer's `api_level` in its answer to `auth.login` (default: this server's, 7). */
   serverApiLevel?: number;
 }) {
   window.localStorage.setItem("zerohead.device_token", "tok-1");
@@ -89,7 +90,7 @@ export async function renderInShell(options: {
         if (frame.method === "auth.login") {
           socket.replyOk(frame.id, {
             device: SAMPLE_DEVICE,
-            server: { version: "0.1.0", api_level: options.serverApiLevel ?? 6, min_app_level: 1 },
+            server: { version: "0.1.0", api_level: options.serverApiLevel ?? 7, min_app_level: 1 },
           });
           return;
         }

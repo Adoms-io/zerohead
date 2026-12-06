@@ -7,19 +7,10 @@ import { useCreateCompany, useUpdateCompany } from "../api/hooks";
 import { useApi } from "../api/provider";
 import type { Company, CompanyId } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
+import { listRouteForDetailPath } from "../lib/routes";
 import { Sheet } from "./Sheet";
 import { useUnsavedGuard } from "./UnsavedGuard";
 import { Button, Field, Input } from "./ui";
-
-function listRouteForDetailPath(pathname: string): string | null {
-  if (pathname.startsWith("/tasks/")) return "/tasks";
-  if (pathname.startsWith("/agents/")) return "/agents";
-  if (pathname.startsWith("/runs/")) return "/runs";
-  if (pathname.startsWith("/memory/page/") || pathname === "/memory/new") {
-    return "/memory";
-  }
-  return null;
-}
 
 /** "AR" for "Acme Robotics", "A" for "Acme". */
 export function companyInitials(name: string): string {

@@ -151,6 +151,7 @@ impl RpcClient {
                 "auth.login",
                 &AuthLoginParams {
                     token: token.to_owned(),
+                    remote_id: None,
                 },
             )
             .await?;

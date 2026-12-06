@@ -1,9 +1,10 @@
 import {
   useInfiniteQuery,
-  useMutation,
+  useMutation as useBaseMutation,
   useQueries,
   useQuery,
   useQueryClient,
+  type UseMutationOptions,
 } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { mergeRunLogEntries, queryKeys } from "./events";
@@ -87,15 +88,71 @@ function useIsConnected(): boolean {
   return connection.state === "connected";
 }
 
+/**
+ * Wraps `useMutation` so an in-flight RPC that finishes after the owner switched computers
+ * never writes or invalidates the newly selected computer's query cache.
+ */
+function useMutation<TData = unknown, TError = Error, TVariables = void, TContext = unknown>(
+  options: UseMutationOptions<TData, TError, TVariables, TContext>,
+) {
+  const { getSwitchGen } = useApi();
+  return useBaseMutation<TData, TError, TVariables, { gen: number; inner: TContext | undefined }>({
+    ...options,
+    onMutate: (variables, mutationContext) => {
+      const gen = getSwitchGen();
+      if (!options.onMutate) return { gen, inner: undefined };
+      const res = options.onMutate(variables, mutationContext);
+      if (res instanceof Promise) {
+        return res.then((inner) => ({ gen, inner }));
+      }
+      return { gen, inner: res };
+    },
+    onSuccess: options.onSuccess
+      ? (data, variables, onMutateResult, mutationContext) => {
+          if (onMutateResult && getSwitchGen() !== onMutateResult.gen) return;
+          return options.onSuccess!(
+            data,
+            variables,
+            onMutateResult?.inner as TContext,
+            mutationContext,
+          );
+        }
+      : undefined,
+    onError: options.onError
+      ? (error, variables, onMutateResult, mutationContext) => {
+          if (onMutateResult && getSwitchGen() !== onMutateResult.gen) return;
+          return options.onError!(
+            error,
+            variables,
+            onMutateResult?.inner as TContext | undefined,
+            mutationContext,
+          );
+        }
+      : undefined,
+    onSettled: options.onSettled
+      ? (data, error, variables, onMutateResult, mutationContext) => {
+          if (onMutateResult && getSwitchGen() !== onMutateResult.gen) return;
+          return options.onSettled!(
+            data,
+            error,
+            variables,
+            onMutateResult?.inner as TContext | undefined,
+            mutationContext,
+          );
+        }
+      : undefined,
+  });
+}
+
 export function useHealth() {
-  const { hosted } = useApi();
+  const { hosted, isRemote } = useApi();
   return useQuery({
     queryKey: queryKeys.health(),
     queryFn: fetchHealth,
     retry: 1,
     staleTime: 30_000,
-    // `/api/health` is plain HTTP, which does not cross the relay.
-    enabled: !hosted,
+    // `/api/health` is plain HTTP on this computer; it does not cross the relay or the proxy.
+    enabled: !hosted && !isRemote,
   });
 }
 

@@ -39,14 +39,14 @@ fn default_name() -> String {
     name.trim().chars().take(100).collect()
 }
 
-/// `zerohead connect --url <address> [--relink] [--name <name>]`
-pub fn link(home: &Path, url: Option<&str>, relink: bool, name: Option<&str>) -> Result<()> {
+/// `zerohead connect [--url <address>] [--relink] [--name <name>]`
+pub fn link(home: &Path, url: &str, relink: bool, name: Option<&str>) -> Result<()> {
     let existing = connect_link::load(home);
     if let Ok(Some(current)) = &existing
         && !relink
     {
         println!(
-            "Already linked to {} at {}. Nothing changed; run `zerohead connect --relink --url <address>` to link again.",
+            "Already linked to {} at {}. Nothing changed; run `zerohead connect --relink` to link again.",
             current.account.email, current.service_url
         );
         return Ok(());
@@ -56,11 +56,6 @@ pub fn link(home: &Path, url: Option<&str>, relink: bool, name: Option<&str>) ->
     {
         bail!("{error}. Run `zerohead disconnect`, or link again with --relink.");
     }
-    let Some(url) = url else {
-        bail!(
-            "give the Connect service address with --url, for example --url https://connect.example"
-        );
-    };
     let url = connect_link::service_url(url).map_err(anyhow::Error::msg)?;
     let name = name.map(str::to_owned).unwrap_or_else(default_name);
     let previous = existing.ok().flatten();
