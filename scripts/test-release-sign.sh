@@ -97,6 +97,24 @@ rm "$d/latest/linux-x86_64"
 run "$d" "$ed"
 check "a folder with no latest/ writes nothing" refused "$d"
 
+# The key file is readable by no one else while it exists: an openssl in front of the real one
+# records the mode of the first file it is given with -in (the key).
+mkdir -p "$tmp/wrap"
+real_openssl="$(command -v openssl)"
+cat >"$tmp/wrap/openssl" <<WRAP
+#!/bin/sh
+prev=
+for a in "\$@"; do
+  if [ "\$prev" = -in ] && [ ! -e "$tmp/keymode" ]; then stat -c %a "\$a" >"$tmp/keymode"; fi
+  prev="\$a"
+done
+exec "$real_openssl" "\$@"
+WRAP
+chmod +x "$tmp/wrap/openssl"
+d="$(build mode)"
+out="$(PATH="$tmp/wrap:$PATH" TMPDIR="$tmp/tmpdir" RELEASE_SIGNING_KEY="$ed" "$sign" "$d" 2>&1)"
+check "the key file is mode 600 while it exists" [ "$(cat "$tmp/keymode" 2>/dev/null)" = 600 ]
+
 if [ "$failures" -ne 0 ]; then
   echo "$failures check(s) failed."
   exit 1

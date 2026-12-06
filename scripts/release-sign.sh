@@ -35,7 +35,9 @@ fail() {
 dist="${1:?usage: scripts/release-sign.sh <release folder>}"
 [ -n "${RELEASE_SIGNING_KEY:-}" ] || fail "RELEASE_SIGNING_KEY is not set or is empty; nothing was signed"
 
-work="$(umask 077 && mktemp -d)"
+# Everything this script writes is for its own user only: the key file above all.
+umask 077
+work="$(mktemp -d)"
 cleanup() { rm -rf "$work"; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM

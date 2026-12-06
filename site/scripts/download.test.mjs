@@ -9,7 +9,8 @@ import worker from '../worker/download.js'
 const files = {
   'latest/linux-x86_64': 'version=0.1.0\nfile=zerohead-0.1.0-linux-x86_64.tar.gz\nsha256=00\n',
   'releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz': '0123456789',
-  'releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz.sha256': '00  zerohead-0.1.0-linux-x86_64.tar.gz\n'
+  'releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz.sha256': '00  zerohead-0.1.0-linux-x86_64.tar.gz\n',
+  'releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz.signed': 'zerohead release\n'
 }
 
 // The parts of R2's API the Worker uses: head(), and get() with a Range header. Like the local R2
@@ -57,6 +58,8 @@ test('a release file: its bytes, its type, its length, a long cache', async () =
   assert.equal(await res.text(), '0123456789')
   const sum = await get('/download/releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz.sha256')
   assert.equal(sum.headers.get('content-type'), 'text/plain; charset=utf-8')
+  const signed = await get('/download/releases/0.1.0/zerohead-0.1.0-linux-x86_64.tar.gz.signed')
+  assert.equal(signed.headers.get('content-type'), 'text/plain; charset=utf-8')
 })
 
 test('latest: plain text, a short cache', async () => {

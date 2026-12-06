@@ -88,6 +88,9 @@ jobs:
       - name: The release upload rules
         run: scripts/test-release-upload.sh
 
+      - name: The release signature
+        run: scripts/test-release-sign.sh
+
       - name: Build zerohead
         run: cargo build -p zerohead
 
