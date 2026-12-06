@@ -35,6 +35,13 @@ export function MemoryLayout({ children }: { children?: ReactNode }) {
     return pathname === `/memory/${match}` || pathname.startsWith(`/memory/${match}/`);
   }
 
+  // The list and one page are drawn after the mockup and fill the working area themselves; they
+  // link to the rest, which keeps its tabs until it is redrawn.
+  const pathname = location.pathname;
+  if (pathname === "/memory" || pathname === "/memory/" || pathname.startsWith("/memory/page/")) {
+    return <>{children ?? <Outlet />}</>;
+  }
+
   return (
     <div className="space-y-4">
       <nav

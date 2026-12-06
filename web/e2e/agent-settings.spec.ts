@@ -68,7 +68,7 @@ function runCompanySql(homeDir: string, sql: string): void {
 
 async function openNewAgent(page: Page, vp: Viewport) {
   await openSection(page, vp.isPhone, "Agents");
-  await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
+  await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
   await page.getByRole("button", { name: "New agent" }).click();
   await page.getByRole("button", { name: "More settings" }).click();
   await expect(page.getByRole("dialog")).toBeVisible();
@@ -289,7 +289,7 @@ for (const vp of VIEWPORTS) {
       await assertScreenLayout(page, `${vp.name}-agent-detail-process`, vp);
       await saveScreenshot(page, `${vp.name}-agent-detail-process-light.png`);
 
-      await page.getByRole("button", { name: "Edit" }).click();
+      await page.getByRole("button", { name: "Edit", exact: true }).click();
       const editDialog = page.getByRole("dialog");
       await expect(editDialog.getByText("ZEROHEAD_FAKE_EXTRA")).toBeVisible();
       await expect(editDialog.getByRole("button", { name: "Replace ZEROHEAD_FAKE_EXTRA" })).toBeVisible();
@@ -340,7 +340,7 @@ for (const vp of VIEWPORTS) {
       await expect(webSettings.getByText("Authorization")).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-agent-detail-http`, vp);
       await saveScreenshot(page, `${vp.name}-agent-detail-http-light.png`);
-      await page.getByRole("button", { name: "Edit" }).click();
+      await page.getByRole("button", { name: "Edit", exact: true }).click();
       await expect(page.getByRole("button", { name: "Replace Authorization" })).toBeVisible();
       await assertScreenLayout(page, `${vp.name}-agent-form-http-saved`, vp);
       await sheetShot(page, vp, `${vp.name}-agent-form-http-saved-light.png`);

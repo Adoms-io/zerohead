@@ -11,11 +11,13 @@ export function UnavailableSettings({ config }: { config: Record<string, unknown
   );
   if (shown.length === 0) return null;
   return (
-    <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2" data-testid="unavailable-settings">
+    <dl className="facts" data-testid="unavailable-settings">
       {shown.map((item) => (
-        <div key={item.key} className="min-w-0">
-          <dt className="text-xs text-[var(--text-muted)]">{item.label} (saved, read-only)</dt>
-          <dd className="mt-0.5 break-all font-mono text-xs text-[var(--text)]">{item.text}</dd>
+        <div key={item.key} className="fact">
+          <dt>{item.label}</dt>
+          <dd>
+            <span className="path">{item.text}</span> <span>saved, read-only</span>
+          </dd>
         </div>
       ))}
     </dl>
@@ -23,8 +25,8 @@ export function UnavailableSettings({ config }: { config: Record<string, unknown
 }
 
 /**
- * An agent's settings as the agent screen shows them. A secret value is never known to the app:
- * the names are listed and each says that a value is set.
+ * An agent's settings as the agent screen shows them, as the rows of a list of facts. A secret
+ * value is never known to the app: the names are listed and each says that a value is set.
  */
 export function AgentSettingsView({ agent }: { agent: Agent }) {
   const spec = specFor(agent.adapter);
@@ -32,10 +34,8 @@ export function AgentSettingsView({ agent }: { agent: Agent }) {
 
   if (!spec) {
     return (
-      <div className="space-y-3">
-        <p className="text-sm text-[var(--text-muted)]">
-          {ADAPTER_LABELS[agent.adapter]} is not available yet, so this agent cannot run.
-        </p>
+      <div>
+        <p className="home-note">{ADAPTER_LABELS[agent.adapter]} is not available yet, so this agent cannot run.</p>
         <UnavailableSettings config={config} />
       </div>
     );
@@ -59,38 +59,30 @@ export function AgentSettingsView({ agent }: { agent: Agent }) {
       : [];
 
   return (
-    <div className="space-y-3" data-testid="agent-settings">
+    <div data-testid="agent-settings">
       {shown.length === 0 && names.length === 0 ? (
-        <p className="text-sm text-[var(--text-muted)]">
-          No settings: this agent uses the defaults.
-        </p>
+        <p className="home-note">No settings: this agent uses the defaults.</p>
       ) : null}
       {shown.length > 0 ? (
-        <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
+        <dl className="facts">
           {shown.map((item) => (
-            <div key={item.key} className="min-w-0">
-              <dt className="text-xs text-[var(--text-muted)]">{item.label}</dt>
-              <dd
-                className={`mt-0.5 break-all text-[var(--text)] ${
-                  item.mono ? "font-mono text-xs" : "font-medium"
-                }`}
-              >
-                {item.text}
-              </dd>
+            <div key={item.key} className="fact">
+              <dt>{item.label}</dt>
+              <dd className={item.mono ? "path" : undefined}>{item.text}</dd>
             </div>
           ))}
         </dl>
       ) : null}
       {names.length > 0 ? (
-        <div>
-          <h3 className="text-xs text-[var(--text-muted)]">{spec.list.label}</h3>
-          <ul className="mt-1 space-y-1" aria-label={spec.list.label}>
+        <div className="fact-list">
+          <h3 className="fact-list-title">
+            {spec.list.label} <span>{names.length === 1 ? "1 value set" : `${names.length} values set`}, never shown again</span>
+          </h3>
+          <ul className="facts" aria-label={spec.list.label}>
             {names.map(([name]) => (
-              <li key={name} className="flex flex-wrap items-center gap-2 text-sm">
-                <span className="break-all font-mono text-xs text-[var(--text)]">{name}</span>
-                <span className="rounded border border-[var(--border)] bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
-                  set
-                </span>
+              <li key={name} className="fact">
+                <span className="path fact-name">{name}</span>
+                <span className="fact-set">set</span>
               </li>
             ))}
           </ul>

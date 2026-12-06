@@ -30,7 +30,7 @@ async function pairAndCreateCompany(page: Page, server: RunningServer, name: str
 
 async function createAgent(page: Page, size: Size, name = "Ada") {
   await openSection(page, size.isPhone, "Team");
-  await expect(page.getByRole("heading", { name: "Team", exact: true })).toBeVisible();
+  await expect(page.getByRole("main").getByRole("button", { name: "New agent" })).toBeVisible();
   await page.getByRole("button", { name: "New agent" }).click();
   await page.getByRole("button", { name: "More settings" }).click();
   await page.getByLabel("Name").fill(name);

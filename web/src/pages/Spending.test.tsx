@@ -780,17 +780,27 @@ describe("Why an agent is held", () => {
 
   const IN_AN_HOUR = Date.now() + 3_600_000;
 
-  it("the agents list says which rule holds each agent and what ends it", async () => {
+  // Team says the hold in a few words (the sidebar's); the rule and what ends it are on the page.
+  const holdsOn = async (agent: Record<string, unknown>, extra: Record<string, (p: Record<string, unknown>) => unknown> = {}) => {
     await renderInShell({
-      entry: "/agents",
+      entry: `/agents/${agent.id}`,
       routes: ROUTES,
-      handlers: {
-        "agents.list": () => ({
-          agents: [
-            { ...ADA, budget_blocked: true, hold_reason: "monthly budget reached" },
-            { ...BOB, usage_limited_until: IN_AN_HOUR, limited_until: IN_AN_HOUR },
-          ],
-        }),
+      handlers: { "agents.list": () => ({ agents: [agent] }), "agents.get": () => ({ agent }), ...extra },
+    });
+    return within(await screen.findByRole("list", { name: "Why this agent is not running" }));
+  };
+
+  it("an agent's page says which rule holds it and what ends it", async () => {
+    const holds = await holdsOn({ ...ADA, budget_blocked: true, hold_reason: "monthly budget reached" });
+    expect(holds.getByText(/Held by a monthly budget/)).toBeInTheDocument();
+    expect(holds.getByText(/ends when the month rolls over \(\d{4}-\d\d-01 00:00 UTC\) or when you raise or remove the budget/i)).toBeInTheDocument();
+    expect(holds.getByRole("link", { name: "Open budgets" })).toHaveAttribute("href", "/budgets");
+  });
+
+  it("an agent's page says its usage window, its hourly limit and the approval it waits for", async () => {
+    const holds = await holdsOn(
+      { ...BOB, usage_limited_until: IN_AN_HOUR, limited_until: IN_AN_HOUR },
+      {
         "approvals.list": () => ({
           approvals: [
             {
@@ -801,22 +811,32 @@ describe("Why an agent is held", () => {
           ],
         }),
       },
-    });
-    const lists = await screen.findAllByRole("list", { name: "Why this agent is not running" });
-    expect(lists).toHaveLength(2);
-    const adaHolds = within(lists[0]!);
-    expect(adaHolds.getByText(/Held by a monthly budget/)).toBeInTheDocument();
-    expect(adaHolds.getByText(/ends when the month rolls over \(\d{4}-\d\d-01 00:00 UTC\) or when you raise or remove the budget/i)).toBeInTheDocument();
-    expect(adaHolds.getByRole("link", { name: "Open budgets" })).toHaveAttribute("href", "/budgets");
+    );
+    expect(holds.getByText(/Claude Code subscription usage window is full/)).toBeInTheDocument();
+    expect(holds.getByText(/run again when the window resets at/)).toBeInTheDocument();
+    expect(holds.getByText(/Held by the hourly run limit/)).toBeInTheDocument();
+    expect(holds.getByText(/ZEROHEAD_RUNS_PER_HOUR/)).toBeInTheDocument();
+    expect(holds.getByText("Waiting for you: 1 pending approval.")).toBeInTheDocument();
+    expect(holds.getByText(/runs again, once, after you decide/)).toBeInTheDocument();
+    expect(holds.getByRole("link", { name: "Open approvals" })).toHaveAttribute("href", "/approvals");
+  });
 
-    const bobHolds = within(lists[1]!);
-    expect(bobHolds.getByText(/Claude Code subscription usage window is full/)).toBeInTheDocument();
-    expect(bobHolds.getByText(/run again when the window resets at/)).toBeInTheDocument();
-    expect(bobHolds.getByText(/Held by the hourly run limit/)).toBeInTheDocument();
-    expect(bobHolds.getByText(/ZEROHEAD_RUNS_PER_HOUR/)).toBeInTheDocument();
-    expect(bobHolds.getByText("Waiting for you: 1 pending approval.")).toBeInTheDocument();
-    expect(bobHolds.getByText(/runs again, once, after you decide/)).toBeInTheDocument();
-    expect(bobHolds.getByRole("link", { name: "Open approvals" })).toHaveAttribute("href", "/approvals");
+  it("Team says each held agent in a few words", async () => {
+    await renderInShell({
+      entry: "/agents",
+      routes: ROUTES,
+      handlers: {
+        "agents.list": () => ({
+          agents: [
+            { ...ADA, budget_blocked: true, hold_reason: "monthly budget reached", holds: [{ type: "budget_reached", budget_id: "b-1", scope: "agent" }] },
+            { ...BOB, usage_limited_until: IN_AN_HOUR, limited_until: IN_AN_HOUR },
+          ],
+        }),
+      },
+    });
+    const main = within(screen.getByRole("main"));
+    expect(await main.findByText("Held, budget used up")).toBeInTheDocument();
+    expect(main.getByText(/Paused until .*usage window full/)).toBeInTheDocument();
   });
 
   it("an agent's page shows the same explanation, and a refused 'Run now' says what ends the budget hold", async () => {
@@ -849,44 +869,39 @@ describe("Why an agent is held", () => {
     expect(screen.queryByRole("list", { name: "Why this agent is not running" })).toBeNull();
   });
 
-  it("probes: shows spend fault, waiting on running run, unknown hold reason, and budget_fault on Run now", async () => {
+  it("probes: shows spend fault, waiting on running run and unknown hold reason, and budget_fault on Run now", async () => {
     const user = userEvent.setup();
-    await renderInShell({
-      entry: "/agents",
-      routes: ROUTES,
-      handlers: {
-        "agents.list": () => ({
-          agents: [
-            { ...ADA, budget_blocked: true, hold_reason: SPEND_FAULT_HOLD_REASON },
-            {
-              ...BOB,
-              hold_reason: "waiting for a running run to finish",
-              holds: [{ type: "budget_reserved", budget_id: "b-company", scope: "company" }],
-            },
-            { ...ADA, id: "agent-3", name: "Cal", hold_reason: "manual compliance freeze" },
-          ],
-        }),
+    const fault = await holdsOn(
+      { ...ADA, budget_blocked: true, hold_reason: SPEND_FAULT_HOLD_REASON },
+      {
         "agents.run_now": () => {
           throw new RpcFailure("budget_fault", "spend could not be recorded");
         },
       },
-    });
-    const lists = await screen.findAllByRole("list", { name: "Why this agent is not running" });
-    expect(lists).toHaveLength(3);
-    expect(lists[0]).toHaveTextContent(/spend could not be recorded/i);
-    expect(lists[0]).toHaveTextContent(/acknowledge the fault/i);
-    expect(lists[0]).not.toHaveTextContent(/Held by a monthly budget/i);
-
-    expect(lists[1]).toHaveTextContent(/Waiting for a running run to finish under the company budget/i);
-    expect(lists[1]).toHaveTextContent(/No action needed/i);
-
-    expect(lists[2]).toHaveTextContent("manual compliance freeze");
-    expect(lists[2]).not.toHaveTextContent(/monthly budget/i);
-
-    await user.click(screen.getByRole("button", { name: "Run Ada now" }));
+    );
+    expect(fault.getByText(/spend could not be recorded/i)).toBeInTheDocument();
+    expect(fault.getByText(/acknowledge the fault/i)).toBeInTheDocument();
+    expect(fault.queryByText(/Held by a monthly budget/i)).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Run now" }));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(/Spend could not be recorded for this company/i);
     expect(alert).toHaveTextContent(/acknowledge it/i);
+  });
+
+  it("probes: a run still going and a reason the app does not know", async () => {
+    const waiting = await holdsOn({
+      ...BOB,
+      hold_reason: "waiting for a running run to finish",
+      holds: [{ type: "budget_reserved", budget_id: "b-company", scope: "company" }],
+    });
+    expect(waiting.getByText(/Waiting for a running run to finish under the company budget/i)).toBeInTheDocument();
+    expect(waiting.getByText(/No action needed/i)).toBeInTheDocument();
+  });
+
+  it("probes: a hold reason the app does not know is shown as written", async () => {
+    const unknown = await holdsOn({ ...ADA, id: "agent-3", name: "Cal", hold_reason: "manual compliance freeze" });
+    expect(unknown.getByText(/manual compliance freeze/)).toBeInTheDocument();
+    expect(unknown.queryByText(/monthly budget/i)).toBeNull();
   });
 });
 
