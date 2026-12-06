@@ -78,6 +78,7 @@ yet verified live (`plan/06-build-log.md`).
 | `plan/05-technical-design.md` | The contract code is built against: layout, conventions, client protocol, schema, adapter interface, engine rules |
 | `plan/06-build-log.md` | Status of each layer, decisions made during the build, and what isn't verified live |
 | `plan/07-design-system-app-and-site.md` | The redesign: the agents' state, app structure and screens, the shared `design/` package, the website and its docs (Nuxt, Nuxt Studio), and the order of work. `plan/07-mockups/` holds the approved pictures |
+| `plan/10-auto-update.md` | Proposed, not built: how an installed zerohead updates itself (finding a release, signed releases, swap and rollback through the service, holding runs so none is cut short, the owner's modes) and the questions the owner must answer first |
 | `PRODUCT.md` | What zerohead is, who it is for, its voice and principles. Read it before any design or copy work |
 | `DESIGN.md` | The look (stone, water and light): tokens in the frontmatter, rules in the body. Read it before touching how anything looks |
 | `Cargo.toml`, `crates/` | The Rust workspace: `core`, `store`, `runner`, `memory`, `connectors`, `engine`, `server`, `link` (the Connect client), `cli` (the `zerohead` binary) and `fake-agent` (test only). `plan/05` §1 says what each owns |
