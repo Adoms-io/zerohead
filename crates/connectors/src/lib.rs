@@ -15,6 +15,7 @@
 //! - [`presets`] are GitHub, Slack and Google Workspace as data.
 
 mod catalog;
+mod composio;
 mod config;
 mod gateway;
 mod presets;
@@ -24,6 +25,10 @@ mod vault;
 
 pub use catalog::{
     Catalog, CatalogTool, ExposedTool, SkipReason, SkippedTool, ToolOutput, arguments_digest,
+};
+pub use composio::{
+    COMPOSIO_BASE_URL, ComposioAccountInfo, ComposioClient, ComposioConnectLink, ComposioTarget,
+    ComposioToolkitInfo, FEATURED_TOOLKITS, suggest_composio_slug, validate_composio_key,
 };
 pub use config::{
     Access, ApprovalRule, AuthScheme, ConfigError, Connector, ConnectorConfig, Grant, GrantScope,

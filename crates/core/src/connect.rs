@@ -21,7 +21,10 @@ use crate::ids::{DeviceId, RemoteId};
 /// `remotes.remove`, the `remotes.changed` event, and `remote_id` on `auth.login`).
 /// 8: updates (`update.status`, `update.check`, `update.apply`, `update.set_mode` and the
 /// `update.changed` event).
-pub const API_LEVEL: u32 = 8;
+/// 11: Composio (`composio.status`, `set_key`, `remove_key`, `test_key`, `toolkits`, `connect`,
+/// `accounts`, `disconnect`, `toolkit_tools`, `update_version`, `composio.changed` event,
+/// `Connector.kind = "composio"` and `Connector.composio`).
+pub const API_LEVEL: u32 = 11;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
@@ -196,6 +199,12 @@ pub enum InstallEvent {
     UpdateChanged {
         status: Box<crate::update::UpdateStatus>,
     },
+    /// The install-level Composio key state changed. Sent to every signed-in connection, remote
+    /// ones included (they may see the state, not set or remove the key).
+    #[serde(rename = "composio.changed")]
+    ComposioChanged {
+        status: Box<crate::composio::ComposioStatus>,
+    },
 }
 
 /// An install event as sent to a client. `seq` is the connection's event counter, shared with
@@ -241,8 +250,8 @@ mod tests {
     }
 
     #[test]
-    fn remembered_computers_round_trip_at_api_level_eight() {
-        assert_eq!(API_LEVEL, 8);
+    fn remembered_computers_round_trip_at_api_level_eleven() {
+        assert_eq!(API_LEVEL, 11);
         let remote = RemoteComputer {
             id: crate::ids::RemoteId::new(),
             name: "Home".into(),

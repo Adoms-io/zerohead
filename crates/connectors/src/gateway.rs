@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog::{
     Catalog, ExposedTool, ToolOutput, arguments_digest, expose, output, summarise, summarise_text,
 };
+use crate::composio::ComposioClient;
 use crate::config::{Access, Connector, Limits, exposed_name, split_exposed};
 use crate::secret::{Redactor, Shape};
 use crate::upstream::{Failure, FailureKind, Stage, Upstream};
@@ -221,6 +222,20 @@ impl Gateway {
         Ok(Self { upstream, limits })
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn with_composio_base_url(
+        limits: Limits,
+        composio_base_url: String,
+    ) -> Result<Self, GatewayError> {
+        let upstream = Upstream::with_composio_base_url(limits.clone(), composio_base_url)
+            .map_err(GatewayError::Setup)?;
+        Ok(Self { upstream, limits })
+    }
+
+    pub fn composio_client(&self) -> ComposioClient {
+        self.upstream.composio_client()
+    }
+
     pub fn limits(&self) -> &Limits {
         &self.limits
     }
@@ -239,6 +254,25 @@ impl Gateway {
         self.upstream.catalog(connector, &redactor, cancel).await
     }
 
+    /// Lists a Composio connector's tools at its pinned version, optionally filtered by `search`.
+    pub async fn inspect_search(
+        &self,
+        connector: &Connector,
+        search: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<Catalog, Failure> {
+        let redactor = Redactor::new(connector.credential());
+        self.upstream
+            .catalog_filtered(
+                connector,
+                None,
+                search.map(str::to_owned),
+                &redactor,
+                cancel,
+            )
+            .await
+    }
+
     /// The tools `agent_id` may see, from every connector it holds a grant on. Connectors
     /// are asked at the same time, each under its own time limits, so one that hangs costs
     /// its own tools and nothing else.
@@ -255,11 +289,15 @@ impl Gateway {
             .filter(|c| c.config().enabled && access.reaches(agent_id, &c.config().id))
             .collect();
         reachable.sort_by(|a, b| a.config().slug.cmp(&b.config().slug));
-        let catalogs = join_all(
-            reachable
-                .iter()
-                .map(|connector| self.upstream.catalog(connector, &redactor, cancel)),
-        )
+        let catalogs = join_all(reachable.iter().map(|connector| {
+            let filter = if connector.composio().is_some() {
+                access.granted_tool_names(agent_id, &connector.config().id)
+            } else {
+                None
+            };
+            self.upstream
+                .catalog_filtered(connector, filter, None, &redactor, cancel)
+        }))
         .await;
 
         let mut listing = Listing::default();

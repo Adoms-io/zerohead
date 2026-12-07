@@ -4,6 +4,7 @@
 //! Every call is synchronous. Async callers run them on blocking threads.
 
 mod company;
+mod composio;
 mod connect;
 mod db;
 mod harness;
@@ -14,10 +15,12 @@ mod update;
 mod usage;
 
 pub use company::{
-    ApprovalRequest, BudgetPosition, CompanyDb, ConnectorPatch, ExternalRequest, NewAgent,
-    NewConnector, NewConnectorCall, NewCost, NewEstimate, NewTask, RecordedProcess, RunFilter,
-    RunFinish, StoredConnector, TaskFilter, TaskPatch,
+    ApprovalRequest, BudgetPosition, CompanyDb, ComposioConnectorPatch, ConnectorPatch,
+    ExternalRequest, NewAgent, NewComposioConnector, NewConnector, NewConnectorCall, NewCost,
+    NewEstimate, NewTask, RecordedProcess, RunFilter, RunFinish, StoredConnector, TaskFilter,
+    TaskPatch,
 };
+pub use composio::StoredComposioConfig;
 pub use connect::{StoredConnectDevice, UNNAMED_CONNECT_DEVICE};
 pub use instance::Store;
 pub use push::{StoredSubscription, VAPID_PRIVATE_SETTING};

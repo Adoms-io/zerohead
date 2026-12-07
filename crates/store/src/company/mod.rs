@@ -23,7 +23,10 @@ use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
 use crate::{Result, StoreError};
 
 pub use approvals::{ApprovalRequest, ExternalRequest};
-pub use connectors::{ConnectorPatch, NewConnector, NewConnectorCall, StoredConnector};
+pub use connectors::{
+    ComposioConnectorPatch, ConnectorPatch, NewComposioConnector, NewConnector, NewConnectorCall,
+    StoredConnector,
+};
 pub use costs::{BudgetPosition, NewCost, NewEstimate};
 pub use runs::{RecordedProcess, RunFilter, RunFinish};
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
@@ -38,6 +41,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0007_connectors.sql"),
     include_str!("../../migrations/company/0008_run_seen.sql"),
     include_str!("../../migrations/company/0009_agent_onboarding.sql"),
+    include_str!("../../migrations/company/0012_composio.sql"),
 ];
 
 pub struct CompanyDb {

@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use zerohead_core::{
-    Activity, ActivityId, Actor, AgentId, Connector, ConnectorApproval, ConnectorAuth,
-    ConnectorCall, ConnectorCallId, ConnectorCallStatus, ConnectorGrant, ConnectorGrantScope,
-    ConnectorId, RunId, enum_str, now_ms,
+    Activity, ActivityId, Actor, AgentId, ComposioAccountStatus, Connector, ConnectorApproval,
+    ConnectorAuth, ConnectorCall, ConnectorCallId, ConnectorCallStatus, ConnectorComposio,
+    ConnectorGrant, ConnectorGrantScope, ConnectorId, ConnectorKind, RunId, enum_str, now_ms,
 };
 
 use super::CompanyDb;
@@ -20,6 +20,31 @@ use crate::{Result, StoreError};
 pub struct StoredConnector {
     pub connector: Connector,
     pub sealed: Option<String>,
+    pub composio_auth_config_id: Option<String>,
+}
+
+/// What `create_composio_connector` needs.
+#[derive(Debug, Clone)]
+pub struct NewComposioConnector {
+    pub id: ConnectorId,
+    pub slug: String,
+    pub name: String,
+    pub toolkit: String,
+    pub version: String,
+    pub account_id: Option<String>,
+    pub account_status: ComposioAccountStatus,
+    pub auth_config_id: Option<String>,
+    pub approval: ConnectorApproval,
+}
+
+/// Composio-specific fields updated when signing in, expiring, disconnecting, or updating version.
+#[derive(Debug, Clone, Default)]
+pub struct ComposioConnectorPatch {
+    pub version: Option<String>,
+    pub account_id: Option<Option<String>>,
+    pub account_status: Option<ComposioAccountStatus>,
+    pub auth_config_id: Option<Option<String>>,
+    pub retire_approvals: bool,
 }
 
 /// What `create_connector` needs. The ID is made first because the credential is sealed under
@@ -115,6 +140,162 @@ impl CompanyDb {
         tx.commit()?;
         drop(conn);
         self.get_connector(&new.id)
+    }
+
+    pub fn create_composio_connector(&self, new: NewComposioConnector) -> Result<Connector> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let taken: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM connectors WHERE slug = ?1)",
+            [&new.slug],
+            |row| row.get(0),
+        )?;
+        if taken {
+            return Err(StoreError::Conflict(format!(
+                "another connector already uses the short name `{}`",
+                new.slug
+            )));
+        }
+        let toolkit_taken: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM connectors WHERE kind = 'composio' AND composio_toolkit = ?1)",
+            [&new.toolkit],
+            |row| row.get(0),
+        )?;
+        if toolkit_taken {
+            return Err(StoreError::Conflict(format!(
+                "this company already has a Composio connector for `{}`",
+                new.toolkit
+            )));
+        }
+        tx.execute(
+            "INSERT INTO connectors (
+                 id, kind, slug, name, url, auth, credential_sealed, headers, enabled, approval,
+                 preset, composio_toolkit, composio_version, composio_account_id,
+                 composio_account_status, composio_auth_config_id, created_at, updated_at
+             )
+             VALUES (?1, 'composio', ?2, ?3, '', ?4, NULL, '{}', 1, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+            params![
+                new.id.as_str(),
+                new.slug,
+                new.name,
+                serde_json::to_string(&ConnectorAuth::None).map_err(json_error)?,
+                serde_json::to_string(&new.approval).map_err(json_error)?,
+                new.toolkit,
+                new.version,
+                new.account_id,
+                enum_str(&new.account_status),
+                new.auth_config_id,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        self.get_connector(&new.id)
+    }
+
+    pub fn find_composio_connector_by_toolkit(
+        &self,
+        toolkit: &str,
+    ) -> Result<Option<StoredConnector>> {
+        self.conn()
+            .query_row(
+                "SELECT * FROM connectors WHERE kind = 'composio' AND composio_toolkit = ?1",
+                [toolkit],
+                stored_from_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn update_composio_connector(
+        &self,
+        id: &ConnectorId,
+        patch: ComposioConnectorPatch,
+    ) -> Result<Connector> {
+        let now = now_ms();
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored = tx
+            .query_row(
+                "SELECT * FROM connectors WHERE id = ?1 AND kind = 'composio'",
+                [id.as_str()],
+                stored_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("composio connector {id}")))?;
+        let Some(mut comp) = stored.connector.composio.clone() else {
+            return Err(StoreError::NotFound(format!("composio connector {id}")));
+        };
+        let mut auth_config_id = stored.composio_auth_config_id;
+        if let Some(version) = patch.version {
+            comp.version = version;
+        }
+        if let Some(account_id) = patch.account_id {
+            comp.account_id = account_id;
+        }
+        if let Some(status) = patch.account_status {
+            comp.account_status = status;
+        }
+        if let Some(ac) = patch.auth_config_id {
+            auth_config_id = ac;
+        }
+        tx.execute(
+            "UPDATE connectors
+             SET composio_version = ?2,
+                 composio_account_id = ?3,
+                 composio_account_status = ?4,
+                 composio_auth_config_id = ?5,
+                 updated_at = ?6
+             WHERE id = ?1",
+            params![
+                id.as_str(),
+                comp.version,
+                comp.account_id,
+                enum_str(&comp.account_status),
+                auth_config_id,
+                now,
+            ],
+        )?;
+        if patch.retire_approvals {
+            retire_approvals(&tx, id, now)?;
+        }
+        tx.commit()?;
+        drop(conn);
+        self.get_connector(id)
+    }
+
+    /// Increments the company's Composio tool execution count for `month` (`YYYY-MM`, UTC).
+    pub fn increment_composio_usage(&self, month: &str) -> Result<i64> {
+        let now = now_ms();
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO composio_usage (month, call_count, updated_at)
+             VALUES (?1, 1, ?2)
+             ON CONFLICT (month) DO UPDATE SET
+                 call_count = call_count + 1,
+                 updated_at = excluded.updated_at",
+            params![month, now],
+        )?;
+        let count: i64 = conn.query_row(
+            "SELECT call_count FROM composio_usage WHERE month = ?1",
+            [month],
+            |row| row.get(0),
+        )?;
+        Ok(count)
+    }
+
+    /// Reads the company's Composio tool execution count for `month` (`YYYY-MM`, UTC).
+    pub fn get_composio_usage(&self, month: &str) -> Result<i64> {
+        let count: Option<i64> = self
+            .conn()
+            .query_row(
+                "SELECT call_count FROM composio_usage WHERE month = ?1",
+                [month],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(count.unwrap_or(0))
     }
 
     pub fn get_connector(&self, id: &ConnectorId) -> Result<Connector> {
@@ -432,9 +613,31 @@ fn json_column<T: serde::de::DeserializeOwned>(row: &Row<'_>, column: &str) -> r
 
 fn stored_from_row(row: &Row<'_>) -> rusqlite::Result<StoredConnector> {
     let sealed: Option<String> = row.get("credential_sealed")?;
+    let kind: ConnectorKind = get_enum(row, "kind")?;
+    let composio = if kind == ConnectorKind::Composio {
+        let toolkit: String = row.get("composio_toolkit")?;
+        let version: String = row.get("composio_version")?;
+        let account_id: Option<String> = row.get("composio_account_id")?;
+        let status_str: Option<String> = row.get("composio_account_status")?;
+        let account_status = match status_str.as_deref() {
+            Some(s) => zerohead_core::parse_enum(s)
+                .ok_or_else(|| bad_value("composio_account_status", s))?,
+            None => ComposioAccountStatus::Disconnected,
+        };
+        Some(ConnectorComposio {
+            toolkit,
+            version,
+            account_id,
+            account_status,
+        })
+    } else {
+        None
+    };
+    let composio_auth_config_id: Option<String> = row.get("composio_auth_config_id")?;
     Ok(StoredConnector {
         connector: Connector {
             id: get_id(row, "id")?,
+            kind,
             slug: row.get("slug")?,
             name: row.get("name")?,
             url: row.get("url")?,
@@ -444,10 +647,12 @@ fn stored_from_row(row: &Row<'_>) -> rusqlite::Result<StoredConnector> {
             approval: json_column(row, "approval")?,
             preset: row.get("preset")?,
             credential_set: sealed.is_some(),
+            composio,
             created_at: row.get("created_at")?,
             updated_at: row.get("updated_at")?,
         },
         sealed,
+        composio_auth_config_id,
     })
 }
 
@@ -904,5 +1109,68 @@ mod tests {
             &external(&connector, &agent, "n5"),
         );
         assert!(matches!(sixth, Err(StoreError::Conflict(_))));
+    }
+
+    #[test]
+    fn composio_connectors_and_monthly_usage_round_trip() {
+        let (_dir, db) = company_db();
+        let (agent, run) = agent_with_run(&db);
+        let c = db
+            .create_composio_connector(NewComposioConnector {
+                id: ConnectorId::new(),
+                slug: "gmail".into(),
+                name: "Gmail".into(),
+                toolkit: "gmail".into(),
+                version: "20260101_00".into(),
+                account_id: Some("ca_1".into()),
+                account_status: ComposioAccountStatus::Pending,
+                auth_config_id: Some("ac_1".into()),
+                approval: ConnectorApproval::Always,
+            })
+            .unwrap();
+        assert_eq!(c.kind, ConnectorKind::Composio);
+        assert_eq!(c.composio.as_ref().unwrap().toolkit, "gmail");
+        assert_eq!(
+            c.composio.as_ref().unwrap().account_status,
+            ComposioAccountStatus::Pending
+        );
+
+        // One Composio connector per toolkit per company.
+        let dup = db.create_composio_connector(NewComposioConnector {
+            id: ConnectorId::new(),
+            slug: "gmail2".into(),
+            name: "Gmail 2".into(),
+            toolkit: "gmail".into(),
+            version: "20260101_00".into(),
+            account_id: None,
+            account_status: ComposioAccountStatus::Disconnected,
+            auth_config_id: None,
+            approval: ConnectorApproval::Always,
+        });
+        assert!(matches!(dup, Err(StoreError::Conflict(_))));
+
+        // Updating version with retire_approvals spends unused approvals.
+        let (approval, _) = ask(&db, &agent, &run, &external(&c, &agent, "a"));
+        decide(&db, &approval.id, ApprovalDecision::Approved);
+        let updated = db
+            .update_composio_connector(
+                &c.id,
+                ComposioConnectorPatch {
+                    version: Some("20260201_00".into()),
+                    account_status: Some(ComposioAccountStatus::Active),
+                    retire_approvals: true,
+                    ..ComposioConnectorPatch::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.composio.as_ref().unwrap().version, "20260201_00");
+        assert!(!db.claim_external_approval(&approval.id, &agent).unwrap());
+
+        // Monthly usage increments atomically.
+        assert_eq!(db.get_composio_usage("2026-12").unwrap(), 0);
+        assert_eq!(db.increment_composio_usage("2026-12").unwrap(), 1);
+        assert_eq!(db.increment_composio_usage("2026-12").unwrap(), 2);
+        assert_eq!(db.get_composio_usage("2026-12").unwrap(), 2);
+        assert_eq!(db.get_composio_usage("2026-11").unwrap(), 0);
     }
 }

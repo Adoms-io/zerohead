@@ -77,7 +77,8 @@ impl Preset {
     }
 }
 
-/// GitHub, Slack and Google Workspace.
+/// Known MCP server presets. Slack and Google Workspace were retired in favour of Composio
+/// toolkits (`plan/11` §4); GitHub stays for owners using GitHub's own MCP server with a PAT.
 pub fn presets() -> Vec<Preset> {
     // The file is part of the crate and a test parses it, so this cannot fail in a build
     // that passed its tests.
@@ -94,7 +95,7 @@ mod tests {
     fn the_presets_parse_and_every_server_is_a_valid_connector() {
         let presets = presets();
         let ids: Vec<&str> = presets.iter().map(|preset| preset.id.as_str()).collect();
-        assert_eq!(ids, ["github", "slack", "google_workspace"]);
+        assert_eq!(ids, ["github"]);
         let mut slugs = BTreeSet::new();
         for preset in &presets {
             assert!(!preset.name.is_empty() && !preset.status_note.is_empty());
@@ -135,20 +136,5 @@ mod tests {
         assert!(rule.needs_approval("create_pull_request"));
         assert!(rule.needs_approval("delete_repository"));
         assert!(rule.needs_approval("a_tool_added_next_year"));
-
-        for waiting in &presets[1..] {
-            assert_eq!(
-                waiting.status,
-                PresetStatus::WaitingOnOauth,
-                "{}",
-                waiting.id
-            );
-            assert!(waiting.status_note.contains("OAuth"));
-            // With no confirmed tool names, every call needs approval.
-            assert_eq!(waiting.approval(), ApprovalRule::Always);
-            assert!(!waiting.unconfirmed.is_empty());
-        }
-        assert_eq!(presets[1].servers[0].url, "https://mcp.slack.com/mcp");
-        assert_eq!(presets[2].servers.len(), 8);
     }
 }

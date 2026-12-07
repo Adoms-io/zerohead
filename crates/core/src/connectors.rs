@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use zeroize::Zeroizing;
 
+use crate::composio::ConnectorComposio;
 use crate::ids::*;
 
 /// How long an approval of an outside call stays good for the repeated call: 24 hours from the
@@ -149,12 +150,25 @@ impl ConnectorApproval {
     }
 }
 
-/// One outside MCP server registered with a company. There is never a credential here, only
-/// whether one is set.
+/// Whether a connector speaks MCP directly or executes tools through Composio.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ConnectorKind {
+    #[default]
+    Mcp,
+    Composio,
+}
+
+/// One outside MCP server or Composio toolkit registered with a company. There is never a
+/// credential here, only whether one is set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct Connector {
     pub id: ConnectorId,
+    /// `mcp` (default) or `composio`.
+    #[serde(default)]
+    pub kind: ConnectorKind,
     /// 1 to 12 lowercase letters and digits: the middle of every tool name, `x_<slug>_<tool>`.
     pub slug: String,
     pub name: String,
@@ -168,6 +182,10 @@ pub struct Connector {
     pub preset: Option<String>,
     /// A credential is stored. Its value is never sent.
     pub credential_set: bool,
+    /// Present when `kind` is `composio`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub composio: Option<ConnectorComposio>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -287,6 +305,9 @@ pub struct ConnectorToolInfo {
     pub exposed_name: String,
     pub description: String,
     pub needs_approval: bool,
+    /// Hint from Composio that this tool only reads. False for MCP tools.
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 /// A tool the server offers that zerohead will not pass on, and why.
