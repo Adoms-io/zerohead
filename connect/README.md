@@ -51,6 +51,14 @@ See [PROTOCOL.md](./PROTOCOL.md) for the full wire specification (HTTP routes, R
 A linked computer shows a short code (Settings → Pair a device in the app it serves). A person types it at this service on another device and that device becomes a device of that computer, with no account and no sign-in (PROTOCOL.md §10, revision 2). The pieces here:
 
 - `migrations/0003_pairing.sql`: `computer_id` and `credential_hash` on `devices` (a paired device is a device row that belongs to one computer), the `pairing_codes` table (codes stored only as keyed hashes) and `pairing_attempts` (failed tries per address and across the service). **Deploying this needs the migration applied to the production D1 database before the new Worker serves**: every `devices` query now selects `computer_id`, so the Worker without the migration would break the account flow too. The deploy workflow's token needs the D1 permission for that. This change deploys nothing.
+- `migrations/0004_unlimited_plan.sql`: a plan `unlimited` with no practical limit on computers or account devices. Which account is on it is set by hand in the live database and never written in this repository:
+
+  ```sh
+  pnpm --dir connect exec wrangler d1 execute zerohead-connect --remote --command \
+    "INSERT INTO account_plans (user_id, plan_id, updated_at) SELECT id, 'unlimited', unixepoch() * 1000 FROM user WHERE email = '<the account's email>' ON CONFLICT (user_id) DO UPDATE SET plan_id = 'unlimited', updated_at = excluded.updated_at"
+  ```
+
+  Setting `plan_id` back to `free` undoes it (computers and devices already linked stay).
 - `src/db/pairing.ts`: making, using and checking codes, the device credential (`zhd_...`, stored only as a SHA-256 hash), and the limits. `src/app.ts`: the routes, and how a paired device is told from an account (the credential in `Authorization: Bearer`, or, in a browser, the `HttpOnly` cookie the redeem call sets).
 - A device credential is for one device of one computer: its own access pass and relay socket, its own push subscription, and `DELETE /v1/devices/me`. Every account route answers it with `401`, and so does every computer route.
 - Optional variables (defaults are right for production): `PAIRING_ATTEMPTS_PER_ADDRESS` (10 wrong tries per address in 10 minutes), `PAIRING_ATTEMPTS_GLOBAL` (3000 across the service), `PAIRED_DEVICES_PER_COMPUTER` (8). The tests lower the last two.

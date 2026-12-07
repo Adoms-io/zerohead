@@ -152,6 +152,15 @@ impl Service {
         Err(unsupported())
     }
 
+    /// Stops the unit and starts it again (`systemctl --user restart`); starts it if it was
+    /// stopped.
+    pub fn restart(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        return systemd::restart(self);
+        #[cfg(not(target_os = "linux"))]
+        Err(unsupported())
+    }
+
     /// Forgets a failed state, so the start limit does not block the next start.
     pub fn reset_failed(&self) -> io::Result<()> {
         #[cfg(target_os = "linux")]
@@ -361,6 +370,10 @@ mod systemd {
     pub(super) fn stop(service: &Service) -> io::Result<()> {
         // `stop` returns once the unit is down (or failed to stop within its own time limit).
         systemctl(service, &["stop", &file(service)])
+    }
+
+    pub(super) fn restart(service: &Service) -> io::Result<()> {
+        systemctl(service, &["restart", &file(service)])
     }
 
     pub(super) fn stop_transient(unit: &str) -> io::Result<()> {
