@@ -68,7 +68,7 @@ yet verified live (`plan/06-build-log.md`).
 
 | Path | Contents |
 |---|---|
-| `README.md` | What zerohead is, how to run it, what is and isn't verified, and where things are. It describes zerohead only and does not name the reference system |
+| `README.md` | What zerohead is, how to run it, and where things are. It describes zerohead only and does not name the reference system |
 | `docs/README.md` | Architecture blueprint of the reference system and index of the specs in `docs/` |
 | `docs/01`–`docs/11` | Feature-by-feature specs (architecture, data model, orchestration, runner, sandboxes, MCP, skills, security, API) |
 | `plan/01-clean-room-build-roadmap.md` | 6-phase build roadmap with milestones and exit criteria; `plan/02` §4, `plan/03` and `plan/04` win where they conflict |
@@ -256,6 +256,9 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
   `~/.local/bin` or `~/.config/systemd`, and never use port 4747 in tests: `scripts/test-install.sh` shows how.
 - Colours in `site/` come only from the tokens, as in `web/`; `pnpm --dir site check` fails on any other
   colour on screen. Words on the site say only what the code backs (`PRODUCT.md`, "Evidence on Hand").
+- Public words (`README.md`, `PRODUCT.md`, `site/`) carry no "not tried", "not run for real", "one machine" or
+  "early" caveats: the owner tested zerohead personally and decided so on 2026-12-07, going public. Say what it does
+  and its real limits (a missing feature, such as the OAuth sign-in Slack needs), not how much was tried. `plan/06` keeps the record.
 - Tests use `zerohead-fake-agent` (`crates/fake-agent`), found through
   `zerohead_fake_agent::binary_path()`. The real-agent smokes above are the only
   exception, and only when the owner asks.
