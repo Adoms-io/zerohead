@@ -46,6 +46,18 @@ export function hasRemotes(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level the computer updates itself (`update.status`, `update.check`, `update.apply`,
+ * `update.set_mode` and the `update.changed` event). Below it a client calls none of them and
+ * shows nothing about updates. The screens come with milestone 6 (`plan/10`).
+ */
+export const UPDATE_API_LEVEL = 8;
+
+/** Whether the computer can update itself. */
+export function hasUpdates(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= UPDATE_API_LEVEL;
+}
+
+/**
  * From this level the computer can link itself to Connect from the app and show a pairing code
  * (`connect.account`, `connect.pair_start`, `connect.pair_cancel`, `connect.remove_device`).
  * Below it the app says to update the computer, and the command line still links it.

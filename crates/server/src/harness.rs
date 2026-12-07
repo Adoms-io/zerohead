@@ -240,6 +240,15 @@ impl Harnesses {
         self.info(kind)
     }
 
+    /// How many agent tool installs are running. A restart would cut each, so an update waits for
+    /// them as it does for runs (`plan/10` §5).
+    pub fn installs_running(&self) -> usize {
+        lock(&self.installs)
+            .values()
+            .filter(|run| run.state == InstallState::Running)
+            .count()
+    }
+
     /// Whether this harness's installer is running now.
     fn installing(&self, kind: AdapterKind) -> bool {
         lock(&self.installs)

@@ -167,6 +167,9 @@ impl Engine {
         agent_id: &AgentId,
         task_id: Option<&TaskId>,
     ) -> Result<()> {
+        // Held for the whole request: an update cannot start its hold between this check and the
+        // wakeup below.
+        let _not_held = self.run_gate()?;
         let db = self.inner.store.company(company_id)?;
         let agent = db.get_agent(agent_id)?;
         if agent.status == AgentStatus::Paused {

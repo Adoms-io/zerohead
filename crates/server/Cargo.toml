@@ -21,6 +21,7 @@ zerohead-engine.workspace = true
 zerohead-memory.workspace = true
 zerohead-runner.workspace = true
 zerohead-store.workspace = true
+zerohead-update.workspace = true
 zerohead-link.workspace = true
 axum.workspace = true
 futures-util.workspace = true
@@ -37,6 +38,7 @@ sad-web-push = { version = "=0.11.1", default-features = false }
 p256 = { version = "0.14", features = ["ecdh"], default-features = false }
 ureq = { workspace = true, features = ["rustls"] }
 url.workspace = true
+semver = "1"
 zeroize = "1"
 
 [dev-dependencies]
@@ -50,6 +52,13 @@ http-body-util.workspace = true
 tempfile.workspace = true
 rusqlite.workspace = true
 tokio-tungstenite.workspace = true
+# The stand-in download server and release key of `crates/update/tests/common`, used by the
+# update tests (`tests/update.rs`).
+base64 = "0.22"
+flate2 = "1"
+ring = "0.17"
+tar = { version = "0.4", default-features = false }
+zerohead-update = { workspace = true, features = ["test-support"] }
 aes-gcm = "0.11"
 hkdf = "0.13"
 sha2.workspace = true

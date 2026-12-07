@@ -2165,7 +2165,7 @@ impl AppState {
                 }
                 gone
             }
-            InstallEvent::ConnectChanged { .. } => false,
+            InstallEvent::ConnectChanged { .. } | InstallEvent::UpdateChanged { .. } => false,
         }
     }
 
@@ -3662,6 +3662,8 @@ impl AppState {
             // The control socket carries the remembered computers (`apply_control_event`); a
             // shown computer's own socket never needs them.
             InstallEvent::RemotesChanged { .. } => {}
+            // The terminal's Updates screen comes with milestone 6b.
+            InstallEvent::UpdateChanged { .. } => {}
         }
     }
 }

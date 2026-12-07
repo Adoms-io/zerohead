@@ -7,41 +7,7 @@ use rusqlite::{OptionalExtension, params};
 use crate::instance::Store;
 use crate::{Result, StoreError};
 
-/// How the install updates itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpdateMode {
-    /// Only when the owner asks.
-    Off,
-    /// Checks every day; installs only when the owner presses Update.
-    Notify,
-    /// Checks every day and installs by itself.
-    Auto,
-}
-
-impl UpdateMode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            UpdateMode::Off => "off",
-            UpdateMode::Notify => "notify",
-            UpdateMode::Auto => "auto",
-        }
-    }
-
-    pub fn parse(word: &str) -> Option<UpdateMode> {
-        match word {
-            "off" => Some(UpdateMode::Off),
-            "notify" => Some(UpdateMode::Notify),
-            "auto" => Some(UpdateMode::Auto),
-            _ => None,
-        }
-    }
-}
-
-/// What an update is doing. Only `Idle` is written for now; the server's phases come later.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpdatePhase {
-    Idle,
-}
+pub use zerohead_core::{UpdateMode, UpdatePhase};
 
 /// The row of `update_state`; no row reads as the default.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +27,8 @@ pub struct UpdateState {
     /// A version not tried again until a later one appears.
     pub skip: Option<String>,
     pub phase: UpdatePhase,
+    /// When `zerohead update` asked the running server to update (ms), until the server takes it.
+    pub requested_at: Option<i64>,
 }
 
 impl UpdateState {
@@ -75,6 +43,7 @@ impl UpdateState {
             available: None,
             skip: None,
             phase: UpdatePhase::Idle,
+            requested_at: None,
         }
     }
 
@@ -99,7 +68,8 @@ impl Store {
         let row = self
             .conn()
             .query_row(
-                "SELECT mode, checked_at, checked_ok_at, result, error, available, skip, phase
+                "SELECT mode, checked_at, checked_ok_at, result, error, available, skip, phase,
+                        requested_at
                  FROM update_state WHERE id = 1",
                 [],
                 |row| {
@@ -112,11 +82,22 @@ impl Store {
                         row.get(5)?,
                         row.get(6)?,
                         row.get::<_, String>(7)?,
+                        row.get::<_, Option<i64>>(8)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((mode, checked_at, checked_ok_at, result, error, available, skip, phase)) = row
+        let Some((
+            mode,
+            checked_at,
+            checked_ok_at,
+            result,
+            error,
+            available,
+            skip,
+            phase,
+            requested_at,
+        )) = row
         else {
             return Ok(UpdateState::unset());
         };
@@ -126,11 +107,11 @@ impl Store {
                 StoreError::Conflict(format!("update_state has an unknown mode {word:?}"))
             })?),
         };
-        if phase != "idle" {
-            return Err(StoreError::Conflict(format!(
+        let phase = UpdatePhase::from_text(&phase).ok_or_else(|| {
+            StoreError::Conflict(format!(
                 "update_state has a phase {phase:?} this zerohead does not know"
-            )));
-        }
+            ))
+        })?;
         Ok(UpdateState {
             mode,
             checked_at,
@@ -139,7 +120,8 @@ impl Store {
             error,
             available,
             skip,
-            phase: UpdatePhase::Idle,
+            phase,
+            requested_at,
         })
     }
 
@@ -167,6 +149,60 @@ impl Store {
             params![check.at, ok_at, check.result, check.error, check.available],
         )?;
         Ok(())
+    }
+
+    /// Says in words how the last update or request ended, without touching the last check's
+    /// time or what it found. `error` is set when it ended badly.
+    pub fn set_update_result(&self, result: &str, error: Option<&str>) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO update_state (id, result, error) VALUES (1, ?1, ?2)
+             ON CONFLICT (id) DO UPDATE SET result = excluded.result, error = excluded.error",
+            params![result, error],
+        )?;
+        Ok(())
+    }
+
+    /// Records what an update is doing (`plan/10` §5).
+    pub fn set_update_phase(&self, phase: &UpdatePhase) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO update_state (id, phase) VALUES (1, ?1)
+             ON CONFLICT (id) DO UPDATE SET phase = excluded.phase",
+            [phase.to_text()],
+        )?;
+        Ok(())
+    }
+
+    /// Changes the phase only when it is still `expected`. `true` when it changed.
+    pub fn change_update_phase(&self, expected: &UpdatePhase, to: &UpdatePhase) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE update_state SET phase = ?2 WHERE id = 1 AND phase = ?1",
+            [expected.to_text(), to.to_text()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Asks the running server to update (`zerohead update`, `plan/10` §6).
+    pub fn request_update(&self, at: i64) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO update_state (id, requested_at) VALUES (1, ?1)
+             ON CONFLICT (id) DO UPDATE SET requested_at = excluded.requested_at",
+            [at],
+        )?;
+        Ok(())
+    }
+
+    /// Takes the request: `true` once for each [`request_update`](Self::request_update). In the
+    /// same write the phase becomes `checking` (unless an update is already going), so whoever
+    /// follows the request never sees it gone with the phase still idle.
+    pub fn take_update_request(&self) -> Result<bool> {
+        let taken = self.conn().execute(
+            "UPDATE update_state SET requested_at = NULL,
+                 phase = CASE WHEN phase = 'idle' OR phase LIKE 'ready%' OR phase LIKE 'done%'
+                              THEN 'checking' ELSE phase END
+             WHERE id = 1 AND requested_at IS NOT NULL",
+            [],
+        )?;
+        Ok(taken == 1)
     }
 
     /// The version not to try again until a later one appears; `None` forgets it.
@@ -253,6 +289,57 @@ mod tests {
         assert_eq!(state.skip.as_deref(), Some("0.2.0"));
         store.set_update_skip(None).unwrap();
         assert_eq!(store.update_state().unwrap().skip, None);
+    }
+
+    #[test]
+    fn a_phase_is_kept_and_changed_only_from_what_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let trial = UpdatePhase::Trial {
+            version: "0.2.0".into(),
+        };
+        let done = UpdatePhase::Done {
+            version: "0.2.0".into(),
+        };
+        assert!(!store.change_update_phase(&trial, &done).unwrap(), "no row");
+        store.set_update_phase(&trial).unwrap();
+        assert_eq!(store.update_state().unwrap().phase, trial);
+        assert!(store.change_update_phase(&trial, &done).unwrap());
+        assert!(
+            !store
+                .change_update_phase(&trial, &UpdatePhase::Idle)
+                .unwrap(),
+            "it was not on trial any more"
+        );
+        assert_eq!(store.update_state().unwrap().phase, done);
+    }
+
+    #[test]
+    fn a_request_is_taken_once_and_leaves_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        store.set_update_mode(UpdateMode::Notify).unwrap();
+        assert!(!store.take_update_request().unwrap());
+        store.request_update(5).unwrap();
+        assert_eq!(store.update_state().unwrap().requested_at, Some(5));
+        assert!(store.take_update_request().unwrap());
+        assert!(!store.take_update_request().unwrap(), "taken once");
+        let state = store.update_state().unwrap();
+        assert_eq!(state.requested_at, None);
+        assert_eq!(state.mode, Some(UpdateMode::Notify));
+        assert_eq!(
+            state.phase,
+            UpdatePhase::Checking,
+            "the phase moves with the request"
+        );
+        // An update that is going keeps its phase.
+        let waiting = UpdatePhase::Waiting {
+            version: "0.2.0".into(),
+        };
+        store.set_update_phase(&waiting).unwrap();
+        store.request_update(6).unwrap();
+        assert!(store.take_update_request().unwrap());
+        assert_eq!(store.update_state().unwrap().phase, waiting);
     }
 
     #[test]

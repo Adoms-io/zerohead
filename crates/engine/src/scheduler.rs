@@ -131,6 +131,11 @@ impl Engine {
     }
 
     fn plan(&self, now: i64) -> (Vec<Planned>, Option<EngineError>) {
+        // Held by an update, or on trial after one: the pass changes nothing (`update.rs`). It
+        // runs under `tick_lock`, as does the hold, so this cannot change mid-pass.
+        if self.start_blocked() {
+            return (vec![], None);
+        }
         self.store_pending_faults();
         let transitions = match self.sync_usage_limits(now) {
             Ok(transitions) => transitions,

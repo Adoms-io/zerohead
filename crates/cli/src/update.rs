@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, anyhow, bail};
 use semver::Version;
-use zerohead_core::now_ms;
+use zerohead_core::{UpdatePhase, now_ms};
 use zerohead_store::{Store, UpdateCheck, UpdateMode, UpdateState};
 use zerohead_update::{Outcome, Updater};
 
@@ -24,8 +24,7 @@ use zerohead_update::{Outcome, Updater};
 pub const PREVIOUS_FILE: &str = ".zerohead.previous";
 
 /// What a build from source says to every form of the command.
-pub const SOURCE_BUILD: &str =
-    "This zerohead was built from source. Update it with git pull and cargo build.";
+pub const SOURCE_BUILD: &str = zerohead_server::update::SOURCE_BUILD;
 
 /// What the service is doing, as far as the update command needs to know.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +105,7 @@ pub fn system_env(
         service_name: service_name.to_owned(),
         updater,
         host: Box::new(SystemHost { service, address }),
+        follow: Follow::default(),
     })
 }
 
@@ -123,6 +123,26 @@ pub struct Env {
     pub service_name: String,
     pub updater: Updater,
     pub host: Box<dyn Host>,
+    /// How `zerohead update` follows a running service.
+    pub follow: Follow,
+}
+
+/// How `zerohead update` follows the service it asked to update (`plan/10` §6).
+#[derive(Debug, Clone, Copy)]
+pub struct Follow {
+    /// How often it looks at the state.
+    pub every: std::time::Duration,
+    /// How long the service has to take the request before the command gives up.
+    pub answer_within: std::time::Duration,
+}
+
+impl Default for Follow {
+    fn default() -> Self {
+        Self {
+            every: std::time::Duration::from_millis(500),
+            answer_within: std::time::Duration::from_secs(30),
+        }
+    }
 }
 
 pub enum Action {
@@ -240,38 +260,7 @@ struct Found {
 /// Asks the site and records the answer. Prints nothing.
 fn ask(env: &Env, store: &Store) -> Result<Found> {
     let outcome = env.updater.check();
-    let state = store.update_state()?;
-    let skipped = match &outcome {
-        Outcome::Available(release) => is_skipped(&state, release.version()),
-        _ => false,
-    };
-    let (result, error, available) = match &outcome {
-        Outcome::UpToDate => ("Up to date.".to_owned(), None, None),
-        Outcome::Available(release) if skipped => (
-            format!("{} is available but skipped.", release.version()),
-            None,
-            None,
-        ),
-        Outcome::Available(release) => (
-            outcome.to_string(),
-            None,
-            Some(release.version().to_string()),
-        ),
-        // The site answered; the release is the problem, not the connection.
-        Outcome::NotSigned { .. } => (outcome.to_string(), None, None),
-        Outcome::CouldNotRead | Outcome::CouldNotReach { .. } => {
-            (outcome.to_string(), Some(outcome.to_string()), None)
-        }
-    };
-    if let Some(version) = outcome.skip_version() {
-        store.set_update_skip(Some(&version.to_string()))?;
-    }
-    store.record_update_check(&UpdateCheck {
-        at: now_ms(),
-        result,
-        error,
-        available,
-    })?;
+    let skipped = zerohead_server::update::record_outcome(store, &outcome)?;
     Ok(Found { outcome, skipped })
 }
 
@@ -335,10 +324,9 @@ fn apply(env: &Env, out: &mut dyn Write) -> Result<()> {
     }
     writeln!(out, "{version} is available.")?;
     match env.host.service() {
-        ServiceFacts::Running => bail!(
-            "The zerohead service is running, and it holds this program. Stop it first, then update, then start it again:\n  systemctl --user stop {name}\n  zerohead update\n  systemctl --user start {name}",
-            name = env.service_name
-        ),
+        // The service's own server does it: it waits for the runs going and never cuts one
+        // short (`plan/10` §5). This command only asks and follows.
+        ServiceFacts::Running => return follow_service(env, &store, out),
         ServiceFacts::Unknown(why) => bail!(
             "Could not tell whether the zerohead service is running ({why}), so nothing was changed."
         ),
@@ -355,17 +343,7 @@ fn apply(env: &Env, out: &mut dyn Write) -> Result<()> {
     let fetched = match env.updater.download(&release, dir) {
         Ok(fetched) => fetched,
         Err(failure) => {
-            let skip = failure.skip_version().map(ToString::to_string);
-            if let Some(skip) = &skip {
-                store.set_update_skip(Some(skip))?;
-            }
-            store.record_update_check(&UpdateCheck {
-                at: now_ms(),
-                result: failure.to_string(),
-                // A bad release is an answer; the network's and the disk's faults are not.
-                error: skip.is_none().then(|| failure.to_string()),
-                available: skip.is_none().then(|| version.to_string()),
-            })?;
+            zerohead_server::update::record_failure(&store, &failure, &version)?;
             bail!("{failure}");
         }
     };
@@ -391,6 +369,85 @@ fn apply(env: &Env, out: &mut dyn Write) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Writes the request for the running service and follows its state, printing each step, until
+/// the update ends. Pressing Ctrl-C stops the waiting, not the update: the service goes on.
+fn follow_service(env: &Env, store: &Store, out: &mut dyn Write) -> Result<()> {
+    store.request_update(now_ms())?;
+    writeln!(
+        out,
+        "Asked the zerohead service to update. It goes on if you stop waiting (Ctrl-C)."
+    )?;
+    let asked = std::time::Instant::now();
+    let mut said: Option<String> = None;
+    loop {
+        std::thread::sleep(env.follow.every);
+        let state = store.update_state()?;
+        if state.requested_at.is_some() {
+            if asked.elapsed() >= env.follow.answer_within {
+                // Nobody took it: do not leave a request that a server started later would act on.
+                store.take_update_request()?;
+                bail!(
+                    "The zerohead service did not answer, so nothing was changed. Is it running? \
+                     (systemctl --user status {})",
+                    env.service_name
+                );
+            }
+            continue;
+        }
+        let words = match &state.phase {
+            UpdatePhase::Checking => Some("Checking for a release.".to_owned()),
+            UpdatePhase::Downloading { version } => Some(format!("Downloading {version}.")),
+            UpdatePhase::Waiting { version } => Some(format!(
+                "Waiting for the runs going to end before updating to {version}. New runs wait."
+            )),
+            UpdatePhase::Ready { version } => Some(zerohead_server::update::ready_words(version)),
+            UpdatePhase::Trial { .. } | UpdatePhase::Done { .. } | UpdatePhase::Idle => {
+                state.result.clone()
+            }
+        };
+        if let Some(words) = words
+            && said.as_deref() != Some(words.as_str())
+        {
+            writeln!(out, "{words}")?;
+            said = Some(words);
+        }
+        if !state.phase.is_going() {
+            return match state.error {
+                Some(error) if !matches!(state.phase, UpdatePhase::Ready { .. }) => {
+                    Err(anyhow!("{error}"))
+                }
+                _ => Ok(()),
+            };
+        }
+    }
+}
+
+/// The options a serving release program gives the server (`plan/10` §2 and §4): its updater, its
+/// own file and, when it cannot replace itself, why. A build from source has none of it.
+pub fn server_options(built_for_updates: bool) -> zerohead_server::update::UpdateOptions {
+    use zerohead_server::update::UpdateOptions;
+    if !built_for_updates {
+        return UpdateOptions::default();
+    }
+    let program = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+    let why_not = match (&program, own_uid()) {
+        (Some(program), Ok(uid)) if can_replace(program, uid) => None,
+        (Some(_), Ok(_)) => Some(
+            "zerohead is in a folder this user cannot change. Update it the way it was installed."
+                .to_owned(),
+        ),
+        _ => Some("zerohead could not find its own program file.".to_owned()),
+    };
+    UpdateOptions {
+        updater: Updater::new(env!("CARGO_PKG_VERSION"))
+            .ok()
+            .map(std::sync::Arc::new),
+        program,
+        why_not,
+        timing: Default::default(),
+    }
 }
 
 /// A swap that did not finish: the program itself is whole, and this says what else changed.
@@ -521,6 +578,10 @@ mod tests {
                     serve,
                     asked: Rc::default(),
                 }),
+                follow: Follow {
+                    every: std::time::Duration::from_millis(20),
+                    answer_within: std::time::Duration::from_secs(5),
+                },
             }
         }
 
@@ -619,22 +680,96 @@ mod tests {
         assert_eq!(fixture.says(&fixture.program()), "zerohead 0.2.0");
     }
 
+    struct NoPush;
+
+    impl zerohead_server::PushTransport for NoPush {
+        fn send(&self, _: &zerohead_server::PushMessage) -> Result<u16, String> {
+            Err("tests do not contact push services".into())
+        }
+    }
+
+    /// A real server on the fixture's data folder, updating from the fixture's stand-in site.
+    fn serve(fixture: &Fixture, rt: &tokio::runtime::Runtime) -> zerohead_server::Server {
+        use zerohead_server::update::{UpdateOptions, UpdateTiming};
+        let config = zerohead_server::Config {
+            home: fixture.home.path().to_owned(),
+            bind: std::net::Ipv4Addr::LOCALHOST.into(),
+            port: 0,
+            web_dir: Some(fixture.home.path().join("no-web-app")),
+            allowed_hosts: Vec::new(),
+            engine: Default::default(),
+            push: Some(std::sync::Arc::new(NoPush)),
+            connect_url: None,
+            update: UpdateOptions {
+                updater: Some(std::sync::Arc::new(
+                    fixture
+                        .server
+                        .updater("0.1.4", &[fixture.bucket.key.public])
+                        .with_tuning(fixture.server.quick()),
+                )),
+                program: Some(fixture.program()),
+                why_not: None,
+                timing: UpdateTiming {
+                    first_check: std::time::Duration::from_secs(3600),
+                    poll: std::time::Duration::from_millis(30),
+                    ..UpdateTiming::default()
+                },
+            },
+            harness: zerohead_server::harness::HarnessOptions {
+                home: Some(fixture.home.path().join("home")),
+                search: Some(Vec::new()),
+                ..Default::default()
+            },
+        };
+        rt.block_on(zerohead_server::Server::start(config)).unwrap()
+    }
+
     #[test]
-    fn a_running_service_is_never_swapped() {
+    fn a_running_service_is_asked_and_followed_to_the_end_and_nothing_is_swapped() {
         let fixture = Fixture::new(Some(Release::good("0.2.0")));
-        let (result, _) = fixture.go(Action::Apply, fixture.env(ServiceFacts::Running, true));
-        let said = err(result);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = serve(&fixture, &rt);
+        let (result, said) = fixture.go(Action::Apply, fixture.env(ServiceFacts::Running, true));
+        result.unwrap();
+        assert!(said.contains("0.2.0 is available."), "{said}");
         assert!(
-            said.contains("systemctl --user stop zerohead-test"),
+            said.contains("Asked the zerohead service to update."),
             "{said}"
         );
-        assert!(said.contains("zerohead update"), "{said}");
-        assert!(
-            said.contains("systemctl --user start zerohead-test"),
-            "{said}"
-        );
+        assert!(said.contains("Downloading 0.2.0."), "{said}");
+        assert!(said.contains("cannot finish an update yet"), "{said}");
+        // Each step once, in order.
+        let at = |step: &str| said.find(step).unwrap_or_else(|| panic!("{step}: {said}"));
+        assert!(at("Asked") < at("Downloading") && at("Downloading") < at("cannot finish"));
+        assert_eq!(said.matches("Downloading 0.2.0.").count(), 1, "{said}");
+        // Until milestone 5 it ends at ready: the program is as it was.
         assert_eq!(fixture.says(&fixture.program()), "zerohead 0.1.4");
         assert_eq!(listing(fixture.programs.path()), ["zerohead"]);
+        assert_eq!(
+            fixture.archive_requests(),
+            1,
+            "the server downloaded it, once"
+        );
+        assert_eq!(fixture.state().requested_at, None, "the request was taken");
+        rt.block_on(server.shutdown());
+    }
+
+    #[test]
+    fn a_running_service_that_never_answers_leaves_no_request_behind() {
+        let fixture = Fixture::new(Some(Release::good("0.2.0")));
+        let mut env = fixture.env(ServiceFacts::Running, true);
+        env.follow.answer_within = std::time::Duration::from_millis(300);
+        let said = err(fixture.go(Action::Apply, env).0);
+        assert!(
+            said.contains("The zerohead service did not answer"),
+            "{said}"
+        );
+        assert_eq!(
+            fixture.state().requested_at,
+            None,
+            "no request is left to act on later"
+        );
+        assert_eq!(fixture.says(&fixture.program()), "zerohead 0.1.4");
         assert_eq!(fixture.archive_requests(), 0, "nothing was downloaded");
     }
 

@@ -81,6 +81,7 @@ impl TestServer {
             },
             push: Some(Arc::new(NoPush)),
             connect_url: None,
+            update: Default::default(),
             harness: zerohead_server::harness::HarnessOptions {
                 // Cursor's settings file goes here, never to the real home folder.
                 home: Some(dir.path().join("home")),

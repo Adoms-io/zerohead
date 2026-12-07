@@ -19,14 +19,16 @@ use crate::ids::{DeviceId, RemoteId};
 /// `instructions_updated_at` on `Agent`, and the `set_my_instructions` tool).
 /// 7: remembered computers (`remotes.list`, `remotes.add_by_code`, `remotes.rename`,
 /// `remotes.remove`, the `remotes.changed` event, and `remote_id` on `auth.login`).
-pub const API_LEVEL: u32 = 7;
+/// 8: updates (`update.status`, `update.check`, `update.apply`, `update.set_mode` and the
+/// `update.changed` event).
+pub const API_LEVEL: u32 = 8;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
 pub const MIN_APP_LEVEL: u32 = 1;
 
 /// What a client learns about the server it talks to, in `auth.login` and `connect.status`:
-/// `{"version": "0.1.0", "api_level": 7, "min_app_level": 1}`.
+/// `{"version": "0.1.0", "api_level": 8, "min_app_level": 1}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ServerInfo {
@@ -188,6 +190,12 @@ pub enum InstallEvent {
     /// The list of remembered computers changed.
     #[serde(rename = "remotes.changed")]
     RemotesChanged { remotes: Vec<RemoteComputer> },
+    /// The update state changed: a check, a phase, the mode. Sent to every signed-in connection,
+    /// remote ones included (they may see the state, not change it).
+    #[serde(rename = "update.changed")]
+    UpdateChanged {
+        status: Box<crate::update::UpdateStatus>,
+    },
 }
 
 /// An install event as sent to a client. `seq` is the connection's event counter, shared with
@@ -233,8 +241,8 @@ mod tests {
     }
 
     #[test]
-    fn remembered_computers_round_trip_at_api_level_seven() {
-        assert_eq!(API_LEVEL, 7);
+    fn remembered_computers_round_trip_at_api_level_eight() {
+        assert_eq!(API_LEVEL, 8);
         let remote = RemoteComputer {
             id: crate::ids::RemoteId::new(),
             name: "Home".into(),
