@@ -5,6 +5,9 @@
 //! starts this helper, **that old program**, outside the unit (`systemd-run`). A broken new release
 //! therefore cannot break its own rollback. In order:
 //!
+//! 0. [`Step::Recheck`]: the server still waits for this helper, shown by `.zerohead.new` still
+//!    being there: the server deletes it when it gives up after 5 minutes (and stops this helper
+//!    first), so a helper that was slow to get here stops nothing.
 //! 1. [`Step::StopUnit`]: stop the unit. No run is going (the server held new runs and waited), so
 //!    nothing is cancelled.
 //! 2. [`Step::CopyData`]: copy `instance.sqlite` and each company's database with SQLite's backup
@@ -53,7 +56,8 @@ pub struct Plan {
     pub from: String,
     /// The version being installed.
     pub to: String,
-    /// How long the new version has in all, from running `service install`, to answer.
+    /// How long the new version has in all, from starting `service install` (which waits its own
+    /// 30 seconds and then fails; that failure does not end this wait), to answer.
     pub health_wait: Duration,
     /// How often it looks.
     pub poll: Duration,
@@ -73,6 +77,7 @@ impl Plan {
 /// The steps in the order they are taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
+    Recheck,
     StopUnit,
     CopyData,
     WriteTrial,
@@ -100,6 +105,9 @@ pub fn finish(plan: &Plan, machine: &dyn Machine, out: &mut dyn Write) -> Result
         Err(Failed { step, why }) => {
             writeln!(out, "The update to {} failed at {step:?}: {why:#}", plan.to)?;
             match step {
+                // The server gave up on this helper: it lifted its hold and may have started
+                // runs, so nothing is stopped, written or started here.
+                Step::Recheck => bail!("the update to {} did not go on: {why:#}", plan.to),
                 // Nothing was changed, or nothing but the unit's being stopped: the old program
                 // and the old data are in place, and the old version is started again.
                 Step::StopUnit | Step::CopyData | Step::WriteTrial | Step::SwapProgram => {
@@ -117,6 +125,12 @@ fn go(plan: &Plan, machine: &dyn Machine, out: &mut dyn Write) -> Result<(), Fai
     let say = |out: &mut dyn Write, text: &str| {
         let _ = writeln!(out, "{text}");
     };
+    // 0. Right before the stop, not at the helper's start: whatever came before was slow.
+    if !plan.new_file().exists() {
+        return Err(failed(Step::Recheck)(anyhow!(
+            "the server gave up on this update and deleted the new program, so nothing was changed"
+        )));
+    }
     // 1.
     say(out, "Stopping zerohead.");
     machine.stop_unit().map_err(failed(Step::StopUnit))?;
@@ -161,11 +175,13 @@ fn go(plan: &Plan, machine: &dyn Machine, out: &mut dyn Write) -> Result<(), Fai
 }
 
 /// Runs the new program's `service install` and waits for it to say its version. The time is the
-/// plan's, in all.
+/// plan's, in all, counted from before `service install`: that command waits 30 seconds for the
+/// server and then fails, but a release that needs longer (a migration of a big database) still
+/// has the rest of the plan's time, since the unit is started and goes on (`plan/10` §4).
 fn start_new(plan: &Plan, machine: &dyn Machine, out: &mut dyn Write) -> Result<()> {
     let started = Instant::now();
     writeln!(out, "Starting zerohead {}.", plan.to)?;
-    machine.service_install(&plan.program)?;
+    let installed = machine.service_install(&plan.program);
     let mut last = None;
     loop {
         match machine.health_version() {
@@ -179,10 +195,16 @@ fn start_new(plan: &Plan, machine: &dyn Machine, out: &mut dyn Write) -> Result<
                     plan.to,
                     plan.health_wait.as_secs()
                 ),
-                None => anyhow!(
-                    "the server did not answer within {} seconds",
-                    plan.health_wait.as_secs()
-                ),
+                None => match installed {
+                    Err(error) => anyhow!(
+                        "the server did not answer within {} seconds ({error:#})",
+                        plan.health_wait.as_secs()
+                    ),
+                    Ok(()) => anyhow!(
+                        "the server did not answer within {} seconds",
+                        plan.health_wait.as_secs()
+                    ),
+                },
             });
         }
         std::thread::sleep(plan.poll);
@@ -214,7 +236,8 @@ fn start_old_again(
         "The update to {} did not start ({why:#}). zerohead is still {}.",
         plan.to, plan.from
     );
-    // Only a unit this helper stopped needs starting; a stop that failed leaves it as it was.
+    // `service install` rewrites the unit and restarts it with the old program, which is right
+    // after a stop and also after a stop that failed (the old program is what is in place).
     let started = machine.service_install(&plan.program);
     if let Err(error) = &started {
         writeln!(out, "Could not start {} again: {error:#}", plan.from)?;
@@ -243,26 +266,44 @@ fn roll_back(
     );
     let mut problems = Vec::new();
     let mut note = |what: &str, result: Result<()>| {
+        let failed = result.is_err();
         if let Err(error) = result {
             problems.push(format!("{what}: {error:#}"));
         }
+        failed
     };
     // A unit that keeps failing is stopped by the manager's own start limit: forget that first
     // or the old version could not start either.
-    note("stop", machine.stop_unit());
+    let stopped = !note("stop", machine.stop_unit());
     note("reset-failed", machine.reset_failed());
+    // A database file is replaced only under a stopped service: a server that is still running
+    // would keep the old file open.
     let copy = data_copy_dir(&plan.home, &plan.from);
-    note(
-        "restore the data",
-        restore_data(&copy, &plan.home)
-            .map(drop)
-            .map_err(|error| anyhow!("{error}")),
-    );
-    note(
+    if stopped {
+        note(
+            "restore the data",
+            restore_data(&copy, &plan.home)
+                .map(drop)
+                .map_err(|error| anyhow!("{error}")),
+        );
+    } else {
+        note(
+            "restore the data",
+            Err(anyhow!(
+                "the data was not put back because the service did not stop"
+            )),
+        );
+    }
+    let put_back = !note(
         "put the old program back",
         std::fs::rename(plan.previous_file(), &plan.program).map_err(|error| anyhow!("{error}")),
     );
     note("start", machine.service_install(&plan.program));
+    let old_program = if put_back {
+        plan.program.clone()
+    } else {
+        plan.previous_file()
+    };
     if problems.is_empty() {
         write_phase(
             plan,
@@ -279,8 +320,8 @@ fn roll_back(
         plan.to,
         plan.from,
         problems.join("; "),
-        plan.previous_file().display(),
-        data_copy_dir(&plan.home, &plan.from).display()
+        old_program.display(),
+        copy.display()
     );
     let _ = write_phase(
         plan,
@@ -382,6 +423,13 @@ mod tests {
         Silent,
         /// The server answers as another version.
         WrongVersion(&'static str),
+        /// `service install` waits its own 30 seconds and fails with "does not answer", though
+        /// the server then answers: `install_takes` is how long it waits, `serves_after` when
+        /// the server really answers, both from the start of `service install`.
+        Slow {
+            install_takes: Duration,
+            serves_after: Option<Duration>,
+        },
     }
 
     /// A made-up service manager. Each `Event` carries what the folder looked like at the time.
@@ -394,6 +442,9 @@ mod tests {
         behaviour: Box<dyn Fn(&str) -> Behaviour>,
         /// Fails these calls by name.
         fail: Vec<&'static str>,
+        /// When the server answers, for [`Behaviour::Slow`]: the version and the moment.
+        late: RefCell<Option<(String, Instant)>>,
+        stops: RefCell<u32>,
     }
 
     fn says(path: &Path) -> String {
@@ -420,7 +471,12 @@ mod tests {
         fn stop_unit(&self) -> Result<()> {
             self.note("stop");
             *self.serving.borrow_mut() = None;
-            if self.fail.contains(&"stop") {
+            *self.late.borrow_mut() = None;
+            let nth = {
+                *self.stops.borrow_mut() += 1;
+                *self.stops.borrow()
+            };
+            if self.fail.contains(&"stop") || (nth > 1 && self.fail.contains(&"stop-again")) {
                 bail!("the manager would not stop it");
             }
             Ok(())
@@ -464,6 +520,20 @@ mod tests {
                 }
                 Behaviour::InstallFails => bail!("`service install` failed: it exited at once"),
                 Behaviour::Silent => Ok(()),
+                Behaviour::Slow {
+                    install_takes,
+                    serves_after,
+                } => {
+                    let began = Instant::now();
+                    if let Some(after) = serves_after {
+                        *self.late.borrow_mut() = Some((
+                            version.strip_prefix("zerohead ").unwrap().to_owned(),
+                            began + after,
+                        ));
+                    }
+                    std::thread::sleep(install_takes);
+                    bail!("the service was started but does not answer")
+                }
                 Behaviour::WrongVersion(other) => {
                     *self.serving.borrow_mut() = Some(other.to_owned());
                     Ok(())
@@ -472,6 +542,11 @@ mod tests {
         }
 
         fn health_version(&self) -> Option<String> {
+            if let Some((version, at)) = &*self.late.borrow()
+                && Instant::now() >= *at
+            {
+                return Some(version.clone());
+            }
             self.serving.borrow().clone()
         }
     }
@@ -548,6 +623,8 @@ mod tests {
                 serving: RefCell::new(Some(OLD.into())),
                 behaviour: Box::new(behaviour),
                 fail: fail.to_vec(),
+                late: RefCell::default(),
+                stops: RefCell::default(),
             }
         }
 
@@ -768,9 +845,78 @@ mod tests {
         }
     }
 
+    fn slow(install_takes: u64, serves_after: Option<u64>) -> impl Fn(&str) -> Behaviour {
+        move |version| {
+            if version.ends_with(NEW) {
+                Behaviour::Slow {
+                    install_takes: Duration::from_millis(install_takes),
+                    serves_after: serves_after.map(Duration::from_millis),
+                }
+            } else {
+                Behaviour::Serves
+            }
+        }
+    }
+
     #[test]
-    fn the_new_version_has_sixty_seconds_in_all_not_more() {
-        // One second of patience, a server that never answers: the helper stops waiting then.
+    fn a_new_version_slower_than_service_installs_own_wait_still_gets_the_whole_budget() {
+        // `service install` gave up after 100 ms ("does not answer"), the budget is 300 ms in
+        // all, and the server answers at 200 ms: that is an update, not a rollback.
+        let fixture = Fixture::new();
+        let machine = fixture.machine(slow(100, Some(200)), &[]);
+        let (result, said) = fixture.run(&machine);
+        result.unwrap_or_else(|error| panic!("{error:#}\n{said}"));
+        assert_eq!(fixture.program(), format!("zerohead {NEW}"));
+        assert_eq!(fixture.state().0, format!("done: {NEW}"));
+    }
+
+    #[test]
+    fn the_new_version_has_the_budget_in_all_not_more() {
+        // `service install` waits 200 ms and fails, the server never answers, the budget is
+        // 400 ms: the helper stops at 400 ms from the start, not 600 ms.
+        let fixture = Fixture::new();
+        let machine = fixture.machine(slow(200, None), &[]);
+        let mut plan = fixture.plan();
+        plan.health_wait = Duration::from_millis(400);
+        let started = Instant::now();
+        let mut out = Vec::new();
+        let result = finish(&plan, &machine, &mut out);
+        let took = started.elapsed();
+        assert!(result.is_err());
+        assert!(took >= Duration::from_millis(400), "{took:?}");
+        assert!(took < Duration::from_millis(550), "{took:?}");
+        assert_eq!(fixture.program(), format!("zerohead {OLD}"), "rolled back");
+    }
+
+    #[test]
+    fn a_helper_that_found_the_new_file_gone_stops_nothing() {
+        // The server gave up on this helper and deleted `.zerohead.new` (and lifted its hold):
+        // stopping the unit now would cut a run the server let start again.
+        let fixture = Fixture::new();
+        std::fs::remove_file(fixture.bin().join(".zerohead.new")).unwrap();
+        let machine = fixture.machine(|_| Behaviour::Serves, &[]);
+        let (result, said) = fixture.run(&machine);
+        assert!(result.is_err());
+        assert!(
+            fixture.log.borrow().is_empty(),
+            "no stop, no start: {:?}",
+            fixture.log.borrow()
+        );
+        assert!(said.contains("gave up"), "{said}");
+        assert_eq!(fixture.program(), format!("zerohead {OLD}"));
+        assert!(
+            !fixture.home().join("updates").join(OLD).exists(),
+            "no copy was made"
+        );
+        assert_eq!(
+            fixture.state().0,
+            format!("restarting: {NEW}"),
+            "the state is the server's to settle"
+        );
+    }
+
+    #[test]
+    fn a_rollback_whose_stop_failed_puts_no_database_back_and_says_so() {
         let fixture = Fixture::new();
         let machine = fixture.machine(
             |version| {
@@ -780,16 +926,22 @@ mod tests {
                     Behaviour::Serves
                 }
             },
-            &[],
+            &["stop-again"],
         );
-        let mut plan = fixture.plan();
-        plan.health_wait = Duration::from_millis(400);
-        let started = Instant::now();
-        let mut out = Vec::new();
-        assert!(finish(&plan, &machine, &mut out).is_err());
-        assert!(started.elapsed() >= Duration::from_millis(400));
-        assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(Plan { ..plan }.health_wait, Duration::from_millis(400));
+        let (result, _) = fixture.run(&machine);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("could not go back to 0.1.4"), "{error}");
+        assert!(
+            error.contains("the data was not put back because the service did not stop"),
+            "{error}"
+        );
+        // What the new version wrote is still there: no file under a running server was replaced.
+        assert_eq!(
+            fixture.marks(),
+            ["written by the old version", "written by the new version"]
+        );
+        let (_, _, _, skip) = fixture.state();
+        assert_eq!(skip.as_deref(), Some("0.2.0"));
     }
 
     #[test]
@@ -820,9 +972,10 @@ mod tests {
     #[test]
     fn a_swap_that_fails_starts_the_old_version_again() {
         let fixture = Fixture::new();
-        // The new file is not there: the rename fails after the unit was stopped and the data
+        // The new file is a folder: the rename fails after the unit was stopped and the data
         // copied.
         std::fs::remove_file(fixture.bin().join(".zerohead.new")).unwrap();
+        std::fs::create_dir(fixture.bin().join(".zerohead.new")).unwrap();
         let machine = fixture.machine(|_| Behaviour::Serves, &[]);
         let (result, _) = fixture.run(&machine);
         assert!(result.is_err());
@@ -853,7 +1006,15 @@ mod tests {
         let (result, _) = fixture.run(&machine);
         let error = result.unwrap_err().to_string();
         assert!(error.contains("could not go back to 0.1.4"), "{error}");
-        assert!(error.contains(".zerohead.previous"), "{error}");
+        // The old program was put back before the last step failed: it is `zerohead` now.
+        assert!(
+            error.contains(&format!(
+                "The old program is {}",
+                fixture.bin().join("zerohead").display()
+            )),
+            "{error}"
+        );
+        assert!(!error.contains(".zerohead.previous"), "{error}");
         assert!(error.contains("updates"), "{error}");
         let (phase, result, error, skip) = fixture.state();
         assert_eq!(phase, "idle");

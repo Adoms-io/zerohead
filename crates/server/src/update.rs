@@ -48,7 +48,7 @@ const REQUEST_FRESH_MS: i64 = 30 * 1000;
 pub const PREVIOUS_FILE: &str = ".zerohead.previous";
 
 /// What a server that the service does not run says about updating itself (`plan/10` §4).
-pub const NOT_RUN_BY_SERVICE: &str = "zerohead is not run by its service, so it does not replace itself while it runs. `zerohead update` in a terminal replaces the program; then restart zerohead serve to use it.";
+pub const NOT_RUN_BY_SERVICE: &str = "zerohead is not run by its service, so it cannot restart itself. If it runs as a service, run `zerohead service install` once to let it. Otherwise stop it, run `zerohead update`, and start it again.";
 
 /// What a refused update says during the trial.
 const ON_TRIAL: &str = "zerohead is finishing an update; try again in a few minutes.";
@@ -138,6 +138,14 @@ pub trait Unit: Send + Sync {
     /// Starts the helper outside the unit and returns once it is started (it stops this
     /// server, so it cannot be this server's child).
     fn start_helper(&self, helper: &Helper) -> Result<(), String>;
+    /// Stops the helper's own unit (`<name>-update`, exactly) and returns once it is down; `Ok`
+    /// when it is not running. The server gives up on a helper only after this.
+    fn stop_helper(&self) -> Result<(), String>;
+}
+
+/// The helper's transient unit: the service's name and `-update`, never a pattern.
+fn helper_unit(service: &str) -> String {
+    format!("{service}-update")
 }
 
 /// The user's own service manager.
@@ -172,7 +180,7 @@ impl Unit for SystemUnit {
             env.push(("ZEROHEAD_SERVICE_RUNTIME".to_owned(), "1".into()));
         }
         Service::run_transient(&TransientCommand {
-            unit: format!("{}-update", self.service.name),
+            unit: helper_unit(&self.service.name),
             program: helper.program.clone(),
             args: [
                 "update",
@@ -191,6 +199,36 @@ impl Unit for SystemUnit {
         })
         .map_err(|error| error.to_string())
     }
+
+    fn stop_helper(&self) -> Result<(), String> {
+        zerohead_runner::platform::service::Service::stop_transient(&helper_unit(
+            &self.service.name,
+        ))
+        .map_err(|error| error.to_string())
+    }
+}
+
+/// The skip left by an update that did not finish (the helper never stopped the server): the
+/// version with a build mark. It is a version that automatic updating leaves alone, exactly like a
+/// rolled-back one, but the owner's Update (`update.apply`, `zerohead update`) tries it again
+/// (`plan/10` §5 step 4) and forgets the mark. A rolled-back or unusable version is skipped
+/// plainly, and nothing the owner presses changes that.
+pub fn unfinished_skip(version: &str) -> String {
+    format!("{version}+unfinished")
+}
+
+/// Forgets a skip that [`unfinished_skip`] wrote, when the owner asks for an update.
+pub fn forget_unfinished_skip(store: &Store) -> Result<(), StoreError> {
+    if is_unfinished(&store.update_state()?.skip) {
+        store.set_update_skip(None)?;
+    }
+    Ok(())
+}
+
+fn is_unfinished(skip: &Option<String>) -> bool {
+    skip.as_deref()
+        .and_then(|skip| semver::Version::parse(skip).ok())
+        .is_some_and(|skip| skip.build.as_str() == "unfinished")
 }
 
 /// Writes what a check found on the update state, as `zerohead update` and the server both do.
@@ -310,14 +348,16 @@ fn unit_why_not(unit: Option<&Arc<dyn Unit>>) -> Option<String> {
 }
 
 impl Updates {
-    pub(crate) fn new(
+    pub(crate) async fn new(
         store: Arc<Store>,
         engine: Engine,
         harnesses: Arc<Harnesses>,
         options: UpdateOptions,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
-        let unit_why_not = unit_why_not(options.unit.as_ref());
+        // The manager is asked on a blocking thread: it can be slow to answer.
+        let unit = options.unit.clone();
+        let unit_why_not = blocking(move || unit_why_not(unit.as_ref())).await;
         Arc::new(Self {
             store,
             engine,
@@ -522,6 +562,13 @@ impl Updates {
             .map(Path::to_owned)
             .ok_or_else(|| "zerohead could not find its own program file.".to_owned())?;
 
+        // The owner pressed Update: a version that did not finish last time is tried again.
+        if hold_at_once {
+            let store = self.store.clone();
+            blocking(move || forget_unfinished_skip(&store))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         // Ask again for the release itself: a check keeps only its words.
         let asked = updater.clone();
         let outcome = blocking(move || asked.check()).await;
@@ -534,11 +581,23 @@ impl Updates {
         let release: Release = match outcome {
             Outcome::Available(release) if !skipped => release,
             Outcome::Available(release) => {
-                return Err(format!(
-                    "{} was skipped: its last download could not be used. zerohead tries again \
-                     when a later release appears.",
-                    release.version()
-                ));
+                let store = self.store.clone();
+                let unfinished = blocking(move || store.update_state())
+                    .await
+                    .is_ok_and(|state| is_unfinished(&state.skip));
+                return Err(if unfinished {
+                    format!(
+                        "{} did not finish last time, so zerohead leaves it alone. Press Update \
+                         to try it again.",
+                        release.version()
+                    )
+                } else {
+                    format!(
+                        "{} was skipped: its last download could not be used. zerohead tries \
+                         again when a later release appears.",
+                        release.version()
+                    )
+                });
             }
             Outcome::UpToDate => {
                 self.set_phase(UpdatePhase::Idle).await;
@@ -644,7 +703,17 @@ impl Updates {
             }
             () = tokio::time::sleep(self.options.timing.helper_wait) => {
                 // The helper never stopped this server. The program file never changed, so the
-                // next start, whenever it comes, is the old version.
+                // next start, whenever it comes, is the old version. A helper that is only slow
+                // must not stop the unit after the hold is lifted (a run could be started and
+                // cut): its own unit is stopped first, then the program it would swap in is
+                // deleted, then the hold goes.
+                let helper = self.options.unit.clone();
+                let stopped = blocking(move || helper.map(|unit| unit.stop_helper())).await;
+                if let Some(Err(error)) = stopped {
+                    // The helper checks for the program before it stops anything (`finish`), and
+                    // it is gone below; a manager that cannot be asked is said, not waited on.
+                    tracing::error!(%error, "could not stop the update helper");
+                }
                 drop(downloaded);
                 drop(installs);
                 drop(hold);
@@ -659,7 +728,7 @@ impl Updates {
     /// the owner's.
     async fn give_up(&self, version: &str, words: String) -> String {
         let store = self.store.clone();
-        let skip = version.to_owned();
+        let skip = unfinished_skip(version);
         let _ = blocking(move || store.set_update_skip(Some(&skip))).await;
         words
     }
@@ -956,6 +1025,35 @@ fn jitter(most: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_refusal_the_code_says_is_the_one_the_plan_quotes() {
+        let plan = include_str!("../../../plan/05-technical-design.md");
+        assert!(plan.contains(NOT_RUN_BY_SERVICE), "plan/05 §7 differs");
+    }
+
+    #[test]
+    fn only_an_unfinished_update_is_forgotten_by_the_owners_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let skip = |store: &Store| store.update_state().unwrap().skip;
+        store.set_update_skip(Some("0.2.0")).unwrap();
+        forget_unfinished_skip(&store).unwrap();
+        assert_eq!(skip(&store).as_deref(), Some("0.2.0"), "a rollback stays");
+        store
+            .set_update_skip(Some(&unfinished_skip("0.2.0")))
+            .unwrap();
+        assert!(is_skipped(
+            &skip(&store),
+            &semver::Version::parse("0.2.0").unwrap()
+        ));
+        assert!(!is_skipped(
+            &skip(&store),
+            &semver::Version::parse("0.2.1").unwrap()
+        ));
+        forget_unfinished_skip(&store).unwrap();
+        assert_eq!(skip(&store), None);
+    }
 
     #[test]
     fn the_default_timings_are_the_ones_in_the_plan() {

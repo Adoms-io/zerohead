@@ -160,6 +160,19 @@ impl Service {
         Err(unsupported())
     }
 
+    /// Stops a transient unit by its exact name (without `.service`) and returns once it is down.
+    /// A unit that is not running, or that the manager no longer knows (a transient unit is
+    /// collected when it ends), is already stopped: that is `Ok`.
+    pub fn stop_transient(unit: &str) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        return systemd::stop_transient(unit);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = unit;
+            Err(unsupported())
+        }
+    }
+
     /// Runs `command` as a transient unit of the user's manager and returns once it is started.
     pub fn run_transient(command: &TransientCommand) -> io::Result<()> {
         #[cfg(target_os = "linux")]
@@ -348,6 +361,28 @@ mod systemd {
     pub(super) fn stop(service: &Service) -> io::Result<()> {
         // `stop` returns once the unit is down (or failed to stop within its own time limit).
         systemctl(service, &["stop", &file(service)])
+    }
+
+    pub(super) fn stop_transient(unit: &str) -> io::Result<()> {
+        let file = format!("{unit}.service");
+        let output = Command::new("systemctl")
+            .args(["--user", "stop", &file])
+            .output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        // A unit that is not loaded, or that ended on its own just now, is stopped already.
+        let active = Command::new("systemctl")
+            .args(["--user", "is-active", &file])
+            .output()?;
+        let word = String::from_utf8_lossy(&active.stdout);
+        if matches!(word.trim(), "inactive" | "failed" | "unknown") {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "`systemctl --user stop {file}` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
     }
 
     pub(super) fn reset_failed(service: &Service) -> io::Result<()> {

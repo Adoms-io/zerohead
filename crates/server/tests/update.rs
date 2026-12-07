@@ -38,6 +38,14 @@ struct FakeUnit {
     main_pid: Mutex<Result<u32, String>>,
     helpers: Mutex<Vec<Helper>>,
     cannot_start: AtomicBool,
+    /// The file whose presence is looked at each time the helper is stopped: the server deletes
+    /// the downloaded program when it gives up, so "still there" means the helper was stopped
+    /// first.
+    watch: Mutex<Option<PathBuf>>,
+    /// For each stop of the helper, whether the watched file was still there.
+    helper_stops: Mutex<Vec<bool>>,
+    /// How long `main_pid` takes to answer, as a slow service manager would.
+    main_pid_takes: Mutex<Duration>,
 }
 
 impl FakeUnit {
@@ -46,6 +54,9 @@ impl FakeUnit {
             main_pid: Mutex::new(Ok(std::process::id())),
             helpers: Mutex::default(),
             cannot_start: AtomicBool::new(false),
+            watch: Mutex::default(),
+            helper_stops: Mutex::default(),
+            main_pid_takes: Mutex::default(),
         })
     }
 
@@ -60,7 +71,19 @@ impl Unit for FakeUnit {
     }
 
     fn main_pid(&self) -> Result<u32, String> {
+        std::thread::sleep(*self.main_pid_takes.lock().unwrap());
         self.main_pid.lock().unwrap().clone()
+    }
+
+    fn stop_helper(&self) -> Result<(), String> {
+        let there = self
+            .watch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|file| file.exists());
+        self.helper_stops.lock().unwrap().push(there);
+        Ok(())
     }
 
     fn start_helper(&self, helper: &Helper) -> Result<(), String> {
@@ -90,11 +113,13 @@ impl Site {
         let served = Bucketd::start(bucket.dir.path());
         let programs = tempfile::tempdir().unwrap();
         std::fs::write(programs.path().join("zerohead"), program_saying(RUNNING)).unwrap();
+        let unit = FakeUnit::ours();
+        *unit.watch.lock().unwrap() = Some(programs.path().join(".zerohead.new"));
         Site {
             bucket,
             served,
             programs,
-            unit: FakeUnit::ours(),
+            unit,
         }
     }
 
@@ -1186,7 +1211,13 @@ async fn a_helper_that_never_stops_the_server_is_given_up_on_and_the_hold_is_lif
             .unwrap()
             .skip
             .as_deref(),
-        Some(NEXT)
+        Some("9.9.9+unfinished"),
+        "not tried again by itself, but the owner may press Update"
+    );
+    assert_eq!(
+        *site.unit.helper_stops.lock().unwrap(),
+        [true],
+        "the helper's unit is stopped once, before the program is deleted and the hold lifted"
     );
     // The hold is lifted: the wakeup made during it runs, once, and `run_now` works again.
     eventually("the held wakeup ran", async || {
@@ -1200,12 +1231,18 @@ async fn a_helper_that_never_stops_the_server_is_given_up_on_and_the_hold_is_lif
         std::fs::read(site.programs.path().join("zerohead")).unwrap(),
         program_saying(RUNNING)
     );
-    // The owner may press Update again: the skipped version is said, not downloaded again.
-    let error = client.call("update.apply", json!({})).await;
-    assert!(error.is_ok(), "the request is taken");
-    until_phase(&mut client, "idle").await;
-    assert_eq!(site.archive_requests(), 1, "not downloaded again");
-    assert_eq!(site.unit.started().len(), 1, "no second helper");
+    // The owner may press Update again (`plan/10` §5 step 4): this version is tried again.
+    client.ok("update.apply", json!({})).await;
+    eventually("a second helper was started", async || {
+        site.unit.started().len() == 2
+    })
+    .await;
+    assert_eq!(site.archive_requests(), 2, "downloaded again");
+    assert_eq!(
+        server.server.store().update_state().unwrap().skip,
+        None,
+        "pressing Update forgot the unfinished mark"
+    );
     server.stop().await;
 }
 
@@ -1234,7 +1271,11 @@ async fn a_helper_that_cannot_be_started_stops_the_update_at_once_and_holds_noth
             .unwrap()
             .skip
             .as_deref(),
-        Some(NEXT)
+        Some("9.9.9+unfinished")
+    );
+    assert!(
+        site.unit.helper_stops.lock().unwrap().is_empty(),
+        "no helper was started, so none is stopped"
     );
     // Not held.
     task_for(&mut client, &company, &ada, "Not held").await;
@@ -1242,6 +1283,60 @@ async fn a_helper_that_cannot_be_started_stops_the_update_at_once_and_holds_noth
         !runs(&mut client, &company).await.is_empty()
     })
     .await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_version_that_was_rolled_back_stays_skipped_even_when_the_owner_presses_update() {
+    // The helper's rollback writes the plain version as the skip; only "did not finish" is
+    // something the owner may try again.
+    let site = Site::good();
+    let server = TestServer::start_with(|config| config.update = site.options(quick())).await;
+    let mut client = server.client().await;
+    server.server.store().set_update_skip(Some(NEXT)).unwrap();
+    client.ok("update.apply", json!({})).await;
+    eventually("the update ended", async || {
+        let said = status(&mut client).await;
+        said["phase"]["state"] == "idle"
+            && said["result"]
+                .as_str()
+                .is_some_and(|r| r.contains("was skipped"))
+    })
+    .await;
+    assert_eq!(site.archive_requests(), 0, "not downloaded");
+    assert!(site.unit.started().is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_slow_service_manager_does_not_stall_the_servers_start() {
+    // `unit_why_not` asks the manager once at start; on a single thread a blocking ask would
+    // freeze every task of the server for as long as the manager takes.
+    let site = Site::good();
+    *site.unit.main_pid_takes.lock().unwrap() = Duration::from_millis(1500);
+    let stalled = Arc::new(Mutex::new(Duration::ZERO));
+    let ticking = {
+        let stalled = stalled.clone();
+        tokio::spawn(async move {
+            let mut last = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let now = tokio::time::Instant::now();
+                let mut worst = stalled.lock().unwrap();
+                *worst = (*worst).max(now - last);
+                last = now;
+            }
+        })
+    };
+    // The ticker runs before the server starts, or its first tick would come after any stall.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let server = TestServer::start_with(|config| config.update = site.options(quick())).await;
+    ticking.abort();
+    let worst = *stalled.lock().unwrap();
+    assert!(
+        worst < Duration::from_millis(1000),
+        "the async threads were blocked for {worst:?}"
+    );
     server.stop().await;
 }
 
@@ -1319,5 +1414,10 @@ async fn a_server_the_service_does_not_run_never_swaps_itself() {
     let said = status(&mut client).await;
     assert_eq!(said["can_update"], false);
     assert_eq!(said["why_not"], NOT_RUN_BY_SERVICE);
+    // A unit written before the service named itself (every 0.1.x install) is told how to fix it.
+    assert!(
+        NOT_RUN_BY_SERVICE.contains("`zerohead service install`"),
+        "{NOT_RUN_BY_SERVICE}"
+    );
     server.stop().await;
 }

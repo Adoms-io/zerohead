@@ -335,6 +335,8 @@ fn apply(env: &Env, out: &mut dyn Write) -> Result<()> {
     let program = env.program.as_deref().map_err(|why| anyhow!("{why}"))?;
     let uid = *env.uid.as_ref().map_err(|why| anyhow!("{why}"))?;
     let store = Store::open(&env.home)?;
+    // The owner runs Update: a version that did not finish last time is tried again.
+    zerohead_server::update::forget_unfinished_skip(&store)?;
     let found = ask(env, &store)?;
     let release = match found.outcome {
         Outcome::UpToDate => {
@@ -388,10 +390,17 @@ fn apply(env: &Env, out: &mut dyn Write) -> Result<()> {
         writeln!(out, "Restart zerohead serve to use it.")?;
     }
     if env.host.service() == ServiceFacts::Stopped {
+        // `service install` writes the unit again with the name the server needs to update
+        // itself (a unit written before that has none) and starts it. It is said, not run: the
+        // owner stopped the service, and starting it is theirs to do.
+        let name = if env.service_name == "zerohead" {
+            String::new()
+        } else {
+            format!(" --name {}", env.service_name)
+        };
         writeln!(
             out,
-            "Start it with systemctl --user start {}",
-            env.service_name
+            "Start it with zerohead service{name} install. That also lets it update itself from then on."
         )?;
     }
     Ok(())
@@ -804,11 +813,44 @@ mod tests {
         let fixture = Fixture::new(Some(Release::good("0.2.0")));
         let (result, said) = fixture.go(Action::Apply, fixture.env(ServiceFacts::Stopped, false));
         result.unwrap();
+        // A unit written before the service named itself (every 0.1.x install) has to be written
+        // again once, or the server never updates itself; `service install` does that and starts
+        // it, so this says that command and starts nothing (`plan/10` §10).
         assert!(
-            said.contains("Start it with systemctl --user start zerohead-test"),
+            said.contains("Start it with zerohead service --name zerohead-test install"),
             "{said}"
         );
+        assert!(
+            said.contains("update itself from then on"),
+            "the words say why: {said}"
+        );
+        assert!(!said.contains("systemctl --user start"), "{said}");
         assert_eq!(fixture.says(&fixture.program()), "zerohead 0.2.0");
+    }
+
+    #[test]
+    fn an_update_that_did_not_finish_is_tried_again_when_the_owner_runs_update() {
+        let fixture = Fixture::new(Some(Release::good("0.2.0")));
+        Store::open(fixture.home.path())
+            .unwrap()
+            .set_update_skip(Some(&zerohead_server::update::unfinished_skip("0.2.0")))
+            .unwrap();
+        let (result, said) = fixture.go(Action::Apply, fixture.env(ServiceFacts::None, false));
+        result.unwrap_or_else(|error| panic!("{error:#}"));
+        assert!(said.contains("Updated the program to 0.2.0."), "{said}");
+        assert_eq!(fixture.state().skip, None);
+    }
+
+    #[test]
+    fn a_rolled_back_version_stays_skipped_for_the_owner_too() {
+        let fixture = Fixture::new(Some(Release::good("0.2.0")));
+        Store::open(fixture.home.path())
+            .unwrap()
+            .set_update_skip(Some("0.2.0"))
+            .unwrap();
+        let (result, _) = fixture.go(Action::Apply, fixture.env(ServiceFacts::None, false));
+        assert!(err(result).contains("skipped"));
+        assert_eq!(fixture.archive_requests(), 0);
     }
 
     struct NoPush;
@@ -835,6 +877,9 @@ mod tests {
         fn start_helper(&self, _: &zerohead_server::update::Helper) -> Result<(), String> {
             let helper = self.helper.clone();
             std::thread::spawn(move || helper());
+            Ok(())
+        }
+        fn stop_helper(&self) -> Result<(), String> {
             Ok(())
         }
     }

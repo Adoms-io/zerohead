@@ -206,7 +206,8 @@ impl Server {
             harnesses.clone(),
             config.update,
             shutdown.clone(),
-        );
+        )
+        .await;
         // A server that just updated starts no run until the update says it is done. Decided
         // before the scheduler starts, so not even the first pass can claim a wakeup.
         let on_trial = updates.on_start()?;
