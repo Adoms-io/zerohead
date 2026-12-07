@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { useAgents, useMemoryChangeDiff, useMemoryChanges, useUndoMemoryChange } from "../../api/hooks";
+import { useKnownAgents, useMemoryChangeDiff, useMemoryChanges, useUndoMemoryChange } from "../../api/hooks";
 import { isApiError, type Agent, type AgentId, type CompanyId, type MemoryChange } from "../../api/types";
 import { agoWords } from "../../lib/agentsState";
 import { formatErrorMessage } from "../../lib/errors";
@@ -49,7 +49,7 @@ export function PageHistory({
   onPageRemoved?: () => void;
 }) {
   const changes = useMemoryChanges(companyId, { path });
-  const agentsQuery = useAgents(companyId);
+  const agentsQuery = useKnownAgents(companyId);
   const undo = useUndoMemoryChange();
   const [showAll, setShowAll] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);

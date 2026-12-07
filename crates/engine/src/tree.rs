@@ -49,6 +49,8 @@ mod tests {
             instructions: String::new(),
             instructions_author: None,
             instructions_updated_at: None,
+            archived_at: None,
+            deleted_at: None,
             created_at: 0,
             updated_at: 0,
         }

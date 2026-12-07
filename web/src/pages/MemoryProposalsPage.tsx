@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { Bot, Check, Code, Eye, Inbox, X } from "lucide-react";
 import {
-  useAgents,
+  useKnownAgents,
   useApproveMemoryProposal,
   useMemoryPages,
   useMemoryProposals,
@@ -153,7 +153,7 @@ export function MemoryProposalsPage() {
   const { activeCompanyId, connection, reconnectNow } = useApi();
   const proposalsQuery = useMemoryProposals(activeCompanyId);
   const pagesQuery = useMemoryPages(activeCompanyId);
-  const agentsQuery = useAgents(activeCompanyId);
+  const agentsQuery = useKnownAgents(activeCompanyId);
   const approveProposal = useApproveMemoryProposal();
   const rejectProposal = useRejectMemoryProposal();
 

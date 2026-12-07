@@ -46,6 +46,9 @@ export const queryKeys = {
   company: (companyId: CompanyId) => ["company", companyId] as const,
   projects: (companyId: CompanyId) => ["projects", companyId] as const,
   agents: (companyId: CompanyId) => ["agents", companyId] as const,
+  /** The archive: archived agents that are not deleted yet (API level 9). */
+  archivedAgents: (companyId: CompanyId) => ["agents-archived", companyId] as const,
+  deletedAgents: (companyId: CompanyId) => ["agents-deleted", companyId] as const,
   agent: (companyId: CompanyId, agentId: AgentId) =>
     ["agent", companyId, agentId] as const,
   tasksAll: (companyId: CompanyId) => ["tasks", companyId] as const,
@@ -129,6 +132,11 @@ export const queryKeys = {
  * Returns `undefined` when `list` has not been loaded yet so live events
  * never create partial list caches that suppress the initial fetch.
  */
+function removeIfLoaded<T extends { id: string }>(list: T[] | undefined, id: string): T[] | undefined {
+  if (!list) return undefined;
+  return list.some((existing) => existing.id === id) ? list.filter((existing) => existing.id !== id) : list;
+}
+
 function upsertIfLoaded<T extends { id: string }>(
   list: T[] | undefined,
   item: T,
@@ -258,10 +266,36 @@ export function applyEventToQueryCache(
     case "agent.created":
     case "agent.updated": {
       const agent: Agent = frame.data.agent;
+      // An archived agent leaves the team's list for the archive; a restored one comes back.
+      // A deleted one is in neither: only its name stays, in the deleted list.
+      const deleted = agent.deleted_at != null;
+      const archived = !deleted && agent.archived_at != null;
       queryClient.setQueryData<Agent[]>(queryKeys.agents(companyId), (prev) =>
-        upsertIfLoaded(prev, agent),
+        archived || deleted ? removeIfLoaded(prev, agent.id) : upsertIfLoaded(prev, agent),
       );
+      queryClient.setQueryData<Agent[]>(queryKeys.archivedAgents(companyId), (prev) =>
+        archived ? upsertIfLoaded(prev, agent) : removeIfLoaded(prev, agent.id),
+      );
+      if (deleted) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.deletedAgents(companyId) });
+      }
       queryClient.setQueryData<Agent>(queryKeys.agent(companyId, agent.id), agent);
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "agent.deleted": {
+      const agentId: AgentId = frame.data.agent_id;
+      queryClient.setQueryData<Agent[]>(queryKeys.agents(companyId), (prev) =>
+        removeIfLoaded(prev, agentId),
+      );
+      queryClient.setQueryData<Agent[]>(queryKeys.archivedAgents(companyId), (prev) =>
+        removeIfLoaded(prev, agentId),
+      );
+      // Its page reads it again: a deleted agent is answered with `deleted_at`.
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agent(companyId, agentId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.deletedAgents(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.budgets(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       return;
     }

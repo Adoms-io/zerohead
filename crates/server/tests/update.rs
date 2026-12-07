@@ -277,7 +277,7 @@ async fn the_api_level_is_eight_and_a_source_build_says_it_cannot_update() {
         assert_eq!(error.message, SOURCE_BUILD, "{method}");
     }
     let connect = client.ok("connect.status", json!({})).await;
-    assert_eq!(connect["server"]["api_level"], 8);
+    assert_eq!(connect["server"]["api_level"], zerohead_core::API_LEVEL);
     server.stop().await;
 }
 

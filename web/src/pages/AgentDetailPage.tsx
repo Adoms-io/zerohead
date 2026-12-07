@@ -1,12 +1,16 @@
-import { useMemo, useState } from "react";
-import { Link, useParams } from "react-router";
+import { useMemo, useRef, useState } from "react";
+import { Link, useNavigate, useParams } from "react-router";
 import { AlertTriangle, CornerDownLeft } from "lucide-react";
 import {
   useAgent,
   useAgents,
   useApprovals,
+  useArchiveAgent,
+  useDeleteAgent,
+  useRestoreAgent,
   useCostsSummary,
   useCreateTask,
+  useKnownAgents,
   useProjects,
   useRunAgentNow,
   useRuns,
@@ -14,11 +18,12 @@ import {
   useUpdateAgent,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasSeenMark } from "../api/serverInfo";
+import { hasArchive, hasSeenMark } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { AgentForm } from "../components/AgentForm";
 import { AgentSettingsView } from "../components/agent/AgentSettingsView";
 import { AgentTasksCard } from "../components/agent/AgentTasksCard";
+import { ConfirmSheet } from "../components/ConfirmSheet";
 import { AgentConnectorsCard } from "../components/connectors/AgentConnectorsCard";
 import { Sheet } from "../components/Sheet";
 import { TaskCreateForm } from "../components/TaskCreateForm";
@@ -28,7 +33,18 @@ import { ErrorState, InlineAlert, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
 import { ADAPTER_LABELS, formatHeartbeat, formatCostE7 } from "../lib/format";
 import { agentHolds, pendingByAgent, runNowErrorMessage } from "../lib/governance";
-import { agentBudget, runDurationWords, runStateWords, spendWords, spentByAgent, trustWords } from "../lib/team";
+import {
+  agentBudget,
+  agentDisplayName,
+  archiveQuestion,
+  archivedDeletedOn,
+  deleteQuestion,
+  runDurationWords,
+  runStateWords,
+  spendWords,
+  spentByAgent,
+  trustWords,
+} from "../lib/team";
 import { useAgentLines } from "../lib/useAgentRows";
 import { useThisMonth } from "../lib/useNow";
 
@@ -44,6 +60,8 @@ export function AgentDetailPage() {
 
   const agentQuery = useAgent(activeCompanyId, agentId ?? null);
   const agentsQuery = useAgents(activeCompanyId);
+  // Names only: a manager or an author may be archived or deleted by now.
+  const knownQuery = useKnownAgents(activeCompanyId);
   const tasksQuery = useTasks(activeCompanyId, agentId ? { assignee_agent_id: agentId } : undefined);
   const allTasksQuery = useTasks(activeCompanyId);
   const projectsQuery = useProjects(activeCompanyId);
@@ -58,6 +76,13 @@ export function AgentDetailPage() {
   const runAgentNow = useRunAgentNow();
   const toolWaiting = useToolWaiting(agentQuery.data?.adapter);
   const createTask = useCreateTask();
+  const archiveAgent = useArchiveAgent();
+  const restoreAgent = useRestoreAgent();
+  const deleteAgent = useDeleteAgent();
+  const navigate = useNavigate();
+  const [asking, setAsking] = useState<"archive" | "delete" | null>(null);
+  // Restore is sent once per press: a second press before the page draws again sends nothing.
+  const restoring = useRef(false);
 
   const [editOpen, setEditOpen] = useState(false);
   const [taskTitle, setTaskTitle] = useState<string | null>(null);
@@ -70,11 +95,13 @@ export function AgentDetailPage() {
   const projects = projectsQuery.data ?? [];
   const tasksById = useMemo(() => new Map(allTasks.map((t) => [t.id, t])), [allTasks]);
   const seenMark = hasSeenMark(connection.server);
+  const canArchive = hasArchive(connection.server);
 
   const agent = agentQuery.data;
   const crumb = (
     <p className="crumb">
-      <Link to="/agents">Team</Link> / {agent?.name ?? "…"}
+      <Link to="/agents">Team</Link> / {agent ? agentDisplayName(agent) : "…"}
+      {agent?.archived_at != null && agent.deleted_at == null ? " (archived)" : ""}
     </p>
   );
 
@@ -114,7 +141,8 @@ export function AgentDetailPage() {
   }
 
   const line = rows.find((r) => r.agent.id === agent.id)?.line ?? null;
-  const manager = agent.reports_to ? (agents.find((a) => a.id === agent.reports_to) ?? null) : null;
+  const known = knownQuery.data ?? agents;
+  const manager = agent.reports_to ? (known.find((a) => a.id === agent.reports_to) ?? null) : null;
   const directReports = agents.filter((a) => a.reports_to === agent.id);
   const runs = runsQuery.data ?? [];
   const pending = pendingApprovalsQuery.data ?? [];
@@ -128,7 +156,7 @@ export function AgentDetailPage() {
     if (!agent.instructions || !author?.startsWith("agent:")) return null;
     const authorId = author.slice("agent:".length);
     const authorName =
-      authorId === agent.id ? agent.name : (agents.find((a) => a.id === authorId)?.name ?? agent.name);
+      authorId === agent.id ? agent.name : (known.find((a) => a.id === authorId)?.name ?? agent.name);
     const at = agent.instructions_updated_at ?? agent.updated_at;
     const date = new Date(at).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
     return { name: authorName, date };
@@ -166,6 +194,34 @@ export function AgentDetailPage() {
     return typeof value === "string" && value ? value : null;
   })();
   const trust = trustWords(agent.trust);
+  const archived = agent.archived_at != null && agent.deleted_at == null;
+  const deleted = agent.deleted_at != null;
+  // Archived or deleted: nothing here starts, wakes or changes it, but Restore and Delete now.
+  const retired = archived || deleted;
+  const openTasks = (tasksQuery.data ?? []).filter(
+    (t) => t.status !== "done" && t.status !== "cancelled",
+  ).length;
+  const archiveAsk = archiveQuestion(
+    agent,
+    { openTasks, manager, reports: directReports },
+    Date.now(),
+  );
+  const deleteAsk = deleteQuestion(agent);
+
+  async function handleRestore() {
+    if (!activeCompanyId || !agent || restoring.current) return;
+    restoring.current = true;
+    setActionError(null);
+    setNotice(null);
+    try {
+      await restoreAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id });
+      setNotice(`${agent.name} is back, paused. Resume it when you are ready.`);
+    } catch (err) {
+      setActionError(formatErrorMessage(err, "Could not restore the agent."));
+    } finally {
+      restoring.current = false;
+    }
+  }
 
   return (
     <div className="home agent-page">
@@ -174,7 +230,7 @@ export function AgentDetailPage() {
           <header className="top">
             <div className="top-text">
               {crumb}
-              <h1 className="say say-name">{agent.name}</h1>
+              <h1 className="say say-name">{agentDisplayName(agent)}</h1>
               <p className="meta-row">
                 <span className="who">
                   <AgentFace name={agent.name} ring={line?.ring ?? null} small />
@@ -201,6 +257,7 @@ export function AgentDetailPage() {
                 {spend ? <span>{spend}{budget ? " this month" : ""}</span> : null}
               </p>
             </div>
+            {retired ? null : (
             <div className="top-acts">
               <button
                 type="button"
@@ -221,18 +278,60 @@ export function AgentDetailPage() {
               <button type="button" className="btn btn-plain" onClick={() => setEditOpen(true)}>
                 Edit
               </button>
+              {canArchive ? (
+                <button type="button" className="btn btn-plain" onClick={() => setAsking("archive")}>
+                  Archive
+                </button>
+              ) : null}
             </div>
+            )}
           </header>
+
+          {archived ? (
+            <div className="slips" role="status" aria-label="Archived">
+              <div className="slip">
+                <div className="slip-body">
+                  <p className="slip-say">
+                    Deleted for good on {archivedDeletedOn(agent.archived_at ?? 0)}.
+                  </p>
+                  <p className="slip-meta">
+                    {agent.name} is archived and does no work. Restore it to keep it.
+                  </p>
+                </div>
+                <div className="slip-acts">
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={restoreAgent.isPending}
+                    onClick={() => void handleRestore()}
+                  >
+                    Restore
+                  </button>
+                  <button type="button" className="btn btn-plain" onClick={() => setAsking("delete")}>
+                    Delete now
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : null}
+          {deleted ? (
+            <p className="home-note" role="status">
+              {agent.name} was deleted for good. Its past runs and costs keep its name.
+            </p>
+          ) : null}
 
           {notice ? (
             <InlineAlert tone="success" className="mt-4">
               {notice}
             </InlineAlert>
           ) : null}
-          <ToolNotice adapter={agent.adapter} who={agent.name} className="home-note" />
+          {retired ? null : (
+            <ToolNotice adapter={agent.adapter} who={agent.name} className="home-note" />
+          )}
           {actionError ? <InlineAlert className="mt-4">{actionError}</InlineAlert> : null}
 
-          {holds.length > 0 ? (
+          {/* A retired agent's holds are inert: nothing to say and nothing to act on. */}
+          {!retired && holds.length > 0 ? (
             <ul className="slips" aria-label="Why this agent is not running">
               {holds.map((hold) => {
                 const needsYou = hold.tone !== "info";
@@ -283,9 +382,11 @@ export function AgentDetailPage() {
                   Written by {writtenByAgent.name} on {writtenByAgent.date}
                 </p>
               ) : null}
-              <button type="button" className="inline-link" onClick={() => setEditOpen(true)}>
-                Edit instructions
-              </button>
+              {retired ? null : (
+                <button type="button" className="inline-link" onClick={() => setEditOpen(true)}>
+                  Edit instructions
+                </button>
+              )}
             </div>
           </section>
 
@@ -386,7 +487,7 @@ export function AgentDetailPage() {
                 agentName={agent.name}
                 tasks={tasksQuery.data ?? []}
                 loading={tasksQuery.isLoading}
-                onAssignTask={() => setTaskTitle("")}
+                onAssignTask={retired ? undefined : () => setTaskTitle("")}
               />
               {directReports.length > 0 ? (
                 <section>
@@ -411,6 +512,7 @@ export function AgentDetailPage() {
         </div>
       </div>
 
+      {retired ? null : (
       <div className="home-dock">
         <div className="col">
           <form
@@ -437,6 +539,32 @@ export function AgentDetailPage() {
           </form>
         </div>
       </div>
+      )}
+
+      <ConfirmSheet
+        open={asking === "archive"}
+        title={archiveAsk.title}
+        body={archiveAsk.body}
+        action="Archive"
+        onClose={() => setAsking(null)}
+        onConfirm={async () => {
+          await archiveAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id });
+          setAsking(null);
+          setNotice(null);
+        }}
+      />
+      <ConfirmSheet
+        open={asking === "delete"}
+        title={deleteAsk.title}
+        body={deleteAsk.body}
+        action="Delete for good"
+        onClose={() => setAsking(null)}
+        onConfirm={async () => {
+          await deleteAgent.mutateAsync({ company_id: activeCompanyId, agent_id: agent.id });
+          setAsking(null);
+          void navigate("/agents");
+        }}
+      />
 
       <Sheet
         open={editOpen}

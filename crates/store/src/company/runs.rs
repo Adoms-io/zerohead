@@ -41,7 +41,7 @@ impl CompanyDb {
     // Wakeups
 
     /// Asks for the agent to be run. Returns `false` when a pending wakeup for the same agent and
-    /// task already exists: the two collapse into one.
+    /// task already exists (the two collapse into one), or when the agent is archived or deleted.
     pub fn add_wakeup(
         &self,
         agent_id: &AgentId,
@@ -49,8 +49,7 @@ impl CompanyDb {
         reason: WakeReason,
     ) -> Result<bool> {
         let added = self.conn().execute(
-            "INSERT INTO wakeups (id, agent_id, task_id, reason, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5) ON CONFLICT DO NOTHING",
+            super::tasks::INSERT_WAKEUP,
             params![
                 WakeupId::new().as_str(),
                 agent_id.as_str(),
@@ -93,7 +92,7 @@ impl CompanyDb {
 
     /// Turns a pending wakeup into a queued run, in one transaction: checks the wakeup's task out
     /// for the new run, creates the run and marks the wakeup claimed. Returns `None`, changing
-    /// nothing, when another run has the task checked out.
+    /// nothing, when another run has the task checked out or the wakeup is no longer pending.
     pub fn claim_wakeup(&self, wakeup: &Wakeup) -> Result<Option<Run>> {
         let run_id = RunId::new();
         let now = now_ms();
@@ -114,10 +113,15 @@ impl CompanyDb {
                 now,
             ],
         )?;
-        tx.execute(
-            "UPDATE wakeups SET status = 'claimed', run_id = ?2, updated_at = ?3 WHERE id = ?1",
+        // A wakeup dropped since it was read (its agent archived, say) is not claimed.
+        let claimed = tx.execute(
+            "UPDATE wakeups SET status = 'claimed', run_id = ?2, updated_at = ?3
+             WHERE id = ?1 AND status = 'pending'",
             params![wakeup.id.as_str(), run_id.as_str(), now],
         )?;
+        if claimed != 1 {
+            return Ok(None);
+        }
         tx.commit()?;
         get_run(&conn, &run_id).map(Some)
     }

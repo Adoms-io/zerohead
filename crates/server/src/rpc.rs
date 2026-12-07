@@ -147,6 +147,9 @@ pub(crate) fn dispatch(
         "agents.create" => call(raw, |p| agents_create(state, p)),
         "agents.update" => call(raw, |p| agents_update(state, p)),
         "agents.run_now" => call(raw, |p| agents_run_now(state, p)),
+        "agents.archive" => call(raw, |p| agents_archive(state, p)),
+        "agents.restore" => call(raw, |p| agents_restore(state, p)),
+        "agents.delete" => call(raw, |p| agents_delete(state, p)),
         "tasks.list" => call(raw, |p| tasks_list(state, p)),
         "tasks.get" => call(raw, |p| tasks_get(state, p)),
         "tasks.create" => call(raw, |p| tasks_create(state, p)),
@@ -411,10 +414,17 @@ fn prepare_adapter_config(
 /// The org tree must stay a tree: the boss exists and is not the agent itself or someone below
 /// it.
 fn check_boss(db: &CompanyDb, agent: Option<&AgentId>, boss: &AgentId) -> Outcome<()> {
-    let agents = db.list_agents()?;
-    if !agents.iter().any(|other| other.id == *boss) {
-        return Err(RpcError::invalid(format!("reports_to: agent {boss} does not exist")).into());
+    // An archived agent manages no one; a deleted one does not exist.
+    match db.get_working_agent(boss) {
+        Ok(_) => {}
+        Err(StoreError::NotFound(_)) => {
+            return Err(
+                RpcError::invalid(format!("reports_to: agent {boss} does not exist")).into(),
+            );
+        }
+        Err(error) => return Err(error.into()),
     }
+    let agents = db.list_agents()?;
     if let Some(agent) = agent
         && tree::subtree(&agents, agent).contains(boss)
     {
@@ -454,7 +464,14 @@ fn announce_agent(
 }
 
 fn agents_list(state: &AppState, p: AgentsListParams) -> Outcome<AgentsListResult> {
-    let agents = state.store.company(&p.company_id)?.list_agents()?;
+    let db = state.store.company(&p.company_id)?;
+    let agents = if p.deleted == Some(true) {
+        db.list_deleted_agents()?
+    } else if p.archived == Some(true) {
+        db.list_archived_agents()?
+    } else {
+        db.list_agents()?
+    };
     Ok(AgentsListResult {
         agents: agents.into_iter().map(agent_config::mask_agent).collect(),
     })
@@ -516,7 +533,8 @@ fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult
 
 fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult> {
     let db = state.store.company(&p.company_id)?;
-    let mut agent = db.get_agent(&p.agent_id)?;
+    // An archived agent is only restored (`agents.restore`); a deleted one is not found.
+    let mut agent = db.get_working_agent(&p.agent_id)?;
     if let Some(name) = &p.name {
         agent.name = required(name, "name")?;
     }
@@ -570,6 +588,25 @@ fn agents_run_now(state: &AppState, p: AgentsRunNowParams) -> Outcome<Empty> {
     state
         .engine
         .run_now(&p.company_id, &p.agent_id, p.task_id.as_ref())?;
+    Ok(Empty {})
+}
+
+fn agents_archive(state: &AppState, p: AgentsGetParams) -> Outcome<AgentResult> {
+    let agent = state.engine.archive_agent(&p.company_id, &p.agent_id)?;
+    Ok(AgentResult {
+        agent: agent_config::mask_agent(agent),
+    })
+}
+
+fn agents_restore(state: &AppState, p: AgentsGetParams) -> Outcome<AgentResult> {
+    let agent = state.engine.restore_agent(&p.company_id, &p.agent_id)?;
+    Ok(AgentResult {
+        agent: agent_config::mask_agent(agent),
+    })
+}
+
+fn agents_delete(state: &AppState, p: AgentsGetParams) -> Outcome<Empty> {
+    state.engine.delete_agent(&p.company_id, &p.agent_id)?;
     Ok(Empty {})
 }
 

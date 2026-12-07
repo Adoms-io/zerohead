@@ -9,6 +9,7 @@ import {
   useRunLog,
   useTask,
 } from "../api/hooks";
+import { agentDisplayName } from "../lib/team";
 import { useApi } from "../api/provider";
 import { RunStatusBadge } from "../components/Badges";
 import { RunLogView } from "../components/RunLogView";
@@ -144,7 +145,7 @@ export function RunDetailPage() {
             className="inline-flex items-center gap-1.5 font-semibold text-[var(--text)] hover:text-[var(--accent-text)]"
           >
             <Bot className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
-            {agent ? agent.name : run.agent_id.slice(0, 8)}
+            {agent ? agentDisplayName(agent) : run.agent_id.slice(0, 8)}
           </Link>
 
           {run.task_id ? (

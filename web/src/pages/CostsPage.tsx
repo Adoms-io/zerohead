@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Coins } from "lucide-react";
-import { useAgents, useCostsSummary } from "../api/hooks";
+import { useKnownAgents, useCostsSummary } from "../api/hooks";
 import { useApi } from "../api/provider";
 import type { CostSummaryRow } from "../api/types";
 import {
@@ -122,7 +122,7 @@ export function CostsPage() {
 
   const byAgent = useCostsSummary(activeCompanyId, range, "agent");
   const byDay = useCostsSummary(activeCompanyId, range, "day");
-  const agentsQuery = useAgents(activeCompanyId);
+  const agentsQuery = useKnownAgents(activeCompanyId);
   const agentsById = new Map((agentsQuery.data ?? []).map((a) => [a.id, a]));
 
   const isOfflineUnloaded =

@@ -58,6 +58,18 @@ export function hasUpdates(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level the computer archives and deletes agents (`agents.archive`, `agents.restore`,
+ * `agents.delete`, `agents.list {archived}` and the `agent.deleted` event). Below it the app shows
+ * no Archive action and no archive (`plan/12`).
+ */
+export const ARCHIVE_API_LEVEL = 9;
+
+/** Whether the computer can archive and delete agents. */
+export function hasArchive(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= ARCHIVE_API_LEVEL;
+}
+
+/**
  * From this level the computer can link itself to Connect from the app and show a pairing code
  * (`connect.account`, `connect.pair_start`, `connect.pair_cancel`, `connect.remove_device`).
  * Below it the app says to update the computer, and the command line still links it.

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
-import { useAgents, useMemoryPages, useMemoryProposals, useMemorySearch } from "../api/hooks";
+import { useKnownAgents, useMemoryPages, useMemoryProposals, useMemorySearch } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { ErrorState, OfflineState } from "../components/ui";
 import { agoWords, asSentence, proposalTitle } from "../lib/agentsState";
@@ -28,7 +28,7 @@ export function MemoryPagesPage() {
   const { activeCompanyId: companyId, connection, reconnectNow } = useApi();
   const pagesQuery = useMemoryPages(companyId);
   const proposalsQuery = useMemoryProposals(companyId);
-  const agentsQuery = useAgents(companyId);
+  const agentsQuery = useKnownAgents(companyId);
   const now = useNow(true, 30_000);
 
   const [input, setInput] = useState("");

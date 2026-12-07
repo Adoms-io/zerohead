@@ -178,7 +178,8 @@ fn task_row<'a>(
     selected: bool,
     palette: &Palette,
 ) -> Vec<Line<'static>> {
-    let agent = agent_of(&app.company_data.agents, task.assignee_agent_id.as_ref());
+    let known = app.company_data.known_agents();
+    let agent = agent_of(&known, task.assignee_agent_id.as_ref());
     let project = project_of(&app.company_data.projects, task.project_id.as_ref());
     let id = task.id.to_string();
     let runs = board.runs_by.get(&id).map(Vec::as_slice).unwrap_or(&[]);
@@ -300,7 +301,7 @@ fn render_detail(
         })
         .collect();
     for approval in &pending {
-        let name = agent_of(&app.company_data.agents, Some(&approval.agent_id))
+        let name = agent_of(&app.company_data.known_agents(), Some(&approval.agent_id))
             .map(|agent| agent.name.clone())
             .unwrap_or_else(|| "An agent".into());
         lines.push(Line::from(vec![
@@ -369,7 +370,8 @@ fn render_detail(
 }
 
 fn render_dock(frame: &mut Frame, area: Rect, app: &AppState, task: &Task, palette: &Palette) {
-    let assignee = agent_of(&app.company_data.agents, task.assignee_agent_id.as_ref());
+    let known = app.company_data.known_agents();
+    let assignee = agent_of(&known, task.assignee_agent_id.as_ref());
     let mut lines = Vec::new();
     if let Some(error) = app
         .browse
@@ -407,7 +409,7 @@ fn render_dock(frame: &mut Frame, area: Rect, app: &AppState, task: &Task, palet
 }
 
 fn happened(app: &AppState, task: &Task, now_ms: i64) -> what_happened::WhatHappened {
-    let agents = &app.company_data.agents;
+    let agents = &app.company_data.known_agents();
     let name_of = |raw: &str| agent_name(agents, raw);
     let pages = &app.company_data.memory_pages;
     let page_title = |path: &str| -> Option<String> {
@@ -595,7 +597,8 @@ fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palet
         &mut lines,
         &mut focus_end,
         "Assignee",
-        &browse::assignee_label(draft.assignee_id.as_ref(), view.agents),
+        // A finished task may still name its archived or deleted agent.
+        &browse::assignee_label(draft.assignee_id.as_ref(), &app.company_data.known_agents()),
         draft.focus == DetailsFocus::Assignee,
         width_cols,
         palette,
@@ -749,7 +752,8 @@ fn task_runs<'a>(app: &'a AppState, task_id: &TaskId) -> Vec<&'a Run> {
 }
 
 fn meta_line(app: &AppState, task: &Task, now_ms: i64, palette: &Palette) -> Line<'static> {
-    let agent = agent_of(&app.company_data.agents, task.assignee_agent_id.as_ref());
+    let known = app.company_data.known_agents();
+    let agent = agent_of(&known, task.assignee_agent_id.as_ref());
     let runs = task_runs(app, &task.id);
     let words = task_state(
         task,
@@ -817,7 +821,7 @@ fn extra_line(app: &AppState, palette: &Palette) -> Line<'static> {
     } else if extra.agent == UNASSIGNED {
         "Nobody yet".into()
     } else {
-        agent_name(&app.company_data.agents, &extra.agent)
+        agent_name(&app.company_data.known_agents(), &extra.agent)
     };
     let project = if extra.project.is_empty() {
         "Any".into()

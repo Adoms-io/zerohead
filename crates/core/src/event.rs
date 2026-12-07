@@ -26,6 +26,10 @@ pub enum Event {
     AgentCreated { agent: Agent },
     #[serde(rename = "agent.updated")]
     AgentUpdated { agent: Agent },
+    /// The agent was deleted for good (`agents.delete` or the 30-day sweep). Its row stays for
+    /// past runs and costs; it is no longer listed.
+    #[serde(rename = "agent.deleted")]
+    AgentDeleted { agent_id: AgentId },
     #[serde(rename = "task.created")]
     TaskCreated { task: Task },
     #[serde(rename = "task.updated")]
