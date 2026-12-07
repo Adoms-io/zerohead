@@ -1,4 +1,4 @@
-import type { Agent, Budget, CostSummaryRow, Run } from "../api/types";
+import type { Agent, Budget, CostSummaryRow, Run, Task } from "../api/types";
 import { agoWords, countWord, shortDuration, type AgentLine } from "./agentsState";
 import { formatDuration } from "./format";
 import type { StateTone } from "./tasks";
@@ -324,4 +324,32 @@ export function deleteQuestion(agent: Pick<Agent, "name">): { title: string; bod
     title: `Delete ${agent.name} for good?`,
     body: "Its settings, instructions and own files are removed now. Past runs and costs keep its name.",
   };
+}
+
+// ---- The introduction -------------------------------------------------------
+
+/**
+ * Whether the agent's page may say the agent is reading memory and writing its instructions
+ * (`plan/13`): only while it has none, it is active, not archived or deleted and nothing holds it
+ * (`held`: its tool is not connected, or a hold stops its runs), its introduction task is open and
+ * a run of it for that task is queued or running. Read from the page's own queries, so a reload
+ * says the same. The introduction task is the one `agents.create {introduce}` made in the same
+ * transaction as the agent, so it is assigned to it, by the owner, with the agent's `created_at`
+ * (`create_agent_with_introduction`).
+ */
+export function introductionUnderway(
+  agent: Agent,
+  tasks: readonly Task[],
+  runs: readonly Run[],
+  held: boolean,
+): boolean {
+  if (held || agent.instructions || agent.status !== "active") return false;
+  if (agent.archived_at != null || agent.deleted_at != null) return false;
+  const intro = tasks.find(
+    (t) => t.assignee_agent_id === agent.id && t.created_by === "user" && t.created_at === agent.created_at,
+  );
+  if (!intro || intro.status === "done" || intro.status === "cancelled") return false;
+  return runs.some(
+    (r) => r.agent_id === agent.id && r.task_id === intro.id && (r.status === "queued" || r.status === "running"),
+  );
 }

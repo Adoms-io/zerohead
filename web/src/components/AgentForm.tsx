@@ -11,6 +11,7 @@ import type {
   JsonValue,
 } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
+import { limitNote } from "../lib/limitNote";
 import {
   ADAPTER_LABELS,
   getAdapterConfigRecord,
@@ -464,6 +465,12 @@ export function AgentForm({
             ))}
           </Select>
         </Field>
+
+        {limitNote(adapter) ? (
+          <p className="-mt-2 text-xs text-[var(--text-muted)]" data-testid="limit-note">
+            {limitNote(adapter)}
+          </p>
+        ) : null}
 
         <ToolNotice adapter={adapter} who={name.trim() || "This agent"} />
 
