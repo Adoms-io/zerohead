@@ -1012,7 +1012,7 @@ pub fn form_key(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::connectors::tests::{agent, connector};
     use crate::connectors::{AddFocus, AddStep, ChooseRow, choose_rows, on_key};
@@ -1083,7 +1083,7 @@ mod tests {
         }
     }
 
-    fn app_connector(id: &str, name: &str, status: ComposioAccountStatus) -> Connector {
+    pub(crate) fn app_connector(id: &str, name: &str, status: ComposioAccountStatus) -> Connector {
         Connector {
             kind: ConnectorKind::Composio,
             composio: Some(ConnectorComposio {

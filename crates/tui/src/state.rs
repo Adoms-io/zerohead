@@ -19,9 +19,9 @@ use zerohead_core::rpc::{
     TasksCreateParams,
 };
 use zerohead_core::{
-    AdapterKind, Agent, AgentId, AgentStatus, Company, CompanyId, ErrorCode, Event, EventFrame,
-    MemoryChange, MemoryPage, MemoryPageInfo, MemoryProposal, MemorySearchHit, Project, Run,
-    RunEvent, RunId, RunLogEntry, RunStatus, Task, TaskComment, TaskId,
+    AdapterKind, Agent, AgentId, AgentStatus, Company, CompanyId, ConnectorId, ErrorCode, Event,
+    EventFrame, MemoryChange, MemoryPage, MemoryPageInfo, MemoryProposal, MemorySearchHit, Project,
+    Run, RunEvent, RunId, RunLogEntry, RunStatus, Task, TaskComment, TaskId,
 };
 
 use crate::browse::{self, Call};
@@ -35,13 +35,6 @@ use crate::actions::{
 pub const NEEDS_SHOWN: usize = 3;
 const MAX_RUN_LOG_ENTRIES: usize = 2_000;
 const SEEN_MARK_API_LEVEL: u32 = 2;
-
-/// A connector's name, for sentences. The credential stays on the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectorLabel {
-    pub slug: String,
-    pub name: String,
-}
 
 /// Scroll offset for a log. A live run stays at the bottom until the owner scrolls up.
 pub(crate) fn log_offset(app: &AppState, line_count: usize, height: u16) -> u16 {
@@ -105,6 +98,15 @@ pub enum NeedItem {
     Approval {
         approval: Approval,
     },
+    /// A Composio app whose account Composio says has expired (`plan/11`).
+    ComposioExpired {
+        connector: zerohead_core::connectors::Connector,
+    },
+    /// A trigger held at its cap (`plan/11` §6), named by its app.
+    TriggerHeld {
+        trigger: zerohead_core::triggers::Trigger,
+        app_name: String,
+    },
     HeldAgent {
         agent: Agent,
     },
@@ -128,6 +130,8 @@ pub struct AgentsStateInput<'a> {
     /// Whether the install has an OpenRouter key; `None` below API level 13.
     pub openrouter_key_set: Option<bool>,
     pub openrouter_waiting: Option<&'a [OpenRouterWaiting]>,
+    pub connectors: &'a [zerohead_core::connectors::Connector],
+    pub triggers: &'a [zerohead_core::triggers::Trigger],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -269,8 +273,11 @@ pub struct CompanyData {
     /// `openrouter.waiting`, asked only while the key is not set and an agent here needs it.
     pub openrouter_waiting: Vec<OpenRouterWaiting>,
     pub run_logs: HashMap<RunId, Vec<RunLogEntry>>,
-    /// Names from `connectors.list`. A failed call leaves this empty and is not an error.
-    pub connectors: Vec<ConnectorLabel>,
+    /// `connectors.list` (no credential is ever in it): names for sentences and Home's expired
+    /// Composio accounts. A failed call leaves this empty and is not an error.
+    pub connectors: Vec<zerohead_core::connectors::Connector>,
+    /// One `triggers.list` at API level 12, for Home's held triggers. A failure leaves it empty.
+    pub triggers: Vec<zerohead_core::triggers::Trigger>,
     /// False until `projects.list` succeeds. An empty list with this true is "No project".
     pub projects_known: bool,
     /// One unfiltered `approvals.list`. Kept apart from Home's pending-only list.
@@ -329,6 +336,7 @@ impl Default for CompanyData {
             openrouter_waiting: Vec::new(),
             run_logs: HashMap::new(),
             connectors: Vec::new(),
+            triggers: Vec::new(),
             projects_known: false,
             decided: None,
             decided_loaded: false,
@@ -770,6 +778,37 @@ pub fn compute_agents_state(input: &AgentsStateInput<'_>) -> AgentsStateResult {
         needs.push(NeedItem::Approval {
             approval: approval.clone(),
         });
+    }
+
+    let mut expired: Vec<&zerohead_core::connectors::Connector> = input
+        .connectors
+        .iter()
+        .filter(|c| {
+            c.kind == zerohead_core::connectors::ConnectorKind::Composio
+                && c.enabled
+                && c.composio.as_ref().is_some_and(|k| {
+                    k.account_status == zerohead_core::composio::ComposioAccountStatus::Expired
+                })
+        })
+        .collect();
+    expired.sort_by(|a, b| a.name.cmp(&b.name));
+    for connector in expired {
+        needs.push(NeedItem::ComposioExpired {
+            connector: connector.clone(),
+        });
+    }
+    for trigger in input.triggers {
+        if crate::triggers::shows_hold(trigger) {
+            let app_name = input
+                .connectors
+                .iter()
+                .find(|c| c.id == trigger.connector_id)
+                .map_or_else(|| trigger.toolkit.clone(), |c| c.name.clone());
+            needs.push(NeedItem::TriggerHeld {
+                trigger: trigger.clone(),
+                app_name,
+            });
+        }
     }
 
     for agent in agents {
@@ -2406,6 +2445,8 @@ impl AppState {
             harness_waiting: Some(&self.company_data.harness_waiting),
             openrouter_key_set: self.company_data.openrouter_key_set,
             openrouter_waiting: Some(&self.company_data.openrouter_waiting),
+            connectors: &self.company_data.connectors,
+            triggers: &self.company_data.triggers,
         }))
     }
 
@@ -3036,6 +3077,8 @@ impl AppState {
                 let calls = self.settings_go(crate::settings::Section::OpenRouter);
                 calls_action(calls)
             }
+            NeedItem::ComposioExpired { connector } => self.open_connector_page(connector.id),
+            NeedItem::TriggerHeld { trigger, .. } => self.open_connector_page(trigger.connector_id),
             NeedItem::Proposal { proposal } => {
                 self.memory.open_proposals_tab(Some(&proposal.id));
                 self.screen = Screen::Memory;
@@ -3249,6 +3292,36 @@ impl AppState {
         } else {
             self.open_screen_calls(screen)
         }
+    }
+
+    /// Home's Composio lines: Connectors with that app's page open. Reads only.
+    fn open_connector_page(&mut self, id: ConnectorId) -> KeyAction {
+        let mut calls = match self.go_screen(Screen::Connectors) {
+            KeyAction::Calls(calls) => calls,
+            _ => Vec::new(),
+        };
+        let Some(company_id) = self.active_company_id.clone() else {
+            return calls_action(calls);
+        };
+        let connector = self
+            .connectors
+            .list
+            .iter()
+            .flatten()
+            .chain(&self.company_data.connectors)
+            .find(|k| k.id == id)
+            .cloned();
+        let page = crate::composio_app::PageView {
+            company_id: &company_id,
+            api_level: self.api_level,
+            composio: self.settings.composio.data.as_ref(),
+        };
+        let opened = self.connectors.open_page(&page, &id, connector.as_ref());
+        calls.extend(opened.into_iter().map(|call| Call::Connectors {
+            company_id: company_id.clone(),
+            call,
+        }));
+        calls_action(calls)
     }
 
     fn start_decided_load(&mut self) -> KeyAction {
@@ -3832,8 +3905,34 @@ impl AppState {
             | Event::ConnectorDeleted { .. }
             | Event::ConnectorGranted { .. }
             | Event::ConnectorRevoked { .. }
-            | Event::ConnectorCall { .. } => {
+            | Event::ConnectorCall { .. }
+            | Event::TriggerUpdated { .. }
+            | Event::TriggerDeleted { .. }
+            | Event::TriggerEvent { .. } => {
                 self.connectors.note_event(&frame.event);
+                let data = &mut self.company_data;
+                match &frame.event {
+                    Event::ConnectorCreated { connector }
+                    | Event::ConnectorUpdated { connector } => {
+                        match data.connectors.iter_mut().find(|k| k.id == connector.id) {
+                            Some(known) => *known = connector.clone(),
+                            None => data.connectors.push(connector.clone()),
+                        }
+                    }
+                    Event::ConnectorDeleted { connector_id } => {
+                        data.connectors.retain(|k| &k.id != connector_id);
+                    }
+                    Event::TriggerUpdated { trigger } => {
+                        match data.triggers.iter_mut().find(|t| t.id == trigger.id) {
+                            Some(known) => *known = (**trigger).clone(),
+                            None => data.triggers.push((**trigger).clone()),
+                        }
+                    }
+                    Event::TriggerDeleted { trigger_id } => {
+                        data.triggers.retain(|t| &t.id != trigger_id);
+                    }
+                    _ => {}
+                }
                 EventSideEffect::None
             }
             _ => EventSideEffect::None,
@@ -4114,6 +4213,8 @@ mod tests {
             harness_waiting: None,
             openrouter_key_set: None,
             openrouter_waiting: None,
+            connectors: &[],
+            triggers: &[],
         });
         assert_eq!(quiet.state, AgentsState::Quiet);
 
@@ -4130,6 +4231,8 @@ mod tests {
             harness_waiting: None,
             openrouter_key_set: None,
             openrouter_waiting: None,
+            connectors: &[],
+            triggers: &[],
         });
         assert_eq!(working.state, AgentsState::Working);
         assert_eq!(working.running.len(), 1);
@@ -4147,6 +4250,8 @@ mod tests {
             harness_waiting: None,
             openrouter_key_set: None,
             openrouter_waiting: None,
+            connectors: &[],
+            triggers: &[],
         });
         assert_eq!(needs.state, AgentsState::Needs);
         assert_eq!(needs.needs.len(), 1);
@@ -4171,6 +4276,8 @@ mod tests {
             harness_waiting: None,
             openrouter_key_set: None,
             openrouter_waiting: None,
+            connectors: &[],
+            triggers: &[],
         });
         assert_eq!(stopped.state, AgentsState::Stopped);
         assert_eq!(stopped.stopped_by, Some(StoppedBy::SpendFault));
@@ -5885,6 +5992,128 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.screen, Screen::Settings);
         assert_eq!(app.settings.section, crate::settings::Section::OpenRouter);
+    }
+
+    /// Home's Composio needs (`plan/11` M7): an expired account and a held trigger, in the
+    /// app's order, kept current by events, and Enter opens that app's page with reads only.
+    #[test]
+    fn home_names_expired_composio_apps_and_held_triggers_and_opens_their_page() {
+        use crate::composio_app::tests::app_connector;
+        use zerohead_core::composio::ComposioAccountStatus;
+        let mut app = memory_app();
+        app.api_level = crate::composio::TRIGGERS_API_LEVEL;
+        app.harnesses = None;
+        app.company_data.unseen_failed.clear();
+        app.company_data.runs.clear();
+        app.company_data.approvals = vec![make_approval("ap1", "a1", "Deploy")];
+        let mut slack = app_connector("k3", "Slack", ComposioAccountStatus::Expired);
+        slack.enabled = false;
+        app.company_data.connectors = vec![
+            app_connector("k2", "Gmail", ComposioAccountStatus::Expired),
+            app_connector("k1", "Asana", ComposioAccountStatus::Expired),
+            slack,
+            app_connector("k4", "Notion", ComposioAccountStatus::Active),
+        ];
+        app.company_data.triggers = vec![crate::triggers::sample::trigger("t1", "k2")];
+        app.screen = Screen::Home;
+        app.show_all_needs = true;
+
+        let needs = app.agents_state().unwrap().needs;
+        let kinds: Vec<String> = needs
+            .iter()
+            .map(|n| match n {
+                NeedItem::Approval { .. } => "approval".into(),
+                NeedItem::ComposioExpired { connector } => format!("expired {}", connector.name),
+                NeedItem::TriggerHeld { trigger, app_name } => {
+                    format!("held {} {app_name}", trigger.id)
+                }
+                NeedItem::Proposal { .. } => "proposal".into(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "approval",
+                "expired Asana",
+                "expired Gmail",
+                "held t1 Gmail",
+                "proposal"
+            ]
+        );
+
+        // Enter on Asana's line opens its page and sends only reads.
+        app.selected_need = 1;
+        let action = press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Connectors);
+        assert_eq!(app.connectors.open, Some(ConnectorId::from("k1")));
+        let calls = calls_in(&action);
+        assert!(!calls.is_empty());
+        for call in calls {
+            match call {
+                Call::Connectors { call, .. } => assert!(!call.writes(), "{call:?}"),
+                other => assert!(is_read_only(other), "{other:?}"),
+            }
+        }
+        assert!(calls.iter().any(|c| matches!(c,
+            Call::Connectors { call: crate::connectors::ConnCall::App(crate::composio_app::AppCall::Triggers(p)), .. }
+                if p.connector_id == Some(ConnectorId::from("k1")))));
+
+        // Events keep Home current: the account signed in again, the trigger let go.
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 1,
+            event: Event::ConnectorUpdated {
+                connector: app_connector("k1", "Asana", ComposioAccountStatus::Active),
+            },
+        });
+        let mut released = crate::triggers::sample::trigger("t1", "k2");
+        released.held = None;
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 2,
+            event: Event::TriggerUpdated {
+                trigger: Box::new(released),
+            },
+        });
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 3,
+            event: Event::ConnectorDeleted {
+                connector_id: ConnectorId::from("k2"),
+            },
+        });
+        let needs = app.agents_state().unwrap().needs;
+        assert!(
+            needs.iter().all(|n| !matches!(
+                n,
+                NeedItem::ComposioExpired { .. } | NeedItem::TriggerHeld { .. }
+            )),
+            "{needs:?}"
+        );
+        // A held trigger again, by its event: the line is back, named by its toolkit now
+        // that its connector is gone.
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 4,
+            event: Event::TriggerUpdated {
+                trigger: Box::new(crate::triggers::sample::trigger("t1", "k2")),
+            },
+        });
+        let needs = app.agents_state().unwrap().needs;
+        assert!(
+            needs.iter().any(|n| matches!(n,
+            NeedItem::TriggerHeld { app_name, .. } if app_name == "gmail")),
+            "{needs:?}"
+        );
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 5,
+            event: Event::TriggerDeleted {
+                trigger_id: "t1".into(),
+            },
+        });
+        assert!(app.company_data.triggers.is_empty());
     }
 
     #[test]

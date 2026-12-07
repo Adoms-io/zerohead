@@ -919,6 +919,37 @@ fn push_need_card(
                 Span::styled(crate::state::openrouter_waiting_words(agents, runs), meta),
             ]));
         }
+        NeedItem::ComposioExpired { connector } => {
+            action_hint = "[Enter] Reconnect";
+            lines.push(Line::from(vec![
+                lead_first,
+                Span::styled(crate::memory_ui::clean(&connector.name), strong),
+                Span::styled(" needs you to sign in again.", body),
+            ]));
+            lines.push(Line::from(vec![
+                lead.clone(),
+                Span::styled(
+                    "Calls to this app fail until you reconnect your account.",
+                    meta,
+                ),
+            ]));
+        }
+        NeedItem::TriggerHeld { trigger, app_name } => {
+            action_hint = "[Enter] Look";
+            lines.push(Line::from(vec![
+                lead_first,
+                Span::styled(
+                    crate::memory_ui::clean(&crate::triggers::held_trigger_sentence(
+                        trigger, app_name,
+                    )),
+                    strong,
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                lead.clone(),
+                Span::styled(crate::triggers::held_trigger_meta(trigger), meta),
+            ]));
+        }
         NeedItem::Approval { approval } => {
             action_hint = "[a] Approve";
             let where_text = if let Some(ext) = &approval.external {
@@ -5162,6 +5193,35 @@ mod tests {
             &home,
             "home-openrouter",
             &["OpenRouter key is not set", "Add key"],
+            &[],
+        );
+    }
+
+    #[test]
+    fn renders_home_lines_for_an_expired_composio_app_and_a_held_trigger() {
+        use crate::composio_app::tests::app_connector;
+        use zerohead_core::composio::ComposioAccountStatus;
+        let mut home = sample_app();
+        home.api_level = crate::composio::TRIGGERS_API_LEVEL;
+        home.screen = Screen::Home;
+        home.company_data.approvals.clear();
+        home.company_data.unseen_failed.clear();
+        home.company_data.proposals.clear();
+        home.company_data.connectors =
+            vec![app_connector("k1", "Gmail", ComposioAccountStatus::Expired)];
+        home.company_data.triggers = vec![crate::triggers::sample::trigger("t1", "k1")];
+        m7_shot(
+            &home,
+            "home-composio",
+            &[
+                "Gmail needs you to sign in again.",
+                "Calls to this app fail until you reconnect your",
+                "[Enter] Reconnect",
+                "Gmail: new email reached its limit of 30 tasks today",
+                "It keeps recording events and creates no task until",
+                "[Enter] Look",
+                "Two things need you.",
+            ],
             &[],
         );
     }

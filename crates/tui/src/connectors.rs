@@ -1022,6 +1022,27 @@ impl Connectors {
         calls
     }
 
+    /// Opens one connector's page from elsewhere (Home). `connector` is what the caller knows
+    /// of it while the list is not loaded yet; the page's own reads go at once.
+    pub fn open_page(
+        &mut self,
+        page: &PageView<'_>,
+        id: &ConnectorId,
+        connector: Option<&Connector>,
+    ) -> Vec<ConnCall> {
+        self.overlay = None;
+        self.open = Some(id.clone());
+        self.detail_index = 0;
+        if let Some(i) = self.list.iter().flatten().position(|k| &k.id == id) {
+            self.index = i;
+        }
+        let mut calls = self.ensure_calls(page.company_id, id);
+        if let Some(connector) = connector {
+            calls.extend(crate::composio_app::page_calls(self, page, connector));
+        }
+        calls
+    }
+
     /// What the screen needs when it opens: the list, the grants and the presets, once each.
     pub fn ensure_loaded(&mut self, company_id: &CompanyId) -> Vec<ConnCall> {
         let mut calls = Vec::new();
@@ -1375,6 +1396,13 @@ pub fn apply(c: &mut Connectors, page: &PageView<'_>, result: ConnResult) -> App
             c.list_loading = false;
             match result {
                 Ok(list) => {
+                    if let Some(i) = c
+                        .open
+                        .as_ref()
+                        .and_then(|id| list.iter().position(|k| &k.id == id))
+                    {
+                        c.index = i;
+                    }
                     c.list = Some(list);
                     c.list_error = None;
                     c.clamp();
