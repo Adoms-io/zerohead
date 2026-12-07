@@ -5206,6 +5206,21 @@ mod tests {
             }),
             "updates-done",
             &["Updated to 0.2.0."],
+            &["Updated to 0.2.0 on"],
+        );
+        // The computer sends when it ended: the date is in the device's time (UTC in a test).
+        m7_shot(
+            &update_app(|s| {
+                s.running = "0.2.0".into();
+                s.available = None;
+                s.result = Some("Updated to 0.2.0.".into());
+                s.finished_at = Some(NOW_2026 - 3_600_000);
+                s.phase = UpdatePhase::Done {
+                    version: "0.2.0".into(),
+                };
+            }),
+            "updates-done-dated",
+            &["Updated to 0.2.0 on 6 Dec."],
             &[],
         );
         m7_shot(
@@ -5300,7 +5315,51 @@ mod tests {
             &["Holding new runs to update zerohead.", "3 runs are still"],
             &[],
         );
-        // Not held (available, downloading, restarting): no line.
+        // While zerohead restarts to update, and in the new version's first moments.
+        let on_home = |phase: UpdatePhase| {
+            let mut app = update_app(|s| {
+                s.running = "0.2.0".into();
+                s.phase = phase;
+            });
+            app.screen = Screen::Home;
+            app
+        };
+        m7_shot(
+            &on_home(UpdatePhase::Restarting {
+                version: "0.2.0".into(),
+            }),
+            "home-update-restarting",
+            &["Holding new runs while zerohead restarts to update."],
+            &[],
+        );
+        m7_shot(
+            &on_home(UpdatePhase::Trial {
+                version: "0.2.0".into(),
+            }),
+            "home-update-trial",
+            &["zerohead 0.2.0 has just started.", "New runs begin again"],
+            &[],
+        );
+        // Not held (available, downloading, ready, done): no line.
+        for quiet in [
+            UpdatePhase::Checking,
+            UpdatePhase::Downloading {
+                version: "0.2.0".into(),
+            },
+            UpdatePhase::Ready {
+                version: "0.2.0".into(),
+            },
+            UpdatePhase::Done {
+                version: "0.2.0".into(),
+            },
+        ] {
+            m7_shot(
+                &on_home(quiet),
+                "home-update-quiet-phase",
+                &[],
+                &["Holding new runs", "has just started"],
+            );
+        }
         let mut idle = update_app(|_| {});
         idle.screen = Screen::Home;
         m7_shot(&idle, "home-update-idle", &[], &["Holding new runs"]);

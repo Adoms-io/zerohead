@@ -36,9 +36,11 @@ On Linux with an x86_64 processor:
 curl -fsSL https://zerohead.app/install.sh | sh
 ```
 
-It installs the `zerohead` program for your user in `~/.local/bin`, starts it in the background as your own service (`systemd --user`), and prints the address, `http://localhost:4747`, and a link to pair your browser. Open the link, then create a company, add an agent, create a task and assign it to the agent. Run the command again to update; add `-s -- --uninstall` after `sh` to remove it (your data is kept). macOS and Windows are coming.
+It installs the `zerohead` program for your user in `~/.local/bin`, starts it in the background as your own service (`systemd --user`), and prints the address, `http://localhost:4747`, and a link to pair your browser. Open the link, then create a company, add an agent, create a task and assign it to the agent. Run the command again to update, or let it update itself (below); add `-s -- --uninstall` after `sh` to remove it (your data is kept). macOS and Windows are coming.
 
 **First release: 0.1.0, on 2026-12-01.** The release workflow built it and uploaded it, and the download was checked from outside: the checksum matches, and the program is static and serves the web app. The install script has run end to end in tests, on one machine (Ubuntu under WSL 2) and on GitHub's runner, against a local copy of the release. The command above, and its uninstall, have also run for real against the live site on that machine, in a temporary home with a test service. A clean machine, other distributions, ARM and machines without `systemd` are untried.
+
+**Updating itself.** A zerohead built with the updater (every release after 0.1.4) asks `zerohead.app` once a day for a newer release, checks that it is signed by zerohead, and installs it between runs: no run is cut short, new runs wait, and the old version comes back if the new one does not start. The check is a plain GET of the release file (and of its signed statement when a newer version is listed) and sends nothing about you. `zerohead update --mode notify` makes it tell you instead and `--mode off` stops the daily check (also Settings → Updates); `zerohead update` updates now. 0.1.4 and older have no updater, so run the install command once more to get it; from then on it updates itself.
 
 You also need git, which company memory uses, and at least one agent's command-line tool, installed and signed in. Claude Code is the best-tested. The docs: [Install](https://zerohead.app/docs/get-started/install).
 
@@ -58,6 +60,7 @@ Every run spends your subscription or your API budget, so these rules hold every
 - **Real agents:** Claude Code has had two real runs, the second on 2026-12-01. Codex, OpenCode, Cursor and Pi have not yet finished a real task.
 - **Connectors:** nothing has contacted GitHub or any other real outside service.
 - **Connect:** deployed at `https://connect.zerohead.app` since 2026-12-01. It has not run on a real phone, and its encryption has not had a security review by a person.
+- **Updating:** every part has run against stand-ins on one machine: the signed statement and its check, the daily check, the hold that keeps runs from being cut, the swap through a test `systemd --user` unit, the rollback of a broken release, and the app and the terminal's screens. No release with the updater is published, the release signing key has signed nothing yet, and so no real release has updated a real computer.
 - **Install:** the Linux installer has run end to end on one machine (Ubuntu under WSL 2), against a release built there and served locally. No release is published yet, and it has not run on other distributions, on ARM, or on a machine without systemd.
 
 The full account, with every decision made during the build and the questions still open, is in [`plan/06-build-log.md`](plan/06-build-log.md).

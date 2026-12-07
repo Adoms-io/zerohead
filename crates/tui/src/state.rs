@@ -1243,6 +1243,23 @@ pub(crate) fn local_day_start_ms(now_ms: i64, zone: &TimeZone) -> i64 {
         .unwrap_or_else(|| now_ms.div_euclid(DAY_MS) * DAY_MS)
 }
 
+/// "6 Dec", the day in `zone`. Matches the app's `dateWords`.
+pub fn date_words(ms: i64, zone: &TimeZone) -> String {
+    match zoned_at(ms, zone) {
+        Some(when) => {
+            let month = (when.month() as usize).saturating_sub(1).min(11);
+            format!("{} {}", when.day(), MONTHS_SHORT[month])
+        }
+        None => {
+            let (_, month, day) = civil_from_days(ms.div_euclid(DAY_MS));
+            format!(
+                "{day} {}",
+                MONTHS_SHORT[(month as usize).saturating_sub(1).min(11)]
+            )
+        }
+    }
+}
+
 /// "15:20", or "16 Jun 15:20" when it is not today. Unlabeled, in `zone`. Matches `clockTime`.
 pub fn clock_time(ms: i64, now_ms: i64, zone: &TimeZone) -> String {
     let (Some(when), Some(now)) = (zoned_at(ms, zone), zoned_at(now_ms, zone)) else {

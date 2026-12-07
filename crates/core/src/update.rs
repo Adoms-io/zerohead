@@ -169,6 +169,11 @@ pub struct UpdateStatus {
     /// Why checks fail, said only after a week without a good answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// When the update that `result` tells about ended (ms since the epoch): it finished, went
+    /// back or did not finish. Absent for any other result, and on a computer that does not
+    /// record it (an older zerohead). Optional, so `API_LEVEL` did not change for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
     /// More words about the phase, when it needs them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,

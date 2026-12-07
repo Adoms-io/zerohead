@@ -26,6 +26,31 @@ export function updateInProgress(status: UpdateStatus): boolean {
   }
 }
 
+/** "6 Dec", in this device's time, as the other dates of the app are said. */
+export function dateWords(ms: number): string {
+  return new Date(ms).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+}
+
+/** The short sentences that end an update, which take the date at their end. */
+const SHORT_ENDS = [
+  /^Updated to \S+\.$/,
+  /^\S+ did not start, so zerohead went back to \S+\.$/,
+  /^The update to \S+ did not finish\.$/,
+];
+
+/**
+ * "Updated to 0.2.0." becomes "Updated to 0.2.0 on 6 Dec."; any other words get the date in front
+ * ("6 Dec: …"), so it is never glued to a path or a version. With no time the words stay. The
+ * terminal's `dated` keeps the same rule.
+ */
+function withDate(sentence: string, finishedAt: number | undefined): string {
+  if (finishedAt === undefined) return sentence;
+  const date = dateWords(finishedAt);
+  return SHORT_ENDS.some((short) => short.test(sentence))
+    ? `${sentence.slice(0, -1)} on ${date}.`
+    : `${date}: ${sentence}`;
+}
+
 /** The one line of state. */
 export function updateLine(status: UpdateStatus, now: number): string {
   const phase = status.phase;
@@ -52,7 +77,7 @@ export function updateLine(status: UpdateStatus, now: number): string {
   // A version that did not finish is still available (the owner's Update tries it again), and
   // the computer's own sentence says what happened.
   if (status.available && result === `The update to ${status.available} did not finish.`) {
-    return result;
+    return withDate(result, status.finished_at);
   }
   if (status.available) return `${status.available} is available.`;
   if (!result) return `zerohead ${status.running}. Not checked yet.`;
@@ -62,8 +87,9 @@ export function updateLine(status: UpdateStatus, now: number): string {
     return `zerohead ${status.running}. Up to date${when}.${failing}`;
   }
   // "Updated to 0.2.0.", "0.2.0 did not start, so zerohead went back to 0.1.4.", "The update to
-  // 0.2.0 did not finish.", or why a check could not be made: the computer's own words.
-  return result;
+  // 0.2.0 did not finish.", or why a check could not be made: the computer's own words. The
+  // first three are the end of an update, and say when it was when the computer knows.
+  return withDate(result, status.finished_at);
 }
 
 /** Whether Update now makes sense: a version waits, this computer can take it, and nothing goes. */
