@@ -31,6 +31,10 @@ pub struct UpdateState {
     pub phase: UpdatePhase,
     /// When `zerohead update` asked the running server to update (ms), until the server takes it.
     pub requested_at: Option<i64>,
+    /// When the update the words in `result` are about ended (ms): it finished, went back or did
+    /// not finish. `None` for every other result (a check, a refusal) and for an update an older
+    /// zerohead recorded.
+    pub finished_at: Option<i64>,
 }
 
 impl UpdateState {
@@ -46,6 +50,7 @@ impl UpdateState {
             skip: None,
             phase: UpdatePhase::Idle,
             requested_at: None,
+            finished_at: None,
         }
     }
 
@@ -71,7 +76,7 @@ impl Store {
             .conn()
             .query_row(
                 "SELECT mode, checked_at, checked_ok_at, result, error, available, skip, phase,
-                        requested_at
+                        requested_at, finished_at
                  FROM update_state WHERE id = 1",
                 [],
                 |row| {
@@ -85,6 +90,7 @@ impl Store {
                         row.get(6)?,
                         row.get::<_, String>(7)?,
                         row.get::<_, Option<i64>>(8)?,
+                        row.get::<_, Option<i64>>(9)?,
                     ))
                 },
             )
@@ -99,6 +105,7 @@ impl Store {
             skip,
             phase,
             requested_at,
+            finished_at,
         )) = row
         else {
             return Ok(UpdateState::unset());
@@ -124,6 +131,7 @@ impl Store {
             skip,
             phase,
             requested_at,
+            finished_at,
         })
     }
 
@@ -147,19 +155,34 @@ impl Store {
                  checked_ok_at = COALESCE(excluded.checked_ok_at, update_state.checked_ok_at),
                  result = excluded.result,
                  error = excluded.error,
-                 available = excluded.available",
+                 available = excluded.available,
+                 finished_at = NULL",
             params![check.at, ok_at, check.result, check.error, check.available],
         )?;
         Ok(())
     }
 
-    /// Says in words how the last update or request ended, without touching the last check's
-    /// time or what it found. `error` is set when it ended badly.
+    /// Says in words how the last request ended, without touching the last check's time or what
+    /// it found. `error` is set when it ended badly. It is not the end of an update, so the time
+    /// of the last one is forgotten with its words ([`set_update_end`](Self::set_update_end)).
     pub fn set_update_result(&self, result: &str, error: Option<&str>) -> Result<()> {
         self.conn().execute(
             "INSERT INTO update_state (id, result, error) VALUES (1, ?1, ?2)
-             ON CONFLICT (id) DO UPDATE SET result = excluded.result, error = excluded.error",
+             ON CONFLICT (id) DO UPDATE SET
+                 result = excluded.result, error = excluded.error, finished_at = NULL",
             params![result, error],
+        )?;
+        Ok(())
+    }
+
+    /// Says in words how an update ended, and when (ms since the epoch).
+    pub fn set_update_end(&self, result: &str, error: Option<&str>, at: i64) -> Result<()> {
+        self.conn().execute(
+            "INSERT INTO update_state (id, result, error, finished_at) VALUES (1, ?1, ?2, ?3)
+             ON CONFLICT (id) DO UPDATE SET
+                 result = excluded.result, error = excluded.error,
+                 finished_at = excluded.finished_at",
+            params![result, error, at],
         )?;
         Ok(())
     }
@@ -240,7 +263,8 @@ pub struct HelperOutcome<'a> {
 /// Writes `update_state` as the helper does, **without** the schema check `Store::open` makes. The
 /// helper is the old program, and the database it writes to may already be the new version's, which
 /// `Store::open` refuses ("written by a newer zerohead"). It touches only these columns of the
-/// row, which every version keeps: `phase`, `result`, `error`, `available` and `skip`. A release
+/// row, which every version since the finish date keeps: `phase`, `result`, `error`, `available`,
+/// `skip` and `finished_at`. A release
 /// that changes them must say how an update goes (`plan/10` §4).
 pub fn write_update_outcome(home: &Path, outcome: &HelperOutcome<'_>) -> Result<()> {
     let conn = rusqlite::Connection::open(home.join("instance.sqlite"))?;
@@ -250,15 +274,23 @@ pub fn write_update_outcome(home: &Path, outcome: &HelperOutcome<'_>) -> Result<
         Some((words, false)) => (Some(words), None),
         None => (None, None),
     };
+    // Words say how an update ended, so they say when.
+    let finished_at = result.map(|_| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as i64)
+    });
     conn.execute(
-        "INSERT INTO update_state (id, phase, result, error, skip) VALUES (1, ?1, ?2, ?3, ?4)
+        "INSERT INTO update_state (id, phase, result, error, skip, finished_at)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5)
          ON CONFLICT (id) DO UPDATE SET
+             finished_at = COALESCE(excluded.finished_at, update_state.finished_at),
              phase = excluded.phase,
              result = COALESCE(excluded.result, update_state.result),
              error = CASE WHEN excluded.result IS NULL THEN update_state.error ELSE excluded.error END,
              available = CASE WHEN excluded.result IS NULL THEN update_state.available ELSE NULL END,
              skip = COALESCE(excluded.skip, update_state.skip)",
-        params![outcome.phase.to_text(), result, error, outcome.skip],
+        params![outcome.phase.to_text(), result, error, outcome.skip, finished_at],
     )?;
     Ok(())
 }
@@ -455,6 +487,96 @@ mod tests {
                 Some("0.2.0".into())
             )
         );
+    }
+
+    fn finished_at(store: &Store) -> Option<i64> {
+        store.update_state().unwrap().finished_at
+    }
+
+    #[test]
+    fn the_time_an_update_ended_is_written_with_its_words_and_forgotten_with_them() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::open(home.path()).unwrap();
+        assert_eq!(finished_at(&store), None);
+        // The helper: every outcome that has words says when.
+        let before = now_ms();
+        let done = UpdatePhase::Done {
+            version: "0.2.0".into(),
+        };
+        write_update_outcome(
+            home.path(),
+            &HelperOutcome {
+                phase: &UpdatePhase::Trial {
+                    version: "0.2.0".into(),
+                },
+                words: None,
+                skip: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            finished_at(&store),
+            None,
+            "a phase with no words ends nothing"
+        );
+        for (phase, words) in [
+            (&done, ("Updated to 0.2.0.", false)),
+            (
+                &UpdatePhase::Idle,
+                ("0.2.0 did not start, so zerohead went back to 0.1.4.", true),
+            ),
+        ] {
+            store.record_update_check(&check(1, "Up to date.")).unwrap();
+            assert_eq!(finished_at(&store), None);
+            write_update_outcome(
+                home.path(),
+                &HelperOutcome {
+                    phase,
+                    words: Some(words),
+                    skip: None,
+                },
+            )
+            .unwrap();
+            let at = finished_at(&store).expect("the helper says when it ended");
+            assert!(at >= before && at <= now_ms(), "{at}");
+        }
+        // The server's own ends (the update did not finish) say it too.
+        store
+            .set_update_end(
+                "The update to 0.2.0 did not finish.",
+                Some("The update to 0.2.0 did not finish."),
+                42,
+            )
+            .unwrap();
+        assert_eq!(finished_at(&store), Some(42));
+        assert_eq!(
+            store.update_state().unwrap().error.as_deref(),
+            Some("The update to 0.2.0 did not finish.")
+        );
+        // Whatever else is said afterwards is not about that update: a check, or a refusal.
+        store
+            .set_update_result("zerohead is updating.", None)
+            .unwrap();
+        assert_eq!(finished_at(&store), None);
+        store.set_update_end("Updated to 0.3.0.", None, 7).unwrap();
+        store.record_update_check(&check(9, "Up to date.")).unwrap();
+        assert_eq!(finished_at(&store), None);
+    }
+
+    fn check(at: i64, result: &str) -> UpdateCheck {
+        UpdateCheck {
+            at,
+            result: result.into(),
+            error: None,
+            available: None,
+        }
+    }
+
+    fn now_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
     }
 
     #[test]

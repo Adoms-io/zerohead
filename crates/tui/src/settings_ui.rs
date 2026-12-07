@@ -89,7 +89,15 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
         Section::Pair => pair(&mut lines, s, &view, width, now_ms, palette),
         Section::Computers => computers(&mut lines, s, &view, width, now_ms, palette),
         Section::Tools => tools(&mut lines, s, width, palette),
-        Section::Updates => updates(&mut lines, s, &view, width, now_ms, palette),
+        Section::Updates => updates(
+            &mut lines,
+            s,
+            &view,
+            width,
+            now_ms,
+            &app.local_zone,
+            palette,
+        ),
     };
     paint_scrolled(frame, area, lines, selected_row, palette);
     match s.overlay.as_ref() {
@@ -558,6 +566,7 @@ fn updates(
     view: &SettingsView<'_>,
     width: usize,
     now_ms: i64,
+    zone: &jiff::tz::TimeZone,
     palette: &Palette,
 ) -> usize {
     if load_note(lines, &s.updates, "the update state", palette) {
@@ -567,7 +576,7 @@ fn updates(
         return 0;
     };
     for part in wrap_plain(
-        &clean(&crate::updates::state_line(status, now_ms)),
+        &clean(&crate::updates::state_line(status, now_ms, zone)),
         width.max(1),
     ) {
         lines.push(text_line(part, palette));

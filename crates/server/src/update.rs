@@ -529,7 +529,7 @@ impl Updates {
         let failed = ended.is_err();
         if let Err(words) = ended {
             let store = self.store.clone();
-            let _ = blocking(move || store.set_update_result(&words, Some(&words))).await;
+            let _ = blocking(move || store.set_update_end(&words, Some(&words), now_ms())).await;
         }
         // Whatever happened, the phase does not stay on a step nobody is doing. `restarting` is
         // the helper's: it stays when this server is stopping (the helper goes on), and goes back
@@ -843,6 +843,7 @@ impl StatusReader {
             runs_going,
             checked_at: state.checked_at,
             result: state.result,
+            finished_at: state.finished_at,
             last_error,
             detail,
             can_update: self.why_not.is_none(),

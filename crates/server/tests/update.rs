@@ -44,8 +44,8 @@ struct FakeUnit {
     watch: Mutex<Option<PathBuf>>,
     /// For each stop of the helper, whether the watched file was still there.
     helper_stops: Mutex<Vec<bool>>,
-    /// How long `main_pid` takes to answer, as a slow service manager would.
-    main_pid_takes: Mutex<Duration>,
+    /// The thread each `main_pid` was asked on.
+    asked_on: Mutex<Vec<std::thread::ThreadId>>,
 }
 
 impl FakeUnit {
@@ -56,7 +56,7 @@ impl FakeUnit {
             cannot_start: AtomicBool::new(false),
             watch: Mutex::default(),
             helper_stops: Mutex::default(),
-            main_pid_takes: Mutex::default(),
+            asked_on: Mutex::default(),
         })
     }
 
@@ -71,7 +71,10 @@ impl Unit for FakeUnit {
     }
 
     fn main_pid(&self) -> Result<u32, String> {
-        std::thread::sleep(*self.main_pid_takes.lock().unwrap());
+        self.asked_on
+            .lock()
+            .unwrap()
+            .push(std::thread::current().id());
         self.main_pid.lock().unwrap().clone()
     }
 
@@ -336,6 +339,7 @@ async fn a_check_finds_a_signed_release_and_says_so_and_a_bad_one_is_not_shown()
     assert_eq!(checked["can_update"], true);
     assert!(checked["checked_at"].as_i64().is_some());
     assert_eq!(checked["result"], format!("{NEXT} is available."));
+    assert!(checked.get("finished_at").is_none(), "no update has ended");
     let event = watcher.event_named("update.changed").await;
     assert_eq!(event["data"]["status"]["available"], NEXT);
     assert_eq!(site.archive_requests(), 0, "a check downloads no archive");
@@ -1195,6 +1199,13 @@ async fn a_helper_that_never_stops_the_server_is_given_up_on_and_the_hold_is_lif
 
     let said = until_phase(&mut client, "idle").await;
     assert_eq!(said["result"], "The update to 9.9.9 did not finish.");
+    // The end of the update says when it was.
+    let ended = said["finished_at"].as_i64().expect("the end has a time");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    assert!((now - 60_000..=now).contains(&ended), "{ended} vs {now}");
     assert!(
         !site.new_file().exists(),
         "the downloaded program is deleted when the update is given up"
@@ -1217,6 +1228,10 @@ async fn a_helper_that_never_stops_the_server_is_given_up_on_and_the_hold_is_lif
     // A later check keeps offering it, and downloads nothing.
     let checked = client.ok("update.check", json!({})).await;
     assert_eq!(checked["available"], NEXT, "{checked}");
+    assert!(
+        checked.get("finished_at").is_none(),
+        "a check is not about that update: {checked}"
+    );
     assert_eq!(site.archive_requests(), 1, "a check downloads nothing");
     assert_eq!(
         *site.unit.helper_stops.lock().unwrap(),
@@ -1352,33 +1367,19 @@ async fn automatic_mode_does_not_try_an_unfinished_version_again_by_itself() {
 }
 
 #[tokio::test]
-async fn a_slow_service_manager_does_not_stall_the_servers_start() {
-    // `unit_why_not` asks the manager once at start; on a single thread a blocking ask would
-    // freeze every task of the server for as long as the manager takes.
+async fn the_service_manager_is_asked_off_the_async_threads() {
+    // `unit_why_not` asks the manager once at start. This test runs on one thread (the default of
+    // `#[tokio::test]`), and every async task of the server runs on it, so a blocking ask made
+    // inline would be made on this thread and freeze the server for as long as the manager takes.
+    // No clock: where the ask ran is what is checked, which load cannot change.
     let site = Site::good();
-    *site.unit.main_pid_takes.lock().unwrap() = Duration::from_millis(1500);
-    let stalled = Arc::new(Mutex::new(Duration::ZERO));
-    let ticking = {
-        let stalled = stalled.clone();
-        tokio::spawn(async move {
-            let mut last = tokio::time::Instant::now();
-            loop {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-                let now = tokio::time::Instant::now();
-                let mut worst = stalled.lock().unwrap();
-                *worst = (*worst).max(now - last);
-                last = now;
-            }
-        })
-    };
-    // The ticker runs before the server starts, or its first tick would come after any stall.
-    tokio::time::sleep(Duration::from_millis(60)).await;
     let server = TestServer::start_with(|config| config.update = site.options(quick())).await;
-    ticking.abort();
-    let worst = *stalled.lock().unwrap();
+    let asked = site.unit.asked_on.lock().unwrap().clone();
+    assert!(!asked.is_empty(), "the manager was never asked");
+    let here = std::thread::current().id();
     assert!(
-        worst < Duration::from_millis(1000),
-        "the async threads were blocked for {worst:?}"
+        asked.iter().all(|thread| *thread != here),
+        "the manager was asked on the async thread"
     );
     server.stop().await;
 }

@@ -9,7 +9,9 @@ use zerohead_core::rpc::Empty;
 use zerohead_core::update::{UpdateMode, UpdatePhase, UpdateSetModeParams, UpdateStatus};
 
 use crate::client::RpcClient;
-use crate::state::ago_words;
+use jiff::tz::TimeZone;
+
+use crate::state::{ago_words, date_words};
 
 /// From this level a computer has `update.*` (`UPDATE_API_LEVEL` in the app).
 pub const UPDATE_API_LEVEL: u32 = 8;
@@ -72,7 +74,7 @@ fn runs(n: u32) -> String {
 
 /// The one line of state: what an update is doing, or what the last check found. The sentences
 /// are the app's (`updateLine` in `web/src/lib/updates.ts`), phase for phase.
-pub fn state_line(status: &UpdateStatus, now_ms: i64) -> String {
+pub fn state_line(status: &UpdateStatus, now_ms: i64, zone: &TimeZone) -> String {
     match &status.phase {
         UpdatePhase::Checking => "Checking for a new version.".into(),
         UpdatePhase::Downloading { version } => format!("Downloading {version}."),
@@ -95,16 +97,21 @@ pub fn state_line(status: &UpdateStatus, now_ms: i64) -> String {
             "zerohead {} has just started. Runs begin again in a moment.",
             status.running
         ),
-        UpdatePhase::Done { .. } | UpdatePhase::Idle => idle_line(status, now_ms),
+        UpdatePhase::Done { .. } | UpdatePhase::Idle => idle_line(status, now_ms, zone),
     }
 }
 
-fn idle_line(status: &UpdateStatus, now_ms: i64) -> String {
+fn idle_line(status: &UpdateStatus, now_ms: i64, zone: &TimeZone) -> String {
+    let result = status.result.as_deref().map(str::trim).unwrap_or("");
     if let Some(version) = status.available.as_deref() {
+        // A version that did not finish is still offered, and the computer's own sentence (with
+        // its date) says what happened, as in the app.
+        if result == format!("The update to {version} did not finish.") {
+            return dated(result, status.finished_at, zone);
+        }
         return format!("{version} is available.");
     }
     let running = &status.running;
-    let result = status.result.as_deref().map(str::trim).unwrap_or("");
     if result.is_empty() {
         // Nothing has checked: a build from source, Off mode, or a release's first minutes.
         return format!("zerohead {running}. Not checked yet.");
@@ -122,23 +129,43 @@ fn idle_line(status: &UpdateStatus, now_ms: i64) -> String {
         return format!("zerohead {running}. Up to date{when}.{failing}");
     }
     // "Updated to 0.2.0.", "0.2.0 did not start, so zerohead went back to 0.1.4.", "The update to
-    // 0.2.0 did not finish.", or why a check could not be made: the computer's own words.
-    result.to_owned()
+    // 0.2.0 did not finish.", or why a check could not be made: the computer's own words. The
+    // first three are the end of an update and get its date when the computer knows it, as the
+    // app's `withDate` does.
+    dated(result, status.finished_at, zone)
 }
 
-/// Home's line while new runs are held for an update (`plan/10` §5). Only the `waiting` phase
-/// holds them.
+/// "Updated to 0.2.0." becomes "Updated to 0.2.0 on 6 Dec."; with no time the words stay.
+fn dated(sentence: &str, finished_at: Option<i64>, zone: &TimeZone) -> String {
+    match (finished_at, sentence.strip_suffix('.')) {
+        (Some(at), Some(words)) => format!("{words} on {}.", date_words(at, zone)),
+        _ => sentence.to_owned(),
+    }
+}
+
+/// Home's line while new runs are held for an update (`plan/10` §5), phase for phase as the app's
+/// `holdSentence`: while the update waits for the runs going, while zerohead restarts, and in the
+/// new version's first moments. Nothing otherwise.
 pub fn holding_words(status: &UpdateStatus) -> Option<String> {
-    if !matches!(status.phase, UpdatePhase::Waiting { .. }) {
-        return None;
+    match &status.phase {
+        UpdatePhase::Waiting { .. } => {
+            let mut words = String::from("Holding new runs to update zerohead.");
+            match status.runs_going {
+                0 => {}
+                1 => words.push_str(" 1 run is still going."),
+                n => words.push_str(&format!(" {n} runs are still going.")),
+            }
+            Some(words)
+        }
+        UpdatePhase::Restarting { .. } => {
+            Some("Holding new runs while zerohead restarts to update.".into())
+        }
+        UpdatePhase::Trial { .. } => Some(format!(
+            "zerohead {} has just started. New runs begin again in a moment.",
+            status.running
+        )),
+        _ => None,
     }
-    let mut words = String::from("Holding new runs to update zerohead.");
-    match status.runs_going {
-        0 => {}
-        1 => words.push_str(" 1 run is still going."),
-        n => words.push_str(&format!(" {n} runs are still going.")),
-    }
-    Some(words)
 }
 
 #[cfg(test)]
@@ -154,6 +181,7 @@ pub(crate) mod sample {
             runs_going: 0,
             checked_at: Some(1_000_000),
             result: Some("0.2.0 is available.".into()),
+            finished_at: None,
             last_error: None,
             detail: None,
             can_update: true,
@@ -165,8 +193,12 @@ pub(crate) mod sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::tz::{Offset, TimeZone};
 
     const NOW: i64 = 1_000_000 + 2 * 3_600_000;
+    const UTC: TimeZone = TimeZone::UTC;
+    /// 2026-12-06 20:00 UTC, which is already 7 Dec at +10.
+    const ENDED: i64 = 1_796_587_200_000;
 
     fn with(change: impl FnOnce(&mut UpdateStatus)) -> UpdateStatus {
         let mut status = sample::status();
@@ -185,7 +217,7 @@ mod tests {
             s.result = Some("Up to date.".into());
         });
         assert_eq!(
-            state_line(&up_to_date, NOW),
+            state_line(&up_to_date, NOW, &UTC),
             "zerohead 0.1.4. Up to date, checked 2 hours ago."
         );
         let failing = with(|s| {
@@ -194,7 +226,7 @@ mod tests {
             s.last_error = Some("Could not reach zerohead.app.".into());
         });
         assert_eq!(
-            state_line(&failing, NOW),
+            state_line(&failing, NOW, &UTC),
             "zerohead 0.1.4. Up to date, checked 2 hours ago. Checks have been failing: Could not reach zerohead.app."
         );
         let never = with(|s| {
@@ -202,12 +234,21 @@ mod tests {
             s.checked_at = None;
             s.result = None;
         });
-        assert_eq!(state_line(&never, NOW), "zerohead 0.1.4. Not checked yet.");
-        assert_eq!(state_line(&sample::status(), NOW), "0.2.0 is available.");
+        assert_eq!(
+            state_line(&never, NOW, &UTC),
+            "zerohead 0.1.4. Not checked yet."
+        );
+        assert_eq!(
+            state_line(&sample::status(), NOW, &UTC),
+            "0.2.0 is available."
+        );
         let checking = with(|s| s.phase = UpdatePhase::Checking);
-        assert_eq!(state_line(&checking, NOW), "Checking for a new version.");
+        assert_eq!(
+            state_line(&checking, NOW, &UTC),
+            "Checking for a new version."
+        );
         let downloading = with(|s| phase(s, |version| UpdatePhase::Downloading { version }));
-        assert_eq!(state_line(&downloading, NOW), "Downloading 0.2.0.");
+        assert_eq!(state_line(&downloading, NOW, &UTC), "Downloading 0.2.0.");
         let waiting = |n| {
             with(|s| {
                 phase(s, |version| UpdatePhase::Waiting { version });
@@ -215,30 +256,33 @@ mod tests {
             })
         };
         assert_eq!(
-            state_line(&waiting(1), NOW),
+            state_line(&waiting(1), NOW, &UTC),
             "Updating to 0.2.0: waiting for 1 run to end."
         );
         assert_eq!(
-            state_line(&waiting(3), NOW),
+            state_line(&waiting(3), NOW, &UTC),
             "Updating to 0.2.0: waiting for 3 runs to end."
         );
         assert_eq!(
-            state_line(&waiting(0), NOW),
+            state_line(&waiting(0), NOW, &UTC),
             "Updating to 0.2.0: no run is going, so it starts now."
         );
         let ready = with(|s| phase(s, |version| UpdatePhase::Ready { version }));
         assert_eq!(
-            state_line(&ready, NOW),
+            state_line(&ready, NOW, &UTC),
             "Updating to 0.2.0: getting ready to restart."
         );
         let ready_says = with(|s| {
             phase(s, |version| UpdatePhase::Ready { version });
             s.detail = Some("Downloaded and checked.".into());
         });
-        assert_eq!(state_line(&ready_says, NOW), "Downloaded and checked.");
+        assert_eq!(
+            state_line(&ready_says, NOW, &UTC),
+            "Downloaded and checked."
+        );
         let restarting = with(|s| phase(s, |version| UpdatePhase::Restarting { version }));
         assert_eq!(
-            state_line(&restarting, NOW),
+            state_line(&restarting, NOW, &UTC),
             "Restarting to finish the update to 0.2.0."
         );
         let restarting_says = with(|s| {
@@ -246,7 +290,7 @@ mod tests {
             s.detail = Some("The computer's own words.".into());
         });
         assert_eq!(
-            state_line(&restarting_says, NOW),
+            state_line(&restarting_says, NOW, &UTC),
             "The computer's own words."
         );
         let trial = with(|s| {
@@ -254,7 +298,7 @@ mod tests {
             phase(s, |version| UpdatePhase::Trial { version });
         });
         assert_eq!(
-            state_line(&trial, NOW),
+            state_line(&trial, NOW, &UTC),
             "zerohead 0.2.0 has just started. Runs begin again in a moment."
         );
         let done = with(|s| {
@@ -263,7 +307,7 @@ mod tests {
             s.result = Some("Updated to 0.2.0.".into());
             phase(s, |version| UpdatePhase::Done { version });
         });
-        assert_eq!(state_line(&done, NOW), "Updated to 0.2.0.");
+        assert_eq!(state_line(&done, NOW, &UTC), "Updated to 0.2.0.");
         // The next check's answer replaces a finished update's.
         let checked_after = with(|s| {
             s.running = "0.2.0".into();
@@ -273,7 +317,7 @@ mod tests {
             phase(s, |version| UpdatePhase::Done { version });
         });
         assert_eq!(
-            state_line(&checked_after, NOW),
+            state_line(&checked_after, NOW, &UTC),
             "zerohead 0.2.0. Up to date, checked 1 minute ago."
         );
         let went_back = with(|s| {
@@ -281,7 +325,7 @@ mod tests {
             s.result = Some("0.2.0 did not start, so zerohead went back to 0.1.4.".into());
         });
         assert_eq!(
-            state_line(&went_back, NOW),
+            state_line(&went_back, NOW, &UTC),
             "0.2.0 did not start, so zerohead went back to 0.1.4."
         );
         let unfinished = with(|s| {
@@ -289,7 +333,7 @@ mod tests {
             s.result = Some("The update to 0.2.0 did not finish.".into());
         });
         assert_eq!(
-            state_line(&unfinished, NOW),
+            state_line(&unfinished, NOW, &UTC),
             "The update to 0.2.0 did not finish."
         );
     }
@@ -323,5 +367,87 @@ mod tests {
             }
         });
         assert_eq!(holding_words(&downloading), None);
+    }
+
+    #[test]
+    fn the_end_of_an_update_says_its_date_in_the_devices_time_and_never_on_a_check() {
+        let ended = |result: &str, available: Option<&str>| {
+            with(|s| {
+                s.available = available.map(Into::into);
+                s.result = Some(result.into());
+                s.finished_at = Some(ENDED);
+            })
+        };
+        let plus_ten = TimeZone::fixed(Offset::from_hours(10).unwrap());
+        let done = ended("Updated to 0.2.0.", None);
+        assert_eq!(state_line(&done, NOW, &UTC), "Updated to 0.2.0 on 6 Dec.");
+        assert_eq!(
+            state_line(&done, NOW, &plus_ten),
+            "Updated to 0.2.0 on 7 Dec.",
+            "the device's own day"
+        );
+        assert_eq!(
+            state_line(
+                &ended("0.2.0 did not start, so zerohead went back to 0.1.4.", None),
+                NOW,
+                &UTC
+            ),
+            "0.2.0 did not start, so zerohead went back to 0.1.4 on 6 Dec."
+        );
+        assert_eq!(
+            state_line(
+                &ended("The update to 0.2.0 did not finish.", Some("0.2.0")),
+                NOW,
+                &UTC
+            ),
+            "The update to 0.2.0 did not finish on 6 Dec."
+        );
+        // An older computer sends no time: the words stand as they are.
+        let older = with(|s| {
+            s.available = None;
+            s.result = Some("Updated to 0.2.0.".into());
+        });
+        assert_eq!(state_line(&older, NOW, &UTC), "Updated to 0.2.0.");
+        // A check's words never carry it.
+        let check = with(|s| {
+            s.available = None;
+            s.result = Some("Up to date.".into());
+            s.checked_at = Some(NOW - 60_000);
+            s.finished_at = Some(ENDED);
+        });
+        assert_eq!(
+            state_line(&check, NOW, &UTC),
+            "zerohead 0.1.4. Up to date, checked 1 minute ago."
+        );
+    }
+
+    /// Home says the same as the app's `holdSentence`: while new runs wait for the ones going,
+    /// while zerohead restarts, and in the new version's first moments; nothing otherwise.
+    #[test]
+    fn home_follows_the_phases_that_hold_new_runs() {
+        let in_phase = |phase: UpdatePhase| {
+            with(|s| {
+                s.running = "0.2.0".into();
+                s.phase = phase;
+            })
+        };
+        let v = || "0.2.0".to_owned();
+        assert_eq!(
+            holding_words(&in_phase(UpdatePhase::Restarting { version: v() })).as_deref(),
+            Some("Holding new runs while zerohead restarts to update.")
+        );
+        assert_eq!(
+            holding_words(&in_phase(UpdatePhase::Trial { version: v() })).as_deref(),
+            Some("zerohead 0.2.0 has just started. New runs begin again in a moment.")
+        );
+        for quiet in [
+            UpdatePhase::Idle,
+            UpdatePhase::Checking,
+            UpdatePhase::Downloading { version: v() },
+            UpdatePhase::Ready { version: v() },
+            UpdatePhase::Done { version: v() },
+        ] {
+            assert_eq!(holding_words(&in_phase(quiet.clone())), None, "{quiet:?}");
+        }
     }
 }

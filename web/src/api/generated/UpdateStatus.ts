@@ -34,6 +34,12 @@ result?: string,
  */
 last_error?: string, 
 /**
+ * When the update that `result` tells about ended (ms since the epoch): it finished, went
+ * back or did not finish. Absent for any other result, and on a computer that does not
+ * record it (an older zerohead). Optional, so `API_LEVEL` did not change for it.
+ */
+finished_at?: number, 
+/**
  * More words about the phase, when it needs them.
  */
 detail?: string, 
