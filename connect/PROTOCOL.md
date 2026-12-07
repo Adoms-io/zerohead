@@ -503,7 +503,8 @@ Every binary WebSocket message uses a **5-byte big-endian header**:
 - The Durable Object configures `setWebSocketAutoResponse("ping", "pong")`.
 - Either side may send the UTF-8 **text** frame `"ping"` and will receive the UTF-8 text frame `"pong"` from Cloudflare's edge **without waking a hibernated Durable Object**.
 - Standard RFC 6455 control Ping/Pong frames are also answered by the edge without waking the DO.
-- Any text frame other than `"ping"` is rejected and closes the socket with `1003` (`unsupported_data`).
+- Any other text frame is rejected and closes the socket with `1003` (`unsupported_data`); the computer also takes `"pong"`, the answer to its own ping.
+- **The computer keeps its socket alive.** It sends `"ping"` every 30 seconds, and a socket on which it has heard nothing at all (no frame, no `"pong"`) for 90 seconds is treated as dead: the computer drops it and connects again at once. A socket can die without a close reaching the computer (the machine slept, the network changed), and without this the computer would go on showing itself online while the relay has it offline.
 
 ### 6.5 Limits
 
