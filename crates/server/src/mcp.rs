@@ -149,7 +149,7 @@ fn initialize(params: &Value) -> Value {
     json!({
         "protocolVersion": version,
         "capabilities": {"tools": {}},
-        "serverInfo": {"name": "zerohead", "version": env!("CARGO_PKG_VERSION")},
+        "serverInfo": {"name": "zerohead", "version": zerohead_core::version()},
     })
 }
 

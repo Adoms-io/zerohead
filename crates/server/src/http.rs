@@ -20,7 +20,7 @@ const PLACEHOLDER: &str = include_str!("placeholder.html");
 pub(crate) async fn health() -> Json<Health> {
     Json(Health {
         ok: true,
-        version: env!("CARGO_PKG_VERSION").to_owned(),
+        version: zerohead_core::version().to_owned(),
     })
 }
 

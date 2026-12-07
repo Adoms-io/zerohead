@@ -1,7 +1,11 @@
 //! The server's side of updating (`plan/10`, milestone 4): the `update.*` methods and event, the
 //! daily check, the hold around a download, the trial at start and the request `zerohead update`
-//! writes. Every test makes its own stand-in download server and its own release key; nothing
-//! reaches a real address, and nothing here swaps a program (that is milestone 5).
+//! writes, and, since milestone 5, what the server does after the hold: link the program, start
+//! the helper, keep the hold until its process stops, and give up when the helper never does. The
+//! service's unit is a [`FakeUnit`] that answers for the manager and records the helper it was
+//! asked to start; no test runs `systemctl`, and nothing here swaps a program (the helper does,
+//! `crates/cli/src/finish.rs`). Every test makes its own stand-in download server and its own
+//! release key; nothing reaches a real address.
 
 #![cfg(target_os = "linux")]
 
@@ -10,7 +14,8 @@ mod common;
 mod update_common;
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::{Client, PATIENCE, TestServer, fake_agent};
@@ -19,11 +24,76 @@ use update_common::{Bucket, Release, Server as Bucketd, program_saying};
 use zerohead_core::{AdapterKind, ErrorCode, UpdatePhase};
 use zerohead_runner::harness::InstallPlan;
 use zerohead_server::harness::HarnessOptions;
-use zerohead_server::update::{SOURCE_BUILD, UpdateOptions, UpdateTiming};
+use zerohead_server::update::{
+    Helper, NOT_RUN_BY_SERVICE, SOURCE_BUILD, Unit, UpdateOptions, UpdateTiming,
+};
 use zerohead_store::Store;
 
 const RUNNING: &str = env!("CARGO_PKG_VERSION");
 const NEXT: &str = "9.9.9";
+
+/// The service's unit as the manager says it. By default this process is its main process; a
+/// test makes it someone else's, or one the manager cannot be asked about.
+struct FakeUnit {
+    main_pid: Mutex<Result<u32, String>>,
+    helpers: Mutex<Vec<Helper>>,
+    cannot_start: AtomicBool,
+    /// The file whose presence is looked at each time the helper is stopped: the server deletes
+    /// the downloaded program when it gives up, so "still there" means the helper was stopped
+    /// first.
+    watch: Mutex<Option<PathBuf>>,
+    /// For each stop of the helper, whether the watched file was still there.
+    helper_stops: Mutex<Vec<bool>>,
+    /// How long `main_pid` takes to answer, as a slow service manager would.
+    main_pid_takes: Mutex<Duration>,
+}
+
+impl FakeUnit {
+    fn ours() -> Arc<FakeUnit> {
+        Arc::new(FakeUnit {
+            main_pid: Mutex::new(Ok(std::process::id())),
+            helpers: Mutex::default(),
+            cannot_start: AtomicBool::new(false),
+            watch: Mutex::default(),
+            helper_stops: Mutex::default(),
+            main_pid_takes: Mutex::default(),
+        })
+    }
+
+    fn started(&self) -> Vec<Helper> {
+        self.helpers.lock().unwrap().clone()
+    }
+}
+
+impl Unit for FakeUnit {
+    fn name(&self) -> &str {
+        "zerohead-test"
+    }
+
+    fn main_pid(&self) -> Result<u32, String> {
+        std::thread::sleep(*self.main_pid_takes.lock().unwrap());
+        self.main_pid.lock().unwrap().clone()
+    }
+
+    fn stop_helper(&self) -> Result<(), String> {
+        let there = self
+            .watch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|file| file.exists());
+        self.helper_stops.lock().unwrap().push(there);
+        Ok(())
+    }
+
+    fn start_helper(&self, helper: &Helper) -> Result<(), String> {
+        if self.cannot_start.load(Ordering::SeqCst) {
+            return Err("systemd-run said no".to_owned());
+        }
+        self.helpers.lock().unwrap().push(helper.clone());
+        Ok(())
+    }
+}
 
 /// A made-up bucket with one release in it, served on loopback, and a program in a folder of its
 /// own that the server believes is its file.
@@ -31,6 +101,7 @@ struct Site {
     bucket: Bucket,
     served: Bucketd,
     programs: tempfile::TempDir,
+    unit: Arc<FakeUnit>,
 }
 
 impl Site {
@@ -42,10 +113,13 @@ impl Site {
         let served = Bucketd::start(bucket.dir.path());
         let programs = tempfile::tempdir().unwrap();
         std::fs::write(programs.path().join("zerohead"), program_saying(RUNNING)).unwrap();
+        let unit = FakeUnit::ours();
+        *unit.watch.lock().unwrap() = Some(programs.path().join(".zerohead.new"));
         Site {
             bucket,
             served,
             programs,
+            unit,
         }
     }
 
@@ -80,6 +154,7 @@ impl Site {
             program: Some(self.programs.path().join("zerohead")),
             why_not: None,
             auto_applies: false,
+            unit: Some(self.unit.clone()),
             timing,
         }
     }
@@ -94,6 +169,18 @@ fn quick() -> UpdateTiming {
         auto_wait: Duration::from_secs(20),
         poll: Duration::from_millis(40),
         trial_cap: Duration::from_secs(3600),
+        // The helper is a fake that stops nothing: a test that wants the hold lifted makes this
+        // short.
+        helper_wait: Duration::from_secs(3600),
+    }
+}
+
+/// The timings with a short wait for the helper, so a fake helper that never stops the server is
+/// given up on within the test.
+fn giving_up_soon() -> UpdateTiming {
+    UpdateTiming {
+        helper_wait: Duration::from_millis(800),
+        ..quick()
     }
 }
 
@@ -314,18 +401,21 @@ async fn failed_checks_are_quiet_until_a_week_without_a_good_answer() {
 }
 
 #[tokio::test]
-async fn the_daily_check_runs_by_mode_and_downloads_nothing_by_itself_until_the_swap_exists() {
-    // Off: nothing is asked.
+async fn the_daily_check_runs_by_mode_and_only_automatic_mode_goes_on_to_update() {
+    // Off: nothing is asked. The mode is set before the server starts, so the first check cannot
+    // come before it.
     let site = Site::good();
     let server = TestServer::start_with(|config| {
+        Store::open(&config.home)
+            .unwrap()
+            .set_update_mode(zerohead_store::UpdateMode::Off)
+            .unwrap();
         config.update = site.options(UpdateTiming {
             first_check: Duration::from_millis(50),
             ..quick()
         })
     })
     .await;
-    let mut client = server.client().await;
-    client.ok("update.set_mode", json!({"mode": "off"})).await;
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(site.requests(), 0, "mode off asks nothing by itself");
     server.stop().await;
@@ -356,37 +446,77 @@ async fn the_daily_check_runs_by_mode_and_downloads_nothing_by_itself_until_the_
     );
     let said = status(&mut client).await;
     assert_eq!(said["phase"], json!({"state": "idle"}));
-    // The owner asks: now it downloads, waits for no run, and stops at ready.
+    // The owner asks: now it downloads, waits for no run, and hands over to the helper.
     client.ok("update.apply", json!({})).await;
-    let ready = until_phase(&mut client, "ready").await;
-    assert_eq!(ready["phase"]["version"], NEXT);
-    assert!(
-        ready["detail"]
-            .as_str()
-            .unwrap()
-            .contains("cannot finish an update yet")
+    let restarting = until_phase(&mut client, "restarting").await;
+    assert_eq!(restarting["phase"]["version"], NEXT);
+    assert_eq!(
+        restarting["detail"],
+        "Restarting to finish the update to 9.9.9."
     );
     assert_eq!(site.archive_requests(), 1);
     assert!(
-        !site.new_file().exists(),
-        "the downloaded program is deleted at ready"
+        site.new_file().exists(),
+        "the downloaded program is the helper's now"
     );
+    let program = site.programs.path().join("zerohead");
+    let previous = site.programs.path().join(".zerohead.previous");
     assert_eq!(
-        std::fs::read(site.programs.path().join("zerohead")).unwrap(),
+        std::fs::read(&program).unwrap(),
         program_saying(RUNNING),
-        "the program itself was never changed"
+        "the server never swaps the program itself: the helper does"
+    );
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            std::fs::metadata(&previous).unwrap().ino(),
+            std::fs::metadata(&program).unwrap().ino(),
+            "`.zerohead.previous` is a hard link to the program that runs"
+        );
+    }
+    assert_eq!(
+        site.unit.started(),
+        [Helper {
+            program: previous,
+            to: NEXT.to_owned(),
+            home: server.server.store().root().to_owned(),
+        }]
     );
     server.stop().await;
 
-    // Automatic, until milestone 5 has a swap: the daily check finds the release and says so, and
-    // stops there. It downloads nothing and holds nothing, every day, for nothing.
+    // Automatic: the daily check finds the release, downloads it, holds and hands over to the
+    // helper, with nothing asked of the owner.
     let site = Site::good();
     let server = TestServer::start_with({
         let timing = UpdateTiming {
             first_check: Duration::from_millis(200),
             ..quick()
         };
-        |config| config.update = site.options(timing)
+        |config| {
+            config.update = site.options(timing);
+            config.update.auto_applies = true;
+        }
+    })
+    .await;
+    let mut client = server.client().await;
+    until_phase(&mut client, "restarting").await;
+    assert_eq!(site.archive_requests(), 1);
+    assert_eq!(site.unit.started().len(), 1);
+    server.stop().await;
+
+    // Automatic where the service cannot update this server: the check says so and nothing is
+    // downloaded or held, every day, for nothing.
+    let site = Site::good();
+    *site.unit.main_pid.lock().unwrap() = Ok(std::process::id() + 1);
+    let server = TestServer::start_with({
+        let timing = UpdateTiming {
+            first_check: Duration::from_millis(200),
+            ..quick()
+        };
+        |config| {
+            config.update = site.options(timing);
+            config.update.auto_applies = true;
+        }
     })
     .await;
     let mut client = server.client().await;
@@ -395,11 +525,7 @@ async fn the_daily_check_runs_by_mode_and_downloads_nothing_by_itself_until_the_
     })
     .await;
     tokio::time::sleep(Duration::from_millis(600)).await;
-    assert_eq!(
-        site.archive_requests(),
-        0,
-        "automatic mode downloads nothing yet"
-    );
+    assert_eq!(site.archive_requests(), 0, "nothing downloaded");
     assert_eq!(status(&mut client).await["phase"], json!({"state": "idle"}));
     // A run still starts: nothing is held.
     let (company, ada) = company_with_agent(&mut client, "text_only").await;
@@ -430,7 +556,7 @@ async fn a_source_build_never_asks_by_itself() {
 async fn an_update_waits_for_a_run_that_is_going_and_never_cancels_it() {
     let site = Site::good();
     let server = TestServer::start_with(|config| {
-        config.update = site.options(quick());
+        config.update = site.options(giving_up_soon());
         config.engine.run_timeout = Duration::from_secs(3);
     })
     .await;
@@ -457,8 +583,22 @@ async fn an_update_waits_for_a_run_that_is_going_and_never_cancels_it() {
     );
     assert_eq!(status(&mut client).await["phase"]["state"], "waiting");
 
-    // The run ends by its own limit; the update reaches ready; the held wakeup runs once.
-    until_phase(&mut client, "ready").await;
+    // The run ends by its own limit and the update hands over to the helper, which (a fake) never
+    // stops the server: the hold stays until it is given up on, and then the held wakeup runs
+    // once.
+    until_phase(&mut client, "restarting").await;
+    assert_eq!(
+        site.unit.started().len(),
+        1,
+        "the helper started after the run ended"
+    );
+    let held = runs(&mut client, &company).await;
+    assert_eq!(
+        held.len(),
+        1,
+        "the hold goes on while the helper has it: {held:?}"
+    );
+    until_phase(&mut client, "idle").await;
     eventually("the wakeup made during the hold ran", async || {
         let all = runs(&mut client, &company).await;
         all.len() == 2
@@ -491,7 +631,6 @@ async fn an_update_waits_for_a_run_that_is_going_and_never_cancels_it() {
 
 #[tokio::test]
 async fn automatic_mode_waits_for_a_moment_with_no_run_before_it_holds() {
-    // Milestone 5 turns `auto_applies` on; until then only this test does.
     let site = Site::good();
     let server = TestServer::start_with(|config| {
         config.update = site.options(UpdateTiming {
@@ -524,8 +663,8 @@ async fn automatic_mode_waits_for_a_moment_with_no_run_before_it_holds() {
         "downloading",
         "`waiting` means runs are held: it is not said while they are not"
     );
-    // Both end by their own limit, a moment with no run comes, and the update reaches ready.
-    until_phase(&mut client, "ready").await;
+    // Both end by their own limit, a moment with no run comes, and the update hands over.
+    until_phase(&mut client, "restarting").await;
     let all = runs(&mut client, &company).await;
     assert!(
         all.iter().all(|run| run["status"] != "cancelled"),
@@ -576,7 +715,7 @@ async fn an_agent_tool_install_going_keeps_the_update_waiting() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(status(&mut client).await["phase"]["state"], "waiting");
     std::fs::write(&release, "").unwrap();
-    until_phase(&mut client, "ready").await;
+    until_phase(&mut client, "restarting").await;
     server.stop().await;
 }
 
@@ -692,7 +831,7 @@ async fn a_server_that_starts_on_trial_runs_nothing_until_done_or_three_minutes(
 }
 
 #[tokio::test]
-async fn a_request_written_in_the_database_is_taken_once_and_followed_to_ready() {
+async fn a_request_written_in_the_database_is_taken_once_and_handed_to_the_helper() {
     let site = Site::good();
     let server = TestServer::start_with(|config| config.update = site.options(quick())).await;
     let mut client = server.client().await;
@@ -701,7 +840,7 @@ async fn a_request_written_in_the_database_is_taken_once_and_followed_to_ready()
         .store()
         .request_update(zerohead_core::now_ms())
         .unwrap();
-    until_phase(&mut client, "ready").await;
+    until_phase(&mut client, "restarting").await;
     let state = server.server.store().update_state().unwrap();
     assert_eq!(state.requested_at, None, "the request was taken");
     assert_eq!(site.archive_requests(), 1);
@@ -835,7 +974,7 @@ async fn a_check_during_the_trial_is_answered_and_the_trial_goes_on() {
 async fn an_agent_tool_install_is_refused_while_an_update_holds_runs() {
     let site = Site::good();
     let command = "true".to_owned();
-    let options = site.options(quick());
+    let options = site.options(giving_up_soon());
     let server = TestServer::start_unconnected_with({
         let command = command.clone();
         move |config| {
@@ -888,8 +1027,18 @@ async fn an_agent_tool_install_is_refused_while_an_update_holds_runs() {
         .unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict);
     assert!(error.message.contains("zerohead is updating"), "{error:?}");
-    // When the update is over, the install is allowed again.
-    until_phase(&mut client, "ready").await;
+    // While the helper has the server, still refused; when the update is over (given up on, with a
+    // fake helper), the install is allowed again.
+    until_phase(&mut client, "restarting").await;
+    let error = client
+        .call(
+            "harness.install",
+            json!({"harness": "codex", "confirm": command}),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("zerohead is updating"), "{error:?}");
+    until_phase(&mut client, "idle").await;
     client
         .ok(
             "harness.install",
@@ -963,10 +1112,10 @@ async fn a_request_refused_while_an_update_is_going_leaves_the_running_updates_w
         None,
         "a refusal is not the running update's error"
     );
-    until_phase(&mut client, "ready").await;
+    until_phase(&mut client, "restarting").await;
     assert!(
-        !site.new_file().exists(),
-        "the download is gone by the time ready is said"
+        site.new_file().exists(),
+        "the download is the helper's by the time `restarting` is said"
     );
     server.stop().await;
 }
@@ -983,6 +1132,292 @@ async fn a_program_that_cannot_set_up_checking_says_why_and_not_that_it_is_a_sou
     assert_eq!(
         said["why_not"],
         "zerohead could not set up checking for updates."
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn the_hold_stays_on_while_the_helper_has_the_server_and_through_the_stop() {
+    let site = Site::good();
+    let server = TestServer::start_with(|config| config.update = site.options(quick())).await;
+    let mut client = server.client().await;
+    let (company, ada) = company_with_agent(&mut client, "text_only").await;
+    client.ok("update.apply", json!({})).await;
+    until_phase(&mut client, "restarting").await;
+    assert_eq!(site.unit.started().len(), 1);
+
+    // Held for as long as the helper has the server: nothing starts, `run_now` makes no wakeup,
+    // an agent tool install is refused, and a task's wakeup waits.
+    task_for(&mut client, &company, &ada, "Made while the helper works").await;
+    let error = client
+        .call(
+            "agents.run_now",
+            json!({"company_id": company, "agent_id": ada["id"]}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains("zerohead is updating"), "{error:?}");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(runs(&mut client, &company).await.is_empty());
+    assert_eq!(status(&mut client).await["phase"]["state"], "restarting");
+
+    // The helper stops the server: the hold is not lifted on the way down, and the downloaded
+    // program is left for the helper to put in place.
+    let store = server.server.store().clone();
+    server.stop().await;
+    assert!(
+        site.new_file().exists(),
+        "the helper renames it; the server must not delete it"
+    );
+    assert!(site.programs.path().join(".zerohead.previous").exists());
+    let after = store.update_state().unwrap();
+    assert_eq!(
+        after.phase,
+        UpdatePhase::Restarting {
+            version: NEXT.into()
+        },
+        "the phase stays: the helper writes the next one"
+    );
+    assert_eq!(after.skip, None, "nothing was given up");
+}
+
+#[tokio::test]
+async fn a_helper_that_never_stops_the_server_is_given_up_on_and_the_hold_is_lifted() {
+    let site = Site::good();
+    let server =
+        TestServer::start_with(|config| config.update = site.options(giving_up_soon())).await;
+    let mut client = server.client().await;
+    let (company, ada) = company_with_agent(&mut client, "text_only").await;
+    client.ok("update.apply", json!({})).await;
+    until_phase(&mut client, "restarting").await;
+    task_for(&mut client, &company, &ada, "Waits for the hold").await;
+
+    let said = until_phase(&mut client, "idle").await;
+    assert_eq!(said["result"], "The update to 9.9.9 did not finish.");
+    assert!(
+        !site.new_file().exists(),
+        "the downloaded program is deleted when the update is given up"
+    );
+    assert!(
+        said.get("available").is_none(),
+        "not tried again by itself: {said}"
+    );
+    assert_eq!(
+        server
+            .server
+            .store()
+            .update_state()
+            .unwrap()
+            .skip
+            .as_deref(),
+        Some("9.9.9+unfinished"),
+        "not tried again by itself, but the owner may press Update"
+    );
+    assert_eq!(
+        *site.unit.helper_stops.lock().unwrap(),
+        [true],
+        "the helper's unit is stopped once, before the program is deleted and the hold lifted"
+    );
+    // The hold is lifted: the wakeup made during it runs, once, and `run_now` works again.
+    eventually("the held wakeup ran", async || {
+        !runs(&mut client, &company).await.is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(runs(&mut client, &company).await.len(), 1);
+    // The program file never changed.
+    assert_eq!(
+        std::fs::read(site.programs.path().join("zerohead")).unwrap(),
+        program_saying(RUNNING)
+    );
+    // The owner may press Update again (`plan/10` §5 step 4): this version is tried again.
+    client.ok("update.apply", json!({})).await;
+    eventually("a second helper was started", async || {
+        site.unit.started().len() == 2
+    })
+    .await;
+    assert_eq!(site.archive_requests(), 2, "downloaded again");
+    assert_eq!(
+        server.server.store().update_state().unwrap().skip,
+        None,
+        "pressing Update forgot the unfinished mark"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_helper_that_cannot_be_started_stops_the_update_at_once_and_holds_nothing() {
+    let site = Site::good();
+    site.unit.cannot_start.store(true, Ordering::SeqCst);
+    let server = TestServer::start_with(|config| config.update = site.options(quick())).await;
+    let mut client = server.client().await;
+    let (company, ada) = company_with_agent(&mut client, "text_only").await;
+    client.ok("update.apply", json!({})).await;
+    eventually("the update ended", async || {
+        let said = status(&mut client).await;
+        said["phase"]["state"] == "idle"
+            && said["result"]
+                .as_str()
+                .is_some_and(|r| r.contains("Could not start the update"))
+    })
+    .await;
+    assert!(!site.new_file().exists());
+    assert_eq!(
+        server
+            .server
+            .store()
+            .update_state()
+            .unwrap()
+            .skip
+            .as_deref(),
+        Some("9.9.9+unfinished")
+    );
+    assert!(
+        site.unit.helper_stops.lock().unwrap().is_empty(),
+        "no helper was started, so none is stopped"
+    );
+    // Not held.
+    task_for(&mut client, &company, &ada, "Not held").await;
+    eventually("a run started", async || {
+        !runs(&mut client, &company).await.is_empty()
+    })
+    .await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_version_that_was_rolled_back_stays_skipped_even_when_the_owner_presses_update() {
+    // The helper's rollback writes the plain version as the skip; only "did not finish" is
+    // something the owner may try again.
+    let site = Site::good();
+    let server = TestServer::start_with(|config| config.update = site.options(quick())).await;
+    let mut client = server.client().await;
+    server.server.store().set_update_skip(Some(NEXT)).unwrap();
+    client.ok("update.apply", json!({})).await;
+    eventually("the update ended", async || {
+        let said = status(&mut client).await;
+        said["phase"]["state"] == "idle"
+            && said["result"]
+                .as_str()
+                .is_some_and(|r| r.contains("was skipped"))
+    })
+    .await;
+    assert_eq!(site.archive_requests(), 0, "not downloaded");
+    assert!(site.unit.started().is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_slow_service_manager_does_not_stall_the_servers_start() {
+    // `unit_why_not` asks the manager once at start; on a single thread a blocking ask would
+    // freeze every task of the server for as long as the manager takes.
+    let site = Site::good();
+    *site.unit.main_pid_takes.lock().unwrap() = Duration::from_millis(1500);
+    let stalled = Arc::new(Mutex::new(Duration::ZERO));
+    let ticking = {
+        let stalled = stalled.clone();
+        tokio::spawn(async move {
+            let mut last = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let now = tokio::time::Instant::now();
+                let mut worst = stalled.lock().unwrap();
+                *worst = (*worst).max(now - last);
+                last = now;
+            }
+        })
+    };
+    // The ticker runs before the server starts, or its first tick would come after any stall.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let server = TestServer::start_with(|config| config.update = site.options(quick())).await;
+    ticking.abort();
+    let worst = *stalled.lock().unwrap();
+    assert!(
+        worst < Duration::from_millis(1000),
+        "the async threads were blocked for {worst:?}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_server_the_service_does_not_run_never_swaps_itself() {
+    // Another process is the unit's main one (a `zerohead serve` in a terminal with the unit's
+    // name in its environment), the unit cannot be asked, or there is no unit at all.
+    type Case = (&'static str, Box<dyn Fn(&Site)>, bool);
+    let cases: [Case; 3] = [
+        (
+            "someone else's process",
+            Box::new(|site| *site.unit.main_pid.lock().unwrap() = Ok(std::process::id() + 1)),
+            true,
+        ),
+        (
+            "no process at all",
+            Box::new(|site| *site.unit.main_pid.lock().unwrap() = Ok(0)),
+            true,
+        ),
+        (
+            "the manager cannot be asked",
+            Box::new(|site| *site.unit.main_pid.lock().unwrap() = Err("no bus".into())),
+            false,
+        ),
+    ];
+    for (what, arrange, says_not_run) in cases {
+        let site = Site::good();
+        arrange(&site);
+        let server = TestServer::start_with(|config| config.update = site.options(quick())).await;
+        let mut client = server.client().await;
+        let said = status(&mut client).await;
+        assert_eq!(said["can_update"], false, "{what}");
+        let why = said["why_not"].as_str().unwrap();
+        if says_not_run {
+            assert_eq!(why, NOT_RUN_BY_SERVICE, "{what}");
+        } else {
+            assert!(
+                why.contains("could not ask its service manager"),
+                "{what}: {why}"
+            );
+        }
+        let error = client.call("update.apply", json!({})).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict, "{what}");
+        assert_eq!(error.message, why, "{what}");
+        // A request from `zerohead update` is taken and answered in the same words.
+        server
+            .server
+            .store()
+            .request_update(zerohead_core::now_ms())
+            .unwrap();
+        eventually("the request was answered", async || {
+            let state = server.server.store().update_state().unwrap();
+            state.requested_at.is_none() && state.result.as_deref() == Some(why)
+        })
+        .await;
+        assert_eq!(site.archive_requests(), 0, "{what}: nothing downloaded");
+        assert!(site.unit.started().is_empty(), "{what}: no helper");
+        assert_eq!(status(&mut client).await["phase"]["state"], "idle");
+        // Checking is still allowed.
+        assert_eq!(
+            client.ok("update.check", json!({})).await["available"],
+            NEXT
+        );
+        server.stop().await;
+    }
+
+    // No unit in the options at all (a terminal's `zerohead serve`).
+    let site = Site::good();
+    let server = TestServer::start_with(|config| {
+        config.update = site.options(quick());
+        config.update.unit = None;
+    })
+    .await;
+    let mut client = server.client().await;
+    let said = status(&mut client).await;
+    assert_eq!(said["can_update"], false);
+    assert_eq!(said["why_not"], NOT_RUN_BY_SERVICE);
+    // A unit written before the service named itself (every 0.1.x install) is told how to fix it.
+    assert!(
+        NOT_RUN_BY_SERVICE.contains("`zerohead service install`"),
+        "{NOT_RUN_BY_SERVICE}"
     );
     server.stop().await;
 }

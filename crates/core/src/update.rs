@@ -4,6 +4,28 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+/// The version this program reports (`--version`, `/api/health`, `auth.login`, the updater's own
+/// version). It is the package version, always, except in a program built for the end-to-end run of
+/// updating (`scripts/test-update.sh`), where the feature `test-version` lets that program say
+/// another one. A release build never has the feature (`scripts/check-release-features.sh`).
+pub fn version() -> &'static str {
+    #[cfg(feature = "test-version")]
+    if let Some(version) = TEST_VERSION.get() {
+        return version;
+    }
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(feature = "test-version")]
+static TEST_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Only with the feature `test-version`: the version this program reports from now on. Call once,
+/// at the start of `main`.
+#[cfg(feature = "test-version")]
+pub fn set_test_version(version: &str) {
+    let _ = TEST_VERSION.set(version.to_owned());
+}
+
 /// How the install updates itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -50,9 +72,12 @@ pub enum UpdatePhase {
     Downloading { version: String },
     /// Downloaded; new runs are held, and the update waits for the runs going to end.
     Waiting { version: String },
-    /// Downloaded and checked and no run was going. Until the swap exists (`plan/10` §9, M5) this
-    /// is where an update stops.
+    /// Downloaded and checked and no run was going. Milestone 4 stopped here; since milestone 5 the
+    /// server goes on to `Restarting`, and only a database an older server left says `ready`.
     Ready { version: String },
+    /// The helper was started (`plan/10` §4): the server holds new runs until its process stops,
+    /// and the helper stops it, copies the data, swaps the program and starts the new one.
+    Restarting { version: String },
     /// The new program started and is on trial: it starts no run until the update is `Done`.
     Trial { version: String },
     /// The trial is over.
@@ -68,6 +93,16 @@ impl UpdatePhase {
         )
     }
 
+    /// Whether an update is in the helper's hands or on trial: it has not ended yet. `Checking`,
+    /// `Downloading` and `Waiting` are the server's own steps ([`is_going`](Self::is_going)).
+    pub fn is_in_progress(&self) -> bool {
+        self.is_going()
+            || matches!(
+                self,
+                UpdatePhase::Restarting { .. } | UpdatePhase::Trial { .. }
+            )
+    }
+
     /// The text kept in the database: `idle`, `checking`, or `<name>: <version>`.
     pub fn to_text(&self) -> String {
         match self {
@@ -76,6 +111,7 @@ impl UpdatePhase {
             UpdatePhase::Downloading { version } => format!("downloading: {version}"),
             UpdatePhase::Waiting { version } => format!("waiting: {version}"),
             UpdatePhase::Ready { version } => format!("ready: {version}"),
+            UpdatePhase::Restarting { version } => format!("restarting: {version}"),
             UpdatePhase::Trial { version } => format!("trial: {version}"),
             UpdatePhase::Done { version } => format!("done: {version}"),
         }
@@ -100,6 +136,7 @@ impl UpdatePhase {
             "downloading" => Some(UpdatePhase::Downloading { version }),
             "waiting" => Some(UpdatePhase::Waiting { version }),
             "ready" => Some(UpdatePhase::Ready { version }),
+            "restarting" => Some(UpdatePhase::Restarting { version }),
             "trial" => Some(UpdatePhase::Trial { version }),
             "done" => Some(UpdatePhase::Done { version }),
             _ => None,
@@ -164,6 +201,9 @@ mod tests {
                 version: version.clone(),
             },
             UpdatePhase::Ready {
+                version: version.clone(),
+            },
+            UpdatePhase::Restarting {
                 version: version.clone(),
             },
             UpdatePhase::Trial {

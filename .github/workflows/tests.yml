@@ -106,3 +106,9 @@ jobs:
 
       - name: Install test
         run: scripts/test-install.sh --program target/debug/zerohead
+
+      # A service updated three times in a temporary home: a good release, a broken one it goes
+      # back from, and one asked for while a run is going. It skips, saying why, where there is no
+      # user service manager. The program has the `test-update` feature that no release has.
+      - name: Update test
+        run: scripts/test-update.sh
