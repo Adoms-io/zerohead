@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Clear;
 use zerohead_core::connect::{PairingPhase, RelayState};
 use zerohead_core::harness::{HarnessInfo, HarnessState, InstallState, SignIn};
+use zerohead_core::update::UpdateMode;
 
 use crate::computers::Computers;
 use crate::memory_ui::{
@@ -88,6 +89,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
         Section::Pair => pair(&mut lines, s, &view, width, now_ms, palette),
         Section::Computers => computers(&mut lines, s, &view, width, now_ms, palette),
         Section::Tools => tools(&mut lines, s, width, palette),
+        Section::Updates => updates(&mut lines, s, &view, width, now_ms, palette),
     };
     paint_scrolled(frame, area, lines, selected_row, palette);
     match s.overlay.as_ref() {
@@ -128,6 +130,9 @@ pub fn keybar(app: &AppState) -> String {
         Section::Tools => {
             "j/k Move  c Check  o Connect  d Disconnect  i Install  p Path  r Reload  Esc Back"
                 .into()
+        }
+        Section::Updates => {
+            "c Check now  u Update now  o Off  n Notify  a Automatic  r Reload  Esc Back".into()
         }
     }
 }
@@ -213,6 +218,15 @@ fn overview(
                         .filter(|h| h.state == HarnessState::Connected)
                         .count();
                     format!("{n} of {} connected", t.len())
+                })
+                .unwrap_or_default(),
+            Section::Updates => s
+                .updates
+                .data
+                .as_ref()
+                .map(|u| match &u.available {
+                    Some(version) => format!("{version} available"),
+                    None => crate::updates::mode_words(u.mode).to_lowercase(),
                 })
                 .unwrap_or_default(),
             Section::Overview => String::new(),
@@ -534,6 +548,72 @@ fn computers(
         ));
     }
     selected
+}
+
+/// Settings → Updates: one line of state, then the mode and the two buttons. Plain text: an update
+/// never needs the owner, so nothing here is amber.
+fn updates(
+    lines: &mut Vec<Line<'static>>,
+    s: &Settings,
+    view: &SettingsView<'_>,
+    width: usize,
+    now_ms: i64,
+    palette: &Palette,
+) -> usize {
+    if load_note(lines, &s.updates, "the update state", palette) {
+        return 0;
+    }
+    let Some(status) = s.updates.data.as_ref() else {
+        return 0;
+    };
+    for part in wrap_plain(
+        &clean(&crate::updates::state_line(status, now_ms)),
+        width.max(1),
+    ) {
+        lines.push(text_line(part, palette));
+    }
+    if !status.can_update {
+        let why = status
+            .why_not
+            .as_deref()
+            .unwrap_or("It cannot update itself here.");
+        for part in wrap_plain(&clean(why), width.max(1)) {
+            lines.push(muted_line(part, palette));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines.push(bold("Mode", palette));
+    for (mode, key) in [
+        (UpdateMode::Off, 'o'),
+        (UpdateMode::Notify, 'n'),
+        (UpdateMode::Auto, 'a'),
+    ] {
+        let current = if status.mode == mode { "(current)" } else { "" };
+        lines.push(text_line(
+            fit(
+                &format!(
+                    "  {key}  {:<10} {:<9} {}",
+                    crate::updates::mode_words(mode),
+                    current,
+                    crate::updates::mode_help(mode)
+                ),
+                width,
+            ),
+            palette,
+        ));
+    }
+    lines.push(Line::raw(""));
+    if view.remote {
+        lines.push(muted_line(ON_THE_COMPUTER, palette));
+    } else if crate::updates::in_progress(status) || s.update_busy {
+        lines.push(muted_line("One moment.", palette));
+    } else {
+        lines.push(text_line("c  Check now", palette));
+        if status.available.is_some() && status.can_update {
+            lines.push(text_line("u  Update now. You are asked first.", palette));
+        }
+    }
+    0
 }
 
 fn state_words(tool: &HarnessInfo) -> &'static str {

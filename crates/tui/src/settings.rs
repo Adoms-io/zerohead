@@ -25,12 +25,14 @@ use zerohead_core::rpc::{
     HarnessParams, HarnessResult, HarnessesResult, RemoteResult, RemotesListResult,
     RemotesRemoveParams, RemotesRenameParams,
 };
+use zerohead_core::update::{UpdateMode, UpdateStatus};
 use zerohead_core::{AdapterKind, Device, DeviceId, RemoteComputer, RemoteId};
 
 use crate::client::RpcClient;
 use crate::confirm::{Confirm, ConfirmKey};
 use crate::connectors::Masked;
 use crate::keys::{WritesOnPress, edit_line, held_confirm};
+use crate::updates::{UPDATE_API_LEVEL, UpdateCall};
 
 /// From this level a computer can pair a device by code (`PAIR_API_LEVEL`), and from this level
 /// it has agent tools (`HARNESS_API_LEVEL`).
@@ -344,6 +346,8 @@ pub enum SettingsCall {
         harness: AdapterKind,
         command: String,
     },
+    /// `update.status`, `update.check`, `update.apply` and `update.set_mode` (API level 8).
+    Update(UpdateCall),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -389,6 +393,8 @@ pub enum SettingsResult {
         action: ToolAction,
         result: Result<Box<(HarnessInfo, Option<String>)>, String>,
     },
+    /// What every `update.*` call answers: the status.
+    Update(UpdateCall, Result<Box<UpdateStatus>, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -546,6 +552,9 @@ pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
                 .call::<_, HarnessResult>("harness.disconnect", &HarnessParams { harness })
                 .await,
         ),
+        SettingsCall::Update(call) => {
+            SettingsResult::Update(call, crate::updates::execute(client, call).await)
+        }
         SettingsCall::InstallTool { harness, command } => tool(
             harness,
             ToolAction::Install,
@@ -632,6 +641,7 @@ pub enum Section {
     Pair,
     Computers,
     Tools,
+    Updates,
 }
 
 impl Section {
@@ -643,6 +653,7 @@ impl Section {
             Section::Pair => "Pair a device",
             Section::Computers => "Other computers",
             Section::Tools => "Agent tools",
+            Section::Updates => "Updates",
         }
     }
 }
@@ -720,6 +731,9 @@ pub enum ConfirmKind {
     Disconnect {
         harness: AdapterKind,
     },
+    Update {
+        version: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -763,6 +777,11 @@ pub struct Settings {
     pub devices: Load<Vec<Device>>,
     pub connect: Load<ConnectData>,
     pub tools: Load<Vec<HarnessInfo>>,
+    /// `update.status` of the computer on show (API level 8), kept current by `update.changed`.
+    /// Home reads it too.
+    pub updates: Load<UpdateStatus>,
+    /// An `update.*` call is going: Check now, Update now and a mode wait for its answer.
+    pub update_busy: bool,
     /// Tools already looked at once on open. A failed check is never asked again.
     pub checked: HashSet<AdapterKind>,
     pub overlay: Option<Overlay>,
@@ -785,6 +804,8 @@ impl Default for Settings {
             devices: Load::default(),
             connect: Load::default(),
             tools: Load::default(),
+            updates: Load::default(),
+            update_busy: false,
             checked: HashSet::new(),
             overlay: None,
             shown: None,
@@ -806,6 +827,9 @@ pub fn overview_rows(view: &SettingsView<'_>) -> Vec<(Section, char)> {
     }
     if view.api_level >= HARNESS_API_LEVEL {
         rows.push((Section::Tools, 't'));
+    }
+    if view.api_level >= UPDATE_API_LEVEL {
+        rows.push((Section::Updates, 'u'));
     }
     rows
 }
@@ -855,6 +879,13 @@ impl Settings {
         }
     }
 
+    /// `update.changed`, or an answer that carries the status: it moved on.
+    pub fn note_update_status(&mut self, status: &UpdateStatus) {
+        self.updates.data = Some(status.clone());
+        self.updates.loading = false;
+        self.updates.error = None;
+    }
+
     /// A `connect.changed` event: the status moved on.
     pub fn note_connect_status(&mut self, status: &ConnectStatus) {
         let default = self
@@ -867,17 +898,26 @@ impl Settings {
 
     /// What a section asks for when it opens, once.
     pub fn open_calls(&mut self, section: Section, view: &SettingsView<'_>) -> Vec<SettingsCall> {
-        self.open_calls_for(section, view.api_level >= HARNESS_API_LEVEL)
+        self.open_calls_for(
+            section,
+            view.api_level >= HARNESS_API_LEVEL,
+            view.api_level >= UPDATE_API_LEVEL,
+        )
     }
 
     /// Asks again for the devices and the Connect status of the section on show, never the tools.
     fn reload_basic(&mut self) -> Vec<SettingsCall> {
         self.devices.asked = false;
         self.connect.asked = false;
-        self.open_calls_for(self.section, false)
+        self.open_calls_for(self.section, false, false)
     }
 
-    fn open_calls_for(&mut self, section: Section, tools_ok: bool) -> Vec<SettingsCall> {
+    fn open_calls_for(
+        &mut self,
+        section: Section,
+        tools_ok: bool,
+        updates_ok: bool,
+    ) -> Vec<SettingsCall> {
         let mut calls = Vec::new();
         let wants_devices = matches!(section, Section::Overview | Section::Device);
         let wants_connect = matches!(section, Section::Overview | Section::Access | Section::Pair);
@@ -894,6 +934,11 @@ impl Settings {
             self.tools.begin();
             calls.push(SettingsCall::LoadTools);
         }
+        let wants_updates = matches!(section, Section::Overview | Section::Updates) && updates_ok;
+        if wants_updates && !self.updates.asked {
+            self.updates.begin();
+            calls.push(SettingsCall::Update(UpdateCall::Load));
+        }
         calls
     }
 
@@ -902,6 +947,7 @@ impl Settings {
         self.devices.asked = false;
         self.connect.asked = false;
         self.tools.asked = false;
+        self.updates.asked = false;
         self.open_calls(self.section, view)
     }
 
@@ -1044,6 +1090,44 @@ impl Settings {
                 self.tools.done(result, "the agent tools");
                 self.index_in_range();
                 applied.calls = self.unchecked_present();
+            }
+            SettingsResult::Update(call, result) => {
+                // A read that answers while a change is going must not free that change's
+                // controls early.
+                if call != UpdateCall::Load {
+                    self.update_busy = false;
+                }
+                let own_overlay = matches!(
+                    self.overlay,
+                    Some(Overlay::Confirm(Confirm {
+                        kind: ConfirmKind::Update { .. },
+                        ..
+                    }))
+                );
+                match result {
+                    Ok(status) => {
+                        if own_overlay && call == UpdateCall::Apply {
+                            self.close_overlay();
+                        }
+                        self.note_update_status(&status);
+                    }
+                    Err(message) => {
+                        let message = if message.trim().is_empty() {
+                            "That did not work. Nothing was changed.".to_owned()
+                        } else {
+                            message
+                        };
+                        self.updates.loading = false;
+                        if own_overlay && call == UpdateCall::Apply {
+                            self.fail_overlay(&message);
+                        } else {
+                            if self.updates.data.is_none() {
+                                self.updates.error = Some(message.clone());
+                            }
+                            applied.notice = Some(message);
+                        }
+                    }
+                }
             }
             SettingsResult::Tool {
                 harness,
@@ -1209,6 +1293,7 @@ impl Settings {
             (Section::Pair, _) => self.pair_key(key, view),
             (Section::Computers, _) => self.computers_key(key, view),
             (Section::Tools, _) => self.tools_key(key, view),
+            (Section::Updates, _) => self.updates_key(key, view),
         }
     }
 
@@ -1442,6 +1527,74 @@ impl Settings {
         }
     }
 
+    /// `c` Check now, `u` Update now (behind a confirmation), `o` / `n` / `a` the mode. Enter and
+    /// Space do nothing here, so a held key can never change anything. A remembered computer
+    /// shows the state only (`plan/10` §6, remote devices).
+    fn updates_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
+        let KeyCode::Char(ch @ ('c' | 'u' | 'o' | 'n' | 'a')) = key.code else {
+            return None;
+        };
+        if view.remote {
+            return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
+        }
+        let status = self.updates.data.clone()?;
+        if self.update_busy || crate::updates::in_progress(&status) {
+            if matches!(ch, 'o' | 'n' | 'a') && crate::updates::in_progress(&status) {
+                // Nothing is sent: the mode waits for the update to end.
+                return Some(SettingsEffect::Notice(
+                    "The mode can be changed when the update is done.".into(),
+                ));
+            }
+            return Some(SettingsEffect::Handled);
+        }
+        let call = match ch {
+            'c' => UpdateCall::Check,
+            'u' => {
+                let Some(version) = status.available.clone() else {
+                    return Some(SettingsEffect::Notice(
+                        "No new version is waiting. Check now looks for one.".into(),
+                    ));
+                };
+                if !status.can_update {
+                    return Some(SettingsEffect::Notice(
+                        status
+                            .why_not
+                            .clone()
+                            .unwrap_or_else(|| "This zerohead cannot update itself here.".into()),
+                    ));
+                }
+                self.overlay = Some(Overlay::Confirm(Confirm::new(
+                    ConfirmKind::Update {
+                        version: version.clone(),
+                    },
+                    format!("Update zerohead to {version}?"),
+                    format!(
+                        "zerohead downloads {version} and checks it, holds new runs until the runs going end (none is cut short), then restarts. If {version} does not start, zerohead goes back to {}.",
+                        crate::memory_ui::clean(&status.running)
+                    ),
+                    "Update now",
+                    "Updating…",
+                )));
+                return Some(SettingsEffect::Handled);
+            }
+            'o' | 'n' | 'a' => {
+                let mode = match ch {
+                    'o' => UpdateMode::Off,
+                    'n' => UpdateMode::Notify,
+                    _ => UpdateMode::Auto,
+                };
+                if status.mode == mode {
+                    return Some(SettingsEffect::Handled);
+                }
+                UpdateCall::SetMode(mode)
+            }
+            _ => return None,
+        };
+        self.update_busy = true;
+        self.latch = Some(key.code);
+        Some(SettingsEffect::Calls(vec![SettingsCall::Update(call)]))
+    }
+
     fn tools_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
         let len = self.tools.data.as_ref().map_or(0, Vec::len);
         if self.walk(key.code, len) {
@@ -1572,6 +1725,10 @@ impl Settings {
                             SettingsEffect::Calls(vec![SettingsCall::DisconnectTool {
                                 harness: *harness,
                             }])
+                        }
+                        ConfirmKind::Update { .. } => {
+                            self.update_busy = true;
+                            SettingsEffect::Calls(vec![SettingsCall::Update(UpdateCall::Apply)])
                         }
                     };
                     self.overlay = Some(Overlay::Confirm(confirm));
@@ -1781,8 +1938,9 @@ pub(crate) mod sample {
     use crate::state::AppState;
 
     pub fn load_into(app: &mut AppState, now_ms: i64) {
-        app.api_level = 7;
-        app.computers.local_api_level = 7;
+        app.api_level = 8;
+        app.computers.local_api_level = 8;
+        app.settings.updates.data = Some(crate::updates::sample::status());
         app.device_id = Some(DeviceId::from("dev1"));
         app.computers.remotes = vec![RemoteComputer {
             id: RemoteId::from("rem1"),
@@ -1900,6 +2058,7 @@ pub(crate) mod sample {
 mod tests {
     use super::*;
     use zerohead_core::harness::{HarnessInstall, HarnessInstallRun};
+    use zerohead_core::update::UpdatePhase;
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -2368,5 +2527,258 @@ mod tests {
             calls_of(s.on_key(press(KeyCode::Char('x')), &v)),
             vec![SettingsCall::PairCancel]
         );
+    }
+
+    // ---- Updates (milestone 6b) -------------------------------------------------------
+
+    fn view_at<'a>(level: u32, remote: bool) -> SettingsView<'a> {
+        SettingsView {
+            api_level: level,
+            ..view(&[], 7, remote)
+        }
+    }
+
+    fn updates_open(status: UpdateStatus) -> Settings {
+        let mut s = Settings::default();
+        s.section = Section::Updates;
+        s.note_update_status(&status);
+        s
+    }
+
+    #[test]
+    fn updates_exist_only_from_api_level_8() {
+        let at = |level| overview_rows(&view_at(level, false));
+        assert!(
+            at(8)
+                .iter()
+                .any(|(s, k)| *s == Section::Updates && *k == 'u')
+        );
+        assert!(at(7).iter().all(|(s, _)| *s != Section::Updates));
+        // Below 8 the section asks for nothing and the overview key does nothing.
+        let mut s = Settings::default();
+        let calls = s.open_calls(Section::Updates, &view_at(7, false));
+        assert!(!calls.contains(&SettingsCall::Update(UpdateCall::Load)));
+        let mut s = Settings::default();
+        s.on_key(press(KeyCode::Char('u')), &view_at(7, false));
+        assert_eq!(s.section, Section::Overview);
+        // At 8 it asks for the state once.
+        let mut s = Settings::default();
+        let calls = s.open_calls(Section::Updates, &view_at(8, false));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| **c == SettingsCall::Update(UpdateCall::Load))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn check_now_and_a_mode_are_sent_once_per_press() {
+        let v = view_at(8, false);
+        let mut s = updates_open(crate::updates::sample::status());
+        assert_eq!(
+            calls_of(s.on_key(press(KeyCode::Char('c')), &v)),
+            vec![SettingsCall::Update(UpdateCall::Check)]
+        );
+        // Held, and while the call is going: nothing more.
+        for _ in 0..20 {
+            assert_eq!(
+                s.on_key(press(KeyCode::Char('c')), &v),
+                Some(SettingsEffect::Handled)
+            );
+        }
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('a')), &v),
+            Some(SettingsEffect::Handled),
+            "a call is going"
+        );
+        s.apply(SettingsResult::Update(
+            UpdateCall::Check,
+            Ok(Box::new(crate::updates::sample::status())),
+        ));
+        assert_eq!(
+            calls_of(s.on_key(press(KeyCode::Char('a')), &v)),
+            vec![SettingsCall::Update(UpdateCall::SetMode(UpdateMode::Auto))]
+        );
+        s.apply(SettingsResult::Update(
+            UpdateCall::SetMode(UpdateMode::Auto),
+            Ok(Box::new(crate::updates::sample::status())),
+        ));
+        // The mode it already has sends nothing.
+        s.latch = None;
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('n')), &v),
+            Some(SettingsEffect::Handled)
+        );
+        // Enter and Space never change the mode.
+        for key in [KeyCode::Enter, KeyCode::Char(' ')] {
+            assert_eq!(calls_of(s.on_key(press(key), &v)), vec![]);
+        }
+    }
+
+    #[test]
+    fn update_now_asks_first_starts_on_go_back_and_sends_once() {
+        let v = view_at(8, false);
+        let mut s = updates_open(crate::updates::sample::status());
+        s.on_key(press(KeyCode::Char('u')), &v);
+        let Some(Overlay::Confirm(confirm)) = s.overlay.as_ref() else {
+            panic!("no confirmation");
+        };
+        assert!(!confirm.focus_confirm, "it starts on Go back");
+        assert!(confirm.title.contains("0.2.0"));
+        // Enter on Go back closes and sends nothing.
+        assert_eq!(calls_of(s.on_key(press(KeyCode::Enter), &v)), vec![]);
+        assert!(s.overlay.is_none());
+        s.on_key(press(KeyCode::Char('u')), &v);
+        s.on_key(press(KeyCode::Tab), &v);
+        assert_eq!(
+            calls_of(s.on_key(press(KeyCode::Enter), &v)),
+            vec![SettingsCall::Update(UpdateCall::Apply)]
+        );
+        for key in [KeyCode::Enter, KeyCode::Char(' '), KeyCode::Enter] {
+            assert_eq!(calls_of(s.on_key(press(key), &v)), vec![], "{key:?}");
+        }
+        // The answer closes it.
+        let mut going = crate::updates::sample::status();
+        going.phase = UpdatePhase::Waiting {
+            version: "0.2.0".into(),
+        };
+        going.runs_going = 1;
+        s.apply(SettingsResult::Update(
+            UpdateCall::Apply,
+            Ok(Box::new(going)),
+        ));
+        assert!(s.overlay.is_none());
+    }
+
+    #[test]
+    fn update_now_needs_a_version_and_a_computer_that_can_update() {
+        let v = view_at(8, false);
+        let none = with_status(|st| st.available = None);
+        let mut s = updates_open(none);
+        assert!(matches!(
+            s.on_key(press(KeyCode::Char('u')), &v),
+            Some(SettingsEffect::Notice(_))
+        ));
+        assert!(s.overlay.is_none());
+        let cannot = with_status(|st| {
+            st.can_update = false;
+            st.why_not = Some("zerohead is in a folder this user cannot change.".into());
+        });
+        let mut s = updates_open(cannot);
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('u')), &v),
+            Some(SettingsEffect::Notice(
+                "zerohead is in a folder this user cannot change.".into()
+            ))
+        );
+        // While an update is going, neither Check now nor Update now.
+        let going = with_status(|st| {
+            st.phase = UpdatePhase::Waiting {
+                version: "0.2.0".into(),
+            };
+            st.runs_going = 2;
+        });
+        let mut s = updates_open(going);
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('c')), &v),
+            Some(SettingsEffect::Handled)
+        );
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('u')), &v),
+            Some(SettingsEffect::Handled)
+        );
+        assert!(s.overlay.is_none());
+    }
+
+    #[test]
+    fn the_mode_keys_say_why_while_an_update_is_going() {
+        let v = view_at(8, false);
+        let going = with_status(|st| {
+            st.phase = UpdatePhase::Waiting {
+                version: "0.2.0".into(),
+            };
+            st.runs_going = 2;
+        });
+        for key in ['o', 'n', 'a'] {
+            let mut s = updates_open(going.clone());
+            assert_eq!(
+                s.on_key(press(KeyCode::Char(key)), &v),
+                Some(SettingsEffect::Notice(
+                    "The mode can be changed when the update is done.".into()
+                )),
+                "{key}"
+            );
+            assert!(s.latch.is_none() && !s.update_busy, "{key} sent nothing");
+        }
+        // Check now and Update now stay quiet: the screen already says "One moment."
+        let mut s = updates_open(going);
+        for key in ['c', 'u'] {
+            assert_eq!(
+                s.on_key(press(KeyCode::Char(key)), &v),
+                Some(SettingsEffect::Handled)
+            );
+        }
+    }
+
+    fn with_status(change: impl FnOnce(&mut UpdateStatus)) -> UpdateStatus {
+        let mut status = crate::updates::sample::status();
+        change(&mut status);
+        status
+    }
+
+    #[test]
+    fn a_remembered_computer_shows_the_state_and_changes_nothing() {
+        let v = view_at(8, true);
+        let mut s = updates_open(crate::updates::sample::status());
+        for key in ['c', 'u', 'o', 'n', 'a'] {
+            assert_eq!(
+                s.on_key(press(KeyCode::Char(key)), &v),
+                Some(SettingsEffect::Notice(ON_THE_COMPUTER.into())),
+                "{key}"
+            );
+            s.latch = None;
+        }
+        assert!(s.overlay.is_none());
+    }
+
+    #[test]
+    fn a_refusal_is_said_in_the_computers_words() {
+        // The computer refuses a call that got through (a remote session behind a relay).
+        let v = view_at(8, false);
+        let mut s = updates_open(crate::updates::sample::status());
+        s.on_key(press(KeyCode::Char('u')), &v);
+        s.on_key(press(KeyCode::Tab), &v);
+        s.on_key(press(KeyCode::Enter), &v);
+        s.apply(SettingsResult::Update(
+            UpdateCall::Apply,
+            Err(ON_THE_COMPUTER.into()),
+        ));
+        let Some(Overlay::Confirm(confirm)) = s.overlay.as_ref() else {
+            panic!("the confirmation stays");
+        };
+        assert_eq!(confirm.error.as_deref(), Some(ON_THE_COMPUTER));
+        // Check now: a notice, and the control is free again.
+        let mut s = updates_open(crate::updates::sample::status());
+        s.on_key(press(KeyCode::Char('c')), &v);
+        let applied = s.apply(SettingsResult::Update(
+            UpdateCall::Check,
+            Err(ON_THE_COMPUTER.into()),
+        ));
+        assert_eq!(applied.notice.as_deref(), Some(ON_THE_COMPUTER));
+        s.latch = None;
+        assert!(!calls_of(s.on_key(press(KeyCode::Char('c')), &v)).is_empty());
+    }
+
+    #[test]
+    fn update_changed_moves_the_state_live() {
+        let mut s = updates_open(crate::updates::sample::status());
+        let mut going = crate::updates::sample::status();
+        going.phase = UpdatePhase::Restarting {
+            version: "0.2.0".into(),
+        };
+        s.note_update_status(&going);
+        assert_eq!(s.updates.data.as_ref().unwrap().phase, going.phase);
     }
 }
