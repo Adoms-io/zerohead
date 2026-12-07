@@ -210,8 +210,8 @@ the site in a job that has no secret, then deploys that build from a second job,
 Cloudflare token, which installs Wrangler alone and runs no other package's code. It then runs
 `scripts/live.sh`, which waits until the live site serves the build it just made (the policy header holds
 hashes only that build has), checks `/install.sh` against the installer switch, and asks the download
-Worker. The secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are set; once the repository is public,
-set the repository variable `SITE_REPO_URL`.
+Worker. The secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` are set, and so is the repository variable
+`SITE_REPO_URL` (`https://github.com/Adoms-io/zerohead`, since the repository went public on 2026-12-07).
 
 **By hand,** from `site/` with the owner's own wrangler sign-in: the same two commands. The first deploy
 with the Worker binds the R2 bucket `zerohead-downloads`, which must exist in the same account (it
