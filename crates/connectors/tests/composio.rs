@@ -652,6 +652,23 @@ async fn composio_failure_modes_never_retry_never_leak_and_use_plain_words() {
 }
 
 #[tokio::test]
+async fn a_refused_webhook_subscription_never_shows_the_hook_address() {
+    let key = made_up_key();
+    let standin = ComposioStandin::start(&key).await;
+    let client = ComposioClient::for_test(standin.url.clone(), Limits::default()).unwrap();
+    let token = ["made", "up", "hook", "token", "0123456789abcdef"].join("-");
+    let hook = format!("http://127.0.0.1:9/hooks/computer/{token}");
+    standin.refuse_subscription();
+    let failure = client
+        .create_webhook_subscription(&Secret::new(&key), &hook, &CancellationToken::new())
+        .await
+        .unwrap_err();
+    let shown = format!("{failure:?} {failure}");
+    assert!(shown.contains("No endpoint answers"), "{shown}");
+    assert!(!shown.contains(&token), "{shown}");
+}
+
+#[tokio::test]
 async fn composio_client_manages_triggers_and_the_webhook_subscription() {
     let key = made_up_key();
     let standin = ComposioStandin::start(&key).await;

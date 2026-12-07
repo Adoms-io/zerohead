@@ -176,6 +176,9 @@ impl CompanyDb {
         let paused = patch.paused.unwrap_or(row.paused);
         let (held_cap, held_at, released_at) = if patch.release {
             (None, None, Some(now))
+        } else if rule == TriggerRule::Record {
+            // A trigger that only records is never held.
+            (None, None, row.released_at)
         } else {
             (row.held_cap, row.held_at, row.released_at)
         };
@@ -371,7 +374,8 @@ impl CompanyDb {
             Decision::Held(cap, limit) => {
                 if row.held_cap.is_none() || row.resume == TriggerResume::Auto {
                     tx.execute(
-                        "UPDATE triggers SET held_cap = ?2, held_at = COALESCE(held_at, ?3)
+                        "UPDATE triggers SET held_cap = ?2,
+                             held_at = CASE WHEN held_cap IS ?2 THEN COALESCE(held_at, ?3) ELSE ?3 END
                          WHERE id = ?1",
                         params![trigger_id.as_str(), enum_str(&cap), now],
                     )?;
@@ -419,6 +423,19 @@ impl CompanyDb {
             detail,
             now,
         )?;
+        if row.rule == TriggerRule::Record {
+            // `plan/11` §6: a Record trigger's event is in its event list and in Activity. Other
+            // outcomes are in Activity through what they did (the task, the note).
+            insert_activity(
+                &tx,
+                &Actor::System,
+                "trigger.event",
+                "trigger",
+                trigger_id.as_str(),
+                serde_json::json!({"outcome": event.outcome, "summary": event.summary}),
+                now,
+            )?;
+        }
         let trigger = view(&tx, &trigger_id, now)?;
         tx.commit()?;
         Ok(TriggerRecord::Recorded {
@@ -489,6 +506,34 @@ fn decide(tx: &Transaction<'_>, row: &StoredRow, own_action: bool, now: i64) -> 
     if row.rule == TriggerRule::Record {
         return Ok(Decision::Record);
     }
+    // An app that cannot be used makes no task: its agent's run could not work.
+    let connector: Option<(bool, Option<String>)> = tx
+        .query_row(
+            "SELECT enabled, composio_account_status FROM connectors WHERE id = ?1",
+            [row.connector_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match connector {
+        None | Some((false, _)) => {
+            return Ok(Decision::NotHandled("The connector is off.".to_owned()));
+        }
+        Some((true, Some(status))) if status == "active" => {}
+        Some((true, Some(status))) if status == "expired" => {
+            return Ok(Decision::NotHandled(
+                "The app's sign-in has expired.".to_owned(),
+            ));
+        }
+        Some((true, _)) => {
+            return Ok(Decision::NotHandled(
+                "The app's sign-in is not finished.".to_owned(),
+            ));
+        }
+    }
+    // Checked before the open task, so an agent's own action is never added to it as a note.
+    if own_action {
+        return Ok(Decision::OwnAction);
+    }
     // One open task per trigger: later events are notes on it, which wake nobody.
     if let Some(open) = open_task(tx, row)? {
         let notes: u32 = tx.query_row(
@@ -501,9 +546,6 @@ fn decide(tx: &Transaction<'_>, row: &StoredRow, own_action: bool, now: i64) -> 
         } else {
             Decision::Note(open)
         });
-    }
-    if own_action {
-        return Ok(Decision::OwnAction);
     }
     let Some(agent_id) = &row.agent_id else {
         return Ok(Decision::NotHandled(
@@ -679,6 +721,7 @@ fn check_caps(per_hour: u32, per_day: u32) -> Result<()> {
 #[derive(Debug)]
 struct StoredRow {
     id: TriggerId,
+    connector_id: ConnectorId,
     rule: TriggerRule,
     agent_id: Option<AgentId>,
     template: Option<String>,
@@ -699,6 +742,7 @@ fn stored(conn: &Connection, id: &TriggerId) -> Result<StoredRow> {
         |row| {
             Ok(StoredRow {
                 id: get_id(row, "id")?,
+                connector_id: get_id(row, "connector_id")?,
                 rule: get_enum(row, "rule")?,
                 agent_id: get_opt_id(row, "agent_id")?,
                 template: row.get("template")?,
@@ -724,7 +768,7 @@ fn view(conn: &Connection, id: &TriggerId, now: i64) -> Result<Trigger> {
     let (hour, day, whole_day) = counts(conn, &row, now)?;
     let ceiling = zerohead_core::TRIGGER_MAX_PER_DAY;
     let held = match (row.held_cap, row.held_at) {
-        (Some(cap), Some(since)) => {
+        (Some(cap), Some(since)) if row.rule == TriggerRule::CreateTask => {
             let limit = match cap {
                 TriggerCap::Hour => row.per_hour,
                 TriggerCap::Day if whole_day >= ceiling => ceiling,

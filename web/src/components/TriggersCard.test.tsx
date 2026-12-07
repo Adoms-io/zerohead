@@ -105,6 +105,50 @@ describe("a Composio app's Triggers", () => {
     expect(calls.filter((c) => c.method === "triggers.delete")).toHaveLength(1);
   });
 
+  it("shows no hold on a paused trigger or one that only records", async () => {
+    await render({
+      "triggers.list": () => ({
+        triggers: [
+          { ...trigger, id: "t1", paused: true },
+          { ...trigger, id: "t2", rule: "record" },
+        ],
+      }),
+    });
+    expect(await screen.findAllByTestId("trigger-row")).toHaveLength(2);
+    expect(screen.queryByTestId("trigger-hold")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Let it create tasks again" })).toBeNull();
+  });
+
+  it("names a deleted agent and says why an event was only listed", async () => {
+    const user = userEvent.setup();
+    const bo = { ...ADA, id: "a-bo", name: "Bo", deleted_at: 5 };
+    await render({
+      "agents.list": (params) => ({ agents: params.deleted ? [bo] : params.archived ? [] : [ADA] }),
+      "triggers.list": () => ({ triggers: [{ ...trigger, held: undefined, agent_id: "a-bo" }] }),
+      "triggers.events": () => ({
+        events: [
+          {
+            id: "e1",
+            trigger_id: "t1",
+            event_type: "composio.trigger.message",
+            received_at: 1,
+            summary: "New email",
+            outcome: "recorded",
+            task_id: "k1",
+            detail: "Its task already has 50 events added; this one is only listed.",
+            payload: {},
+          },
+        ],
+      }),
+    });
+    const row = await screen.findByTestId("trigger-row");
+    await waitFor(() => expect(row).toHaveTextContent("Creates a task for Bo, deleted"));
+    await user.click(within(row).getByRole("button", { name: "Events" }));
+    expect(await screen.findByTestId("trigger-outcome")).toHaveTextContent(
+      "Recorded: Its task already has 50 events added; this one is only listed.",
+    );
+  });
+
   it("says triggers are off and offers no Add", async () => {
     await render({
       "composio.status": () => ({ key: { set: true }, triggers: { on: false, linked: true } }),

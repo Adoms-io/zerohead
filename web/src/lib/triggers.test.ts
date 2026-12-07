@@ -45,6 +45,9 @@ describe("trigger words", () => {
   it("says what became of each event", () => {
     const number = (id: string) => (id === "k1" ? 12 : undefined);
     expect(describeOutcome(event("recorded"), number)).toBe("Recorded");
+    expect(
+      describeOutcome(event("recorded", { detail: "Its task already has 50 events added; this one is only listed." }), number),
+    ).toBe("Recorded: Its task already has 50 events added; this one is only listed.");
     expect(describeOutcome(event("added_to_task", { task_id: "k1" }), number)).toBe(
       "Added to task #12",
     );
@@ -73,6 +76,9 @@ describe("trigger words", () => {
 
   it("says a hold and how it ends", () => {
     expect(describeHold(base)).toBeNull();
+    const held = { cap: "day" as const, limit: 30, since: 0 };
+    expect(describeHold({ ...base, held, paused: true })).toBeNull();
+    expect(describeHold({ ...base, held, rule: "record" })).toBeNull();
     const day = { ...base, held: { cap: "day" as const, limit: 30, since: 0 } };
     expect(describeHold(day)).toBe(
       "Reached its limit of 30 tasks today. It records events and creates no task until you let it.",

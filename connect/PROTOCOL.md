@@ -1035,7 +1035,7 @@ sealed    = 0x01 || enc (65 bytes) || Seal(aad = 0x01, plaintext)
 
 ### 12.5 What this does and does not protect against
 
-- **The service** sees that deliveries arrive, from where, how big they are and when; never their content or headers in the clear after the request has been read. It cannot forge a delivery the computer accepts (no signing secret), and it cannot replay one: the computer checks `webhook-timestamp` against `received_at` (300 seconds), refuses one older than the 7 days it remembers `webhook-id`s for, and drops a repeated `webhook-id`.
+- **The service** sees that deliveries arrive, from where, how big they are and when; never their content or headers in the clear after the request has been read. It cannot forge a delivery the computer accepts (no signing secret), and it cannot replay one: the computer checks `webhook-timestamp` against `received_at` (300 seconds), refuses one that arrived more than 7 days before (it remembers `webhook-id`s for 30 days), and drops a repeated `webhook-id`.
 - **The address is a bearer secret.** Anyone who learns it can fill the queue (1,000 deliveries, then `429`) and so delay real deliveries, but cannot make the computer accept anything. The computer replaces it with a new one whenever triggers are turned off and on.
 - A compromised service at the moment of arrival sees that delivery's plaintext, as any HTTPS endpoint would.
 

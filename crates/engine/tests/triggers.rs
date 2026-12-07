@@ -606,3 +606,206 @@ async fn the_task_quotes_the_event_as_data_from_outside_and_caps_it() {
     );
     assert!(task.title.chars().count() <= 200);
 }
+
+#[tokio::test]
+async fn an_expired_sign_in_or_a_connector_switched_off_makes_no_task() {
+    let rig = rig();
+    rig.trigger(|_| {});
+    rig.db
+        .update_composio_connector(
+            &rig.connector,
+            zerohead_store::ComposioConnectorPatch {
+                account_status: Some(ComposioAccountStatus::Expired),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        rig.event("a", mail(1), T0),
+        Some(TriggerOutcome::NotHandled)
+    );
+    let events = rig.db.list_trigger_events(None, 10).unwrap();
+    assert_eq!(
+        events[0].detail.as_deref(),
+        Some("The app's sign-in has expired.")
+    );
+
+    rig.db
+        .update_composio_connector(
+            &rig.connector,
+            zerohead_store::ComposioConnectorPatch {
+                account_status: Some(ComposioAccountStatus::Active),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    rig.db
+        .update_connector(
+            &rig.connector,
+            zerohead_store::ConnectorPatch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        rig.event("b", mail(2), T0 + MINUTE),
+        Some(TriggerOutcome::NotHandled)
+    );
+    let events = rig.db.list_trigger_events(None, 10).unwrap();
+    assert_eq!(events[0].detail.as_deref(), Some("The connector is off."));
+    assert!(rig.tasks().is_empty());
+    assert_eq!(rig.pending(), 0);
+    rig.run_once().await;
+    assert_eq!(rig.runs(), 0);
+}
+
+#[tokio::test]
+async fn each_event_of_a_trigger_that_records_is_in_activity() {
+    let rig = rig();
+    let trigger = rig.trigger(|new| new.rule = TriggerRule::Record);
+    rig.event("a", mail(1), T0);
+    rig.event("b", mail(2), T0 + MINUTE);
+    rig.event("b", mail(2), T0 + 2 * MINUTE);
+    let rows: Vec<_> = rig
+        .db
+        .list_activity(50)
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.action == "trigger.event")
+        .collect();
+    assert_eq!(rows.len(), 2, "one row per event, none for a duplicate");
+    assert_eq!(rows[0].entity_id, trigger.id.as_str());
+    assert_eq!(rows[0].actor, zerohead_core::Actor::System);
+    assert_eq!(rows[0].details["outcome"], "recorded");
+    assert_eq!(
+        rows[0].details["summary"],
+        "New email from ada2@example.com: Hello 2"
+    );
+}
+
+#[tokio::test]
+async fn an_agents_own_action_is_not_added_to_its_open_task() {
+    let rig = rig();
+    rig.trigger(|_| {});
+    assert_eq!(
+        rig.event("a", mail(1), T0),
+        Some(TriggerOutcome::CreatedTask)
+    );
+    // While working on that task, the agent sent an email; Composio reports it back.
+    rig.engine.note_own_action(
+        &rig.company.id,
+        &json!({"data": {"id": "m00000002"}}),
+        T0 + MINUTE,
+    );
+    assert_eq!(
+        rig.event("b", mail(2), T0 + 2 * MINUTE),
+        Some(TriggerOutcome::OwnAction)
+    );
+    let task = &rig.tasks()[0];
+    assert!(
+        rig.db
+            .list_comments(&task.id)
+            .unwrap()
+            .iter()
+            .all(|c| !c.body.contains("Another event"))
+    );
+}
+
+#[tokio::test]
+async fn switching_a_held_trigger_to_record_clears_its_hold() {
+    let rig = rig();
+    let trigger = rig.trigger(|new| new.per_hour = 1);
+    rig.event("a", mail(1), T0);
+    rig.close_all();
+    assert_eq!(
+        rig.event("b", mail(2), T0 + MINUTE),
+        Some(TriggerOutcome::HeldByCap)
+    );
+    let updated = rig
+        .engine
+        .update_trigger(
+            &rig.company.id,
+            &trigger.id,
+            TriggerPatch {
+                rule: Some(TriggerRule::Record),
+                ..TriggerPatch::default()
+            },
+            T0 + 2 * MINUTE,
+        )
+        .unwrap();
+    assert!(updated.held.is_none());
+    // Back to creating tasks: the old hold does not come back.
+    let again = rig
+        .engine
+        .update_trigger(
+            &rig.company.id,
+            &trigger.id,
+            TriggerPatch {
+                rule: Some(TriggerRule::CreateTask),
+                ..TriggerPatch::default()
+            },
+            T0 + 3 * MINUTE,
+        )
+        .unwrap();
+    assert!(again.held.is_none());
+}
+
+#[tokio::test]
+async fn a_new_kind_of_hold_starts_its_own_clock() {
+    let rig = rig();
+    let trigger = rig.trigger(|new| {
+        new.per_hour = 1;
+        new.per_day = 2;
+        new.resume = TriggerResume::Auto;
+    });
+    rig.event("a", mail(1), T0);
+    rig.close_all();
+    assert_eq!(
+        rig.event("b", mail(2), T0 + MINUTE),
+        Some(TriggerOutcome::HeldByCap)
+    );
+    // The owner lowers the daily cap; two hours on, the day's cap holds it, not the hour's.
+    rig.engine
+        .update_trigger(
+            &rig.company.id,
+            &trigger.id,
+            TriggerPatch {
+                per_day: Some(1),
+                ..TriggerPatch::default()
+            },
+            T0 + 2 * MINUTE,
+        )
+        .unwrap();
+    assert_eq!(
+        rig.event("c", mail(3), T0 + 2 * HOUR),
+        Some(TriggerOutcome::HeldByCap)
+    );
+    let held = rig
+        .engine
+        .get_trigger(&rig.company.id, &trigger.id, T0 + 2 * HOUR)
+        .unwrap()
+        .held
+        .unwrap();
+    assert_eq!(held.cap, TriggerCap::Day);
+    assert_eq!(held.since, T0 + 2 * HOUR);
+}
+
+#[tokio::test]
+async fn an_event_during_an_update_hold_makes_its_task_and_the_run_waits_for_the_hold() {
+    let rig = rig();
+    rig.trigger(|_| {});
+    let hold = rig.engine.hold_for_update().await;
+    assert_eq!(
+        rig.event("a", mail(1), T0),
+        Some(TriggerOutcome::CreatedTask)
+    );
+    assert_eq!(rig.pending(), 1, "the assignment waits, kept");
+    rig.engine.tick().await.unwrap();
+    assert_eq!(rig.runs(), 0, "nothing starts while held");
+    assert_eq!(rig.pending(), 1);
+    drop(hold);
+    rig.run_once().await;
+    assert_eq!(rig.runs(), 1, "one run once the hold ends");
+    assert_eq!(rig.pending(), 0);
+}

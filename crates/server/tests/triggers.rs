@@ -265,6 +265,18 @@ async fn events_reach_a_sleeping_computer_through_connect_and_make_one_task_and_
     assert_eq!(trigger["per_hour"], 6);
     assert_eq!(trigger["per_day"], 30);
     let composio_trigger = standin.trigger_instances()[0].id.clone();
+    // A change refused in part changes nothing, here or at Composio.
+    let refused = client
+        .call(
+            "triggers.update",
+            json!({"company_id": company, "trigger_id": trigger["id"],
+                   "paused": true, "per_day": 61}),
+        )
+        .await
+        .unwrap_err()
+        .message;
+    assert!(refused.contains("at most 60"), "{refused}");
+    assert!(standin.trigger_instances()[0].enabled);
 
     // The computer sleeps: events wait at Connect, sealed.
     client.close().await;
@@ -360,6 +372,32 @@ async fn events_reach_a_sleeping_computer_through_connect_and_make_one_task_and_
     })
     .await
     .expect("the account was never marked expired");
+
+    // The owner signs in again; the same expiry event, sent again, changes nothing.
+    standin.set_account_status(&account, "ACTIVE");
+    let refreshed = client
+        .ok(
+            "composio.accounts",
+            json!({"company_id": company, "refresh": true}),
+        )
+        .await;
+    assert_eq!(refreshed["accounts"][0]["status"], "active");
+    let (headers, body) = standin.signed_expired_event(&account, "msg_expired", now_s());
+    assert_eq!(standin.deliver(&headers, &body).await, 200);
+    tokio::time::timeout(PATIENCE, async {
+        while service.queued_hooks(&computer_id) > 0 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("the repeat was never acknowledged");
+    let list = client
+        .ok("composio.accounts", json!({"company_id": company}))
+        .await;
+    assert_eq!(
+        list["accounts"][0]["status"], "active",
+        "a repeated webhook-id is handled once"
+    );
 
     // Triggers off: the subscription and the hook address go.
     let status = client

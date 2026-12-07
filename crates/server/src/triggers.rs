@@ -149,7 +149,8 @@ async fn set_triggers(
             }
         };
         let state_clone = state.clone();
-        blocking(move || {
+        let subscription_id = subscription.id.clone();
+        let stored = blocking(move || {
             let key = state_clone.connectors.key()?;
             let sealed =
                 zc::seal(&key, &SECRET_CONTEXT, &subscription.secret).map_err(|error| {
@@ -160,7 +161,24 @@ async fn set_triggers(
                 .store
                 .set_composio_triggers_on(&subscription.id, &sealed)?)
         })
-        .await?
+        .await;
+        match stored {
+            Ok(status) => status,
+            Err(error) => {
+                // Nothing is left half on: no subscription sends to a hook this computer
+                // cannot check, and no hook address stays given out.
+                if let Err(failure) = client
+                    .delete_webhook_subscription(&api_key, &subscription_id, cancel)
+                    .await
+                {
+                    tracing::warn!(detail = %failure.detail, "Composio kept its webhook subscription");
+                }
+                if test_hooks(state).is_none() {
+                    let _ = state.connect.delete_hook().await;
+                }
+                return Err(error);
+            }
+        }
     } else {
         // Off at Composio first when it can be reached; off here and at Connect in any case, so
         // no event is handled from now on.
@@ -314,9 +332,23 @@ async fn update(
         p.company_id.clone(),
         p.trigger_id.clone(),
     );
+    let patch = TriggerPatch {
+        paused: p.paused,
+        rule: p.rule,
+        agent_id: p.agent_id,
+        template: p.template.map(|t| t.filter(|text| !text.trim().is_empty())),
+        per_hour: p.per_hour,
+        per_day: p.per_day,
+        resume: p.resume,
+        release: p.release == Some(true),
+    };
+    // The whole change is checked before anything changes at Composio.
+    let (engine, checked) = (state.engine.clone(), patch.clone());
     let (before, composio_id) = blocking(move || {
+        let now = now_ms();
+        engine.check_trigger_patch(&company, &id, &checked, now)?;
         let db = store.company(&company)?;
-        Ok((db.get_trigger(&id, now_ms())?, db.trigger_composio_id(&id)?))
+        Ok((db.get_trigger(&id, now)?, db.trigger_composio_id(&id)?))
     })
     .await?;
     if let Some(paused) = p.paused
@@ -331,16 +363,6 @@ async fn update(
             .await
             .map_err(|failure| RpcError::conflict(composio_words(&failure)))?;
     }
-    let patch = TriggerPatch {
-        paused: p.paused,
-        rule: p.rule,
-        agent_id: p.agent_id,
-        template: p.template.map(|t| t.filter(|text| !text.trim().is_empty())),
-        per_hour: p.per_hour,
-        per_day: p.per_day,
-        resume: p.resume,
-        release: p.release == Some(true),
-    };
     let (engine, company, id) = (state.engine.clone(), p.company_id, p.trigger_id);
     let trigger =
         blocking(move || Ok(engine.update_trigger(&company, &id, patch, now_ms())?)).await?;
@@ -460,11 +482,9 @@ fn handle_hook_blocking(state: &AppState, input: &HookInput) -> HookDone {
             return HookDone::Retry;
         }
     };
-    if event.event_type == zc::COMPOSIO_ACCOUNT_EXPIRED_EVENT
-        && let Some(account) = &event.connected_account_id
-    {
-        mark_expired(state, &company_id, &db, account);
-    }
+    let expired_account = (event.event_type == zc::COMPOSIO_ACCOUNT_EXPIRED_EVENT)
+        .then(|| event.connected_account_id.clone())
+        .flatten();
     let delivery = TriggerDelivery {
         webhook_id: id.to_owned(),
         event_type: event.event_type.clone(),
@@ -481,7 +501,16 @@ fn handle_hook_blocking(state: &AppState, input: &HookInput) -> HookDone {
         .engine
         .handle_trigger_event(&company_id, &delivery, now)
     {
-        Ok(_) => HookDone::Ack,
+        Ok(handled) => {
+            // Only a `webhook-id` seen for the first time marks the account: a repeat changes
+            // nothing, even after the owner signed in again.
+            if handled.is_some()
+                && let Some(account) = &expired_account
+            {
+                mark_expired(state, &company_id, &db, account);
+            }
+            HookDone::Ack
+        }
         Err(error) => {
             tracing::error!(%error, "an event could not be recorded; it stays queued");
             HookDone::Retry

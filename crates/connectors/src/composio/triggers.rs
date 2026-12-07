@@ -195,7 +195,9 @@ impl ComposioClient {
         cancel: &CancellationToken,
     ) -> Result<ComposioWebhookSubscription, Failure> {
         let url = self.url(&["api", "v3", "webhook_subscriptions"], Stage::Connect)?;
-        let redactor = Redactor::new([api_key]);
+        // The address carries the hook's own token: never shown, even if Composio quotes it.
+        let address = Secret::new(webhook_url);
+        let redactor = Redactor::new([api_key, &address]);
         let body = self
             .post_json(
                 url.as_str(),
@@ -337,8 +339,10 @@ pub fn webhook_timestamp_fits(timestamp: &str, received_at_ms: i64, now_ms: i64)
     let Some(signed_ms) = seconds.checked_mul(1000) else {
         return false;
     };
-    (signed_ms - received_at_ms).abs() <= WEBHOOK_TOLERANCE_MS
-        && now_ms - received_at_ms <= WEBHOOK_MAX_AGE_MS
+    signed_ms.abs_diff(received_at_ms) <= WEBHOOK_TOLERANCE_MS.unsigned_abs()
+        && now_ms
+            .checked_sub(received_at_ms)
+            .is_some_and(|age| age <= WEBHOOK_MAX_AGE_MS)
 }
 
 /// Reads a webhook's payload. `None` when it is not JSON or has no `type`.
@@ -496,6 +500,18 @@ mod tests {
             received + 8 * 86_400_000
         ));
         assert!(!webhook_timestamp_fits("soon", received, received));
+    }
+
+    #[test]
+    fn extreme_times_are_refused_without_overflowing() {
+        for (timestamp, received, now) in [
+            ("9223372036854775", i64::MIN, 0),
+            ("-9223372036854775", i64::MAX, i64::MAX),
+            ("1700000000", i64::MIN, i64::MAX),
+            ("1700000000", 1_700_000_000_000, i64::MIN),
+        ] {
+            assert!(!webhook_timestamp_fits(timestamp, received, now));
+        }
     }
 
     #[test]

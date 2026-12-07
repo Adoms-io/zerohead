@@ -493,6 +493,7 @@ describe("an expired Composio account", () => {
           trigger("t1", { held }),
           trigger("t2", {}),
           trigger("t3", { held, paused: true }),
+          trigger("t4", { held, rule: "record" }),
         ],
       }),
     );

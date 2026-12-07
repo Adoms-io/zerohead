@@ -13,6 +13,7 @@ import type {
   Task,
 } from "../api/types";
 import { unconnectedTools } from "./harness";
+import { showsHold } from "./triggers";
 
 /**
  * The agents' state of one company (plan/07 §2). When several apply, the first wins:
@@ -147,7 +148,7 @@ export function computeAgentsState(input: AgentsStateInput): AgentsStateResult {
     needs.push({ kind: "composio_expired", key: `composio:${connector.id}`, connector });
   }
   for (const trigger of input.triggers ?? []) {
-    if (!trigger.held || trigger.paused) continue;
+    if (!showsHold(trigger)) continue;
     const appName =
       input.connectors?.find((c) => c.id === trigger.connector_id)?.name ?? trigger.toolkit;
     needs.push({ kind: "trigger_held", key: `trigger:${trigger.id}`, trigger, appName });

@@ -151,6 +151,8 @@ struct Shared {
     toolkits_fault: Option<Fault>,
     account_get_fault: Option<Fault>,
     delete_account_fault: Option<Fault>,
+    /// Refuse the next webhook subscription with a 404 that quotes the address it was given.
+    refuse_subscription: bool,
     account_get_count: usize,
     next_id: u64,
     base_url: String,
@@ -176,6 +178,7 @@ impl Shared {
             toolkits_fault: None,
             account_get_fault: None,
             delete_account_fault: None,
+            refuse_subscription: false,
             account_get_count: 0,
             next_id: 1,
             base_url: String::new(),
@@ -282,6 +285,11 @@ impl ComposioStandin {
 
     pub fn set_delete_account_fault(&self, fault: Option<Fault>) {
         self.shared.lock().unwrap().delete_account_fault = fault;
+    }
+
+    /// The next webhook subscription is refused with a 404 whose message quotes its address.
+    pub fn refuse_subscription(&self) {
+        self.shared.lock().unwrap().refuse_subscription = true;
     }
 
     pub fn account_get_count(&self) -> usize {
@@ -1368,6 +1376,13 @@ async fn create_subscription(
         )
             .into_response();
     };
+    if std::mem::take(&mut guard.refuse_subscription) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"message": format!("No endpoint answers at {url}")}})),
+        )
+            .into_response();
+    }
     let id = guard.alloc_id("ws");
     // A made-up secret built at run time: base64 text, as Composio's `whsec_` secrets are.
     let secret = format!("whsec_{}", ["bWFk", "ZS11", "cC1z", "aWdu"].join(""));

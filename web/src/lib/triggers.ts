@@ -8,7 +8,7 @@ export function describeOutcome(
   const n = event.task_id ? taskNumber(event.task_id) : undefined;
   switch (event.outcome) {
     case "recorded":
-      return "Recorded";
+      return event.detail ? `Recorded: ${event.detail}` : "Recorded";
     case "added_to_task":
       return n === undefined ? "Added to a task" : `Added to task #${n}`;
     case "created_task":
@@ -35,6 +35,14 @@ export function describeToday(trigger: Trigger): string {
   return `${trigger.tasks_today} of ${tasks(trigger.per_day)} today`;
 }
 
+/**
+ * Whether a hold is the owner's to see: only a trigger that creates tasks and is not paused can be
+ * held (a paused one records nothing; one that only records makes no task to hold).
+ */
+export function showsHold(trigger: Trigger): boolean {
+  return Boolean(trigger.held) && trigger.rule === "create_task" && !trigger.paused;
+}
+
 function limitWords(trigger: Trigger): string | null {
   if (!trigger.held) return null;
   const when = trigger.held.cap === "day" ? "today" : "this hour";
@@ -44,7 +52,7 @@ function limitWords(trigger: Trigger): string | null {
 /** The hold, and how it ends; `null` when the trigger is not held. */
 export function describeHold(trigger: Trigger): string | null {
   const limit = limitWords(trigger);
-  if (!limit || !trigger.held) return null;
+  if (!limit || !trigger.held || !showsHold(trigger)) return null;
   const ends =
     trigger.resume === "owner"
       ? "creates no task until you let it"

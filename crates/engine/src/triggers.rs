@@ -82,6 +82,27 @@ impl Engine {
         patch: TriggerPatch,
         now: i64,
     ) -> Result<Trigger> {
+        self.check_trigger_patch(company_id, id, &patch, now)?;
+        let db = self.inner.store.company(company_id)?;
+        let trigger = db.update_trigger(id, patch, now)?;
+        self.publish(
+            company_id,
+            Event::TriggerUpdated {
+                trigger: Box::new(trigger.clone()),
+            },
+        );
+        Ok(trigger)
+    }
+
+    /// Refuses a change that `update_trigger` would refuse, writing nothing, so the server can
+    /// check the whole change before it pauses or resumes the trigger at Composio.
+    pub fn check_trigger_patch(
+        &self,
+        company_id: &CompanyId,
+        id: &TriggerId,
+        patch: &TriggerPatch,
+        now: i64,
+    ) -> Result<()> {
         let db = self.inner.store.company(company_id)?;
         let before = db.get_trigger(id, now)?;
         let rule = patch.rule.unwrap_or(before.rule);
@@ -101,14 +122,7 @@ impl Engine {
         if let Some(Some(agent_id)) = &patch.agent_id {
             db.get_working_agent(agent_id)?;
         }
-        let trigger = db.update_trigger(id, patch, now)?;
-        self.publish(
-            company_id,
-            Event::TriggerUpdated {
-                trigger: Box::new(trigger.clone()),
-            },
-        );
-        Ok(trigger)
+        Ok(())
     }
 
     pub fn delete_trigger(&self, company_id: &CompanyId, id: &TriggerId) -> Result<()> {

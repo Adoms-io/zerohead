@@ -3,6 +3,7 @@ import { Link } from "react-router";
 import { Plus, Trash2 } from "lucide-react";
 import {
   useAgents,
+  useKnownAgents,
   useComposioStatus,
   useCreateTrigger,
   useDeleteTrigger,
@@ -46,6 +47,8 @@ export function TriggersCard({
   const status = useComposioStatus().data?.triggers;
   const triggersQuery = useTriggers(companyId);
   const agents = useAgents(companyId).data ?? [];
+  // Names of past and present agents: an archived one, or "Bo, deleted".
+  const known = useKnownAgents(companyId).data ?? agents;
   const tasks = useTasks(companyId).data;
   const [adding, setAdding] = useState(false);
 
@@ -54,7 +57,7 @@ export function TriggersCard({
     const numbers = new Map((tasks ?? []).map((t) => [t.id, t.number]));
     return (id: string) => numbers.get(id);
   }, [tasks]);
-  const nameOf = (id: string | undefined) => agents.find((a) => a.id === id)?.name ?? null;
+  const nameOf = (id: string | undefined) => known.find((a) => a.id === id)?.name ?? null;
   const on = status?.on ?? false;
 
   return (
