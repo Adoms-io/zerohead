@@ -21,6 +21,7 @@ useSeoMeta({ title: () => (lost.value ? 'Page not found · zerohead' : 'Somethin
           <span class="brand">zerohead</span>
           <NuxtLink to="/">Home</NuxtLink>
           <NuxtLink to="/docs/get-started/install">Docs</NuxtLink>
+          <NuxtLink to="/privacy">Privacy</NuxtLink>
           <span>MIT license</span>
         </div>
       </footer>

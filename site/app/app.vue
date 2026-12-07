@@ -44,6 +44,7 @@ watch(searchOpen, async (open) => {
           <NuxtLink v-if="route.path.startsWith('/docs')" to="/">Home</NuxtLink>
           <NuxtLink v-else to="/docs/get-started/install">Docs</NuxtLink>
           <a v-if="repoUrl" :href="repoUrl">GitHub</a>
+          <NuxtLink to="/privacy">Privacy</NuxtLink>
           <span>MIT license</span>
         </div>
       </footer>

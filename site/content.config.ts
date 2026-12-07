@@ -19,6 +19,8 @@ export default defineContentConfig({
         exclude: [installerReady ? 'docs/1.get-started/1.install-coming.md' : 'docs/1.get-started/1.install.md']
       }
     }),
+    // The privacy policy at /privacy (app/pages/privacy.vue). Every sentence must be true of the code.
+    privacy: defineCollection({ type: 'page', source: 'privacy.md' }),
     // The words of the home page that do not depend on whether the source is public. Edit
     // content/home.yml; the page's layout is in app/pages/index.vue. Every sentence must be true of
     // the code today (PRODUCT.md, "Evidence on Hand"). The file holds no comments, because saving it
