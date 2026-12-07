@@ -8,6 +8,7 @@ import {
   useProjects,
   useRunLog,
   useTasks,
+  useUpdateStatus,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import {
@@ -43,6 +44,7 @@ import { formatErrorMessage } from "../lib/errors";
 import { utcMonthStart } from "../lib/governance";
 import { AGENT_TOOLS_PATH, waitingWords } from "../lib/harness";
 import { formatProposalAuthor } from "../lib/memory";
+import { holdSentence } from "../lib/updates";
 import { latestStep } from "../lib/whatHappened";
 import { formatMoneyE7, sumE7 } from "../lib/money";
 import { useAgentsState } from "../lib/useAgentsState";
@@ -70,6 +72,8 @@ export function HomePage() {
   const costsQuery = useCostsSummary(companyId, monthRange, "agent");
   const createTask = useCreateTask();
   const now = useNow(true, 30_000);
+  // New runs are held while zerohead updates itself: said in a line; the agents' state is unchanged.
+  const hold = holdSentence(useUpdateStatus().data);
   const [showAll, setShowAll] = useState(false);
   const [dialog, setDialog] = useState<Dialog>(null);
   const [draft, setDraft] = useState("");
@@ -275,6 +279,11 @@ export function HomePage() {
               )}
             </h1>
             <p className="sub">{sub}</p>
+            {hold ? (
+              <p className="sub" role="status" data-testid="home-update-hold">
+                {hold}
+              </p>
+            ) : null}
             {decided ? (
               <p className="sub" role="status" data-testid="home-decided">
                 {decided}

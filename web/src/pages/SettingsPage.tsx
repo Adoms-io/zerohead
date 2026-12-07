@@ -21,6 +21,7 @@ import { OtherComputersCard } from "../components/OtherComputersCard";
 import { PairDeviceCard } from "../components/PairDeviceCard";
 import { RemoteAccessCard } from "../components/RemoteAccessCard";
 import { ThemeCard } from "../components/ThemeCard";
+import { UpdatesCard } from "../components/UpdatesCard";
 import { useHosted } from "../hosted/context";
 import {
   Button,
@@ -259,6 +260,8 @@ export function SettingsPage() {
       <AgentToolsSummary />
 
       <ThemeCard />
+
+      <UpdatesCard />
 
       <NotificationsCard />
 

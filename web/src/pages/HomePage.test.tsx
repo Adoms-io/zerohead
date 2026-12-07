@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Agent, AgentHold, Approval, Budget, Run, Task } from "../api/types";
-import { ADA, renderInShell, type RpcHandlers } from "../test/harness";
+import { ADA, renderInShell, UPDATE_STATUS, type RpcHandlers } from "../test/harness";
 import { HomePage } from "./HomePage";
 
 const ROUTES = [
@@ -342,5 +342,59 @@ describe("Home", () => {
     await waitFor(() => expect(title()).toHaveTextContent("All quiet."));
     expect(calls.some((c) => c.method === "runs.list" && c.params.unseen_failed)).toBe(false);
     expect(screen.queryByRole("region", { name: "What needs you" })).toBeNull();
+  });
+
+  describe("while new runs are held for an update", () => {
+    const waiting = (runs_going: number) => ({
+      ...UPDATE_STATUS,
+      phase: { state: "waiting", version: "0.2.0" },
+      runs_going,
+    });
+
+    it("says it, with one run and with several, and the agents' state is unchanged", async () => {
+      const { emitInstall } = await home({ "agents.list": () => ({ agents: [ADA] }), "update.status": () => waiting(1) }, 8);
+      const line = await screen.findByTestId("home-update-hold");
+      expect(line).toHaveTextContent("Holding new runs to update zerohead. 1 run is still going.");
+      await waitFor(() => expect(title()).toHaveTextContent("All quiet."));
+      expect(document.documentElement.getAttribute("data-agents-state")).toBe("quiet");
+      await emitInstall("update.changed", { status: waiting(2) });
+      await waitFor(() =>
+        expect(screen.getByTestId("home-update-hold")).toHaveTextContent(
+          "Holding new runs to update zerohead. 2 runs are still going.",
+        ),
+      );
+      await emitInstall("update.changed", { status: { ...UPDATE_STATUS, phase: { state: "idle" } } });
+      await waitFor(() => expect(screen.queryByTestId("home-update-hold")).toBeNull());
+    });
+
+    it("keeps saying it while zerohead restarts and through the trial, in words that fit each", async () => {
+      const { emitInstall } = await home({ "agents.list": () => ({ agents: [ADA] }), "update.status": () => waiting(0) }, 8);
+      await screen.findByTestId("home-update-hold");
+      await emitInstall("update.changed", {
+        status: { ...UPDATE_STATUS, phase: { state: "restarting", version: "0.2.0" } },
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("home-update-hold")).toHaveTextContent(
+          "Holding new runs while zerohead restarts to update.",
+        ),
+      );
+      await emitInstall("update.changed", {
+        status: { ...UPDATE_STATUS, running: "0.2.0", phase: { state: "trial", version: "0.2.0" } },
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("home-update-hold")).toHaveTextContent(
+          "zerohead 0.2.0 has just started. New runs begin again in a moment.",
+        ),
+      );
+      await emitInstall("update.changed", { status: { ...UPDATE_STATUS, phase: { state: "done", version: "0.2.0" } } });
+      await waitFor(() => expect(screen.queryByTestId("home-update-hold")).toBeNull());
+    });
+
+    it("says nothing on a computer older than level 8", async () => {
+      const { calls } = await home({ "agents.list": () => ({ agents: [ADA] }) }, 7);
+      await waitFor(() => expect(title()).toHaveTextContent("All quiet."));
+      expect(screen.queryByTestId("home-update-hold")).toBeNull();
+      expect(calls.some((c) => c.method === "update.status")).toBe(false);
+    });
   });
 });

@@ -226,7 +226,7 @@ pub fn status_line(built_for_updates: bool, state: &UpdateState, current: &str) 
         .as_deref()
         .and_then(|v| Version::parse(v).ok())
         && current.is_none_or(|current| found > current)
-        && !is_skipped(state, &found)
+        && (zerohead_server::update::is_unfinished(&state.skip) || !is_skipped(state, &found))
     {
         line.push_str(&format!(" {found} is available."));
     }
@@ -535,6 +535,10 @@ pub fn finish_command(home: &Path, service_name: &str, runtime: bool, to: &str) 
 /// environment (`ZEROHEAD_SERVICE_NAME`, written by `zerohead service install`), and says when it
 /// lives in the runtime folder. A terminal's `zerohead serve` has neither.
 fn unit_from_environment() -> Option<std::sync::Arc<dyn zerohead_server::update::Unit>> {
+    #[cfg(feature = "test-update")]
+    if let Some(unit) = test_unit() {
+        return Some(unit);
+    }
     let name = std::env::var("ZEROHEAD_SERVICE_NAME").ok()?;
     let runtime = matches!(
         std::env::var("ZEROHEAD_SERVICE_RUNTIME").as_deref(),
@@ -544,6 +548,34 @@ fn unit_from_environment() -> Option<std::sync::Arc<dyn zerohead_server::update:
     Some(std::sync::Arc::new(
         zerohead_server::update::SystemUnit::new(service),
     ))
+}
+
+/// Only with the feature `test-update` (never in a release), and only in a program with the test
+/// trailer that is told `ZEROHEAD_TEST_UPDATE_FAKE_UNIT=1`: the browser test of the app
+/// (`web/e2e/updates.spec.ts`) has a server that says it is the service's main process, so
+/// Update now is accepted and waits for the runs going, and a helper that does nothing, so no
+/// service manager is ever asked and the program is never swapped. The server waits for the
+/// helper, and the test stops it.
+#[cfg(feature = "test-update")]
+fn test_unit() -> Option<std::sync::Arc<dyn zerohead_server::update::Unit>> {
+    struct FakeUnit;
+    impl zerohead_server::update::Unit for FakeUnit {
+        fn name(&self) -> &str {
+            "zerohead-e2e"
+        }
+        fn main_pid(&self) -> Result<u32, String> {
+            Ok(std::process::id())
+        }
+        fn start_helper(&self, _: &zerohead_server::update::Helper) -> Result<(), String> {
+            Ok(())
+        }
+        fn stop_helper(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    (super::test_update::settings().is_some()
+        && std::env::var("ZEROHEAD_TEST_UPDATE_FAKE_UNIT").as_deref() == Ok("1"))
+    .then(|| std::sync::Arc::new(FakeUnit) as std::sync::Arc<dyn zerohead_server::update::Unit>)
 }
 
 /// The options a serving release program gives the server (`plan/10` §2 and §4): its updater, its
@@ -1494,6 +1526,9 @@ mod tests {
         state.available = Some("0.2.0".into());
         state.skip = Some("0.2.0".into());
         assert_eq!(line(&state), "Updates: notify.");
+        // An update that did not finish is still offered: the owner's Update tries it again.
+        state.skip = Some(zerohead_server::update::unfinished_skip("0.2.0"));
+        assert_eq!(line(&state), "Updates: notify. 0.2.0 is available.");
         assert_eq!(
             status_line(false, &blank, "0.1.4"),
             "Updates: this zerohead was built from source and does not update itself."

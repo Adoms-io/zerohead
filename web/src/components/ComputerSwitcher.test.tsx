@@ -457,6 +457,57 @@ describe("ComputerSwitcher, switching isolation, Settings, and remote guards", (
     expect(view.state.remoteCalls.some((c) => c.method.startsWith("remotes."))).toBe(false);
   });
 
+  it("shows a remembered computer's update state and none of the controls, and sends no update call", async () => {
+    const user = userEvent.setup();
+    const status = {
+      mode: "notify",
+      running: "0.1.4",
+      available: "0.2.0",
+      phase: { state: "idle" },
+      runs_going: 0,
+      result: "0.2.0 is available.",
+      can_update: true,
+    };
+    const view = mountSwitcherApp({
+      entry: "/settings",
+      localApiLevel: 8,
+      remoteApiLevel: 8,
+      remotes: [HOME_REMOTE],
+      onRemoteCall: (frame, ws) => {
+        if (frame.method === "update.status") {
+          ws.replyOk(frame.id, status);
+          return true;
+        }
+      },
+      onLocalCall: (frame, ws) => {
+        if (frame.method === "update.status") {
+          ws.replyOk(frame.id, { ...status, available: undefined, result: "Up to date." });
+          return true;
+        }
+      },
+    });
+    await view.openLocal();
+    const local = await screen.findByTestId("updates-card");
+    expect(within(local).getByRole("button", { name: "Check now" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Switch computer" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Home PC" }));
+
+    const card = await screen.findByTestId("updates-card");
+    expect(await within(card).findByText("0.2.0 is available.")).toBeInTheDocument();
+    expect(within(card).queryByRole("button")).toBeNull();
+    expect(within(card).queryByRole("radiogroup")).toBeNull();
+    expect(within(card).getByText(/Do this on the computer itself/)).toBeInTheDocument();
+    // The notice shows the line and no Update button either.
+    const notice = await screen.findByTestId("update-notice");
+    expect(notice).toHaveTextContent("zerohead 0.2.0 is available.");
+    expect(within(notice).queryByRole("button", { name: "Update" })).toBeNull();
+    const calls = [...view.state.localCalls, ...view.state.remoteCalls].map((c) => c.method);
+    for (const write of ["update.apply", "update.check", "update.set_mode"]) {
+      expect(calls).not.toContain(write);
+    }
+  });
+
   it("NotificationsCard makes zero push.* calls on a remote even when browser push is already granted", async () => {
     window.localStorage.setItem("zerohead.device_token", "tok-local");
     window.localStorage.setItem("zerohead.active_computer", HOME_REMOTE.id);

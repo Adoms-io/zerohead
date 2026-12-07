@@ -48,7 +48,7 @@ export function hasRemotes(server: ServerInfo | null): boolean {
 /**
  * From this level the computer updates itself (`update.status`, `update.check`, `update.apply`,
  * `update.set_mode` and the `update.changed` event). Below it a client calls none of them and
- * shows nothing about updates. The screens come with milestone 6 (`plan/10`).
+ * shows nothing about updates (`plan/10`).
  */
 export const UPDATE_API_LEVEL = 8;
 

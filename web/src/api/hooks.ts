@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from "react";
 import { mergeRunLogEntries, queryKeys } from "./events";
 import { fetchHealth } from "./http";
 import { useApi } from "./provider";
-import { hasHarnesses, hasSeenMark, hasTaskCosts } from "./serverInfo";
+import { hasHarnesses, hasSeenMark, hasTaskCosts, hasUpdates } from "./serverInfo";
 import { isApiError } from "./types";
 import type {
   Agent,
@@ -79,6 +79,8 @@ import type {
   TasksCommentParams,
   TasksCreateParams,
   TasksUpdateParams,
+  UpdateMode,
+  UpdateStatus,
   UsageClearParams,
   UsageWindow,
 } from "./types";
@@ -1358,6 +1360,48 @@ export function useHarnessWaiting(companyId: CompanyId | null, enabled: boolean)
     enabled: Boolean(companyId) && connected && enabled && hasHarnesses(connection.server),
     refetchInterval: 15_000,
   });
+}
+
+// Updates (`plan/10`)
+
+/**
+ * What the computer says about updating itself. Asked only of a computer that has it
+ * (UPDATE_API_LEVEL); `data` stays undefined on an older one. The `update.changed` event keeps
+ * it current, and a reconnect asks again.
+ */
+export function useUpdateStatus() {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<UpdateStatus>({
+    queryKey: queryKeys.updateStatus(),
+    queryFn: async () => await client.rpc("update.status"),
+    enabled: connected && hasUpdates(connection.server),
+  });
+}
+
+function useUpdateCall<P>(call: (params: P) => Promise<UpdateStatus>) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: call,
+    onSuccess: (status) => queryClient.setQueryData(queryKeys.updateStatus(), status),
+  });
+}
+
+/** Asks the site now (`update.check`). */
+export function useCheckForUpdate() {
+  const { client } = useApi();
+  return useUpdateCall<void>(() => client.rpc("update.check"));
+}
+
+/** Starts the update to the version that is available (`update.apply`): once per press. */
+export function useApplyUpdate() {
+  const { client } = useApi();
+  return useUpdateCall<void>(() => client.rpc("update.apply"));
+}
+
+export function useSetUpdateMode() {
+  const { client } = useApi();
+  return useUpdateCall<UpdateMode>((mode) => client.rpc("update.set_mode", { mode }));
 }
 
 // Connectors
