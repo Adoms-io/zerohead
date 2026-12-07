@@ -817,3 +817,139 @@ async fn a_proposal_in_an_agents_own_memory_is_rejected_there() {
     );
     s.server.stop().await;
 }
+
+/// An agent on its own that is archived, then deleted (`plan/12` with `plan/14`). Archived, the
+/// owner still reads its own memory, nothing writes to it and its memory tools answer nothing.
+/// Deleted, its memory goes with its folder and every `memory.*` with its `agent_id` is
+/// `not_found`, with no folder made again.
+#[tokio::test]
+async fn an_archived_agents_own_memory_is_read_only_and_goes_when_it_is_deleted() {
+    let mut s = setup().await;
+    let sol = s.agent("Sol", json!({"independent": true})).await;
+    s.write(
+        Some(&sol),
+        "knowledge/notes.md",
+        "# Notes\n\nSol keeps quince.",
+    )
+    .await;
+    let task = json!({"company_id": s.company_id, "title": "Help", "assignee_agent_id": sol["id"]});
+    s.client.ok("tasks.create", task).await;
+    let spec = next_run(&mut s.specs).await;
+    let token = spec.mcp.unwrap().token;
+    let by_run = json!({"company_id": s.company_id, "run_id": spec.run_id});
+    s.client.ok("runs.cancel", by_run).await;
+    s.client.event_named("run.finished").await;
+    let by_agent = json!({"company_id": s.company_id, "agent_id": sol["id"]});
+    // The run's end is recorded just after its event: archiving waits for it.
+    let mut archived = None;
+    for _ in 0..50 {
+        match s.client.call("agents.archive", by_agent.clone()).await {
+            Ok(answer) => {
+                archived = Some(answer);
+                break;
+            }
+            Err(error) if code(&error) == "conflict" => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    assert!(archived.is_some(), "archived once its run ended");
+
+    // The owner reads it, as its page shows.
+    let page = s
+        .memory(
+            "memory.read",
+            Some(&sol),
+            json!({"path": "knowledge/notes.md"}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        page["page"]["content"].as_str().unwrap().contains("quince"),
+        "{page}"
+    );
+    for (method, params) in [
+        ("memory.list", json!({})),
+        ("memory.search", json!({"query": "quince"})),
+        ("memory.changes", json!({})),
+        ("memory.proposals", json!({})),
+    ] {
+        s.memory(method, Some(&sol), params)
+            .await
+            .unwrap_or_else(|error| panic!("{method}: {error:?}"));
+    }
+    // Nothing writes to it.
+    for (method, params) in [
+        (
+            "memory.write",
+            json!({"path": "knowledge/notes.md", "content": "# Notes\n\nChanged."}),
+        ),
+        ("memory.delete", json!({"path": "knowledge/notes.md"})),
+        // Made-up ids: the archive is refused before anything is looked up.
+        ("memory.undo", json!({"change_id": "0000000"})),
+        ("memory.approve", json!({"proposal_id": "p-none"})),
+        ("memory.reject", json!({"proposal_id": "p-none"})),
+    ] {
+        let error = s.memory(method, Some(&sol), params).await.unwrap_err();
+        assert_eq!(code(&error), "conflict", "{method}: {error:?}");
+        assert_eq!(error.message, "Sol is archived. Restore it first.");
+    }
+    // Its memory tools are never used: it cannot run, and its last run's token is refused.
+    for (name, arguments) in [
+        ("memory_read", json!({"path": "knowledge/notes.md"})),
+        (
+            "memory_write",
+            json!({"path": "knowledge/notes.md", "content": "# Notes\n\nChanged.", "summary": "x"}),
+        ),
+    ] {
+        let (status, body) = post(
+            &s.server.url("/mcp"),
+            Some(&token),
+            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}),
+        )
+        .await;
+        assert_eq!(status, 401, "{name}: {body}");
+    }
+    assert_eq!(
+        s.client.fails("agents.run_now", by_agent.clone()).await,
+        "conflict"
+    );
+    let page = s
+        .memory(
+            "memory.read",
+            Some(&sol),
+            json!({"path": "knowledge/notes.md"}),
+        )
+        .await
+        .unwrap();
+    assert!(page["page"]["content"].as_str().unwrap().contains("quince"));
+
+    // Deleted: its memory is gone with its folder.
+    s.client.ok("agents.delete", by_agent.clone()).await;
+    let folder = s
+        .server
+        .dir
+        .path()
+        .join("data")
+        .join("companies")
+        .join(&s.company_id)
+        .join("agents")
+        .join(sol["id"].as_str().unwrap());
+    assert!(!folder.exists(), "its folder and its memory are removed");
+    for (method, params) in [
+        ("memory.read", json!({"path": "knowledge/notes.md"})),
+        ("memory.list", json!({})),
+        ("memory.search", json!({"query": "quince"})),
+        ("memory.changes", json!({})),
+        ("memory.proposals", json!({})),
+        (
+            "memory.write",
+            json!({"path": "knowledge/notes.md", "content": "# Notes\n\nBack."}),
+        ),
+    ] {
+        let error = s.memory(method, Some(&sol), params).await.unwrap_err();
+        assert_eq!(code(&error), "not_found", "{method}: {error:?}");
+    }
+    assert!(!folder.exists(), "and no call makes it again");
+}

@@ -75,12 +75,24 @@ pub fn keybar(app: &AppState) -> String {
                 "Tab Move  Enter Confirm  Esc Go back".into()
             }
             TeamOverlay::ProjectForm(_) => "Tab to Save  Enter Next field  Esc Cancel".into(),
+            TeamOverlay::Lifecycle(_) => "Tab Move  Enter Confirm  Esc Go back".into(),
         };
     }
     if app.screen == Screen::Projects {
         "n New project  e Edit  j/k Move".into()
-    } else if app.team.open_agent.is_some() {
-        "e Edit  p Pause/Resume  R Run now  n New task  Esc Back".into()
+    } else if let Some(id) = app.team.open_agent.as_deref() {
+        if app
+            .company_data
+            .archived_agents
+            .iter()
+            .any(|a| a.id.as_str() == id)
+        {
+            "u Restore  d Delete now  Esc Back".into()
+        } else if app.api_level >= team::ARCHIVE_API_LEVEL {
+            "e Edit  p Pause/Resume  R Run now  n New task  a Archive  Esc Back".into()
+        } else {
+            "e Edit  p Pause/Resume  R Run now  n New task  Esc Back".into()
+        }
     } else {
         "n New agent  R Run now  Enter Open  j/k Move".into()
     }
@@ -91,6 +103,16 @@ fn render_team(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palet
         && let Some(agent) = app.company_data.agents.iter().find(|a| a.id.as_str() == id)
     {
         render_agent_detail(frame, area, app, agent, now_ms, palette);
+        return;
+    }
+    if let Some(id) = app.team.open_agent.as_deref()
+        && let Some(agent) = app
+            .company_data
+            .archived_agents
+            .iter()
+            .find(|a| a.id.as_str() == id)
+    {
+        render_archived_agent(frame, area, app, agent, palette);
         return;
     }
 
@@ -122,14 +144,17 @@ fn render_team(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palet
     }
     lines.push(Line::raw(""));
 
+    let archived = &app.company_data.archived_agents;
     if rows.is_empty() {
         lines.push(bold("No agents yet", palette));
         lines.push(muted_line(
             "Hire your first AI agent to pick up tasks and run heartbeat sessions. Press n to create one.",
             palette,
         ));
-        paint(frame, area, lines, 0, palette);
-        return;
+        if archived.is_empty() {
+            paint(frame, area, lines, 0, palette);
+            return;
+        }
     }
 
     let tasks_by_id: HashMap<&str, &str> = app
@@ -145,7 +170,10 @@ fn render_team(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palet
         }
     }
 
-    let selected_index = app.team.agent_index.min(rows.len() - 1);
+    let selected_index = app
+        .team
+        .agent_index
+        .min((rows.len() + archived.len()).saturating_sub(1));
     let mut selected_at = 0usize;
 
     for (idx, row) in rows.iter().enumerate() {
@@ -258,6 +286,38 @@ fn render_team(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palet
         }
     }
 
+    // The archive, after the tree: each agent and the day it is deleted for good.
+    if !archived.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(muted_line(
+            format!("Archived ({})", archived.len()),
+            palette,
+        ));
+        for (offset, agent) in archived.iter().enumerate() {
+            let selected = rows.len() + offset == selected_index;
+            if selected {
+                selected_at = lines.len();
+            }
+            let name_style = if selected {
+                text_style(palette).add_modifier(Modifier::BOLD | Modifier::REVERSED)
+            } else {
+                secondary_style(palette)
+            };
+            let when = agent
+                .archived_at
+                .map(|at| team::deleted_on(at, Some(&app.local_zone)))
+                .unwrap_or_default();
+            lines.push(Line::from(vec![
+                Span::styled("○ ", muted_style(palette)),
+                Span::styled(agent.name.clone(), name_style),
+                Span::styled(
+                    format!("  {}  ·  Deleted for good on {when}", agent.title),
+                    muted_style(palette),
+                ),
+            ]));
+        }
+    }
+
     paint(
         frame,
         area,
@@ -265,6 +325,44 @@ fn render_team(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palet
         into_view(selected_at, area.height),
         palette,
     );
+}
+
+/// An archived agent's page: who it was and when it goes. Nothing here runs it.
+fn render_archived_agent(
+    frame: &mut Frame,
+    area: Rect,
+    app: &AppState,
+    agent: &Agent,
+    palette: &Palette,
+) {
+    let mut lines: Vec<Line<'static>> = vec![
+        muted_line(format!("Team / {} (archived)", agent.name), palette),
+        Line::from(vec![
+            Span::styled("○ ", muted_style(palette)),
+            Span::styled(
+                agent.name.clone(),
+                text_style(palette).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("  {}", agent.title), secondary_style(palette)),
+        ]),
+    ];
+    if let Some(notice) = app.status_notice.as_deref() {
+        lines.push(text_line(notice, palette));
+    }
+    lines.push(Line::raw(""));
+    let when = agent
+        .archived_at
+        .map(|at| team::deleted_on(at, Some(&app.local_zone)))
+        .unwrap_or_default();
+    lines.push(text_line(
+        format!("Archived. Deleted for good on {when}."),
+        palette,
+    ));
+    lines.push(muted_line(
+        "It does not work, and nothing wakes it. Press u to restore it, paused, or d to delete it now.",
+        palette,
+    ));
+    paint(frame, area, lines, 0, palette);
 }
 
 fn render_agent_detail(
@@ -507,7 +605,8 @@ fn render_agent_detail(
     if agent.instructions.trim().is_empty() {
         lines.push(muted_line("No instructions yet.", palette));
     } else {
-        if let Some(byline) = instructions_byline(agent, &app.company_data.agents, &app.local_zone)
+        if let Some(byline) =
+            instructions_byline(agent, &app.company_data.known_agents(), &app.local_zone)
         {
             lines.push(muted_line(byline, palette));
         }
@@ -687,6 +786,7 @@ fn render_overlay(frame: &mut Frame, app: &AppState, overlay: &TeamOverlay, pale
         TeamOverlay::RunNow(c) => render_run_now(frame, c, palette),
         TeamOverlay::Pause(c) => render_pause(frame, c, palette),
         TeamOverlay::ProjectForm(f) => render_project_form(frame, f, palette),
+        TeamOverlay::Lifecycle(c) => crate::confirm::render(frame, c, palette),
     }
 }
 

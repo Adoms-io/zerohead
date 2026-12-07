@@ -124,6 +124,12 @@ impl Engine {
             MemoryScope::Company => company_dir,
             MemoryScope::Agent(agent_id) => {
                 let agent = self.inner.store.company(company_id)?.get_agent(agent_id)?;
+                // A deleted agent's memory went with its folder: never opened, never made again.
+                if agent.deleted_at.is_some() {
+                    return Err(
+                        zerohead_store::StoreError::NotFound(format!("agent {agent_id}")).into(),
+                    );
+                }
                 agent_memory_dir(&company_dir, &agent.id)
             }
         };
@@ -147,6 +153,11 @@ impl Engine {
     }
 
     /// Whether the agent has a memory of its own on disk, without creating one.
+    /// Forgets an agent's open memory, so nothing is served from it once its folder is gone.
+    pub(crate) fn forget_agent_memory(&self, company_id: &CompanyId, agent_id: &AgentId) {
+        lock(&self.inner.memory).remove(&(company_id.clone(), Some(agent_id.clone())));
+    }
+
     pub fn has_agent_memory(&self, company_id: &CompanyId, agent_id: &AgentId) -> bool {
         let company_dir = self.inner.store.company_dir(company_id);
         agent_memory_dir(&company_dir, agent_id)
@@ -281,6 +292,12 @@ impl Engine {
         }
         // The handoff goes to the memory the agent uses: its own when it works on its own.
         let scope = MemoryScope::for_agent(&agent);
+        // The run's end is recorded before this, so the agent may have been archived since; its
+        // own memory then stays as it was (`plan/12` with `plan/14`). A deleted agent's memory is
+        // not found by `memory_in`.
+        if scope.agent_id().is_some() && agent.archived_at.is_some() {
+            return;
+        }
         let repo = match self.memory_in(company_id, &scope) {
             Ok(repo) => repo,
             Err(error) => {

@@ -836,6 +836,23 @@ fn spawn_browse_call(
                 let _ = tx.send(ActionResult::UpdateAgent { company_id, result });
             });
         }
+        Call::AgentLifecycle { action, params } => {
+            let company_id = params.company_id.clone();
+            let c = client.clone();
+            let tx = action_tx.clone();
+            tokio::spawn(async move {
+                let result = c
+                    .agent_lifecycle(action, &params)
+                    .await
+                    .map_err(format_tui_error);
+                let _ = tx.send(ActionResult::AgentLifecycle {
+                    company_id,
+                    agent_id: params.agent_id,
+                    action,
+                    result,
+                });
+            });
+        }
         Call::CreateProject(params) => {
             let company_id = params.company_id.clone();
             let c = client.clone();

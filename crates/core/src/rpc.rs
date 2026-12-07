@@ -393,9 +393,17 @@ pub struct ProjectResult {
 // Agents
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
+#[ts(export, optional_fields)]
 pub struct AgentsListParams {
     pub company_id: CompanyId,
+    /// `true` lists only archived agents. Without it, active and paused agents as before.
+    /// (API level 9.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<bool>,
+    /// `true` lists only deleted agents, their settings emptied, so past runs, costs and activity
+    /// can still name them. Wins over `archived`. (API level 9.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -1135,6 +1143,12 @@ pub struct Methods {
     pub agents_update: MethodDef<AgentsUpdateParams, AgentResult>,
     #[ts(rename = "agents.run_now")]
     pub agents_run_now: MethodDef<AgentsRunNowParams, Empty>,
+    #[ts(rename = "agents.archive")]
+    pub agents_archive: MethodDef<AgentsGetParams, AgentResult>,
+    #[ts(rename = "agents.restore")]
+    pub agents_restore: MethodDef<AgentsGetParams, AgentResult>,
+    #[ts(rename = "agents.delete")]
+    pub agents_delete: MethodDef<AgentsGetParams, Empty>,
     #[ts(rename = "tasks.list")]
     pub tasks_list: MethodDef<TasksListParams, TasksListResult>,
     #[ts(rename = "tasks.get")]

@@ -14,9 +14,9 @@ mod update;
 mod usage;
 
 pub use company::{
-    ApprovalRequest, BudgetPosition, CompanyDb, ConnectorPatch, ExternalRequest, NewAgent,
-    NewConnector, NewConnectorCall, NewCost, NewEstimate, NewTask, RecordedProcess, RunFilter,
-    RunFinish, StoredConnector, TaskFilter, TaskPatch,
+    ApprovalRequest, Archived, BudgetPosition, CompanyDb, ConnectorPatch, Deleted, ExternalRequest,
+    NewAgent, NewConnector, NewConnectorCall, NewCost, NewEstimate, NewTask, RecordedProcess,
+    RunFilter, RunFinish, StoredConnector, TaskFilter, TaskPatch,
 };
 pub use connect::{StoredConnectDevice, UNNAMED_CONNECT_DEVICE};
 pub use instance::Store;

@@ -208,6 +208,11 @@ pub enum Call {
     LoadApprovals(ApprovalsListParams),
     CreateAgent(AgentsCreateParams),
     UpdateAgent(AgentsUpdateParams),
+    /// `agents.archive`, `agents.restore` or `agents.delete` (`plan/12`).
+    AgentLifecycle {
+        action: crate::team::Lifecycle,
+        params: zerohead_core::rpc::AgentsGetParams,
+    },
     CreateProject(ProjectsCreateParams),
     UpdateProject(ProjectsUpdateParams),
     ReadMemoryPage(MemoryReadParams),
@@ -1415,6 +1420,8 @@ mod tests {
             instructions_author: None,
             instructions_updated_at: None,
             independent: false,
+            archived_at: None,
+            deleted_at: None,
             created_at: 1_000,
             updated_at: 1_000,
         }

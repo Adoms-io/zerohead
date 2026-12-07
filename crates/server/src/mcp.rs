@@ -624,9 +624,11 @@ impl Caller<'_> {
     /// agent that works on its own. Also returns the agent as read, so a write's author, trust
     /// and memory come from one read.
     fn memory(&self) -> Result<(Arc<MemoryRepo>, MemoryScope, Agent), String> {
+        // An archived or deleted agent never runs; were a tool called for one, it reaches no
+        // memory.
         let agent = self
             .db
-            .get_agent(&self.context.agent_id)
+            .get_working_agent(&self.context.agent_id)
             .map_err(|error| error.to_string())?;
         let scope = MemoryScope::for_agent(&agent);
         let company_dir = self.state.store.company_dir(&self.context.company_id);

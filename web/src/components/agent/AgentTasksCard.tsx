@@ -8,7 +8,8 @@ export interface AgentTasksCardProps {
   agentName: string;
   tasks: Task[];
   loading: boolean;
-  onAssignTask: () => void;
+  /** Left out for a retired agent: nothing on its page gives it work. */
+  onAssignTask?: (() => void) | undefined;
 }
 
 export function AgentTasksCard({
@@ -23,10 +24,12 @@ export function AgentTasksCard({
         <h2 className="text-sm font-semibold text-[var(--text)]">
           Assigned tasks ({tasks.length})
         </h2>
-        <Button size="sm" variant="secondary" onClick={onAssignTask}>
-          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-          Assign task
-        </Button>
+        {onAssignTask ? (
+          <Button size="sm" variant="secondary" onClick={onAssignTask}>
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            Assign task
+          </Button>
+        ) : null}
       </div>
 
       {loading ? (

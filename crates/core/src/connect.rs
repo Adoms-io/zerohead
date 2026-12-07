@@ -21,6 +21,9 @@ use crate::ids::{DeviceId, RemoteId};
 /// `remotes.remove`, the `remotes.changed` event, and `remote_id` on `auth.login`).
 /// 8: updates (`update.status`, `update.check`, `update.apply`, `update.set_mode` and the
 /// `update.changed` event).
+/// 9: archiving and deleting an agent (`agents.archive`, `agents.restore`, `agents.delete`,
+/// `archived` on `agents.list`, `archived_at` and `deleted_at` on `Agent`, the `agent.deleted`
+/// event).
 /// 10: agents that work on their own (`independent` on `Agent`, `agents.create` and
 /// `agents.update`; `agent_id` on every `memory.*` method and on the `memory.*` events).
 pub const API_LEVEL: u32 = 10;
@@ -244,7 +247,7 @@ mod tests {
 
     #[test]
     fn remembered_computers_round_trip_at_api_level_eight() {
-        assert_eq!(API_LEVEL, 10);
+        const { assert!(API_LEVEL >= 8) };
         let remote = RemoteComputer {
             id: crate::ids::RemoteId::new(),
             name: "Home".into(),

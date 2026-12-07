@@ -8,6 +8,7 @@ import { AgentDetailPage } from "./AgentDetailPage";
 import { AgentsPage } from "./AgentsPage";
 import { HomePage } from "./HomePage";
 import { MemoryPageViewPage } from "./MemoryPageViewPage";
+import { MemoryNewPage } from "./MemoryNewPage";
 import { MemoryPagesPage } from "./MemoryPagesPage";
 import { MemoryProposalsPage } from "./MemoryProposalsPage";
 
@@ -293,5 +294,144 @@ describe("An agent's page and its own memory", () => {
     expect(await main().findByText(/None of its own yet, so only the company's budget caps it/)).toBeInTheDocument();
     expect(main().getByRole("link", { name: "Give it a budget" })).toHaveAttribute("href", "/budgets");
     expect(await screen.findByTestId("agent-memory")).toHaveTextContent("Sol has a memory of its own");
+  });
+});
+
+describe("An archived agent's own memory", () => {
+  // Archived (plan/12): the owner still reads its own memory, under its name, and nothing on
+  // these screens writes to it until it is restored.
+  const ARCHIVED: Agent = { ...SOL, status: "paused", archived_at: Date.now() - 86_400_000 };
+  const archivedHandlers = {
+    ...handlers,
+    "agents.list": (p: Record<string, unknown>) => ({
+      agents: p.archived ? [ARCHIVED] : p.deleted ? [] : [ADA],
+    }),
+    "agents.get": () => ({ agent: ARCHIVED }),
+  };
+
+  it("is read under its name, with nothing that writes", async () => {
+    const user = userEvent.setup();
+    await renderInShell({
+      entry: "/agents/agent-sol/memory",
+      routes: ROUTES,
+      handlers: archivedHandlers,
+      serverApiLevel: 10,
+    });
+    const pages = await main().findByRole("list", { name: "Memory pages" });
+    expect(pages).toHaveTextContent("The owner");
+    expect(await main().findByText("Sol is archived. Its memory can be read; restore Sol to change it.")).toBeInTheDocument();
+    expect(main().getByRole("link", { name: "Sol" })).toHaveAttribute("href", "/agents/agent-sol");
+    expect(main().queryByRole("link", { name: "New page" })).toBeNull();
+    // Its waiting page is not put to the owner, who cannot decide it while Sol is archived.
+    expect(main().queryByText(/It waits for your review/)).toBeNull();
+
+    await user.click(within(pages).getByRole("link", { name: /The owner/ }));
+    expect(await main().findByRole("article")).toHaveTextContent("Likes short answers.");
+    expect(main().queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(main().queryByRole("button", { name: "Delete" })).toBeNull();
+  });
+
+  it("its page keeps the way into its memory, to read, with nothing to review", async () => {
+    await renderInShell({
+      entry: "/agents/agent-sol",
+      routes: ROUTES,
+      handlers: archivedHandlers,
+      serverApiLevel: 10,
+    });
+    const section = await screen.findByTestId("agent-memory");
+    expect(
+      await within(section).findByText(
+        "Sol is archived. Its memory is kept, with 1 page, for you to read; nothing writes to it until you restore Sol.",
+      ),
+    ).toBeInTheDocument();
+    expect(within(section).getByRole("link", { name: "Open its memory" })).toHaveAttribute(
+      "href",
+      "/agents/agent-sol/memory",
+    );
+    expect(within(section).queryByText(/for your review/)).toBeNull();
+  });
+
+  it("shows what waits for review, with no Approve or Reject", async () => {
+    await renderInShell({
+      entry: "/agents/agent-sol/memory/proposals",
+      routes: ROUTES,
+      handlers: {
+        ...archivedHandlers,
+        // No name stored with it: only the agents the screen knows, archived too, can name Sol.
+        "memory.proposals": () => ({ proposals: [{ ...PROPOSAL, author: { name: "", id: "agent:agent-sol" } }] }),
+      },
+      serverApiLevel: 10,
+    });
+    expect(await main().findByText("knowledge/trip.md")).toBeInTheDocument();
+    expect(await main().findByText("Sol", { selector: "span" })).toBeInTheDocument();
+    expect(main().queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(main().queryByRole("button", { name: "Reject" })).toBeNull();
+  });
+
+  it("offers no form for a new page", async () => {
+    await renderInShell({
+      entry: "/agents/agent-sol/memory/new",
+      routes: [
+        {
+          path: "agents/:agentId/memory",
+          element: <AgentMemoryScope />,
+          children: [{ path: "new", element: <MemoryNewPage /> }],
+        },
+      ],
+      handlers: archivedHandlers,
+      serverApiLevel: 10,
+    });
+    expect(await main().findByText("Sol is archived. Its memory can be read; restore Sol to change it.")).toBeInTheDocument();
+    expect(main().queryByRole("button", { name: /Create|Save/ })).toBeNull();
+  });
+});
+
+describe("A deleted agent's own memory", () => {
+  // Deleted (plan/12 §5): its memory went with its folder. Nothing asks for it or offers it.
+  const DELETED: Agent = {
+    ...SOL,
+    status: "paused",
+    archived_at: Date.now() - 2 * 86_400_000,
+    deleted_at: Date.now() - 86_400_000,
+  };
+  const gone = () => {
+    throw new RpcFailure("not_found", "agent agent-sol");
+  };
+  const deletedHandlers = {
+    ...handlers,
+    "agents.list": (p: Record<string, unknown>) => ({
+      agents: p.deleted ? [DELETED] : p.archived ? [] : [ADA],
+    }),
+    "agents.get": () => ({ agent: DELETED }),
+    "memory.list": (p: Record<string, unknown>) => (scoped(p) ? gone() : handlers["memory.list"](p)),
+    "memory.proposals": (p: Record<string, unknown>) => (scoped(p) ? gone() : { proposals: [] }),
+  };
+
+  it("its page has no Memory section and asks nothing about it", async () => {
+    const { calls } = await renderInShell({
+      entry: "/agents/agent-sol",
+      routes: ROUTES,
+      handlers: deletedHandlers,
+      serverApiLevel: 10,
+    });
+    expect(await main().findByText(/Sol was deleted for good/)).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByTestId("agent-memory")).toBeNull();
+    expect(calls.some((c) => c.method.startsWith("memory.") && c.params.agent_id === SOL.id)).toBe(false);
+  });
+
+  it("its memory screens say it went with the agent", async () => {
+    const { calls } = await renderInShell({
+      entry: "/agents/agent-sol/memory",
+      routes: ROUTES,
+      handlers: deletedHandlers,
+      serverApiLevel: 10,
+    });
+    expect(
+      await main().findByText("Sol, deleted was deleted for good, and its memory with it."),
+    ).toBeInTheDocument();
+    expect(main().queryByText(/is archived/)).toBeNull();
+    expect(main().queryByRole("list", { name: "Memory pages" })).toBeNull();
+    expect(calls.some((c) => c.method.startsWith("memory.") && c.params.agent_id === SOL.id)).toBe(false);
   });
 });

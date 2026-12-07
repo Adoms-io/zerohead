@@ -1273,6 +1273,8 @@ mod tests {
             instructions_author: None,
             instructions_updated_at: None,
             independent: false,
+            archived_at: None,
+            deleted_at: None,
             created_at: 1_000,
             updated_at: 1_000,
         }

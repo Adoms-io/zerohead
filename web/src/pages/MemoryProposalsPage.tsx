@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { Bot, Check, Code, Eye, Inbox, X } from "lucide-react";
 import {
-  useAgents,
+  useKnownAgents,
   useApproveMemoryProposal,
   useMemoryPages,
   useMemoryProposals,
@@ -47,6 +47,7 @@ function ProposalCard({
   onReject: () => void;
 }) {
   const [viewMode, setViewMode] = useState<"rendered" | "raw">("rendered");
+  const { readOnly } = useMemoryScope();
   const authorLabel = formatProposalAuthor(proposal.author, agentsById);
   const busy = busyAction !== null;
 
@@ -126,6 +127,7 @@ function ProposalCard({
 
       {error ? <InlineAlert>{error}</InlineAlert> : null}
 
+      {readOnly ? null : (
       <div className="flex flex-wrap justify-end gap-2 pt-1">
         <Button
           size="sm"
@@ -146,6 +148,7 @@ function ProposalCard({
           {busyAction === "approve" ? "Approving…" : "Approve"}
         </Button>
       </div>
+      )}
     </Card>
   );
 }
@@ -155,7 +158,7 @@ export function MemoryProposalsPage() {
   const scope = useMemoryScope();
   const proposalsQuery = useMemoryProposals(activeCompanyId, scope.agentId);
   const pagesQuery = useMemoryPages(activeCompanyId, undefined, scope.agentId);
-  const agentsQuery = useAgents(activeCompanyId);
+  const agentsQuery = useKnownAgents(activeCompanyId);
   const approveProposal = useApproveMemoryProposal();
   const rejectProposal = useRejectMemoryProposal();
 

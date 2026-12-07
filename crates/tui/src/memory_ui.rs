@@ -291,7 +291,7 @@ fn render_pages_list(
                 clean(&format_memory_author(
                     &a.id,
                     &a.name,
-                    &app.company_data.agents,
+                    &app.company_data.known_agents(),
                 ))
             });
             let when = page.changed_at.map(|ts| ago_words(ts, now_ms));
@@ -354,7 +354,8 @@ fn render_page_view(
         lines.push(bold(&clean(&page.title), palette));
         let mut meta = vec![clean(&page.path)];
         if let (Some(author), Some(ts)) = (page.changed_by.as_ref(), page.changed_at) {
-            let who = format_memory_author(&author.id, &author.name, &app.company_data.agents);
+            let who =
+                format_memory_author(&author.id, &author.name, &app.company_data.known_agents());
             meta.push(format!(
                 "Last changed by {} · {}",
                 clean(&who),
@@ -573,7 +574,7 @@ fn render_changes_list(
         let author = clean(&format_memory_author(
             &change.author_id,
             &change.author_name,
-            &app.company_data.agents,
+            &app.company_data.known_agents(),
         ));
         let head_style = if selected {
             text_style(palette).add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -653,7 +654,7 @@ fn render_change_detail(
         let author = clean(&format_memory_author(
             &change.author_id,
             &change.author_name,
-            &app.company_data.agents,
+            &app.company_data.known_agents(),
         ));
         lines.push(bold(&clean(&change.message), palette));
         lines.push(muted_line(
@@ -735,7 +736,7 @@ fn render_proposals_list(
         let author = clean(&format_memory_author(
             &proposal.author.id,
             &proposal.author.name,
-            &app.company_data.agents,
+            &app.company_data.known_agents(),
         ));
         let head_style = if selected {
             text_style(palette).add_modifier(Modifier::BOLD | Modifier::REVERSED)
@@ -800,7 +801,7 @@ fn render_proposal_detail(
     let author = clean(&format_memory_author(
         &proposal.author.id,
         &proposal.author.name,
-        &app.company_data.agents,
+        &app.company_data.known_agents(),
     ));
     let view = if app.memory.proposal_raw {
         "Raw Markdown"

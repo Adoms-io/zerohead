@@ -5,7 +5,7 @@ import { Link, useNavigate, useParams } from "react-router";
 import { AlertTriangle, Eye, Pencil, RefreshCw, Save } from "lucide-react";
 import { queryKeys } from "../api/events";
 import {
-  useAgents,
+  useKnownAgents,
   useDeleteMemoryPage,
   useMemoryChanges,
   useMemoryPage,
@@ -33,7 +33,7 @@ import { formatErrorMessage } from "../lib/errors";
 import { agoWords } from "../lib/agentsState";
 import { formatTimestamp } from "../lib/format";
 import { useNow } from "../lib/useNow";
-import { memoryName, scopeParams, useMemoryScope } from "../lib/memoryScope";
+import { memoryName, readOnlyNote, scopeParams, useMemoryScope } from "../lib/memoryScope";
 import {
   crumbPath,
   decodeMemoryPageSplat,
@@ -63,7 +63,7 @@ export function MemoryPageViewPage() {
   const pageQuery = useMemoryPage(activeCompanyId, pagePath, agentId);
   // Set when the owner undoes the change that wrote this page: the undo removes it.
   const [undoneAway, setUndoneAway] = useState(false);
-  const agentsQuery = useAgents(activeCompanyId);
+  const agentsQuery = useKnownAgents(activeCompanyId);
   const proposalsQuery = useMemoryProposals(activeCompanyId, agentId);
   const historyQuery = useMemoryChanges(activeCompanyId, { path: pagePath, agentId });
   const now = useNow(true, 30_000);
@@ -503,7 +503,7 @@ export function MemoryPageViewPage() {
                 ) : null}
               </p>
             </div>
-            {!editing ? (
+            {!editing && !scope.readOnly ? (
               <div className="top-acts">
                 <button type="button" className="btn" onClick={startEditing}>
                   Edit
@@ -522,6 +522,11 @@ export function MemoryPageViewPage() {
             ) : null}
           </header>
 
+          {readOnlyNote(scope) ? (
+            <p className="home-note" role="note">
+              {readOnlyNote(scope)}
+            </p>
+          ) : null}
           {isHandoff ? (
             <p className="home-note" role="note">
               This handoff page is written automatically by zerohead and is replaced after each run

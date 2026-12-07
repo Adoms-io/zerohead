@@ -274,7 +274,11 @@ impl Engine {
                 // An agent created, and woken, after this pass listed the agents is missing from
                 // the list but not gone: its wakeup waits for the next pass. Only a wakeup whose
                 // agent no longer exists is dropped.
+                // An archived or deleted agent's wakeup is dropped too: nothing runs it.
                 match db.get_agent(&wakeup.agent_id) {
+                    Ok(agent) if agent.archived_at.is_some() || agent.deleted_at.is_some() => {
+                        db.drop_wakeup(&wakeup.id)?
+                    }
                     Ok(_) => {}
                     Err(zerohead_store::StoreError::NotFound(_)) => db.drop_wakeup(&wakeup.id)?,
                     Err(error) => return Err(error.into()),
@@ -860,6 +864,8 @@ mod tests {
             instructions_author: None,
             instructions_updated_at: None,
             independent: false,
+            archived_at: None,
+            deleted_at: None,
             created_at: 1_000_000,
             updated_at: 1_000_000,
         };

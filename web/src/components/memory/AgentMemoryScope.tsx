@@ -1,9 +1,10 @@
 import { useMemo } from "react";
 import { useParams } from "react-router";
-import { useAgents } from "../../api/hooks";
+import { useAgent } from "../../api/hooks";
 import { useApi } from "../../api/provider";
 import { hasIndependentAgents } from "../../api/serverInfo";
 import { MemoryScopeContext, agentMemoryScope } from "../../lib/memoryScope";
+import { agentDisplayName } from "../../lib/team";
 import { MemoryLayout } from "./MemoryLayout";
 
 /**
@@ -13,13 +14,30 @@ import { MemoryLayout } from "./MemoryLayout";
 export function AgentMemoryScope() {
   const { agentId } = useParams();
   const { activeCompanyId, connection } = useApi();
-  const agents = useAgents(activeCompanyId);
-  const agent = agents.data?.find((a) => a.id === agentId) ?? null;
+  // One agent, archived or deleted too, so its memory is named whatever has become of it.
+  const agentQuery = useAgent(activeCompanyId, agentId ?? null);
+  const agent = agentQuery.data ?? null;
+  const name = agent ? agentDisplayName(agent) : null;
+  const deleted = agent?.deleted_at != null;
+  const archived = agent?.archived_at != null && !deleted;
   const scope = useMemo(
-    () => (agentId ? agentMemoryScope(agentId, agent?.name ?? null) : null),
-    [agentId, agent?.name],
+    () => (agentId ? agentMemoryScope(agentId, name, archived) : null),
+    [agentId, name, archived],
   );
-  if (!scope) return null;
+  // Nothing is asked of its memory before the agent's own answer says whether it is deleted.
+  if (!scope || agentQuery.isLoading) return null;
+  // Deleted (`plan/12` §5): its memory went with its folder, so nothing is asked about it.
+  if (deleted) {
+    return (
+      <div className="home">
+        <div className="home-body">
+          <div className="col">
+            <p className="home-note">{`${name} was deleted for good, and its memory with it.`}</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
   if (connection.server && !hasIndependentAgents(connection.server)) {
     return (
       <div className="home">

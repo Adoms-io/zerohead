@@ -3,7 +3,7 @@ import { NavLink, Outlet, useLocation } from "react-router";
 import { BookOpen, History, Inbox, Search } from "lucide-react";
 import { useMemoryProposals } from "../../api/hooks";
 import { useApi } from "../../api/provider";
-import { memoryScreenPath, useMemoryScope } from "../../lib/memoryScope";
+import { memoryScreenPath, readOnlyNote, useMemoryScope } from "../../lib/memoryScope";
 
 const TABS = [
   { to: "", label: "Pages", icon: BookOpen, match: "pages" as const },
@@ -47,8 +47,14 @@ export function MemoryLayout({ children }: { children?: ReactNode }) {
     return <>{children ?? <Outlet />}</>;
   }
 
+  const note = readOnlyNote(scope);
   return (
     <div className="space-y-4">
+      {note ? (
+        <p className="home-note" role="note">
+          {note}
+        </p>
+      ) : null}
       <nav
         aria-label="Memory sections"
         className="flex items-center gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1"

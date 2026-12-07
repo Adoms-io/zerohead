@@ -12,9 +12,19 @@ export interface MemoryScope {
   agentName: string | null;
   /** Where the memory screens live: "/memory", or "/agents/<id>/memory". */
   base: string;
+  /**
+   * The agent is archived (`plan/12`): the owner reads its memory, and nothing on these screens
+   * writes to it until it is restored.
+   */
+  readOnly: boolean;
 }
 
-export const COMPANY_MEMORY: MemoryScope = { agentId: null, agentName: null, base: "/memory" };
+export const COMPANY_MEMORY: MemoryScope = {
+  agentId: null,
+  agentName: null,
+  base: "/memory",
+  readOnly: false,
+};
 
 export const MemoryScopeContext = createContext<MemoryScope>(COMPANY_MEMORY);
 
@@ -36,8 +46,19 @@ export function agentMemoryBase(agentId: AgentId): string {
   return `/agents/${encodeURIComponent(agentId)}/memory`;
 }
 
-export function agentMemoryScope(agentId: AgentId, agentName: string | null): MemoryScope {
-  return { agentId, agentName, base: agentMemoryBase(agentId) };
+export function agentMemoryScope(
+  agentId: AgentId,
+  agentName: string | null,
+  readOnly = false,
+): MemoryScope {
+  return { agentId, agentName, base: agentMemoryBase(agentId), readOnly };
+}
+
+/** What a read-only memory screen says once, at its top; `null` when the memory can change. */
+export function readOnlyNote(scope: MemoryScope): string | null {
+  if (!scope.readOnly) return null;
+  const name = scope.agentName ?? "This agent";
+  return `${name} is archived. Its memory can be read; restore ${name} to change it.`;
 }
 
 /** `agent_id` for a `memory.*` call: only for an agent's own memory, never for the company's. */

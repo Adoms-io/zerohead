@@ -1327,7 +1327,10 @@ pub fn apply(c: &mut Connectors, company_id: &CompanyId, result: ConnResult) -> 
 
 pub struct ConnView<'a> {
     pub company_id: &'a CompanyId,
+    /// The live team: the agents a grant may be given to.
     pub agents: &'a [Agent],
+    /// Every agent a record may name (an archived agent's grant stays, inert).
+    pub known: &'a [Agent],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1559,7 +1562,7 @@ fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
                 ));
             };
             let name = view
-                .agents
+                .known
                 .iter()
                 .find(|a| &a.id == agent_id)
                 .map_or("this agent".to_owned(), |a| {
@@ -1930,6 +1933,8 @@ mod tests {
             instructions_author: None,
             instructions_updated_at: None,
             independent: false,
+            archived_at: None,
+            deleted_at: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -2034,6 +2039,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         assert_eq!(
@@ -2106,6 +2112,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         c.presets = Some(vec![preset("github", ConnectorPresetStatus::Ready)]);
@@ -2144,6 +2151,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         c.presets = Some(vec![preset("slack", ConnectorPresetStatus::WaitingOnOauth)]);
@@ -2163,6 +2171,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         on_key(&mut c, press(KeyCode::Enter), &view); // open
@@ -2215,6 +2224,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         on_key(&mut c, press(KeyCode::Enter), &view);
@@ -2304,6 +2314,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         on_key(&mut c, press(KeyCode::Enter), &view);
@@ -2388,12 +2399,53 @@ mod tests {
     }
 
     #[test]
+    fn revoking_an_archived_agents_grant_names_it() {
+        // plan/12: an archived agent's grant stays (inert) and keeps its name; it is not on the team.
+        let company = CompanyId::from("c1");
+        let team: Vec<Agent> = vec![];
+        let known = vec![agent("a3", "Cy")];
+        let view = ConnView {
+            company_id: &company,
+            agents: &team,
+            known: &known,
+        };
+        let mut c = loaded(ConnectorApproval::Always);
+        on_key(&mut c, press(KeyCode::Enter), &view);
+        c.calls.insert(
+            ConnectorId::from("k1"),
+            CallLog {
+                loaded: true,
+                ..CallLog::default()
+            },
+        );
+        apply(
+            &mut c,
+            &company,
+            ConnResult::Granted(Ok(ConnectorGrant {
+                agent_id: AgentId::from("a3"),
+                connector_id: ConnectorId::from("k1"),
+                scope: ConnectorGrantScope::Connector,
+                created_at: 1,
+            })),
+        );
+        on_key(&mut c, press(KeyCode::Char('x')), &view);
+        let Some(ConnOverlay::Confirm(ask)) = c.overlay.as_ref() else {
+            panic!("the revoke question")
+        };
+        assert_eq!(
+            ask.body,
+            "Cy will no longer see or call this connector's tools."
+        );
+    }
+
+    #[test]
     fn removing_a_connector_asks_first_and_sends_one_delete() {
         let company = CompanyId::from("c1");
         let agents: Vec<Agent> = vec![];
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         assert_eq!(
@@ -2518,6 +2570,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &[]);
@@ -2545,6 +2598,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         on_key(&mut c, press(KeyCode::Char('n')), &view);
@@ -2568,6 +2622,7 @@ mod tests {
             let view = ConnView {
                 company_id: &company,
                 agents: &agents,
+                known: &agents,
             };
             let mut c = loaded(ConnectorApproval::Always);
             open_detail(&mut c, &view, &["alpha", "beta"]);
@@ -2607,6 +2662,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         // Every tool is switched off already, so a stray Enter on the tool row would write.
         let mut c = loaded(ConnectorApproval::Never);
@@ -2654,6 +2710,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         c.list
@@ -2685,6 +2742,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &["alpha"]);
@@ -2729,6 +2787,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &[]);
@@ -2780,6 +2839,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &[]);
@@ -2824,6 +2884,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &[]);
@@ -2892,6 +2953,7 @@ mod tests {
         let view = ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let mut c = loaded(ConnectorApproval::Always);
         c.list.as_mut().unwrap()[0].auth = ConnectorAuth::None;

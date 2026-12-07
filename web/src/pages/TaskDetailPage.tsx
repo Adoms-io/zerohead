@@ -5,6 +5,7 @@ import { AlertTriangle, ArrowLeft, CornerDownLeft, Save } from "lucide-react";
 import {
   useAddTaskComment,
   useAgents,
+  useKnownAgents,
   useApprovals,
   useConnectors,
   useCreateTask,
@@ -137,6 +138,8 @@ export function TaskDetailPage() {
   const taskQuery = useTask(activeCompanyId, taskId ?? null);
   const allTasksQuery = useTasks(activeCompanyId);
   const agentsQuery = useAgents(activeCompanyId);
+  // Names on past runs and comments include archived agents; the pickers do not.
+  const knownAgents = useKnownAgents(activeCompanyId).data;
   const projectsQuery = useProjects(activeCompanyId);
   const commentsQuery = useTaskComments(activeCompanyId, taskId ?? null);
   const runsQuery = useRuns(activeCompanyId, taskId ? { task_id: taskId } : undefined);
@@ -206,7 +209,10 @@ export function TaskDetailPage() {
     }
   }, [task, dirtyText]);
 
-  const agentsById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
+  const agentsById = useMemo(
+    () => new Map((knownAgents ?? agents).map((a) => [a.id, a])),
+    [knownAgents, agents],
+  );
   const tasksById = useMemo(() => new Map(allTasks.map((t) => [t.id, t])), [allTasks]);
   const seenMark = hasSeenMark(connection.server);
   const taskApprovals = useMemo(() => {

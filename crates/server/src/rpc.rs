@@ -147,6 +147,9 @@ pub(crate) fn dispatch(
         "agents.create" => call(raw, |p| agents_create(state, p)),
         "agents.update" => call(raw, |p| agents_update(state, p)),
         "agents.run_now" => call(raw, |p| agents_run_now(state, p)),
+        "agents.archive" => call(raw, |p| agents_archive(state, p)),
+        "agents.restore" => call(raw, |p| agents_restore(state, p)),
+        "agents.delete" => call(raw, |p| agents_delete(state, p)),
         "tasks.list" => call(raw, |p| tasks_list(state, p)),
         "tasks.get" => call(raw, |p| tasks_get(state, p)),
         "tasks.create" => call(raw, |p| tasks_create(state, p)),
@@ -432,9 +435,15 @@ fn prepare_adapter_config(
 /// The org tree must stay a tree: the boss exists and is not the agent itself or someone below
 /// it. An agent that works on its own has nobody reporting to it (`plan/14` §2).
 fn check_boss(db: &CompanyDb, agent: Option<&AgentId>, boss: &AgentId) -> Outcome<()> {
-    let agents = db.list_agents()?;
-    let Some(boss_agent) = agents.iter().find(|other| other.id == *boss) else {
-        return Err(RpcError::invalid(format!("reports_to: agent {boss} does not exist")).into());
+    // An archived agent manages no one; a deleted one does not exist.
+    let boss_agent = match db.get_working_agent(boss) {
+        Ok(found) => found,
+        Err(StoreError::NotFound(_)) => {
+            return Err(
+                RpcError::invalid(format!("reports_to: agent {boss} does not exist")).into(),
+            );
+        }
+        Err(error) => return Err(error.into()),
     };
     if boss_agent.independent {
         return Err(RpcError::invalid(format!(
@@ -443,6 +452,7 @@ fn check_boss(db: &CompanyDb, agent: Option<&AgentId>, boss: &AgentId) -> Outcom
         ))
         .into());
     }
+    let agents = db.list_agents()?;
     if let Some(agent) = agent
         && tree::subtree(&agents, agent).contains(boss)
     {
@@ -517,7 +527,14 @@ fn announce_agent(
 }
 
 fn agents_list(state: &AppState, p: AgentsListParams) -> Outcome<AgentsListResult> {
-    let agents = state.store.company(&p.company_id)?.list_agents()?;
+    let db = state.store.company(&p.company_id)?;
+    let agents = if p.deleted == Some(true) {
+        db.list_deleted_agents()?
+    } else if p.archived == Some(true) {
+        db.list_archived_agents()?
+    } else {
+        db.list_agents()?
+    };
     Ok(AgentsListResult {
         agents: agents.into_iter().map(agent_config::mask_agent).collect(),
     })
@@ -593,7 +610,8 @@ fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult
 
 fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult> {
     let db = state.store.company(&p.company_id)?;
-    let mut agent = db.get_agent(&p.agent_id)?;
+    // An archived agent is only restored (`agents.restore`); a deleted one is not found.
+    let mut agent = db.get_working_agent(&p.agent_id)?;
     if let Some(name) = &p.name {
         agent.name = required(name, "name")?;
     }
@@ -652,6 +670,25 @@ fn agents_run_now(state: &AppState, p: AgentsRunNowParams) -> Outcome<Empty> {
     state
         .engine
         .run_now(&p.company_id, &p.agent_id, p.task_id.as_ref())?;
+    Ok(Empty {})
+}
+
+fn agents_archive(state: &AppState, p: AgentsGetParams) -> Outcome<AgentResult> {
+    let agent = state.engine.archive_agent(&p.company_id, &p.agent_id)?;
+    Ok(AgentResult {
+        agent: agent_config::mask_agent(agent),
+    })
+}
+
+fn agents_restore(state: &AppState, p: AgentsGetParams) -> Outcome<AgentResult> {
+    let agent = state.engine.restore_agent(&p.company_id, &p.agent_id)?;
+    Ok(AgentResult {
+        agent: agent_config::mask_agent(agent),
+    })
+}
+
+fn agents_delete(state: &AppState, p: AgentsGetParams) -> Outcome<Empty> {
+    state.engine.delete_agent(&p.company_id, &p.agent_id)?;
     Ok(Empty {})
 }
 
@@ -825,11 +862,22 @@ fn memory_scope(
     state: &AppState,
     company_id: &CompanyId,
     agent_id: Option<&AgentId>,
+    access: Access,
 ) -> Outcome<MemoryScope> {
     let Some(agent_id) = agent_id else {
         return Ok(MemoryScope::Company);
     };
     let agent = state.store.company(company_id)?.get_agent(agent_id)?;
+    // A deleted agent's memory went with its folder (`plan/12` §5). An archived one's is kept
+    // for the owner to read, and nothing writes to it until it is restored.
+    if agent.deleted_at.is_some() {
+        return Err(StoreError::NotFound(format!("agent {agent_id}")).into());
+    }
+    if access == Access::Write && agent.archived_at.is_some() {
+        return Err(
+            StoreError::Conflict(format!("{} is archived. Restore it first.", agent.name)).into(),
+        );
+    }
     if !agent.independent && !state.engine.has_agent_memory(company_id, &agent.id) {
         return Err(RpcError::invalid(format!(
             "{} does not work on its own and has no memory of its own",
@@ -840,12 +888,20 @@ fn memory_scope(
     Ok(MemoryScope::Agent(agent.id))
 }
 
+/// Whether a `memory.*` call only reads or also changes the memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Read,
+    Write,
+}
+
 fn open_memory(
     state: &AppState,
     company_id: &CompanyId,
     agent_id: Option<&AgentId>,
+    access: Access,
 ) -> Outcome<(std::sync::Arc<zerohead_memory::MemoryRepo>, MemoryScope)> {
-    let scope = memory_scope(state, company_id, agent_id)?;
+    let scope = memory_scope(state, company_id, agent_id, access)?;
     let company_dir = state.store.company_dir(company_id);
     let repo_path = match &scope {
         MemoryScope::Company => company_dir.join("memory"),
@@ -899,7 +955,7 @@ fn memory_message(requested: Option<&str>, fallback: String) -> String {
 }
 
 fn memory_list(state: &AppState, p: MemoryListParams) -> Outcome<MemoryListResult> {
-    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
+    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Read)?;
     let pages = repo
         .list(p.folder.as_deref())
         .map_err(memory_err(&repo))?
@@ -910,14 +966,14 @@ fn memory_list(state: &AppState, p: MemoryListParams) -> Outcome<MemoryListResul
 }
 
 fn memory_read(state: &AppState, p: MemoryReadParams) -> Outcome<MemoryPageResult> {
-    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
+    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Read)?;
     let page = to_core_page(repo.read(&p.path).map_err(memory_err(&repo))?);
     Ok(MemoryPageResult { page })
 }
 
 fn memory_write(state: &AppState, p: MemoryWriteParams) -> Outcome<MemoryWriteResult> {
     let db = state.store.company(&p.company_id)?;
-    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
+    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Write)?;
     let message = memory_message(p.message.as_deref(), format!("Update {}", p.path));
     let written = repo
         .write_checked(
@@ -950,7 +1006,7 @@ fn memory_write(state: &AppState, p: MemoryWriteParams) -> Outcome<MemoryWriteRe
 
 fn memory_delete(state: &AppState, p: MemoryDeleteParams) -> Outcome<MemoryChangeResult> {
     let db = state.store.company(&p.company_id)?;
-    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
+    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Write)?;
     let message = memory_message(p.message.as_deref(), format!("Delete {}", p.path));
     let change = to_core_change(
         repo.delete_checked(
@@ -978,7 +1034,7 @@ fn memory_delete(state: &AppState, p: MemoryDeleteParams) -> Outcome<MemoryChang
 }
 
 fn memory_search(state: &AppState, p: MemorySearchParams) -> Outcome<MemorySearchResult> {
-    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
+    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Read)?;
     let hits = repo
         .search(&p.query, limit(p.limit) as usize)
         .map_err(memory_err(&repo))?
@@ -989,7 +1045,7 @@ fn memory_search(state: &AppState, p: MemorySearchParams) -> Outcome<MemorySearc
 }
 
 fn memory_changes(state: &AppState, p: MemoryChangesParams) -> Outcome<MemoryChangesResult> {
-    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
+    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Read)?;
     let page_size = limit(p.limit) as usize;
     let mut changes: Vec<_> = repo
         .changes_for_path(page_size + 1, p.before.as_deref(), p.path.as_deref())
@@ -1013,7 +1069,7 @@ fn memory_change_diff(
     state: &AppState,
     p: MemoryChangeDiffParams,
 ) -> Outcome<MemoryChangeDiffResult> {
-    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
+    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Read)?;
     let diff = repo.change_diff(&p.change_id).map_err(memory_err(&repo))?;
     Ok(MemoryChangeDiffResult {
         change_id: p.change_id,
@@ -1023,7 +1079,7 @@ fn memory_change_diff(
 
 fn memory_undo(state: &AppState, p: MemoryUndoParams) -> Outcome<MemoryChangeResult> {
     let db = state.store.company(&p.company_id)?;
-    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
+    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Write)?;
     let change = to_core_change(
         repo.undo(&p.change_id, &author_for_user())
             .map_err(memory_err(&repo))?,
@@ -1045,7 +1101,7 @@ fn memory_undo(state: &AppState, p: MemoryUndoParams) -> Outcome<MemoryChangeRes
 }
 
 fn memory_proposals(state: &AppState, p: MemoryProposalsParams) -> Outcome<MemoryProposalsResult> {
-    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
+    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Read)?;
     let proposals = repo
         .proposals()
         .map_err(memory_err(&repo))?
@@ -1057,7 +1113,7 @@ fn memory_proposals(state: &AppState, p: MemoryProposalsParams) -> Outcome<Memor
 
 fn memory_approve(state: &AppState, p: MemoryApproveParams) -> Outcome<MemoryChangeResult> {
     let db = state.store.company(&p.company_id)?;
-    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
+    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Write)?;
     let change = to_core_change(
         repo.approve(&p.proposal_id, &author_for_user())
             .map_err(memory_err(&repo))?,
@@ -1084,7 +1140,7 @@ fn memory_approve(state: &AppState, p: MemoryApproveParams) -> Outcome<MemoryCha
 
 fn memory_reject(state: &AppState, p: MemoryRejectParams) -> Outcome<Empty> {
     let db = state.store.company(&p.company_id)?;
-    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
+    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref(), Access::Write)?;
     let reason = p.reason.as_deref().unwrap_or("");
     repo.reject(&p.proposal_id, &author_for_user(), reason)
         .map_err(memory_err(&repo))?;

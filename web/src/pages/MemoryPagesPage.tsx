@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
-import { useAgents, useMemoryPages, useMemoryProposals, useMemorySearch } from "../api/hooks";
+import { useKnownAgents, useMemoryPages, useMemoryProposals, useMemorySearch } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { ErrorState, OfflineState } from "../components/ui";
 import { agoWords, asSentence, proposalTitle } from "../lib/agentsState";
@@ -14,7 +14,7 @@ import {
   pagesByRecency,
 } from "../lib/memory";
 import { useNow } from "../lib/useNow";
-import { memoryName, memoryReaders, useMemoryScope } from "../lib/memoryScope";
+import { memoryName, memoryReaders, readOnlyNote, useMemoryScope } from "../lib/memoryScope";
 import { SearchSnippet } from "../components/memory/SearchSnippet";
 
 const DEBOUNCE_MS = 250;
@@ -30,7 +30,7 @@ export function MemoryPagesPage() {
   const scope = useMemoryScope();
   const pagesQuery = useMemoryPages(companyId, undefined, scope.agentId);
   const proposalsQuery = useMemoryProposals(companyId, scope.agentId);
-  const agentsQuery = useAgents(companyId);
+  const agentsQuery = useKnownAgents(companyId);
   const now = useNow(true, 30_000);
 
   const [input, setInput] = useState("");
@@ -100,14 +100,21 @@ export function MemoryPagesPage() {
               </h1>
               {sub ? <p className="sub">{sub}</p> : null}
             </div>
-            <div className="top-acts">
-              <Link to={`${scope.base}/new`} className="btn">
-                New page
-              </Link>
-            </div>
+            {scope.readOnly ? null : (
+              <div className="top-acts">
+                <Link to={`${scope.base}/new`} className="btn">
+                  New page
+                </Link>
+              </div>
+            )}
           </header>
+          {readOnlyNote(scope) ? (
+            <p className="home-note" role="note">
+              {readOnlyNote(scope)}
+            </p>
+          ) : null}
 
-          {shownSlips.length > 0 ? (
+          {shownSlips.length > 0 && !scope.readOnly ? (
             <ul className="slips" aria-label="Memory pages waiting for your review">
               {shownSlips.map((proposal) => {
                 const author = formatProposalAuthor(proposal.author, agentsById);

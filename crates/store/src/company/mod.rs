@@ -2,6 +2,7 @@
 //! and runs in the submodules.
 
 mod approvals;
+mod archive;
 mod budgets;
 mod connectors;
 mod costs;
@@ -23,6 +24,7 @@ use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
 use crate::{Result, StoreError};
 
 pub use approvals::{ApprovalRequest, ExternalRequest};
+pub use archive::{Archived, Deleted};
 pub use connectors::{ConnectorPatch, NewConnector, NewConnectorCall, StoredConnector};
 pub use costs::{BudgetPosition, NewCost, NewEstimate};
 pub use runs::{RecordedProcess, RunFilter, RunFinish};
@@ -38,7 +40,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0007_connectors.sql"),
     include_str!("../../migrations/company/0008_run_seen.sql"),
     include_str!("../../migrations/company/0009_agent_onboarding.sql"),
-    // 0010 is another build's (the archive); the lead orders them when both are merged.
+    include_str!("../../migrations/company/0010_agent_archive.sql"),
     include_str!("../../migrations/company/0011_agent_independent.sql"),
 ];
 
@@ -322,13 +324,18 @@ impl CompanyDb {
         Ok(Some(agent))
     }
 
+    /// Active and paused agents. Archived and deleted ones are left out: nothing schedules,
+    /// lists or picks them (`list_archived_agents` has the archive).
     pub fn list_agents(&self) -> Result<Vec<Agent>> {
         let conn = self.conn();
-        let mut statement = conn.prepare("SELECT * FROM agents ORDER BY id")?;
+        let mut statement = conn.prepare(
+            "SELECT * FROM agents WHERE archived_at IS NULL AND deleted_at IS NULL ORDER BY id",
+        )?;
         let agents = statement.query_map([], agent_from_row)?;
         Ok(agents.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Any agent, archived or deleted ones too, so a past record can show its name.
     pub fn get_agent(&self, id: &AgentId) -> Result<Agent> {
         self.conn()
             .query_row(
@@ -491,7 +498,7 @@ fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
     })
 }
 
-fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
+pub(super) fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
     let holds_json: String = row.get("holds")?;
     let holds = serde_json::from_str(&holds_json).map_err(|_| bad_value("holds", &holds_json))?;
     Ok(Agent {
@@ -513,6 +520,8 @@ fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         instructions_author: get_opt_actor(row, "instructions_author")?,
         instructions_updated_at: row.get("instructions_updated_at")?,
         independent: row.get::<_, i64>("independent")? != 0,
+        archived_at: row.get("archived_at")?,
+        deleted_at: row.get("deleted_at")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })

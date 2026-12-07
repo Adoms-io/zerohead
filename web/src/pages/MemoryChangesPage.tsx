@@ -11,7 +11,7 @@ import {
   X,
 } from "lucide-react";
 import {
-  useAgents,
+  useKnownAgents,
   useMemoryChangeDiff,
   useMemoryChanges,
   useUndoMemoryChange,
@@ -68,7 +68,7 @@ function ChangeDiffPanel({
   change: MemoryChange;
   onRequestUndo: (change: MemoryChange) => void;
 }) {
-  const { agentId } = useMemoryScope();
+  const { agentId, readOnly } = useMemoryScope();
   const diffQuery = useMemoryChangeDiff(companyId, change.id, agentId);
 
   return (
@@ -77,14 +77,16 @@ function ChangeDiffPanel({
         <span className="font-mono text-xs text-[var(--text-muted)]">
           Commit {change.id.slice(0, 8)}
         </span>
-        <Button
-          size="sm"
-          variant="secondary"
-          onClick={() => onRequestUndo(change)}
-        >
-          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-          Undo change
-        </Button>
+        {readOnly ? null : (
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => onRequestUndo(change)}
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            Undo change
+          </Button>
+        )}
       </div>
 
       {diffQuery.isLoading ? (
@@ -224,7 +226,7 @@ export function MemoryChangesPage() {
 
   const scope = useMemoryScope();
   const changesQuery = useMemoryChanges(activeCompanyId, { path: pathFilter, agentId: scope.agentId });
-  const agentsQuery = useAgents(activeCompanyId);
+  const agentsQuery = useKnownAgents(activeCompanyId);
   const undoChange = useUndoMemoryChange();
 
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -349,7 +351,7 @@ export function MemoryChangesPage() {
               >
                 Show all changes
               </Button>
-            ) : (
+            ) : scope.readOnly ? undefined : (
               <Link to={`${scope.base}/new`}>
                 <Button variant="primary">Write a page</Button>
               </Link>

@@ -1,10 +1,10 @@
 import { useMemo, useState } from "react";
-import { useAgents, useMemoryChangeDiff, useMemoryChanges, useUndoMemoryChange } from "../../api/hooks";
+import { useKnownAgents, useMemoryChangeDiff, useMemoryChanges, useUndoMemoryChange } from "../../api/hooks";
 import { isApiError, type Agent, type AgentId, type CompanyId, type MemoryChange } from "../../api/types";
 import { agoWords } from "../../lib/agentsState";
 import { formatErrorMessage } from "../../lib/errors";
 import { changeToPageWords, formatMemoryAuthor } from "../../lib/memory";
-import { scopeParams } from "../../lib/memoryScope";
+import { scopeParams, useMemoryScope } from "../../lib/memoryScope";
 import { AgentFace } from "../AgentFace";
 import { ErrorState, InlineAlert } from "../ui";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -61,8 +61,9 @@ export function PageHistory({
   onPageRemoved?: () => void;
 }) {
   const changes = useMemoryChanges(companyId, { path, agentId });
-  const agentsQuery = useAgents(companyId);
+  const agentsQuery = useKnownAgents(companyId);
   const undo = useUndoMemoryChange();
+  const { readOnly } = useMemoryScope();
   const [showAll, setShowAll] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
   const [target, setTarget] = useState<MemoryChange | null>(null);
@@ -151,16 +152,18 @@ export function PageHistory({
                     >
                       {open ? "Hide changes" : "Show changes"}
                     </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => {
-                        setUndoError(null);
-                        setTarget(change);
-                      }}
-                    >
-                      Undo
-                    </button>
+                    {readOnly ? null : (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          setUndoError(null);
+                          setTarget(change);
+                        }}
+                      >
+                        Undo
+                      </button>
+                    )}
                   </span>
                 </div>
                 {open ? <Diff companyId={companyId} agentId={agentId} change={change} /> : null}

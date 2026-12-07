@@ -90,6 +90,9 @@ export function MemoryNewPage() {
     }
   }
 
+  // An archived agent's memory (`plan/12`): the layout above says so; there is nothing to write.
+  if (scope.readOnly) return null;
+
   return (
     <div className="space-y-4">
       <div>

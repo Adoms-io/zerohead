@@ -5,6 +5,7 @@ import {
   useAcknowledgeSpendFault,
   useCostsSummary,
   useCreateTask,
+  useKnownAgents,
   useProjects,
   useRunLog,
   useTasks,
@@ -85,7 +86,12 @@ export function HomePage() {
     () => new Map((tasksQuery.data ?? []).map((t) => [t.id, t])),
     [tasksQuery.data],
   );
-  const nameOf = (id: string) => agentsById.get(id)?.name ?? "An agent";
+  const known = useKnownAgents(companyId).data;
+  const namesById = useMemo(
+    () => new Map((known ?? state.agents).map((a) => [a.id, a.name])),
+    [known, state.agents],
+  );
+  const nameOf = (id: string) => namesById.get(id) ?? "An agent";
   const close = () => setDialog(null);
 
   if (!companyId) return null;

@@ -467,6 +467,15 @@ pub(super) fn insert_activity(
     Ok(())
 }
 
+/// Adds a pending wakeup unless one for the same agent and task is pending already, or the
+/// agent is archived or deleted: nothing ever wakes one of those.
+pub(super) const INSERT_WAKEUP: &str =
+    "INSERT INTO wakeups (id, agent_id, task_id, reason, created_at, updated_at)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?5
+     WHERE EXISTS (SELECT 1 FROM agents
+                   WHERE id = ?2 AND archived_at IS NULL AND deleted_at IS NULL)
+     ON CONFLICT DO NOTHING";
+
 pub(super) fn insert_wakeup(
     conn: &Connection,
     agent_id: &AgentId,
@@ -475,8 +484,7 @@ pub(super) fn insert_wakeup(
     now: i64,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "INSERT INTO wakeups (id, agent_id, task_id, reason, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5) ON CONFLICT DO NOTHING",
+        INSERT_WAKEUP,
         params![
             WakeupId::new().as_str(),
             agent_id.as_str(),

@@ -38,7 +38,7 @@ impl Engine {
             db.get_project(project_id)?;
         }
         if let Some(assignee) = &new.assignee_agent_id {
-            db.get_agent(assignee)?;
+            db.get_working_agent(assignee)?;
         }
         if let Some(parent) = &new.parent_task_id {
             db.get_task(parent)?;
@@ -92,7 +92,7 @@ impl Engine {
             db.get_project(project_id)?;
         }
         if let Some(Some(assignee)) = &patch.assignee_agent_id {
-            db.get_agent(assignee)?;
+            db.get_working_agent(assignee)?;
         }
         if let Some(Some(parent)) = &patch.parent_task_id {
             check_parent(&db, task_id, parent)?;
@@ -171,7 +171,8 @@ impl Engine {
         // wakeup below.
         let _not_held = self.run_gate()?;
         let db = self.inner.store.company(company_id)?;
-        let agent = db.get_agent(agent_id)?;
+        // An archived agent is a conflict, a deleted one is not found.
+        let agent = db.get_working_agent(agent_id)?;
         if agent.status == AgentStatus::Paused {
             return Err(EngineError::Conflict(format!(
                 "{} is paused; resume the agent before running it",

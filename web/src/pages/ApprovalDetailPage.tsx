@@ -15,6 +15,7 @@ import {
   useMemoryPages,
   useTask,
 } from "../api/hooks";
+import { agentDisplayName } from "../lib/team";
 import { useApi } from "../api/provider";
 import type { Actor } from "../api/types";
 import { ApprovalDecision } from "../components/ApprovalDecision";
@@ -95,7 +96,7 @@ function ApprovalDetailView({ approvalId }: { approvalId: string | undefined }) 
   }
 
   const companyId = activeCompanyId;
-  const agentName = agentQuery.data?.name ?? `Agent ${approval.agent_id.slice(0, 8)}`;
+  const agentName = agentQuery.data ? agentDisplayName(agentQuery.data) : `Agent ${approval.agent_id.slice(0, 8)}`;
   const task = taskQuery.data;
   const decisionPath = findApprovalDecisionPath(
     approval.id,
