@@ -865,7 +865,17 @@ async fn accounts(
                     continue;
                 };
                 if let Some(found) = remote_accounts.iter().find(|a| a.id == acct_id) {
-                    let next_status = map_account_status(&found.status);
+                    let mut next_status = map_account_status(&found.status);
+                    // Only an account that was signed in can expire. A sign-in that never
+                    // finished stays "Sign-in not finished" (`failed`), never `expired`.
+                    if next_status == ComposioAccountStatus::Expired
+                        && matches!(
+                            comp.account_status,
+                            ComposioAccountStatus::Pending | ComposioAccountStatus::Failed
+                        )
+                    {
+                        next_status = ComposioAccountStatus::Failed;
+                    }
                     if next_status != comp.account_status {
                         let store = state.store.clone();
                         let cid = p.company_id.clone();
@@ -1205,8 +1215,9 @@ async fn update_version(
     Ok(ConnectorResult { connector })
 }
 
-/// Checks Composio after an `Unauthorized` tool call failure; if the connected account itself
-/// is expired, revoked, inactive, failed or gone, marks the connector `expired` and emits
+/// Checks Composio after an `Unauthorized` tool call failure; only when Composio confirms the
+/// connected account itself is expired, revoked or inactive (a readable status), or gone (a
+/// 404/410 with Composio's own JSON error), marks the connector `expired` and emits
 /// `Event::ConnectorUpdated` so Home shows it as needing the owner (`plan/11` §4).
 pub(crate) async fn check_and_mark_expired(
     state: &AppState,
