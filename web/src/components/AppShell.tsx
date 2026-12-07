@@ -5,6 +5,7 @@ import {
   House,
   ListChecks,
   Loader2,
+  Plus,
   RefreshCw,
   Users,
   WifiOff,
@@ -258,9 +259,20 @@ export function AppShell({ companies }: { companies: Company[] }) {
           </nav>
 
           <div className="side-agents">
-            <p className="side-label" id="side-agents-label">
-              Agents
-            </p>
+            <div className="side-head">
+              <p className="side-label" id="side-agents-label">
+                Agents
+              </p>
+              <Link
+                to="/agents"
+                state={{ openNewAgent: true }}
+                className="side-add"
+                aria-label="New agent"
+                title="New agent"
+              >
+                <Plus className="icon" aria-hidden="true" />
+              </Link>
+            </div>
             {rows.length === 0 ? (
               <p className="side-empty">{result ? "No agents yet." : "Loading…"}</p>
             ) : null}

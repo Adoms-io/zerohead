@@ -256,6 +256,33 @@
   min-height: 0;
   flex: 1;
 }
+.side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 22px 0 6px;
+}
+.side-head .side-label {
+  margin: 0 8px;
+}
+/* New agent: quiet until pointed at, like the nav's icons. */
+.side-add {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-right: 4px;
+  border-radius: var(--rounded-control);
+  color: var(--text-muted);
+}
+.side-add .icon {
+  width: 15px;
+  height: 15px;
+}
+.side-add:hover {
+  background: var(--hover);
+  color: var(--text);
+}
 .side-label {
   margin: 22px 8px 6px;
   font-size: 12.5px;
