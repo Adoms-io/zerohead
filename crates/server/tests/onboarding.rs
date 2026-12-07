@@ -43,13 +43,13 @@ async fn setup_company(client: &mut Client) -> String {
 }
 
 #[tokio::test]
-async fn api_level_is_eight() {
-    assert_eq!(API_LEVEL, 8);
+async fn api_level_is_eleven() {
+    assert_eq!(API_LEVEL, 11);
     let server = TestServer::start().await;
     let token = server.pair("Test").await;
     let mut client = server.connect().await;
     let login = client.ok("auth.login", json!({"token": token})).await;
-    assert_eq!(login["server"]["api_level"], 8);
+    assert_eq!(login["server"]["api_level"], 11);
     server.stop().await;
 }
 

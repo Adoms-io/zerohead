@@ -4456,6 +4456,7 @@ mod tests {
         use zerohead_core::connectors::{Connector, ConnectorApproval, ConnectorAuth};
         Connector {
             id: zerohead_core::ConnectorId::from(id),
+            kind: zerohead_core::ConnectorKind::Mcp,
             slug: crate::connectors::suggest_slug(name),
             name: name.into(),
             url: "https://example.test/mcp/".into(),
@@ -4465,6 +4466,7 @@ mod tests {
             approval: ConnectorApproval::Always,
             preset: None,
             credential_set: true,
+            composio: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -4561,12 +4563,14 @@ mod tests {
                         exposed_name: "x_github_list_issues".into(),
                         description: "Lists issues.\u{1b}[31m  Reads only.".into(),
                         needs_approval: false,
+                        read_only: false,
                     },
                     ConnectorToolInfo {
                         name: "create_issue".into(),
                         exposed_name: "x_github_create_issue".into(),
                         description: "Opens an issue.".into(),
                         needs_approval: true,
+                        read_only: false,
                     },
                 ],
                 skipped: vec![],

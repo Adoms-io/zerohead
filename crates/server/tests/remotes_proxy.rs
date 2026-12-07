@@ -614,6 +614,25 @@ async fn a_task_on_the_other_computer_streams_here_and_stays_off_this_computer()
             ErrorCode::Conflict,
             ON_THE_COMPUTER,
         ),
+        // Composio install-level key controls: same local-only rule (`plan/11` §7).
+        (
+            "composio.set_key",
+            json!({"api_key": (["made", "up", "remote", "key"].join("-"))}),
+            ErrorCode::Conflict,
+            ON_THE_COMPUTER,
+        ),
+        (
+            "composio.remove_key",
+            json!({}),
+            ErrorCode::Conflict,
+            ON_THE_COMPUTER,
+        ),
+        (
+            "composio.test_key",
+            json!({}),
+            ErrorCode::Conflict,
+            ON_THE_COMPUTER,
+        ),
     ];
     for (method, params, code, message) in blocked {
         let error = proxy.call(method, params).await.unwrap_err();
@@ -623,6 +642,8 @@ async fn a_task_on_the_other_computer_streams_here_and_stays_off_this_computer()
     // The state of the computer the socket reaches may be seen, and nothing about it changed.
     let seen = proxy.ok("update.status", json!({})).await;
     assert_eq!(seen["running"], env!("CARGO_PKG_VERSION"));
+    let composio_seen = proxy.ok("composio.status", json!({})).await;
+    assert_eq!(composio_seen["key"], json!({"set": false}));
     assert_eq!(
         pair.home.server.store().update_state().unwrap().mode,
         None,

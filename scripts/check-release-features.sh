@@ -21,6 +21,8 @@ tree="$(cargo tree --locked -p zerohead --features "$features" --target "$target
 update_line="$(grep -m1 '^zerohead-update v' <<<"$tree" || true)"
 core_line="$(grep -m1 '^zerohead-core v' <<<"$tree" || true)"
 cli_line="$(grep -m1 '^zerohead v' <<<"$tree" || true)"
+connectors_line="$(grep -m1 '^zerohead-connectors v' <<<"$tree" || true)"
+server_line="$(grep -m1 '^zerohead-server v' <<<"$tree" || true)"
 [ -n "$update_line" ] || { echo "the release program does not depend on zerohead-update" >&2; exit 1; }
 case ",${cli_line##*|}," in
   *,updater,*) ;;
@@ -29,6 +31,9 @@ esac
 case ",${cli_line##*|}," in
   *,test-update,*) echo "the release program would be built with its test-update feature: $cli_line" >&2; exit 1 ;;
 esac
+case ",${cli_line##*|}," in
+  *,test-composio,*) echo "the release program would be built with its test-composio feature: $cli_line" >&2; exit 1 ;;
+esac
 case ",${update_line##*|}," in
   *,test-support,*) echo "the release program would be built with zerohead-update's test-support: $update_line" >&2; exit 1 ;;
 esac
@@ -36,5 +41,14 @@ esac
 case ",${core_line##*|}," in
   *,test-version,*) echo "the release program would be built with zerohead-core's test-version: $core_line" >&2; exit 1 ;;
 esac
+[ -n "$server_line" ] || { echo "the release program does not depend on zerohead-server" >&2; exit 1; }
+case ",${server_line##*|}," in
+  *,test-composio,*) echo "the release program would be built with zerohead-server's test-composio: $server_line" >&2; exit 1 ;;
+esac
+[ -n "$connectors_line" ] || { echo "the release program does not depend on zerohead-connectors" >&2; exit 1; }
+case ",${connectors_line##*|}," in
+  *,test-support,*) echo "the release program would be built with zerohead-connectors's test-support: $connectors_line" >&2; exit 1 ;;
+esac
 echo "$cli_line"
 echo "$update_line"
+echo "$connectors_line"

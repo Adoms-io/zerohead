@@ -1,6 +1,7 @@
 //! The zerohead server: the client protocol over a WebSocket at `/ws`, pairing and health over
 //! plain HTTP, the agent tool endpoint at `/mcp`, and the web app at everything else.
 
+mod composio;
 mod connect;
 mod connectors;
 mod governance;
@@ -106,6 +107,8 @@ pub(crate) struct AppState {
     pub push: Arc<dyn PushTransport>,
     /// Outside servers (connectors) and the key that seals their credentials.
     pub connectors: Arc<connectors::ConnectorRuntime>,
+    /// Composio key changes and Connect Link polling.
+    pub composio: Arc<composio::ComposioRuntime>,
     /// Last usage-limit push per adapter, so one transition notifies once.
     pub usage_notices: Arc<StdMutex<HashMap<String, String>>>,
     /// When each agent's last run-failure push went out, and how many failures it swallowed.
@@ -179,6 +182,36 @@ impl Server {
             connectors::ConnectorRuntime::new(&config.home, connector_limits)
                 .map_err(ServerError::Connectors)?,
         );
+        let composio = Arc::new(composio::ComposioRuntime::new());
+        Self::start_inner(config, connectors, composio).await
+    }
+
+    /// Test-only constructor that points Composio calls at a loopback stand-in server and
+    /// sets the Connect Link poll cadence. Only exists behind the `test-composio` feature.
+    #[cfg(feature = "test-composio")]
+    pub async fn start_with_composio_for_test(
+        config: Config,
+        connector_limits: zerohead_connectors::Limits,
+        composio_base_url: String,
+        poll_interval: Duration,
+    ) -> Result<Self, ServerError> {
+        let connectors = Arc::new(
+            connectors::ConnectorRuntime::with_composio_base_url(
+                &config.home,
+                connector_limits,
+                composio_base_url,
+            )
+            .map_err(ServerError::Connectors)?,
+        );
+        let composio = Arc::new(composio::ComposioRuntime::with_poll_interval(poll_interval));
+        Self::start_inner(config, connectors, composio).await
+    }
+
+    async fn start_inner(
+        config: Config,
+        connectors: Arc<connectors::ConnectorRuntime>,
+        composio: Arc<composio::ComposioRuntime>,
+    ) -> Result<Self, ServerError> {
         let store = Arc::new(Store::open(&config.home)?);
         let requested = SocketAddr::new(config.bind, config.port);
         let bind_error = |source| ServerError::Bind {
@@ -225,6 +258,7 @@ impl Server {
             shutdown,
             push,
             connectors,
+            composio,
             usage_notices: Arc::new(StdMutex::new(HashMap::new())),
             run_failures: Arc::new(StdMutex::new(push::FailureLimiter::default())),
             allowed_hosts: Arc::new(
