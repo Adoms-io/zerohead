@@ -6116,6 +6116,217 @@ mod tests {
         assert!(app.company_data.triggers.is_empty());
     }
 
+    /// Every key milestone 7 adds, pressed through the app's own dispatch (where the global
+    /// keys are), and where each one lands.
+    #[test]
+    fn each_new_composio_shortcut_lands_where_it_says() {
+        use crate::composio::ComposioCall;
+        use crate::composio_app::tests::app_connector;
+        use crate::composio_app::{AppCall, Load, TriggerWrite};
+        use crate::connectors::{ConnCall, ConnConfirm, ConnOverlay, DetailRow};
+        use crate::settings::{ConfirmKind, Overlay, Section, SettingsCall};
+        use zerohead_core::composio::ComposioAccountStatus;
+        use zerohead_core::connectors::ConnectorToolInfo;
+        let ctrl = |app: &mut AppState, ch| {
+            app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL))
+        };
+        let only = |action: &KeyAction| -> Call {
+            let calls = calls_in(action);
+            assert_eq!(calls.len(), 1, "{action:?}");
+            calls[0].clone()
+        };
+        let app_call = |action: &KeyAction| -> AppCall {
+            match only(action) {
+                Call::Connectors {
+                    call: ConnCall::App(call),
+                    ..
+                } => call,
+                other => panic!("{other:?}"),
+            }
+        };
+        let mut app = memory_app();
+        app.api_level = crate::composio::TRIGGERS_API_LEVEL;
+        app.settings
+            .note_composio_status(&zerohead_core::ComposioStatus {
+                key: zerohead_core::ComposioKeyState { set: true },
+                verified_at: None,
+                error: None,
+                triggers: zerohead_core::TriggersStatus {
+                    on: true,
+                    linked: true,
+                    since: None,
+                },
+            });
+
+        // Settings: `i` is Composio; there `s` the key form, `t` one test, `x` and `g` a question.
+        press(&mut app, KeyCode::Char(','));
+        press(&mut app, KeyCode::Char('i'));
+        assert_eq!(
+            (app.screen, app.settings.section),
+            (Screen::Settings, Section::Composio)
+        );
+        press(&mut app, KeyCode::Char('s'));
+        assert!(matches!(app.settings.overlay, Some(Overlay::Form(_))));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.settings.overlay.is_none());
+        let action = press(&mut app, KeyCode::Char('t'));
+        assert!(matches!(
+            only(&action),
+            Call::Settings(SettingsCall::Composio(ComposioCall::Test))
+        ));
+        app.settings.composio_busy = false;
+        app.settings.latch = None;
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(&app.settings.overlay,
+            Some(Overlay::Confirm(c)) if c.kind == ConfirmKind::RemoveComposioKey));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::Char('g'));
+        assert!(matches!(&app.settings.overlay,
+            Some(Overlay::Confirm(c)) if c.kind == ConfirmKind::TriggersOff));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.settings.overlay.is_none());
+
+        // Connectors: `n` New connector, `/` its search line.
+        app.go_screen(Screen::Connectors);
+        let k1 = ConnectorId::from("k1");
+        let mut gmail = app_connector("k1", "Gmail", ComposioAccountStatus::Active);
+        gmail.composio.as_mut().unwrap().account_id = Some("ca_1".into());
+        app.connectors.list = Some(vec![gmail]);
+        app.connectors.grants = Some(vec![]);
+        app.connectors.presets = Some(vec![]);
+        app.connectors.app.toolkits = Some(Load::Done(vec![]));
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(app.connectors.overlay, Some(ConnOverlay::Add(_))));
+        press(&mut app, KeyCode::Char('/'));
+        assert!(matches!(&app.connectors.overlay, Some(ConnOverlay::Add(f)) if f.searching));
+        app.connectors.overlay = None;
+        app.connectors.latch = None;
+
+        // The app's page.
+        let tool = |name: &str, read_only| ConnectorToolInfo {
+            name: name.into(),
+            exposed_name: format!("x_gmail_{name}"),
+            description: String::new(),
+            needs_approval: false,
+            read_only,
+        };
+        let tools = || {
+            Load::Done(zerohead_core::composio::ComposioToolkitToolsResult {
+                tools: vec![tool("list_emails", true), tool("send_email", false)],
+                skipped: vec![],
+                skipped_total: 0,
+                pinned_version: "20250101_00".into(),
+                latest_version: Some("20250601_00".into()),
+            })
+        };
+        app.connectors.open = Some(k1.clone());
+        app.connectors.app.tools.insert(k1.clone(), tools());
+        app.connectors.app.accounts = Some(Load::Done(
+            zerohead_core::composio::ComposioAccountsResult {
+                accounts: vec![],
+                month: "2026-12".into(),
+                calls_this_month: 0,
+            },
+        ));
+        app.connectors.app.triggers.insert(
+            k1.clone(),
+            Load::Done(vec![crate::triggers::sample::trigger("g1", "k1")]),
+        );
+        let reset = |app: &mut AppState| {
+            app.connectors.overlay = None;
+            app.connectors.latch = None;
+            app.connectors.app.busy = false;
+            app.connectors.app.tools.insert(k1.clone(), tools());
+            app.status_notice = None;
+        };
+
+        // `t` asks for the tools again.
+        assert!(matches!(
+            app_call(&press(&mut app, KeyCode::Char('t'))),
+            AppCall::Tools(_)
+        ));
+        reset(&mut app);
+        // `C` on an app says it has no credential (the computer switcher stays shut).
+        press(&mut app, KeyCode::Char('C'));
+        assert!(app.status_notice.is_some());
+        assert!(app.computers.picker.is_none());
+        reset(&mut app);
+        // `i` reconnects: one sign-in.
+        assert!(matches!(
+            app_call(&press(&mut app, KeyCode::Char('i'))),
+            AppCall::Connect(_)
+        ));
+        reset(&mut app);
+        // `d` asks before it disconnects.
+        press(&mut app, KeyCode::Char('d'));
+        assert!(matches!(&app.connectors.overlay,
+            Some(ConnOverlay::Confirm(c)) if matches!(c.kind, ConnConfirm::Disconnect { .. })));
+        reset(&mut app);
+        // `u` updates to the newer version.
+        assert!(matches!(
+            app_call(&press(&mut app, KeyCode::Char('u'))),
+            AppCall::UpdateVersion(_)
+        ));
+        reset(&mut app);
+        // `n` on the page adds a trigger: the types first.
+        assert!(matches!(
+            app_call(&press(&mut app, KeyCode::Char('n'))),
+            AppCall::Types(_)
+        ));
+        assert!(matches!(
+            app.connectors.overlay,
+            Some(ConnOverlay::TriggerTypes(_))
+        ));
+        reset(&mut app);
+        // On the trigger's row: `e` changes it, `p` pauses it, `y` lets its hold go.
+        app.connectors.detail_index = app
+            .connectors
+            .detail_rows()
+            .iter()
+            .position(|r| matches!(r, DetailRow::Trigger(_)))
+            .unwrap();
+        press(&mut app, KeyCode::Char('e'));
+        assert!(matches!(
+            app.connectors.overlay,
+            Some(ConnOverlay::Trigger(_))
+        ));
+        reset(&mut app);
+        assert!(matches!(
+            app_call(&press(&mut app, KeyCode::Char('p'))),
+            AppCall::UpdateTrigger {
+                what: TriggerWrite::Pause(true),
+                ..
+            }
+        ));
+        reset(&mut app);
+        assert!(matches!(
+            app_call(&press(&mut app, KeyCode::Char('y'))),
+            AppCall::UpdateTrigger {
+                what: TriggerWrite::Release,
+                ..
+            }
+        ));
+        reset(&mut app);
+
+        // The grant picker: Ctrl-A takes the read-only tools, Ctrl-X clears them.
+        press(&mut app, KeyCode::Char('g'));
+        assert!(matches!(
+            app.connectors.overlay,
+            Some(ConnOverlay::Grant(_))
+        ));
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        ctrl(&mut app, 'a');
+        let picked = |app: &AppState| match &app.connectors.overlay {
+            Some(ConnOverlay::Grant(form)) => form.picked.iter().cloned().collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(picked(&app), ["list_emails"]);
+        ctrl(&mut app, 'x');
+        assert!(picked(&app).is_empty());
+    }
+
     #[test]
     fn home_card_for_a_tool_that_is_not_connected_opens_agent_tools_on_enter() {
         let mut app = memory_app();
