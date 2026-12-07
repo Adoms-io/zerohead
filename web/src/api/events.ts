@@ -70,22 +70,32 @@ export const queryKeys = {
   activityAll: (companyId: CompanyId) => ["activity", companyId] as const,
   activity: (companyId: CompanyId, limit?: number) =>
     ["activity", companyId, limit ?? 50] as const,
-  memoryPagesAll: (companyId: CompanyId) => ["memory-pages", companyId] as const,
-  memoryPages: (companyId: CompanyId, folder?: string) =>
-    ["memory-pages", companyId, folder ?? "all"] as const,
-  memoryPageAll: (companyId: CompanyId) => ["memory-page", companyId] as const,
-  memoryPage: (companyId: CompanyId, path: string) =>
-    ["memory-page", companyId, path] as const,
-  memorySearchAll: (companyId: CompanyId) => ["memory-search", companyId] as const,
-  memorySearch: (companyId: CompanyId, query: string) =>
-    ["memory-search", companyId, query] as const,
-  memoryChangesAll: (companyId: CompanyId) => ["memory-changes", companyId] as const,
-  memoryChanges: (companyId: CompanyId, limit?: number, path?: string | null) =>
-    ["memory-changes", companyId, limit ?? 50, path ?? null] as const,
-  memoryChangeDiff: (companyId: CompanyId, changeId: string) =>
-    ["memory-change-diff", companyId, changeId] as const,
-  memoryProposals: (companyId: CompanyId) =>
-    ["memory-proposals", companyId] as const,
+  // Memory keys carry whose memory they are: "company", or an agent's id (`plan/14`).
+  memoryPagesEvery: (companyId: CompanyId) => ["memory-pages", companyId] as const,
+  memoryPagesAll: (companyId: CompanyId, agentId?: AgentId | null) =>
+    ["memory-pages", companyId, agentId ?? "company"] as const,
+  memoryPages: (companyId: CompanyId, folder?: string, agentId?: AgentId | null) =>
+    ["memory-pages", companyId, agentId ?? "company", folder ?? "all"] as const,
+  memoryPageAll: (companyId: CompanyId, agentId?: AgentId | null) =>
+    ["memory-page", companyId, agentId ?? "company"] as const,
+  memoryPage: (companyId: CompanyId, path: string, agentId?: AgentId | null) =>
+    ["memory-page", companyId, agentId ?? "company", path] as const,
+  memorySearchAll: (companyId: CompanyId, agentId?: AgentId | null) =>
+    ["memory-search", companyId, agentId ?? "company"] as const,
+  memorySearch: (companyId: CompanyId, query: string, agentId?: AgentId | null) =>
+    ["memory-search", companyId, agentId ?? "company", query] as const,
+  memoryChangesAll: (companyId: CompanyId, agentId?: AgentId | null) =>
+    ["memory-changes", companyId, agentId ?? "company"] as const,
+  memoryChanges: (
+    companyId: CompanyId,
+    limit?: number,
+    path?: string | null,
+    agentId?: AgentId | null,
+  ) => ["memory-changes", companyId, agentId ?? "company", limit ?? 50, path ?? null] as const,
+  memoryChangeDiff: (companyId: CompanyId, changeId: string, agentId?: AgentId | null) =>
+    ["memory-change-diff", companyId, agentId ?? "company", changeId] as const,
+  memoryProposals: (companyId: CompanyId, agentId?: AgentId | null) =>
+    ["memory-proposals", companyId, agentId ?? "company"] as const,
   approvalsAll: (companyId: CompanyId) => ["approvals", companyId] as const,
   /** `status` is "pending" or "all" (every status, newest first). */
   approvals: (companyId: CompanyId, status: "pending" | "all") =>
@@ -345,16 +355,18 @@ export function applyEventToQueryCache(
 
     case "memory.changed": {
       const change: MemoryChange = frame.data.change;
+      // Whose memory changed: an agent's own, or the company's when it is left out.
+      const agentId = frame.data.agent_id ?? null;
       const cachedFeeds = queryClient.getQueriesData<
         InfiniteData<MemoryChangesResult, string | undefined>
       >({
-        queryKey: queryKeys.memoryChangesAll(companyId),
+        queryKey: queryKeys.memoryChangesAll(companyId, agentId),
       });
       let hadLoadedFeed = false;
       for (const [key, prev] of cachedFeeds) {
         if (!prev || prev.pages.length === 0) continue;
         hadLoadedFeed = true;
-        const filterPath = key[3] as string | null | undefined;
+        const filterPath = key[4] as string | null | undefined;
         if (filterPath && !change.paths.some((p) => p.path === filterPath)) {
           continue;
         }
@@ -372,7 +384,7 @@ export function applyEventToQueryCache(
       }
       if (!hadLoadedFeed) {
         void queryClient.invalidateQueries({
-          queryKey: queryKeys.memoryChangesAll(companyId),
+          queryKey: queryKeys.memoryChangesAll(companyId, agentId),
         });
       }
 
@@ -381,7 +393,7 @@ export function applyEventToQueryCache(
       );
       if (deletedPaths.size > 0) {
         const cachedLists = queryClient.getQueriesData<MemoryPageInfo[]>({
-          queryKey: queryKeys.memoryPagesAll(companyId),
+          queryKey: queryKeys.memoryPagesAll(companyId, agentId),
         });
         for (const [key, prev] of cachedLists) {
           if (!prev) continue;
@@ -392,19 +404,19 @@ export function applyEventToQueryCache(
         }
       }
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryPagesAll(companyId),
+        queryKey: queryKeys.memoryPagesAll(companyId, agentId),
       });
 
       for (const touched of change.paths) {
         void queryClient.invalidateQueries({
-          queryKey: queryKeys.memoryPage(companyId, touched.path),
+          queryKey: queryKeys.memoryPage(companyId, touched.path, agentId),
         });
       }
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memorySearchAll(companyId),
+        queryKey: queryKeys.memorySearchAll(companyId, agentId),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryProposals(companyId),
+        queryKey: queryKeys.memoryProposals(companyId, agentId),
       });
       void queryClient.invalidateQueries({
         queryKey: queryKeys.activityAll(companyId),
@@ -414,7 +426,7 @@ export function applyEventToQueryCache(
 
     case "memory.proposal_created": {
       const proposal: MemoryProposal = frame.data.proposal;
-      const key = queryKeys.memoryProposals(companyId);
+      const key = queryKeys.memoryProposals(companyId, frame.data.agent_id ?? null);
       const existing = queryClient.getQueryData<MemoryProposal[]>(key);
       if (existing) {
         queryClient.setQueryData<MemoryProposal[]>(key, (prev) =>
@@ -431,7 +443,7 @@ export function applyEventToQueryCache(
 
     case "memory.proposal_resolved": {
       const { proposal_id } = frame.data;
-      const key = queryKeys.memoryProposals(companyId);
+      const key = queryKeys.memoryProposals(companyId, frame.data.agent_id ?? null);
       const existing = queryClient.getQueryData<MemoryProposal[]>(key);
       if (existing) {
         queryClient.setQueryData<MemoryProposal[]>(key, (prev) =>

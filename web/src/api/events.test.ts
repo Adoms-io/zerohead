@@ -504,6 +504,52 @@ describe("applyEventToQueryCache", () => {
     );
   });
 
+  it("an event about an agent's own memory changes only that memory's lists (plan/14)", () => {
+    const qc = new QueryClient();
+    const change: MemoryChange = {
+      id: "own1111111111111111111111111111111111111",
+      author_name: "Sol",
+      author_id: "agent:agent-sol",
+      message: "Note the owner",
+      changed_at: 2000,
+      paths: [{ path: "knowledge/owner.md", action: "deleted" }],
+      changed: true,
+    };
+    const proposal: MemoryProposal = {
+      id: "proposal-own",
+      path: "knowledge/trip.md",
+      content: "# Trip\n",
+      author: { name: "Sol", id: "agent:agent-sol" },
+      message: "Add trip",
+      created_at: 2500,
+    };
+    const page = { path: "knowledge/owner.md", title: "Owner" };
+    qc.setQueryData<MemoryPageInfo[]>(queryKeys.memoryPages("c1"), [page]);
+    qc.setQueryData<MemoryPageInfo[]>(queryKeys.memoryPages("c1", undefined, "agent-sol"), [page]);
+    qc.setQueryData<MemoryProposal[]>(queryKeys.memoryProposals("c1"), []);
+    qc.setQueryData<MemoryProposal[]>(queryKeys.memoryProposals("c1", "agent-sol"), []);
+
+    applyEventToQueryCache(qc, {
+      company_id: "c1",
+      seq: 1,
+      event: "memory.changed",
+      data: { change, agent_id: "agent-sol" },
+    });
+    applyEventToQueryCache(qc, {
+      company_id: "c1",
+      seq: 2,
+      event: "memory.proposal_created",
+      data: { proposal, agent_id: "agent-sol" },
+    });
+
+    expect(qc.getQueryData(queryKeys.memoryPages("c1"))).toEqual([page]);
+    expect(qc.getQueryData(queryKeys.memoryPages("c1", undefined, "agent-sol"))).toEqual([]);
+    expect(qc.getQueryData(queryKeys.memoryProposals("c1"))).toEqual([]);
+    expect(qc.getQueryData<MemoryProposal[]>(queryKeys.memoryProposals("c1", "agent-sol"))?.map((p) => p.id)).toEqual([
+      proposal.id,
+    ]);
+  });
+
   it("handles memory.proposal_resolved on unloaded cache and respects path filters on memory.changed", () => {
     const qc = new QueryClient();
     const invalidateSpy = vi.spyOn(qc, "invalidateQueries");

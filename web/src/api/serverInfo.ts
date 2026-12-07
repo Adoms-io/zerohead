@@ -58,6 +58,17 @@ export function hasUpdates(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level an agent can work on its own (`independent` on agents, `agent_id` on every
+ * `memory.*` call and event, `plan/14`). Below it a client sends neither and shows no switch.
+ */
+export const INDEPENDENT_API_LEVEL = 10;
+
+/** Whether agents can work on their own on this computer. */
+export function hasIndependentAgents(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= INDEPENDENT_API_LEVEL;
+}
+
+/**
  * From this level the computer can link itself to Connect from the app and show a pairing code
  * (`connect.account`, `connect.pair_start`, `connect.pair_cancel`, `connect.remove_device`).
  * Below it the app says to update the computer, and the command line still links it.

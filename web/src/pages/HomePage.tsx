@@ -230,7 +230,7 @@ export function HomePage() {
             }
             meta="It waits for your review before agents can read it."
           >
-            <Link to="/memory/proposals" className={main}>
+            <Link to={state.proposalHref(proposal.id)} className={main}>
               Read it
             </Link>
           </Slip>

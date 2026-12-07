@@ -5,14 +5,16 @@ import {
   useBudgets,
   useHarnesses,
   useHarnessWaiting,
+  useAgentsMemoryProposals,
   useMemoryProposals,
   useRuns,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasSeenMark } from "../api/serverInfo";
-import type { CompanyId } from "../api/types";
+import { hasIndependentAgents, hasSeenMark } from "../api/serverInfo";
+import type { CompanyId, MemoryProposal } from "../api/types";
 import { computeAgentsState, type AgentsStateResult } from "./agentsState";
 import { unconnectedTools } from "./harness";
+import { agentMemoryBase } from "./memoryScope";
 
 /** The newest runs: the ones going now and the ones that ended today come from here. */
 export const RECENT_RUNS = { limit: 100 } as const;
@@ -35,6 +37,30 @@ export function useAgentsState(companyId: CompanyId | null) {
   const seenMark = hasSeenMark(connection.server);
   const unseenFailed = useRuns(seenMark ? companyId : null, UNSEEN_FAILED_RUNS);
   const runs = useRuns(companyId, RECENT_RUNS);
+  // Agents that work on their own keep their proposals in their own memory (plan/14): asked of
+  // each of them, only on a computer that has them, and counted with the company's.
+  const ownIds = useMemo(
+    () =>
+      hasIndependentAgents(connection.server)
+        ? (agents.data ?? []).filter((a) => a.independent).map((a) => a.id)
+        : [],
+    [agents.data, connection.server],
+  );
+  const own = useAgentsMemoryProposals(companyId, ownIds);
+  const ownData = own.map((q) => q.data);
+  const ownReady = own.every((q) => q.data !== undefined || q.isError);
+  const { allProposals, proposalHref } = useMemo(() => {
+    const href = new Map<string, string>();
+    const list: MemoryProposal[] = [...(proposals.data ?? [])];
+    ownIds.forEach((agentId, i) => {
+      for (const p of ownData[i] ?? []) {
+        href.set(p.id, `${agentMemoryBase(agentId)}/proposals`);
+        list.push(p);
+      }
+    });
+    return { allProposals: list, proposalHref: href };
+    // ownData is a fresh array each render; its items are the stable query results.
+  }, [proposals.data, ownIds, ...ownData]);
   // Asked only of a computer that has agent tools; `data` stays undefined on an older one, and
   // a failed or slow answer never holds the rest of the state back.
   const harnesses = useHarnesses();
@@ -44,7 +70,7 @@ export function useAgentsState(companyId: CompanyId | null) {
   );
 
   const queries = [agents, approvals, proposals, budgets, ...(seenMark ? [unseenFailed] : []), runs];
-  const ready = queries.every((q) => q.data !== undefined || q.isError);
+  const ready = queries.every((q) => q.data !== undefined || q.isError) && ownReady;
   const failed = queries.some((q) => q.isError && q.data === undefined);
 
   const result = useMemo<AgentsStateResult | null>(() => {
@@ -52,7 +78,7 @@ export function useAgentsState(companyId: CompanyId | null) {
     return computeAgentsState({
       agents: agents.data ?? [],
       approvals: approvals.data ?? [],
-      proposals: proposals.data ?? [],
+      proposals: allProposals,
       budgets: budgets.data ?? { budgets: [] },
       unseenFailed: seenMark ? (unseenFailed.data ?? []) : [],
       runs: runs.data ?? [],
@@ -65,7 +91,7 @@ export function useAgentsState(companyId: CompanyId | null) {
     seenMark,
     agents.data,
     approvals.data,
-    proposals.data,
+    allProposals,
     budgets.data,
     unseenFailed.data,
     runs.data,
@@ -83,6 +109,8 @@ export function useAgentsState(companyId: CompanyId | null) {
     budgets: budgets.data ?? { budgets: [] },
     runs: runs.data ?? [],
     harnesses: harnesses.data,
+    /** Where a proposal is reviewed: its agent's own memory, or company memory. */
+    proposalHref: (id: string) => proposalHref.get(id) ?? "/memory/proposals",
     retry: () => {
       for (const q of queries) if (q.isError) void q.refetch();
     },

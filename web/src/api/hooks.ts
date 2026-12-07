@@ -12,6 +12,7 @@ import { fetchHealth } from "./http";
 import { useApi } from "./provider";
 import { hasHarnesses, hasSeenMark, hasTaskCosts, hasUpdates } from "./serverInfo";
 import { isApiError } from "./types";
+import { scopeParams } from "../lib/memoryScope";
 import type {
   Agent,
   AgentId,
@@ -771,18 +772,26 @@ export function useActivity(companyId: CompanyId | null, limit = 50) {
 }
 
 // Memory
+//
+// Every memory hook takes an optional `agentId`: with it, the hook works on that agent's own
+// memory (`plan/14`, sent as `agent_id`); without it, on company memory.
 
-export function useMemoryPages(companyId: CompanyId | null, folder?: string) {
+export function useMemoryPages(
+  companyId: CompanyId | null,
+  folder?: string,
+  agentId?: AgentId | null,
+) {
   const { client } = useApi();
   const connected = useIsConnected();
   return useQuery<MemoryPageInfo[]>({
     queryKey: companyId
-      ? queryKeys.memoryPages(companyId, folder)
+      ? queryKeys.memoryPages(companyId, folder, agentId)
       : ["memory-pages", "none"],
     queryFn: async () =>
       (
         await client.rpc("memory.list", {
           company_id: companyId!,
+          ...scopeParams(agentId),
           ...(folder ? { folder } : {}),
         })
       ).pages,
@@ -790,18 +799,23 @@ export function useMemoryPages(companyId: CompanyId | null, folder?: string) {
   });
 }
 
-export function useMemoryPage(companyId: CompanyId | null, path: string | null) {
+export function useMemoryPage(
+  companyId: CompanyId | null,
+  path: string | null,
+  agentId?: AgentId | null,
+) {
   const { client } = useApi();
   const connected = useIsConnected();
   return useQuery<MemoryPage>({
     queryKey:
       companyId && path
-        ? queryKeys.memoryPage(companyId, path)
+        ? queryKeys.memoryPage(companyId, path, agentId)
         : ["memory-page", "none"],
     queryFn: async () =>
       (
         await client.rpc("memory.read", {
           company_id: companyId!,
+          ...scopeParams(agentId),
           path: path!,
         })
       ).page,
@@ -812,20 +826,23 @@ export function useMemoryPage(companyId: CompanyId | null, path: string | null) 
 export function useMemorySearch(
   companyId: CompanyId | null,
   query: string,
-  limit = 50,
+  options?: { limit?: number; agentId?: AgentId | null },
 ) {
   const { client } = useApi();
   const connected = useIsConnected();
   const trimmed = query.trim();
+  const limit = options?.limit ?? 50;
+  const agentId = options?.agentId ?? null;
   return useQuery<MemorySearchHit[]>({
     queryKey:
       companyId && trimmed
-        ? queryKeys.memorySearch(companyId, trimmed)
+        ? queryKeys.memorySearch(companyId, trimmed, agentId)
         : ["memory-search", "none"],
     queryFn: async () =>
       (
         await client.rpc("memory.search", {
           company_id: companyId!,
+          ...scopeParams(agentId),
           query: trimmed,
           limit,
         })
@@ -836,7 +853,7 @@ export function useMemorySearch(
 
 export function useMemoryChanges(
   companyId: CompanyId | null,
-  options?: number | { limit?: number; path?: string | null },
+  options?: number | { limit?: number; path?: string | null; agentId?: AgentId | null },
 ) {
   const { client } = useApi();
   const connected = useIsConnected();
@@ -846,15 +863,17 @@ export function useMemoryChanges(
     typeof options === "object" && options !== null
       ? (options.path?.trim() || null)
       : null;
+  const agentId = typeof options === "object" && options !== null ? (options.agentId ?? null) : null;
 
   return useInfiniteQuery<MemoryChangesResult>({
     queryKey: companyId
-      ? queryKeys.memoryChanges(companyId, limit, path)
+      ? queryKeys.memoryChanges(companyId, limit, path, agentId)
       : ["memory-changes", "none"],
     initialPageParam: undefined as string | undefined,
     queryFn: async ({ pageParam }) =>
       client.rpc("memory.changes", {
         company_id: companyId!,
+        ...scopeParams(agentId),
         limit,
         ...(path ? { path } : {}),
         ...(typeof pageParam === "string" ? { before: pageParam } : {}),
@@ -867,37 +886,94 @@ export function useMemoryChanges(
 export function useMemoryChangeDiff(
   companyId: CompanyId | null,
   changeId: string | null,
+  agentId?: AgentId | null,
 ) {
   const { client } = useApi();
   const connected = useIsConnected();
   return useQuery<MemoryChangeDiffResult>({
     queryKey:
       companyId && changeId
-        ? queryKeys.memoryChangeDiff(companyId, changeId)
+        ? queryKeys.memoryChangeDiff(companyId, changeId, agentId)
         : ["memory-change-diff", "none"],
     queryFn: async () =>
       client.rpc("memory.change_diff", {
         company_id: companyId!,
+        ...scopeParams(agentId),
         change_id: changeId!,
       }),
     enabled: connected && Boolean(companyId) && Boolean(changeId),
   });
 }
 
-export function useMemoryProposals(companyId: CompanyId | null) {
+export function useMemoryProposals(companyId: CompanyId | null, agentId?: AgentId | null) {
   const { client } = useApi();
   const connected = useIsConnected();
   return useQuery<MemoryProposal[]>({
     queryKey: companyId
-      ? queryKeys.memoryProposals(companyId)
+      ? queryKeys.memoryProposals(companyId, agentId)
       : ["memory-proposals", "none"],
     queryFn: async () =>
       (
         await client.rpc("memory.proposals", {
           company_id: companyId!,
+          ...scopeParams(agentId),
         })
       ).proposals,
     enabled: connected && Boolean(companyId),
+  });
+}
+
+/**
+ * The pages of one agent's own memory (`plan/14`), for its page: `null` when it has none (the
+ * server says `invalid` for an agent in the team with no memory of its own). Shares its cache with
+ * the memory screens. Pass `enabled: false` below `INDEPENDENT_API_LEVEL`, where `agent_id` would
+ * not be understood.
+ */
+export function useAgentMemoryPages(
+  companyId: CompanyId | null,
+  agentId: AgentId | null,
+  enabled: boolean,
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<MemoryPageInfo[] | null>({
+    queryKey:
+      companyId && agentId
+        ? queryKeys.memoryPages(companyId, undefined, agentId)
+        : ["memory-pages", "none"],
+    queryFn: async () => {
+      try {
+        return (await client.rpc("memory.list", { company_id: companyId!, agent_id: agentId! })).pages;
+      } catch (err) {
+        if (isApiError(err) && err.code === "invalid") return null;
+        throw err;
+      }
+    },
+    enabled: enabled && connected && Boolean(companyId) && Boolean(agentId),
+  });
+}
+
+/**
+ * The proposals waiting in the own memory of each of these agents (agents that work on their
+ * own), one call per agent, for Home's count (`plan/14` §4).
+ */
+export function useAgentsMemoryProposals(companyId: CompanyId | null, agentIds: AgentId[]) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQueries({
+    queries: agentIds.map((agentId) => ({
+      queryKey: companyId
+        ? queryKeys.memoryProposals(companyId, agentId)
+        : ["memory-proposals", "none", agentId],
+      queryFn: async () =>
+        (
+          await client.rpc("memory.proposals", {
+            company_id: companyId!,
+            agent_id: agentId,
+          })
+        ).proposals,
+      enabled: connected && Boolean(companyId),
+    })),
   });
 }
 
@@ -917,7 +993,7 @@ export function useWriteMemoryPage() {
           .pop()
           ?.replace(/\.md$/i, "") || params.path;
       const derivedTitle = heading ? heading.slice(2).trim() : fallbackTitle;
-      const pageKey = queryKeys.memoryPage(params.company_id, params.path);
+      const pageKey = queryKeys.memoryPage(params.company_id, params.path, params.agent_id);
       queryClient.setQueryData<MemoryPage>(pageKey, (prev) => ({
         path: params.path,
         title: derivedTitle,
@@ -937,16 +1013,16 @@ export function useWriteMemoryPage() {
             }),
       }));
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryPagesAll(params.company_id),
+        queryKey: queryKeys.memoryPagesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
         queryKey: pageKey,
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryChangesAll(params.company_id),
+        queryKey: queryKeys.memoryChangesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memorySearchAll(params.company_id),
+        queryKey: queryKeys.memorySearchAll(params.company_id, params.agent_id),
       });
     },
   });
@@ -960,16 +1036,16 @@ export function useDeleteMemoryPage() {
       (await client.rpc("memory.delete", params)).change,
     onSuccess: (_change, params) => {
       queryClient.removeQueries({
-        queryKey: queryKeys.memoryPage(params.company_id, params.path),
+        queryKey: queryKeys.memoryPage(params.company_id, params.path, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryPagesAll(params.company_id),
+        queryKey: queryKeys.memoryPagesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryChangesAll(params.company_id),
+        queryKey: queryKeys.memoryChangesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memorySearchAll(params.company_id),
+        queryKey: queryKeys.memorySearchAll(params.company_id, params.agent_id),
       });
     },
   });
@@ -983,16 +1059,16 @@ export function useUndoMemoryChange() {
       (await client.rpc("memory.undo", params)).change,
     onSuccess: (_change, params) => {
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryPagesAll(params.company_id),
+        queryKey: queryKeys.memoryPagesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryPageAll(params.company_id),
+        queryKey: queryKeys.memoryPageAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryChangesAll(params.company_id),
+        queryKey: queryKeys.memoryChangesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memorySearchAll(params.company_id),
+        queryKey: queryKeys.memorySearchAll(params.company_id, params.agent_id),
       });
     },
   });
@@ -1005,22 +1081,22 @@ export function useApproveMemoryProposal() {
     mutationFn: async (params: MemoryApproveParams) =>
       (await client.rpc("memory.approve", params)).change,
     onSuccess: (_change, params) => {
-      const proposalsKey = queryKeys.memoryProposals(params.company_id);
+      const proposalsKey = queryKeys.memoryProposals(params.company_id, params.agent_id);
       queryClient.setQueryData<MemoryProposal[]>(proposalsKey, (prev) =>
         prev ? prev.filter((p) => p.id !== params.proposal_id) : prev,
       );
       void queryClient.invalidateQueries({ queryKey: proposalsKey });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryPagesAll(params.company_id),
+        queryKey: queryKeys.memoryPagesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryPageAll(params.company_id),
+        queryKey: queryKeys.memoryPageAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryChangesAll(params.company_id),
+        queryKey: queryKeys.memoryChangesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memorySearchAll(params.company_id),
+        queryKey: queryKeys.memorySearchAll(params.company_id, params.agent_id),
       });
     },
   });
@@ -1033,7 +1109,7 @@ export function useRejectMemoryProposal() {
     mutationFn: async (params: MemoryRejectParams) =>
       client.rpc("memory.reject", params),
     onSuccess: (_res, params) => {
-      const proposalsKey = queryKeys.memoryProposals(params.company_id);
+      const proposalsKey = queryKeys.memoryProposals(params.company_id, params.agent_id);
       queryClient.setQueryData<MemoryProposal[]>(proposalsKey, (prev) =>
         prev ? prev.filter((p) => p.id !== params.proposal_id) : prev,
       );

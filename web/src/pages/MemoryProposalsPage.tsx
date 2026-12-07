@@ -24,6 +24,7 @@ import {
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import { formatProposalAuthor } from "../lib/memory";
+import { scopeParams, useMemoryScope } from "../lib/memoryScope";
 
 const STALE_PROPOSAL_MESSAGE =
   "This page changed after the proposal was made. Reject it and let the agent propose again.";
@@ -151,8 +152,9 @@ function ProposalCard({
 
 export function MemoryProposalsPage() {
   const { activeCompanyId, connection, reconnectNow } = useApi();
-  const proposalsQuery = useMemoryProposals(activeCompanyId);
-  const pagesQuery = useMemoryPages(activeCompanyId);
+  const scope = useMemoryScope();
+  const proposalsQuery = useMemoryProposals(activeCompanyId, scope.agentId);
+  const pagesQuery = useMemoryPages(activeCompanyId, undefined, scope.agentId);
   const agentsQuery = useAgents(activeCompanyId);
   const approveProposal = useApproveMemoryProposal();
   const rejectProposal = useRejectMemoryProposal();
@@ -196,6 +198,7 @@ export function MemoryProposalsPage() {
     try {
       await approveProposal.mutateAsync({
         company_id: activeCompanyId,
+        ...scopeParams(scope.agentId),
         proposal_id: proposal.id,
       });
       setNotice(`Approved proposal for ${proposal.path}.`);
@@ -228,6 +231,7 @@ export function MemoryProposalsPage() {
     try {
       await rejectProposal.mutateAsync({
         company_id: activeCompanyId,
+        ...scopeParams(scope.agentId),
         proposal_id: proposal.id,
       });
       setNotice(`Rejected proposal for ${proposal.path}.`);

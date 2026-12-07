@@ -3557,6 +3557,27 @@ mod tests {
             }
         }
 
+        // An agent that works on its own says so on its page (plan/14).
+        assert!(!render_text(&app, 120, 40, ColorMode::TrueColor).contains("Works on its own"));
+        if let Some(ada) = app
+            .company_data
+            .agents
+            .iter_mut()
+            .find(|a| a.id.as_str() == "a1")
+        {
+            ada.independent = true;
+        }
+        let text = render_text(&app, 120, 40, ColorMode::TrueColor);
+        assert!(text.contains("Works on its own"), "{text}");
+        if let Some(ada) = app
+            .company_data
+            .agents
+            .iter_mut()
+            .find(|a| a.id.as_str() == "a1")
+        {
+            ada.independent = false;
+        }
+
         // 3. New agent onboarding dialog (API level 6)
         app.team.open_agent = None;
         let mut onboard = AgentOnboardDialog::new(

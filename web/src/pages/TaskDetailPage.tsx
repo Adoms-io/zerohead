@@ -49,7 +49,8 @@ import { getSubtreeIds } from "../lib/format";
 import { memoryPageHref } from "../lib/memory";
 import { taskCostWords, taskState } from "../lib/tasks";
 import { useNow } from "../lib/useNow";
-import { hasSeenMark } from "../api/serverInfo";
+import { hasIndependentAgents, hasSeenMark } from "../api/serverInfo";
+import { agentMemoryBase } from "../lib/memoryScope";
 import { whatHappened, type Part, type Step } from "../lib/whatHappened";
 
 /** At most this many of a task's newest runs are read for "What happened"; older ones show only how they began and ended. */
@@ -66,7 +67,7 @@ function Frame({ children }: { children: ReactNode }) {
   );
 }
 
-function Parts({ parts }: { parts: readonly Part[] }) {
+function Parts({ parts, base }: { parts: readonly Part[]; base: string }) {
   return (
     <>
       {parts.map((part, i) => {
@@ -77,7 +78,7 @@ function Parts({ parts }: { parts: readonly Part[] }) {
             return <code key={i}>{part.text}</code>;
           case "page":
             return (
-              <Link key={i} to={memoryPageHref(part.path)}>
+              <Link key={i} to={memoryPageHref(part.path, base)}>
                 {part.title}
               </Link>
             );
@@ -94,11 +95,13 @@ function StepRow({
   now,
   open,
   onToggle,
+  base,
 }: {
   step: Step;
   now: number;
   open: boolean;
   onToggle: () => void;
+  base: string;
 }) {
   return (
     <li className="step" data-tone={step.tone}>
@@ -110,7 +113,7 @@ function StepRow({
         {step.full && open ? (
           <span className="step-full">{step.full}</span>
         ) : (
-          <Parts parts={step.parts} />
+          <Parts parts={step.parts} base={base} />
         )}
         {step.full ? (
           <button type="button" className="link-btn" aria-expanded={open} onClick={onToggle}>
@@ -141,7 +144,12 @@ export function TaskDetailPage() {
   // of all approvals only add the history rows.
   const approvalsPending = useApprovals(activeCompanyId, "pending");
   const approvalsAll = useApprovals(activeCompanyId, "all");
-  const pagesQuery = useMemoryPages(activeCompanyId);
+  // A task of an agent that works on its own reads and hands off in that agent's memory (plan/14).
+  const ownAgentId = hasIndependentAgents(connection.server)
+    ? (agentsQuery.data?.find((a) => a.independent && a.id === taskQuery.data?.assignee_agent_id)?.id ?? null)
+    : null;
+  const memoryBase = ownAgentId ? agentMemoryBase(ownAgentId) : "/memory";
+  const pagesQuery = useMemoryPages(activeCompanyId, undefined, ownAgentId);
   const connectorsQuery = useConnectors(activeCompanyId);
   const costsQuery = useTaskCosts(activeCompanyId);
   // Opening a task is opening its runs: a failed one no longer needs the owner.
@@ -498,6 +506,7 @@ export function TaskDetailPage() {
                   now={now}
                   open={openSteps.has(step.key)}
                   onToggle={() => toggleStep(step.key)}
+                  base={memoryBase}
                 />
               ))}
             </ol>
@@ -526,7 +535,7 @@ export function TaskDetailPage() {
                   {pagesRead.length} memory {pagesRead.length === 1 ? "page" : "pages"} read
                 </button>
               ) : null}
-              {hasHandoff ? <Link to={memoryPageHref(handoffPath)}>Handoff</Link> : null}
+              {hasHandoff ? <Link to={memoryPageHref(handoffPath, memoryBase)}>Handoff</Link> : null}
             </div>
             {panel === "files" ? (
               <ul className="raw-panel" id="task-files">
@@ -541,7 +550,7 @@ export function TaskDetailPage() {
               <ul className="raw-panel" id="task-pages">
                 {pagesRead.map((page) => (
                   <li key={page.path}>
-                    <Link to={memoryPageHref(page.path)}>{page.title}</Link>
+                    <Link to={memoryPageHref(page.path, memoryBase)}>{page.title}</Link>
                   </li>
                 ))}
               </ul>

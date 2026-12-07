@@ -19,6 +19,8 @@ use crate::keys::{WritesOnPress, clamp_index, cycle, edit_line, enter_next, held
 use crate::state::{is_harness_adapter, waiting_for_harness};
 
 pub const ONBOARD_API_LEVEL: u32 = 6;
+/// Agents that work on their own (`plan/14`): the switch is offered and sent from this level.
+pub const INDEPENDENT_API_LEVEL: u32 = 10;
 pub const MAX_AGENT_TITLE_CHARS: usize = 200;
 pub const MIN_REDACTED_SECRET_LEN: usize = 8;
 
@@ -775,6 +777,8 @@ pub enum AgentFormField {
     Name,
     Title,
     ReportsTo,
+    /// "Works on its own" (`plan/14`), only with no manager and on a computer that knows it.
+    Independent,
     Adapter,
     Setting(usize),
     SecretRow(usize),
@@ -811,6 +815,9 @@ pub struct AgentFormDialog {
     pub secret_rows: Vec<SecretRow>,
     pub secret_edit: Option<SecretEditField>,
     pub trust: AgentTrust,
+    pub independent: bool,
+    /// The computer knows agents that work on their own (`INDEPENDENT_API_LEVEL`).
+    pub can_independent: bool,
     pub heartbeat: String,
     pub status: AgentStatus,
     pub instructions: String,
@@ -886,7 +893,8 @@ fn manager_options_for(
         .unwrap_or_default();
     let mut out = vec![(None, "Top of org (no manager)".into())];
     for row in org_tree_rows(agents) {
-        if forbidden.contains(row.agent.id.as_str()) {
+        // Nobody reports to an agent that works on its own (`plan/14` §2).
+        if forbidden.contains(row.agent.id.as_str()) || row.agent.independent {
             continue;
         }
         out.push((
@@ -921,6 +929,8 @@ impl AgentFormDialog {
             secret_rows,
             secret_edit: None,
             trust: AgentTrust::Trusted,
+            independent: false,
+            can_independent: false,
             heartbeat: String::new(),
             status: AgentStatus::Active,
             instructions: String::new(),
@@ -954,6 +964,8 @@ impl AgentFormDialog {
             secret_rows,
             secret_edit: None,
             trust: agent.trust,
+            independent: agent.independent,
+            can_independent: false,
             heartbeat: agent
                 .heartbeat_interval_s
                 .map(|s| s.to_string())
@@ -974,8 +986,11 @@ impl AgentFormDialog {
             AgentFormField::Name,
             AgentFormField::Title,
             AgentFormField::ReportsTo,
-            AgentFormField::Adapter,
         ];
+        if self.can_independent && self.reports_to.is_none() {
+            list.push(AgentFormField::Independent);
+        }
+        list.push(AgentFormField::Adapter);
         for i in 0..spec.fields.len() {
             list.push(AgentFormField::Setting(i));
         }
@@ -1394,11 +1409,9 @@ fn agent_detail_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Opti
             Some(TeamEffect::Handled)
         }
         KeyCode::Char('e') => {
-            team.overlay = Some(TeamOverlay::AgentForm(Box::new(AgentFormDialog::new_edit(
-                view.company_id.clone(),
-                agent,
-                view.agents,
-            ))));
+            let mut form = AgentFormDialog::new_edit(view.company_id.clone(), agent, view.agents);
+            form.can_independent = view.api_level >= INDEPENDENT_API_LEVEL;
+            team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
             Some(TeamEffect::Handled)
         }
         KeyCode::Char('p') => {
@@ -1606,6 +1619,7 @@ fn onboard_key(
             if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
                 let chosen = d.chosen_adapter();
                 let mut form = AgentFormDialog::new_create(view.company_id.clone(), view.agents);
+                form.can_independent = view.api_level >= INDEPENDENT_API_LEVEL;
                 form.name = d.name;
                 form.title = d.role;
                 if let Some(kind) = chosen {
@@ -2008,6 +2022,20 @@ fn agent_form_key(team: &mut Team, mut form: AgentFormDialog, key: KeyEvent) -> 
                 form.error = None;
             }
         }
+        AgentFormField::Independent => match key.code {
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Char('l')
+            | KeyCode::Char(' ') => {
+                form.independent = !form.independent;
+                form.error = None;
+            }
+            KeyCode::Enter => {
+                form.focus_index = cycle(form.focus_index, fields.len(), true);
+            }
+            _ => {}
+        },
         AgentFormField::Trust => match key.code {
             KeyCode::Left
             | KeyCode::Right
@@ -2129,7 +2157,9 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             trust: Some(form.trust),
             heartbeat_interval_s: Some(parsed_heartbeat),
             instructions: Some(form.instructions.clone()),
-            independent: None,
+            independent: form
+                .can_independent
+                .then_some(form.independent && form.reports_to.is_none()),
         })
     } else {
         Call::CreateAgent(AgentsCreateParams {
@@ -2143,7 +2173,8 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             heartbeat_interval_s: parsed_heartbeat,
             instructions: (!form.instructions.is_empty()).then(|| form.instructions.clone()),
             introduce: Some(false),
-            independent: None,
+            independent: (form.can_independent && form.independent && form.reports_to.is_none())
+                .then_some(true),
         })
     };
 
@@ -2842,6 +2873,161 @@ mod tests {
             },
             other => panic!("expected Calls, got {other:?}"),
         }
+    }
+
+    /// Opens Ada's edit form, applies `change`, presses Save, and returns what was sent.
+    fn save_edit(
+        ada: &Agent,
+        others: &[Agent],
+        api_level: u32,
+        change: impl Fn(&mut AgentFormDialog),
+    ) -> AgentsUpdateParams {
+        let company = CompanyId::from("c1");
+        let mut agents = vec![ada.clone()];
+        agents.extend_from_slice(others);
+        let view = TeamView {
+            company_id: &company,
+            api_level,
+            agents: &agents,
+            projects: &[],
+            harnesses: None,
+        };
+        let mut team = Team {
+            open_agent: Some(ada.id.as_str().into()),
+            ..Team::default()
+        };
+        on_team_key(&mut team, key(KeyCode::Char('e')), &view);
+        if let Some(TeamOverlay::AgentForm(ref mut form)) = team.overlay {
+            change(form);
+            let fields = form.fields();
+            form.focus_index = fields
+                .iter()
+                .position(|f| *f == AgentFormField::Save)
+                .unwrap();
+        }
+        match on_team_key(&mut team, key(KeyCode::Enter), &view) {
+            Some(TeamEffect::Calls(calls)) => match calls.into_iter().next() {
+                Some(Call::UpdateAgent(p)) => p,
+                other => panic!("expected UpdateAgent, got {other:?}"),
+            },
+            other => panic!("expected Calls, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_edit_form_switches_works_on_its_own_at_api_level_ten() {
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Assistant",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        // Space on the switch turns it on; Save sends it.
+        // Offered to an agent that reports to the owner; saved as it is, it is sent off.
+        let sent = save_edit(&ada, &[], INDEPENDENT_API_LEVEL, |form| {
+            assert!(form.fields().contains(&AgentFormField::Independent));
+        });
+        assert_eq!(sent.independent, Some(false));
+
+        let company = CompanyId::from("c1");
+        let agents = vec![ada.clone()];
+        let view = TeamView {
+            company_id: &company,
+            api_level: INDEPENDENT_API_LEVEL,
+            agents: &agents,
+            projects: &[],
+            harnesses: None,
+        };
+        let mut team = Team {
+            open_agent: Some("a1".into()),
+            ..Team::default()
+        };
+        on_team_key(&mut team, key(KeyCode::Char('e')), &view);
+        if let Some(TeamOverlay::AgentForm(ref mut form)) = team.overlay {
+            form.focus_index = form
+                .fields()
+                .iter()
+                .position(|f| *f == AgentFormField::Independent)
+                .unwrap();
+        }
+        on_team_key(&mut team, key(KeyCode::Char(' ')), &view);
+        if let Some(TeamOverlay::AgentForm(ref mut form)) = team.overlay {
+            assert!(form.independent);
+            form.focus_index = form
+                .fields()
+                .iter()
+                .position(|f| *f == AgentFormField::Save)
+                .unwrap();
+        }
+        match on_team_key(&mut team, key(KeyCode::Enter), &view) {
+            Some(TeamEffect::Calls(calls)) => {
+                assert!(matches!(&calls[0], Call::UpdateAgent(p) if p.independent == Some(true)));
+            }
+            other => panic!("expected Calls, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn works_on_its_own_is_never_sent_to_an_older_computer_nor_offered_with_a_manager() {
+        let mut sol = make_agent(
+            "a1",
+            "Sol",
+            "Assistant",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        sol.independent = true;
+        let sent = save_edit(&sol, &[], INDEPENDENT_API_LEVEL - 1, |form| {
+            assert!(!form.fields().contains(&AgentFormField::Independent));
+        });
+        assert_eq!(sent.independent, None);
+
+        // With a manager chosen the switch is gone and it is sent off.
+        let boss = make_agent(
+            "b1",
+            "Grace",
+            "Lead",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let sent = save_edit(&sol, &[boss], INDEPENDENT_API_LEVEL, |form| {
+            assert!(form.independent);
+            form.reports_to = Some(AgentId::from("b1"));
+            assert!(!form.fields().contains(&AgentFormField::Independent));
+        });
+        assert_eq!(sent.independent, Some(false));
+    }
+
+    #[test]
+    fn nobody_on_its_own_is_offered_as_a_manager() {
+        let mut sol = make_agent(
+            "s1",
+            "Sol",
+            "Assistant",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        sol.independent = true;
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let form = AgentFormDialog::new_edit(CompanyId::from("c1"), &ada, &[ada.clone(), sol]);
+        let ids: Vec<_> = form
+            .manager_options
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        assert_eq!(ids, vec![None]);
     }
 
     #[test]

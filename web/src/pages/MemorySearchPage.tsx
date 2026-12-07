@@ -14,6 +14,7 @@ import {
 } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
 import { memoryPageHref } from "../lib/memory";
+import { useMemoryScope } from "../lib/memoryScope";
 
 const DEBOUNCE_MS = 250;
 
@@ -34,7 +35,8 @@ export function MemorySearchPage() {
     return () => window.clearTimeout(timer);
   }, [input]);
 
-  const searchQuery = useMemorySearch(activeCompanyId, debouncedQuery);
+  const scope = useMemoryScope();
+  const searchQuery = useMemorySearch(activeCompanyId, debouncedQuery, { agentId: scope.agentId });
   const hits = searchQuery.data ?? [];
   const hasQuery = debouncedQuery.length > 0;
   const isOffline = hasQuery && searchQuery.data === undefined && !searchQuery.isError && connection.state !== "connected";
@@ -95,7 +97,7 @@ export function MemorySearchPage() {
           description={`No pages matched "${debouncedQuery}". Try a different keyword or browse your pages.`}
           action={
             <Link
-              to="/memory"
+              to={scope.base}
               className="inline-flex min-h-11 items-center rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3.5 py-2 text-sm font-medium text-[var(--text)] hover:bg-[var(--surface-hover)]"
             >
               Browse pages
@@ -111,7 +113,7 @@ export function MemorySearchPage() {
             {hits.map((hit) => (
               <li key={hit.path}>
                 <Link
-                  to={memoryPageHref(hit.path)}
+                  to={memoryPageHref(hit.path, scope.base)}
                   className="flex items-start justify-between gap-3 px-4 py-3.5 transition-colors hover:bg-[var(--surface-hover)]"
                 >
                   <div className="min-w-0 flex-1 space-y-1">
