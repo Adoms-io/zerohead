@@ -855,7 +855,8 @@ pub fn overview_rows(view: &SettingsView<'_>) -> Vec<(Section, char)> {
         rows.push((Section::Updates, 'u'));
     }
     if view.api_level >= OPENROUTER_API_LEVEL {
-        rows.push((Section::OpenRouter, 'k'));
+        // Not `k`: `walk` takes it as Up.
+        rows.push((Section::OpenRouter, 'e'));
     }
     rows
 }
@@ -2969,8 +2970,11 @@ mod tests {
         assert!(
             at(13)
                 .iter()
-                .any(|(s, k)| *s == Section::OpenRouter && *k == 'k')
+                .any(|(s, k)| *s == Section::OpenRouter && *k == 'e')
         );
+        let mut s = Settings::default();
+        s.on_key(press(KeyCode::Char('e')), &view_at(13, false));
+        assert_eq!(s.section, Section::OpenRouter);
         assert!(at(12).iter().all(|(s, _)| *s != Section::OpenRouter));
         let mut s = Settings::default();
         assert!(

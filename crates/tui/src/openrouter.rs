@@ -98,23 +98,6 @@ pub fn routes(kind: AdapterKind) -> bool {
     matches!(kind, AdapterKind::Pi | AdapterKind::Opencode)
 }
 
-/// Why a model name is not one OpenRouter takes (the app's words), or `None`.
-pub fn slug_problem(slug: &str) -> Option<&'static str> {
-    if slug.is_empty() {
-        return Some("Name a model, such as anthropic/claude-sonnet-4-5.");
-    }
-    if slug.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Some("A model name has no spaces.");
-    }
-    if slug.starts_with('-') {
-        return Some("A model name cannot start with -.");
-    }
-    match slug.split_once('/') {
-        Some((vendor, model)) if !vendor.is_empty() && !model.is_empty() => None,
-        _ => Some("A model name looks like vendor/model, such as anthropic/claude-sonnet-4-5."),
-    }
-}
-
 /// The settings that run this tool on an OpenRouter model (`model` cleaned of the prefix), or
 /// with OpenRouter off, over the ones it has.
 pub fn set_openrouter(kind: AdapterKind, provider: &mut String, model: &mut String, on: bool) {
@@ -209,15 +192,6 @@ mod tests {
             oc,
             &json!({"model": "openrouter/a/b", "env": {"OPENROUTER_API_KEY": {"set": true}}})
         ));
-    }
-
-    #[test]
-    fn model_names() {
-        assert_eq!(slug_problem("anthropic/claude-sonnet-4-5"), None);
-        assert_eq!(slug_problem("@preset/mine"), None);
-        for bad in ["", "a b/c", "-x/y", "noslash", "/b", "a/"] {
-            assert!(slug_problem(bad).is_some(), "{bad:?}");
-        }
     }
 
     #[test]

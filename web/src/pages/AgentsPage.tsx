@@ -185,7 +185,7 @@ export function AgentsPage() {
         onCreate={(params) => createAgent.mutateAsync(params)}
         onMoreSettings={() => setCreateMode("sheet")}
         canWorkOnItsOwn={hasIndependentAgents(connection.server)}
-        openRouter={openRouter.data ? { keySet: openRouter.data.key.set } : undefined}
+        openRouter={hasOpenRouter(connection.server) ? { keySet: openRouter.data?.key.set } : undefined}
       />
       <Sheet
         open={createMode === "sheet"}

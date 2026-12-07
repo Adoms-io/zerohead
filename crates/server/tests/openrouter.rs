@@ -475,6 +475,58 @@ async fn saving_the_key_drops_work_older_than_a_week_and_runs_the_rest() {
 }
 
 #[tokio::test]
+async fn replacing_a_key_drops_nothing() {
+    let mut rig = Rig::new().await;
+    rig.client
+        .ok("openrouter.set_key", json!({"api_key": rig.key}))
+        .await;
+    let company = rig.company().await;
+    let ada = rig.agent(&company, "Ada", "pi", json!({})).await;
+    rig.client
+        .ok(
+            "agents.update",
+            json!({"company_id": company.id, "agent_id": ada, "status": "paused"}),
+        )
+        .await;
+    rig.give_task(&company, &ada).await;
+    let db = rusqlite::Connection::open(
+        rig.server
+            .dir
+            .path()
+            .join("data/companies")
+            .join(&company.id)
+            .join("company.sqlite"),
+    )
+    .unwrap();
+    let eight_days: i64 = 8 * 24 * 60 * 60 * 1000;
+    db.execute(
+        "UPDATE wakeups SET created_at = created_at - ?1 WHERE agent_id = ?2",
+        rusqlite::params![eight_days, ada],
+    )
+    .unwrap();
+    let pending = |db: &rusqlite::Connection| -> i64 {
+        db.query_row(
+            "SELECT COUNT(*) FROM wakeups WHERE agent_id = ?1 AND status = 'pending'",
+            [&ada],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(pending(&db), 1, "a paused agent's work waits");
+
+    // Ada waited for being paused, not for a key: replacing the key leaves her work alone.
+    rig.client
+        .ok("openrouter.set_key", json!({"api_key": rig.key}))
+        .await;
+    assert_eq!(pending(&db), 1);
+    let activity = rig
+        .client
+        .ok("activity.list", json!({"company_id": company.id}))
+        .await;
+    assert!(!activity.to_string().contains("OpenRouter key."));
+}
+
+#[tokio::test]
 async fn a_refused_key_fails_the_run_with_the_key_redacted() {
     let mut rig = Rig::new().await;
     let company = rig.company().await;

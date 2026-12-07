@@ -102,6 +102,18 @@ describe("OpenRouter (plan/15)", () => {
     expect(sent).toEqual(["set typed", "remove"]);
   });
 
+  it("says a refused key once when Test key fails", async () => {
+    const user = userEvent.setup();
+    const refused = "OpenRouter refused the saved key. Replace it in Settings.";
+    const { handlers } = computer(true);
+    handlers["openrouter.test_key"] = () => ({ ok: false, status: { key: { set: true }, error: refused } });
+    await open("/settings#openrouter", handlers);
+    const card = await screen.findByTestId("openrouter-card");
+    await user.click(await within(card).findByRole("button", { name: "Test key" }));
+    await waitFor(() => expect(within(card).getByText(refused)).toBeInTheDocument());
+    expect(within(card).getAllByRole("alert")).toHaveLength(1);
+  });
+
   it("names the model on the agent's page and says it waits for the key", async () => {
     await open(`/agents/${ADA.id}`, computer(false).handlers);
     expect((await screen.findAllByText("Pi · OpenRouter · anthropic/claude-sonnet-4-5")).length).toBeGreaterThan(0);

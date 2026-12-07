@@ -89,7 +89,8 @@ export function OpenRouterCard() {
       try {
         const res = await testKey.mutateAsync();
         if (res.ok) setNotice("OpenRouter accepted the key.");
-        else setProblem(res.status.error ?? "OpenRouter refused the saved key.");
+        // The refusal in `status.error` is already shown from the query cache.
+        else if (!res.status.error) setProblem("OpenRouter refused the saved key.");
       } catch (err) {
         setProblem(formatErrorMessage(err, "Could not test the OpenRouter key."));
       }

@@ -70,7 +70,8 @@ export interface NewAgentDialogProps {
   canWorkOnItsOwn?: boolean;
   /** The computer is at `OPENROUTER_API_LEVEL`: whether its OpenRouter key is set. Left out
    * below it, and then there is no OpenRouter chip. */
-  openRouter?: { keySet: boolean } | undefined;
+  /** `keySet` is undefined while `openrouter.status` loads or when it failed. */
+  openRouter?: { keySet: boolean | undefined } | undefined;
 }
 
 /**
@@ -408,7 +409,7 @@ function NewAgentSheet({
                   {modelProblem}
                 </p>
               ) : null}
-              {onOpenRouter && openRouter && !openRouter.keySet ? (
+              {onOpenRouter && openRouter?.keySet === false ? (
                 <Link
                   to={OPENROUTER_SETTINGS_PATH}
                   className="new-agent-link new-agent-key-link"

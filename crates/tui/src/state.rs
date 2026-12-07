@@ -5257,7 +5257,10 @@ mod tests {
                     crate::settings::SettingsCall::LoadDevices
                         | crate::settings::SettingsCall::LoadConnect
                         | crate::settings::SettingsCall::LoadTools
-                        | crate::settings::SettingsCall::Update(crate::updates::UpdateCall::Load),
+                        | crate::settings::SettingsCall::Update(crate::updates::UpdateCall::Load)
+                        | crate::settings::SettingsCall::OpenRouter(
+                            crate::openrouter::OpenRouterCall::Load
+                        ),
                 )
                 | Call::Computers(crate::settings::ComputersCall::List)
         )
@@ -5485,6 +5488,17 @@ mod tests {
                         remote_id: remote_id.clone(),
                         result: Ok(()),
                     }))
+                }
+                Call::Settings(SettingsCall::OpenRouter(call)) => {
+                    let set = !matches!(call, crate::openrouter::OpenRouterCall::Remove);
+                    ActionResult::Settings(Box::new(SettingsResult::OpenRouter(
+                        call.asked(),
+                        Ok(zerohead_core::OpenRouterStatus {
+                            key: zerohead_core::OpenRouterKeyState { set },
+                            verified_at: set.then_some(1),
+                            error: None,
+                        }),
+                    )))
                 }
                 _ => continue,
             };

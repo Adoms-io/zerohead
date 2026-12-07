@@ -127,8 +127,15 @@ async fn set_key(
         })?;
         // A run that waited more than a week for the key is not what the owner means to start
         // by saving it, so those go before the key is stored and no pass can start one. Saving
-        // wakes nothing: the scheduler starts the rest on its next pass.
-        if let Err(error) = drop_stale_wakeups(&saving.store, now_ms()) {
+        // wakes nothing: the scheduler starts the rest on its next pass. Replacing a key that
+        // was already set drops nothing: nothing was waiting for it.
+        if saving
+            .store
+            .get_openrouter_config()?
+            .api_key_sealed
+            .is_none()
+            && let Err(error) = drop_stale_wakeups(&saving.store, now_ms())
+        {
             tracing::error!(%error, "could not drop old wake-ups waiting for the OpenRouter key");
         }
         Ok(saving.store.set_openrouter_key(&sealed, now_ms())?)

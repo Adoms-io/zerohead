@@ -143,6 +143,8 @@ pub fn keybar(app: &AppState) -> String {
         Section::Updates => {
             "c Check now  u Update now  o Off  n Notify  a Automatic  r Reload  Esc Back".into()
         }
+        // The key is set, tested and removed only on the computer itself.
+        Section::OpenRouter if app.computers.is_remote() => "r Reload  Esc Back".into(),
         Section::OpenRouter => {
             "s Set or replace key  t Test key  x Remove key  r Reload  Esc Back".into()
         }
