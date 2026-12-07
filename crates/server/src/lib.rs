@@ -9,6 +9,7 @@ mod http;
 mod mcp;
 mod push;
 mod rpc;
+pub mod update;
 mod ws;
 
 pub use connect::STATUS_SETTING as CONNECT_STATUS_SETTING;
@@ -68,6 +69,8 @@ pub struct Config {
     pub connect_url: Option<String>,
     /// Where agent harnesses are looked for; tests replace the installers.
     pub harness: harness::HarnessOptions,
+    /// Checking for and fetching updates (`plan/10`). The default updates nothing.
+    pub update: update::UpdateOptions,
 }
 
 /// Where a computer that is not linked yet signs in when the owner pairs a device from the app.
@@ -111,6 +114,8 @@ pub(crate) struct AppState {
     pub connect: Arc<connect::Connect>,
     /// The agent harnesses on this computer.
     pub harnesses: Arc<harness::Harnesses>,
+    /// Updating this program: the daily check, the hold, the `update.*` methods.
+    pub updates: Arc<update::Updates>,
 }
 
 pub(crate) struct PairingFailures {
@@ -154,6 +159,7 @@ pub struct Server {
     state: AppState,
     serving: JoinHandle<()>,
     connect: JoinHandle<()>,
+    updating: JoinHandle<()>,
 }
 
 impl Server {
@@ -189,6 +195,21 @@ impl Server {
         let engine = Engine::new(store.clone(), engine_config);
         engine.recover()?;
         let events = engine.subscribe();
+        let harnesses = Arc::new(harness::Harnesses::new(
+            store.clone(),
+            config.harness.clone(),
+        ));
+        let shutdown = CancellationToken::new();
+        let updates = update::Updates::new(
+            store.clone(),
+            engine.clone(),
+            harnesses.clone(),
+            config.update,
+            shutdown.clone(),
+        );
+        // A server that just updated starts no run until the update says it is done. Decided
+        // before the scheduler starts, so not even the first pass can claim a wakeup.
+        let on_trial = updates.on_start()?;
         engine.start();
         let push = config
             .push
@@ -196,15 +217,11 @@ impl Server {
             .unwrap_or_else(|| Arc::new(push::UreqPush) as Arc<dyn PushTransport>);
 
         let connect_store = store.clone();
-        let harnesses = Arc::new(harness::Harnesses::new(
-            store.clone(),
-            config.harness.clone(),
-        ));
         let state = AppState {
             store,
             engine,
             revoked: broadcast::channel(16).0,
-            shutdown: CancellationToken::new(),
+            shutdown,
             push,
             connectors,
             usage_notices: Arc::new(StdMutex::new(HashMap::new())),
@@ -229,7 +246,9 @@ impl Server {
                     .unwrap_or_else(|| DEFAULT_CONNECT_URL.to_owned()),
             )),
             harnesses,
+            updates: updates.clone(),
         };
+        let updating = tokio::spawn(update::supervise(updates, on_trial));
         let push_state = state.clone();
         tokio::spawn(async move { push::listen(push_state, events).await });
         let connect = tokio::spawn(connect::supervise(state.clone()));
@@ -246,6 +265,7 @@ impl Server {
             state,
             serving,
             connect,
+            updating,
         })
     }
 
@@ -294,6 +314,7 @@ impl Server {
         let _ = self.serving.await;
         // Closes the relay connection and every Connect session.
         let _ = self.connect.await;
+        let _ = self.updating.await;
         self.state.engine.shutdown().await;
     }
 }

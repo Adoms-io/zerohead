@@ -231,6 +231,7 @@ pub(crate) async fn serve<T: Transport>(
     let mut checked_at: Option<tokio::time::Instant> = None;
     let mut events = state.engine.subscribe();
     let mut install_events = state.connect.subscribe();
+    let mut update_events = state.updates.subscribe();
     let mut remote_lists = state.connect.subscribe_remotes();
     let mut revoked = state.revoked.subscribe();
     let login_deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
@@ -283,10 +284,10 @@ pub(crate) async fn serve<T: Transport>(
                 }
                 if let Some(device) = session.device.clone()
                     && let Ok(request) = serde_json::from_str::<Request>(text.as_str())
-                    && matches!(
+                    && (matches!(
                         request.method.as_str(),
                         "connectors.test" | "harness.check" | "harness.connect"
-                    )
+                    ) || (request.method == "update.check" && !session.remote))
                 {
                     let Some(slot) = TestSlot::take(&tests_running) else {
                         let busy = zerohead_core::Response::failure(
@@ -362,6 +363,30 @@ pub(crate) async fn serve<T: Transport>(
                     let frame = InstallEventFrame {
                         seq: session.seq,
                         event: InstallEvent::ConnectChanged {
+                            status: Box::new(status),
+                        },
+                    };
+                    if send(transport, &frame).await.is_err() {
+                        return Stop::Ended(Ended::Gone);
+                    }
+                }
+                // The status is a snapshot: a connection that fell behind gets the latest one
+                // next, and is not closed for it.
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return Stop::Ended(Ended::ServerStopping),
+            },
+            event = update_events.recv() => match event {
+                Ok(status) => {
+                    // Every signed-in connection sees the state, a remote one too: it may look
+                    // but not change anything.
+                    let Some(device) = &session.device else { continue };
+                    if !still_there(state, device, &mut checked_at).await {
+                        return Stop::Ended(Ended::Revoked);
+                    }
+                    session.seq += 1;
+                    let frame = InstallEventFrame {
+                        seq: session.seq,
+                        event: InstallEvent::UpdateChanged {
                             status: Box::new(status),
                         },
                     };
@@ -457,6 +482,7 @@ async fn run_slow(
 ) -> zerohead_core::Response {
     match request.method.as_str() {
         "connectors.test" => run_test(state, device, request, cancel).await,
+        "update.check" => run_update_check(state, device, request, cancel).await,
         _ => run_harness(state, device, request, cancel).await,
     }
 }
@@ -501,6 +527,37 @@ async fn run_harness(
             harness,
             notice: None,
         })
+    }
+    .await;
+    match outcome {
+        Ok(result) => zerohead_core::Response::success(id, result),
+        Err(Failure(error)) => zerohead_core::Response::failure(id, error),
+    }
+}
+
+/// `update.check` asks the site, which may take as long as its timeouts, so the connection serves
+/// other requests meanwhile. A remote session never gets here: `handle` refuses it.
+async fn run_update_check(
+    state: &AppState,
+    device: &DeviceId,
+    request: Request,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> zerohead_core::Response {
+    let id = request.id.clone();
+    let outcome = async {
+        let (checked, device) = (state.clone(), device.clone());
+        blocking(move || {
+            // A device revoked a moment ago may still have its connection open.
+            if !checked.store.device_exists(&device)? {
+                return Err(RpcError::unauthenticated("this device was revoked").into());
+            }
+            Ok(())
+        })
+        .await?;
+        tokio::select! {
+            result = crate::update::dispatch(state, "update.check", Value::Null, false) => result,
+            () = cancel.cancelled() => Err(RpcError::internal("the connection closed").into()),
+        }
     }
     .await;
     match outcome {
@@ -760,6 +817,17 @@ async fn handle(
             })
             .await?;
             crate::connect::pairing::dispatch(&state, &method, raw, session.remote).await
+        }
+        "update.status" | "update.check" | "update.apply" | "update.set_mode" => {
+            let checked = state.clone();
+            blocking(move || {
+                if !checked.store.device_exists(&device)? {
+                    return Err(RpcError::unauthenticated("this device was revoked").into());
+                }
+                Ok(())
+            })
+            .await?;
+            crate::update::dispatch(&state, &method, raw, session.remote).await
         }
         "remotes.list" | "remotes.add_by_code" | "remotes.rename" | "remotes.remove" => {
             let checked = state.clone();

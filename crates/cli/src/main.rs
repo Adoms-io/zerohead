@@ -261,6 +261,7 @@ fn main() -> Result<()> {
                 },
                 push: None,
                 connect_url,
+                update: update::server_options(cfg!(feature = "updater")),
                 harness: Default::default(),
             };
             tokio::runtime::Runtime::new()?.block_on(serve(config, !no_pairing_code))

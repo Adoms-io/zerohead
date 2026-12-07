@@ -91,6 +91,7 @@ async fn start_node(origin: &str, link: StoredLink) -> Node {
         },
         push: Some(Arc::new(NoPush)),
         connect_url: Some(origin.to_owned()),
+        update: Default::default(),
         harness: zerohead_server::harness::HarnessOptions {
             home: Some(dir.path().join("home")),
             search: Some(Vec::new()),
@@ -240,7 +241,7 @@ async fn adds_a_computer_by_code_switches_to_it_and_back_then_renames_and_remove
     let mut app = state_for(&AppState::default(), &opened, None);
     app.computers.local_api_level = opened.api_level;
     app.computers.held = false;
-    assert_eq!(opened.api_level, 7);
+    assert_eq!(opened.api_level, 8);
     assert_eq!(opened.companies[0].name, "Work Co");
     // Nothing remembered yet: the switcher is not drawn and `C` does nothing.
     assert!(!app.computers.switcher_visible());

@@ -13,10 +13,12 @@ mod run_log;
 mod scheduler;
 mod tasks;
 pub mod tree;
+mod update;
 mod usage;
 
 pub use approvals::ApprovalAsk;
 pub use harness::not_connected_message;
+pub use update::{UPDATING, UpdateHold};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -133,10 +135,15 @@ struct Inner {
     memory: Mutex<HashMap<CompanyId, memory::MemorySlot>>,
     /// Runs from the moment they are claimed until they finish.
     active: Mutex<HashMap<RunId, ActiveRun>>,
+    /// Runs that left `active` and whose end is not yet recorded (`scheduler.rs` `finish`). An
+    /// update counts them as going (`update.rs`).
+    ending: std::sync::atomic::AtomicUsize,
     /// The threads pumping events of active runs.
     pumps: Mutex<Vec<JoinHandle<()>>>,
-    /// One scheduler pass at a time.
+    /// One scheduler pass at a time. An update's hold is taken under it (`update.rs`).
     tick_lock: tokio::sync::Mutex<()>,
+    /// The update's hold and trial.
+    gate: Mutex<update::Gate>,
     ticker: Mutex<Option<JoinHandle<()>>>,
     stop: CancellationToken,
     /// Spend faults that could not be stored in their company's database. Each one still holds
@@ -164,8 +171,10 @@ impl Engine {
                 events,
                 memory: Mutex::default(),
                 active: Mutex::default(),
+                ending: std::sync::atomic::AtomicUsize::new(0),
                 pumps: Mutex::default(),
                 tick_lock: tokio::sync::Mutex::default(),
+                gate: Mutex::default(),
                 ticker: Mutex::default(),
                 stop: CancellationToken::new(),
                 spend_faults: Mutex::default(),

@@ -131,7 +131,14 @@ impl Engine {
     }
 
     fn plan(&self, now: i64) -> (Vec<Planned>, Option<EngineError>) {
+        // Spend that could not be recorded is recorded whenever it can be, held or not.
         self.store_pending_faults();
+        // Held by an update, or on trial after one: the pass claims nothing and changes no
+        // wakeup (`update.rs`). It runs under `tick_lock`, as does the hold, so this cannot
+        // change mid-pass.
+        if self.start_blocked() {
+            return (vec![], None);
+        }
         let transitions = match self.sync_usage_limits(now) {
             Ok(transitions) => transitions,
             Err(error) => {
@@ -731,7 +738,15 @@ impl Engine {
     /// Ends a run: its token stops working, its checkout is released and its wakeup is done.
     /// Nothing here wakes the agent again.
     fn finish(&self, context: &RunContext, db: &CompanyDb, finish: RunFinish) -> Result<()> {
-        let active = lock(&self.inner.active).remove(&context.run_id);
+        // The run is counted as going until its end is recorded, below.
+        let (active, _ending) = {
+            let mut runs = lock(&self.inner.active);
+            let active = runs.remove(&context.run_id);
+            let ending = active
+                .is_some()
+                .then(|| crate::update::Ending::begin(&self.inner));
+            (active, ending)
+        };
         let started = active.as_ref().is_some_and(|active| active.started);
         let clock = active
             .as_ref()

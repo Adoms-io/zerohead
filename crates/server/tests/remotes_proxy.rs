@@ -595,12 +595,39 @@ async fn a_task_on_the_other_computer_streams_here_and_stays_off_this_computer()
         ("push.subscribe", json!({}), ErrorCode::Conflict, NO_PUSH),
         ("push.unsubscribe", json!({}), ErrorCode::Conflict, NO_PUSH),
         ("push.test", json!({}), ErrorCode::Conflict, NO_PUSH),
+        // Updates: the other computer's refusal, in its words (`plan/10` §6).
+        (
+            "update.check",
+            json!({}),
+            ErrorCode::Conflict,
+            ON_THE_COMPUTER,
+        ),
+        (
+            "update.apply",
+            json!({}),
+            ErrorCode::Conflict,
+            ON_THE_COMPUTER,
+        ),
+        (
+            "update.set_mode",
+            json!({"mode": "off"}),
+            ErrorCode::Conflict,
+            ON_THE_COMPUTER,
+        ),
     ];
     for (method, params, code, message) in blocked {
         let error = proxy.call(method, params).await.unwrap_err();
         assert_eq!(error.code, code, "{method}");
         assert_eq!(error.message, message, "{method}");
     }
+    // The state of the computer the socket reaches may be seen, and nothing about it changed.
+    let seen = proxy.ok("update.status", json!({})).await;
+    assert_eq!(seen["running"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        pair.home.server.store().update_state().unwrap().mode,
+        None,
+        "a remote device changed the other computer's update mode"
+    );
     // Binary frames are ignored on `/ws` (matching `WsTransport::recv`) and must not close the
     // proxy.
     proxy.send_binary(vec![0x01, 0x02, 0x03]).await;

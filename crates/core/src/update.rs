@@ -1,0 +1,184 @@
+//! How an install updates itself, as clients see it (`plan/10` §6): the owner's mode, the phase
+//! of an update, and the status `update.status` answers and `update.changed` carries.
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+/// How the install updates itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum UpdateMode {
+    /// Only when the owner asks.
+    Off,
+    /// Checks every day; installs only when the owner presses Update.
+    Notify,
+    /// Checks every day and installs by itself.
+    Auto,
+}
+
+impl UpdateMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpdateMode::Off => "off",
+            UpdateMode::Notify => "notify",
+            UpdateMode::Auto => "auto",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<UpdateMode> {
+        match word {
+            "off" => Some(UpdateMode::Off),
+            "notify" => Some(UpdateMode::Notify),
+            "auto" => Some(UpdateMode::Auto),
+            _ => None,
+        }
+    }
+}
+
+/// What an update is doing. Kept as text in `update_state.phase` (`UpdatePhase::to_text`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "state", rename_all = "snake_case")]
+#[ts(export)]
+pub enum UpdatePhase {
+    /// Nothing is going on.
+    Idle,
+    /// Asking the site for a release.
+    Checking,
+    /// Downloading and checking this version. In automatic mode it stays here while it looks for
+    /// a moment with no run going: nothing is held yet.
+    Downloading { version: String },
+    /// Downloaded; new runs are held, and the update waits for the runs going to end.
+    Waiting { version: String },
+    /// Downloaded and checked and no run was going. Until the swap exists (`plan/10` §9, M5) this
+    /// is where an update stops.
+    Ready { version: String },
+    /// The new program started and is on trial: it starts no run until the update is `Done`.
+    Trial { version: String },
+    /// The trial is over.
+    Done { version: String },
+}
+
+impl UpdatePhase {
+    /// Whether the server is working on an update: it is `Checking`, `Downloading` or `Waiting`.
+    pub fn is_going(&self) -> bool {
+        matches!(
+            self,
+            UpdatePhase::Checking | UpdatePhase::Downloading { .. } | UpdatePhase::Waiting { .. }
+        )
+    }
+
+    /// The text kept in the database: `idle`, `checking`, or `<name>: <version>`.
+    pub fn to_text(&self) -> String {
+        match self {
+            UpdatePhase::Idle => "idle".to_owned(),
+            UpdatePhase::Checking => "checking".to_owned(),
+            UpdatePhase::Downloading { version } => format!("downloading: {version}"),
+            UpdatePhase::Waiting { version } => format!("waiting: {version}"),
+            UpdatePhase::Ready { version } => format!("ready: {version}"),
+            UpdatePhase::Trial { version } => format!("trial: {version}"),
+            UpdatePhase::Done { version } => format!("done: {version}"),
+        }
+    }
+
+    /// The reverse of [`to_text`](Self::to_text). `None` for words this program does not know.
+    pub fn from_text(text: &str) -> Option<UpdatePhase> {
+        match text.trim() {
+            "idle" => return Some(UpdatePhase::Idle),
+            "checking" => return Some(UpdatePhase::Checking),
+            // The helper may write a bare `done`.
+            "done" => {
+                return Some(UpdatePhase::Done {
+                    version: String::new(),
+                });
+            }
+            _ => {}
+        }
+        let (name, version) = text.split_once(':')?;
+        let version = version.trim().to_owned();
+        match name.trim() {
+            "downloading" => Some(UpdatePhase::Downloading { version }),
+            "waiting" => Some(UpdatePhase::Waiting { version }),
+            "ready" => Some(UpdatePhase::Ready { version }),
+            "trial" => Some(UpdatePhase::Trial { version }),
+            "done" => Some(UpdatePhase::Done { version }),
+            _ => None,
+        }
+    }
+}
+
+/// `update.status`, and what the other `update.*` methods answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct UpdateStatus {
+    pub mode: UpdateMode,
+    /// The version of the program that runs.
+    pub running: String,
+    /// A later release whose signed statement verified, when one was found and is not skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available: Option<String>,
+    pub phase: UpdatePhase,
+    /// How many runs (and agent tool installs) are still going while an update waits for them.
+    /// New runs and installs are held for as long as the phase is `waiting`, and only then.
+    pub runs_going: u32,
+    /// When the last check ended (ms since the epoch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<i64>,
+    /// The last check's words, such as "Up to date.".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    /// Why checks fail, said only after a week without a good answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// More words about the phase, when it needs them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// False for a build from source, a folder this user cannot change, or a server the service
+    /// does not run; `why_not` says which.
+    pub can_update: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why_not: Option<String>,
+}
+
+/// `update.set_mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateSetModeParams {
+    pub mode: UpdateMode,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_phase_survives_the_database_text() {
+        let version = "0.2.0".to_owned();
+        for phase in [
+            UpdatePhase::Idle,
+            UpdatePhase::Checking,
+            UpdatePhase::Downloading {
+                version: version.clone(),
+            },
+            UpdatePhase::Waiting {
+                version: version.clone(),
+            },
+            UpdatePhase::Ready {
+                version: version.clone(),
+            },
+            UpdatePhase::Trial {
+                version: version.clone(),
+            },
+            UpdatePhase::Done {
+                version: version.clone(),
+            },
+        ] {
+            assert_eq!(UpdatePhase::from_text(&phase.to_text()), Some(phase));
+        }
+        assert_eq!(
+            UpdatePhase::from_text("trial:0.2.0"),
+            Some(UpdatePhase::Trial { version })
+        );
+        assert_eq!(UpdatePhase::from_text("swapping: 1"), None);
+    }
+}

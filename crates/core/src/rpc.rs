@@ -11,6 +11,7 @@ use crate::harness::HarnessInfo;
 use crate::ids::*;
 use crate::model::*;
 use crate::run_event::RunLogEntry;
+use crate::update::{UpdateSetModeParams, UpdateStatus};
 
 /// `{"id":"7","method":"tasks.create","params":{…}}`
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -1220,6 +1221,14 @@ pub struct Methods {
     pub harness_install: MethodDef<HarnessInstallParams, HarnessResult>,
     #[ts(rename = "harness.waiting")]
     pub harness_waiting: MethodDef<HarnessWaitingParams, HarnessWaitingResult>,
+    #[ts(rename = "update.status")]
+    pub update_status: MethodDef<Empty, UpdateStatus>,
+    #[ts(rename = "update.check")]
+    pub update_check: MethodDef<Empty, UpdateStatus>,
+    #[ts(rename = "update.apply")]
+    pub update_apply: MethodDef<Empty, UpdateStatus>,
+    #[ts(rename = "update.set_mode")]
+    pub update_set_mode: MethodDef<UpdateSetModeParams, UpdateStatus>,
 }
 
 #[cfg(test)]

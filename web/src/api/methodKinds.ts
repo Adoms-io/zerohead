@@ -57,6 +57,10 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "harness.connect",
   "harness.disconnect",
   "harness.install",
+  // Starts an update, which waits for the runs going; the mode is the owner's choice. Neither is
+  // sent again by itself.
+  "update.apply",
+  "update.set_mode",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -98,6 +102,9 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "remotes.list",
   "harness.list",
   "harness.waiting",
+  // Asks the site and records the answer: asking again is harmless.
+  "update.status",
+  "update.check",
   // Runs the program's --version and its sign-in status; changes nothing.
   "harness.check",
 ]);
