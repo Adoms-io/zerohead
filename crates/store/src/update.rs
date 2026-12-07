@@ -206,6 +206,24 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// Ends a phase with the words of how the update ended and when, in one step and only when the
+    /// phase is still `expected` (the trial's cap: the helper may have written its own end). `true`
+    /// when it changed.
+    pub fn end_update_phase(
+        &self,
+        expected: &UpdatePhase,
+        to: &UpdatePhase,
+        result: &str,
+        at: i64,
+    ) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE update_state SET phase = ?2, result = ?3, error = NULL, finished_at = ?4
+             WHERE id = 1 AND phase = ?1",
+            params![expected.to_text(), to.to_text(), result, at],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Asks the running server to update (`zerohead update`, `plan/10` §6).
     pub fn request_update(&self, at: i64) -> Result<()> {
         self.conn().execute(
@@ -561,6 +579,42 @@ mod tests {
         store.set_update_end("Updated to 0.3.0.", None, 7).unwrap();
         store.record_update_check(&check(9, "Up to date.")).unwrap();
         assert_eq!(finished_at(&store), None);
+    }
+
+    #[test]
+    fn the_trials_cap_ends_it_with_its_words_in_one_step_and_only_while_on_trial() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::open(home.path()).unwrap();
+        let trial = UpdatePhase::Trial {
+            version: "0.2.0".into(),
+        };
+        let done = UpdatePhase::Done {
+            version: "0.2.0".into(),
+        };
+        store.set_update_phase(&trial).unwrap();
+        assert!(
+            store
+                .end_update_phase(&trial, &done, "Updated to 0.2.0.", 42)
+                .unwrap()
+        );
+        let state = store.update_state().unwrap();
+        assert_eq!(state.phase, done);
+        assert_eq!(state.result.as_deref(), Some("Updated to 0.2.0."));
+        assert_eq!(state.error, None);
+        assert_eq!(state.finished_at, Some(42));
+        // The helper went back first: its words stay.
+        let words = "0.2.0 did not start, so zerohead went back to 0.1.4.";
+        store.set_update_phase(&UpdatePhase::Idle).unwrap();
+        store.set_update_end(words, Some(words), 7).unwrap();
+        assert!(
+            !store
+                .end_update_phase(&trial, &done, "Updated to 0.2.0.", 42)
+                .unwrap()
+        );
+        let state = store.update_state().unwrap();
+        assert_eq!(state.phase, UpdatePhase::Idle);
+        assert_eq!(state.result.as_deref(), Some(words));
+        assert_eq!(state.finished_at, Some(7));
     }
 
     fn check(at: i64, result: &str) -> UpdateCheck {

@@ -1465,3 +1465,114 @@ async fn a_server_the_service_does_not_run_never_swaps_itself() {
     );
     server.stop().await;
 }
+
+/// Presses Update and waits until the server has gone back to `idle` with words.
+async fn apply_until_idle(client: &mut Client) -> Value {
+    client.ok("update.apply", json!({})).await;
+    eventually("the update ended", async || {
+        let said = status(client).await;
+        said["phase"]["state"] == "idle" && said["result"].is_string()
+    })
+    .await;
+    status(client).await
+}
+
+#[tokio::test]
+async fn an_update_that_never_began_says_no_date() {
+    // The site cannot be reached.
+    let site = Site::good();
+    site.served
+        .behave("latest/linux-x86_64", update_common::Behaviour::Status(500));
+    let server = TestServer::start_with(|config| config.update = site.options(quick())).await;
+    let mut client = server.client().await;
+    let said = apply_until_idle(&mut client).await;
+    assert!(
+        said["result"]
+            .as_str()
+            .unwrap()
+            .starts_with("Could not reach"),
+        "{said}"
+    );
+    assert!(
+        said.get("finished_at").is_none(),
+        "a check is not an update: {said}"
+    );
+    server.stop().await;
+
+    // The release is signed by a key the program does not trust.
+    let unsigned = Site::new(Some(Release {
+        signer: Some(update_common::Key::new()),
+        ..Release::good(NEXT)
+    }));
+    let server = TestServer::start_with(|config| config.update = unsigned.options(quick())).await;
+    let mut client = server.client().await;
+    let said = apply_until_idle(&mut client).await;
+    assert!(
+        said["result"]
+            .as_str()
+            .unwrap()
+            .contains("not signed by zerohead"),
+        "{said}"
+    );
+    assert!(said.get("finished_at").is_none(), "{said}");
+    assert_eq!(unsigned.archive_requests(), 0);
+    server.stop().await;
+
+    // A version that was rolled back is refused.
+    let site = Site::good();
+    let server = TestServer::start_with(|config| config.update = site.options(quick())).await;
+    let mut client = server.client().await;
+    server.server.store().set_update_skip(Some(NEXT)).unwrap();
+    let said = apply_until_idle(&mut client).await;
+    assert!(
+        said["result"].as_str().unwrap().contains("was skipped"),
+        "{said}"
+    );
+    assert!(said.get("finished_at").is_none(), "{said}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_download_that_fails_ends_the_update_with_a_date() {
+    let site = Site::new(Some(Release {
+        swap_archive_after_signing: Some(update_common::archive(NEXT, b"not the signed program")),
+        ..Release::good(NEXT)
+    }));
+    let server = TestServer::start_with(|config| config.update = site.options(quick())).await;
+    let mut client = server.client().await;
+    let said = apply_until_idle(&mut client).await;
+    assert!(
+        said["result"]
+            .as_str()
+            .unwrap()
+            .contains("not signed by zerohead"),
+        "{said}"
+    );
+    assert!(
+        said["finished_at"].as_i64().is_some(),
+        "the download began: {said}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_trial_ended_by_the_cap_says_the_update_finished() {
+    let server = TestServer::start_with(|config| {
+        let store = Store::open(&config.home).unwrap();
+        store
+            .set_update_phase(&UpdatePhase::Trial {
+                version: NEXT.into(),
+            })
+            .unwrap();
+        config.update.timing = UpdateTiming {
+            trial_cap: Duration::from_millis(300),
+            ..quick()
+        };
+    })
+    .await;
+    let mut client = server.client().await;
+    // The words come with the phase, in one step.
+    let said = until_phase(&mut client, "done").await;
+    assert!(said["finished_at"].as_i64().is_some(), "{said}");
+    server.stop().await;
+}

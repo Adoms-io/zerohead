@@ -31,9 +31,24 @@ export function dateWords(ms: number): string {
   return new Date(ms).toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 }
 
-/** "Updated to 0.2.0." becomes "Updated to 0.2.0 on 6 Dec."; with no time the words stay. */
+/** The short sentences that end an update, which take the date at their end. */
+const SHORT_ENDS = [
+  /^Updated to \S+\.$/,
+  /^\S+ did not start, so zerohead went back to \S+\.$/,
+  /^The update to \S+ did not finish\.$/,
+];
+
+/**
+ * "Updated to 0.2.0." becomes "Updated to 0.2.0 on 6 Dec."; any other words get the date in front
+ * ("6 Dec: …"), so it is never glued to a path or a version. With no time the words stay. The
+ * terminal's `dated` keeps the same rule.
+ */
 function withDate(sentence: string, finishedAt: number | undefined): string {
-  return finishedAt === undefined ? sentence : sentence.replace(/\.$/, ` on ${dateWords(finishedAt)}.`);
+  if (finishedAt === undefined) return sentence;
+  const date = dateWords(finishedAt);
+  return SHORT_ENDS.some((short) => short.test(sentence))
+    ? `${sentence.slice(0, -1)} on ${date}.`
+    : `${date}: ${sentence}`;
 }
 
 /** The one line of state. */

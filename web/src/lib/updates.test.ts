@@ -207,6 +207,23 @@ describe("the date an update ended", () => {
     );
   });
 
+  it("goes in front of any other words, so it is never glued to a path or a version", () => {
+    const line = (result: string) => updateLine(status({ result, finished_at: ended }), NOW);
+    expect(line("The update to 0.2.0 did not start (no such file). zerohead is still 0.1.4.")).toBe(
+      "6 Dec: The update to 0.2.0 did not start (no such file). zerohead is still 0.1.4.",
+    );
+    expect(
+      line(
+        "0.2.0 did not start, and zerohead could not go back to 0.1.4 (disk full). The old program is /opt/z/.zerohead.previous and a copy of the data is in /opt/z/updates/0.1.4.",
+      ),
+    ).toBe(
+      "6 Dec: 0.2.0 did not start, and zerohead could not go back to 0.1.4 (disk full). The old program is /opt/z/.zerohead.previous and a copy of the data is in /opt/z/updates/0.1.4.",
+    );
+    expect(line("The download of 0.2.0 is not signed by zerohead, so nothing was changed.")).toBe(
+      "6 Dec: The download of 0.2.0 is not signed by zerohead, so nothing was changed.",
+    );
+  });
+
   it("is left out when the computer sends none (an older zerohead)", () => {
     expect(updateLine(status({ result: "Updated to 0.2.0." }), NOW)).toBe("Updated to 0.2.0.");
   });

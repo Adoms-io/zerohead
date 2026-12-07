@@ -135,12 +135,35 @@ fn idle_line(status: &UpdateStatus, now_ms: i64, zone: &TimeZone) -> String {
     dated(result, status.finished_at, zone)
 }
 
-/// "Updated to 0.2.0." becomes "Updated to 0.2.0 on 6 Dec."; with no time the words stay.
+/// "Updated to 0.2.0." becomes "Updated to 0.2.0 on 6 Dec."; any other words get the date in
+/// front ("6 Dec: …"), so it is never glued to a path or a version. With no time the words stay.
+/// The app's `withDate` keeps the same rule.
 fn dated(sentence: &str, finished_at: Option<i64>, zone: &TimeZone) -> String {
-    match (finished_at, sentence.strip_suffix('.')) {
-        (Some(at), Some(words)) => format!("{words} on {}.", date_words(at, zone)),
-        _ => sentence.to_owned(),
+    let Some(at) = finished_at else {
+        return sentence.to_owned();
+    };
+    let date = date_words(at, zone);
+    match sentence
+        .strip_suffix('.')
+        .filter(|words| is_short_end(words))
+    {
+        Some(words) => format!("{words} on {date}."),
+        None => format!("{date}: {sentence}"),
     }
+}
+
+/// The short sentences that end an update (without their full stop): "Updated to X", "X did not
+/// start, so zerohead went back to Y", "The update to X did not finish".
+fn is_short_end(words: &str) -> bool {
+    let one_word = |part: &str| !part.is_empty() && !part.contains(char::is_whitespace);
+    words.strip_prefix("Updated to ").is_some_and(one_word)
+        || words
+            .strip_prefix("The update to ")
+            .and_then(|rest| rest.strip_suffix(" did not finish"))
+            .is_some_and(one_word)
+        || words
+            .split_once(" did not start, so zerohead went back to ")
+            .is_some_and(|(from, to)| one_word(from) && one_word(to))
 }
 
 /// Home's line while new runs are held for an update (`plan/10` §5), phase for phase as the app's
@@ -402,6 +425,27 @@ mod tests {
             ),
             "The update to 0.2.0 did not finish on 6 Dec."
         );
+        // Any other words get the date in front, never glued to a path or a version.
+        for (words, said) in [
+            (
+                "The update to 0.2.0 did not start (no such file). zerohead is still 0.1.4.",
+                "6 Dec: The update to 0.2.0 did not start (no such file). zerohead is still 0.1.4.",
+            ),
+            (
+                "0.2.0 did not start, and zerohead could not go back to 0.1.4 (disk full). The old \
+                 program is /opt/z/.zerohead.previous and a copy of the data is in \
+                 /opt/z/updates/0.1.4.",
+                "6 Dec: 0.2.0 did not start, and zerohead could not go back to 0.1.4 (disk full). \
+                 The old program is /opt/z/.zerohead.previous and a copy of the data is in \
+                 /opt/z/updates/0.1.4.",
+            ),
+            (
+                "The download of 0.2.0 is not signed by zerohead, so nothing was changed.",
+                "6 Dec: The download of 0.2.0 is not signed by zerohead, so nothing was changed.",
+            ),
+        ] {
+            assert_eq!(state_line(&ended(words, None), NOW, &UTC), said);
+        }
         // An older computer sends no time: the words stand as they are.
         let older = with(|s| {
             s.available = None;
