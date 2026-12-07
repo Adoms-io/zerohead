@@ -4,10 +4,11 @@ import {
   useComposioStatus,
   useRemoveComposioKey,
   useSetComposioKey,
+  useSetComposioTriggers,
   useTestComposioKey,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasComposio } from "../api/serverInfo";
+import { hasComposio, hasTriggers } from "../api/serverInfo";
 import { canChangeComposioKey } from "../lib/composio";
 import { formatErrorMessage } from "../lib/errors";
 import { formatTimestamp } from "../lib/format";
@@ -24,10 +25,12 @@ export function ComposioCard() {
   const setKey = useSetComposioKey();
   const removeKey = useRemoveComposioKey();
   const testKey = useTestComposioKey();
+  const setTriggers = useSetComposioTriggers();
 
   const [apiKey, setApiKey] = useState("");
   const [replacing, setReplacing] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
+  const [confirmOff, setConfirmOff] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const lock = useRef(false);
@@ -37,7 +40,9 @@ export function ComposioCard() {
   const status = statusQuery.data;
   const keySet = status?.key.set ?? false;
   const mayChange = canChangeComposioKey({ hosted, isRemote });
-  const busy = setKey.isPending || removeKey.isPending || testKey.isPending;
+  const busy =
+    setKey.isPending || removeKey.isPending || testKey.isPending || setTriggers.isPending;
+  const triggers = hasTriggers(connection.server) && keySet ? status?.triggers : undefined;
 
   async function save(event: React.FormEvent) {
     event.preventDefault();
@@ -73,6 +78,23 @@ export function ComposioCard() {
       }
     } catch (err) {
       setProblem(formatErrorMessage(err, "Could not test the Composio key."));
+    } finally {
+      lock.current = false;
+    }
+  }
+
+  async function switchTriggers(on: boolean) {
+    if (lock.current) return;
+    lock.current = true;
+    setProblem(null);
+    setNotice(null);
+    try {
+      await setTriggers.mutateAsync({ on });
+      setConfirmOff(false);
+    } catch (err) {
+      setProblem(
+        formatErrorMessage(err, on ? "Could not turn on triggers." : "Could not turn off triggers."),
+      );
     } finally {
       lock.current = false;
     }
@@ -240,6 +262,54 @@ export function ComposioCard() {
           ) : null}
         </div>
       )}
+      {triggers ? (
+        <div className="space-y-2 border-t border-[var(--border)] pt-3" data-testid="composio-triggers">
+          <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+            {triggers.on
+              ? "Triggers are on. Composio sends events, such as a new email, to zerohead Connect, which keeps them encrypted for this computer until it takes them."
+              : triggers.linked
+                ? "Triggers are off. Turned on, Composio sends events, such as a new email, to zerohead Connect, which keeps them encrypted for this computer. Add triggers on each app's page."
+                : "Triggers need this computer linked to zerohead Connect, which receives events while it sleeps. Link it in Settings → Remote access first."}
+          </p>
+          {mayChange && triggers.on && !confirmOff ? (
+            <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirmOff(true)}>
+              Turn off triggers
+            </Button>
+          ) : null}
+          {mayChange && !triggers.on && triggers.linked ? (
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => void switchTriggers(true)}
+            >
+              {setTriggers.isPending ? "Turning on…" : "Turn on triggers"}
+            </Button>
+          ) : null}
+          {mayChange && triggers.on && confirmOff ? (
+            <div className="space-y-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-subtle)] p-3">
+              <p className="text-xs text-[var(--text)]">
+                Turn off triggers? Composio stops sending events to this computer, and events
+                waiting at zerohead Connect are dropped. Your triggers stay, and work again when
+                you turn triggers back on.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="ghost" disabled={busy} onClick={() => setConfirmOff(false)}>
+                  Keep them on
+                </Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  disabled={busy}
+                  onClick={() => void switchTriggers(false)}
+                >
+                  {setTriggers.isPending ? "Turning off…" : "Turn them off"}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </Card>
   );
 }

@@ -39,6 +39,8 @@ import type {
   ConnectorToolInfo,
 } from "../api/types";
 import { ConnectorCalls } from "../components/connectors/ConnectorCalls";
+import { TriggersCard } from "../components/TriggersCard";
+import { hasTriggers } from "../api/serverInfo";
 import {
   Button,
   Card,
@@ -155,6 +157,9 @@ function ConnectorDetailView({ connectorId }: { connectorId: string | undefined 
         connector={connector}
         availableTools={isComposio ? composioToolsQuery.data?.tools : undefined}
       />
+      {isComposio && hasTriggers(connection.server) ? (
+        <TriggersCard companyId={activeCompanyId} connector={connector} />
+      ) : null}
       <section aria-labelledby="calls-heading" className="space-y-2.5">
         <h2 id="calls-heading" className="text-sm font-semibold text-[var(--text)]">
           Calls

@@ -4,6 +4,7 @@ import {
   useApprovals,
   useBudgets,
   useConnectors,
+  useTriggers,
   useHarnesses,
   useHarnessWaiting,
   useAgentsMemoryProposals,
@@ -68,6 +69,8 @@ export function useAgentsState(companyId: CompanyId | null) {
   );
   // Used to surface expired Composio accounts (API level 11+); never holds the rest of the state back.
   const connectors = useConnectors(hasComposio(connection.server) ? companyId : null);
+  // Triggers held at their cap (API level 12; `useTriggers` asks nothing below it).
+  const triggers = useTriggers(companyId);
 
   const queries = [agents, approvals, proposals, budgets, ...(seenMark ? [unseenFailed] : []), runs];
   // The combined answers match `ownIds` by position: not ready while the two differ in length.
@@ -89,6 +92,7 @@ export function useAgentsState(companyId: CompanyId | null) {
       harnesses: harnesses.data,
       harnessWaiting: harnessWaiting.data,
       connectors: connectors.data,
+      triggers: triggers.data,
     });
   }, [
     companyId,
@@ -103,6 +107,7 @@ export function useAgentsState(companyId: CompanyId | null) {
     harnesses.data,
     harnessWaiting.data,
     connectors.data,
+    triggers.data,
   ]);
 
   return {

@@ -12,7 +12,8 @@
 //! - `GET /api/v3/triggers_types`, `POST /api/v3/trigger_instances/{slug}/upsert`,
 //!   `PATCH`/`DELETE /api/v3/trigger_instances/manage/{id}`
 //! - `POST /api/v3/webhook_subscriptions`, `DELETE /api/v3/webhook_subscriptions/{id}`, and
-//!   signed webhooks sent to the subscription's address (`deliver`, `/_test/deliver`)
+//!   signed webhooks sent to the subscription's address (`deliver`, `/_test/deliver` with
+//!   `{trigger_id | slug, webhook_id, data}`)
 //!
 //! Nothing contacts the real Composio service.
 
@@ -1408,7 +1409,19 @@ async fn test_deliver(
     State(shared): State<Arc<Mutex<Shared>>>,
     Json(body): Json<Value>,
 ) -> axum::response::Response {
-    let trigger_id = body["trigger_id"].as_str().unwrap_or_default().to_owned();
+    // The browser test knows only the trigger's type: `slug` picks its instance.
+    let trigger_id = match (body["trigger_id"].as_str(), body["slug"].as_str()) {
+        (Some(id), _) => id.to_owned(),
+        (None, Some(slug)) => shared
+            .lock()
+            .unwrap()
+            .trigger_instances
+            .values()
+            .find(|t| t.slug == slug)
+            .map(|t| t.id.clone())
+            .unwrap_or_default(),
+        (None, None) => String::new(),
+    };
     let webhook_id = body["webhook_id"].as_str().unwrap_or("msg_e2e").to_owned();
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
