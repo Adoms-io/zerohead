@@ -58,6 +58,29 @@ export function hasUpdates(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level the computer archives and deletes agents (`agents.archive`, `agents.restore`,
+ * `agents.delete`, `agents.list {archived}` and the `agent.deleted` event). Below it the app shows
+ * no Archive action and no archive (`plan/12`).
+ */
+export const ARCHIVE_API_LEVEL = 9;
+
+/** Whether the computer can archive and delete agents. */
+export function hasArchive(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= ARCHIVE_API_LEVEL;
+}
+
+/**
+ * From this level an agent can work on its own (`independent` on agents, `agent_id` on every
+ * `memory.*` call and event, `plan/14`). Below it a client sends neither and shows no switch.
+ */
+export const INDEPENDENT_API_LEVEL = 10;
+
+/** Whether agents can work on their own on this computer. */
+export function hasIndependentAgents(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= INDEPENDENT_API_LEVEL;
+}
+
+/**
  * From this level the computer supports Composio (`composio.status`, `set_key`, `remove_key`,
  * `test_key`, `toolkits`, `connect`, `accounts`, `disconnect`, `toolkit_tools`,
  * `update_version` and the `composio.changed` event, `plan/11`). Below it the app hides all

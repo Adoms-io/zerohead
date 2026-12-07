@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router";
-import { useAgents, useMemoryPages, useMemoryProposals, useMemorySearch } from "../api/hooks";
+import { useKnownAgents, useMemoryPages, useMemoryProposals, useMemorySearch } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { ErrorState, OfflineState } from "../components/ui";
 import { agoWords, asSentence, proposalTitle } from "../lib/agentsState";
@@ -14,6 +14,7 @@ import {
   pagesByRecency,
 } from "../lib/memory";
 import { useNow } from "../lib/useNow";
+import { memoryName, memoryReaders, readOnlyNote, useMemoryScope } from "../lib/memoryScope";
 import { SearchSnippet } from "../components/memory/SearchSnippet";
 
 const DEBOUNCE_MS = 250;
@@ -26,9 +27,10 @@ const SLIPS_SHOWN = 3;
  */
 export function MemoryPagesPage() {
   const { activeCompanyId: companyId, connection, reconnectNow } = useApi();
-  const pagesQuery = useMemoryPages(companyId);
-  const proposalsQuery = useMemoryProposals(companyId);
-  const agentsQuery = useAgents(companyId);
+  const scope = useMemoryScope();
+  const pagesQuery = useMemoryPages(companyId, undefined, scope.agentId);
+  const proposalsQuery = useMemoryProposals(companyId, scope.agentId);
+  const agentsQuery = useKnownAgents(companyId);
   const now = useNow(true, 30_000);
 
   const [input, setInput] = useState("");
@@ -44,7 +46,7 @@ export function MemoryPagesPage() {
     const timer = window.setTimeout(() => setQuery(trimmed), DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
   }, [input]);
-  const search = useMemorySearch(companyId, query);
+  const search = useMemorySearch(companyId, query, { agentId: scope.agentId });
 
   const pages = useMemo(() => pagesByRecency(pagesQuery.data ?? []), [pagesQuery.data]);
   const proposals = useMemo(
@@ -58,7 +60,7 @@ export function MemoryPagesPage() {
   const loaded = pagesQuery.data !== undefined;
   const offline = !loaded && !pagesQuery.isError && connection.state !== "connected";
   const loading = !loaded && !pagesQuery.isError && !offline;
-  const sentence = loaded ? memorySentence(pages.length, proposals.length) : null;
+  const sentence = loaded ? memorySentence(pages.length, proposals.length, scope.agentName) : null;
   let sub: string | undefined = sentence?.sub;
   if (loading) sub = "Loading your memory.";
   if (offline) sub = "Not connected to zerohead yet, so there is nothing to show.";
@@ -76,6 +78,13 @@ export function MemoryPagesPage() {
         <div className="col">
           <header className="top">
             <div className="top-text">
+              {scope.agentId ? (
+                <p className="crumb">
+                  <Link to="/agents">Team</Link> /{" "}
+                  <Link to={`/agents/${encodeURIComponent(scope.agentId)}`}>{scope.agentName ?? "Agent"}</Link> /
+                  Memory
+                </p>
+              ) : null}
               <h1 className="say">
                 {sentence ? (
                   <>
@@ -91,14 +100,21 @@ export function MemoryPagesPage() {
               </h1>
               {sub ? <p className="sub">{sub}</p> : null}
             </div>
-            <div className="top-acts">
-              <Link to="/memory/new" className="btn">
-                New page
-              </Link>
-            </div>
+            {scope.readOnly ? null : (
+              <div className="top-acts">
+                <Link to={`${scope.base}/new`} className="btn">
+                  New page
+                </Link>
+              </div>
+            )}
           </header>
+          {readOnlyNote(scope) ? (
+            <p className="home-note" role="note">
+              {readOnlyNote(scope)}
+            </p>
+          ) : null}
 
-          {shownSlips.length > 0 ? (
+          {shownSlips.length > 0 && !scope.readOnly ? (
             <ul className="slips" aria-label="Memory pages waiting for your review">
               {shownSlips.map((proposal) => {
                 const author = formatProposalAuthor(proposal.author, agentsById);
@@ -115,13 +131,13 @@ export function MemoryPagesPage() {
                       </p>
                       <p className="slip-meta">
                         {isUpdate
-                          ? "Agents read the old page until you approve the change."
-                          : "It waits for your review before agents can read it."}{" "}
+                          ? `${scope.agentId ? `${memoryReaders(scope)} reads` : "Agents read"} the old page until you approve the change.`
+                          : `It waits for your review before ${memoryReaders(scope)} can read it.`}{" "}
                         {asSentence(`Proposed ${agoWords(proposal.created_at, now)}`)}
                       </p>
                     </div>
                     <div className="slip-acts">
-                      <Link to="/memory/proposals" className="btn btn-main">
+                      <Link to={`${scope.base}/proposals`} className="btn btn-main">
                         Read it
                       </Link>
                     </div>
@@ -139,14 +155,14 @@ export function MemoryPagesPage() {
           ) : null}
 
           <nav className="filters" aria-label="Memory">
-            <Link to="/memory" className="filter" aria-current="true">
+            <Link to={scope.base} className="filter" aria-current="true">
               Pages
               {loaded ? <span className="filter-count">{pages.length}</span> : null}
             </Link>
-            <Link to="/memory/changes" className="filter">
+            <Link to={`${scope.base}/changes`} className="filter">
               Changes
             </Link>
-            <Link to="/memory/proposals" className="filter">
+            <Link to={`${scope.base}/proposals`} className="filter">
               Waiting for review
               {proposalsQuery.data ? (
                 <span className="filter-count" data-you={proposals.length > 0 ? "true" : undefined}>
@@ -170,7 +186,7 @@ export function MemoryPagesPage() {
           ) : pagesQuery.isError ? (
             <ErrorState
               title="Could not load memory pages"
-              message={formatErrorMessage(pagesQuery.error, "Could not load company memory.")}
+              message={formatErrorMessage(pagesQuery.error, `Could not load ${memoryName(scope)}.`)}
               onRetry={() => void pagesQuery.refetch()}
             />
           ) : searching ? (
@@ -192,7 +208,7 @@ export function MemoryPagesPage() {
               <ul className="task-list" aria-label={`Pages matching ${query}`}>
                 {hits.map((hit) => (
                   <li key={hit.path}>
-                    <Link to={memoryPageHref(hit.path)} className="task-row">
+                    <Link to={memoryPageHref(hit.path, scope.base)} className="task-row">
                       <span className="task-main">
                         <span className="task-title">{hit.title}</span>
                         <span className="path">{hit.path}</span>
@@ -213,7 +229,7 @@ export function MemoryPagesPage() {
                   const waiting = waitingPaths.has(page.path);
                   return (
                     <li key={page.path}>
-                      <Link to={memoryPageHref(page.path)} className="task-row">
+                      <Link to={memoryPageHref(page.path, scope.base)} className="task-row">
                         <span className="task-main">
                           <span className="task-title">{page.title}</span>
                           <span className="path">{page.path}</span>

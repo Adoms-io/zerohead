@@ -1,8 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type { Agent, Budget, CostSummaryRow, Run } from "../api/types";
 import {
+  ARCHIVE_KEEP_MS,
   agentBudget,
+  archiveQuestion,
+  agentDisplayName,
+  archivedDeletedOn,
+  deleteQuestion,
+  knownAgents,
   leadsWords,
+  onTheirOwn,
   reportsToWords,
   roleWords,
   runDurationWords,
@@ -34,6 +41,23 @@ function agent(id: string, name: string, extra: Partial<Agent> = {}): Agent {
     ...extra,
   };
 }
+
+describe("agents on their own", () => {
+  it("leaves them out of the tree and lists them apart, oldest first", () => {
+    const agents = [
+      agent("ada", "Ada", { created_at: 1 }),
+      agent("zed", "Zed", { created_at: 3, independent: true }),
+      agent("bo", "Bo", { created_at: 2, reports_to: "ada" }),
+      agent("al", "Al", { created_at: 2, independent: true }),
+    ];
+    expect(teamRows(agents).map((r) => r.agent.name)).toEqual(["Ada", "Bo"]);
+    expect(onTheirOwn(agents).map((a) => a.name)).toEqual(["Al", "Zed"]);
+  });
+
+  it("is empty when every agent is on the team", () => {
+    expect(onTheirOwn([agent("ada", "Ada")])).toEqual([]);
+  });
+});
 
 describe("teamRows", () => {
   it("puts each manager above its reports, oldest first", () => {
@@ -261,5 +285,66 @@ describe("runDurationWords", () => {
     expect(runDurationWords(at(NOW - 90_000, NOW), NOW)).toBe("1m 30s");
     expect(runDurationWords(at(NOW - 400, NOW), NOW)).toBe("");
     expect(runDurationWords(at(null, null), NOW)).toBe("");
+  });
+});
+
+describe("the archive's words", () => {
+  // Noon on the device's own clock: the date said is local, so the test holds in every time zone.
+  const NOW = new Date(2026, 11, 6, 12).getTime();
+  const ADA = agent("a", "Ada");
+  const BO = agent("b", "Bo", { reports_to: "a" });
+
+  it("says exactly what archiving does", () => {
+    const archivedAt = NOW;
+    expect(
+      archiveQuestion(BO, { openTasks: 3, manager: ADA, reports: [agent("c", "Cy")] }, NOW),
+    ).toEqual({
+      title: "Archive Bo?",
+      body: "Bo stops working. Its 3 open tasks become unassigned and Ada now manages Cy. Bo is deleted for good on 5 Jan; until then you can restore it.",
+    });
+    expect(archivedDeletedOn(archivedAt)).toBe("5 Jan");
+  });
+
+  it("says one task, several reports and the owner", () => {
+    expect(
+      archiveQuestion(ADA, { openTasks: 1, manager: null, reports: [BO, agent("c", "Cy")] }, NOW).body,
+    ).toBe(
+      "Ada stops working. Its open task becomes unassigned and Bo and Cy now report to you. Ada is deleted for good on 5 Jan; until then you can restore it.",
+    );
+    expect(archiveQuestion(ADA, { openTasks: 0, manager: null, reports: [] }, NOW).body).toBe(
+      "Ada stops working. Ada is deleted for good on 5 Jan; until then you can restore it.",
+    );
+  });
+
+  it("keeps the agent 30 days", () => {
+    expect(ARCHIVE_KEEP_MS).toBe(30 * 24 * 60 * 60 * 1000);
+    expect(archivedDeletedOn(new Date(2026, 0, 1, 12).getTime())).toBe("31 Jan");
+  });
+
+  it("asks before deleting for good", () => {
+    expect(deleteQuestion(BO)).toEqual({
+      title: "Delete Bo for good?",
+      body: "Its settings, instructions and own files are removed now. Past runs and costs keep its name.",
+    });
+  });
+  it("names every agent a past record may name, a deleted one as deleted", () => {
+    const ada = { ...BO, id: "ada", name: "Ada" } as Agent;
+    const cy = { ...BO, id: "cy", name: "Cy", archived_at: 5 } as Agent;
+    const gone = { ...BO, archived_at: 5, deleted_at: 9 } as Agent;
+    expect(knownAgents(undefined, [cy], [gone])).toBeUndefined();
+    expect(knownAgents([ada], undefined, undefined)?.map((a) => a.name)).toEqual(["Ada"]);
+    expect(knownAgents([ada], [cy], [gone])?.map((a) => a.name)).toEqual([
+      "Ada",
+      "Cy",
+      "Bo, deleted",
+    ]);
+  });
+
+  it("says a deleted agent's name as deleted, wherever one agent is read", () => {
+    expect(agentDisplayName(BO)).toBe("Bo");
+    const archived: Agent = { ...BO, archived_at: 5 };
+    const deleted: Agent = { ...BO, archived_at: 5, deleted_at: 9 };
+    expect(agentDisplayName(archived)).toBe("Bo");
+    expect(agentDisplayName(deleted)).toBe("Bo, deleted");
   });
 });

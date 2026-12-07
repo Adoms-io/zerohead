@@ -920,7 +920,7 @@ async fn mcp_memory_git_failure_redacts_paths_and_internal_detail() {
         .unwrap_err();
     let _ = std::fs::remove_file(&lock_file);
 
-    assert_eq!(err, "company memory is unavailable right now");
+    assert_eq!(err, "memory is unavailable right now");
     let data_dir = org.server.dir.path().to_string_lossy();
     assert!(
         !err.contains(data_dir.as_ref()),

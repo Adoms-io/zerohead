@@ -3,27 +3,33 @@ import { NavLink, Outlet, useLocation } from "react-router";
 import { BookOpen, History, Inbox, Search } from "lucide-react";
 import { useMemoryProposals } from "../../api/hooks";
 import { useApi } from "../../api/provider";
+import { memoryScreenPath, readOnlyNote, useMemoryScope } from "../../lib/memoryScope";
 
 const TABS = [
-  { to: "/memory", label: "Pages", icon: BookOpen, match: "pages" as const },
-  { to: "/memory/search", label: "Search", icon: Search, match: "search" as const },
-  { to: "/memory/changes", label: "Changes", icon: History, match: "changes" as const },
+  { to: "", label: "Pages", icon: BookOpen, match: "pages" as const },
+  { to: "/search", label: "Search", icon: Search, match: "search" as const },
+  { to: "/changes", label: "Changes", icon: History, match: "changes" as const },
   {
-    to: "/memory/proposals",
+    to: "/proposals",
     label: "Proposals",
     icon: Inbox,
     match: "proposals" as const,
   },
 ];
 
+/**
+ * The memory screens, for company memory or an agent's own (the scope says which); the paths
+ * below are read as if under "/memory".
+ */
 export function MemoryLayout({ children }: { children?: ReactNode }) {
   const { activeCompanyId } = useApi();
   const location = useLocation();
-  const proposalsQuery = useMemoryProposals(activeCompanyId);
+  const scope = useMemoryScope();
+  const proposalsQuery = useMemoryProposals(activeCompanyId, scope.agentId);
   const pendingCount = proposalsQuery.data?.length ?? 0;
+  const pathname = memoryScreenPath(location.pathname) ?? location.pathname;
 
   function isTabActive(match: (typeof TABS)[number]["match"]): boolean {
-    const pathname = location.pathname;
     if (match === "pages") {
       return (
         pathname === "/memory" ||
@@ -37,13 +43,18 @@ export function MemoryLayout({ children }: { children?: ReactNode }) {
 
   // The list and one page are drawn after the mockup and fill the working area themselves; they
   // link to the rest, which keeps its tabs until it is redrawn.
-  const pathname = location.pathname;
   if (pathname === "/memory" || pathname === "/memory/" || pathname.startsWith("/memory/page/")) {
     return <>{children ?? <Outlet />}</>;
   }
 
+  const note = readOnlyNote(scope);
   return (
     <div className="space-y-4">
+      {note ? (
+        <p className="home-note" role="note">
+          {note}
+        </p>
+      ) : null}
       <nav
         aria-label="Memory sections"
         className="flex items-center gap-1 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-1"
@@ -54,7 +65,7 @@ export function MemoryLayout({ children }: { children?: ReactNode }) {
           return (
             <NavLink
               key={to}
-              to={to}
+              to={`${scope.base}${to}`}
               aria-current={active ? "page" : undefined}
               className={`flex min-h-11 flex-auto items-center justify-center gap-1 rounded-lg px-2 py-2 text-xs font-medium whitespace-nowrap transition-colors sm:flex-1 sm:gap-1.5 sm:px-3 sm:text-sm ${
                 active

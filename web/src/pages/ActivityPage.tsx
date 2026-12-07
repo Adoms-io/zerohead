@@ -3,7 +3,7 @@ import { Link } from "react-router";
 import { Activity as ActivityIcon, Bot, Terminal, User } from "lucide-react";
 import {
   useActivity,
-  useAgents,
+  useKnownAgents,
   useProjects,
   useTasks,
 } from "../api/hooks";
@@ -47,7 +47,7 @@ export function ActivityPage() {
   }, [activeCompanyId]);
 
   const activityQuery = useActivity(activeCompanyId, limit);
-  const agentsQuery = useAgents(activeCompanyId);
+  const agentsQuery = useKnownAgents(activeCompanyId);
   const tasksQuery = useTasks(activeCompanyId);
   const projectsQuery = useProjects(activeCompanyId);
 

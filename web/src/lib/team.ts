@@ -25,12 +25,19 @@ export interface TeamRow {
  * The org tree flattened in outline order: a manager, then each of its reports below it. At each
  * level the older agent comes first (then by name), so the order does not change while agents
  * work. An agent whose manager is missing, or whose chain of managers loops back on itself,
- * is shown at the top rather than lost.
+ * is shown at the top rather than lost. Agents that work on their own are not in it.
  */
-export function teamRows(agents: readonly Agent[]): TeamRow[] {
+const order = (a: Agent, b: Agent) =>
+  a.created_at - b.created_at || a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+
+/** Agents that work on their own (plan/14): outside the tree, in a group after it, oldest first. */
+export function onTheirOwn(agents: readonly Agent[]): Agent[] {
+  return agents.filter((a) => a.independent).sort(order);
+}
+
+export function teamRows(all: readonly Agent[]): TeamRow[] {
+  const agents = all.filter((a) => !a.independent);
   const byId = new Map(agents.map((a) => [a.id, a]));
-  const order = (a: Agent, b: Agent) =>
-    a.created_at - b.created_at || a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
   const childrenOf = new Map<string, Agent[]>();
   const roots: Agent[] = [];
   for (const agent of [...agents].sort(order)) {
@@ -244,4 +251,77 @@ export function trustWords(trust: Agent["trust"]): { main: string; note: string 
   return trust === "trusted"
     ? { main: "Writes pages directly", note: "trusted" }
     : { main: "Pages wait for your review", note: "low trust" };
+}
+
+// ---- The archive (`plan/12`) ------------------------------------------------------
+
+/** How long an archived agent is kept before it is deleted for good (the server's sweep). */
+export const ARCHIVE_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** The day an agent archived at `archivedAt` is deleted for good: "6 Jan". */
+export function archivedDeletedOn(archivedAt: number): string {
+  return new Date(archivedAt + ARCHIVE_KEEP_MS).toLocaleDateString("en-GB", {
+    day: "numeric",
+    month: "short",
+  });
+}
+
+function namesWords(names: readonly string[]): string {
+  if (names.length <= 1) return names.join("");
+  return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
+}
+
+/**
+ * The confirmation before archiving, saying exactly what will happen: "Archive Bo? Bo stops
+ * working. Its 3 open tasks become unassigned and Ada now manages Cy. Bo is deleted for good on
+ * 6 Jan; until then you can restore it."
+ */
+export function archiveQuestion(
+  agent: Pick<Agent, "name">,
+  what: { openTasks: number; manager: Pick<Agent, "name"> | null; reports: readonly Pick<Agent, "name">[] },
+  now: number,
+): { title: string; body: string } {
+  const changes: string[] = [];
+  if (what.openTasks === 1) changes.push("Its open task becomes unassigned");
+  else if (what.openTasks > 1) changes.push(`Its ${what.openTasks} open tasks become unassigned`);
+  if (what.reports.length > 0) {
+    const who = namesWords(what.reports.map((r) => r.name));
+    if (what.manager) changes.push(`${what.manager.name} now manages ${who}`);
+    else changes.push(`${who} now ${what.reports.length === 1 ? "reports" : "report"} to you`);
+  }
+  const first = changes.length > 0 ? ` ${changes.join(" and ")}.` : "";
+  return {
+    title: `Archive ${agent.name}?`,
+    body: `${agent.name} stops working.${first} ${agent.name} is deleted for good on ${archivedDeletedOn(now)}; until then you can restore it.`,
+  };
+}
+
+/** An agent's name as a record says it: "Bo, deleted" once it is deleted for good. */
+export function agentDisplayName(agent: Pick<Agent, "name" | "deleted_at">): string {
+  return agent.deleted_at != null ? `${agent.name}, deleted` : agent.name;
+}
+
+/**
+ * Every agent a past record may name: the team, the archive, and deleted agents as "Bo, deleted".
+ * `undefined` until the team itself is known.
+ */
+export function knownAgents(
+  live: readonly Agent[] | undefined,
+  archived: readonly Agent[] | undefined,
+  deleted: readonly Agent[] | undefined,
+): Agent[] | undefined {
+  if (!live) return undefined;
+  return [
+    ...live,
+    ...(archived ?? []),
+    ...(deleted ?? []).map((agent) => ({ ...agent, name: agentDisplayName(agent) })),
+  ];
+}
+
+/** The confirmation before deleting an archived agent at once. */
+export function deleteQuestion(agent: Pick<Agent, "name">): { title: string; body: string } {
+  return {
+    title: `Delete ${agent.name} for good?`,
+    body: "Its settings, instructions and own files are removed now. Past runs and costs keep its name.",
+  };
 }

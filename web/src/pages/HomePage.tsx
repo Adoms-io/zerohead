@@ -5,6 +5,7 @@ import {
   useAcknowledgeSpendFault,
   useCostsSummary,
   useCreateTask,
+  useKnownAgents,
   useProjects,
   useRunLog,
   useTasks,
@@ -85,7 +86,12 @@ export function HomePage() {
     () => new Map((tasksQuery.data ?? []).map((t) => [t.id, t])),
     [tasksQuery.data],
   );
-  const nameOf = (id: string) => agentsById.get(id)?.name ?? "An agent";
+  const known = useKnownAgents(companyId).data;
+  const namesById = useMemo(
+    () => new Map((known ?? state.agents).map((a) => [a.id, a.name])),
+    [known, state.agents],
+  );
+  const nameOf = (id: string) => namesById.get(id) ?? "An agent";
   const close = () => setDialog(null);
 
   if (!companyId) return null;
@@ -237,6 +243,8 @@ export function HomePage() {
       }
       case "proposal": {
         const { proposal } = item;
+        const ownerId = state.proposalAgent(proposal.id);
+        const readers = ownerId ? (agentsById.get(ownerId)?.name ?? "its agent") : "agents";
         return (
           <Slip
             say={
@@ -245,9 +253,9 @@ export function HomePage() {
                 {proposalTitle(proposal)}.
               </>
             }
-            meta="It waits for your review before agents can read it."
+            meta={`It waits for your review before ${readers} can read it.`}
           >
-            <Link to="/memory/proposals" className={main}>
+            <Link to={state.proposalHref(proposal.id)} className={main}>
               Read it
             </Link>
           </Slip>

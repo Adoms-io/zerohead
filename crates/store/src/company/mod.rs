@@ -2,6 +2,7 @@
 //! and runs in the submodules.
 
 mod approvals;
+mod archive;
 mod budgets;
 mod connectors;
 mod costs;
@@ -23,6 +24,7 @@ use crate::db::{self, bad_value, get_enum, get_id, get_json, get_opt_id};
 use crate::{Result, StoreError};
 
 pub use approvals::{ApprovalRequest, ExternalRequest};
+pub use archive::{Archived, Deleted};
 pub use connectors::{
     ComposioConnectorPatch, ConnectorPatch, NewComposioConnector, NewConnector, NewConnectorCall,
     StoredConnector,
@@ -41,6 +43,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0007_connectors.sql"),
     include_str!("../../migrations/company/0008_run_seen.sql"),
     include_str!("../../migrations/company/0009_agent_onboarding.sql"),
+    include_str!("../../migrations/company/0010_agent_archive.sql"),
+    include_str!("../../migrations/company/0011_agent_independent.sql"),
     include_str!("../../migrations/company/0012_composio.sql"),
 ];
 
@@ -59,6 +63,7 @@ pub struct NewAgent {
     pub trust: AgentTrust,
     pub heartbeat_interval_s: Option<i64>,
     pub instructions: String,
+    pub independent: bool,
 }
 
 impl CompanyDb {
@@ -132,8 +137,8 @@ impl CompanyDb {
         self.conn().execute(
             "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
                  heartbeat_interval_s, instructions, instructions_author, instructions_updated_at,
-                 created_at, updated_at, heartbeat_set_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?12)",
+                 independent, created_at, updated_at, heartbeat_set_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12)",
             params![
                 id.as_str(),
                 new.name,
@@ -147,6 +152,7 @@ impl CompanyDb {
                 author,
                 updated_at,
                 now,
+                new.independent,
             ],
         )?;
         self.get_agent(&id)
@@ -173,8 +179,8 @@ impl CompanyDb {
         tx.execute(
             "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
                  heartbeat_interval_s, instructions, instructions_author, instructions_updated_at,
-                 created_at, updated_at, heartbeat_set_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?12)",
+                 independent, created_at, updated_at, heartbeat_set_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12)",
             params![
                 agent_id.as_str(),
                 new.name,
@@ -188,6 +194,7 @@ impl CompanyDb {
                 author,
                 instr_updated_at,
                 now,
+                new.independent,
             ],
         )?;
         tasks::insert_activity(
@@ -321,13 +328,18 @@ impl CompanyDb {
         Ok(Some(agent))
     }
 
+    /// Active and paused agents. Archived and deleted ones are left out: nothing schedules,
+    /// lists or picks them (`list_archived_agents` has the archive).
     pub fn list_agents(&self) -> Result<Vec<Agent>> {
         let conn = self.conn();
-        let mut statement = conn.prepare("SELECT * FROM agents ORDER BY id")?;
+        let mut statement = conn.prepare(
+            "SELECT * FROM agents WHERE archived_at IS NULL AND deleted_at IS NULL ORDER BY id",
+        )?;
         let agents = statement.query_map([], agent_from_row)?;
         Ok(agents.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Any agent, archived or deleted ones too, so a past record can show its name.
     pub fn get_agent(&self, id: &AgentId) -> Result<Agent> {
         self.conn()
             .query_row(
@@ -345,7 +357,7 @@ impl CompanyDb {
             "UPDATE agents SET name = ?2, title = ?3, reports_to = ?4, adapter = ?5,
                  adapter_config = ?6, status = ?7, trust = ?8, heartbeat_interval_s = ?9,
                  instructions = ?10, instructions_author = ?11, instructions_updated_at = ?12,
-                 updated_at = ?13,
+                 updated_at = ?13, independent = ?14,
                  heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?9 THEN ?13 ELSE heartbeat_set_at END
              WHERE id = ?1",
             params![
@@ -362,6 +374,7 @@ impl CompanyDb {
                 agent.instructions_author.as_ref().map(ToString::to_string),
                 agent.instructions_updated_at,
                 now_ms(),
+                agent.independent,
             ],
         )?;
         self.get_agent(&agent.id)
@@ -489,7 +502,7 @@ fn project_from_row(row: &Row<'_>) -> rusqlite::Result<Project> {
     })
 }
 
-fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
+pub(super) fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
     let holds_json: String = row.get("holds")?;
     let holds = serde_json::from_str(&holds_json).map_err(|_| bad_value("holds", &holds_json))?;
     Ok(Agent {
@@ -510,6 +523,9 @@ fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         instructions: row.get("instructions")?,
         instructions_author: get_opt_actor(row, "instructions_author")?,
         instructions_updated_at: row.get("instructions_updated_at")?,
+        independent: row.get::<_, i64>("independent")? != 0,
+        archived_at: row.get("archived_at")?,
+        deleted_at: row.get("deleted_at")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
     })
@@ -548,6 +564,7 @@ pub(crate) mod tests {
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            independent: false,
         }
     }
 

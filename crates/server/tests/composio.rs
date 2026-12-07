@@ -1082,3 +1082,257 @@ async fn disconnected_call_not_counted_missing_version_refused_and_failed_discon
         "local not-signed-in refusal must not increment monthly call count"
     );
 }
+
+impl Rig {
+    async fn connect_serpapi(&mut self) -> String {
+        self.client
+            .ok("composio.set_key", json!({"api_key": self.api_key}))
+            .await;
+        let serp = self
+            .client
+            .ok(
+                "composio.connect",
+                json!({
+                    "company_id": self.company_id,
+                    "toolkit": "serpapi",
+                    "api_key": made_up_serp_key(),
+                }),
+            )
+            .await;
+        assert_eq!(serp["status"], "active");
+        serp["connector"]["id"].as_str().unwrap().to_owned()
+    }
+
+    async fn grant(&mut self, connector_id: &str, agent_id: &str) -> Result<Value, String> {
+        self.client
+            .call(
+                "connectors.grant",
+                json!({
+                    "company_id": self.company_id,
+                    "connector_id": connector_id,
+                    "agent_id": agent_id,
+                    "scope": {"type": "tools", "tools": ["SERPAPI_SEARCH"]},
+                }),
+            )
+            .await
+            .map_err(|error| zerohead_core::enum_str(&error.code))
+    }
+
+    async fn tool_names(&self, spec: &RunSpec) -> Vec<String> {
+        let listed = self
+            .mcp(
+                spec,
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+            )
+            .await;
+        listed["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    async fn call_tool(&self, spec: &RunSpec, name: &str, arguments: Value) -> Value {
+        self.mcp(
+            spec,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+        )
+        .await
+    }
+
+    async fn end_run(&mut self, spec: &RunSpec) {
+        self.client
+            .ok(
+                "runs.cancel",
+                json!({"company_id": self.company_id, "run_id": spec.run_id}),
+            )
+            .await;
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let event = self.client.event_named("run.finished").await;
+            if event["data"]["run"]["id"] == spec.run_id.as_str() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the run never ended");
+        }
+    }
+}
+
+/// `plan/11` with `plan/12`: an archived agent's pending Composio approval is retired with its
+/// other approvals and `approval_run` refuses it after a restore; an archived or deleted agent
+/// gets no Composio grant and no tool; deleting it removes its Composio grants.
+#[tokio::test]
+async fn archived_and_deleted_agents_get_no_composio_tools_grants_or_approvals() {
+    let mut rig = Rig::new().await;
+    let connector_id = rig.connect_serpapi().await;
+    let bo = rig.create_agent("Bo").await;
+    rig.grant(&connector_id, &bo).await.unwrap();
+
+    // Bo asks for a Composio call that needs the owner's approval (the default rule).
+    let spec = rig.start_run(&bo).await;
+    assert!(
+        rig.tool_names(&spec)
+            .await
+            .contains(&"x_serpapi_SERPAPI_SEARCH".to_owned())
+    );
+    let asked = rig
+        .call_tool(&spec, "x_serpapi_SERPAPI_SEARCH", json!({"q": "zerohead"}))
+        .await;
+    assert!(
+        asked["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Approval ID:"),
+        "{asked}"
+    );
+    let pending = rig
+        .client
+        .ok(
+            "approvals.list",
+            json!({"company_id": rig.company_id, "status": "pending"}),
+        )
+        .await;
+    let approval_id = pending["approvals"][0]["id"].as_str().unwrap().to_owned();
+    rig.end_run(&spec).await;
+
+    // Archived: the approval is retired, the old run's token opens nothing, no grant is taken.
+    rig.client
+        .ok(
+            "agents.archive",
+            json!({"company_id": rig.company_id, "agent_id": bo}),
+        )
+        .await;
+    let approval = rig
+        .client
+        .ok(
+            "approvals.get",
+            json!({"company_id": rig.company_id, "approval_id": approval_id}),
+        )
+        .await;
+    assert_eq!(approval["approval"]["status"], "rejected");
+    let url = format!("http://{}/mcp", rig.server.server.local_address());
+    let token = &spec.mcp.as_ref().unwrap().token;
+    let (status, _) = post(
+        &url,
+        Some(token),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+    )
+    .await;
+    assert_eq!(status, 401, "an ended run's token lists no tool");
+    assert_eq!(rig.grant(&connector_id, &bo).await.unwrap_err(), "conflict");
+    assert_eq!(
+        rig.client
+            .fails(
+                "agents.run_now",
+                json!({"company_id": rig.company_id, "agent_id": bo}),
+            )
+            .await,
+        "conflict"
+    );
+
+    // Restored and resumed: the retired approval stays refused, and nothing reaches Composio.
+    rig.client
+        .ok(
+            "agents.restore",
+            json!({"company_id": rig.company_id, "agent_id": bo}),
+        )
+        .await;
+    rig.client
+        .ok(
+            "agents.update",
+            json!({"company_id": rig.company_id, "agent_id": bo, "status": "active"}),
+        )
+        .await;
+    let spec = rig.start_run(&bo).await;
+    let refused = rig
+        .call_tool(&spec, "approval_run", json!({"approval_id": approval_id}))
+        .await;
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(rig.standin.executions().is_empty());
+    rig.end_run(&spec).await;
+
+    // Deleted: its Composio grant goes with it, said by `connector.revoked`.
+    rig.client
+        .ok(
+            "agents.archive",
+            json!({"company_id": rig.company_id, "agent_id": bo}),
+        )
+        .await;
+    rig.client
+        .ok(
+            "agents.delete",
+            json!({"company_id": rig.company_id, "agent_id": bo}),
+        )
+        .await;
+    let revoked = rig.client.event_named("connector.revoked").await;
+    assert_eq!(revoked["data"]["connector_id"], connector_id.as_str());
+    assert_eq!(revoked["data"]["agent_id"], bo.as_str());
+    let grants = rig
+        .client
+        .ok(
+            "connectors.grants",
+            json!({"company_id": rig.company_id, "connector_id": connector_id}),
+        )
+        .await;
+    assert!(grants["grants"].as_array().unwrap().is_empty(), "{grants}");
+    assert_eq!(
+        rig.grant(&connector_id, &bo).await.unwrap_err(),
+        "not_found"
+    );
+    assert!(rig.standin.executions().is_empty());
+}
+
+/// `plan/11` with `plan/14`: an agent that works on its own is granted Composio tools like any
+/// other, sees them and calls them.
+#[tokio::test]
+async fn an_agent_on_its_own_is_granted_and_calls_composio_tools() {
+    let mut rig = Rig::new().await;
+    let connector_id = rig.connect_serpapi().await;
+    let sol = rig
+        .client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": rig.company_id,
+                "name": "Sol",
+                "title": "Researcher",
+                "adapter": "claude_code",
+                "instructions": "Look things up.",
+                "independent": true,
+            }),
+        )
+        .await;
+    assert_eq!(sol["agent"]["independent"], true);
+    let sol = sol["agent"]["id"].as_str().unwrap().to_owned();
+    rig.grant(&connector_id, &sol).await.unwrap();
+    rig.client
+        .ok(
+            "connectors.set_tool_approval",
+            json!({
+                "company_id": rig.company_id,
+                "connector_id": connector_id,
+                "tool": "SERPAPI_SEARCH",
+                "needs_approval": false,
+            }),
+        )
+        .await;
+
+    let spec = rig.start_run(&sol).await;
+    assert!(
+        rig.tool_names(&spec)
+            .await
+            .contains(&"x_serpapi_SERPAPI_SEARCH".to_owned())
+    );
+    let called = rig
+        .call_tool(&spec, "x_serpapi_SERPAPI_SEARCH", json!({"q": "zerohead"}))
+        .await;
+    assert_eq!(called["result"]["isError"], false, "{called}");
+    assert_eq!(rig.standin.executions().len(), 1);
+    rig.end_run(&spec).await;
+}

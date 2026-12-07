@@ -6,14 +6,16 @@ import {
   useConnectors,
   useHarnesses,
   useHarnessWaiting,
+  useAgentsMemoryProposals,
   useMemoryProposals,
   useRuns,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasComposio, hasSeenMark } from "../api/serverInfo";
-import type { CompanyId } from "../api/types";
+import { hasComposio, hasIndependentAgents, hasSeenMark } from "../api/serverInfo";
+import type { AgentId, CompanyId, MemoryProposal } from "../api/types";
 import { computeAgentsState, type AgentsStateResult } from "./agentsState";
 import { unconnectedTools } from "./harness";
+import { agentMemoryBase } from "./memoryScope";
 
 /** The newest runs: the ones going now and the ones that ended today come from here. */
 export const RECENT_RUNS = { limit: 100 } as const;
@@ -36,6 +38,27 @@ export function useAgentsState(companyId: CompanyId | null) {
   const seenMark = hasSeenMark(connection.server);
   const unseenFailed = useRuns(seenMark ? companyId : null, UNSEEN_FAILED_RUNS);
   const runs = useRuns(companyId, RECENT_RUNS);
+  // Agents that work on their own keep their proposals in their own memory (plan/14): asked of
+  // each of them, only on a computer that has them, and counted with the company's.
+  const ownIds = useMemo(
+    () =>
+      hasIndependentAgents(connection.server)
+        ? (agents.data ?? []).filter((a) => a.independent).map((a) => a.id)
+        : [],
+    [agents.data, connection.server],
+  );
+  const own = useAgentsMemoryProposals(companyId, ownIds);
+  const { allProposals, proposalAgent } = useMemo(() => {
+    const agentOf = new Map<string, AgentId>();
+    const list: MemoryProposal[] = [...(proposals.data ?? [])];
+    ownIds.forEach((agentId, i) => {
+      for (const p of own.byAgent[i] ?? []) {
+        agentOf.set(p.id, agentId);
+        list.push(p);
+      }
+    });
+    return { allProposals: list, proposalAgent: agentOf };
+  }, [proposals.data, ownIds, own.byAgent]);
   // Asked only of a computer that has agent tools; `data` stays undefined on an older one, and
   // a failed or slow answer never holds the rest of the state back.
   const harnesses = useHarnesses();
@@ -47,15 +70,19 @@ export function useAgentsState(companyId: CompanyId | null) {
   const connectors = useConnectors(hasComposio(connection.server) ? companyId : null);
 
   const queries = [agents, approvals, proposals, budgets, ...(seenMark ? [unseenFailed] : []), runs];
-  const ready = queries.every((q) => q.data !== undefined || q.isError);
-  const failed = queries.some((q) => q.isError && q.data === undefined);
+  // The combined answers match `ownIds` by position: not ready while the two differ in length.
+  const ready =
+    queries.every((q) => q.data !== undefined || q.isError) &&
+    own.ready &&
+    own.byAgent.length === ownIds.length;
+  const failed = queries.some((q) => q.isError && q.data === undefined) || own.failed;
 
   const result = useMemo<AgentsStateResult | null>(() => {
     if (!companyId || !ready) return null;
     return computeAgentsState({
       agents: agents.data ?? [],
       approvals: approvals.data ?? [],
-      proposals: proposals.data ?? [],
+      proposals: allProposals,
       budgets: budgets.data ?? { budgets: [] },
       unseenFailed: seenMark ? (unseenFailed.data ?? []) : [],
       runs: runs.data ?? [],
@@ -69,7 +96,7 @@ export function useAgentsState(companyId: CompanyId | null) {
     seenMark,
     agents.data,
     approvals.data,
-    proposals.data,
+    allProposals,
     budgets.data,
     unseenFailed.data,
     runs.data,
@@ -88,8 +115,16 @@ export function useAgentsState(companyId: CompanyId | null) {
     budgets: budgets.data ?? { budgets: [] },
     runs: runs.data ?? [],
     harnesses: harnesses.data,
+    /** The agent whose own memory a proposal waits in; `null` for company memory. */
+    proposalAgent: (id: string) => proposalAgent.get(id) ?? null,
+    /** Where a proposal is reviewed: its agent's own memory, or company memory. */
+    proposalHref: (id: string) => {
+      const agentId = proposalAgent.get(id);
+      return agentId ? `${agentMemoryBase(agentId)}/proposals` : "/memory/proposals";
+    },
     retry: () => {
       for (const q of queries) if (q.isError) void q.refetch();
+      own.retry();
     },
   };
 }

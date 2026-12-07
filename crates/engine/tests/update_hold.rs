@@ -131,6 +131,7 @@ impl Fixture {
                 trust: AgentTrust::Trusted,
                 heartbeat_interval_s: heartbeat,
                 instructions: String::new(),
+                independent: false,
             })
             .unwrap()
     }

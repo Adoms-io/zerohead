@@ -5,7 +5,7 @@ import { Link, useNavigate, useParams } from "react-router";
 import { AlertTriangle, Eye, Pencil, RefreshCw, Save } from "lucide-react";
 import { queryKeys } from "../api/events";
 import {
-  useAgents,
+  useKnownAgents,
   useDeleteMemoryPage,
   useMemoryChanges,
   useMemoryPage,
@@ -33,6 +33,7 @@ import { formatErrorMessage } from "../lib/errors";
 import { agoWords } from "../lib/agentsState";
 import { formatTimestamp } from "../lib/format";
 import { useNow } from "../lib/useNow";
+import { memoryName, readOnlyNote, scopeParams, useMemoryScope } from "../lib/memoryScope";
 import {
   crumbPath,
   decodeMemoryPageSplat,
@@ -56,13 +57,15 @@ export function MemoryPageViewPage() {
   const pagePath = decodeMemoryPageSplat(params["*"]);
   const { activeCompanyId, client, connection, reconnectNow } = useApi();
   const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
+  const scope = useMemoryScope();
+  const agentId = scope.agentId;
 
-  const pageQuery = useMemoryPage(activeCompanyId, pagePath);
+  const pageQuery = useMemoryPage(activeCompanyId, pagePath, agentId);
   // Set when the owner undoes the change that wrote this page: the undo removes it.
   const [undoneAway, setUndoneAway] = useState(false);
-  const agentsQuery = useAgents(activeCompanyId);
-  const proposalsQuery = useMemoryProposals(activeCompanyId);
-  const historyQuery = useMemoryChanges(activeCompanyId, { path: pagePath });
+  const agentsQuery = useKnownAgents(activeCompanyId);
+  const proposalsQuery = useMemoryProposals(activeCompanyId, agentId);
+  const historyQuery = useMemoryChanges(activeCompanyId, { path: pagePath, agentId });
   const now = useNow(true, 30_000);
   const writePage = useWriteMemoryPage();
   const deletePage = useDeleteMemoryPage();
@@ -140,12 +143,13 @@ export function MemoryPageViewPage() {
         fetchError: null,
       });
 
-      const pageKey = queryKeys.memoryPage(activeCompanyId, pagePath);
+      const pageKey = queryKeys.memoryPage(activeCompanyId, pagePath, agentId);
       try {
         const latest = alreadyFetching
           ? (
               await client.rpc("memory.read", {
                 company_id: activeCompanyId,
+                ...scopeParams(agentId),
                 path: pagePath,
               })
             ).page
@@ -155,6 +159,7 @@ export function MemoryPageViewPage() {
                 (
                   await client.rpc("memory.read", {
                     company_id: activeCompanyId,
+                    ...scopeParams(agentId),
                     path: pagePath,
                   })
                 ).page,
@@ -194,7 +199,7 @@ export function MemoryPageViewPage() {
         }
       }
     },
-    [activeCompanyId, pagePath, client, queryClient],
+    [activeCompanyId, agentId, pagePath, client, queryClient],
   );
 
   // Detect external updates that arrive via cache refetch (e.g. after reconnect)
@@ -230,7 +235,9 @@ export function MemoryPageViewPage() {
     return client.onEvent((frame) => {
       if (
         frame.event !== "memory.changed" ||
-        frame.company_id !== activeCompanyId
+        frame.company_id !== activeCompanyId ||
+        // Another memory's change, even to a page of the same path, is not this page's.
+        (frame.data.agent_id ?? null) !== agentId
       ) {
         return;
       }
@@ -242,7 +249,7 @@ export function MemoryPageViewPage() {
       const kind = touched.action === "deleted" ? "deleted" : "updated";
       void fetchLatestVersion(kind);
     });
-  }, [editing, activeCompanyId, pagePath, client, fetchLatestVersion]);
+  }, [editing, activeCompanyId, agentId, pagePath, client, fetchLatestVersion]);
 
   function startEditing() {
     if (!page) return;
@@ -281,6 +288,7 @@ export function MemoryPageViewPage() {
     try {
       const result = await writePage.mutateAsync({
         company_id: activeCompanyId,
+        ...scopeParams(agentId),
         path: pagePath,
         content: draft,
         base_revision: expectedBaseRevision,
@@ -363,12 +371,13 @@ export function MemoryPageViewPage() {
     try {
       await deletePage.mutateAsync({
         company_id: activeCompanyId,
+        ...scopeParams(agentId),
         path: pagePath,
         ...(page?.revision ? { base_revision: page.revision } : {}),
       });
       setUnsavedGuard(false);
       setDeleteOpen(false);
-      void navigate("/memory");
+      void navigate(scope.base);
     } catch (err) {
       if (isApiError(err) && err.code === "conflict") {
         setDeleteError(
@@ -390,7 +399,12 @@ export function MemoryPageViewPage() {
   );
   const crumbOf = (leaf: string) => (
     <p className="crumb">
-      <Link to="/memory">Memory</Link> / {leaf}
+      {scope.agentId ? (
+        <>
+          <Link to={`/agents/${encodeURIComponent(scope.agentId)}`}>{scope.agentName ?? "Agent"}</Link> /{" "}
+        </>
+      ) : null}
+      <Link to={scope.base}>Memory</Link> / {leaf}
     </p>
   );
 
@@ -407,7 +421,7 @@ export function MemoryPageViewPage() {
         <h1 className="say">That page is gone.</h1>
         <p className="sub">
           You undid the change that wrote it, so the undo removed this page. The change is in the{" "}
-          <Link to={`/memory/changes?path=${encodeURIComponent(pagePath)}`}>Changes feed</Link>, and
+          <Link to={`${scope.base}/changes?path=${encodeURIComponent(pagePath)}`}>Changes feed</Link>, and
           undoing the undo brings the page back.
         </p>
       </>,
@@ -489,7 +503,7 @@ export function MemoryPageViewPage() {
                 ) : null}
               </p>
             </div>
-            {!editing ? (
+            {!editing && !scope.readOnly ? (
               <div className="top-acts">
                 <button type="button" className="btn" onClick={startEditing}>
                   Edit
@@ -508,6 +522,11 @@ export function MemoryPageViewPage() {
             ) : null}
           </header>
 
+          {readOnlyNote(scope) ? (
+            <p className="home-note" role="note">
+              {readOnlyNote(scope)}
+            </p>
+          ) : null}
           {isHandoff ? (
             <p className="home-note" role="note">
               This handoff page is written automatically by zerohead and is replaced after each run
@@ -530,11 +549,11 @@ export function MemoryPageViewPage() {
                       <b>{formatProposalAuthor(proposal.author, agentsById)}</b> proposes a change to this page.
                     </p>
                     <p className="slip-meta">
-                      Agents read this version until you approve the change.
+                      {scope.agentName ?? "Agents"} read{scope.agentName ? "s" : ""} this version until you approve the change.
                     </p>
                   </div>
                   <div className="slip-acts">
-                    <Link to="/memory/proposals" className="btn btn-main">
+                    <Link to={`${scope.base}/proposals`} className="btn btn-main">
                       Read it
                     </Link>
                   </div>
@@ -726,7 +745,13 @@ export function MemoryPageViewPage() {
           )}
 
           {!editing && activeCompanyId ? (
-            <PageHistory companyId={activeCompanyId} path={pagePath} now={now} onPageRemoved={() => setUndoneAway(true)} />
+            <PageHistory
+              companyId={activeCompanyId}
+              agentId={agentId}
+              path={pagePath}
+              now={now}
+              onPageRemoved={() => setUndoneAway(true)}
+            />
           ) : null}
         </div>
       </div>
@@ -746,7 +771,7 @@ export function MemoryPageViewPage() {
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
         title="Delete memory page?"
-        description={`This deletes ${pagePath} from company memory. You can still restore it later by undoing the deletion in the Changes feed.`}
+        description={`This deletes ${pagePath} from ${memoryName(scope)}. You can still restore it later by undoing the deletion in the Changes feed.`}
         confirmLabel={deletePage.isPending ? "Deleting…" : "Delete page"}
         confirmVariant="danger"
         busy={deletePage.isPending}

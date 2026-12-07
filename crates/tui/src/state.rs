@@ -237,6 +237,12 @@ pub struct CompanyData {
     pub loaded: bool,
     pub partial_error: bool,
     pub agents: Vec<Agent>,
+    /// Archived agents, oldest archive first (`plan/12`). Empty below API level 9 or when that
+    /// call failed. Never in a picker, the sidebar or Home.
+    pub archived_agents: Vec<Agent>,
+    /// Deleted agents, named "Bo, deleted", only so past records keep their names. Empty below
+    /// API level 9.
+    pub deleted_agents: Vec<Agent>,
     pub approvals: Vec<Approval>,
     pub proposals: Vec<MemoryProposal>,
     pub budgets: BudgetsListResult,
@@ -263,12 +269,35 @@ pub struct CompanyData {
     pub decided_failed: bool,
 }
 
+impl CompanyData {
+    /// Every agent a past record may name: the team, the archive and deleted agents. For names
+    /// only; pickers, the sidebar and Home use `agents`.
+    pub fn known(&self) -> impl Iterator<Item = &Agent> {
+        self.agents
+            .iter()
+            .chain(&self.archived_agents)
+            .chain(&self.deleted_agents)
+    }
+
+    pub fn known_agents(&self) -> Vec<Agent> {
+        self.known().cloned().collect()
+    }
+}
+
+/// A deleted agent as past records name it.
+pub fn as_deleted(mut agent: Agent) -> Agent {
+    agent.name = format!("{}, deleted", agent.name);
+    agent
+}
+
 impl Default for CompanyData {
     fn default() -> Self {
         Self {
             loaded: false,
             partial_error: false,
             agents: Vec::new(),
+            archived_agents: Vec::new(),
+            deleted_agents: Vec::new(),
             approvals: Vec::new(),
             proposals: Vec::new(),
             budgets: BudgetsListResult {
@@ -404,6 +433,12 @@ pub enum ActionResult {
     UpdateAgent {
         company_id: CompanyId,
         result: Result<Agent, String>,
+    },
+    AgentLifecycle {
+        company_id: CompanyId,
+        agent_id: AgentId,
+        action: crate::team::Lifecycle,
+        result: Result<Option<Agent>, String>,
     },
     CreateProject {
         company_id: CompanyId,
@@ -1878,6 +1913,26 @@ impl AppState {
                 }
                 ActionPostEffect::None
             }
+            ActionResult::AgentLifecycle {
+                company_id,
+                agent_id,
+                action,
+                result,
+            } => {
+                if self.same_company(&company_id) {
+                    match &result {
+                        Ok(Some(agent)) => place_agent(&mut self.company_data, agent.clone()),
+                        Ok(None) => forget_agent(&mut self.company_data, &agent_id),
+                        Err(_) => {}
+                    }
+                    if let Some(notice) =
+                        crate::team::lifecycle_finished(&mut self.team, action, result)
+                    {
+                        self.status_notice = Some(notice);
+                    }
+                }
+                ActionPostEffect::None
+            }
             ActionResult::CreateProject { company_id, result } => {
                 if self.same_company(&company_id) {
                     if let Ok(ref project) = result {
@@ -3200,6 +3255,9 @@ impl AppState {
                 agents: &self.company_data.agents,
                 projects: &self.company_data.projects,
                 harnesses: self.harnesses.as_deref(),
+                archived: &self.company_data.archived_agents,
+                tasks: &self.company_data.tasks,
+                zone: Some(&self.local_zone),
             };
             crate::team::on_team_key(&mut self.team, key, &view)?
         };
@@ -3220,6 +3278,9 @@ impl AppState {
                 agents: &self.company_data.agents,
                 projects: &self.company_data.projects,
                 harnesses: self.harnesses.as_deref(),
+                archived: &self.company_data.archived_agents,
+                tasks: &self.company_data.tasks,
+                zone: Some(&self.local_zone),
             };
             crate::team::on_projects_key(&mut self.team, key, &view)?
         };
@@ -3321,9 +3382,11 @@ impl AppState {
     fn connectors_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
         let company_id = self.active_company_id.clone()?;
         let effect = {
+            let known = self.company_data.known_agents();
             let view = crate::connectors::ConnView {
                 company_id: &company_id,
                 agents: &self.company_data.agents,
+                known: &known,
             };
             crate::connectors::on_key(&mut self.connectors, key, &view)?
         };
@@ -3564,12 +3627,11 @@ impl AppState {
 
         match &frame.event {
             Event::AgentCreated { agent } | Event::AgentUpdated { agent } => {
-                upsert_by_id(
-                    &mut self.company_data.agents,
-                    agent.clone(),
-                    |a| &a.id,
-                    false,
-                );
+                place_agent(&mut self.company_data, agent.clone());
+                EventSideEffect::None
+            }
+            Event::AgentDeleted { agent_id } => {
+                forget_agent(&mut self.company_data, agent_id);
                 EventSideEffect::None
             }
             Event::TaskCreated { task } | Event::TaskUpdated { task } => {
@@ -3637,7 +3699,18 @@ impl AppState {
                 }
                 EventSideEffect::None
             }
-            Event::MemoryProposalCreated { proposal } => {
+            // An agent's own memory (`plan/14`) is read in the app; these screens are the
+            // company's, so its events leave them alone.
+            Event::MemoryProposalCreated {
+                agent_id: Some(_), ..
+            }
+            | Event::MemoryProposalResolved {
+                agent_id: Some(_), ..
+            }
+            | Event::MemoryChanged {
+                agent_id: Some(_), ..
+            } => EventSideEffect::None,
+            Event::MemoryProposalCreated { proposal, .. } => {
                 upsert_by_id(
                     &mut self.company_data.proposals,
                     proposal.clone(),
@@ -3650,7 +3723,7 @@ impl AppState {
                 self.company_data.proposals.retain(|p| p.id != *proposal_id);
                 EventSideEffect::None
             }
-            Event::MemoryChanged { change } => {
+            Event::MemoryChanged { change, .. } => {
                 self.memory.note_changed(change);
                 EventSideEffect::RefreshCompanySummary
             }
@@ -3716,6 +3789,44 @@ fn screen_for_shortcut(code: KeyCode) -> Option<Screen> {
     }
 }
 
+/// Puts an agent in the live list or the archive, by its `archived_at`; a deleted one in neither.
+fn place_agent(data: &mut CompanyData, agent: Agent) {
+    data.agents
+        .retain(|a| a.id != agent.id || agent.archived_at.is_none());
+    data.archived_agents
+        .retain(|a| a.id != agent.id || agent.archived_at.is_some());
+    if agent.deleted_at.is_some() {
+        forget_agent(data, &agent.id);
+        upsert_by_id(
+            &mut data.deleted_agents,
+            as_deleted(agent),
+            |a| &a.id,
+            false,
+        );
+    } else if agent.archived_at.is_some() {
+        upsert_by_id(&mut data.archived_agents, agent, |a| &a.id, false);
+    } else {
+        upsert_by_id(&mut data.agents, agent, |a| &a.id, false);
+    }
+}
+
+/// The agent was deleted: out of the team and the archive, kept only as a name.
+fn forget_agent(data: &mut CompanyData, agent_id: &AgentId) {
+    let was = data
+        .archived_agents
+        .iter()
+        .chain(&data.agents)
+        .find(|a| &a.id == agent_id)
+        .cloned();
+    data.agents.retain(|a| &a.id != agent_id);
+    data.archived_agents.retain(|a| &a.id != agent_id);
+    if let Some(agent) = was
+        && !data.deleted_agents.iter().any(|a| &a.id == agent_id)
+    {
+        data.deleted_agents.push(as_deleted(agent));
+    }
+}
+
 fn upsert_by_id<T, K: PartialEq>(
     list: &mut Vec<T>,
     item: T,
@@ -3754,6 +3865,40 @@ fn update_unseen_failed(unseen: &mut Vec<Run>, run: &Run) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn agent_events_move_an_agent_into_the_archive_and_out_of_both_on_delete() {
+        let mut data = CompanyData::default();
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": "bo", "name": "Bo", "title": "Engineer", "reports_to": null,
+            "adapter": "claude_code", "adapter_config": {}, "status": "active",
+            "trust": "trusted", "heartbeat_interval_s": null, "limited_until": null,
+            "budget_blocked": false, "usage_limited_until": null, "hold_reason": null,
+            "holds": [], "instructions": "", "created_at": 1, "updated_at": 1
+        }))
+        .expect("an agent");
+        place_agent(&mut data, agent.clone());
+        assert_eq!(data.agents.len(), 1);
+        let mut archived = agent.clone();
+        archived.archived_at = Some(5);
+        place_agent(&mut data, archived.clone());
+        assert!(data.agents.is_empty());
+        assert_eq!(data.archived_agents.len(), 1);
+        place_agent(&mut data, agent.clone());
+        assert_eq!(data.agents.len(), 1);
+        assert!(data.archived_agents.is_empty());
+        place_agent(&mut data, archived);
+        forget_agent(&mut data, &AgentId::from("bo"));
+        assert!(data.agents.is_empty() && data.archived_agents.is_empty());
+        let mut deleted = agent;
+        deleted.archived_at = Some(5);
+        deleted.deleted_at = Some(6);
+        place_agent(&mut data, deleted);
+        assert!(data.agents.is_empty() && data.archived_agents.is_empty());
+        // Past records still name it.
+        let names: Vec<&str> = data.known().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, vec!["Bo, deleted"]);
+    }
+
     #[test]
     fn a_refused_run_now_says_what_ends_the_hold_in_the_apps_words() {
         // 2026-12-06 10:00 UTC: the hold ends when the month rolls over.
@@ -3806,6 +3951,9 @@ mod tests {
             instructions: String::new(),
             instructions_author: None,
             instructions_updated_at: None,
+            independent: false,
+            archived_at: None,
+            deleted_at: None,
             created_at: 1_000,
             updated_at: 1_000,
         }
@@ -5707,6 +5855,7 @@ mod tests {
                     }],
                     changed: true,
                 },
+                agent_id: None,
             },
         });
         assert_eq!(effect, EventSideEffect::RefreshCompanySummary);

@@ -5,13 +5,23 @@ import {
   useQuery,
   useQueryClient,
   type UseMutationOptions,
+  type UseQueryResult,
 } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { mergeRunLogEntries, queryKeys } from "./events";
 import { fetchHealth } from "./http";
 import { useApi } from "./provider";
-import { hasComposio, hasHarnesses, hasSeenMark, hasTaskCosts, hasUpdates } from "./serverInfo";
+import {
+  hasArchive,
+  hasComposio,
+  hasHarnesses,
+  hasSeenMark,
+  hasTaskCosts,
+  hasUpdates,
+} from "./serverInfo";
 import { isApiError } from "./types";
+import { scopeParams } from "../lib/memoryScope";
+import { knownAgents } from "../lib/team";
 import type {
   Agent,
   AgentId,
@@ -382,6 +392,47 @@ export function useAgents(companyId: CompanyId | null) {
   });
 }
 
+/** The archive: archived agents not deleted yet. Empty below API level 9 (`plan/12`). */
+export function useArchivedAgents(companyId: CompanyId | null) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  const archive = hasArchive(connection.server);
+  return useQuery<Agent[]>({
+    queryKey: companyId ? queryKeys.archivedAgents(companyId) : ["agents-archived", "none"],
+    queryFn: async () =>
+      (await client.rpc("agents.list", { company_id: companyId!, archived: true })).agents,
+    enabled: connected && archive && Boolean(companyId),
+  });
+}
+
+/** Deleted agents, only so past records keep their names. Level 9 only. */
+export function useDeletedAgents(companyId: CompanyId | null) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  const archive = hasArchive(connection.server);
+  return useQuery<Agent[]>({
+    queryKey: companyId ? queryKeys.deletedAgents(companyId) : ["agents-deleted", "none"],
+    queryFn: async () =>
+      (await client.rpc("agents.list", { company_id: companyId!, deleted: true })).agents,
+    enabled: connected && archive && Boolean(companyId),
+  });
+}
+
+/**
+ * Every agent a past record may name: the team, the archive and deleted agents ("Bo, deleted").
+ * Only for names; a picker, the sidebar and Home use `useAgents`, which leaves them out.
+ */
+export function useKnownAgents(companyId: CompanyId | null): { data: Agent[] | undefined } {
+  const live = useAgents(companyId);
+  const archived = useArchivedAgents(companyId);
+  const deleted = useDeletedAgents(companyId);
+  const data = useMemo(
+    () => knownAgents(live.data, archived.data, deleted.data),
+    [live.data, archived.data, deleted.data],
+  );
+  return { data };
+}
+
 export function useAgent(companyId: CompanyId | null, agentId: AgentId | null) {
   const { client } = useApi();
   const connected = useIsConnected();
@@ -421,8 +472,46 @@ export function useUpdateAgent() {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.agents(params.company_id),
       });
+      // Switched on or off, its own memory may now exist (`plan/14`).
+      if (params.independent !== undefined) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.memoryPagesAll(params.company_id, agent.id),
+        });
+      }
     },
   });
+}
+
+function useAgentLifecycle<R>(method: "agents.archive" | "agents.restore" | "agents.delete") {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: { company_id: CompanyId; agent_id: AgentId }) =>
+      (await client.rpc(method, params)) as R,
+    onSuccess: (_result, params) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents(params.company_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.archivedAgents(params.company_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.deletedAgents(params.company_id) });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.agent(params.company_id, params.agent_id),
+      });
+    },
+  });
+}
+
+/** Archives an agent: it stops, its open tasks are unassigned, its reports move up. */
+export function useArchiveAgent() {
+  return useAgentLifecycle<{ agent: Agent }>("agents.archive");
+}
+
+/** Takes an agent out of the archive, paused. */
+export function useRestoreAgent() {
+  return useAgentLifecycle<{ agent: Agent }>("agents.restore");
+}
+
+/** Deletes an archived agent for good. */
+export function useDeleteAgent() {
+  return useAgentLifecycle<Record<string, never>>("agents.delete");
 }
 
 export function useRunAgentNow() {
@@ -782,18 +871,26 @@ export function useActivity(companyId: CompanyId | null, limit = 50) {
 }
 
 // Memory
+//
+// Every memory hook takes an optional `agentId`: with it, the hook works on that agent's own
+// memory (`plan/14`, sent as `agent_id`); without it, on company memory.
 
-export function useMemoryPages(companyId: CompanyId | null, folder?: string) {
+export function useMemoryPages(
+  companyId: CompanyId | null,
+  folder?: string,
+  agentId?: AgentId | null,
+) {
   const { client } = useApi();
   const connected = useIsConnected();
   return useQuery<MemoryPageInfo[]>({
     queryKey: companyId
-      ? queryKeys.memoryPages(companyId, folder)
+      ? queryKeys.memoryPages(companyId, folder, agentId)
       : ["memory-pages", "none"],
     queryFn: async () =>
       (
         await client.rpc("memory.list", {
           company_id: companyId!,
+          ...scopeParams(agentId),
           ...(folder ? { folder } : {}),
         })
       ).pages,
@@ -801,18 +898,23 @@ export function useMemoryPages(companyId: CompanyId | null, folder?: string) {
   });
 }
 
-export function useMemoryPage(companyId: CompanyId | null, path: string | null) {
+export function useMemoryPage(
+  companyId: CompanyId | null,
+  path: string | null,
+  agentId?: AgentId | null,
+) {
   const { client } = useApi();
   const connected = useIsConnected();
   return useQuery<MemoryPage>({
     queryKey:
       companyId && path
-        ? queryKeys.memoryPage(companyId, path)
+        ? queryKeys.memoryPage(companyId, path, agentId)
         : ["memory-page", "none"],
     queryFn: async () =>
       (
         await client.rpc("memory.read", {
           company_id: companyId!,
+          ...scopeParams(agentId),
           path: path!,
         })
       ).page,
@@ -823,20 +925,23 @@ export function useMemoryPage(companyId: CompanyId | null, path: string | null) 
 export function useMemorySearch(
   companyId: CompanyId | null,
   query: string,
-  limit = 50,
+  options?: { limit?: number; agentId?: AgentId | null },
 ) {
   const { client } = useApi();
   const connected = useIsConnected();
   const trimmed = query.trim();
+  const limit = options?.limit ?? 50;
+  const agentId = options?.agentId ?? null;
   return useQuery<MemorySearchHit[]>({
     queryKey:
       companyId && trimmed
-        ? queryKeys.memorySearch(companyId, trimmed)
+        ? queryKeys.memorySearch(companyId, trimmed, agentId)
         : ["memory-search", "none"],
     queryFn: async () =>
       (
         await client.rpc("memory.search", {
           company_id: companyId!,
+          ...scopeParams(agentId),
           query: trimmed,
           limit,
         })
@@ -847,7 +952,7 @@ export function useMemorySearch(
 
 export function useMemoryChanges(
   companyId: CompanyId | null,
-  options?: number | { limit?: number; path?: string | null },
+  options?: number | { limit?: number; path?: string | null; agentId?: AgentId | null },
 ) {
   const { client } = useApi();
   const connected = useIsConnected();
@@ -857,15 +962,17 @@ export function useMemoryChanges(
     typeof options === "object" && options !== null
       ? (options.path?.trim() || null)
       : null;
+  const agentId = typeof options === "object" && options !== null ? (options.agentId ?? null) : null;
 
   return useInfiniteQuery<MemoryChangesResult>({
     queryKey: companyId
-      ? queryKeys.memoryChanges(companyId, limit, path)
+      ? queryKeys.memoryChanges(companyId, limit, path, agentId)
       : ["memory-changes", "none"],
     initialPageParam: undefined as string | undefined,
     queryFn: async ({ pageParam }) =>
       client.rpc("memory.changes", {
         company_id: companyId!,
+        ...scopeParams(agentId),
         limit,
         ...(path ? { path } : {}),
         ...(typeof pageParam === "string" ? { before: pageParam } : {}),
@@ -878,37 +985,113 @@ export function useMemoryChanges(
 export function useMemoryChangeDiff(
   companyId: CompanyId | null,
   changeId: string | null,
+  agentId?: AgentId | null,
 ) {
   const { client } = useApi();
   const connected = useIsConnected();
   return useQuery<MemoryChangeDiffResult>({
     queryKey:
       companyId && changeId
-        ? queryKeys.memoryChangeDiff(companyId, changeId)
+        ? queryKeys.memoryChangeDiff(companyId, changeId, agentId)
         : ["memory-change-diff", "none"],
     queryFn: async () =>
       client.rpc("memory.change_diff", {
         company_id: companyId!,
+        ...scopeParams(agentId),
         change_id: changeId!,
       }),
     enabled: connected && Boolean(companyId) && Boolean(changeId),
   });
 }
 
-export function useMemoryProposals(companyId: CompanyId | null) {
+export function useMemoryProposals(companyId: CompanyId | null, agentId?: AgentId | null) {
   const { client } = useApi();
   const connected = useIsConnected();
   return useQuery<MemoryProposal[]>({
     queryKey: companyId
-      ? queryKeys.memoryProposals(companyId)
+      ? queryKeys.memoryProposals(companyId, agentId)
       : ["memory-proposals", "none"],
     queryFn: async () =>
       (
         await client.rpc("memory.proposals", {
           company_id: companyId!,
+          ...scopeParams(agentId),
         })
       ).proposals,
     enabled: connected && Boolean(companyId),
+  });
+}
+
+/**
+ * The pages of one agent's own memory (`plan/14`), for its page. An agent in the team with no
+ * memory of its own is an error (`invalid`), not asked again: `data` stays a page list or nothing,
+ * as `useMemoryPages` keeps it under the same key. Pass `enabled: false` below
+ * `INDEPENDENT_API_LEVEL`, where `agent_id` would not be understood.
+ */
+export function useAgentMemoryPages(
+  companyId: CompanyId | null,
+  agentId: AgentId | null,
+  enabled: boolean,
+) {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQuery<MemoryPageInfo[]>({
+    queryKey:
+      companyId && agentId
+        ? queryKeys.memoryPages(companyId, undefined, agentId)
+        : ["memory-pages", "none"],
+    queryFn: async () =>
+      (await client.rpc("memory.list", { company_id: companyId!, agent_id: agentId! })).pages,
+    retry: (count, err) => !(isApiError(err) && err.code === "invalid") && count < 1,
+    enabled: enabled && connected && Boolean(companyId) && Boolean(agentId),
+  });
+}
+
+/** Proposals per agent, in the order asked, with whether all answered and a retry of the failed. */
+export interface AgentsProposals {
+  byAgent: (MemoryProposal[] | undefined)[];
+  ready: boolean;
+  failed: boolean;
+  retry: () => void;
+}
+
+// Module-level, so the combined result keeps its identity while the answers do not change.
+function combineProposals(results: UseQueryResult<MemoryProposal[]>[]): AgentsProposals {
+  return {
+    byAgent: results.map((q) => q.data),
+    ready: results.every((q) => q.data !== undefined || q.isError),
+    failed: results.some((q) => q.isError && q.data === undefined),
+    retry: () => {
+      for (const q of results) if (q.isError) void q.refetch();
+    },
+  };
+}
+
+/**
+ * The proposals waiting in the own memory of each of these agents (agents that work on their
+ * own), one call per agent, for Home's count (`plan/14` §4).
+ */
+export function useAgentsMemoryProposals(
+  companyId: CompanyId | null,
+  agentIds: AgentId[],
+): AgentsProposals {
+  const { client } = useApi();
+  const connected = useIsConnected();
+  return useQueries({
+    queries: agentIds.map((agentId) => ({
+      queryKey: companyId
+        ? queryKeys.memoryProposals(companyId, agentId)
+        : ["memory-proposals", "none", agentId],
+      queryFn: async () =>
+        (
+          await client.rpc("memory.proposals", {
+            company_id: companyId!,
+            agent_id: agentId,
+          })
+        ).proposals,
+      enabled: connected && Boolean(companyId),
+    })),
+    combine: combineProposals,
   });
 }
 
@@ -928,7 +1111,7 @@ export function useWriteMemoryPage() {
           .pop()
           ?.replace(/\.md$/i, "") || params.path;
       const derivedTitle = heading ? heading.slice(2).trim() : fallbackTitle;
-      const pageKey = queryKeys.memoryPage(params.company_id, params.path);
+      const pageKey = queryKeys.memoryPage(params.company_id, params.path, params.agent_id);
       queryClient.setQueryData<MemoryPage>(pageKey, (prev) => ({
         path: params.path,
         title: derivedTitle,
@@ -948,16 +1131,16 @@ export function useWriteMemoryPage() {
             }),
       }));
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryPagesAll(params.company_id),
+        queryKey: queryKeys.memoryPagesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
         queryKey: pageKey,
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryChangesAll(params.company_id),
+        queryKey: queryKeys.memoryChangesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memorySearchAll(params.company_id),
+        queryKey: queryKeys.memorySearchAll(params.company_id, params.agent_id),
       });
     },
   });
@@ -971,16 +1154,16 @@ export function useDeleteMemoryPage() {
       (await client.rpc("memory.delete", params)).change,
     onSuccess: (_change, params) => {
       queryClient.removeQueries({
-        queryKey: queryKeys.memoryPage(params.company_id, params.path),
+        queryKey: queryKeys.memoryPage(params.company_id, params.path, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryPagesAll(params.company_id),
+        queryKey: queryKeys.memoryPagesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryChangesAll(params.company_id),
+        queryKey: queryKeys.memoryChangesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memorySearchAll(params.company_id),
+        queryKey: queryKeys.memorySearchAll(params.company_id, params.agent_id),
       });
     },
   });
@@ -994,16 +1177,16 @@ export function useUndoMemoryChange() {
       (await client.rpc("memory.undo", params)).change,
     onSuccess: (_change, params) => {
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryPagesAll(params.company_id),
+        queryKey: queryKeys.memoryPagesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryPageAll(params.company_id),
+        queryKey: queryKeys.memoryPageAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryChangesAll(params.company_id),
+        queryKey: queryKeys.memoryChangesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memorySearchAll(params.company_id),
+        queryKey: queryKeys.memorySearchAll(params.company_id, params.agent_id),
       });
     },
   });
@@ -1016,22 +1199,22 @@ export function useApproveMemoryProposal() {
     mutationFn: async (params: MemoryApproveParams) =>
       (await client.rpc("memory.approve", params)).change,
     onSuccess: (_change, params) => {
-      const proposalsKey = queryKeys.memoryProposals(params.company_id);
+      const proposalsKey = queryKeys.memoryProposals(params.company_id, params.agent_id);
       queryClient.setQueryData<MemoryProposal[]>(proposalsKey, (prev) =>
         prev ? prev.filter((p) => p.id !== params.proposal_id) : prev,
       );
       void queryClient.invalidateQueries({ queryKey: proposalsKey });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryPagesAll(params.company_id),
+        queryKey: queryKeys.memoryPagesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryPageAll(params.company_id),
+        queryKey: queryKeys.memoryPageAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memoryChangesAll(params.company_id),
+        queryKey: queryKeys.memoryChangesAll(params.company_id, params.agent_id),
       });
       void queryClient.invalidateQueries({
-        queryKey: queryKeys.memorySearchAll(params.company_id),
+        queryKey: queryKeys.memorySearchAll(params.company_id, params.agent_id),
       });
     },
   });
@@ -1044,7 +1227,7 @@ export function useRejectMemoryProposal() {
     mutationFn: async (params: MemoryRejectParams) =>
       client.rpc("memory.reject", params),
     onSuccess: (_res, params) => {
-      const proposalsKey = queryKeys.memoryProposals(params.company_id);
+      const proposalsKey = queryKeys.memoryProposals(params.company_id, params.agent_id);
       queryClient.setQueryData<MemoryProposal[]>(proposalsKey, (prev) =>
         prev ? prev.filter((p) => p.id !== params.proposal_id) : prev,
       );

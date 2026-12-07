@@ -7,6 +7,7 @@ import {
   useBudgetIncidents,
   useBudgets,
   useCostsSummary,
+  useKnownAgents,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { isApiError, type Agent, type SpendFault } from "../api/types";
@@ -174,6 +175,8 @@ export function BudgetsPage() {
   const budgetsQuery = useBudgets(activeCompanyId);
   const costsQuery = useCostsSummary(activeCompanyId, range, "agent");
   const agentsQuery = useAgents(activeCompanyId);
+  // Incidents are records: they name an archived or deleted agent too.
+  const knownQuery = useKnownAgents(activeCompanyId);
   const incidentsQuery = useBudgetIncidents(activeCompanyId, 25);
 
   const [editing, setEditing] = useState<Editing>(null);
@@ -188,7 +191,7 @@ export function BudgetsPage() {
   );
   const spentByAgent = new Map(rows.map((r) => [r.agent_id ?? "", r]));
   const totals = totalCosts(rows);
-  const agentsById = new Map(agents.map((a) => [a.id, a]));
+  const agentsById = new Map((knownQuery.data ?? agents).map((a) => [a.id, a]));
   const incidents = useMemo(
     () => incidentsQuery.data?.pages.flatMap((p) => p.incidents) ?? [],
     [incidentsQuery.data],

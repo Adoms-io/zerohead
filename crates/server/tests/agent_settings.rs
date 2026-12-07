@@ -400,6 +400,7 @@ async fn settings_are_checked_against_their_adapter() {
             trust: zerohead_core::AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            independent: false,
         })
         .unwrap()
     };

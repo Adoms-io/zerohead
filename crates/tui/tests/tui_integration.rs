@@ -166,6 +166,7 @@ async fn tui_loads_home_state_and_tracks_fake_agent_without_marking_runs_seen() 
                 heartbeat_interval_s: None,
                 instructions: None,
                 introduce: Some(false),
+                independent: None,
             },
         )
         .await
@@ -380,6 +381,7 @@ async fn tui_m2_first_company_and_home_actions_work_against_real_server() {
                 heartbeat_interval_s: None,
                 instructions: None,
                 introduce: Some(false),
+                independent: None,
             },
         )
         .await
@@ -822,7 +824,11 @@ async fn tui_m6_creates_edits_and_deletes_a_memory_page_against_real_server() {
         let path = path.to_owned();
         async move {
             client
-                .read_memory_page(&zerohead_core::rpc::MemoryReadParams { company_id, path })
+                .read_memory_page(&zerohead_core::rpc::MemoryReadParams {
+                    company_id,
+                    path,
+                    agent_id: None,
+                })
                 .await
         }
     };
@@ -867,6 +873,7 @@ async fn tui_m6_creates_edits_and_deletes_a_memory_page_against_real_server() {
             limit: Some(5),
             before: None,
             path: Some("decisions/plans.md".into()),
+            agent_id: None,
         })
         .await
         .unwrap();
@@ -898,6 +905,7 @@ async fn tui_m6_creates_edits_and_deletes_a_memory_page_against_real_server() {
             content: "# Plans\nTheirs.".into(),
             message: None,
             base_revision: Some(created.revision.clone()),
+            agent_id: None,
         })
         .await
         .unwrap();

@@ -163,6 +163,7 @@ pub struct Server {
     serving: JoinHandle<()>,
     connect: JoinHandle<()>,
     updating: JoinHandle<()>,
+    sweeping: JoinHandle<()>,
 }
 
 impl Server {
@@ -308,6 +309,7 @@ impl Server {
             updates: updates.clone(),
         };
         let updating = tokio::spawn(update::supervise(updates, on_trial));
+        let sweeping = tokio::spawn(sweep_archive(state.engine.clone(), state.shutdown.clone()));
         let push_state = state.clone();
         tokio::spawn(async move { push::listen(push_state, events).await });
         let connect = tokio::spawn(connect::supervise(state.clone()));
@@ -325,6 +327,7 @@ impl Server {
             serving,
             connect,
             updating,
+            sweeping,
         })
     }
 
@@ -374,7 +377,34 @@ impl Server {
         // Closes the relay connection and every Connect session.
         let _ = self.connect.await;
         let _ = self.updating.await;
+        let _ = self.sweeping.await;
         self.state.engine.shutdown().await;
+    }
+}
+
+/// How often the archive is swept for agents to delete (`plan/12` §6).
+const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// Deletes agents archived 30 days ago or more: once at start, then every hour, until shutdown.
+/// It only deletes; it starts and wakes nothing.
+async fn sweep_archive(engine: Engine, shutdown: CancellationToken) {
+    let mut every = tokio::time::interval(SWEEP_EVERY);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = every.tick() => {}
+            () = shutdown.cancelled() => return,
+        }
+        let engine = engine.clone();
+        let swept =
+            tokio::task::spawn_blocking(move || engine.sweep_archived_at(zerohead_core::now_ms()))
+                .await;
+        match swept {
+            Ok(Ok(0)) => {}
+            Ok(Ok(count)) => tracing::info!(count, "deleted agents archived 30 days ago"),
+            Ok(Err(error)) => tracing::error!(%error, "could not sweep the archive"),
+            Err(error) => tracing::error!(%error, "the archive sweep stopped"),
+        }
     }
 }
 

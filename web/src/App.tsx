@@ -54,6 +54,11 @@ const MemoryLayout = lazy(() =>
     default: m.MemoryLayout,
   })),
 );
+const AgentMemoryScope = lazy(() =>
+  import("./components/memory/AgentMemoryScope").then((m) => ({
+    default: m.AgentMemoryScope,
+  })),
+);
 const MemoryPagesPage = lazy(() =>
   import("./pages/MemoryPagesPage").then((m) => ({ default: m.MemoryPagesPage })),
 );
@@ -109,6 +114,58 @@ const CostsPage = lazy(() =>
 const UsagePage = lazy(() =>
   import("./pages/UsagePage").then((m) => ({ default: m.UsagePage })),
 );
+
+/** The memory screens, under /memory and under an agent's own memory (`plan/14`). */
+const memoryScreens = [
+  {
+    index: true,
+    element: (
+      <Suspense fallback={<RouteFallback />}>
+        <MemoryPagesPage />
+      </Suspense>
+    ),
+  },
+  {
+    path: "new",
+    element: (
+      <Suspense fallback={<RouteFallback />}>
+        <MemoryNewPage />
+      </Suspense>
+    ),
+  },
+  {
+    path: "page/*",
+    element: (
+      <Suspense fallback={<RouteFallback />}>
+        <MemoryPageViewPage />
+      </Suspense>
+    ),
+  },
+  {
+    path: "search",
+    element: (
+      <Suspense fallback={<RouteFallback />}>
+        <MemorySearchPage />
+      </Suspense>
+    ),
+  },
+  {
+    path: "changes",
+    element: (
+      <Suspense fallback={<RouteFallback />}>
+        <MemoryChangesPage />
+      </Suspense>
+    ),
+  },
+  {
+    path: "proposals",
+    element: (
+      <Suspense fallback={<RouteFallback />}>
+        <MemoryProposalsPage />
+      </Suspense>
+    ),
+  },
+];
 
 function RouteFallback() {
   return <LoadingState label="Loading screen…" />;
@@ -307,6 +364,15 @@ export const appRoutes: RouteObject[] = [
         ),
       },
       {
+        path: "agents/:agentId/memory",
+        element: (
+          <Suspense fallback={<RouteFallback />}>
+            <AgentMemoryScope />
+          </Suspense>
+        ),
+        children: memoryScreens,
+      },
+      {
         path: "agents/:agentId",
         element: (
           <Suspense fallback={<RouteFallback />}>
@@ -369,56 +435,7 @@ export const appRoutes: RouteObject[] = [
             <MemoryLayout />
           </Suspense>
         ),
-        children: [
-          {
-            index: true,
-            element: (
-              <Suspense fallback={<RouteFallback />}>
-                <MemoryPagesPage />
-              </Suspense>
-            ),
-          },
-          {
-            path: "new",
-            element: (
-              <Suspense fallback={<RouteFallback />}>
-                <MemoryNewPage />
-              </Suspense>
-            ),
-          },
-          {
-            path: "page/*",
-            element: (
-              <Suspense fallback={<RouteFallback />}>
-                <MemoryPageViewPage />
-              </Suspense>
-            ),
-          },
-          {
-            path: "search",
-            element: (
-              <Suspense fallback={<RouteFallback />}>
-                <MemorySearchPage />
-              </Suspense>
-            ),
-          },
-          {
-            path: "changes",
-            element: (
-              <Suspense fallback={<RouteFallback />}>
-                <MemoryChangesPage />
-              </Suspense>
-            ),
-          },
-          {
-            path: "proposals",
-            element: (
-              <Suspense fallback={<RouteFallback />}>
-                <MemoryProposalsPage />
-              </Suspense>
-            ),
-          },
-        ],
+        children: memoryScreens,
       },
       {
         path: "approvals",

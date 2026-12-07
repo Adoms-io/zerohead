@@ -638,13 +638,12 @@ fn task_words(app: &AppState, run: &Run) -> String {
 }
 
 fn agent_of<'a>(app: &'a AppState, id: &zerohead_core::AgentId) -> Option<&'a Agent> {
-    app.company_data.agents.iter().find(|agent| &agent.id == id)
+    app.company_data.known().find(|agent| &agent.id == id)
 }
 
 fn agent_name(app: &AppState, id: &str) -> String {
     app.company_data
-        .agents
-        .iter()
+        .known()
         .find(|agent| agent.id.as_str() == id)
         .map(|agent| agent.name.clone())
         .unwrap_or_else(|| "An agent".into())

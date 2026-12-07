@@ -4,21 +4,29 @@
 use std::collections::{HashMap, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use jiff::tz::TimeZone;
 use serde_json::{Map, Value, json};
 use zerohead_core::harness::{HarnessInfo, HarnessState};
 use zerohead_core::rpc::{
-    AgentsCreateParams, AgentsRunNowParams, AgentsUpdateParams, ProjectsCreateParams,
-    ProjectsUpdateParams,
+    AgentsCreateParams, AgentsGetParams, AgentsRunNowParams, AgentsUpdateParams,
+    ProjectsCreateParams, ProjectsUpdateParams,
 };
 use zerohead_core::{
-    AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, CompanyId, Project, ProjectId,
+    AdapterKind, Agent, AgentId, AgentStatus, AgentTrust, CompanyId, Project, ProjectId, Task,
 };
 
 use crate::browse::Call;
+use crate::confirm::{Confirm, ConfirmKey};
 use crate::keys::{WritesOnPress, clamp_index, cycle, edit_line, enter_next, held_confirm};
 use crate::state::{is_harness_adapter, waiting_for_harness};
 
 pub const ONBOARD_API_LEVEL: u32 = 6;
+/// The archive: `agents.archive` / `restore` / `delete` and `agents.list {archived}` (`plan/12`).
+pub const ARCHIVE_API_LEVEL: u32 = 9;
+/// How long an archived agent is kept before it is deleted for good. The server's own rule.
+pub const ARCHIVE_KEEP_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// Agents that work on their own (`plan/14`): the switch is offered and sent from this level.
+pub const INDEPENDENT_API_LEVEL: u32 = 10;
 pub const MAX_AGENT_TITLE_CHARS: usize = 200;
 pub const MIN_REDACTED_SECRET_LEN: usize = 8;
 
@@ -775,6 +783,8 @@ pub enum AgentFormField {
     Name,
     Title,
     ReportsTo,
+    /// "Works on its own" (`plan/14`), only with no manager and on a computer that knows it.
+    Independent,
     Adapter,
     Setting(usize),
     SecretRow(usize),
@@ -811,6 +821,9 @@ pub struct AgentFormDialog {
     pub secret_rows: Vec<SecretRow>,
     pub secret_edit: Option<SecretEditField>,
     pub trust: AgentTrust,
+    pub independent: bool,
+    /// The computer knows agents that work on their own (`INDEPENDENT_API_LEVEL`).
+    pub can_independent: bool,
     pub heartbeat: String,
     pub status: AgentStatus,
     pub instructions: String,
@@ -886,7 +899,8 @@ fn manager_options_for(
         .unwrap_or_default();
     let mut out = vec![(None, "Top of org (no manager)".into())];
     for row in org_tree_rows(agents) {
-        if forbidden.contains(row.agent.id.as_str()) {
+        // Nobody reports to an agent that works on its own (`plan/14` §2).
+        if forbidden.contains(row.agent.id.as_str()) || row.agent.independent {
             continue;
         }
         out.push((
@@ -921,6 +935,8 @@ impl AgentFormDialog {
             secret_rows,
             secret_edit: None,
             trust: AgentTrust::Trusted,
+            independent: false,
+            can_independent: false,
             heartbeat: String::new(),
             status: AgentStatus::Active,
             instructions: String::new(),
@@ -954,6 +970,8 @@ impl AgentFormDialog {
             secret_rows,
             secret_edit: None,
             trust: agent.trust,
+            independent: agent.independent,
+            can_independent: false,
             heartbeat: agent
                 .heartbeat_interval_s
                 .map(|s| s.to_string())
@@ -974,8 +992,11 @@ impl AgentFormDialog {
             AgentFormField::Name,
             AgentFormField::Title,
             AgentFormField::ReportsTo,
-            AgentFormField::Adapter,
         ];
+        if self.can_independent && self.reports_to.is_none() {
+            list.push(AgentFormField::Independent);
+        }
+        list.push(AgentFormField::Adapter);
         for i in 0..spec.fields.len() {
             list.push(AgentFormField::Setting(i));
         }
@@ -1252,6 +1273,8 @@ pub enum TeamOverlay {
     RunNow(AgentRunNowConfirm),
     Pause(PauseConfirm),
     ProjectForm(ProjectFormDialog),
+    /// Archive, Restore or Delete now, through the shared confirmation that starts on Go back.
+    Lifecycle(Confirm<LifecycleAsk>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1279,6 +1302,23 @@ pub struct TeamView<'a> {
     pub agents: &'a [Agent],
     pub projects: &'a [Project],
     pub harnesses: Option<&'a [HarnessInfo]>,
+    /// Archived agents (`agents.list {archived: true}`), shown after the tree. Empty below
+    /// [`ARCHIVE_API_LEVEL`].
+    pub archived: &'a [Agent],
+    /// Every task, to count an agent's open tasks in the archive question.
+    pub tasks: &'a [Task],
+    /// The device's zone for the "deleted for good on" day. `None` is UTC.
+    pub zone: Option<&'a TimeZone>,
+}
+
+impl TeamView<'_> {
+    /// A live or archived agent by ID.
+    pub fn agent(&self, id: &str) -> Option<&Agent> {
+        self.agents
+            .iter()
+            .chain(self.archived.iter())
+            .find(|a| a.id.as_str() == id)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1294,7 +1334,7 @@ pub enum TeamEffect {
 
 pub fn on_team_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Option<TeamEffect> {
     if let Some(id) = team.open_agent.as_deref()
-        && !view.agents.iter().any(|a| a.id.as_str() == id)
+        && view.agent(id).is_none()
     {
         team.open_agent = None;
     }
@@ -1350,10 +1390,12 @@ pub fn on_projects_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> O
 
 fn agent_list_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Option<TeamEffect> {
     let rows = org_tree_rows(view.agents);
-    clamp_index(&mut team.agent_index, rows.len());
+    // The archive's rows follow the tree's.
+    let total = rows.len() + view.archived.len();
+    clamp_index(&mut team.agent_index, total);
     match key.code {
         KeyCode::Char('j') | KeyCode::Down => {
-            if team.agent_index + 1 < rows.len() {
+            if team.agent_index + 1 < total {
                 team.agent_index += 1;
             }
             Some(TeamEffect::Handled)
@@ -1363,8 +1405,12 @@ fn agent_list_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Option
             Some(TeamEffect::Handled)
         }
         KeyCode::Enter => {
-            if let Some(row) = rows.get(team.agent_index) {
-                team.open_agent = Some(row.agent.id.to_string());
+            let chosen = match rows.get(team.agent_index) {
+                Some(row) => Some(row.agent),
+                None => view.archived.get(team.agent_index - rows.len()),
+            };
+            if let Some(agent) = chosen {
+                team.open_agent = Some(agent.id.to_string());
             }
             Some(TeamEffect::Handled)
         }
@@ -1384,21 +1430,20 @@ fn agent_list_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Option
 }
 
 fn agent_detail_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Option<TeamEffect> {
-    let agent = team
-        .open_agent
-        .as_deref()
-        .and_then(|id| view.agents.iter().find(|a| a.id.as_str() == id))?;
+    let id = team.open_agent.as_deref()?;
+    if let Some(agent) = view.archived.iter().find(|a| a.id.as_str() == id) {
+        return archived_detail_key(team, key, view, agent);
+    }
+    let agent = view.agents.iter().find(|a| a.id.as_str() == id)?;
     match key.code {
         KeyCode::Esc | KeyCode::Backspace => {
             team.open_agent = None;
             Some(TeamEffect::Handled)
         }
         KeyCode::Char('e') => {
-            team.overlay = Some(TeamOverlay::AgentForm(Box::new(AgentFormDialog::new_edit(
-                view.company_id.clone(),
-                agent,
-                view.agents,
-            ))));
+            let mut form = AgentFormDialog::new_edit(view.company_id.clone(), agent, view.agents);
+            form.can_independent = view.api_level >= INDEPENDENT_API_LEVEL;
+            team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
             Some(TeamEffect::Handled)
         }
         KeyCode::Char('p') => {
@@ -1420,7 +1465,231 @@ fn agent_detail_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Opti
         }
         KeyCode::Char('R') => Some(begin_run_now(team, agent, view.harnesses)),
         KeyCode::Char('n') => Some(TeamEffect::OpenCreateTaskFor(agent.id.clone())),
+        KeyCode::Char('a') if view.api_level >= ARCHIVE_API_LEVEL => {
+            let (title, body) = archive_question(agent, view, zerohead_core::now_ms());
+            team.overlay = Some(TeamOverlay::Lifecycle(Confirm::new(
+                LifecycleAsk::new(Lifecycle::Archive, agent),
+                title,
+                body,
+                "Archive",
+                "Archiving…",
+            )));
+            Some(TeamEffect::Handled)
+        }
         _ => None,
+    }
+}
+
+/// An archived agent's page: Restore and Delete now, and nothing that runs, wakes or edits it.
+fn archived_detail_key(
+    team: &mut Team,
+    key: KeyEvent,
+    _view: &TeamView<'_>,
+    agent: &Agent,
+) -> Option<TeamEffect> {
+    let (action, title, body, label, busy) = match key.code {
+        KeyCode::Esc | KeyCode::Backspace => {
+            team.open_agent = None;
+            return Some(TeamEffect::Handled);
+        }
+        KeyCode::Char('u') => (
+            Lifecycle::Restore,
+            format!("Restore {}?", agent.name),
+            format!(
+                "{} comes back paused. Nothing runs until you resume it.",
+                agent.name
+            ),
+            "Restore",
+            "Restoring…",
+        ),
+        KeyCode::Char('d') => {
+            let (title, body) = delete_question(agent);
+            (
+                Lifecycle::Delete,
+                title,
+                body,
+                "Delete for good",
+                "Deleting…",
+            )
+        }
+        // What a live agent's page does with these does not apply here; nothing happens.
+        KeyCode::Char('e' | 'p' | 'R' | 'n' | 'a') => return Some(TeamEffect::Handled),
+        // Everything else goes on to the shell.
+        _ => return None,
+    };
+    team.overlay = Some(TeamOverlay::Lifecycle(Confirm::new(
+        LifecycleAsk::new(action, agent),
+        title,
+        body,
+        label,
+        busy,
+    )));
+    Some(TeamEffect::Handled)
+}
+
+// ---- The archive (plan/12) --------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lifecycle {
+    Archive,
+    Restore,
+    Delete,
+}
+
+impl Lifecycle {
+    pub fn method(self) -> &'static str {
+        match self {
+            Lifecycle::Archive => "agents.archive",
+            Lifecycle::Restore => "agents.restore",
+            Lifecycle::Delete => "agents.delete",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LifecycleAsk {
+    pub action: Lifecycle,
+    pub agent_id: AgentId,
+    pub agent_name: String,
+}
+
+impl LifecycleAsk {
+    fn new(action: Lifecycle, agent: &Agent) -> Self {
+        Self {
+            action,
+            agent_id: agent.id.clone(),
+            agent_name: agent.name.clone(),
+        }
+    }
+}
+
+/// The day an agent archived at `archived_at` is deleted for good: "6 Jan".
+pub fn deleted_on(archived_at: i64, zone: Option<&TimeZone>) -> String {
+    crate::state::date_words(
+        archived_at + ARCHIVE_KEEP_MS,
+        zone.unwrap_or(&TimeZone::UTC),
+    )
+}
+
+fn names_words(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The archive question, in the app's words (`archiveQuestion` in `web/src/lib/team.ts`).
+pub fn archive_question(agent: &Agent, view: &TeamView<'_>, now: i64) -> (String, String) {
+    let open = view
+        .tasks
+        .iter()
+        .filter(|t| t.assignee_agent_id.as_ref() == Some(&agent.id) && !t.status.is_closed())
+        .count();
+    let manager = agent
+        .reports_to
+        .as_ref()
+        .and_then(|boss| view.agents.iter().find(|a| &a.id == boss));
+    let reports: Vec<&str> = view
+        .agents
+        .iter()
+        .filter(|a| a.reports_to.as_ref() == Some(&agent.id) && a.id != agent.id)
+        .map(|a| a.name.as_str())
+        .collect();
+    let mut changes = Vec::new();
+    match open {
+        0 => {}
+        1 => changes.push("Its open task becomes unassigned".to_owned()),
+        n => changes.push(format!("Its {n} open tasks become unassigned")),
+    }
+    if !reports.is_empty() {
+        let who = names_words(&reports);
+        changes.push(match manager {
+            Some(boss) => format!("{} now manages {who}", boss.name),
+            None if reports.len() == 1 => format!("{who} now reports to you"),
+            None => format!("{who} now report to you"),
+        });
+    }
+    let first = if changes.is_empty() {
+        String::new()
+    } else {
+        format!(" {}.", changes.join(" and "))
+    };
+    (
+        format!("Archive {}?", agent.name),
+        format!(
+            "{name} stops working.{first} {name} is deleted for good on {day}; until then you can restore it.",
+            name = agent.name,
+            day = deleted_on(now, view.zone),
+        ),
+    )
+}
+
+/// The question before deleting an archived agent at once (`deleteQuestion` in the app).
+pub fn delete_question(agent: &Agent) -> (String, String) {
+    (
+        format!("Delete {} for good?", agent.name),
+        "Its settings, instructions and own files are removed now. Past runs and costs keep its name."
+            .to_owned(),
+    )
+}
+
+fn lifecycle_key(
+    team: &mut Team,
+    mut confirm: Confirm<LifecycleAsk>,
+    key: KeyEvent,
+    view: &TeamView<'_>,
+) -> TeamEffect {
+    match confirm.key(key) {
+        ConfirmKey::Close => TeamEffect::Handled,
+        ConfirmKey::Stay => {
+            team.overlay = Some(TeamOverlay::Lifecycle(confirm));
+            TeamEffect::Handled
+        }
+        ConfirmKey::Send => {
+            let call = Call::AgentLifecycle {
+                action: confirm.kind.action,
+                params: AgentsGetParams {
+                    company_id: view.company_id.clone(),
+                    agent_id: confirm.kind.agent_id.clone(),
+                },
+            };
+            team.overlay = Some(TeamOverlay::Lifecycle(confirm));
+            TeamEffect::Calls(vec![call])
+        }
+    }
+}
+
+/// The answer to Archive, Restore or Delete now. Success closes the question and says what
+/// happened (a deleted agent's page closes too); a failure keeps it with the reason.
+pub fn lifecycle_finished(
+    team: &mut Team,
+    action: Lifecycle,
+    result: Result<Option<Agent>, String>,
+) -> Option<String> {
+    match result {
+        Ok(_) => {
+            let Some(TeamOverlay::Lifecycle(confirm)) = team.overlay.take() else {
+                return None;
+            };
+            let name = confirm.kind.agent_name;
+            Some(match action {
+                Lifecycle::Archive => format!("Archived {name}."),
+                Lifecycle::Restore => format!("Restored {name}. It is paused."),
+                Lifecycle::Delete => {
+                    if team.open_agent.as_deref() == Some(confirm.kind.agent_id.as_str()) {
+                        team.open_agent = None;
+                    }
+                    format!("Deleted {name}.")
+                }
+            })
+        }
+        Err(message) => {
+            if let Some(TeamOverlay::Lifecycle(confirm)) = team.overlay.as_mut() {
+                confirm.fail(&message);
+            }
+            None
+        }
     }
 }
 
@@ -1469,6 +1738,7 @@ fn overlay_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> TeamEffec
         TeamOverlay::RunNow(confirm) => run_now_key(team, confirm, key, view),
         TeamOverlay::Pause(confirm) => pause_key(team, confirm, key, view),
         TeamOverlay::ProjectForm(form) => project_form_key(team, form, key),
+        TeamOverlay::Lifecycle(confirm) => lifecycle_key(team, confirm, key, view),
     }
 }
 
@@ -1606,6 +1876,7 @@ fn onboard_key(
             if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
                 let chosen = d.chosen_adapter();
                 let mut form = AgentFormDialog::new_create(view.company_id.clone(), view.agents);
+                form.can_independent = view.api_level >= INDEPENDENT_API_LEVEL;
                 form.name = d.name;
                 form.title = d.role;
                 if let Some(kind) = chosen {
@@ -1684,6 +1955,7 @@ fn onboard_key(
                 heartbeat_interval_s: None,
                 instructions: None,
                 introduce: Some(true),
+                independent: None,
             };
             team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
             TeamEffect::Calls(vec![Call::CreateAgent(params)])
@@ -2007,6 +2279,20 @@ fn agent_form_key(team: &mut Team, mut form: AgentFormDialog, key: KeyEvent) -> 
                 form.error = None;
             }
         }
+        AgentFormField::Independent => match key.code {
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Char('l')
+            | KeyCode::Char(' ') => {
+                form.independent = !form.independent;
+                form.error = None;
+            }
+            KeyCode::Enter => {
+                form.focus_index = cycle(form.focus_index, fields.len(), true);
+            }
+            _ => {}
+        },
         AgentFormField::Trust => match key.code {
             KeyCode::Left
             | KeyCode::Right
@@ -2128,6 +2414,9 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             trust: Some(form.trust),
             heartbeat_interval_s: Some(parsed_heartbeat),
             instructions: Some(form.instructions.clone()),
+            independent: form
+                .can_independent
+                .then_some(form.independent && form.reports_to.is_none()),
         })
     } else {
         Call::CreateAgent(AgentsCreateParams {
@@ -2141,6 +2430,8 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             heartbeat_interval_s: parsed_heartbeat,
             instructions: (!form.instructions.is_empty()).then(|| form.instructions.clone()),
             introduce: Some(false),
+            independent: (form.can_independent && form.independent && form.reports_to.is_none())
+                .then_some(true),
         })
     };
 
@@ -2237,6 +2528,7 @@ fn pause_key(
                 trust: None,
                 heartbeat_interval_s: None,
                 instructions: None,
+                independent: None,
             };
             team.overlay = Some(TeamOverlay::Pause(confirm));
             TeamEffect::Calls(vec![Call::UpdateAgent(params)])
@@ -2480,6 +2772,9 @@ mod tests {
             instructions: String::new(),
             instructions_author: None,
             instructions_updated_at: None,
+            independent: false,
+            archived_at: None,
+            deleted_at: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -2616,6 +2911,9 @@ mod tests {
             agents: &[],
             projects: &[],
             harnesses: Some(&harnesses),
+            archived: &[],
+            tasks: &[],
+            zone: None,
         };
         let mut team = Team::default();
         // Press n -> opens step-by-step onboard at API level 6
@@ -2682,6 +2980,9 @@ mod tests {
             agents: &[],
             projects: &[],
             harnesses: None,
+            archived: &[],
+            tasks: &[],
+            zone: None,
         };
         let mut team = Team::default();
         on_team_key(&mut team, key(KeyCode::Char('n')), &view);
@@ -2710,6 +3011,9 @@ mod tests {
             agents: std::slice::from_ref(&ada),
             projects: &[],
             harnesses: Some(&disconnected),
+            archived: &[],
+            tasks: &[],
+            zone: None,
         };
         let mut team = Team::default();
         let blocked = on_team_key(&mut team, key(KeyCode::Char('R')), &view_unconnected);
@@ -2734,6 +3038,9 @@ mod tests {
             agents: std::slice::from_ref(&ada),
             projects: &[],
             harnesses: Some(&connected),
+            archived: &[],
+            tasks: &[],
+            zone: None,
         };
         on_team_key(&mut team, key(KeyCode::Char('R')), &view_connected);
         assert!(matches!(
@@ -2785,6 +3092,9 @@ mod tests {
             agents: std::slice::from_ref(&ada),
             projects: &[],
             harnesses: None,
+            archived: &[],
+            tasks: &[],
+            zone: None,
         };
         let mut team = Team {
             open_agent: Some("a1".into()),
@@ -2839,6 +3149,167 @@ mod tests {
         }
     }
 
+    /// Opens Ada's edit form, applies `change`, presses Save, and returns what was sent.
+    fn save_edit(
+        ada: &Agent,
+        others: &[Agent],
+        api_level: u32,
+        change: impl Fn(&mut AgentFormDialog),
+    ) -> AgentsUpdateParams {
+        let company = CompanyId::from("c1");
+        let mut agents = vec![ada.clone()];
+        agents.extend_from_slice(others);
+        let view = TeamView {
+            company_id: &company,
+            api_level,
+            agents: &agents,
+            projects: &[],
+            harnesses: None,
+            archived: &[],
+            tasks: &[],
+            zone: None,
+        };
+        let mut team = Team {
+            open_agent: Some(ada.id.as_str().into()),
+            ..Team::default()
+        };
+        on_team_key(&mut team, key(KeyCode::Char('e')), &view);
+        if let Some(TeamOverlay::AgentForm(ref mut form)) = team.overlay {
+            change(form);
+            let fields = form.fields();
+            form.focus_index = fields
+                .iter()
+                .position(|f| *f == AgentFormField::Save)
+                .unwrap();
+        }
+        match on_team_key(&mut team, key(KeyCode::Enter), &view) {
+            Some(TeamEffect::Calls(calls)) => match calls.into_iter().next() {
+                Some(Call::UpdateAgent(p)) => p,
+                other => panic!("expected UpdateAgent, got {other:?}"),
+            },
+            other => panic!("expected Calls, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_edit_form_switches_works_on_its_own_at_api_level_ten() {
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Assistant",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        // Space on the switch turns it on; Save sends it.
+        // Offered to an agent that reports to the owner; saved as it is, it is sent off.
+        let sent = save_edit(&ada, &[], INDEPENDENT_API_LEVEL, |form| {
+            assert!(form.fields().contains(&AgentFormField::Independent));
+        });
+        assert_eq!(sent.independent, Some(false));
+
+        let company = CompanyId::from("c1");
+        let agents = vec![ada.clone()];
+        let view = TeamView {
+            company_id: &company,
+            api_level: INDEPENDENT_API_LEVEL,
+            agents: &agents,
+            projects: &[],
+            harnesses: None,
+            archived: &[],
+            tasks: &[],
+            zone: None,
+        };
+        let mut team = Team {
+            open_agent: Some("a1".into()),
+            ..Team::default()
+        };
+        on_team_key(&mut team, key(KeyCode::Char('e')), &view);
+        if let Some(TeamOverlay::AgentForm(ref mut form)) = team.overlay {
+            form.focus_index = form
+                .fields()
+                .iter()
+                .position(|f| *f == AgentFormField::Independent)
+                .unwrap();
+        }
+        on_team_key(&mut team, key(KeyCode::Char(' ')), &view);
+        if let Some(TeamOverlay::AgentForm(ref mut form)) = team.overlay {
+            assert!(form.independent);
+            form.focus_index = form
+                .fields()
+                .iter()
+                .position(|f| *f == AgentFormField::Save)
+                .unwrap();
+        }
+        match on_team_key(&mut team, key(KeyCode::Enter), &view) {
+            Some(TeamEffect::Calls(calls)) => {
+                assert!(matches!(&calls[0], Call::UpdateAgent(p) if p.independent == Some(true)));
+            }
+            other => panic!("expected Calls, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn works_on_its_own_is_never_sent_to_an_older_computer_nor_offered_with_a_manager() {
+        let mut sol = make_agent(
+            "a1",
+            "Sol",
+            "Assistant",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        sol.independent = true;
+        let sent = save_edit(&sol, &[], INDEPENDENT_API_LEVEL - 1, |form| {
+            assert!(!form.fields().contains(&AgentFormField::Independent));
+        });
+        assert_eq!(sent.independent, None);
+
+        // With a manager chosen the switch is gone and it is sent off.
+        let boss = make_agent(
+            "b1",
+            "Grace",
+            "Lead",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let sent = save_edit(&sol, &[boss], INDEPENDENT_API_LEVEL, |form| {
+            assert!(form.independent);
+            form.reports_to = Some(AgentId::from("b1"));
+            assert!(!form.fields().contains(&AgentFormField::Independent));
+        });
+        assert_eq!(sent.independent, Some(false));
+    }
+
+    #[test]
+    fn nobody_on_its_own_is_offered_as_a_manager() {
+        let mut sol = make_agent(
+            "s1",
+            "Sol",
+            "Assistant",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        sol.independent = true;
+        let ada = make_agent(
+            "a1",
+            "Ada",
+            "Engineer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let form = AgentFormDialog::new_edit(CompanyId::from("c1"), &ada, &[ada.clone(), sol]);
+        let ids: Vec<_> = form
+            .manager_options
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        assert_eq!(ids, vec![None]);
+    }
+
     #[test]
     fn pause_and_projects_require_once_per_press() {
         let company = CompanyId::from("c1");
@@ -2857,6 +3328,9 @@ mod tests {
             agents: std::slice::from_ref(&ada),
             projects: std::slice::from_ref(&proj),
             harnesses: None,
+            archived: &[],
+            tasks: &[],
+            zone: None,
         };
 
         // Pause starts on Go back, confirms once
@@ -2926,6 +3400,9 @@ mod tests {
             agents: std::slice::from_ref(&ada),
             projects: &[],
             harnesses: None,
+            archived: &[],
+            tasks: &[],
+            zone: None,
         };
         let mut team = Team {
             open_agent: Some("a1".into()),
@@ -2996,6 +3473,9 @@ mod tests {
             agents: std::slice::from_ref(&ada),
             projects: &[],
             harnesses: Some(&harnesses),
+            archived: &[],
+            tasks: &[],
+            zone: None,
         };
         let mut team = Team {
             overlay: Some(TeamOverlay::Onboard(Box::new(AgentOnboardDialog::new(
@@ -3065,6 +3545,9 @@ mod tests {
                 agents,
                 projects: &[],
                 harnesses: Some(harnesses),
+                archived: &[],
+                tasks: &[],
+                zone: None,
             };
             let mut team = Team::default();
             on_team_key(&mut team, key(KeyCode::Char('n')), &view);
@@ -3112,6 +3595,9 @@ mod tests {
             agents: &[],
             projects: std::slice::from_ref(&proj),
             harnesses: None,
+            archived: &[],
+            tasks: &[],
+            zone: None,
         };
         let mut team = Team::default();
         let mut sends = 0;
@@ -3149,6 +3635,9 @@ mod tests {
             agents: std::slice::from_ref(&ada),
             projects: std::slice::from_ref(&proj),
             harnesses: Some(&connected),
+            archived: &[],
+            tasks: &[],
+            zone: None,
         };
 
         // Projects: Enter opens Edit, two Tabs reach Save, one Enter sends.
@@ -3226,6 +3715,9 @@ mod tests {
             agents: std::slice::from_ref(&ada),
             projects: &[],
             harnesses: None,
+            archived: &[],
+            tasks: &[],
+            zone: None,
         };
         let mut team = Team {
             open_agent: Some("a1".into()),
@@ -3283,6 +3775,9 @@ mod tests {
             agents: std::slice::from_ref(&ada),
             projects: &[],
             harnesses: None,
+            archived: &[],
+            tasks: &[],
+            zone: None,
         };
 
         for creating in [true, false] {
@@ -3348,5 +3843,292 @@ mod tests {
                 &view
             )));
         }
+    }
+
+    // ---- The archive (plan/12) ----
+
+    fn archive_world() -> (Agent, Agent, Agent, Agent) {
+        let ada = make_agent(
+            "ada",
+            "Ada",
+            "Lead",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let bo = make_agent(
+            "bo",
+            "Bo",
+            "Engineer",
+            Some("ada"),
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let cy = make_agent(
+            "cy",
+            "Cy",
+            "Engineer",
+            Some("bo"),
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        let mut dee = make_agent(
+            "dee",
+            "Dee",
+            "Writer",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Paused,
+        );
+        dee.archived_at = Some(1_000);
+        (ada, bo, cy, dee)
+    }
+
+    fn open_task(
+        id: &str,
+        assignee: &str,
+        status: zerohead_core::TaskStatus,
+    ) -> zerohead_core::Task {
+        zerohead_core::Task {
+            id: zerohead_core::TaskId::from(id),
+            number: 1,
+            title: id.into(),
+            description: String::new(),
+            status,
+            kind: zerohead_core::TaskKind::Work,
+            priority: zerohead_core::TaskPriority::Medium,
+            project_id: None,
+            assignee_agent_id: Some(AgentId::from(assignee)),
+            parent_task_id: None,
+            created_by: zerohead_core::Actor::User,
+            checkout_run_id: None,
+            status_version: 1,
+            blocked_by: vec![],
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    fn lifecycle_sent(effect: Option<TeamEffect>) -> Option<(Lifecycle, String)> {
+        match effect {
+            Some(TeamEffect::Calls(calls)) => match calls.as_slice() {
+                [Call::AgentLifecycle { action, params }] => {
+                    Some((*action, params.agent_id.to_string()))
+                }
+                other => panic!("expected one lifecycle call, got {other:?}"),
+            },
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_team_list_ends_with_the_archive_and_its_rows_open() {
+        let company = CompanyId::from("c1");
+        let (ada, bo, cy, dee) = archive_world();
+        let agents = [ada, bo, cy];
+        let archived = [dee];
+        let view = TeamView {
+            company_id: &company,
+            api_level: ARCHIVE_API_LEVEL,
+            agents: &agents,
+            projects: &[],
+            harnesses: None,
+            archived: &archived,
+            tasks: &[],
+            zone: None,
+        };
+        let mut team = Team::default();
+        for _ in 0..5 {
+            on_team_key(&mut team, key(KeyCode::Down), &view);
+        }
+        assert_eq!(
+            team.agent_index, 3,
+            "three live rows, then one archived row"
+        );
+        // Run now does nothing on an archived row.
+        assert!(matches!(
+            on_team_key(&mut team, key(KeyCode::Char('R')), &view),
+            Some(TeamEffect::Handled)
+        ));
+        assert!(team.overlay.is_none());
+        on_team_key(&mut team, key(KeyCode::Enter), &view);
+        assert_eq!(team.open_agent.as_deref(), Some("dee"));
+    }
+
+    #[test]
+    fn archive_asks_first_starts_on_go_back_and_sends_once() {
+        let company = CompanyId::from("c1");
+        let (ada, bo, cy, _) = archive_world();
+        let agents = [ada, bo, cy];
+        let tasks = [
+            open_task("t1", "bo", zerohead_core::TaskStatus::Todo),
+            open_task("t2", "bo", zerohead_core::TaskStatus::Done),
+        ];
+        let view = TeamView {
+            company_id: &company,
+            api_level: ARCHIVE_API_LEVEL,
+            agents: &agents,
+            projects: &[],
+            harnesses: None,
+            archived: &[],
+            tasks: &tasks,
+            zone: None,
+        };
+        let mut team = Team {
+            open_agent: Some("bo".into()),
+            ..Team::default()
+        };
+        on_team_key(&mut team, key(KeyCode::Char('a')), &view);
+        match &team.overlay {
+            Some(TeamOverlay::Lifecycle(c)) => {
+                assert!(!c.focus_confirm);
+                assert_eq!(c.title, "Archive Bo?");
+                assert!(
+                    c.body.starts_with(
+                        "Bo stops working. Its open task becomes unassigned and Ada now manages Cy. Bo is deleted for good on "
+                    ),
+                    "{}",
+                    c.body
+                );
+                assert!(c.body.ends_with("; until then you can restore it."));
+                assert_eq!(c.confirm_label, "Archive");
+            }
+            other => panic!("expected the archive question, got {other:?}"),
+        }
+        // Enter on Go back only closes.
+        assert!(lifecycle_sent(on_team_key(&mut team, key(KeyCode::Enter), &view)).is_none());
+        assert!(team.overlay.is_none());
+
+        on_team_key(&mut team, key(KeyCode::Char('a')), &view);
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        let sent = lifecycle_sent(on_team_key(&mut team, key(KeyCode::Enter), &view));
+        assert_eq!(sent, Some((Lifecycle::Archive, "bo".into())));
+        // A held Enter sends nothing more.
+        assert!(lifecycle_sent(on_team_key(&mut team, key(KeyCode::Enter), &view)).is_none());
+
+        // The answer closes the question and says what happened.
+        let mut archived_bo = agents[1].clone();
+        archived_bo.archived_at = Some(5);
+        let notice = lifecycle_finished(&mut team, Lifecycle::Archive, Ok(Some(archived_bo)));
+        assert_eq!(notice.as_deref(), Some("Archived Bo."));
+        assert!(team.overlay.is_none());
+        assert_eq!(
+            team.open_agent.as_deref(),
+            Some("bo"),
+            "the page stays, archived"
+        );
+    }
+
+    #[test]
+    fn archive_is_not_offered_below_level_nine() {
+        let company = CompanyId::from("c1");
+        let (ada, ..) = archive_world();
+        let view = TeamView {
+            company_id: &company,
+            api_level: ARCHIVE_API_LEVEL - 1,
+            agents: std::slice::from_ref(&ada),
+            projects: &[],
+            harnesses: None,
+            archived: &[],
+            tasks: &[],
+            zone: None,
+        };
+        let mut team = Team {
+            open_agent: Some("ada".into()),
+            ..Team::default()
+        };
+        assert!(on_team_key(&mut team, key(KeyCode::Char('a')), &view).is_none());
+        assert!(team.overlay.is_none());
+    }
+
+    #[test]
+    fn an_archived_agent_offers_restore_and_delete_and_nothing_that_runs() {
+        let company = CompanyId::from("c1");
+        let (ada, .., dee) = archive_world();
+        let archived = [dee];
+        let view = TeamView {
+            company_id: &company,
+            api_level: ARCHIVE_API_LEVEL,
+            agents: std::slice::from_ref(&ada),
+            projects: &[],
+            harnesses: None,
+            archived: &archived,
+            tasks: &[],
+            zone: None,
+        };
+        let mut team = Team {
+            open_agent: Some("dee".into()),
+            ..Team::default()
+        };
+        for code in [
+            KeyCode::Char('R'),
+            KeyCode::Char('p'),
+            KeyCode::Char('e'),
+            KeyCode::Char('n'),
+            KeyCode::Char('a'),
+        ] {
+            let effect = on_team_key(&mut team, key(code), &view);
+            assert!(lifecycle_sent(effect).is_none());
+            assert!(team.overlay.is_none(), "{code:?} opened something");
+        }
+        // Keys the page does not use go on to the shell (screens, More, refresh, quit).
+        for code in [
+            KeyCode::Char('1'),
+            KeyCode::Char('m'),
+            KeyCode::Char('r'),
+            KeyCode::Char('q'),
+        ] {
+            assert!(
+                on_team_key(&mut team, key(code), &view).is_none(),
+                "{code:?} was kept"
+            );
+        }
+
+        on_team_key(&mut team, key(KeyCode::Char('u')), &view);
+        match &team.overlay {
+            Some(TeamOverlay::Lifecycle(c)) => {
+                assert!(!c.focus_confirm);
+                assert_eq!(c.title, "Restore Dee?");
+                assert_eq!(c.confirm_label, "Restore");
+            }
+            other => panic!("expected the restore question, got {other:?}"),
+        }
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        let sent = lifecycle_sent(on_team_key(&mut team, key(KeyCode::Enter), &view));
+        assert_eq!(sent, Some((Lifecycle::Restore, "dee".into())));
+        let notice = lifecycle_finished(
+            &mut team,
+            Lifecycle::Restore,
+            Err("Dee is not archived.".into()),
+        );
+        assert!(notice.is_none());
+        match &team.overlay {
+            Some(TeamOverlay::Lifecycle(c)) => {
+                assert_eq!(c.error.as_deref(), Some("Dee is not archived."))
+            }
+            other => panic!("a failure keeps the question, got {other:?}"),
+        }
+        on_team_key(&mut team, key(KeyCode::Esc), &view);
+
+        on_team_key(&mut team, key(KeyCode::Char('d')), &view);
+        match &team.overlay {
+            Some(TeamOverlay::Lifecycle(c)) => {
+                assert!(!c.focus_confirm);
+                assert_eq!(c.title, "Delete Dee for good?");
+                assert_eq!(
+                    c.body,
+                    "Its settings, instructions and own files are removed now. Past runs and costs keep its name."
+                );
+                assert_eq!(c.confirm_label, "Delete for good");
+            }
+            other => panic!("expected the delete question, got {other:?}"),
+        }
+        on_team_key(&mut team, key(KeyCode::Tab), &view);
+        let sent = lifecycle_sent(on_team_key(&mut team, key(KeyCode::Enter), &view));
+        assert_eq!(sent, Some((Lifecycle::Delete, "dee".into())));
+        let notice = lifecycle_finished(&mut team, Lifecycle::Delete, Ok(None));
+        assert_eq!(notice.as_deref(), Some("Deleted Dee."));
+        assert!(team.overlay.is_none());
+        assert!(team.open_agent.is_none(), "a deleted agent's page closes");
     }
 }

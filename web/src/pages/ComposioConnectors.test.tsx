@@ -3,9 +3,11 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { COMPOSIO_API_LEVEL } from "../api/serverInfo";
 import type {
+  Agent,
   ComposioToolkit,
   ComposioToolkitToolsResult,
   Connector,
+  ConnectorCall,
   ConnectorGrant,
 } from "../api/types";
 import { ADA, renderInShell, type RpcHandlers } from "../test/harness";
@@ -260,6 +262,68 @@ describe("Composio connectors UI", () => {
     await waitFor(() => {
       expect(calls.some((c) => c.method === "composio.disconnect")).toBe(true);
     });
+  });
+
+  it("names an archived agent's grant and a deleted agent's call on a Composio toolkit page (plan/12)", async () => {
+    const now = Date.now();
+    const cy: Agent = { ...ADA, id: "agent-3", name: "Cy", status: "paused", archived_at: now - 60_000 };
+    const bo: Agent = {
+      ...ADA,
+      id: "agent-2",
+      name: "Bo",
+      status: "paused",
+      archived_at: now - 120_000,
+      deleted_at: now - 60_000,
+      adapter_config: {},
+    };
+    const call: ConnectorCall = {
+      id: "call-1",
+      run_id: null,
+      agent_id: bo.id,
+      exposed_name: "x_gmail_GMAIL_FETCH_EMAILS",
+      connector_id: "conn-gmail",
+      tool: "GMAIL_FETCH_EMAILS",
+      started_at: now - 3_600_000,
+      duration_ms: 120,
+      status: "ok",
+      detail: null,
+      approved: false,
+      approval_id: null,
+      arguments_digest: "d",
+      arguments_summary: "",
+      result_summary: null,
+      result_bytes: null,
+      created_at: now - 3_600_000,
+    };
+    await renderInShell({
+      entry: "/connectors/conn-gmail",
+      routes: ROUTES,
+      serverApiLevel: COMPOSIO_API_LEVEL,
+      handlers: {
+        "agents.list": (p) => ({ agents: p.archived ? [cy] : p.deleted ? [bo] : [ADA] }),
+        "connectors.list": () => ({ connectors: [gmailConnector()] }),
+        "connectors.grants": () => ({
+          grants: [
+            { agent_id: cy.id, connector_id: "conn-gmail", scope: { type: "connector" }, created_at: 1 },
+          ],
+        }),
+        "connectors.calls": () => ({ calls: [call] }),
+        "composio.status": () => ({ key: { set: true } }),
+        "composio.accounts": () => ({ accounts: [], month: "2026-12", calls_this_month: 1 }),
+        "composio.toolkit_tools": () => GMAIL_TOOLS,
+      },
+    });
+
+    const access = (await screen.findByRole("heading", { name: "Who may use it" })).closest("div")!;
+    expect(await within(access).findByText("Cy")).toBeInTheDocument();
+    // The picker to grant offers the live team only.
+    const picker = within(access).getByLabelText("Agent");
+    expect(within(picker).queryByRole("option", { name: "Cy" })).toBeNull();
+    const calls = (await screen.findByRole("heading", { name: "Calls" })).closest("section")!;
+    expect(await within(calls).findByRole("link", { name: "Bo, deleted" })).toHaveAttribute(
+      "href",
+      `/agents/${bo.id}`,
+    );
   });
 
   it("shows 'Sign-in not finished' with a way to start again for an unfinished sign-in", async () => {

@@ -25,6 +25,7 @@ import {
   useSetConnectorCredential,
   useSetToolApproval,
   useTestConnector,
+  useKnownAgents,
   useUpdateComposioVersion,
   useUpdateConnector,
 } from "../api/hooks";
@@ -886,8 +887,13 @@ function AccessCard({
   const grantsQuery = useConnectorGrants(companyId, { connector_id: connector.id });
   const grant = useGrantConnector();
   const revoke = useRevokeConnector();
+  const knownQuery = useKnownAgents(companyId);
   const agents: Agent[] = agentsQuery.data ?? [];
-  const names = useMemo(() => new Map(agents.map((a) => [a.id, a.name])), [agents]);
+  // Existing grants are records (an archived agent's stays, inert); the picker offers the live team.
+  const names = useMemo(
+    () => new Map((knownQuery.data ?? agents).map((a) => [a.id, a.name])),
+    [knownQuery.data, agents],
+  );
   const [agentId, setAgentId] = useState("");
   const [whole, setWhole] = useState(!isComposio);
   const [toolText, setToolText] = useState("");

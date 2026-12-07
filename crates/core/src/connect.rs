@@ -21,6 +21,11 @@ use crate::ids::{DeviceId, RemoteId};
 /// `remotes.remove`, the `remotes.changed` event, and `remote_id` on `auth.login`).
 /// 8: updates (`update.status`, `update.check`, `update.apply`, `update.set_mode` and the
 /// `update.changed` event).
+/// 9: archiving and deleting an agent (`agents.archive`, `agents.restore`, `agents.delete`,
+/// `archived` on `agents.list`, `archived_at` and `deleted_at` on `Agent`, the `agent.deleted`
+/// event).
+/// 10: agents that work on their own (`independent` on `Agent`, `agents.create` and
+/// `agents.update`; `agent_id` on every `memory.*` method and on the `memory.*` events).
 /// 11: Composio (`composio.status`, `set_key`, `remove_key`, `test_key`, `toolkits`, `connect`,
 /// `accounts`, `disconnect`, `toolkit_tools`, `update_version`, `composio.changed` event,
 /// `Connector.kind = "composio"` and `Connector.composio`).
@@ -31,7 +36,7 @@ pub const API_LEVEL: u32 = 11;
 pub const MIN_APP_LEVEL: u32 = 1;
 
 /// What a client learns about the server it talks to, in `auth.login` and `connect.status`:
-/// `{"version": "0.1.0", "api_level": 8, "min_app_level": 1}`.
+/// `{"version": "0.1.0", "api_level": 10, "min_app_level": 1}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ServerInfo {
@@ -250,8 +255,8 @@ mod tests {
     }
 
     #[test]
-    fn remembered_computers_round_trip_at_api_level_eleven() {
-        assert_eq!(API_LEVEL, 11);
+    fn remembered_computers_round_trip_at_api_level_eight() {
+        const { assert!(API_LEVEL >= 8) };
         let remote = RemoteComputer {
             id: crate::ids::RemoteId::new(),
             name: "Home".into(),

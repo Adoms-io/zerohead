@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { Link } from "react-router";
 import { CheckCircle2, ClipboardCheck, FileText, XCircle } from "lucide-react";
-import { useAgents, useApprovals, useMemoryPages, useTasks } from "../api/hooks";
+import { useKnownAgents, useApprovals, useMemoryPages, useTasks } from "../api/hooks";
 import { useApi } from "../api/provider";
 import type { Actor, Agent, AgentId, Approval, Task, TaskId } from "../api/types";
 import {
@@ -38,7 +38,7 @@ export function ApprovalsPage() {
   const { activeCompanyId, connection, reconnectNow } = useApi();
   const pendingQuery = useApprovals(activeCompanyId, "pending");
   const allQuery = useApprovals(activeCompanyId, "all");
-  const agentsQuery = useAgents(activeCompanyId);
+  const agentsQuery = useKnownAgents(activeCompanyId);
   const tasksQuery = useTasks(activeCompanyId);
   const memoryQuery = useMemoryPages(activeCompanyId);
 

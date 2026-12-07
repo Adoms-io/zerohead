@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { Bot, Play, X } from "lucide-react";
-import { useAgents, useRuns, useTasks } from "../api/hooks";
+import { useKnownAgents, useRuns, useTasks } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { RunStatusBadge } from "../components/Badges";
 import {
@@ -37,7 +37,7 @@ export function RunsPage() {
   );
 
   const runsQuery = useRuns(activeCompanyId, filter);
-  const agentsQuery = useAgents(activeCompanyId);
+  const agentsQuery = useKnownAgents(activeCompanyId);
   const tasksQuery = useTasks(activeCompanyId);
 
   const agents = agentsQuery.data ?? [];

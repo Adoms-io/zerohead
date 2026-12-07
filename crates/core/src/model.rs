@@ -245,6 +245,22 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub instructions_updated_at: Option<i64>,
+    /// The agent works on its own: it has no manager, nobody reports to it, and its memory
+    /// tools, prompt and handoffs use its own memory instead of the company's (`plan/14`).
+    /// Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional = nullable, type = "boolean")]
+    pub independent: bool,
+    /// When the owner archived the agent (Unix ms). An archived agent starts nothing and is
+    /// deleted for good 30 days later unless restored (`plan/12`). Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub archived_at: Option<i64>,
+    /// When the agent was deleted for good (Unix ms). Only `agents.get` answers a deleted agent,
+    /// so a past run can still show its name. Omitted when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub deleted_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }

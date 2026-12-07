@@ -762,7 +762,7 @@ pub(crate) fn grant(state: &AppState, p: ConnectorsGrantParams) -> Outcome<Conne
             check_tool_name(tool)?;
         }
     }
-    db.get_agent(&p.agent_id)?;
+    db.get_working_agent(&p.agent_id)?;
     let connector = db.get_connector(&p.connector_id)?;
     let grant = db.set_connector_grant(&p.agent_id, &p.connector_id, &p.scope)?;
     log_activity(

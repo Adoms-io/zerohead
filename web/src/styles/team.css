@@ -159,6 +159,24 @@ a.tree-row:hover {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* An agent's own memory (plan/14): the way in, and what waits for review in amber. */
+.own-memory-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
+}
+.own-memory-waiting {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  margin-top: 4px;
+  font-size: 13.5px;
+  color: var(--light);
+}
+.own-memory-waiting:hover {
+  text-decoration: underline;
+}
 .prose-by {
   margin-top: 8px;
   font-size: 13px;

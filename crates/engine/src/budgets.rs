@@ -205,7 +205,7 @@ impl Engine {
                     .agent_id
                     .as_ref()
                     .ok_or_else(|| EngineError::Invalid("an agent budget needs an agent".into()))?;
-                db.get_agent(agent_id)?;
+                db.get_working_agent(agent_id)?;
                 Some(agent_id)
             }
         };

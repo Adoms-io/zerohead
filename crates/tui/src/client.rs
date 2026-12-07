@@ -433,6 +433,20 @@ impl RpcClient {
         Ok(result.agent)
     }
 
+    /// `agents.archive` and `agents.restore` answer the agent; `agents.delete` answers nothing.
+    pub async fn agent_lifecycle(
+        &self,
+        action: crate::team::Lifecycle,
+        params: &zerohead_core::rpc::AgentsGetParams,
+    ) -> Result<Option<Agent>, TuiError> {
+        if action == crate::team::Lifecycle::Delete {
+            let _: Empty = self.call(action.method(), params).await?;
+            return Ok(None);
+        }
+        let result: AgentResult = self.call(action.method(), params).await?;
+        Ok(Some(result.agent))
+    }
+
     pub async fn create_project(&self, params: &ProjectsCreateParams) -> Result<Project, TuiError> {
         let result: ProjectResult = self.call("projects.create", params).await?;
         Ok(result.project)
@@ -598,6 +612,8 @@ impl RpcClient {
 
         let agents_params = AgentsListParams {
             company_id: company_id.clone(),
+            archived: None,
+            deleted: None,
         };
         let approvals_params = ApprovalsListParams {
             company_id: company_id.clone(),
@@ -606,6 +622,7 @@ impl RpcClient {
         };
         let proposals_params = MemoryProposalsParams {
             company_id: company_id.clone(),
+            agent_id: None,
         };
         let budgets_params = BudgetsListParams {
             company_id: company_id.clone(),
@@ -629,6 +646,7 @@ impl RpcClient {
         let pages_params = MemoryListParams {
             company_id: company_id.clone(),
             folder: None,
+            agent_id: None,
         };
         let costs_params = CostsSummaryParams {
             company_id: company_id.clone(),
@@ -735,6 +753,36 @@ impl RpcClient {
                 .await
         {
             data.harness_waiting = res.agents;
+        }
+
+        // The archive, only on a computer that has one. A failure leaves it empty.
+        if api_level >= crate::team::ARCHIVE_API_LEVEL
+            && let Ok(res) = self
+                .call::<_, AgentsListResult>(
+                    "agents.list",
+                    &AgentsListParams {
+                        company_id: company_id.clone(),
+                        archived: Some(true),
+                        deleted: None,
+                    },
+                )
+                .await
+        {
+            data.archived_agents = res.agents;
+        }
+        if api_level >= crate::team::ARCHIVE_API_LEVEL
+            && let Ok(res) = self
+                .call::<_, AgentsListResult>(
+                    "agents.list",
+                    &AgentsListParams {
+                        company_id: company_id.clone(),
+                        archived: None,
+                        deleted: Some(true),
+                    },
+                )
+                .await
+        {
+            data.deleted_agents = res.agents.into_iter().map(state::as_deleted).collect();
         }
 
         // Names only. A failure is not an incomplete company and does not wake anything.

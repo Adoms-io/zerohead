@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { Bot, Check, Code, Eye, Inbox, X } from "lucide-react";
 import {
-  useAgents,
+  useKnownAgents,
   useApproveMemoryProposal,
   useMemoryPages,
   useMemoryProposals,
@@ -24,6 +24,7 @@ import {
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import { formatProposalAuthor } from "../lib/memory";
+import { memoryName, scopeParams, useMemoryScope } from "../lib/memoryScope";
 
 const STALE_PROPOSAL_MESSAGE =
   "This page changed after the proposal was made. Reject it and let the agent propose again.";
@@ -46,6 +47,7 @@ function ProposalCard({
   onReject: () => void;
 }) {
   const [viewMode, setViewMode] = useState<"rendered" | "raw">("rendered");
+  const { readOnly } = useMemoryScope();
   const authorLabel = formatProposalAuthor(proposal.author, agentsById);
   const busy = busyAction !== null;
 
@@ -125,6 +127,7 @@ function ProposalCard({
 
       {error ? <InlineAlert>{error}</InlineAlert> : null}
 
+      {readOnly ? null : (
       <div className="flex flex-wrap justify-end gap-2 pt-1">
         <Button
           size="sm"
@@ -145,15 +148,17 @@ function ProposalCard({
           {busyAction === "approve" ? "Approving…" : "Approve"}
         </Button>
       </div>
+      )}
     </Card>
   );
 }
 
 export function MemoryProposalsPage() {
   const { activeCompanyId, connection, reconnectNow } = useApi();
-  const proposalsQuery = useMemoryProposals(activeCompanyId);
-  const pagesQuery = useMemoryPages(activeCompanyId);
-  const agentsQuery = useAgents(activeCompanyId);
+  const scope = useMemoryScope();
+  const proposalsQuery = useMemoryProposals(activeCompanyId, scope.agentId);
+  const pagesQuery = useMemoryPages(activeCompanyId, undefined, scope.agentId);
+  const agentsQuery = useKnownAgents(activeCompanyId);
   const approveProposal = useApproveMemoryProposal();
   const rejectProposal = useRejectMemoryProposal();
 
@@ -196,6 +201,7 @@ export function MemoryProposalsPage() {
     try {
       await approveProposal.mutateAsync({
         company_id: activeCompanyId,
+        ...scopeParams(scope.agentId),
         proposal_id: proposal.id,
       });
       setNotice(`Approved proposal for ${proposal.path}.`);
@@ -228,6 +234,7 @@ export function MemoryProposalsPage() {
     try {
       await rejectProposal.mutateAsync({
         company_id: activeCompanyId,
+        ...scopeParams(scope.agentId),
         proposal_id: proposal.id,
       });
       setNotice(`Rejected proposal for ${proposal.path}.`);
@@ -271,7 +278,7 @@ export function MemoryProposalsPage() {
         <EmptyState
           icon={<Inbox className="h-5 w-5" aria-hidden="true" />}
           title="No pending proposals"
-          description="When an agent with low trust writes to company memory, its changes wait here until you approve or reject them."
+          description={`When an agent with low trust writes to ${memoryName(scope)}, its changes wait here until you approve or reject them.`}
           action={
             <Link to="/agents">
               <Button variant="secondary">Manage agent trust</Button>

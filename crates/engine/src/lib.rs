@@ -5,6 +5,7 @@
 
 pub mod agent_config;
 mod approvals;
+mod archive;
 mod budgets;
 mod harness;
 pub mod memory;
@@ -17,6 +18,7 @@ mod update;
 mod usage;
 
 pub use approvals::ApprovalAsk;
+pub use archive::ARCHIVE_KEEP_MS;
 pub use harness::not_connected_message;
 pub use update::{UPDATING, UpdateHold};
 
@@ -131,8 +133,9 @@ struct Inner {
     store: Arc<Store>,
     config: EngineConfig,
     events: broadcast::Sender<Published>,
-    /// Per-company memory repositories, opened lazily on first use.
-    memory: Mutex<HashMap<CompanyId, memory::MemorySlot>>,
+    /// Memory repositories, opened lazily on first use: each company's, and the own memory of
+    /// each agent that works on its own (`None` is the company's).
+    memory: Mutex<HashMap<(CompanyId, Option<AgentId>), memory::MemorySlot>>,
     /// Runs from the moment they are claimed until they finish.
     active: Mutex<HashMap<RunId, ActiveRun>>,
     /// Runs that left `active` and whose end is not yet recorded (`scheduler.rs` `finish`). An
