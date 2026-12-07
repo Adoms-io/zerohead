@@ -2,7 +2,7 @@
 
 How an installed zerohead keeps itself up to date: how it finds a release, how it knows the release is really zerohead's, how it replaces itself without cutting a run short, and what the owner controls.
 
-> **Status (2026-12-07): built.** The owner asked for it on 2026-12-06 and took every recommendation of §10 on 2026-12-07 ("Go with recommendations"). Milestones 1 to 7 of §9 are built; the rules that changed in `plan/03` and `plan/05` are in those files. What is not done: no release with the updater is published, the owner's release key has signed nothing yet, and so no real release has updated a real computer; the site's docs page "Updates" waits for the first release that has the updater (below, "M7 as built").
+> **Status (2026-12-07): built.** The owner asked for it on 2026-12-06 and took every recommendation of §10 on 2026-12-07 ("Go with recommendations"). Milestones 1 to 7 of §9 are built; the rules that changed in `plan/03` and `plan/05` are in those files. 0.2.0, the first release with the updater, was published on 2026-12-07, signed with the owner's key (its `.signed` statement verifies with the owner's public key, key id `a381ac202a077207`), and the site's docs page "Updates" went live with it. What is not done: no real release has updated a real computer yet; a computer on 0.1.4 or older moves to 0.2.0 by the install command, and the first update the updater makes will be to the release after 0.2.0.
 
 ## 1. What exists today
 
@@ -242,7 +242,7 @@ Each is one builder's work, on its own branch with a pull request. The order mat
 - **The flaky test.** `a_slow_service_manager_does_not_stall_the_servers_start` measured a wall-clock gap that a loaded machine could break. It is now `the_service_manager_is_asked_off_the_async_threads`: the fake unit records the thread each `main_pid` is asked on, and the test, which runs on one thread, requires it to differ from its own, so it cannot be broken by load and still fails when the ask is made inline.
 - **`zerohead service install` prints** "Update: `zerohead update`" and, for automatic mode, "zerohead updates itself; `zerohead update --mode notify` to choose yourself." only in a build with the updater; for notify and off it says what is true of that mode and names `--mode auto`. A build from source keeps the install command.
 - **`PRODUCT.md` principle 4** names the one exception the owner approved: the daily update check, which sends nothing about the owner and can be turned off. `README.md`, `plan/03`, `plan/05` and `AGENTS.md` say how updating is built and that no real release has used it.
-- **The site's docs** (a page "Updates", a note on the install page and in the command-line reference) are on a branch of their own, `feature/88b-site-updates-docs`, because the website deploys when `site/` changes on `main` and no published release (0.1.4 is the latest) has the updater yet. The owner merges that branch with the first release that has it.
+- **The site's docs** (a page "Updates", a note on the install page and in the command-line reference) waited on a branch of their own, `feature/88b-site-updates-docs`, because the website deploys when `site/` changes on `main`; they were merged (PR #55) once 0.2.0 was published.
 
 ## 10. The owner's answers
 
