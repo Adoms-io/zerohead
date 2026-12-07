@@ -273,6 +273,12 @@ fn prepare_in(
     if kind == AdapterKind::Pi && out.contains_key("provider") && !out.contains_key("model") {
         return Err("adapter_config.provider: needs `model` as well for a pi agent".to_owned());
     }
+    let settings_so_far = Value::Object(out.clone());
+    if let Some(problem) = crate::openrouter::model_slug(kind, &settings_so_far)
+        .and_then(crate::openrouter::slug_problem)
+    {
+        return Err(format!("adapter_config.model: {problem}"));
+    }
     if let Some(sent_list) = sent.get(list) {
         let saved = stored
             .and_then(|config| config.get(list))
@@ -782,6 +788,42 @@ mod tests {
             err(AdapterKind::Codex, None, json!("x")),
             "adapter_config must be an object"
         );
+    }
+
+    #[test]
+    fn an_openrouter_model_must_be_a_model_name() {
+        for (kind, config) in [
+            (
+                AdapterKind::Pi,
+                json!({"provider": "openrouter", "model": "noslash"}),
+            ),
+            (
+                AdapterKind::Pi,
+                json!({"provider": "openrouter", "model": "a/b c"}),
+            ),
+            (AdapterKind::Pi, json!({"model": "openrouter/-x/y"})),
+            (AdapterKind::Opencode, json!({"model": "openrouter/"})),
+            (AdapterKind::Opencode, json!({"model": "openrouter/a/"})),
+        ] {
+            let message = err(kind, None, config.clone());
+            assert!(
+                message.starts_with("adapter_config.model:"),
+                "{config}: {message}"
+            );
+            assert!(message.contains("OpenRouter"), "{config}: {message}");
+        }
+        ok(
+            AdapterKind::Pi,
+            None,
+            json!({"provider": "openrouter", "model": "anthropic/claude-sonnet-4-5"}),
+        );
+        ok(
+            AdapterKind::Opencode,
+            None,
+            json!({"model": "openrouter/@preset/mine"}),
+        );
+        // Another provider's model is not checked by these rules.
+        ok(AdapterKind::Opencode, None, json!({"model": "anthropic"}));
     }
 
     #[test]

@@ -1322,14 +1322,23 @@ fn pi_text(text: &str, with_usage: bool) {
             }
         }));
     }
-    emit(json!({
-        "type": "message_end",
-        "message": {
-            "role": "assistant",
-            "content": [{"type": "text", "text": text}],
-            "stopReason": "stop"
-        }
-    }));
+    // Pi repeats the usage on every update and on `message_end`; only the end is counted.
+    let mut end = json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": text}],
+        "stopReason": "stop"
+    });
+    if with_usage {
+        end["usage"] = json!({
+            "input": 10,
+            "output": 5,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "totalTokens": 15,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.0123}
+        });
+    }
+    emit(json!({"type": "message_end", "message": end}));
     emit(json!({
         "type": "turn_end",
         "message": {"role": "assistant", "stopReason": "stop"},

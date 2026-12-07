@@ -239,7 +239,7 @@ impl Parser {
             events.push(RunEvent::Usage {
                 input_tokens,
                 output_tokens,
-                cost_e7: cost,
+                cost_e7: crate::pi_stream::unpriced_zero(cost, input_tokens, output_tokens),
             });
             understood = true;
         }
@@ -329,6 +329,31 @@ mod tests {
         );
         assert_eq!(parser.result_text().as_deref(), Some("Hello"));
         assert!(parser.zero_exit_succeeds());
+    }
+
+    #[test]
+    fn a_zero_price_with_tokens_is_unpriced() {
+        let mut parser = Parser::default();
+        assert_eq!(
+            parser.line(
+                r#"{"type":"step_finish","part":{"cost":0,"tokens":{"input":10,"output":5}}}"#
+            ),
+            vec![RunEvent::Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_e7: None,
+            }]
+        );
+        assert_eq!(
+            parser.line(
+                r#"{"type":"step_finish","part":{"cost":0.0,"tokens":{"input":0,"output":0}}}"#
+            ),
+            vec![RunEvent::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_e7: Some(0),
+            }]
+        );
     }
 
     #[test]

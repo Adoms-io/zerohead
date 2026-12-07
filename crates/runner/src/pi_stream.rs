@@ -42,7 +42,7 @@ impl Parser {
                 }
                 Vec::new()
             }
-            Some("message_update") => self.message_update(line, &message),
+            Some("message_update") => self.message_update(&message),
             Some("message_end") => self.message_end(line, &message),
             Some("tool_execution_start") => self.tool_start(&message),
             Some("tool_execution_end") => self.tool_end(&message),
@@ -92,7 +92,7 @@ impl Parser {
         vec![RunEvent::Session { id: id.to_owned() }]
     }
 
-    fn message_update(&mut self, line: &str, message: &Value) -> Vec<RunEvent> {
+    fn message_update(&mut self, message: &Value) -> Vec<RunEvent> {
         let mut events = Vec::new();
         let ev = &message["assistantMessageEvent"];
         match ev["type"].as_str() {
@@ -124,9 +124,7 @@ impl Parser {
             }
             _ => {}
         }
-        if let Some(usage) = parse_usage(line, &message["usage"]) {
-            events.push(usage);
-        }
+        // A streaming update's usage is partial: only `message_end` is counted, once.
         events
     }
 
@@ -311,11 +309,22 @@ fn parse_usage(line: &str, usage: &Value) -> Option<RunEvent> {
     if !has_counts && cost_e7.is_none() {
         return None;
     }
+    let input_tokens = usage["input"].as_u64().unwrap_or(0);
+    let output_tokens = usage["output"].as_u64().unwrap_or(0);
     Some(RunEvent::Usage {
-        input_tokens: usage["input"].as_u64().unwrap_or(0),
-        output_tokens: usage["output"].as_u64().unwrap_or(0),
-        cost_e7,
+        input_tokens,
+        output_tokens,
+        cost_e7: unpriced_zero(cost_e7, input_tokens, output_tokens),
     })
+}
+
+/// A price of 0 with tokens is not known to be free (an uncatalogued model, or a key whose
+/// charge is billed elsewhere): it is unpriced, never `$0.00` (plan/15 §3). Pi and OpenCode only.
+pub(crate) fn unpriced_zero(cost_e7: Option<i64>, input: u64, output: u64) -> Option<i64> {
+    match cost_e7 {
+        Some(0) if input > 0 || output > 0 => None,
+        other => other,
+    }
 }
 
 fn extract_cost_total_e7(line: &str, usage: &Value) -> Option<i64> {
@@ -368,19 +377,13 @@ mod tests {
         assert!(parser.zero_exit_succeeds());
         assert!(parser.failure_message().is_none());
 
+        // A streaming update's usage is not counted: only `message_end` is (plan/15 §3).
         let (events, _) = parse_fixture("docs-example-message-update.jsonl");
         assert_eq!(
             events,
-            [
-                RunEvent::Text {
-                    text: "Hello ".into()
-                },
-                RunEvent::Usage {
-                    input_tokens: 100,
-                    output_tokens: 1,
-                    cost_e7: Some(0),
-                },
-            ]
+            [RunEvent::Text {
+                text: "Hello ".into()
+            }]
         );
 
         let (events, _) = parse_fixture("docs-example-tool.jsonl");
@@ -500,6 +503,36 @@ mod tests {
             }]
         );
         assert_eq!(parser.result_text().as_deref(), Some("Hello!"));
+    }
+
+    #[test]
+    fn usage_is_counted_once_per_message_and_a_zero_price_with_tokens_is_unpriced() {
+        let mut parser = Parser::default();
+        parser.line(r#"{"type":"message_start","message":{"role":"assistant","content":[]}}"#);
+        let update = parser.line(r#"{"type":"message_update","usage":{"input":7,"output":1,"cost":{"total":0.001}},"assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Hi"}}"#);
+        assert_eq!(update, vec![RunEvent::Text { text: "Hi".into() }]);
+        let end = parser.line(r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Hi"}],"stopReason":"stop","usage":{"input":7,"output":2,"cost":{"total":0}}}}"#);
+        assert_eq!(
+            end,
+            vec![RunEvent::Usage {
+                input_tokens: 7,
+                output_tokens: 2,
+                cost_e7: None,
+            }],
+            "a price of 0 with tokens is unknown, never $0.00"
+        );
+
+        // A zero price with no tokens is a real zero.
+        let mut parser = Parser::default();
+        let end = parser.line(r#"{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop","usage":{"input":0,"output":0,"cost":{"total":0}}}}"#);
+        assert_eq!(
+            end,
+            vec![RunEvent::Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_e7: Some(0),
+            }]
+        );
     }
 
     #[test]

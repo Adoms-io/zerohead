@@ -9,6 +9,7 @@ mod archive;
 mod budgets;
 mod harness;
 pub mod memory;
+pub mod openrouter;
 mod prompt;
 mod run_log;
 mod scheduler;
