@@ -178,9 +178,12 @@ export function AgentsPage() {
         companyId={companyId}
         agents={agents}
         harnesses={tools.data}
+        harnessesFailed={tools.isError}
+        onRetryHarnesses={() => void tools.refetch()}
         submitting={createAgent.isPending}
         onCreate={(params) => createAgent.mutateAsync(params)}
         onMoreSettings={() => setCreateMode("sheet")}
+        canWorkOnItsOwn={hasIndependentAgents(connection.server)}
       />
       <Sheet
         open={createMode === "sheet"}

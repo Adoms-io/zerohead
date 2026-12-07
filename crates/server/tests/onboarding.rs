@@ -761,3 +761,146 @@ async fn introduction_respects_unconnected_harness() {
 
     server.stop().await;
 }
+
+/// What the run's log says, all of it, as one string.
+async fn run_log_text(client: &mut Client, company_id: &str, run_id: &Value) -> String {
+    client
+        .ok(
+            "runs.log",
+            json!({"company_id": company_id, "run_id": run_id}),
+        )
+        .await["entries"]
+        .to_string()
+}
+
+/// The New agent sheet sends `independent: true` with `introduce: true` when "Works on its own"
+/// is on: the introduction runs once for such an agent, reads its own memory and not the
+/// company's, and its instructions are its own.
+#[tokio::test]
+async fn an_agent_on_its_own_runs_its_introduction_once_and_writes_its_instructions() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let company_id = setup_company(&mut client).await;
+    // A page only company memory has: the introduction of an agent on its own never lists it.
+    client
+        .ok(
+            "memory.write",
+            json!({
+                "company_id": company_id,
+                "path": "decisions/aaa-company-only.md",
+                "content": "# Company only\n\nOnly the team reads this.",
+            }),
+        )
+        .await;
+
+    let created = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": company_id,
+                "name": "Bo",
+                "title": "Keeps my week in order",
+                "adapter": "claude_code",
+                "adapter_config": {
+                    "env": {
+                        "ZEROHEAD_FAKE_SCENARIO": "introduce",
+                        "ZEROHEAD_FAKE_INSTRUCTIONS": "Ask the owner before booking anything.",
+                    }
+                },
+                "independent": true,
+                "introduce": true,
+            }),
+        )
+        .await;
+    let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["agent"]["independent"], true);
+
+    let tasks = client
+        .ok("tasks.list", json!({"company_id": company_id}))
+        .await["tasks"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(tasks.len(), 1);
+    let intro_task = &tasks[0];
+    assert_eq!(
+        intro_task["title"],
+        "Get to know the owner and write your instructions"
+    );
+    assert_eq!(intro_task["assignee_agent_id"], agent_id);
+    // The app finds the introduction by this (`introductionUnderway` in `web/src/lib/team.ts`).
+    assert_eq!(intro_task["created_at"], created["agent"]["created_at"]);
+    assert_eq!(intro_task["created_by"], "user");
+
+    let finished = client.event_named("run.finished").await;
+    assert_eq!(finished["data"]["run"]["status"], "succeeded");
+    assert_eq!(finished["data"]["run"]["task_id"], intro_task["id"]);
+    let log = run_log_text(&mut client, &company_id, &finished["data"]["run"]["id"]).await;
+    assert!(
+        log.contains("memory_list"),
+        "the introduction listed memory: {log}"
+    );
+    assert!(
+        !log.contains("aaa-company-only"),
+        "an agent on its own read company memory: {log}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let runs = client
+        .ok(
+            "runs.list",
+            json!({"company_id": company_id, "agent_id": agent_id}),
+        )
+        .await["runs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(runs.len(), 1, "expected exactly one run: {runs:?}");
+
+    let agent = client
+        .ok(
+            "agents.get",
+            json!({"company_id": company_id, "agent_id": agent_id}),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(
+        agent["instructions"],
+        "Ask the owner before booking anything."
+    );
+    assert_eq!(agent["instructions_author"], format!("agent:{agent_id}"));
+    assert_eq!(agent["independent"], true);
+
+    let task_after = client
+        .ok(
+            "tasks.get",
+            json!({"company_id": company_id, "task_id": intro_task["id"]}),
+        )
+        .await["task"]
+        .clone();
+    assert_eq!(task_after["status"], "done");
+
+    // The control: a team agent's introduction does list the page, so the check above can fail.
+    client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": company_id,
+                "name": "Ada",
+                "title": "Engineer",
+                "adapter": "claude_code",
+                "adapter_config": {"env": {"ZEROHEAD_FAKE_SCENARIO": "introduce"}},
+                "introduce": true,
+            }),
+        )
+        .await;
+    let finished = client.event_named("run.finished").await;
+    assert_eq!(finished["data"]["run"]["status"], "succeeded");
+    let log = run_log_text(&mut client, &company_id, &finished["data"]["run"]["id"]).await;
+    assert!(
+        log.contains("aaa-company-only"),
+        "a team agent's introduction lists company memory: {log}"
+    );
+
+    server.stop().await;
+}

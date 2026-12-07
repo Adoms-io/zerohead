@@ -69,6 +69,15 @@ describe("AgentForm", () => {
     expect(options).toEqual(["claude_code", "codex", "opencode", "cursor", "pi", "http", "process"]);
   });
 
+  it("says which limit applies under the adapter, and changes with it", async () => {
+    render(<AgentForm companyId="comp-1" agents={[]} onCreate={vi.fn()} />);
+    expect(screen.getByTestId("limit-note")).toHaveTextContent(/five-hour and seven-day/);
+    await pickKind("codex");
+    expect(screen.getByTestId("limit-note")).toHaveTextContent(/Codex reports no price/);
+    await pickKind("process");
+    expect(screen.queryByTestId("limit-note")).toBeNull();
+  });
+
   it("offers Cursor with its settings, what it adds to the owner's Cursor settings, and no free-form arguments", async () => {
     const user = userEvent.setup();
     const onCreate = vi.fn().mockResolvedValue(undefined);

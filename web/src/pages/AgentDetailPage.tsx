@@ -41,6 +41,7 @@ import {
   archiveQuestion,
   archivedDeletedOn,
   deleteQuestion,
+  introductionUnderway,
   runDurationWords,
   runStateWords,
   spendWords,
@@ -213,6 +214,12 @@ export function AgentDetailPage() {
   const deleted = agent.deleted_at != null;
   // Archived or deleted: nothing here starts, wakes or changes it, but Restore and Delete now.
   const retired = archived || deleted;
+  const introducing = introductionUnderway(
+    agent,
+    tasksQuery.data ?? [],
+    runs,
+    Boolean(toolWaiting) || holds.length > 0,
+  );
   const openTasks = (tasksQuery.data ?? []).filter(
     (t) => t.status !== "done" && t.status !== "cancelled",
   ).length;
@@ -388,6 +395,11 @@ export function AgentDetailPage() {
             <div className="prose-box">
               {agent.instructions ? (
                 <p>{agent.instructions}</p>
+              ) : introducing ? (
+                <p>
+                  {agent.name} is reading {agent.independent ? "its own memory" : "company memory"}{" "}
+                  and writing its instructions.
+                </p>
               ) : (
                 <p>
                   No instructions yet. {agent.name} works from the task and from{" "}

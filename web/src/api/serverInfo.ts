@@ -28,7 +28,7 @@ export const TASK_COSTS_API_LEVEL = 3;
  */
 export const ONBOARD_API_LEVEL = 6;
 
-/** Whether the computer supports the step-by-step new-agent dialog and introduction run. */
+/** Whether the computer supports the New agent sheet and the introduction run. */
 export function hasAgentOnboarding(server: ServerInfo | null): boolean {
   return (server?.apiLevel ?? 0) >= ONBOARD_API_LEVEL;
 }
