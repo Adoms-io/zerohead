@@ -24,6 +24,9 @@ updater = []
 # `zerohead-update`'s `test-support`. Never in a release: `scripts/check-release-features.sh`
 # refuses all three.
 test-update = ["zerohead-core/test-version", "zerohead-update/test-support"]
+# Only for the browser E2E test of Composio: lets `serve` read `ZEROHEAD_TEST_COMPOSIO_URL`
+# (loopback only). Never in a release: `scripts/check-release-features.sh` refuses it.
+test-composio = ["zerohead-server/test-composio"]
 
 [dependencies]
 zerohead-core.workspace = true

@@ -1,0 +1,245 @@
+import { useRef, useState } from "react";
+import { KeyRound, Plug, Trash2 } from "lucide-react";
+import {
+  useComposioStatus,
+  useRemoveComposioKey,
+  useSetComposioKey,
+  useTestComposioKey,
+} from "../api/hooks";
+import { useApi } from "../api/provider";
+import { hasComposio } from "../api/serverInfo";
+import { canChangeComposioKey } from "../lib/composio";
+import { formatErrorMessage } from "../lib/errors";
+import { formatTimestamp } from "../lib/format";
+import { Button, Card, Field, InlineAlert, Input } from "./ui";
+
+/**
+ * Settings → Composio (`plan/11` milestones 1 and 4): the owner's own Composio project key,
+ * sealed on the computer and never shown again. Hidden below COMPOSIO_API_LEVEL; read-only in
+ * remote (hosted or other-computer) sessions.
+ */
+export function ComposioCard() {
+  const { connection, hosted, isRemote } = useApi();
+  const statusQuery = useComposioStatus();
+  const setKey = useSetComposioKey();
+  const removeKey = useRemoveComposioKey();
+  const testKey = useTestComposioKey();
+
+  const [apiKey, setApiKey] = useState("");
+  const [replacing, setReplacing] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [problem, setProblem] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const lock = useRef(false);
+
+  if (!hasComposio(connection.server)) return null;
+
+  const status = statusQuery.data;
+  const keySet = status?.key.set ?? false;
+  const mayChange = canChangeComposioKey({ hosted, isRemote });
+  const busy = setKey.isPending || removeKey.isPending || testKey.isPending;
+
+  async function save(event: React.FormEvent) {
+    event.preventDefault();
+    if (lock.current) return;
+    const trimmed = apiKey.trim();
+    if (!trimmed) return;
+    lock.current = true;
+    setProblem(null);
+    setNotice(null);
+    try {
+      await setKey.mutateAsync({ api_key: trimmed });
+      setApiKey("");
+      setReplacing(false);
+      setNotice("Key saved and verified with Composio.");
+    } catch (err) {
+      setProblem(formatErrorMessage(err, "Could not save the Composio API key."));
+    } finally {
+      lock.current = false;
+    }
+  }
+
+  async function runTest() {
+    if (lock.current) return;
+    lock.current = true;
+    setProblem(null);
+    setNotice(null);
+    try {
+      const res = await testKey.mutateAsync();
+      if (res.ok) {
+        setNotice("Key is working.");
+      } else {
+        setProblem(res.status.error ?? "Composio rejected the saved key.");
+      }
+    } catch (err) {
+      setProblem(formatErrorMessage(err, "Could not test the Composio key."));
+    } finally {
+      lock.current = false;
+    }
+  }
+
+  async function confirmRemoveKey() {
+    if (lock.current) return;
+    lock.current = true;
+    setProblem(null);
+    setNotice(null);
+    try {
+      await removeKey.mutateAsync();
+      setConfirmRemove(false);
+      setReplacing(false);
+      setNotice("Composio key removed.");
+    } catch (err) {
+      setProblem(formatErrorMessage(err, "Could not remove the Composio key."));
+    } finally {
+      lock.current = false;
+    }
+  }
+
+  return (
+    <Card className="space-y-3 p-4" data-testid="composio-card">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
+          <Plug className="h-4 w-4 text-[var(--text-muted)]" aria-hidden="true" />
+          Composio
+        </h2>
+        <span
+          data-testid="composio-key-state"
+          className={`rounded px-1.5 py-0.5 text-xs font-semibold ${
+            keySet
+              ? "bg-[var(--success-soft)] text-[var(--success)]"
+              : "bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
+          }`}
+        >
+          {status ? (keySet ? "Set" : "Not set") : "Checking…"}
+        </span>
+      </div>
+
+      <p className="text-xs leading-relaxed text-[var(--text-secondary)]">
+        Connect Gmail, Google Calendar, Slack, GitHub, Linear, Notion and other apps through your
+        own Composio project. zerohead seals your project key on this computer and never sends it
+        back to the app.
+      </p>
+
+      {status?.verified_at ? (
+        <p className="text-xs text-[var(--text-muted)] tabular-nums">
+          Last verified {formatTimestamp(status.verified_at)}.
+        </p>
+      ) : null}
+
+      {status?.error ? <InlineAlert>{status.error}</InlineAlert> : null}
+      {problem ? <InlineAlert>{problem}</InlineAlert> : null}
+      {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
+
+      {!mayChange ? (
+        <p className="text-xs text-[var(--text-secondary)]">
+          Do this on the computer itself. You can see whether a key is set from here, and not
+          change it.
+        </p>
+      ) : !keySet || replacing ? (
+        <form onSubmit={(event) => void save(event)} className="space-y-3">
+          <Field
+            label="Composio API key"
+            htmlFor="composio-api-key"
+            hint="Typed once. Verified with Composio, then sealed on this computer and never shown again."
+          >
+            <Input
+              id="composio-api-key"
+              type="password"
+              autoComplete="new-password"
+              value={apiKey}
+              required
+              disabled={busy}
+              onChange={(event) => setApiKey(event.target.value)}
+            />
+          </Field>
+          <div className="flex flex-wrap gap-2">
+            <Button type="submit" size="sm" variant="primary" disabled={busy || !apiKey.trim()}>
+              <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+              {setKey.isPending ? "Checking…" : "Save and test key"}
+            </Button>
+            {replacing ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => {
+                  setApiKey("");
+                  setReplacing(false);
+                }}
+              >
+                Cancel
+              </Button>
+            ) : null}
+          </div>
+        </form>
+      ) : (
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => void runTest()}
+            >
+              {testKey.isPending ? "Testing…" : "Test key"}
+            </Button>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={busy}
+              onClick={() => {
+                setProblem(null);
+                setNotice(null);
+                setConfirmRemove(false);
+                setReplacing(true);
+              }}
+            >
+              Replace key
+            </Button>
+            {!confirmRemove ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => {
+                  setProblem(null);
+                  setNotice(null);
+                  setConfirmRemove(true);
+                }}
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Remove key
+              </Button>
+            ) : null}
+          </div>
+          {confirmRemove ? (
+            <div className="space-y-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-subtle)] p-3">
+              <p className="text-xs text-[var(--text)]">
+                Remove the Composio key? Agents will not be able to run Composio tools until you
+                save a key again.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={busy}
+                  onClick={() => setConfirmRemove(false)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  size="sm"
+                  variant="danger"
+                  disabled={busy}
+                  onClick={() => void confirmRemoveKey()}
+                >
+                  {removeKey.isPending ? "Removing…" : "Confirm remove"}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      )}
+    </Card>
+  );
+}

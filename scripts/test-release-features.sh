@@ -37,6 +37,10 @@ expect refused "updater,zerohead-update/test-support" "test-support"
 expect refused "embedded-web,updater,test-update" "test-update"
 expect refused "updater,test-update" "test-update"
 expect refused "embedded-web,updater,zerohead-core/test-version" "test-version"
+# Composio test override features must never enter a release.
+expect refused "embedded-web,updater,test-composio" "test-composio"
+expect refused "embedded-web,updater,zerohead-connectors/test-support" "test-support"
+expect refused "embedded-web,updater,zerohead-server/test-composio" "test-composio"
 # No updater, with and without `test-support`.
 expect refused "embedded-web" "updater feature"
 expect refused "embedded-web,zerohead-update/test-support" "updater feature"

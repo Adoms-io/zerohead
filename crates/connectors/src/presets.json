@@ -52,51 +52,5 @@
       "Which kinds of personal access token the hosted server accepts, and which scopes each tool needs. The documentation read for this preset shows the token in an Authorization: Bearer header and nothing more.",
       "Which protocol revision the hosted server speaks. The client handles both the current one and the older handshake."
     ]
-  },
-  {
-    "id": "slack",
-    "name": "Slack",
-    "status": "waiting_on_oauth",
-    "status_note": "Slack's server only accepts tokens from an OAuth sign-in through a Slack app with a client ID and secret, and the app must be internal to the workspace or published in the Slack Marketplace. zerohead has no OAuth sign-in in this version.",
-    "servers": [
-      {"slug": "slack", "name": "Slack", "url": "https://mcp.slack.com/mcp"}
-    ],
-    "auth": {"type": "bearer"},
-    "credential": "A Slack user token from the OAuth sign-in of the owner's own Slack app.",
-    "headers": {},
-    "read_tools": [],
-    "write_tools": [],
-    "docs": ["https://docs.slack.dev/ai/slack-mcp-server/"],
-    "unconfirmed": [
-      "Whether a user token copied from the settings page of the owner's own internal Slack app is accepted when pasted as a bearer token. If it is, this preset works today.",
-      "The tools' names. Slack's documentation describes what the tools do (search, read a channel, send a message, canvases, and so on) but not what they are called, so the preset names none and every call needs approval."
-    ]
-  },
-  {
-    "id": "google_workspace",
-    "name": "Google Workspace",
-    "status": "waiting_on_oauth",
-    "status_note": "Google's servers only accept OAuth 2.0 access tokens from the owner's own Google Cloud OAuth client, and those expire quickly, so a pasted token stops working soon after. zerohead has no OAuth sign-in or token refresh in this version. Google's servers also ask a person to confirm sensitive actions through MCP form elicitation, which this version declines.",
-    "servers": [
-      {"slug": "gmail", "name": "Gmail", "url": "https://gmailmcp.googleapis.com/mcp/v1"},
-      {"slug": "gdrive", "name": "Google Drive", "url": "https://drivemcp.googleapis.com/mcp/v1"},
-      {"slug": "gdocs", "name": "Google Docs", "url": "https://docsmcp.googleapis.com/mcp/v1"},
-      {"slug": "gsheets", "name": "Google Sheets", "url": "https://sheetsmcp.googleapis.com/mcp/v1"},
-      {"slug": "gslides", "name": "Google Slides", "url": "https://slidesmcp.googleapis.com/mcp/v1"},
-      {"slug": "gcalendar", "name": "Google Calendar", "url": "https://calendarmcp.googleapis.com/mcp/v1"},
-      {"slug": "gchat", "name": "Google Chat", "url": "https://chatmcp.googleapis.com/mcp/v1"},
-      {"slug": "gpeople", "name": "Google People", "url": "https://people.googleapis.com/mcp/v1"}
-    ],
-    "auth": {"type": "bearer"},
-    "credential": "An OAuth 2.0 access token for the owner's Google account, from an OAuth client the owner creates in Google Cloud.",
-    "headers": {},
-    "read_tools": [],
-    "write_tools": [],
-    "docs": ["https://developers.google.com/workspace/guides/configure-mcp-servers"],
-    "unconfirmed": [
-      "The tools' names on each server. They were not read for this preset, so it names none and every call needs approval.",
-      "How long an access token lasts. Google's usual lifetime is one hour; the page read for this preset does not say.",
-      "Whether a client that declines elicitation can use the sensitive tools at all."
-    ]
   }
 ]

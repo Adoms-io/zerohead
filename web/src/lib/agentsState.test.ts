@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Agent, AgentHold, Approval, Budget, MemoryProposal, Run } from "../api/types";
+import type { Agent, AgentHold, Approval, Budget, Connector, MemoryProposal, Run } from "../api/types";
 import {
   agentLine,
   computeAgentsState,
@@ -415,5 +415,54 @@ describe("an agent tool that is not connected", () => {
       waitingFor: tools[0]!,
     });
     expect(line).toEqual({ text: "Claude Code is not connected", needsYou: true, ring: "you" });
+  });
+});
+
+describe("an expired Composio account", () => {
+  const composio = (
+    id: string,
+    name: string,
+    status: "active" | "pending" | "expired" | "failed" | "disconnected",
+    enabled = true,
+  ): Connector => ({
+    id,
+    kind: "composio",
+    slug: name.toLowerCase(),
+    name,
+    url: "",
+    auth: { type: "none" },
+    headers: {},
+    enabled,
+    approval: { type: "always" },
+    preset: null,
+    credential_set: false,
+    composio: {
+      toolkit: name.toLowerCase(),
+      version: "20260101_00",
+      account_id: "ca-1",
+      account_status: status,
+    },
+    created_at: 1,
+    updated_at: 1,
+  });
+
+  it("needs the owner for an enabled expired Composio connector and ignores active, pending, unfinished (failed) or disabled ones", () => {
+    const result = computeAgentsState(
+      input({
+        connectors: [
+          composio("c-gmail", "Gmail", "expired", true),
+          composio("c-slack", "Slack", "active", true),
+          composio("c-linear", "Linear", "pending", true),
+          composio("c-github", "GitHub", "failed", true),
+          composio("c-notion", "Notion", "expired", false),
+        ],
+      }),
+    );
+    expect(result.state).toBe("needs");
+    expect(result.needs.map((n) => n.kind)).toEqual(["composio_expired"]);
+    expect(result.needs[0]).toMatchObject({
+      kind: "composio_expired",
+      connector: { id: "c-gmail", name: "Gmail" },
+    });
   });
 });

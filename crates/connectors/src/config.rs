@@ -10,6 +10,7 @@ use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::composio::{ComposioTarget, validate_composio_key};
 use crate::secret::{MIN_SECRET_LEN, Redactor, Secret};
 
 /// Every tool that comes from a connector is exposed under a name that starts with this.
@@ -154,6 +155,7 @@ fn enabled_by_default() -> bool {
 pub struct Connector {
     config: ConnectorConfig,
     credential: Option<Secret>,
+    composio: Option<ComposioTarget>,
 }
 
 impl Connector {
@@ -204,7 +206,46 @@ impl Connector {
                 return Err(ConfigError::HeaderValue(name.clone()));
             }
         }
-        Ok(Self { config, credential })
+        Ok(Self {
+            config,
+            credential,
+            composio: None,
+        })
+    }
+
+    /// Builds a Composio toolkit connector. Its credential is the install's Composio project API
+    /// key so every redactor and argument check automatically scrubs it alongside MCP credentials.
+    pub fn new_composio(
+        mut config: ConnectorConfig,
+        target: ComposioTarget,
+        api_key: Secret,
+    ) -> Result<Self, ConfigError> {
+        check_id(&config.id)?;
+        if !valid_slug(&config.slug) {
+            return Err(ConfigError::Slug);
+        }
+        if !valid_label(&config.name, MAX_NAME) {
+            return Err(ConfigError::Name);
+        }
+        if !valid_label(&target.toolkit, MAX_NAME)
+            || !valid_label(&target.version, MAX_NAME)
+            || !valid_label(&target.user_id, MAX_ID)
+        {
+            return Err(ConfigError::Name);
+        }
+        validate_composio_key(&api_key)?;
+        config.url.clear();
+        config.auth = AuthScheme::None;
+        config.headers.clear();
+        Ok(Self {
+            config,
+            credential: Some(api_key),
+            composio: Some(target),
+        })
+    }
+
+    pub fn composio(&self) -> Option<&ComposioTarget> {
+        self.composio.as_ref()
     }
 
     pub fn config(&self) -> &ConnectorConfig {
@@ -379,6 +420,29 @@ impl Access {
                 GrantScope::Connector => true,
                 GrantScope::Tools(tools) => tools.contains(tool),
             })
+    }
+
+    /// If `agent_id`'s grants on `connector_id` only name specific tools (never the whole
+    /// connector), returns those tool names. Returns `None` if a whole-connector grant applies.
+    pub(crate) fn granted_tool_names(
+        &self,
+        agent_id: &str,
+        connector_id: &str,
+    ) -> Option<Vec<String>> {
+        let mut names = BTreeSet::new();
+        for grant in self
+            .grants
+            .iter()
+            .filter(|g| g.agent_id == agent_id && g.connector_id == connector_id)
+        {
+            match &grant.scope {
+                GrantScope::Connector => return None,
+                GrantScope::Tools(tools) => {
+                    names.extend(tools.iter().cloned());
+                }
+            }
+        }
+        Some(names.into_iter().collect())
     }
 
     /// Redacts the credential of every connector of the company, not just the one in use, so

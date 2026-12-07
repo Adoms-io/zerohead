@@ -172,6 +172,7 @@ pub fn describe_test_failure(kind: &str, detail: &str) -> String {
         "timed_out" => "The server took too long.",
         "cancelled" => "The test was cancelled.",
         "unauthorized" => "The server refused the credential.",
+        "not_found" => "The server could not find that resource.",
         "unreachable" => "The server could not be reached.",
         "protocol" => "The server did not answer the way an MCP server does.",
         "too_large" => "The server sent more than zerohead accepts.",
@@ -1943,6 +1944,7 @@ mod tests {
     pub(crate) fn connector(id: &str, name: &str, approval: ConnectorApproval) -> Connector {
         Connector {
             id: ConnectorId::from(id),
+            kind: zerohead_core::ConnectorKind::Mcp,
             slug: suggest_slug(name),
             name: name.into(),
             url: "http://127.0.0.1:9/mcp".into(),
@@ -1952,6 +1954,7 @@ mod tests {
             approval,
             preset: None,
             credential_set: true,
+            composio: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -1989,6 +1992,7 @@ mod tests {
                     exposed_name: format!("x_demo_{t}"),
                     description: "does a thing".into(),
                     needs_approval: true,
+                    read_only: false,
                 })
                 .collect(),
             skipped: vec![],

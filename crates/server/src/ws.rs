@@ -232,6 +232,7 @@ pub(crate) async fn serve<T: Transport>(
     let mut events = state.engine.subscribe();
     let mut install_events = state.connect.subscribe();
     let mut update_events = state.updates.subscribe();
+    let mut composio_events = state.composio.subscribe();
     let mut remote_lists = state.connect.subscribe_remotes();
     let mut revoked = state.revoked.subscribe();
     let login_deadline = tokio::time::Instant::now() + LOGIN_TIMEOUT;
@@ -286,7 +287,17 @@ pub(crate) async fn serve<T: Transport>(
                     && let Ok(request) = serde_json::from_str::<Request>(text.as_str())
                     && (matches!(
                         request.method.as_str(),
-                        "connectors.test" | "harness.check" | "harness.connect"
+                        "connectors.test"
+                            | "harness.check"
+                            | "harness.connect"
+                            | "composio.set_key"
+                            | "composio.test_key"
+                            | "composio.toolkits"
+                            | "composio.connect"
+                            | "composio.accounts"
+                            | "composio.disconnect"
+                            | "composio.toolkit_tools"
+                            | "composio.update_version"
                     ) || (request.method == "update.check" && !session.remote))
                 {
                     let Some(slot) = TestSlot::take(&tests_running) else {
@@ -301,10 +312,11 @@ pub(crate) async fn serve<T: Transport>(
                     };
                     let (state, answers) = (state.clone(), answers.clone());
                     let cancel = tests_cancel.child_token();
+                    let remote = session.remote;
                     tokio::spawn(async move {
                         // The slot is given back when this task ends, however it ends.
                         let _slot = slot;
-                        let response = run_slow(&state, &device, request, &cancel).await;
+                        let response = run_slow(&state, &device, request, remote, &cancel).await;
                         let _ = answers.send(response);
                     });
                     continue;
@@ -399,6 +411,26 @@ pub(crate) async fn serve<T: Transport>(
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => return Stop::Ended(Ended::ServerStopping),
             },
+            event = composio_events.recv() => match event {
+                Ok(status) => {
+                    let Some(device) = &session.device else { continue };
+                    if !still_there(state, device, &mut checked_at).await {
+                        return Stop::Ended(Ended::Revoked);
+                    }
+                    session.seq += 1;
+                    let frame = InstallEventFrame {
+                        seq: session.seq,
+                        event: InstallEvent::ComposioChanged {
+                            status: Box::new(status),
+                        },
+                    };
+                    if send(transport, &frame).await.is_err() {
+                        return Stop::Ended(Ended::Gone);
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return Stop::Ended(Ended::ServerStopping),
+            },
             event = remote_lists.recv() => match event {
                 Ok(remotes) => {
                     // A relay session manages nothing on this computer, and neither does a
@@ -478,12 +510,46 @@ async fn run_slow(
     state: &AppState,
     device: &DeviceId,
     request: Request,
+    remote: bool,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> zerohead_core::Response {
     match request.method.as_str() {
         "connectors.test" => run_test(state, device, request, cancel).await,
         "update.check" => run_update_check(state, device, request, cancel).await,
+        m if m.starts_with("composio.") => {
+            run_composio(state, device, request, remote, cancel).await
+        }
         _ => run_harness(state, device, request, cancel).await,
+    }
+}
+
+async fn run_composio(
+    state: &AppState,
+    device: &DeviceId,
+    request: Request,
+    remote: bool,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> zerohead_core::Response {
+    let id = request.id.clone();
+    let method = request.method.clone();
+    let raw = request
+        .params
+        .unwrap_or_else(|| Value::Object(Default::default()));
+    let outcome = async {
+        let (checked, device) = (state.clone(), device.clone());
+        blocking(move || {
+            if !checked.store.device_exists(&device)? {
+                return Err(RpcError::unauthenticated("this device was revoked").into());
+            }
+            Ok(())
+        })
+        .await?;
+        crate::composio::dispatch(state, &method, raw, remote, cancel).await
+    }
+    .await;
+    match outcome {
+        Ok(result) => zerohead_core::Response::success(id, result),
+        Err(Failure(error)) => zerohead_core::Response::failure(id, error),
     }
 }
 
@@ -839,6 +905,18 @@ async fn handle(
             })
             .await?;
             crate::connect::remotes::dispatch(&state, &method, raw, session.remote).await
+        }
+        "composio.status" | "composio.remove_key" => {
+            let checked = state.clone();
+            blocking(move || {
+                if !checked.store.device_exists(&device)? {
+                    return Err(RpcError::unauthenticated("this device was revoked").into());
+                }
+                Ok(())
+            })
+            .await?;
+            let cancel = state.shutdown.child_token();
+            crate::composio::dispatch(&state, &method, raw, session.remote, &cancel).await
         }
         _ => {
             blocking(move || {

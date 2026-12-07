@@ -8,4 +8,8 @@ export type ConnectorToolInfo = { name: string,
 /**
  * What an agent calls it: `x_<slug>_<name>`.
  */
-exposed_name: string, description: string, needs_approval: boolean, };
+exposed_name: string, description: string, needs_approval: boolean, 
+/**
+ * Hint from Composio that this tool only reads. False for MCP tools.
+ */
+read_only: boolean, };

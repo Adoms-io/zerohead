@@ -4,6 +4,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
+use crate::composio::*;
 use crate::connect::{ConnectStatus, RemoteBinding, RemoteComputer};
 use crate::connectors::*;
 use crate::governance::*;
@@ -126,7 +127,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 85] = [
+pub const METHODS: [&str; 95] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -212,6 +213,16 @@ pub const METHODS: [&str; 85] = [
     "harness.disconnect",
     "harness.install",
     "harness.waiting",
+    "composio.status",
+    "composio.set_key",
+    "composio.remove_key",
+    "composio.test_key",
+    "composio.toolkits",
+    "composio.connect",
+    "composio.accounts",
+    "composio.disconnect",
+    "composio.toolkit_tools",
+    "composio.update_version",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -1293,6 +1304,26 @@ pub struct Methods {
     pub update_apply: MethodDef<Empty, UpdateStatus>,
     #[ts(rename = "update.set_mode")]
     pub update_set_mode: MethodDef<UpdateSetModeParams, UpdateStatus>,
+    #[ts(rename = "composio.status")]
+    pub composio_status: MethodDef<Empty, ComposioStatus>,
+    #[ts(rename = "composio.set_key")]
+    pub composio_set_key: MethodDef<ComposioSetKeyParams, ComposioSetKeyResult>,
+    #[ts(rename = "composio.remove_key")]
+    pub composio_remove_key: MethodDef<Empty, ComposioStatus>,
+    #[ts(rename = "composio.test_key")]
+    pub composio_test_key: MethodDef<Empty, ComposioTestKeyResult>,
+    #[ts(rename = "composio.toolkits")]
+    pub composio_toolkits: MethodDef<ComposioToolkitsParams, ComposioToolkitsResult>,
+    #[ts(rename = "composio.connect")]
+    pub composio_connect: MethodDef<ComposioConnectParams, ComposioConnectResult>,
+    #[ts(rename = "composio.accounts")]
+    pub composio_accounts: MethodDef<ComposioAccountsParams, ComposioAccountsResult>,
+    #[ts(rename = "composio.disconnect")]
+    pub composio_disconnect: MethodDef<ComposioDisconnectParams, ConnectorResult>,
+    #[ts(rename = "composio.toolkit_tools")]
+    pub composio_toolkit_tools: MethodDef<ComposioToolkitToolsParams, ComposioToolkitToolsResult>,
+    #[ts(rename = "composio.update_version")]
+    pub composio_update_version: MethodDef<ComposioUpdateVersionParams, ConnectorResult>,
 }
 
 #[cfg(test)]

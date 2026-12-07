@@ -4600,10 +4600,88 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_composio_connector_names_archived_and_deleted_agents_from_known() {
+        // plan/11 with plan/12: a Composio toolkit's page names an archived agent's inert grant
+        // by its name and a deleted agent's call as "Bo, deleted", through `known()`.
+        use crate::connectors::CallLog;
+        use zerohead_core::composio::{ComposioAccountStatus, ConnectorComposio};
+        use zerohead_core::connectors::{
+            ConnectorCall, ConnectorCallStatus, ConnectorGrant, ConnectorGrantScope,
+        };
+        use zerohead_core::{ConnectorCallId, ConnectorId};
+
+        let mut app = sample_app();
+        app.screen = Screen::Connectors;
+        let template = app.company_data.agents[0].clone();
+        let mut cy = template.clone();
+        cy.id = AgentId::from("a3");
+        cy.name = "Cy".into();
+        cy.archived_at = Some(NOW_2026 - 60_000);
+        let mut bo = template;
+        bo.id = AgentId::from("a2");
+        bo.name = "Bo".into();
+        bo.archived_at = Some(NOW_2026 - 120_000);
+        bo.deleted_at = Some(NOW_2026 - 60_000);
+        app.company_data.archived_agents = vec![cy];
+        app.company_data.deleted_agents = vec![crate::state::as_deleted(bo)];
+
+        let mut gmail = m7_connector("k1", "Gmail");
+        gmail.kind = zerohead_core::ConnectorKind::Composio;
+        gmail.composio = Some(ConnectorComposio {
+            toolkit: "gmail".into(),
+            version: "20260101_00".into(),
+            account_id: Some("ca-1".into()),
+            account_status: ComposioAccountStatus::Active,
+        });
+        app.connectors.list = Some(vec![gmail]);
+        app.connectors.presets = Some(vec![]);
+        app.connectors.grants = Some(vec![ConnectorGrant {
+            agent_id: AgentId::from("a3"),
+            connector_id: ConnectorId::from("k1"),
+            scope: ConnectorGrantScope::Connector,
+            created_at: 1,
+        }]);
+        app.connectors.open = Some(ConnectorId::from("k1"));
+        app.connectors.calls.insert(
+            ConnectorId::from("k1"),
+            CallLog {
+                items: vec![ConnectorCall {
+                    id: ConnectorCallId::from("c1"),
+                    run_id: None,
+                    agent_id: AgentId::from("a2"),
+                    exposed_name: "x_gmail_GMAIL_FETCH_EMAILS".into(),
+                    connector_id: Some(ConnectorId::from("k1")),
+                    tool: Some("GMAIL_FETCH_EMAILS".into()),
+                    started_at: NOW_2026 - 3_600_000,
+                    duration_ms: 90,
+                    status: ConnectorCallStatus::Ok,
+                    detail: None,
+                    approved: false,
+                    approval_id: None,
+                    arguments_digest: "e".into(),
+                    arguments_summary: String::new(),
+                    result_summary: None,
+                    result_bytes: None,
+                    created_at: NOW_2026 - 3_600_000,
+                }],
+                next: None,
+                loaded: true,
+                loading: false,
+                error: None,
+            },
+        );
+        let text = render_text_at(&app, 120, 40, NOW_2026);
+        assert!(text.contains("Cy  ·"), "{text}");
+        assert!(text.contains("Bo, deleted  GMAIL_FETCH_EMAILS"), "{text}");
+        assert!(!text.contains("Agent a2"), "{text}");
+    }
+
     fn m7_connector(id: &str, name: &str) -> zerohead_core::connectors::Connector {
         use zerohead_core::connectors::{Connector, ConnectorApproval, ConnectorAuth};
         Connector {
             id: zerohead_core::ConnectorId::from(id),
+            kind: zerohead_core::ConnectorKind::Mcp,
             slug: crate::connectors::suggest_slug(name),
             name: name.into(),
             url: "https://example.test/mcp/".into(),
@@ -4613,6 +4691,7 @@ mod tests {
             approval: ConnectorApproval::Always,
             preset: None,
             credential_set: true,
+            composio: None,
             created_at: 1,
             updated_at: 1,
         }
@@ -4709,12 +4788,14 @@ mod tests {
                         exposed_name: "x_github_list_issues".into(),
                         description: "Lists issues.\u{1b}[31m  Reads only.".into(),
                         needs_approval: false,
+                        read_only: false,
                     },
                     ConnectorToolInfo {
                         name: "create_issue".into(),
                         exposed_name: "x_github_create_issue".into(),
                         description: "Opens an issue.".into(),
                         needs_approval: true,
+                        read_only: false,
                     },
                 ],
                 skipped: vec![],

@@ -35,7 +35,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::catalog::{Catalog, catalog};
+use crate::catalog::{Catalog, catalog, catalog_composio};
+use crate::composio::{COMPOSIO_BASE_URL, ComposioClient, normalize_composio_tool};
 use crate::config::{Connector, Limits};
 use crate::secret::{Redactor, Shape};
 
@@ -61,6 +62,8 @@ pub enum FailureKind {
     Cancelled,
     /// The server refused the credential, or it has expired.
     Unauthorized,
+    /// The server reported that the requested resource does not exist or is gone (HTTP 404/410).
+    NotFound,
     /// The server could not be reached, or the connection broke.
     Unreachable,
     /// The server answered with something that is not the protocol, or with a protocol error.
@@ -97,6 +100,14 @@ impl Failure {
             detail: detail.into(),
         }
     }
+
+    pub(crate) fn new_pub(kind: FailureKind, stage: Stage, detail: impl Into<String>) -> Self {
+        Self::new(kind, stage, detail)
+    }
+
+    pub(crate) fn protocol(stage: Stage, detail: impl Into<String>) -> Self {
+        Self::new(FailureKind::Protocol, stage, detail)
+    }
 }
 
 #[cfg(test)]
@@ -130,7 +141,7 @@ mod tests {
 
 /// The HTTP client every connector shares. It follows no redirects, so a credential is never
 /// sent anywhere but the address the owner gave, and it uses no proxy.
-fn http_client(limits: &Limits) -> Result<reqwest::Client, reqwest::Error> {
+pub(crate) fn http_client(limits: &Limits) -> Result<reqwest::Client, reqwest::Error> {
     // rustls needs a crypto provider chosen once per process. If the program already chose
     // one, that choice stands and this does nothing.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -153,6 +164,7 @@ struct Inner {
     runtime: Option<tokio::runtime::Runtime>,
     http: reqwest::Client,
     limits: Limits,
+    composio_base_url: String,
 }
 
 impl Drop for Inner {
@@ -207,6 +219,18 @@ impl<T> Drop for AbortOnDrop<T> {
 
 impl Upstream {
     pub(crate) fn new(limits: Limits) -> Result<Self, String> {
+        Self::with_base(limits, COMPOSIO_BASE_URL.to_owned())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn with_composio_base_url(
+        limits: Limits,
+        composio_base_url: String,
+    ) -> Result<Self, String> {
+        Self::with_base(limits, composio_base_url)
+    }
+
+    fn with_base(limits: Limits, composio_base_url: String) -> Result<Self, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("zerohead-connectors")
@@ -225,8 +249,18 @@ impl Upstream {
                 runtime: Some(runtime),
                 http,
                 limits,
+                composio_base_url,
             }),
         })
+    }
+
+    /// A Composio client sharing this gateway's HTTP client, limits and base address.
+    pub(crate) fn composio_client(&self) -> ComposioClient {
+        ComposioClient::with_http_and_base(
+            self.inner.http.clone(),
+            self.inner.composio_base_url.clone(),
+            self.inner.limits.clone(),
+        )
     }
 
     /// Runs `work` on the silent runtime and waits for it. `work` is given a [`Progress`]
@@ -262,9 +296,55 @@ impl Upstream {
         redactor: &Redactor,
         cancel: &CancellationToken,
     ) -> Result<Catalog, Failure> {
+        self.catalog_filtered(connector, None, None, redactor, cancel)
+            .await
+    }
+
+    /// Connects, reads the tool list (optionally narrowed by `tool_slugs` or `search` for
+    /// Composio connectors) and closes.
+    pub(crate) async fn catalog_filtered(
+        &self,
+        connector: &Connector,
+        tool_slugs: Option<Vec<String>>,
+        search: Option<String>,
+        redactor: &Redactor,
+        cancel: &CancellationToken,
+    ) -> Result<Catalog, Failure> {
         let (inner, connector) = (self.inner.clone(), connector.clone());
         let (redactor, cancel) = (redactor.clone(), cancel.clone());
         self.quietly(|progress| async move {
+            if let Some(target) = connector.composio() {
+                progress.enter(Stage::List);
+                let Some(api_key) = connector.credential() else {
+                    return Err(Failure::new(
+                        FailureKind::Unauthorized,
+                        Stage::Connect,
+                        "no Composio API key is set",
+                    ));
+                };
+                let client = ComposioClient::with_http_and_base(
+                    inner.http.clone(),
+                    inner.composio_base_url.clone(),
+                    inner.limits.clone(),
+                );
+                let raw = client
+                    .list_tools_raw(
+                        api_key,
+                        target,
+                        tool_slugs.as_deref(),
+                        search.as_deref(),
+                        &redactor,
+                        &cancel,
+                    )
+                    .await?;
+                let normalized: Vec<Value> = raw.iter().map(normalize_composio_tool).collect();
+                return Ok(catalog_composio(
+                    &connector.config().slug,
+                    &normalized,
+                    &inner.limits,
+                    &redactor,
+                ));
+            }
             let (session, catalog) = inner
                 .open(&connector, &redactor, &cancel, &progress)
                 .await?;
@@ -289,6 +369,47 @@ impl Upstream {
         let (inner, connector, tool) = (self.inner.clone(), connector.clone(), tool.to_owned());
         let (redactor, cancel) = (redactor.clone(), cancel.clone());
         self.quietly(|progress| async move {
+            if let Some(target) = connector.composio() {
+                let Some(api_key) = connector.credential() else {
+                    return Err(Failure::new(
+                        FailureKind::Unauthorized,
+                        Stage::Connect,
+                        "no Composio API key is set",
+                    ));
+                };
+                let client = ComposioClient::with_http_and_base(
+                    inner.http.clone(),
+                    inner.composio_base_url.clone(),
+                    inner.limits.clone(),
+                );
+                progress.enter(Stage::List);
+                let wanted = [tool.clone()];
+                let raw = client
+                    .list_tools_raw(api_key, target, Some(&wanted), None, &redactor, &cancel)
+                    .await?;
+                let normalized: Vec<Value> = raw.iter().map(normalize_composio_tool).collect();
+                let listed = catalog_composio(
+                    &connector.config().slug,
+                    &normalized,
+                    &inner.limits,
+                    &redactor,
+                );
+                if !listed.tools.iter().any(|t| t.name == tool) {
+                    return Ok(None);
+                }
+                if target.connected_account_id.is_none() {
+                    return Err(Failure::new(
+                        FailureKind::Unauthorized,
+                        Stage::Connect,
+                        "this toolkit is not signed in; connect or reconnect it in Connectors",
+                    ));
+                }
+                progress.enter(Stage::Call);
+                let out = client
+                    .execute_tool_raw(api_key, target, &tool, arguments, &redactor, &cancel)
+                    .await?;
+                return Ok(Some(out));
+            }
             let (session, catalog) = inner
                 .open(&connector, &redactor, &cancel, &progress)
                 .await?;

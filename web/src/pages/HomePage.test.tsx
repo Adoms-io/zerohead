@@ -10,6 +10,7 @@ const ROUTES = [
   { path: "approvals/:approvalId", element: <div>Approval page</div> },
   { path: "runs/:runId", element: <div>Run page</div> },
   { path: "memory/proposals", element: <div>Proposals page</div> },
+  { path: "connectors/:connectorId", element: <div>Connector page</div> },
 ];
 
 const NOW = Date.now();
@@ -396,5 +397,46 @@ describe("Home", () => {
       expect(screen.queryByTestId("home-update-hold")).toBeNull();
       expect(calls.some((c) => c.method === "update.status")).toBe(false);
     });
+  });
+
+  it("shows an expired Composio account as needing the owner with a Reconnect link", async () => {
+    await home(
+      {
+        "agents.list": () => ({ agents: [ADA] }),
+        "connectors.list": () => ({
+          connectors: [
+            {
+              id: "conn-gmail",
+              kind: "composio",
+              slug: "gmail",
+              name: "Gmail",
+              url: "",
+              auth: { type: "none" },
+              headers: {},
+              enabled: true,
+              approval: { type: "always" },
+              preset: null,
+              credential_set: false,
+              composio: {
+                toolkit: "gmail",
+                version: "20260101_00",
+                account_id: "ca-1",
+                account_status: "expired",
+              },
+              created_at: 1,
+              updated_at: 1,
+            },
+          ],
+        }),
+      },
+      11,
+    );
+    await waitFor(() => expect(title()).toHaveTextContent("One thing needs you."));
+    const needs = screen.getByRole("region", { name: "What needs you" });
+    expect(within(needs).getByRole("listitem")).toHaveTextContent(
+      "Gmail needs you to sign in again.",
+    );
+    const reconnect = within(needs).getByRole("link", { name: "Reconnect" });
+    expect(reconnect).toHaveAttribute("href", "/connectors/conn-gmail");
   });
 });

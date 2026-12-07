@@ -5,8 +5,8 @@
  */
 export type ConnectorTestError = { 
 /**
- * `timed_out`, `cancelled`, `unauthorized`, `unreachable`, `protocol`, `too_large` or
- * `unsupported`.
+ * `timed_out`, `cancelled`, `unauthorized`, `not_found`, `unreachable`, `protocol`,
+ * `too_large` or `unsupported`.
  */
 kind: string, 
 /**

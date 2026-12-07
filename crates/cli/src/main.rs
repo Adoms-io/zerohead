@@ -424,12 +424,32 @@ fn main() -> Result<()> {
     }
 }
 
+async fn start_server(config: Config) -> Result<Server> {
+    #[cfg(feature = "test-composio")]
+    if let Ok(url) = std::env::var("ZEROHEAD_TEST_COMPOSIO_URL")
+        && !url.trim().is_empty()
+    {
+        let trimmed = url.trim().to_owned();
+        if !trimmed.starts_with("http://127.0.0.1:") && !trimmed.starts_with("http://localhost:") {
+            anyhow::bail!("ZEROHEAD_TEST_COMPOSIO_URL must be a loopback http:// address");
+        }
+        return Ok(Server::start_with_composio_for_test(
+            config,
+            Default::default(),
+            trimmed,
+            Duration::from_millis(100),
+        )
+        .await?);
+    }
+    Ok(Server::start(config).await?)
+}
+
 async fn serve(config: Config, print_pairing_code: bool) -> Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
     let home = config.home.clone();
-    let server = Server::start(config).await?;
+    let server = start_server(config).await?;
     let address = server.local_address();
     println!("zerohead is listening on http://{address}");
     if !server.address().ip().is_loopback() {

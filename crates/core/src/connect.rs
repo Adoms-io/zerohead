@@ -26,7 +26,10 @@ use crate::ids::{DeviceId, RemoteId};
 /// event).
 /// 10: agents that work on their own (`independent` on `Agent`, `agents.create` and
 /// `agents.update`; `agent_id` on every `memory.*` method and on the `memory.*` events).
-pub const API_LEVEL: u32 = 10;
+/// 11: Composio (`composio.status`, `set_key`, `remove_key`, `test_key`, `toolkits`, `connect`,
+/// `accounts`, `disconnect`, `toolkit_tools`, `update_version`, `composio.changed` event,
+/// `Connector.kind = "composio"` and `Connector.composio`).
+pub const API_LEVEL: u32 = 11;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
@@ -200,6 +203,12 @@ pub enum InstallEvent {
     #[serde(rename = "update.changed")]
     UpdateChanged {
         status: Box<crate::update::UpdateStatus>,
+    },
+    /// The install-level Composio key state changed. Sent to every signed-in connection, remote
+    /// ones included (they may see the state, not set or remove the key).
+    #[serde(rename = "composio.changed")]
+    ComposioChanged {
+        status: Box<crate::composio::ComposioStatus>,
     },
 }
 

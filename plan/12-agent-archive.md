@@ -2,7 +2,7 @@
 
 How the owner retires an agent: archive it (it stops, its work is handed back, and it is deleted for good 30 days later), restore it within those 30 days, or delete it at once from the archive.
 
-> **Status (2026-12-07): approved and built** (API level 9, company migration 0010): store, engine, server, sweep, web app, terminal UI and the docs page, with the tests of §9. The decisions the build made are in §10. The owner asked for it on 2026-12-07: "Add an archive, and once archived (scheduled for deletion in 30 days) once in archive the agent can be deleted directly as well." The owner left every decision below to the build ("build and release on your own").
+> **Status (2026-12-07): approved and built** (API level 9, company migration 0010): store, engine, server, sweep, web app, terminal UI and the docs page, with the tests of §9. The decisions the build made are in §10. Composio connectors (`plan/11`, API level 11) are connectors: the same grant refusal, approval retirement and grant removal apply to them, and their screens name retired agents the same way. The owner asked for it on 2026-12-07: "Add an archive, and once archived (scheduled for deletion in 30 days) once in archive the agent can be deleted directly as well." The owner left every decision below to the build ("build and release on your own").
 
 ## 1. What exists today
 

@@ -201,6 +201,23 @@ export function HomePage() {
           </Slip>
         );
       }
+      case "composio_expired": {
+        const { connector } = item;
+        return (
+          <Slip
+            say={
+              <>
+                <b>{connector.name}</b> needs you to sign in again.
+              </>
+            }
+            meta="Calls to this app fail until you reconnect your account."
+          >
+            <Link to={`/connectors/${connector.id}`} className={main}>
+              Reconnect
+            </Link>
+          </Slip>
+        );
+      }
       case "held_agent": {
         const { agent } = item;
         const budget = budgetOf(agent.id);
