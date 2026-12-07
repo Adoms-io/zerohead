@@ -38,9 +38,31 @@ echo "== the web app"
 pnpm --dir web install --frozen-lockfile
 pnpm --dir web build
 
-echo "== zerohead $version for $target, with the web app inside"
+# The release program updates itself (`updater`) and must be built the way a user gets it:
+# `zerohead-update`'s `test-support` feature adds a way to give another public key and another
+# download address, and only tests may have it (plan/10 §8). Look at the features this very
+# command line builds, before building. `--edges normal,build` leaves out the dev-dependencies
+# that turn `test-support` on for tests.
+features="embedded-web,updater"
+echo "== the features of the release program"
+tree="$(cargo tree --locked -p zerohead --features "$features" --target "$target" \
+  --edges normal,build --prefix none --format '{p} {f}')"
+update_line="$(grep -m1 '^zerohead-update ' <<<"$tree" || true)"
+cli_line="$(grep -m1 '^zerohead v' <<<"$tree" || true)"
+[ -n "$update_line" ] || { echo "the release program does not depend on zerohead-update" >&2; exit 1; }
+case ",${cli_line#* }," in
+  *,updater,*) ;;
+  *) echo "the release program is not built with the updater feature: $cli_line" >&2; exit 1 ;;
+esac
+case ",${update_line#* }," in
+  *,test-support,*) echo "the release program would be built with zerohead-update's test-support: $update_line" >&2; exit 1 ;;
+esac
+echo "$cli_line"
+echo "$update_line"
+
+echo "== zerohead $version for $target, with the web app inside and the updater on"
 CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols \
-  cargo build --release --locked -p zerohead --features embedded-web --target "$target"
+  cargo build --release --locked -p zerohead --features "$features" --target "$target"
 bin="${CARGO_TARGET_DIR:-target}/$target/release/zerohead"
 
 # It must be static, and it must run.
@@ -51,6 +73,14 @@ fi
 [ "$("$bin" --version)" = "zerohead $version" ] || { echo "$bin --version is wrong" >&2; exit 1; }
 # And it must serve the web app that was built into it, not the placeholder page.
 scripts/serves-web-app.sh "$bin"
+# And it must have the updater: a build from source refuses `update --mode`, which writes only to
+# the temporary data folder given (and asks nothing of the network).
+updater_home="$(mktemp -d)"
+trap 'rm -rf "$updater_home"' EXIT
+[ "$("$bin" --home "$updater_home" update --mode auto 2>&1)" = "Updates: automatic." ] \
+  || { echo "$bin was not built with the updater" >&2; exit 1; }
+rm -rf "$updater_home"
+trap - EXIT
 
 echo "== the archive"
 stage="$(mktemp -d)"

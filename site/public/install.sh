@@ -133,13 +133,21 @@ uninstall() {
       say "Your data folder is left as it is."
       exit 1
     fi
+    remove_update_leftovers
     say "zerohead is not installed in $install_dir, so there is nothing to remove."
     return
   fi
   # This stops and removes the service and says where its data is.
   "$program" service uninstall </dev/null || fail "The service could not be removed (see above), so the program was kept."
   rm -f "$program"
+  remove_update_leftovers
   say "Removed $program."
+}
+
+# What an update leaves beside the program: the one before it and the files of a download that
+# was cut off. The copies of the data an update made (<data folder>/updates) stay with the data.
+remove_update_leftovers() {
+  rm -f "$install_dir/.zerohead.previous" "$install_dir/.zerohead.new" "$install_dir/.zerohead.download"
 }
 
 # Downloads $1 to $2. From an https address, only over https, redirects included.

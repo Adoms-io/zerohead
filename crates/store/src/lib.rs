@@ -10,6 +10,7 @@ mod harness;
 mod instance;
 mod push;
 mod secret;
+mod update;
 mod usage;
 
 pub use company::{
@@ -21,6 +22,7 @@ pub use connect::{StoredConnectDevice, UNNAMED_CONNECT_DEVICE};
 pub use instance::Store;
 pub use push::{StoredSubscription, VAPID_PRIVATE_SETTING};
 pub use secret::new_token;
+pub use update::{UpdateCheck, UpdateMode, UpdatePhase, UpdateState};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {

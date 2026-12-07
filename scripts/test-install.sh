@@ -338,13 +338,24 @@ else
   check "update: installed the next release" has "Installed zerohead $next" "$out"
 fi
 
-# 9. Uninstall keeps the data and names the folder the service used.
+# 9. Uninstall keeps the data and names the folder the service used. It also removes what an
+# update leaves beside the program, and keeps the copies of the data an update made.
+bin_dir="$(dirname "$bin")"
+for name in .zerohead.previous .zerohead.new .zerohead.download; do
+  echo leftover >"$bin_dir/$name"
+done
+mkdir -p "$data/updates/0.0.1"
+echo copy >"$data/updates/0.0.1/instance.sqlite"
 out="$(sh -s -- --uninstall <"$script" 2>&1)"
 rc=$?
 echo "$out" | sed 's/^/  | /'
 check "uninstall: succeeds" [ "$rc" -eq 0 ]
 check "uninstall: the program is gone" [ ! -e "$bin" ]
 check "uninstall: the unit is gone" [ ! -e "$unit_file" ]
+for name in .zerohead.previous .zerohead.new .zerohead.download; do
+  check "uninstall: $name is gone" [ ! -e "$bin_dir/$name" ]
+done
+check "uninstall: the copies of the data an update made are kept" [ -f "$data/updates/0.0.1/instance.sqlite" ]
 check "uninstall: says the data is kept" has "Your data is kept in" "$out"
 if [ "$manager" = yes ]; then
   check "uninstall: names the data folder the service used" has "Your data is kept in $data." "$out"

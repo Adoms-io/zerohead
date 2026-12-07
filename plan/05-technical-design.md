@@ -17,8 +17,8 @@ crates/
   engine/           zerohead-engine      wakeups, scheduler, task checkout, run lifecycle, budgets, approvals
   server/           zerohead-server      HTTP + WebSocket API, agent tool endpoint (MCP), pairing, static web app
   link/             zerohead-link        zerohead Connect client: relay socket and end-to-end encryption
-  update/           zerohead-update      finding a signed release, verifying its statement (Ed25519, built-in keys), downloading and checking the program (`plan/10`). A library: no database, no server methods, no swap of any program
-  cli/              zerohead             the binary: serve, pair, status, service, connect
+  update/           zerohead-update      finding a signed release, verifying its statement (Ed25519, built-in keys), downloading and checking the program (`plan/10`). A library: no database, no server methods, no swap of any program (the `zerohead update` command in `cli` does the swap)
+  cli/              zerohead             the binary: serve, pair, tui, status, update, service, harness, connect
   fake-agent/       zerohead-fake-agent  test-only fake agent CLI, and a library that finds its built binary
 web/                React PWA (pnpm)
 connect/            Connect service: accounts and relay (TypeScript, Cloudflare Workers)
@@ -90,6 +90,16 @@ signature=<standard base64, with padding, of the 64-byte signature>
 - **The bytes signed** are the statement from its first byte (`zerohead release\n`) up to and including the `\n` that ends the `sha256=` line: six lines, UTF-8, `\n` line ends, no trailing spaces, no byte of the `signature=` line. The signature is plain Ed25519 over those bytes (`openssl pkeyutl -sign -rawin`), not over a hash of them.
 - **`key=`** is the first 16 lowercase hex characters of the SHA-256 of the raw 32-byte Ed25519 public key (the last 32 bytes of its DER `-pubout` form). A program holding up to two built-in public keys finds the one a statement names by this value, then verifies with it.
 - The script signs nothing unless the folder agrees with itself: `latest/linux-x86_64`, the archive, its `.sha256`, a version of three numbers and a file named `zerohead-<version>-linux-x86_64.tar.gz`. With no key, an empty key or a key that is not Ed25519 it exits non-zero and writes no `.signed` file. `scripts/release-upload.sh` uploads `.sha256`, `.signed`, the archive and `latest/`, in that order, and never replaces a published file; a release made before signing has no `.signed` file and gets none later. `scripts/test-release-sign.sh` makes a key when it runs and verifies the statement with `openssl`.
+
+**The update command (`plan/10` §4 and §6, milestone 3).** `zerohead update` works on the data directory and the program's own file, with no server (like `zerohead harness`). Every form needs the `updater` feature, which only `scripts/release-linux.sh` turns on; a build from source says "This zerohead was built from source. Update it with git pull and cargo build." and changes nothing (no database is made).
+
+| Command | What it does |
+|---|---|
+| `zerohead update --check` | Asks `https://zerohead.app/download` now (in every mode), prints the running version, the latest and "0.2.0 is available. Run zerohead update to install it." or "Up to date." (or the last error, or that a version was skipped), records the result in `update_state`, and changes no program. |
+| `zerohead update` | Checks; when a later signed release exists and its version is not skipped: refuses while the service (the unit named by `ZEROHEAD_SERVICE_NAME`, default `zerohead`) is active, or when the program's file or its folder is not this user's and writable; otherwise downloads into the program's folder (`.zerohead.download`, then `.zerohead.new`, checked by `crates/update`), hard-links `zerohead` to `.zerohead.previous`, renames `.zerohead.new` over `zerohead` (atomic), and says "Updated the program to 0.2.0." plus "Restart zerohead serve to use it." when a server answers at the `--bind`/`--port` address, and "Start it with systemctl --user start <name>" when the service is installed and stopped. It never starts, stops or restarts anything and never uses `sudo`. A release that is "not signed by zerohead" or a bad download is recorded as skipped (`Failure::skip_version`); a connection or disk failure is not. |
+| `zerohead update --mode off\|notify\|auto` | Sets the mode in `update_state`. |
+
+`zerohead status` prints `Updates: automatic.`, `Updates: automatic. 0.2.0 is available.`, `Updates: off.` or `Updates: notify.` from `update_state` (a build from source says it does not update itself). The release program is built with `--features embedded-web,updater` and, before it builds, `scripts/release-linux.sh` checks with `cargo tree --edges normal,build` that `zerohead-update` has no `test-support` feature, and afterwards that the program accepts `update --mode`; a program built without the updater refuses it. `install.sh --uninstall` also removes `.zerohead.previous`, `.zerohead.new` and `.zerohead.download` beside the program and leaves `<data dir>/updates/`.
 
 Data directory layout:
 
@@ -223,6 +233,7 @@ Install database (`instance.sqlite`):
 | `usage_windows` | `adapter`, `label`, `used_pct`, `resets_at`, `observed_at`. The latest observation of each subscription window, for the whole install. |
 | `usage_limit_state` | `adapter`, `limited`, `label`, `used_pct`, `resets_at`. What the engine last decided about an adapter, so a limit and a clear are announced once. |
 | `push_subscriptions` | `id`, `device_id` (deleted with the device), `endpoint` (unique), `p256dh`, `auth` |
+| `update_state` | One row, `id` 1 (`plan/10` §6): `mode` (`off`, `notify`, `auto`; null is unset and reads as automatic), `checked_at`, `checked_ok_at` (the last good answer), `result` (the last check's words), `error` (when it got no good answer), `available` (a later signed release), `skip` (a version not tried again until a later one appears), `phase` (`idle`; the server's phases come with its side). No row reads as unset. |
 
 Company database (`company.sqlite`), one per company, so no table has a company ID column:
 

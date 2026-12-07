@@ -13,6 +13,11 @@ workspace = true
 [features]
 # The built web app inside the program, for release builds (see zerohead-server).
 embedded-web = ["zerohead-server/embedded-web"]
+# `zerohead update` replaces the program. Turned on only by `scripts/release-linux.sh`, next to
+# `embedded-web`: a build from source says to use git and cargo instead (`plan/10` §4). The code
+# is always compiled (so the tests and clippy cover it); this switch says whether the program may
+# use it.
+updater = []
 
 [dependencies]
 zerohead-core.workspace = true
@@ -22,16 +27,26 @@ zerohead-runner.workspace = true
 zerohead-server.workspace = true
 zerohead-store.workspace = true
 zerohead-tui.workspace = true
+zerohead-update.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 etcetera.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+semver = "1"
 serde_json.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# The stand-in download server and release key of `crates/update/tests/common`, used by the
+# update command's tests (`src/main.rs`, `update_common`).
+base64 = "0.22"
+flate2 = "1"
+ring = "0.17"
+sha2.workspace = true
+tar = { version = "0.4", default-features = false }
+zerohead-update = { workspace = true, features = ["test-support"] }
 zerohead-fake-agent.workspace = true
 zerohead-link = { workspace = true, features = ["test-support"] }

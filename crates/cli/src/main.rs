@@ -1,8 +1,12 @@
-//! The `zerohead` binary: `serve`, `pair`, `tui`, `status`, `service`, `harness`, `connect` and `disconnect`.
+//! The `zerohead` binary: `serve`, `pair`, `tui`, `status`, `update`, `service`, `harness`, `connect` and `disconnect`.
 
 mod connect;
 mod harness;
 mod service;
+mod update;
+#[cfg(test)]
+#[path = "../../update/tests/common/mod.rs"]
+mod update_common;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
@@ -106,6 +110,33 @@ enum Command {
     Harness {
         #[command(subcommand)]
         action: HarnessAction,
+    },
+    /// Check for a newer release, install it, or choose how zerohead updates: `--check` only
+    /// asks, `--mode off|notify|auto` sets the mode, and with neither it installs the latest
+    /// signed release in place of this program. It never starts or stops the service.
+    Update {
+        /// Ask the site now and say what would happen; change no program.
+        #[arg(long, conflicts_with = "mode")]
+        check: bool,
+        /// How zerohead updates: off (only when you ask), notify (it tells you) or auto.
+        #[arg(long, value_parser = update::parse_mode)]
+        mode: Option<zerohead_store::UpdateMode>,
+        /// The service's name, to say how to stop and start it.
+        #[arg(
+            long = "service-name",
+            env = "ZEROHEAD_SERVICE_NAME",
+            default_value = "zerohead",
+            hide = true
+        )]
+        service_name: String,
+        /// The service lives in the runtime folder (for tests).
+        #[arg(
+            long = "service-runtime",
+            env = "ZEROHEAD_SERVICE_RUNTIME",
+            hide = true,
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        service_runtime: bool,
     },
     /// Run zerohead as your own background service, which starts again when you log in.
     Service {
@@ -272,6 +303,26 @@ fn main() -> Result<()> {
             HarnessAction::Connect { name, path } => harness::connect(&home, name, path.as_deref()),
             HarnessAction::Disconnect { name } => harness::disconnect(&home, name),
         },
+        Command::Update {
+            check,
+            mode,
+            service_name,
+            service_runtime,
+        } => {
+            let action = match (mode, check) {
+                (Some(mode), _) => update::Action::Mode(mode),
+                (None, true) => update::Action::Check,
+                (None, false) => update::Action::Apply,
+            };
+            let address = local_address(cli.bind, cli.port);
+            update::run(
+                action,
+                cfg!(feature = "updater"),
+                &home,
+                || update::system_env(&home, address, &service_name, service_runtime),
+                &mut std::io::stdout(),
+            )
+        }
         Command::Service {
             name,
             runtime,
@@ -372,12 +423,27 @@ fn status(home: &std::path::Path, address: SocketAddr) -> Result<()> {
     // Looking must not create anything.
     if !home.join("instance.sqlite").is_file() {
         println!("No data yet: the server has never run with this data directory.");
+        println!("{}", update_line(None)?);
         return Ok(());
     }
     let store = Store::open(home)?;
     println!("Companies: {}", store.list_companies()?.len());
     println!("Paired devices: {}", store.list_devices()?.len());
+    println!("{}", update_line(Some(&store))?);
     Ok(())
+}
+
+/// The `Updates:` line of `zerohead status`; with no database yet, the default.
+fn update_line(store: Option<&Store>) -> Result<String> {
+    let state = match store {
+        Some(store) => store.update_state()?,
+        None => zerohead_store::UpdateState::unset(),
+    };
+    Ok(update::status_line(
+        cfg!(feature = "updater"),
+        &state,
+        env!("CARGO_PKG_VERSION"),
+    ))
 }
 
 /// A server bound to every interface is reached through loopback.
