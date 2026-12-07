@@ -150,6 +150,28 @@ enum Command {
         #[arg(long, hide = true, requires = "finish")]
         to: Option<String>,
     },
+    /// Restart the background service.
+    ///
+    /// The service is the one `zerohead service install` made. Runs that are going stop and are
+    /// marked failed. Refused while an update is swapping the program.
+    Restart {
+        /// The service's name.
+        #[arg(
+            long = "service-name",
+            env = "ZEROHEAD_SERVICE_NAME",
+            default_value = "zerohead",
+            hide = true
+        )]
+        service_name: String,
+        /// The service lives in the runtime folder (for tests).
+        #[arg(
+            long = "service-runtime",
+            env = "ZEROHEAD_SERVICE_RUNTIME",
+            hide = true,
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        service_runtime: bool,
+    },
     /// Run zerohead as your own background service, which starts again when you log in.
     Service {
         /// The service's name.
@@ -369,6 +391,13 @@ fn main() -> Result<()> {
                 &mut std::io::stdout(),
             )
         }
+        Command::Restart {
+            service_name,
+            service_runtime,
+        } => service::restart(
+            &zerohead_runner::platform::service::Service::new(&service_name, service_runtime)?,
+            &home,
+        ),
         Command::Service {
             name,
             runtime,
