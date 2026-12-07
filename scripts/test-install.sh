@@ -321,6 +321,19 @@ if [ "$manager" = yes ]; then
     check "update: the unit still has the data folder and port" grep -q -- "\"--home\" \"$data\" \"--bind\" \"127.0.0.1\" \"--port\" \"$port\"" "$unit_file"
     check "update: the paired browser is still there" has "To pair another browser" "$out"
     check "update: the server answers on its port" curl -fs -o /dev/null "http://127.0.0.1:$port/api/health"
+    # 9. `zerohead restart` restarts this test unit (ZEROHEAD_SERVICE_NAME names it).
+    pid_before="$(systemctl --user show -p MainPID --value "$unit.service")"
+    out="$("$bin" restart 2>&1)"
+    rc=$?
+    check "restart: succeeds" [ "$rc" -eq 0 ]
+    check "restart: says so" has "Restarted $unit." "$out"
+    pid_after="$(systemctl --user show -p MainPID --value "$unit.service")"
+    check "restart: a new process" test "$pid_after" != "$pid_before" -a "$pid_after" != 0
+    for _ in $(seq 100); do
+      curl -fs -o /dev/null "http://127.0.0.1:$port/api/health" && break
+      sleep 0.1
+    done
+    check "restart: the server answers on its port" curl -fs -o /dev/null "http://127.0.0.1:$port/api/health"
   else
     failed "status: reads back the port and data folder (update skipped)"
     echo "$status" | sed 's/^/  | /'
@@ -361,6 +374,9 @@ if [ "$manager" = yes ]; then
   check "uninstall: names the data folder the service used" has "Your data is kept in $data." "$out"
   check "uninstall: the data is kept" [ -f "$data/instance.sqlite" ]
   check "uninstall: the service is not running" bash -c "! systemctl --user is-active --quiet '$unit.service'"
+  out="$("$program" restart 2>&1)"
+  check "restart after uninstall: refused" [ $? -ne 0 ]
+  check "restart after uninstall: says none is installed" has "No user service called $unit is installed" "$out"
   check "uninstall: the server stopped" bash -c "! curl -fs -o /dev/null 'http://127.0.0.1:$port/api/health'"
 fi
 

@@ -1,4 +1,4 @@
-//! `zerohead service install | uninstall | status`: zerohead as a per-user background service
+//! `zerohead service install | uninstall | status` and `zerohead restart`: zerohead as a per-user background service
 //! (`zerohead_runner::platform::service`). Installing starts the server, waits until this
 //! service's own process answers, and prints the address and, while no browser is paired, a
 //! pairing link.
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use zerohead_runner::platform::service::{Installed, Service, ServiceCommand, ServiceState};
-use zerohead_store::Store;
+use zerohead_store::{Store, UpdateMode};
 
 /// How long `install` waits for the server to answer.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -243,18 +243,39 @@ pub fn install(service: &Service, wanted: &Wanted, no_pairing_link: bool) -> Res
         println!("To pair another browser: zerohead pair");
     }
     println!();
-    print!("{}", commands(&service.name, service.runtime, lingers));
+    // Only a program that may update itself says how (`plan/10` §6); a source build has no updater.
+    let updates =
+        cfg!(feature = "updater").then(|| store.update_state().map(|state| state.effective_mode()));
+    let updates = updates.transpose()?;
+    print!(
+        "{}",
+        commands(&service.name, service.runtime, lingers, updates)
+    );
     Ok(())
 }
 
 /// The commands to run, stop and keep the service, printed after it is installed.
-fn commands(name: &str, runtime: bool, lingers: Option<bool>) -> String {
+///
+/// `updates` is the owner's update mode when this program updates itself, `None` in a build from
+/// source, which is still updated by the install command.
+fn commands(
+    name: &str,
+    runtime: bool,
+    lingers: Option<bool>,
+    updates: Option<UpdateMode>,
+) -> String {
     let mut out = String::from("Commands:\n");
     let mut line = |what: &str, command: &str| out.push_str(&format!("  {what:<28}{command}\n"));
     line("Is it running?", "zerohead status");
     line("Stop it", &format!("systemctl --user stop {name}"));
     line("Start it again", &format!("systemctl --user start {name}"));
-    line("Restart it", &format!("systemctl --user restart {name}"));
+    // `zerohead restart` aims at the default name; another name needs its own command.
+    let restart = if name == "zerohead" {
+        "zerohead restart".to_owned()
+    } else {
+        format!("systemctl --user restart {name}")
+    };
+    line("Restart it", &restart);
     line("Follow its log", &format!("journalctl --user -u {name} -f"));
     line("Pair another browser", "zerohead pair");
     if !runtime {
@@ -266,11 +287,26 @@ fn commands(name: &str, runtime: bool, lingers: Option<bool>) -> String {
             line("Keep it running logged out", "loginctl enable-linger");
         }
     }
-    line("Update", "curl -fsSL https://zerohead.app/install.sh | sh");
+    match updates {
+        Some(_) => line("Update", "zerohead update"),
+        None => line("Update", "curl -fsSL https://zerohead.app/install.sh | sh"),
+    }
     line(
         "Remove (keeps your data)",
         "curl -fsSL https://zerohead.app/install.sh | sh -s -- --uninstall",
     );
+    match updates {
+        Some(UpdateMode::Auto) => out.push_str(
+            "zerohead updates itself; `zerohead update --mode notify` to choose yourself.\n",
+        ),
+        Some(UpdateMode::Notify) => out.push_str(
+            "zerohead tells you when an update is ready; `zerohead update --mode auto` to let it update itself.\n",
+        ),
+        Some(UpdateMode::Off) => out.push_str(
+            "zerohead updates only when you ask; `zerohead update --mode auto` to let it update itself.\n",
+        ),
+        None => {}
+    }
     out.push_str("Docs: https://zerohead.app/docs/get-started/install\n");
     out
 }
@@ -295,6 +331,43 @@ pub fn uninstall(service: &Service, home: &Path) -> Result<()> {
         used.display()
     );
     Ok(())
+}
+
+/// `zerohead restart`: restarts the installed service, unless an update's helper has it.
+pub fn restart(service: &Service, home: &Path) -> Result<()> {
+    match service.state()? {
+        ServiceState::NotInstalled => bail!(
+            "No user service called {} is installed. Install it with `zerohead service install`.",
+            service.name
+        ),
+        ServiceState::NoManager { reason, .. } => {
+            bail!("{} cannot be restarted: {reason}.", service.name)
+        }
+        ServiceState::Installed { .. } => {}
+    }
+    // The data folder the service really uses.
+    let used = unit_settings(service)?
+        .and_then(|unit| unit.home)
+        .unwrap_or_else(|| home.to_path_buf());
+    if used.join("instance.sqlite").is_file() {
+        // Only looking: a database of another version is not this command's business.
+        if let Ok(store) = Store::open_read_only(&used)
+            && let Some(why) = restart_refusal(&store.update_state()?.phase)
+        {
+            bail!(why);
+        }
+    }
+    service.restart()?;
+    println!("Restarted {}.", service.name);
+    Ok(())
+}
+
+/// Why a restart must wait: the update helper is stopping, swapping and starting the service.
+fn restart_refusal(phase: &zerohead_core::update::UpdatePhase) -> Option<&'static str> {
+    matches!(phase, zerohead_core::update::UpdatePhase::Restarting { .. }).then_some(
+        "zerohead is restarting to finish an update and starts again by itself. \
+         Follow it with `zerohead status`.",
+    )
 }
 
 pub fn status(service: &Service) -> Result<()> {
@@ -331,6 +404,24 @@ pub fn status(service: &Service) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restart_waits_only_while_the_update_helper_has_the_service() {
+        use zerohead_core::update::UpdatePhase;
+        let v = || "0.2.0".to_owned();
+        assert!(restart_refusal(&UpdatePhase::Restarting { version: v() }).is_some());
+        for phase in [
+            UpdatePhase::Idle,
+            UpdatePhase::Checking,
+            UpdatePhase::Downloading { version: v() },
+            UpdatePhase::Waiting { version: v() },
+            UpdatePhase::Ready { version: v() },
+            UpdatePhase::Trial { version: v() },
+            UpdatePhase::Done { version: v() },
+        ] {
+            assert!(restart_refusal(&phase).is_none(), "{phase:?}");
+        }
+    }
 
     #[test]
     fn the_server_is_looked_for_where_the_service_listens_unless_told_otherwise() {
@@ -419,10 +510,11 @@ mod tests {
 
     #[test]
     fn the_commands_name_the_service_and_follow_lingering() {
-        let usual = commands("zerohead", false, Some(false));
+        let usual = commands("zerohead", false, Some(false), None);
         for want in [
             "systemctl --user stop zerohead",
             "systemctl --user start zerohead",
+            "zerohead restart",
             "journalctl --user -u zerohead -f",
             "systemctl --user disable zerohead",
             "loginctl enable-linger",
@@ -431,9 +523,46 @@ mod tests {
         ] {
             assert!(usual.contains(want), "missing {want:?} in:\n{usual}");
         }
-        assert!(!commands("zerohead", false, Some(true)).contains("enable-linger"));
-        let test = commands("zerohead-test", true, Some(false));
+        assert!(!commands("zerohead", false, Some(true), None).contains("enable-linger"));
+        let test = commands("zerohead-test", true, Some(false), None);
         assert!(test.contains("systemctl --user stop zerohead-test"));
+        assert!(test.contains("systemctl --user restart zerohead-test"));
         assert!(!test.contains("disable") && !test.contains("enable-linger"));
+    }
+
+    #[test]
+    fn only_a_program_that_updates_itself_says_so_and_names_its_command() {
+        // A build from source keeps today's words: the install command is how it is updated.
+        let source = commands("zerohead", false, Some(true), None);
+        assert!(source.contains("curl -fsSL https://zerohead.app/install.sh | sh\n"));
+        assert!(!source.contains("zerohead update") && !source.contains("updates itself"));
+
+        let said = |mode| commands("zerohead", false, Some(true), Some(mode));
+        let auto = said(UpdateMode::Auto);
+        assert!(
+            auto.contains("Update                      zerohead update\n"),
+            "{auto}"
+        );
+        assert!(
+            auto.contains(
+                "zerohead updates itself; `zerohead update --mode notify` to choose yourself."
+            ),
+            "{auto}"
+        );
+        assert!(
+            !auto.contains("install.sh | sh\n"),
+            "the install command is not the update"
+        );
+        // Removing is still by the installer.
+        assert!(auto.contains("sh -s -- --uninstall"));
+        // The sentence says only what is true of the mode the owner chose.
+        for mode in [UpdateMode::Notify, UpdateMode::Off] {
+            let other = said(mode);
+            assert!(!other.contains("updates itself;"), "{mode:?}: {other}");
+            assert!(
+                other.contains("`zerohead update --mode auto`"),
+                "{mode:?}: {other}"
+            );
+        }
     }
 }

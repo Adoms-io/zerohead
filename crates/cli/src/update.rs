@@ -379,12 +379,16 @@ fn apply(env: &Env, out: &mut dyn Write) -> Result<()> {
         let _ = std::fs::remove_file(&fetched.program);
         bail!("{error}");
     }
+    let words = format!("Updated to {version}.");
+    let at = now_ms();
     store.record_update_check(&UpdateCheck {
-        at: now_ms(),
-        result: format!("Updated to {version}."),
+        at,
+        result: words.clone(),
         error: None,
         available: None,
     })?;
+    // The end of an update, with its time, as the helper writes it.
+    store.set_update_end(&words, None, at)?;
     writeln!(out, "Updated the program to {version}.")?;
     if env.host.serve_answers() {
         writeln!(out, "Restart zerohead serve to use it.")?;
@@ -819,6 +823,9 @@ mod tests {
         assert_eq!(state.available, None);
         assert_eq!(state.error, None);
         assert_eq!(state.result.as_deref(), Some("Updated to 0.2.0."));
+        // Said with its time, as the helper says it.
+        let ended = state.finished_at.expect("the end of an update has a time");
+        assert!((now_ms() - 60_000..=now_ms()).contains(&ended), "{ended}");
     }
 
     #[test]

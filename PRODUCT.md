@@ -59,7 +59,7 @@ Success means the owner hands real work to agents and trusts the result. They de
 1. **Only what needs the owner stands out.** Everything else is calm and can wait.
 2. **Safety over convenience.** When something cannot be checked, nothing runs.
 3. **Show states, not settings.** Say what each agent is doing now, in a sentence.
-4. **The owner's computer, the owner's data.** Nothing leaves it unless the owner turns it on.
+4. **The owner's computer, the owner's data.** Nothing leaves it unless the owner turns it on. The one exception the owner approved (2026-12-07) is the daily update check: a plain request for the release file (and a second for its signed statement when a newer version is listed), which sends nothing about the owner, the computer or its companies, and can be turned off (`zerohead update --mode off`, or Settings → Updates).
 5. **Plain words first, raw data one click away.**
 
 ## Accessibility & Inclusion

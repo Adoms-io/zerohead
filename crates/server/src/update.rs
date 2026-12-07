@@ -527,9 +527,19 @@ impl Updates {
         // The words come first: whoever follows the update reads them when the phase leaves its
         // step.
         let failed = ended.is_err();
-        if let Err(words) = ended {
-            let store = self.store.clone();
-            let _ = blocking(move || store.set_update_result(&words, Some(&words))).await;
+        match ended {
+            Ok(()) => {}
+            // It never began: a check or a refusal, said without a date.
+            Err(Stop::Refused(words)) => {
+                let store = self.store.clone();
+                let _ = blocking(move || store.set_update_result(&words, Some(&words))).await;
+            }
+            // It began and did not finish: the end of an update, with its time.
+            Err(Stop::Ended(words)) => {
+                let store = self.store.clone();
+                let _ =
+                    blocking(move || store.set_update_end(&words, Some(&words), now_ms())).await;
+            }
         }
         // Whatever happened, the phase does not stay on a step nobody is doing. `restarting` is
         // the helper's: it stays when this server is stopping (the helper goes on), and goes back
@@ -547,27 +557,25 @@ impl Updates {
     }
 
     /// The steps of `plan/10` §5 up to the helper's start and the wait for it to stop this server.
-    /// `Err` carries the words of a step that failed.
-    async fn update_to_the_helper(&self, hold_at_once: bool) -> Result<(), String> {
-        let updater = self
-            .options
-            .updater
-            .clone()
-            .ok_or_else(|| self.why_not().unwrap_or_else(|| SOURCE_BUILD.to_owned()))?;
+    /// `Err` carries the words of a step that failed, and whether the update had begun.
+    async fn update_to_the_helper(&self, hold_at_once: bool) -> Result<(), Stop> {
+        let updater = self.options.updater.clone().ok_or_else(|| {
+            Stop::Refused(self.why_not().unwrap_or_else(|| SOURCE_BUILD.to_owned()))
+        })?;
         let dir = self
             .options
             .program
             .as_deref()
             .and_then(Path::parent)
             .map(Path::to_owned)
-            .ok_or_else(|| "zerohead could not find its own program file.".to_owned())?;
+            .ok_or_else(|| Stop::Refused("zerohead could not find its own program file.".into()))?;
 
         // The owner pressed Update: a version that did not finish last time is tried again.
         if hold_at_once {
             let store = self.store.clone();
             blocking(move || forget_unfinished_skip(&store))
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| Stop::Refused(error.to_string()))?;
         }
         // Ask again for the release itself: a check keeps only its words.
         let asked = updater.clone();
@@ -577,7 +585,7 @@ impl Updates {
             let outcome = outcome.clone();
             blocking(move || record_outcome(&store, &outcome)).await
         }
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| Stop::Refused(error.to_string()))?;
         let release: Release = match outcome {
             Outcome::Available(release) if !skipped => release,
             Outcome::Available(release) => {
@@ -585,7 +593,7 @@ impl Updates {
                 let unfinished = blocking(move || store.update_state())
                     .await
                     .is_ok_and(|state| is_unfinished(&state.skip));
-                return Err(if unfinished {
+                return Err(Stop::Refused(if unfinished {
                     format!(
                         "{} did not finish last time, so zerohead leaves it alone. Press Update \
                          to try it again.",
@@ -597,13 +605,13 @@ impl Updates {
                          again when a later release appears.",
                         release.version()
                     )
-                });
+                }));
             }
             Outcome::UpToDate => {
                 self.set_phase(UpdatePhase::Idle).await;
                 return Ok(());
             }
-            other => return Err(other.to_string()),
+            other => return Err(Stop::Refused(other.to_string())),
         };
         let version = release.version().to_string();
 
@@ -621,7 +629,7 @@ impl Updates {
                 let store = self.store.clone();
                 let release_version = release.version().clone();
                 let _ = blocking(move || record_failure(&store, &failure, &release_version)).await;
-                return Err(failure_words(&self.store));
+                return Err(Stop::Ended(failure_words(&self.store)));
             }
         };
         // The downloaded program is deleted on every way out of here but one: the helper has it
@@ -665,16 +673,15 @@ impl Updates {
 
         // Still holding: link the program as `.zerohead.previous` and start the helper, the old
         // program, outside the unit (`plan/10` §4).
-        let program = self
-            .options
-            .program
-            .clone()
-            .ok_or_else(|| "zerohead could not find its own program file.".to_owned())?;
+        let program =
+            self.options.program.clone().ok_or_else(|| {
+                Stop::Ended("zerohead could not find its own program file.".into())
+            })?;
         let unit = self
             .options
             .unit
             .clone()
-            .ok_or_else(|| NOT_RUN_BY_SERVICE.to_owned())?;
+            .ok_or_else(|| Stop::Ended(NOT_RUN_BY_SERVICE.to_owned()))?;
         let started = {
             let (program, dir) = (program.clone(), dir.clone());
             let (unit, version, home) =
@@ -683,7 +690,7 @@ impl Updates {
         };
         if let Err(words) = started {
             // Nothing was stopped or swapped: the program is as it was. Not tried again by itself.
-            return Err(self.give_up(&version, words).await);
+            return Err(Stop::Ended(self.give_up(&version, words).await));
         }
         self.set_phase(UpdatePhase::Restarting {
             version: version.clone(),
@@ -717,9 +724,10 @@ impl Updates {
                 drop(downloaded);
                 drop(installs);
                 drop(hold);
-                Err(self
-                    .give_up(&version, format!("The update to {version} did not finish."))
-                    .await)
+                Err(Stop::Ended(
+                    self.give_up(&version, format!("The update to {version} did not finish."))
+                        .await,
+                ))
             }
         }
     }
@@ -780,6 +788,14 @@ fn failure_words(store: &Store) -> String {
         .ok()
         .and_then(|state| state.result)
         .unwrap_or_else(|| "The download failed.".to_owned())
+}
+
+/// Why an update stopped before the helper had the server.
+enum Stop {
+    /// It never began (a check failed, a version is skipped): said without a date.
+    Refused(String),
+    /// It began and did not finish: the end of an update, said with its time.
+    Ended(String),
 }
 
 /// Gives the "an update is going" flag back, however the task ends.
@@ -843,6 +859,7 @@ impl StatusReader {
             runs_going,
             checked_at: state.checked_at,
             result: state.result,
+            finished_at: state.finished_at,
             last_error,
             detail,
             can_update: self.why_not.is_none(),
@@ -926,8 +943,16 @@ pub(crate) async fn supervise(updates: Arc<Updates>, on_trial: bool) {
                         let expected = UpdatePhase::Trial {
                             version: version.clone(),
                         };
+                        // The new version runs: the update finished, as the helper's `done` says,
+                        // with its words and time in the same step.
                         let _ = blocking(move || {
-                            store.change_update_phase(&expected, &UpdatePhase::Done { version })
+                            let words = format!("Updated to {version}.");
+                            store.end_update_phase(
+                                &expected,
+                                &UpdatePhase::Done { version },
+                                &words,
+                                now_ms(),
+                            )
                         })
                         .await;
                         true

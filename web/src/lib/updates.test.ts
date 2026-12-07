@@ -189,6 +189,52 @@ describe("Home's line while held", () => {
   });
 });
 
+describe("the date an update ended", () => {
+  // Noon UTC, so the day is the same in every time zone a test machine could be in.
+  const ended = Date.UTC(2026, 11, 6, 12, 0, 0);
+
+  it("is said after the words of an update that finished, went back or did not finish", () => {
+    const line = (result: string, extra: Partial<UpdateStatus> = {}) =>
+      updateLine(status({ result, finished_at: ended, ...extra }), NOW);
+    expect(line("Updated to 0.2.0.", { running: "0.2.0", phase: { state: "done", version: "0.2.0" } })).toBe(
+      "Updated to 0.2.0 on 6 Dec.",
+    );
+    expect(line("0.2.0 did not start, so zerohead went back to 0.1.4.")).toBe(
+      "0.2.0 did not start, so zerohead went back to 0.1.4 on 6 Dec.",
+    );
+    expect(line("The update to 0.2.0 did not finish.", { available: "0.2.0" })).toBe(
+      "The update to 0.2.0 did not finish on 6 Dec.",
+    );
+  });
+
+  it("goes in front of any other words, so it is never glued to a path or a version", () => {
+    const line = (result: string) => updateLine(status({ result, finished_at: ended }), NOW);
+    expect(line("The update to 0.2.0 did not start (no such file). zerohead is still 0.1.4.")).toBe(
+      "6 Dec: The update to 0.2.0 did not start (no such file). zerohead is still 0.1.4.",
+    );
+    expect(
+      line(
+        "0.2.0 did not start, and zerohead could not go back to 0.1.4 (disk full). The old program is /opt/z/.zerohead.previous and a copy of the data is in /opt/z/updates/0.1.4.",
+      ),
+    ).toBe(
+      "6 Dec: 0.2.0 did not start, and zerohead could not go back to 0.1.4 (disk full). The old program is /opt/z/.zerohead.previous and a copy of the data is in /opt/z/updates/0.1.4.",
+    );
+    expect(line("The download of 0.2.0 is not signed by zerohead, so nothing was changed.")).toBe(
+      "6 Dec: The download of 0.2.0 is not signed by zerohead, so nothing was changed.",
+    );
+  });
+
+  it("is left out when the computer sends none (an older zerohead)", () => {
+    expect(updateLine(status({ result: "Updated to 0.2.0." }), NOW)).toBe("Updated to 0.2.0.");
+  });
+
+  it("is never put on a check's words", () => {
+    expect(updateLine(status({ result: "Up to date.", checked_at: NOW - 60_000, finished_at: ended }), NOW)).toBe(
+      "zerohead 0.1.4. Up to date, checked 1 minute ago.",
+    );
+  });
+});
+
 describe("after an update that did not finish", () => {
   const unfinished = status({
     available: "0.2.0",
