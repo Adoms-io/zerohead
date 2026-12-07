@@ -26,12 +26,15 @@ use zerohead_core::rpc::{
     RemotesRemoveParams, RemotesRenameParams,
 };
 use zerohead_core::update::{UpdateMode, UpdateStatus};
-use zerohead_core::{AdapterKind, Device, DeviceId, RemoteComputer, RemoteId};
+use zerohead_core::{AdapterKind, Device, DeviceId, OpenRouterStatus, RemoteComputer, RemoteId};
 
 use crate::client::RpcClient;
 use crate::confirm::{Confirm, ConfirmKey};
 use crate::connectors::Masked;
 use crate::keys::{WritesOnPress, edit_line, held_confirm};
+use crate::openrouter::{
+    OPENROUTER_API_LEVEL, OpenRouterAsked, OpenRouterCall, REMOVE_BODY, REMOVE_TITLE,
+};
 use crate::updates::{UPDATE_API_LEVEL, UpdateCall};
 
 /// From this level a computer can pair a device by code (`PAIR_API_LEVEL`), and from this level
@@ -302,6 +305,8 @@ impl<K> Form<K> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddKind {
     AddComputer,
+    /// Settings → OpenRouter: the key, typed into a masked field (`plan/15`).
+    OpenRouterKey,
     Rename(usize),
     Account,
     ToolPath(AdapterKind),
@@ -348,6 +353,8 @@ pub enum SettingsCall {
     },
     /// `update.status`, `update.check`, `update.apply` and `update.set_mode` (API level 8).
     Update(UpdateCall),
+    /// `openrouter.status`, `set_key`, `test_key` and `remove_key` (API level 13).
+    OpenRouter(OpenRouterCall),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -395,6 +402,8 @@ pub enum SettingsResult {
     },
     /// What every `update.*` call answers: the status.
     Update(UpdateCall, Result<Box<UpdateStatus>, String>),
+    /// What every `openrouter.*` call answers: the status, never the key.
+    OpenRouter(OpenRouterAsked, Result<OpenRouterStatus, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -555,6 +564,10 @@ pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
         SettingsCall::Update(call) => {
             SettingsResult::Update(call, crate::updates::execute(client, call).await)
         }
+        SettingsCall::OpenRouter(call) => {
+            let asked = call.asked();
+            SettingsResult::OpenRouter(asked, crate::openrouter::execute(client, call).await)
+        }
         SettingsCall::InstallTool { harness, command } => tool(
             harness,
             ToolAction::Install,
@@ -642,6 +655,7 @@ pub enum Section {
     Computers,
     Tools,
     Updates,
+    OpenRouter,
 }
 
 impl Section {
@@ -654,6 +668,7 @@ impl Section {
             Section::Computers => "Other computers",
             Section::Tools => "Agent tools",
             Section::Updates => "Updates",
+            Section::OpenRouter => "OpenRouter",
         }
     }
 }
@@ -734,6 +749,7 @@ pub enum ConfirmKind {
     Update {
         version: String,
     },
+    RemoveOpenRouterKey,
 }
 
 #[derive(Debug, Clone)]
@@ -782,6 +798,11 @@ pub struct Settings {
     pub updates: Load<UpdateStatus>,
     /// An `update.*` call is going: Check now, Update now and a mode wait for its answer.
     pub update_busy: bool,
+    /// `openrouter.status` of the computer on show (API level 13), kept current by
+    /// `openrouter.changed`. Home reads it too.
+    pub openrouter: Load<OpenRouterStatus>,
+    /// An `openrouter.*` change is going: the next press waits for its answer.
+    pub openrouter_busy: bool,
     /// Tools already looked at once on open. A failed check is never asked again.
     pub checked: HashSet<AdapterKind>,
     pub overlay: Option<Overlay>,
@@ -806,6 +827,8 @@ impl Default for Settings {
             tools: Load::default(),
             updates: Load::default(),
             update_busy: false,
+            openrouter: Load::default(),
+            openrouter_busy: false,
             checked: HashSet::new(),
             overlay: None,
             shown: None,
@@ -830,6 +853,10 @@ pub fn overview_rows(view: &SettingsView<'_>) -> Vec<(Section, char)> {
     }
     if view.api_level >= UPDATE_API_LEVEL {
         rows.push((Section::Updates, 'u'));
+    }
+    if view.api_level >= OPENROUTER_API_LEVEL {
+        // Not `k`: `walk` takes it as Up.
+        rows.push((Section::OpenRouter, 'e'));
     }
     rows
 }
@@ -886,6 +913,13 @@ impl Settings {
         self.updates.error = None;
     }
 
+    /// `openrouter.changed`, or an answer that carries the status.
+    pub fn note_openrouter_status(&mut self, status: &OpenRouterStatus) {
+        self.openrouter.data = Some(status.clone());
+        self.openrouter.loading = false;
+        self.openrouter.error = None;
+    }
+
     /// A `connect.changed` event: the status moved on.
     pub fn note_connect_status(&mut self, status: &ConnectStatus) {
         let default = self
@@ -902,6 +936,7 @@ impl Settings {
             section,
             view.api_level >= HARNESS_API_LEVEL,
             view.api_level >= UPDATE_API_LEVEL,
+            view.api_level >= OPENROUTER_API_LEVEL,
         )
     }
 
@@ -909,7 +944,7 @@ impl Settings {
     fn reload_basic(&mut self) -> Vec<SettingsCall> {
         self.devices.asked = false;
         self.connect.asked = false;
-        self.open_calls_for(self.section, false, false)
+        self.open_calls_for(self.section, false, false, false)
     }
 
     fn open_calls_for(
@@ -917,6 +952,7 @@ impl Settings {
         section: Section,
         tools_ok: bool,
         updates_ok: bool,
+        openrouter_ok: bool,
     ) -> Vec<SettingsCall> {
         let mut calls = Vec::new();
         let wants_devices = matches!(section, Section::Overview | Section::Device);
@@ -939,6 +975,12 @@ impl Settings {
             self.updates.begin();
             calls.push(SettingsCall::Update(UpdateCall::Load));
         }
+        let wants_openrouter =
+            matches!(section, Section::Overview | Section::OpenRouter) && openrouter_ok;
+        if wants_openrouter && !self.openrouter.asked {
+            self.openrouter.begin();
+            calls.push(SettingsCall::OpenRouter(OpenRouterCall::Load));
+        }
         calls
     }
 
@@ -948,6 +990,7 @@ impl Settings {
         self.connect.asked = false;
         self.tools.asked = false;
         self.updates.asked = false;
+        self.openrouter.asked = false;
         self.open_calls(self.section, view)
     }
 
@@ -1129,6 +1172,47 @@ impl Settings {
                     }
                 }
             }
+            SettingsResult::OpenRouter(asked, result) => {
+                if asked != OpenRouterAsked::Load {
+                    self.openrouter_busy = false;
+                }
+                match (asked, result) {
+                    (_, Ok(status)) => {
+                        if matches!(asked, OpenRouterAsked::SetKey | OpenRouterAsked::Remove) {
+                            self.close_overlay();
+                        }
+                        applied.notice = match asked {
+                            OpenRouterAsked::SetKey => {
+                                Some("Key saved. OpenRouter accepted it.".into())
+                            }
+                            OpenRouterAsked::Remove => Some("OpenRouter key removed.".into()),
+                            OpenRouterAsked::Test => Some(
+                                status
+                                    .error
+                                    .clone()
+                                    .unwrap_or_else(|| "OpenRouter accepted the key.".into()),
+                            ),
+                            OpenRouterAsked::Load => None,
+                        };
+                        self.note_openrouter_status(&status);
+                    }
+                    (OpenRouterAsked::Load, Err(message)) => {
+                        self.openrouter
+                            .done(Err(message), "the OpenRouter key's state");
+                    }
+                    (OpenRouterAsked::SetKey, Err(message)) => {
+                        self.fail_overlay_with_secrets(&message)
+                    }
+                    (OpenRouterAsked::Remove, Err(message)) => self.fail_overlay(&message),
+                    (OpenRouterAsked::Test, Err(message)) => {
+                        applied.notice = Some(if message.trim().is_empty() {
+                            "That did not work.".into()
+                        } else {
+                            message
+                        });
+                    }
+                }
+            }
             SettingsResult::Tool {
                 harness,
                 action,
@@ -1294,6 +1378,7 @@ impl Settings {
             (Section::Computers, _) => self.computers_key(key, view),
             (Section::Tools, _) => self.tools_key(key, view),
             (Section::Updates, _) => self.updates_key(key, view),
+            (Section::OpenRouter, _) => self.openrouter_key(key, view),
         }
     }
 
@@ -1595,6 +1680,48 @@ impl Settings {
         Some(SettingsEffect::Calls(vec![SettingsCall::Update(call)]))
     }
 
+    /// `s` Set or Replace key (a form with a masked field), `t` Test key, `x` Remove key (behind a
+    /// question that starts on Go back). Enter and Space do nothing here. A remembered computer
+    /// shows the state only: the key is set on the computer itself.
+    fn openrouter_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
+        let KeyCode::Char(ch @ ('s' | 't' | 'x')) = key.code else {
+            return None;
+        };
+        if view.remote {
+            return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
+        }
+        let set = self.openrouter.data.as_ref()?.key.set;
+        if self.openrouter_busy {
+            return Some(SettingsEffect::Handled);
+        }
+        match ch {
+            's' => {
+                self.overlay = Some(Overlay::Form(Box::new(openrouter_form(set))));
+                Some(SettingsEffect::Handled)
+            }
+            't' if set => {
+                self.openrouter_busy = true;
+                self.latch = Some(key.code);
+                Some(SettingsEffect::Calls(vec![SettingsCall::OpenRouter(
+                    OpenRouterCall::Test,
+                )]))
+            }
+            'x' if set => {
+                self.overlay = Some(Overlay::Confirm(Confirm::new(
+                    ConfirmKind::RemoveOpenRouterKey,
+                    REMOVE_TITLE,
+                    REMOVE_BODY,
+                    "Remove key",
+                    "Removing…",
+                )));
+                Some(SettingsEffect::Handled)
+            }
+            _ => Some(SettingsEffect::Notice(
+                "No OpenRouter key is set. Press s to add one.".into(),
+            )),
+        }
+    }
+
     fn tools_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
         let len = self.tools.data.as_ref().map_or(0, Vec::len);
         if self.walk(key.code, len) {
@@ -1730,6 +1857,12 @@ impl Settings {
                             self.update_busy = true;
                             SettingsEffect::Calls(vec![SettingsCall::Update(UpdateCall::Apply)])
                         }
+                        ConfirmKind::RemoveOpenRouterKey => {
+                            self.openrouter_busy = true;
+                            SettingsEffect::Calls(vec![SettingsCall::OpenRouter(
+                                OpenRouterCall::Remove,
+                            )])
+                        }
                     };
                     self.overlay = Some(Overlay::Confirm(confirm));
                     effect
@@ -1772,6 +1905,26 @@ impl Settings {
                                     code,
                                     name: (!name.is_empty()).then_some(name),
                                 }]),
+                                None => SettingsEffect::Handled,
+                            }
+                        }
+                    }
+                    AddKind::OpenRouterKey => {
+                        let empty = form
+                            .secret_mut(0)
+                            .is_none_or(|s| s.reveal().trim().is_empty());
+                        if empty {
+                            form.reject("Paste your OpenRouter key.");
+                            SettingsEffect::Handled
+                        } else {
+                            match form.secret_mut(0).map(Masked::take) {
+                                Some(key) => {
+                                    self.openrouter_busy = true;
+                                    // The server trims it; nothing else is done to it here.
+                                    SettingsEffect::Calls(vec![SettingsCall::OpenRouter(
+                                        OpenRouterCall::SetKey(key),
+                                    )])
+                                }
                                 None => SettingsEffect::Handled,
                             }
                         }
@@ -1882,6 +2035,22 @@ pub fn account_form() -> Form<AddKind> {
         ],
         "Sign in and link",
         "Signing in…",
+    )
+}
+
+/// Settings → OpenRouter: Save and test key, or Replace key.
+pub fn openrouter_form(replacing: bool) -> Form<AddKind> {
+    Form::new(
+        AddKind::OpenRouterKey,
+        if replacing {
+            "Replace the OpenRouter key"
+        } else {
+            "Add your OpenRouter key"
+        },
+        "Typed once. Checked with OpenRouter, then sealed on this computer and never shown again.",
+        vec![FormField::secret("OpenRouter key", None, false)],
+        "Save and test key",
+        "Checking…",
     )
 }
 
@@ -2780,5 +2949,150 @@ mod tests {
         };
         s.note_update_status(&going);
         assert_eq!(s.updates.data.as_ref().unwrap().phase, going.phase);
+    }
+
+    // ---- OpenRouter (plan/15, milestone 5) ---------------------------------------------
+
+    fn openrouter_open(set: bool) -> Settings {
+        let mut s = Settings::default();
+        s.section = Section::OpenRouter;
+        s.note_openrouter_status(&OpenRouterStatus {
+            key: zerohead_core::OpenRouterKeyState { set },
+            verified_at: None,
+            error: None,
+        });
+        s
+    }
+
+    #[test]
+    fn openrouter_exists_only_from_api_level_13() {
+        let at = |level| overview_rows(&view_at(level, false));
+        assert!(
+            at(13)
+                .iter()
+                .any(|(s, k)| *s == Section::OpenRouter && *k == 'e')
+        );
+        let mut s = Settings::default();
+        s.on_key(press(KeyCode::Char('e')), &view_at(13, false));
+        assert_eq!(s.section, Section::OpenRouter);
+        assert!(at(12).iter().all(|(s, _)| *s != Section::OpenRouter));
+        let mut s = Settings::default();
+        assert!(
+            !s.open_calls(Section::OpenRouter, &view_at(12, false))
+                .contains(&SettingsCall::OpenRouter(OpenRouterCall::Load))
+        );
+        let mut s = Settings::default();
+        let calls = s.open_calls(Section::OpenRouter, &view_at(13, false));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| **c == SettingsCall::OpenRouter(OpenRouterCall::Load))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_key_is_typed_masked_and_sent_once_then_gone() {
+        let v = view_at(13, false);
+        let mut s = openrouter_open(false);
+        s.on_key(press(KeyCode::Char('s')), &v);
+        let typed = ["made", "up", "key"].join("-");
+        {
+            let Some(Overlay::Form(form)) = s.overlay.as_mut() else {
+                panic!("no form")
+            };
+            for ch in typed.chars() {
+                form.secret_mut(0).unwrap().push_for_test(ch);
+            }
+            assert!(
+                !format!("{form:?}").contains(&typed),
+                "the form prints the key"
+            );
+        }
+        // Enter on the field never sends; Tab reaches Save and test key, Enter sends once.
+        assert_eq!(
+            s.on_key(press(KeyCode::Enter), &v),
+            Some(SettingsEffect::Handled)
+        );
+        assert!(matches!(s.overlay.as_ref(), Some(Overlay::Form(f)) if !f.submitting));
+        s.on_key(press(KeyCode::Tab), &v);
+        let mut sent = Vec::new();
+        for _ in 0..5 {
+            sent.extend(calls_of(s.on_key(press(KeyCode::Enter), &v)));
+        }
+        assert_eq!(sent.len(), 1);
+        let SettingsCall::OpenRouter(OpenRouterCall::SetKey(key)) = &sent[0] else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(key.expose(), typed);
+        let Some(Overlay::Form(form)) = s.overlay.as_mut() else {
+            panic!("no form")
+        };
+        assert!(
+            form.secret_mut(0).unwrap().is_empty(),
+            "the key stays in the form"
+        );
+        // A refusal keeps the form, empty, and says so.
+        s.apply(SettingsResult::OpenRouter(
+            OpenRouterAsked::SetKey,
+            Err("OpenRouter refused that key. Check the key and try again.".into()),
+        ));
+        let Some(Overlay::Form(form)) = s.overlay.as_ref() else {
+            panic!("form gone")
+        };
+        assert!(
+            form.error
+                .as_deref()
+                .unwrap()
+                .starts_with("OpenRouter refused that key.")
+        );
+    }
+
+    #[test]
+    fn removing_the_key_asks_first_and_a_remote_session_changes_nothing() {
+        let v = view_at(13, false);
+        let mut s = openrouter_open(true);
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('x')), &v),
+            Some(SettingsEffect::Handled)
+        );
+        let Some(Overlay::Confirm(confirm)) = s.overlay.as_ref() else {
+            panic!("no question")
+        };
+        assert_eq!(confirm.title, REMOVE_TITLE);
+        // The question starts on Go back: Enter closes it and sends nothing.
+        assert_eq!(
+            s.on_key(press(KeyCode::Enter), &v),
+            Some(SettingsEffect::Handled)
+        );
+        assert!(s.overlay.is_none());
+        s.latch = None;
+        s.on_key(press(KeyCode::Char('x')), &v);
+        s.on_key(press(KeyCode::Left), &v);
+        assert_eq!(
+            calls_of(s.on_key(press(KeyCode::Enter), &v)),
+            vec![SettingsCall::OpenRouter(OpenRouterCall::Remove)]
+        );
+        // `t` tests once.
+        let mut s = openrouter_open(true);
+        assert_eq!(
+            calls_of(s.on_key(press(KeyCode::Char('t')), &v)),
+            vec![SettingsCall::OpenRouter(OpenRouterCall::Test)]
+        );
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('t')), &v),
+            Some(SettingsEffect::Handled)
+        );
+
+        let remote = view_at(13, true);
+        let mut s = openrouter_open(true);
+        for ch in ['s', 't', 'x'] {
+            assert_eq!(
+                s.on_key(press(KeyCode::Char(ch)), &remote),
+                Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()))
+            );
+        }
+        assert!(s.overlay.is_none());
     }
 }

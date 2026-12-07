@@ -98,6 +98,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
             &app.local_zone,
             palette,
         ),
+        Section::OpenRouter => openrouter(&mut lines, s, &view, width, now_ms, app, palette),
     };
     paint_scrolled(frame, area, lines, selected_row, palette);
     match s.overlay.as_ref() {
@@ -141,6 +142,11 @@ pub fn keybar(app: &AppState) -> String {
         }
         Section::Updates => {
             "c Check now  u Update now  o Off  n Notify  a Automatic  r Reload  Esc Back".into()
+        }
+        // The key is set, tested and removed only on the computer itself.
+        Section::OpenRouter if app.computers.is_remote() => "r Reload  Esc Back".into(),
+        Section::OpenRouter => {
+            "s Set or replace key  t Test key  x Remove key  r Reload  Esc Back".into()
         }
     }
 }
@@ -236,6 +242,12 @@ fn overview(
                     Some(version) => format!("{version} available"),
                     None => crate::updates::mode_words(u.mode).to_lowercase(),
                 })
+                .unwrap_or_default(),
+            Section::OpenRouter => s
+                .openrouter
+                .data
+                .as_ref()
+                .map(|o| crate::openrouter::state_words(o).to_lowercase())
                 .unwrap_or_default(),
             Section::Overview => String::new(),
         };
@@ -621,6 +633,76 @@ fn updates(
         if status.available.is_some() && status.can_update {
             lines.push(text_line("u  Update now. You are asked first.", palette));
         }
+    }
+    0
+}
+
+/// Settings → OpenRouter (`plan/15`): the state in a plain word, no amber, the error as plain text.
+fn openrouter(
+    lines: &mut Vec<Line<'static>>,
+    s: &Settings,
+    view: &SettingsView<'_>,
+    width: usize,
+    now_ms: i64,
+    app: &AppState,
+    palette: &Palette,
+) -> usize {
+    use crate::openrouter::{INTRO, OPENCODE_FIRST, state_words};
+    for part in wrap_plain(INTRO, width.max(1)) {
+        lines.push(muted_line(part, palette));
+    }
+    lines.push(Line::raw(""));
+    if load_note(lines, &s.openrouter, "the OpenRouter key's state", palette) {
+        return 0;
+    }
+    let Some(status) = s.openrouter.data.as_ref() else {
+        return 0;
+    };
+    lines.push(text_line(format!("Key  {}", state_words(status)), palette));
+    if let Some(at) = status.verified_at {
+        lines.push(muted_line(
+            format!("Last verified {}.", crate::state::ago_words(at, now_ms)),
+            palette,
+        ));
+    }
+    if let Some(error) = status.error.as_deref() {
+        for part in wrap_plain(&clean(error), width.max(1)) {
+            lines.push(text_line(part, palette));
+        }
+    }
+    lines.push(Line::raw(""));
+    if view.remote {
+        lines.push(muted_line(
+            "Do this on the computer itself. You can see whether a key is set from here, and not change it.",
+            palette,
+        ));
+    } else if s.openrouter_busy {
+        lines.push(muted_line("One moment.", palette));
+    } else if status.key.set {
+        lines.push(text_line("t  Test key", palette));
+        lines.push(text_line("s  Replace key", palette));
+        lines.push(text_line("x  Remove key. You are asked first.", palette));
+    } else {
+        lines.push(text_line("s  Add your key", palette));
+    }
+    let routes = app.settings.tools.data.as_ref().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|t| crate::openrouter::routes(t.harness) && t.state == HarnessState::Connected)
+    });
+    if !view.remote && app.settings.tools.data.is_some() && !routes {
+        lines.push(Line::raw(""));
+        lines.push(muted_line(
+            fit(
+                "Connect Pi or OpenCode in Agent tools to run agents on OpenRouter.",
+                width,
+            ),
+            palette,
+        ));
+    }
+    lines.push(Line::raw(""));
+    for part in wrap_plain(OPENCODE_FIRST, width.max(1)) {
+        lines.push(muted_line(part, palette));
     }
     0
 }

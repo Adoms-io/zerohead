@@ -418,6 +418,38 @@ describe("an agent tool that is not connected", () => {
   });
 });
 
+describe("an OpenRouter key that is not set (plan/15)", () => {
+  const base = { approvals: [], proposals: [], budgets: { budgets: [] }, unseenFailed: [], runs: [] };
+  const onOpenRouter = (id: string, extra: Partial<Agent> = {}) =>
+    agent(id, [], { adapter: "pi", adapter_config: { provider: "openrouter", model: "a/b" }, ...extra });
+
+  it("needs the owner once for the agents that wait, with their runs", () => {
+    const result = computeAgentsState({
+      ...base,
+      agents: [onOpenRouter("ada"), onOpenRouter("bo", { adapter: "opencode", adapter_config: { model: "openrouter/a/b" } }), agent("cy")],
+      approvals: [approval("ap1", "cy", 5)],
+      openRouterKeySet: false,
+      openRouterWaiting: [{ agent_id: "ada", runs: 3 }],
+    });
+    expect(result.needs.map((need) => need.kind)).toEqual(["openrouter_key_missing", "approval"]);
+    const first = result.needs[0];
+    expect(first?.kind === "openrouter_key_missing" && first.agents.map((a) => a.id)).toEqual(["ada", "bo"]);
+    expect(first?.kind === "openrouter_key_missing" && first.runs).toEqual({ ada: 3 });
+  });
+
+  it("is nothing with a key, an older computer, an agent's own key, or a paused agent", () => {
+    const needs = (agents: Agent[], openRouterKeySet: boolean | undefined) =>
+      computeAgentsState({ ...base, agents, openRouterKeySet }).needs;
+    expect(needs([onOpenRouter("ada")], true)).toEqual([]);
+    expect(needs([onOpenRouter("ada")], undefined)).toEqual([]);
+    expect(
+      needs([onOpenRouter("ada", { adapter_config: { provider: "openrouter", model: "a/b", env: { OPENROUTER_API_KEY: { set: true } } } })], false),
+    ).toEqual([]);
+    expect(needs([onOpenRouter("ada", { status: "paused" })], false)).toEqual([]);
+    expect(needs([agent("ada", [], { adapter: "pi", adapter_config: { model: "a/b" } })], false)).toEqual([]);
+  });
+});
+
 describe("an expired Composio account", () => {
   const composio = (
     id: string,

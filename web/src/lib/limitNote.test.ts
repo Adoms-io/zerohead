@@ -16,6 +16,16 @@ describe("limitNote", () => {
     expect(limitNote("opencode")).toBe("Counts toward your budgets when OpenCode reports a price.");
   });
 
+  it("says how a run on OpenRouter is counted (plan/15 §3)", () => {
+    expect(limitNote("pi", { openrouter: true })).toBe(
+      "Counts toward your budgets when Pi reports a price. Usage with no price stays unpriced (never $0), and a run with no usage report is charged an estimate.",
+    );
+    expect(limitNote("opencode", { openrouter: true })).toBe(
+      "Counts toward your budgets when OpenCode reports a price. Usage with no price stays unpriced (never $0), and a run with no usage report is charged an estimate.",
+    );
+    expect(limitNote("claude_code", { openrouter: true })).toBe(limitNote("claude_code"));
+  });
+
   it("says nothing for scripts and HTTP", () => {
     expect(limitNote("http")).toBeNull();
     expect(limitNote("process")).toBeNull();

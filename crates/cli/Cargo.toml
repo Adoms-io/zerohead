@@ -27,6 +27,9 @@ test-update = ["zerohead-core/test-version", "zerohead-update/test-support"]
 # Only for the browser E2E test of Composio: lets `serve` read `ZEROHEAD_TEST_COMPOSIO_URL`
 # (loopback only). Never in a release: `scripts/check-release-features.sh` refuses it.
 test-composio = ["zerohead-server/test-composio"]
+# Only for the browser test of OpenRouter: lets `serve` read `ZEROHEAD_TEST_OPENROUTER_URL`
+# (loopback http only). Never in a release: `scripts/check-release-features.sh` refuses it.
+test-openrouter = ["zerohead-server/test-openrouter"]
 
 [dependencies]
 zerohead-core.workspace = true

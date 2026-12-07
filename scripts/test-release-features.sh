@@ -41,6 +41,9 @@ expect refused "embedded-web,updater,zerohead-core/test-version" "test-version"
 expect refused "embedded-web,updater,test-composio" "test-composio"
 expect refused "embedded-web,updater,zerohead-connectors/test-support" "test-support"
 expect refused "embedded-web,updater,zerohead-server/test-composio" "test-composio"
+# The OpenRouter test override (plan/15): refused on the program and on the server by name.
+expect refused "embedded-web,updater,test-openrouter" "test-openrouter"
+expect refused "embedded-web,updater,zerohead-server/test-openrouter" "test-openrouter"
 # No updater, with and without `test-support`.
 expect refused "embedded-web" "updater feature"
 expect refused "embedded-web,zerohead-update/test-support" "updater feature"

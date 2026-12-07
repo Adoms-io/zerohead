@@ -106,6 +106,17 @@ export function hasTriggers(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level the computer keeps one OpenRouter key for the install (`openrouter.*`, the
+ * `openrouter.changed` event, `plan/15`). Below it the app offers no OpenRouter chip, card or line.
+ */
+export const OPENROUTER_API_LEVEL = 13;
+
+/** Whether the computer keeps an OpenRouter key for agents on Pi and OpenCode. */
+export function hasOpenRouter(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= OPENROUTER_API_LEVEL;
+}
+
+/**
  * From this level the computer can link itself to Connect from the app and show a pairing code
  * (`connect.account`, `connect.pair_start`, `connect.pair_cancel`, `connect.remove_device`).
  * Below it the app says to update the computer, and the command line still links it.

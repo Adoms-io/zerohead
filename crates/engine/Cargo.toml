@@ -10,6 +10,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+zeroize = "1"
 zerohead-core.workspace = true
 zerohead-memory.workspace = true
 zerohead-runner.workspace = true

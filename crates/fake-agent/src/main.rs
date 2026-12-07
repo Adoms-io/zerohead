@@ -58,6 +58,14 @@
 //!   stderr, no stream, exit 1.
 //! - `cursor_unknown`: unknown and malformed lines among the known ones, then a normal end.
 //! - `cursor_zero_exit_error`: a `result` line with `is_error: true`, then exit 0.
+//! - `openrouter_key`: says where `OPENROUTER_API_KEY` is (`openrouter env=<bool> args=<bool>
+//!   files=<bool> fingerprint=<FNV-1a of the key, hex>`), looking in its own command line
+//!   (`/proc/self/cmdline` on Linux, the arguments elsewhere) and every file under the private
+//!   folders it was given (`--agent-dir`, `XDG_CONFIG_HOME`) and under `$HOME/.pi`,
+//!   `$HOME/.config/opencode` and `$HOME/.local/share/opencode`; then prints the key on stdout and
+//!   stderr, so a test sees it redacted, and succeeds.
+//! - `openrouter_key_fail`: what Pi or OpenCode does when OpenRouter refuses the key: the key in
+//!   an error on stderr and in the stream's error, then exit 1.
 //!
 //! `--version` and the sign-in status commands (`auth status`, `login status`, `status`) answer at
 //! once, as a harness that is signed in, whatever the scenario.
@@ -169,6 +177,8 @@ fn main() -> ExitCode {
         "cursor_not_signed_in" => cursor_not_signed_in(),
         "cursor_unknown" => cursor_unknown(),
         "cursor_zero_exit_error" => cursor_zero_exit_error(),
+        "openrouter_key" => openrouter_key(format, &args),
+        "openrouter_key_fail" => openrouter_key_fail(format),
         other => {
             eprintln!("zerohead-fake-agent: unknown scenario `{other}`");
             ExitCode::from(2)
@@ -987,6 +997,80 @@ fn leak(format: Format, args: &[String], fail: bool) -> ExitCode {
     }
 }
 
+fn openrouter_key(format: Format, args: &[String]) -> ExitCode {
+    let key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
+    let found = |text: &str| !key.is_empty() && text.contains(&key);
+    let cmdline = std::fs::read("/proc/self/cmdline")
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_else(|_| args.join(" "));
+    let mut folders: Vec<std::path::PathBuf> = Vec::new();
+    folders.extend(value_of(args, "--agent-dir").map(std::path::PathBuf::from));
+    folders.extend(std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from));
+    if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+        for sub in [".pi", ".config/opencode", ".local/share/opencode"] {
+            folders.push(home.join(sub));
+        }
+    }
+    let in_files = folders.iter().any(|folder| folder_holds(folder, &key));
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    let line = format!(
+        "openrouter env={} args={} files={in_files} fingerprint={hash:016x}",
+        !key.is_empty(),
+        found(&cmdline)
+    );
+    eprintln!("stderr key {key}");
+    let reply = format!("{line}\nkey {key}");
+    match format {
+        Format::Opencode => {
+            opencode_text(&reply);
+            opencode_step_finish();
+        }
+        Format::Pi => {
+            pi_start();
+            pi_text(&reply, true);
+            pi_settle(false);
+        }
+        _ => raw_line(&reply),
+    }
+    ExitCode::SUCCESS
+}
+
+fn openrouter_key_fail(format: Format) -> ExitCode {
+    let key = std::env::var("OPENROUTER_API_KEY").unwrap_or_default();
+    let error = format!("401 from OpenRouter: key {key} was refused");
+    eprintln!("{error}");
+    match format {
+        Format::Opencode => emit(json!({"type": "error", "error": {"message": error}})),
+        Format::Pi => {
+            pi_start();
+            pi_error_end(&error);
+            pi_settle(false);
+        }
+        _ => raw_line(&error),
+    }
+    ExitCode::FAILURE
+}
+
+/// Whether any file under `folder` holds `text`.
+fn folder_holds(folder: &std::path::Path, text: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        if path.is_dir() {
+            folder_holds(&path, text)
+        } else {
+            std::fs::read(&path).is_ok_and(|bytes| {
+                !text.is_empty() && String::from_utf8_lossy(&bytes).contains(text)
+            })
+        }
+    })
+}
+
 fn leak_long_line_fail(format: Format, args: &[String]) -> ExitCode {
     let token = discover_token(format, args);
     // The runner keeps the last 4096 bytes of stderr: the token starts 8 bytes before that cut.
@@ -1322,14 +1406,23 @@ fn pi_text(text: &str, with_usage: bool) {
             }
         }));
     }
-    emit(json!({
-        "type": "message_end",
-        "message": {
-            "role": "assistant",
-            "content": [{"type": "text", "text": text}],
-            "stopReason": "stop"
-        }
-    }));
+    // Pi repeats the usage on every update and on `message_end`; only the end is counted.
+    let mut end = json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": text}],
+        "stopReason": "stop"
+    });
+    if with_usage {
+        end["usage"] = json!({
+            "input": 10,
+            "output": 5,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+            "totalTokens": 15,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0.0123}
+        });
+    }
+    emit(json!({"type": "message_end", "message": end}));
     emit(json!({
         "type": "turn_end",
         "message": {"role": "assistant", "stopReason": "stop"},

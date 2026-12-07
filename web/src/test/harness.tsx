@@ -64,6 +64,8 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "harness.list": { harnesses: [] },
   "remotes.list": { remotes: [], local_name: "This computer" },
   "composio.status": { key: { set: false } },
+  "openrouter.status": { key: { set: false } },
+  "openrouter.waiting": { agents: [] },
   "composio.toolkits": { toolkits: [] },
   "composio.accounts": { accounts: [], month: "2026-12", calls_this_month: 0 },
 };

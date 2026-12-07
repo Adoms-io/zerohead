@@ -37,9 +37,10 @@ use zerohead_core::rpc::{
     TasksUpdateParams,
 };
 use zerohead_core::{
-    Agent, Company, CompanyId, ErrorCode, EventFrame, InstallEventFrame, MemoryChange, MemoryPage,
-    MemorySearchHit, Project, RemoteId, Request, Response, Run, RunId, RunLogEntry, RunStatus,
-    Task, TaskComment,
+    Agent, AgentStatus, Company, CompanyId, ErrorCode, EventFrame, InstallEventFrame, MemoryChange,
+    MemoryPage, MemorySearchHit, OpenRouterStatus, OpenRouterWaitingParams,
+    OpenRouterWaitingResult, Project, RemoteId, Request, Response, Run, RunId, RunLogEntry,
+    RunStatus, Task, TaskComment,
 };
 
 use crate::TuiError;
@@ -753,6 +754,33 @@ impl RpcClient {
                 .await
         {
             data.harness_waiting = res.agents;
+        }
+
+        // OpenRouter (API level 13): whether the key is set, and the runs that wait for it, only
+        // while it is not and an active agent here needs it. A failure leaves Home quiet about it.
+        if api_level >= crate::openrouter::OPENROUTER_API_LEVEL
+            && let Ok(status) = self
+                .call::<_, OpenRouterStatus>("openrouter.status", &Empty {})
+                .await
+        {
+            data.openrouter_key_set = Some(status.key.set);
+            let needs_it = data.agents.iter().any(|a| {
+                a.status == AgentStatus::Active
+                    && crate::openrouter::needs_install_key(a.adapter, &a.adapter_config)
+            });
+            if !status.key.set
+                && needs_it
+                && let Ok(res) = self
+                    .call::<_, OpenRouterWaitingResult>(
+                        "openrouter.waiting",
+                        &OpenRouterWaitingParams {
+                            company_id: company_id.clone(),
+                        },
+                    )
+                    .await
+            {
+                data.openrouter_waiting = res.agents;
+            }
         }
 
         // The archive, only on a computer that has one. A failure leaves it empty.

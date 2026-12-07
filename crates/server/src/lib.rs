@@ -8,6 +8,7 @@ mod governance;
 pub mod harness;
 mod http;
 mod mcp;
+mod openrouter;
 mod push;
 mod rpc;
 mod triggers;
@@ -110,6 +111,8 @@ pub(crate) struct AppState {
     pub connectors: Arc<connectors::ConnectorRuntime>,
     /// Composio key changes and Connect Link polling.
     pub composio: Arc<composio::ComposioRuntime>,
+    /// The OpenRouter key check and `openrouter.changed`.
+    pub openrouter: Arc<openrouter::OpenRouterRuntime>,
     /// Last usage-limit push per adapter, so one transition notifies once.
     pub usage_notices: Arc<StdMutex<HashMap<String, String>>>,
     /// When each agent's last run-failure push went out, and how many failures it swallowed.
@@ -249,6 +252,7 @@ impl Server {
 
         let engine_config = EngineConfig {
             mcp_url: Some(format!("http://{}/mcp", local_address(address))),
+            openrouter_key: openrouter::key_source(store.clone(), connectors.clone()),
             ..config.engine
         };
         let engine = Engine::new(store.clone(), engine_config);
@@ -276,6 +280,8 @@ impl Server {
             .clone()
             .unwrap_or_else(|| Arc::new(push::UreqPush) as Arc<dyn PushTransport>);
 
+        let openrouter =
+            Arc::new(openrouter::OpenRouterRuntime::new().map_err(ServerError::Connectors)?);
         let connect_store = store.clone();
         let state = AppState {
             store,
@@ -285,6 +291,7 @@ impl Server {
             push,
             connectors,
             composio,
+            openrouter,
             usage_notices: Arc::new(StdMutex::new(HashMap::new())),
             run_failures: Arc::new(StdMutex::new(push::FailureLimiter::default())),
             allowed_hosts: Arc::new(
@@ -333,6 +340,28 @@ impl Server {
     }
 
     /// The address the server listens on.
+    /// Sends OpenRouter key checks to a stand-in on loopback (`http://` only). Tests only.
+    #[cfg(feature = "test-openrouter")]
+    pub fn point_openrouter_at(&self, base_url: &str) -> Result<(), String> {
+        let url = url::Url::parse(base_url).map_err(|e| e.to_string())?;
+        let loopback = match url.host() {
+            Some(url::Host::Domain(host)) => host == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        if url.scheme() != "http" || !loopback {
+            return Err("the OpenRouter stand-in must be a loopback http:// address".into());
+        }
+        self.state.openrouter.point_at(base_url.to_owned())
+    }
+
+    /// Drops wake-ups that waited more than a week for the OpenRouter key, as saving a key does
+    /// with the time it is saved. Returns how many.
+    pub fn drop_stale_openrouter_wakeups(&self, now: i64) -> Result<usize, StoreError> {
+        openrouter::drop_stale_wakeups(&self.state.store, now)
+    }
+
     pub fn address(&self) -> SocketAddr {
         self.address
     }

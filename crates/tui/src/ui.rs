@@ -908,6 +908,17 @@ fn push_need_card(
                 ),
             ]));
         }
+        NeedItem::OpenRouterKeyMissing { agents, runs } => {
+            action_hint = "[Enter] Add key";
+            lines.push(Line::from(vec![
+                lead_first,
+                Span::styled(crate::openrouter::NEED_TITLE, strong),
+            ]));
+            lines.push(Line::from(vec![
+                lead.clone(),
+                Span::styled(crate::state::openrouter_waiting_words(agents, runs), meta),
+            ]));
+        }
         NeedItem::Approval { approval } => {
             action_hint = "[a] Approve";
             let where_text = if let Some(ext) = &approval.external {
@@ -5096,6 +5107,61 @@ mod tests {
         crate::settings::sample::load_into(&mut app, NOW_2026);
         app.screen = Screen::Settings;
         app
+    }
+
+    #[test]
+    fn renders_openrouter_in_settings_and_on_home() {
+        use crate::settings::Section;
+        let mut app = m8_app();
+        app.api_level = crate::openrouter::OPENROUTER_API_LEVEL;
+        app.settings.section = Section::OpenRouter;
+        app.settings
+            .note_openrouter_status(&zerohead_core::OpenRouterStatus {
+                key: zerohead_core::OpenRouterKeyState { set: false },
+                verified_at: None,
+                error: None,
+            });
+        m7_shot(
+            &app,
+            "settings-openrouter",
+            &["OpenRouter", "Not set", "s  Add your key"],
+            &["x  Remove"],
+        );
+        app.settings
+            .note_openrouter_status(&zerohead_core::OpenRouterStatus {
+                key: zerohead_core::OpenRouterKeyState { set: true },
+                verified_at: Some(NOW_2026 - 60_000),
+                error: Some("OpenRouter refused the saved key. Replace it in Settings.".into()),
+            });
+        m7_shot(
+            &app,
+            "settings-openrouter-set",
+            &[
+                "Set",
+                "Last verified",
+                "OpenRouter refused the saved key",
+                "x  Remove key",
+            ],
+            &[],
+        );
+
+        // Home: the need, with Enter to add the key.
+        let mut home = sample_app();
+        home.screen = Screen::Home;
+        home.company_data.approvals.clear();
+        home.company_data.unseen_failed.clear();
+        home.company_data.proposals.clear();
+        let ada = &mut home.company_data.agents[0];
+        ada.adapter = zerohead_core::AdapterKind::Pi;
+        ada.adapter_config = serde_json::json!({"provider": "openrouter", "model": "a/b"});
+        ada.status = zerohead_core::AgentStatus::Active;
+        home.company_data.openrouter_key_set = Some(false);
+        m7_shot(
+            &home,
+            "home-openrouter",
+            &["OpenRouter key is not set", "Add key"],
+            &[],
+        );
     }
 
     #[test]

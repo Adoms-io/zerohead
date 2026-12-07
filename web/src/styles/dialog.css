@@ -166,6 +166,15 @@
     border-color var(--motion-fast),
     color var(--motion-fast);
 }
+.new-agent-openrouter .new-agent-line {
+  flex: 1 1 14rem;
+  min-width: 0;
+  margin-top: 0;
+}
+.new-agent-key-link {
+  display: inline-block;
+  margin-top: 6px;
+}
 .new-agent-chip svg {
   width: 14px;
   height: 14px;

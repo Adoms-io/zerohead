@@ -125,7 +125,9 @@ for (const vp of VIEWPORTS) {
       await sheet.getByLabel("What it does").fill("Builds and tests backend services");
       await expect(sheet.locator(".face")).toHaveText("B");
       const chips = sheet.getByRole("radiogroup", { name: "Runs on" });
-      await expect(chips.getByRole("radio")).toHaveCount(5);
+      // The five connected tools, and OpenRouter (Pi and OpenCode are connected, `plan/15`).
+      await expect(chips.getByRole("radio")).toHaveCount(6);
+      await expect(chips.getByRole("radio", { name: "OpenRouter" })).toBeVisible();
       await expect(chips.getByRole("radio", { name: "Claude Code" })).toHaveAttribute(
         "aria-checked",
         "true",

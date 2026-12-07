@@ -7,6 +7,8 @@ import {
   useTriggers,
   useHarnesses,
   useHarnessWaiting,
+  useOpenRouterStatus,
+  useOpenRouterWaiting,
   useAgentsMemoryProposals,
   useMemoryProposals,
   useRuns,
@@ -16,6 +18,7 @@ import { hasComposio, hasIndependentAgents, hasSeenMark } from "../api/serverInf
 import type { AgentId, CompanyId, MemoryProposal } from "../api/types";
 import { computeAgentsState, type AgentsStateResult } from "./agentsState";
 import { unconnectedTools } from "./harness";
+import { needsInstallKey } from "./openrouter";
 import { agentMemoryBase } from "./memoryScope";
 
 /** The newest runs: the ones going now and the ones that ended today come from here. */
@@ -67,6 +70,15 @@ export function useAgentsState(companyId: CompanyId | null) {
     companyId,
     unconnectedTools(agents.data ?? [], harnesses.data).length > 0,
   );
+  // OpenRouter (API level 13; asks nothing below it). The waiting runs are asked only while the
+  // key is not set and some active agent here needs it.
+  const openRouter = useOpenRouterStatus();
+  const openRouterKeySet = openRouter.data ? openRouter.data.key.set : undefined;
+  const openRouterWaiting = useOpenRouterWaiting(
+    companyId,
+    openRouterKeySet === false &&
+      (agents.data ?? []).some((a) => a.status === "active" && needsInstallKey(a.adapter, a.adapter_config)),
+  );
   // Used to surface expired Composio accounts (API level 11+); never holds the rest of the state back.
   const connectors = useConnectors(hasComposio(connection.server) ? companyId : null);
   // Triggers held at their cap (API level 12; `useTriggers` asks nothing below it).
@@ -91,6 +103,8 @@ export function useAgentsState(companyId: CompanyId | null) {
       runs: runs.data ?? [],
       harnesses: harnesses.data,
       harnessWaiting: harnessWaiting.data,
+      openRouterKeySet,
+      openRouterWaiting: openRouterWaiting.data,
       connectors: connectors.data,
       triggers: triggers.data,
     });
@@ -106,6 +120,8 @@ export function useAgentsState(companyId: CompanyId | null) {
     runs.data,
     harnesses.data,
     harnessWaiting.data,
+    openRouterKeySet,
+    openRouterWaiting.data,
     connectors.data,
     triggers.data,
   ]);

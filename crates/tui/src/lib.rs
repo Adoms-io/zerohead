@@ -14,6 +14,7 @@ pub mod follow_ui;
 pub mod keys;
 pub mod memory;
 pub mod memory_ui;
+pub mod openrouter;
 pub mod problems;
 pub mod screens;
 mod session;

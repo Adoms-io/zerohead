@@ -7,12 +7,14 @@ import type {
   HarnessInfo,
   HarnessWaiting,
   MemoryProposal,
+  OpenRouterWaiting,
   Run,
   Trigger,
   SpendFault,
   Task,
 } from "../api/types";
 import { unconnectedTools } from "./harness";
+import { needsInstallKey } from "./openrouter";
 import { showsHold } from "./triggers";
 
 /**
@@ -31,6 +33,14 @@ export type NeedItem =
       kind: "tool_not_connected";
       key: string;
       tool: HarnessInfo;
+      agents: Agent[];
+      /** Wake-ups waiting, by agent ID. */
+      runs: Record<string, number>;
+    }
+  /** Active agents run on OpenRouter with the install's key, and none is set (plan/15). */
+  | {
+      kind: "openrouter_key_missing";
+      key: string;
       agents: Agent[];
       /** Wake-ups waiting, by agent ID. */
       runs: Record<string, number>;
@@ -57,6 +67,10 @@ export interface AgentsStateInput {
   harnesses?: readonly HarnessInfo[] | undefined;
   /** How many wake-ups wait for each agent whose tool is not connected. */
   harnessWaiting?: readonly HarnessWaiting[] | undefined;
+  /** Whether the install has an OpenRouter key; left out on a computer below API level 13. */
+  openRouterKeySet?: boolean | undefined;
+  /** How many wake-ups wait for each agent that needs the OpenRouter key. */
+  openRouterWaiting?: readonly OpenRouterWaiting[] | undefined;
   /** The company's connectors, used to surface expired Composio sign-ins. */
   connectors?: readonly Connector[] | undefined;
   /** The company's Composio triggers (API level 12), for the ones held at their cap. */
@@ -129,6 +143,15 @@ export function computeAgentsState(input: AgentsStateInput): AgentsStateResult {
       agents: waiting,
       runs,
     });
+  }
+  const onOpenRouter =
+    input.openRouterKeySet === false
+      ? agents.filter((a) => a.status === "active" && needsInstallKey(a.adapter, a.adapter_config))
+      : [];
+  if (onOpenRouter.length > 0) {
+    const runs: Record<string, number> = {};
+    for (const row of input.openRouterWaiting ?? []) runs[row.agent_id] = row.runs;
+    needs.push({ kind: "openrouter_key_missing", key: "openrouter", agents: onOpenRouter, runs });
   }
   const approvals = input.approvals
     .filter((a) => a.status === "pending")

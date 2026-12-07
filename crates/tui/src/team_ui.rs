@@ -216,9 +216,13 @@ fn render_team(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palet
             .get("model")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty());
-        let adapter_text = match model {
-            Some(m) => format!("{} · {m}", adapter_label(agent.adapter)),
-            None => adapter_label(agent.adapter).to_owned(),
+        let adapter_text = match (
+            crate::openrouter::model_slug(agent.adapter, &agent.adapter_config),
+            model,
+        ) {
+            (Some(slug), _) => crate::openrouter::line(adapter_label(agent.adapter), slug),
+            (None, Some(m)) => format!("{} · {m}", adapter_label(agent.adapter)),
+            (None, None) => adapter_label(agent.adapter).to_owned(),
         };
         let status_word = match agent.status {
             AgentStatus::Active => "Active",
@@ -445,6 +449,18 @@ fn render_agent_detail(
             palette,
         ));
     }
+    if agent.status == AgentStatus::Active
+        && app.company_data.openrouter_key_set == Some(false)
+        && crate::openrouter::needs_install_key(agent.adapter, &agent.adapter_config)
+    {
+        lines.push(text_line(
+            format!(
+                "Waiting for an OpenRouter key. {} starts no run until you add one in Settings → OpenRouter.",
+                agent.name
+            ),
+            palette,
+        ));
+    }
     if held_by_spend_fault(agent) {
         lines.push(Line::from(Span::styled(
             "Held: spend could not be recorded for this company.",
@@ -470,9 +486,13 @@ fn render_agent_detail(
         .get("model")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty());
-    let adapter_text = match model {
-        Some(m) => format!("{} ({m})", adapter_label(agent.adapter)),
-        None => adapter_label(agent.adapter).to_owned(),
+    let adapter_text = match (
+        crate::openrouter::model_slug(agent.adapter, &agent.adapter_config),
+        model,
+    ) {
+        (Some(slug), _) => crate::openrouter::line(adapter_label(agent.adapter), slug),
+        (None, Some(m)) => format!("{} ({m})", adapter_label(agent.adapter)),
+        (None, None) => adapter_label(agent.adapter).to_owned(),
     };
     let manager_name = agent
         .reports_to
@@ -1117,6 +1137,38 @@ fn render_agent_form(frame: &mut Frame, app: &AppState, form: &AgentFormDialog, 
             form.name.trim()
         };
         body.push(muted_line(connect_first_notice(&tool.label, who), palette));
+    }
+
+    // OpenRouter (plan/15): the switch, how it is counted, and the key when none is set.
+    if form.fields().contains(&AgentFormField::OpenRouter) {
+        let on = form.uses_openrouter();
+        push_field(
+            focused == AgentFormField::OpenRouter,
+            "Use OpenRouter",
+            picker_value(
+                if on { "Yes" } else { "No" },
+                focused == AgentFormField::OpenRouter,
+                palette,
+            ),
+            &mut body,
+            &mut focus_row,
+        );
+        if on {
+            body.push(muted_line(
+                crate::openrouter::limit_words(form.adapter),
+                palette,
+            ));
+            let own_key = form
+                .secret_rows
+                .iter()
+                .any(|row| row.name.trim() == crate::openrouter::KEY_VAR);
+            if !own_key && app.company_data.openrouter_key_set == Some(false) {
+                body.push(muted_line(
+                    "No OpenRouter key is set, so this agent will wait. Add it in Settings → OpenRouter.",
+                    palette,
+                ));
+            }
+        }
     }
 
     // Adapter settings

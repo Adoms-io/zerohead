@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
+import { Link } from "react-router";
 import type {
   AdapterKind,
   Agent,
@@ -12,6 +13,12 @@ import type {
 } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
 import { limitNote } from "../lib/limitNote";
+import {
+  KEY_VAR,
+  OPENROUTER_ADAPTERS,
+  OPENROUTER_SETTINGS_PATH,
+  usesOpenRouter,
+} from "../lib/openrouter";
 import {
   ADAPTER_LABELS,
   getAdapterConfigRecord,
@@ -136,6 +143,9 @@ export interface AgentFormProps {
   onReload?: () => Promise<Agent | undefined | void> | Agent | undefined | void;
   /** The computer knows agents that work on their own (`INDEPENDENT_API_LEVEL`): show the switch. */
   canWorkOnItsOwn?: boolean;
+  /** The computer is at `OPENROUTER_API_LEVEL`: whether its OpenRouter key is set (`keySet`
+   * undefined while not known). Left out below it: no Use OpenRouter switch. */
+  openRouter?: { keySet: boolean | undefined } | undefined;
 }
 
 /** What the settings of the form amount to, to tell whether they were changed. */
@@ -157,6 +167,7 @@ export function AgentForm({
   onCancel,
   onReload,
   canWorkOnItsOwn = false,
+  openRouter,
 }: AgentFormProps) {
   const existingConfig = getAdapterConfigRecord(agent?.adapter_config);
   const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
@@ -193,6 +204,24 @@ export function AgentForm({
   // Only an agent that reports to the owner can work on its own (plan/14 §2).
   const onItsOwn = independent && reportsTo === "";
   const [error, setError] = useState<string | null>(null);
+
+  // OpenRouter (plan/15): a switch over Pi's and OpenCode's own model settings, at level 13.
+  const offersOpenRouter = openRouter !== undefined && OPENROUTER_ADAPTERS.includes(adapter);
+  // What would be saved: an empty field is not sent.
+  const onOpenRouter =
+    offersOpenRouter &&
+    usesOpenRouter(adapter, Object.fromEntries(Object.entries(values).filter(([, v]) => v !== "")));
+  const ownKey = rows.some((row) => row.name.trim() === KEY_VAR);
+  const keyMissing = onOpenRouter && !ownKey && openRouter?.keySet === false;
+
+  function setOpenRouter(on: boolean) {
+    setValues((current) => {
+      const model = String(current.model ?? "").trim();
+      const bare = model.startsWith("openrouter/") ? model.slice("openrouter/".length) : model;
+      if (adapter === "pi") return { ...current, provider: on ? "openrouter" : "", model: bare };
+      return { ...current, model: on ? `openrouter/${bare}` : bare };
+    });
+  }
 
   const spec = specFor(adapter);
   /** An agent of a kind that has no adapter yet: shown as it is, settings left alone. */
@@ -466,9 +495,35 @@ export function AgentForm({
           </Select>
         </Field>
 
-        {limitNote(adapter) ? (
+        {offersOpenRouter ? (
+          <label
+            htmlFor="agent-openrouter"
+            className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm font-medium text-[var(--text)]"
+          >
+            <input
+              id="agent-openrouter"
+              type="checkbox"
+              className="h-4 w-4 shrink-0"
+              checked={onOpenRouter}
+              onChange={(e) => setOpenRouter(e.target.checked)}
+              disabled={submitting}
+            />
+            <span>Use OpenRouter</span>
+          </label>
+        ) : null}
+
+        {limitNote(adapter, { openrouter: onOpenRouter }) ? (
           <p className="-mt-2 text-xs text-[var(--text-muted)]" data-testid="limit-note">
-            {limitNote(adapter)}
+            {limitNote(adapter, { openrouter: onOpenRouter })}
+          </p>
+        ) : null}
+
+        {keyMissing ? (
+          <p className="text-xs text-[var(--text-secondary)]" data-testid="openrouter-key-notice">
+            No OpenRouter key is set, so this agent will wait.{" "}
+            <Link to={OPENROUTER_SETTINGS_PATH} className="underline underline-offset-2">
+              Add your OpenRouter key in Settings
+            </Link>
           </p>
         ) : null}
 

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use jiff::tz::TimeZone;
+use zerohead_core::OpenRouterWaiting;
 use zerohead_core::connect::{ConnectStatus, InstallEvent, InstallEventFrame, ServerInfo};
 use zerohead_core::governance::{
     AgentHold, Approval, ApprovalDecision, ApprovalStatus, ApprovalsDecideParams, Budget,
@@ -96,6 +97,11 @@ pub enum NeedItem {
         agents: Vec<Agent>,
         runs: HashMap<AgentId, u32>,
     },
+    /// Active agents run on OpenRouter with the install's key, and none is set (`plan/15`).
+    OpenRouterKeyMissing {
+        agents: Vec<Agent>,
+        runs: HashMap<AgentId, u32>,
+    },
     Approval {
         approval: Approval,
     },
@@ -119,6 +125,9 @@ pub struct AgentsStateInput<'a> {
     pub runs: &'a [Run],
     pub harnesses: Option<&'a [HarnessInfo]>,
     pub harness_waiting: Option<&'a [HarnessWaiting]>,
+    /// Whether the install has an OpenRouter key; `None` below API level 13.
+    pub openrouter_key_set: Option<bool>,
+    pub openrouter_waiting: Option<&'a [OpenRouterWaiting]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -255,6 +264,10 @@ pub struct CompanyData {
     /// One `costs.by_task` for the company. `None` below API level 3, or when that call failed.
     pub task_costs: Option<Vec<TaskCostRow>>,
     pub harness_waiting: Vec<HarnessWaiting>,
+    /// `openrouter.status` at API level 13 (`None` below it), kept current by `openrouter.changed`.
+    pub openrouter_key_set: Option<bool>,
+    /// `openrouter.waiting`, asked only while the key is not set and an agent here needs it.
+    pub openrouter_waiting: Vec<OpenRouterWaiting>,
     pub run_logs: HashMap<RunId, Vec<RunLogEntry>>,
     /// Names from `connectors.list`. A failed call leaves this empty and is not an error.
     pub connectors: Vec<ConnectorLabel>,
@@ -312,6 +325,8 @@ impl Default for CompanyData {
             costs: None,
             task_costs: None,
             harness_waiting: Vec::new(),
+            openrouter_key_set: None,
+            openrouter_waiting: Vec::new(),
             run_logs: HashMap::new(),
             connectors: Vec::new(),
             projects_known: false,
@@ -722,6 +737,29 @@ pub fn compute_agents_state(input: &AgentsStateInput<'_>) -> AgentsStateResult {
         });
     }
 
+    if input.openrouter_key_set == Some(false) {
+        let waiting: Vec<Agent> = agents
+            .iter()
+            .filter(|a| {
+                a.status == AgentStatus::Active
+                    && crate::openrouter::needs_install_key(a.adapter, &a.adapter_config)
+            })
+            .cloned()
+            .collect();
+        if !waiting.is_empty() {
+            let runs = input
+                .openrouter_waiting
+                .unwrap_or_default()
+                .iter()
+                .map(|row| (row.agent_id.clone(), row.runs))
+                .collect();
+            needs.push(NeedItem::OpenRouterKeyMissing {
+                agents: waiting,
+                runs,
+            });
+        }
+    }
+
     let mut pending_approvals: Vec<&Approval> = input
         .approvals
         .iter()
@@ -831,7 +869,21 @@ pub fn name_list(names: &[String]) -> String {
     }
 }
 
+/// Home's line under "OpenRouter key is not set" (the app's `waitingWords(..., "add a key")`).
+pub fn openrouter_waiting_words(agents: &[Agent], runs: &HashMap<AgentId, u32>) -> String {
+    waiting_words_until("OpenRouter", agents, runs, "add a key")
+}
+
 pub fn waiting_words(label: &str, agents: &[Agent], runs: &HashMap<AgentId, u32>) -> String {
+    waiting_words_until(label, agents, runs, "connect it")
+}
+
+fn waiting_words_until(
+    label: &str,
+    agents: &[Agent],
+    runs: &HashMap<AgentId, u32>,
+    when: &str,
+) -> String {
     let counted: Vec<&Agent> = agents
         .iter()
         .filter(|agent| runs.get(&agent.id).copied().unwrap_or(0) > 0)
@@ -858,7 +910,7 @@ pub fn waiting_words(label: &str, agents: &[Agent], runs: &HashMap<AgentId, u32>
         name_list(&parts)
     };
     format!(
-        "{subject} waiting for {label}. They start when you connect it; runs older than 7 days are dropped then."
+        "{subject} waiting for {label}. They start when you {when}; runs older than 7 days are dropped then."
     )
 }
 
@@ -2250,7 +2302,8 @@ impl AppState {
             }
             InstallEvent::ConnectChanged { .. }
             | InstallEvent::UpdateChanged { .. }
-            | InstallEvent::ComposioChanged { .. } => false,
+            | InstallEvent::ComposioChanged { .. }
+            | InstallEvent::OpenRouterChanged { .. } => false,
         }
     }
 
@@ -2346,6 +2399,8 @@ impl AppState {
             runs: &self.company_data.runs,
             harnesses: self.harnesses.as_deref(),
             harness_waiting: Some(&self.company_data.harness_waiting),
+            openrouter_key_set: self.company_data.openrouter_key_set,
+            openrouter_waiting: Some(&self.company_data.openrouter_waiting),
         }))
     }
 
@@ -2967,6 +3022,13 @@ impl AppState {
                 self.scroll = 0;
                 self.status_notice = None;
                 let calls = self.settings_go(crate::settings::Section::Tools);
+                calls_action(calls)
+            }
+            NeedItem::OpenRouterKeyMissing { .. } => {
+                self.screen = Screen::Settings;
+                self.scroll = 0;
+                self.status_notice = None;
+                let calls = self.settings_go(crate::settings::Section::OpenRouter);
                 calls_action(calls)
             }
             NeedItem::Proposal { proposal } => {
@@ -3768,6 +3830,14 @@ impl AppState {
             InstallEvent::UpdateChanged { status } => self.settings.note_update_status(status),
             // Terminal UI screens for Composio are milestone 7 (plan/11 §8).
             InstallEvent::ComposioChanged { .. } => {}
+            // Settings → OpenRouter, and Home's need (plan/15).
+            InstallEvent::OpenRouterChanged { status } => {
+                self.settings.note_openrouter_status(status);
+                self.company_data.openrouter_key_set = Some(status.key.set);
+                if status.key.set {
+                    self.company_data.openrouter_waiting.clear();
+                }
+            }
         }
     }
 }
@@ -4020,6 +4090,8 @@ mod tests {
             runs: &[],
             harnesses: None,
             harness_waiting: None,
+            openrouter_key_set: None,
+            openrouter_waiting: None,
         });
         assert_eq!(quiet.state, AgentsState::Quiet);
 
@@ -4034,6 +4106,8 @@ mod tests {
             runs: std::slice::from_ref(&running),
             harnesses: None,
             harness_waiting: None,
+            openrouter_key_set: None,
+            openrouter_waiting: None,
         });
         assert_eq!(working.state, AgentsState::Working);
         assert_eq!(working.running.len(), 1);
@@ -4049,6 +4123,8 @@ mod tests {
             runs: std::slice::from_ref(&running),
             harnesses: None,
             harness_waiting: None,
+            openrouter_key_set: None,
+            openrouter_waiting: None,
         });
         assert_eq!(needs.state, AgentsState::Needs);
         assert_eq!(needs.needs.len(), 1);
@@ -4071,6 +4147,8 @@ mod tests {
             runs: std::slice::from_ref(&running),
             harnesses: None,
             harness_waiting: None,
+            openrouter_key_set: None,
+            openrouter_waiting: None,
         });
         assert_eq!(stopped.state, AgentsState::Stopped);
         assert_eq!(stopped.stopped_by, Some(StoppedBy::SpendFault));
@@ -5179,7 +5257,10 @@ mod tests {
                     crate::settings::SettingsCall::LoadDevices
                         | crate::settings::SettingsCall::LoadConnect
                         | crate::settings::SettingsCall::LoadTools
-                        | crate::settings::SettingsCall::Update(crate::updates::UpdateCall::Load),
+                        | crate::settings::SettingsCall::Update(crate::updates::UpdateCall::Load)
+                        | crate::settings::SettingsCall::OpenRouter(
+                            crate::openrouter::OpenRouterCall::Load
+                        ),
                 )
                 | Call::Computers(crate::settings::ComputersCall::List)
         )
@@ -5407,6 +5488,17 @@ mod tests {
                         remote_id: remote_id.clone(),
                         result: Ok(()),
                     }))
+                }
+                Call::Settings(SettingsCall::OpenRouter(call)) => {
+                    let set = !matches!(call, crate::openrouter::OpenRouterCall::Remove);
+                    ActionResult::Settings(Box::new(SettingsResult::OpenRouter(
+                        call.asked(),
+                        Ok(zerohead_core::OpenRouterStatus {
+                            key: zerohead_core::OpenRouterKeyState { set },
+                            verified_at: set.then_some(1),
+                            error: None,
+                        }),
+                    )))
                 }
                 _ => continue,
             };
@@ -5667,6 +5759,69 @@ mod tests {
             KeyAction::SwitchComputer(Some(id))
         );
         app.computers.phase = crate::computers::Phase::Ready;
+    }
+
+    #[test]
+    fn home_says_when_agents_wait_for_the_openrouter_key_and_enter_opens_settings() {
+        let mut app = memory_app();
+        crate::settings::sample::load_into(&mut app, zerohead_core::now_ms());
+        app.company_data.agents.truncate(1);
+        let ada = &mut app.company_data.agents[0];
+        ada.adapter = AdapterKind::Pi;
+        ada.adapter_config = serde_json::json!({"provider": "openrouter", "model": "a/b"});
+        ada.status = AgentStatus::Active;
+        let ada_id = ada.id.clone();
+        app.harnesses = None;
+        app.company_data.approvals.clear();
+        app.company_data.unseen_failed.clear();
+        app.company_data.runs.clear();
+        app.company_data.proposals.clear();
+        app.screen = Screen::Home;
+        // No key known (a computer below level 13): nothing.
+        assert!(app.agents_state().unwrap().needs.is_empty());
+        // A key set: nothing.
+        app.company_data.openrouter_key_set = Some(true);
+        assert!(app.agents_state().unwrap().needs.is_empty());
+        // No key: one need, with the runs that wait.
+        app.company_data.openrouter_key_set = Some(false);
+        app.company_data.openrouter_waiting = vec![zerohead_core::OpenRouterWaiting {
+            agent_id: ada_id.clone(),
+            runs: 3,
+        }];
+        let need = app.agents_state().unwrap().needs.first().cloned();
+        let Some(NeedItem::OpenRouterKeyMissing { agents, runs }) = need else {
+            panic!("{need:?}");
+        };
+        assert_eq!(agents.len(), 1);
+        assert_eq!(runs.get(&ada_id), Some(&3));
+        assert_eq!(
+            openrouter_waiting_words(&agents, &runs),
+            format!(
+                "{} has 3 runs waiting for OpenRouter. They start when you add a key; runs older than 7 days are dropped then.",
+                agents[0].name
+            )
+        );
+        // `openrouter.changed` with a key: the need goes.
+        app.apply_install_event(&zerohead_core::InstallEventFrame {
+            seq: 1,
+            event: InstallEvent::OpenRouterChanged {
+                status: Box::new(zerohead_core::OpenRouterStatus {
+                    key: zerohead_core::OpenRouterKeyState { set: true },
+                    verified_at: Some(1),
+                    error: None,
+                }),
+            },
+        });
+        assert!(app.agents_state().unwrap().needs.is_empty());
+        assert_eq!(
+            app.settings.openrouter.data.as_ref().map(|s| s.key.set),
+            Some(true)
+        );
+        // Enter on the need opens Settings → OpenRouter.
+        app.company_data.openrouter_key_set = Some(false);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.screen, Screen::Settings);
+        assert_eq!(app.settings.section, crate::settings::Section::OpenRouter);
     }
 
     #[test]

@@ -16,6 +16,7 @@ import { useApi } from "../api/provider";
 import { hasHarnesses } from "../api/serverInfo";
 import type { Device } from "../api/types";
 import { ConnectionPill } from "../components/Badges";
+import { OpenRouterCard } from "../components/OpenRouterCard";
 import { ComposioCard } from "../components/ComposioCard";
 import { NotificationsCard } from "../components/NotificationsCard";
 import { OtherComputersCard } from "../components/OtherComputersCard";
@@ -261,6 +262,8 @@ export function SettingsPage() {
       <AgentToolsSummary />
 
       <ComposioCard />
+
+      <OpenRouterCard />
 
       <ThemeCard />
 

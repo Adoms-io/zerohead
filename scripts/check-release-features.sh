@@ -7,7 +7,7 @@
 # `zerohead-update`'s `test-support` feature, which adds a way to give another public key and
 # another download address and is only for tests, nor `zerohead-core`'s `test-version` (a program
 # that says another version), nor `zerohead`'s own `test-update` (which turns both on, for
-# scripts/test-update.sh). `cargo tree` prints the features of this very
+# scripts/test-update.sh), nor the Composio and OpenRouter test overrides. `cargo tree` prints the features of this very
 # command line; `--edges normal,build` leaves out the dev-dependencies that turn `test-support`
 # on for tests. Used by scripts/release-linux.sh, tested by scripts/test-release-features.sh.
 set -euo pipefail
@@ -34,6 +34,9 @@ esac
 case ",${cli_line##*|}," in
   *,test-composio,*) echo "the release program would be built with its test-composio feature: $cli_line" >&2; exit 1 ;;
 esac
+case ",${cli_line##*|}," in
+  *,test-openrouter,*) echo "the release program would be built with its test-openrouter feature: $cli_line" >&2; exit 1 ;;
+esac
 case ",${update_line##*|}," in
   *,test-support,*) echo "the release program would be built with zerohead-update's test-support: $update_line" >&2; exit 1 ;;
 esac
@@ -44,6 +47,9 @@ esac
 [ -n "$server_line" ] || { echo "the release program does not depend on zerohead-server" >&2; exit 1; }
 case ",${server_line##*|}," in
   *,test-composio,*) echo "the release program would be built with zerohead-server's test-composio: $server_line" >&2; exit 1 ;;
+esac
+case ",${server_line##*|}," in
+  *,test-openrouter,*) echo "the release program would be built with zerohead-server's test-openrouter: $server_line" >&2; exit 1 ;;
 esac
 [ -n "$connectors_line" ] || { echo "the release program does not depend on zerohead-connectors" >&2; exit 1; }
 case ",${connectors_line##*|}," in

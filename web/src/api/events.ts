@@ -128,6 +128,8 @@ export const queryKeys = {
   composioToolkitTools: (companyId: CompanyId, connectorId: string, search?: string) =>
     ["composio-toolkit-tools", companyId, connectorId, search ?? ""] as const,
   harnessWaiting: (companyId: CompanyId) => ["harness-waiting", companyId] as const,
+  openRouterStatus: () => ["openrouter-status"] as const,
+  openRouterWaiting: (companyId: CompanyId) => ["openrouter-waiting", companyId] as const,
   /** Every trigger of a company (API level 12); each list is filtered in the app. */
   triggers: (companyId: CompanyId) => ["triggers", companyId] as const,
   triggerEventsAll: (companyId: CompanyId) => ["trigger-events", companyId] as const,

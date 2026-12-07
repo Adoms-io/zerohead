@@ -121,6 +121,8 @@ describe("NewAgentDialog: the New agent sheet", () => {
     /** The introduction's run once the agent exists: running unless a test says otherwise. */
     run?: Run["status"] | null;
     harnessList?: () => unknown;
+    /** Whether the computer's OpenRouter key is set (asked at API level 13). */
+    openRouterSet?: boolean;
   }) {
     const user = userEvent.setup();
     const sent: Record<string, unknown>[] = [];
@@ -138,6 +140,7 @@ describe("NewAgentDialog: the New agent sheet", () => {
         "runs.list": () => ({ runs: exists && run ? [introRun(created, run)] : [] }),
         "harness.list":
           options.harnessList ?? (() => ({ harnesses: options.harnesses ?? TWO_CONNECTED })),
+        "openrouter.status": () => ({ key: { set: options.openRouterSet ?? false } }),
         "agents.create": (params) => {
           sent.push(params);
           if (options.create) return options.create(params);
@@ -291,6 +294,71 @@ describe("NewAgentDialog: the New agent sheet", () => {
     await none.user.click(within(none.sheet).getByRole("button", { name: "Create" }));
     await waitFor(() => expect(none.sent).toHaveLength(1));
     expect(none.sent[0]).toMatchObject({ adapter: "claude_code", introduce: true });
+  });
+
+  it("offers OpenRouter at API level 13 when Pi or OpenCode is connected, with a model and the tool it runs through", async () => {
+    const tools = [
+      harness("claude_code", "Claude Code", "connected"),
+      harness("pi", "Pi", "connected"),
+      harness("opencode", "OpenCode", "connected"),
+    ];
+    const { user, sent, sheet } = await openSheet({ harnesses: tools, level: 13 });
+    const chips = within(sheet).getByRole("radiogroup", { name: "Runs on" });
+    await user.click(within(chips).getByRole("radio", { name: "OpenRouter" }));
+    await user.type(within(sheet).getByLabelText("Name"), "Cy");
+    await user.type(within(sheet).getByLabelText("What it does"), "Writes backend tests");
+    const create = within(sheet).getByRole("button", { name: "Create" });
+    // The model is needed, and must look like vendor/model.
+    expect(create).toBeDisabled();
+    await user.type(within(sheet).getByLabelText("Model"), "claude");
+    expect(within(sheet).getByText(/looks like vendor\/model/)).toBeInTheDocument();
+    expect(create).toBeDisabled();
+    await user.type(within(sheet).getByLabelText("Model"), "/x");
+    expect(create).toBeEnabled();
+    // The quiet limit line, and the way to the key: Create still works without it.
+    expect(within(sheet).getByTestId("limit-note")).toHaveTextContent(
+      "Counts toward your budgets when Pi reports a price. Usage with no price stays unpriced (never $0)",
+    );
+    expect(
+      within(sheet).getByRole("link", { name: "Add your OpenRouter key in Settings" }),
+    ).toHaveAttribute("href", "/settings#openrouter");
+    // Through Pi by default; OpenCode when chosen.
+    await user.click(within(sheet).getByRole("button", { name: /Through Pi/ }));
+    await user.click(await screen.findByRole("menuitemradio", { name: "OpenCode" }));
+    expect(within(sheet).getByTestId("limit-note")).toHaveTextContent(/when OpenCode reports a price/);
+    await user.click(create);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({
+      adapter: "opencode",
+      adapter_config: { model: "openrouter/claude/x" },
+      introduce: true,
+    });
+  });
+
+  it("sends Pi's provider and model, says nothing of the key when it is set, and has no chip without Pi or OpenCode or below level 13", async () => {
+    const pi = [harness("pi", "Pi", "connected")];
+    const first = await openSheet({ harnesses: pi, level: 13, openRouterSet: true });
+    await first.user.click(within(first.sheet).getByRole("radio", { name: "OpenRouter" }));
+    expect(within(first.sheet).getByText("Through Pi")).toBeInTheDocument();
+    expect(within(first.sheet).queryByRole("link", { name: /OpenRouter key/ })).toBeNull();
+    await first.user.type(within(first.sheet).getByLabelText("Name"), "Cy");
+    await first.user.type(within(first.sheet).getByLabelText("What it does"), "Writes tests");
+    await first.user.type(within(first.sheet).getByLabelText("Model"), "anthropic/claude-sonnet-4-5");
+    await first.user.click(within(first.sheet).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(first.sent).toHaveLength(1));
+    expect(first.sent[0]).toMatchObject({
+      adapter: "pi",
+      adapter_config: { provider: "openrouter", model: "anthropic/claude-sonnet-4-5" },
+    });
+    cleanup();
+
+    const old = await openSheet({ harnesses: pi, level: 12 });
+    expect(within(old.sheet).queryByRole("radio", { name: "OpenRouter" })).toBeNull();
+    expect(within(old.sheet).getByText("Runs on Pi")).toBeInTheDocument();
+    cleanup();
+
+    const other = await openSheet({ harnesses: ONE_CONNECTED, level: 13 });
+    expect(within(other.sheet).queryByRole("radio", { name: "OpenRouter" })).toBeNull();
   });
 
   it("creates on Enter only when both fields are filled", async () => {

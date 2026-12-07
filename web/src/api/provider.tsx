@@ -415,6 +415,10 @@ export function ApiProvider({
       if (frame.event === "composio.changed") {
         queryClient.setQueryData(queryKeys.composioStatus(), frame.data.status);
       }
+      if (frame.event === "openrouter.changed") {
+        queryClient.setQueryData(queryKeys.openRouterStatus(), frame.data.status);
+        void queryClient.invalidateQueries({ queryKey: ["openrouter-waiting"] });
+      }
     });
 
     const offReconnect = client.onReconnect(() => {
