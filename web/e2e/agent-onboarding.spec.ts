@@ -316,3 +316,41 @@ test("records a short desktop video of the full-screen New agent flow", async ({
     }
   }
 });
+
+test("the plus beside Agents in the sidebar opens the New agent flow from any screen", async ({ browser }) => {
+  ensureScreenshotDirs();
+  let server: RunningServer | null = null;
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, colorScheme: "dark" });
+  const page = await context.newPage();
+  const watch = watchPage(page);
+  try {
+    server = await startZeroheadServer({ fakeScenario: "introduce" });
+    watch.setAllowedHost(new URL(server.baseUrl).host);
+    await page.goto(`${server.baseUrl}/pair#code=${server.pairingCode}`);
+    await page.getByLabel("Company name").fill("Acme Robotics");
+    await page.getByRole("button", { name: "Create company" }).click();
+    await expect(page.getByRole("heading", { level: 1, name: "All quiet." })).toBeVisible();
+
+    const plus = page.getByRole("complementary").getByRole("link", { name: "New agent" });
+    await expect(plus).toBeVisible();
+    await saveScreenshot(page, "sidebar-new-agent-dark.png");
+    await plus.click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("heading", { name: "What should it do?" })).toBeVisible();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await expect(dialog).toBeHidden();
+
+    // Again while already on Team: the same press opens it.
+    await expect(page).toHaveURL(/\/agents$/);
+    await plus.click();
+    await expect(page.getByRole("dialog").getByRole("heading", { name: "What should it do?" })).toBeVisible();
+
+    watch.assertClean();
+  } finally {
+    await context.close();
+    if (server) {
+      await server.stop();
+      server.cleanup();
+    }
+  }
+});
