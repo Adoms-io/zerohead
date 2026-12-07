@@ -538,7 +538,12 @@ fn decide(tx: &Transaction<'_>, row: &StoredRow, own_action: bool, now: i64) -> 
         };
         return Ok(Decision::Held(cap, limit));
     }
-    let (hour, day) = counts(tx, row, now)?;
+    let (hour, day, whole_day) = counts(tx, row, now)?;
+    // The ceiling holds whatever the owner let go: never more than 60 tasks in one UTC day.
+    let ceiling = zerohead_core::TRIGGER_MAX_PER_DAY;
+    if whole_day >= ceiling {
+        return Ok(Decision::Held(TriggerCap::Day, ceiling));
+    }
     if day >= row.per_day {
         return Ok(Decision::Held(TriggerCap::Day, row.per_day));
     }
@@ -549,19 +554,24 @@ fn decide(tx: &Transaction<'_>, row: &StoredRow, own_action: bool, now: i64) -> 
 }
 
 /// Tasks the trigger made in the last hour and since the UTC day began, counting none made
-/// before the owner last let it go.
-fn counts(conn: &Connection, row: &StoredRow, now: i64) -> Result<(u32, u32)> {
+/// before the owner last let it go; and every task it made since the UTC day began, for the
+/// ceiling that letting it go does not lift.
+fn counts(conn: &Connection, row: &StoredRow, now: i64) -> Result<(u32, u32, u32)> {
     let floor = row.released_at.unwrap_or(i64::MIN);
     let day_start = now - now.rem_euclid(DAY_MS);
     let count = |since: i64| -> rusqlite::Result<u32> {
         conn.query_row(
             "SELECT COUNT(*) FROM trigger_events
              WHERE trigger_id = ?1 AND outcome = 'created_task' AND handled_at > ?2",
-            params![row.id.as_str(), since.max(floor)],
+            params![row.id.as_str(), since],
             |r| r.get(0),
         )
     };
-    Ok((count(now - HOUR_MS)?, count(day_start - 1)?))
+    Ok((
+        count((now - HOUR_MS).max(floor))?,
+        count((day_start - 1).max(floor))?,
+        count(day_start - 1)?,
+    ))
 }
 
 fn open_task(conn: &Connection, row: &StoredRow) -> Result<Option<TaskId>> {
@@ -711,14 +721,17 @@ fn stored(conn: &Connection, id: &TriggerId) -> Result<StoredRow> {
 /// window is still full, and the open task only while it is open.
 fn view(conn: &Connection, id: &TriggerId, now: i64) -> Result<Trigger> {
     let row = stored(conn, id)?;
-    let (hour, day) = counts(conn, &row, now)?;
+    let (hour, day, whole_day) = counts(conn, &row, now)?;
+    let ceiling = zerohead_core::TRIGGER_MAX_PER_DAY;
     let held = match (row.held_cap, row.held_at) {
         (Some(cap), Some(since)) => {
             let limit = match cap {
                 TriggerCap::Hour => row.per_hour,
+                TriggerCap::Day if whole_day >= ceiling => ceiling,
                 TriggerCap::Day => row.per_day,
             };
             let still = row.resume == TriggerResume::Owner
+                || whole_day >= ceiling
                 || match cap {
                     TriggerCap::Hour => hour >= row.per_hour,
                     TriggerCap::Day => day >= row.per_day,
@@ -748,7 +761,7 @@ fn view(conn: &Connection, id: &TriggerId, now: i64) -> Result<Trigger> {
                 resume: row.resume,
                 paused: row.paused,
                 held: held.clone(),
-                tasks_today: day,
+                tasks_today: whole_day,
                 open_task_id: open_task_id.clone(),
                 last_event_at: r.get("last_event_at")?,
                 created_at: r.get("created_at")?,

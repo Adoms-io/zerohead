@@ -403,6 +403,67 @@ async fn the_hourly_cap_resumes_by_itself_after_the_hour_when_the_owner_chose_th
 }
 
 #[tokio::test]
+async fn letting_a_trigger_go_never_takes_it_past_sixty_tasks_in_a_utc_day() {
+    let rig = rig();
+    let trigger = rig.trigger(|new| {
+        new.per_hour = 60;
+        new.per_day = 60;
+    });
+    for n in 0..60 {
+        assert_eq!(
+            rig.event(&format!("m{n}"), mail(n), T0 + i64::from(n) * 30_000),
+            Some(TriggerOutcome::CreatedTask)
+        );
+        rig.close_all();
+    }
+    assert_eq!(
+        rig.event("over", mail(60), T0 + 31 * MINUTE),
+        Some(TriggerOutcome::HeldByCap)
+    );
+    rig.engine
+        .update_trigger(
+            &rig.company.id,
+            &trigger.id,
+            TriggerPatch {
+                release: true,
+                ..TriggerPatch::default()
+            },
+            T0 + 32 * MINUTE,
+        )
+        .unwrap();
+    // Released, and still nothing past 60 today: the ceiling is not the owner's cap.
+    assert_eq!(
+        rig.event("again", mail(61), T0 + 33 * MINUTE),
+        Some(TriggerOutcome::HeldByCap)
+    );
+    let held = rig
+        .engine
+        .get_trigger(&rig.company.id, &trigger.id, T0 + 34 * MINUTE)
+        .unwrap();
+    assert_eq!(
+        held.held.as_ref().map(|h| (h.cap, h.limit)),
+        Some((TriggerCap::Day, 60))
+    );
+    assert_eq!(rig.tasks().len(), 60);
+    let tomorrow = T0 - T0.rem_euclid(DAY) + DAY + MINUTE;
+    rig.engine
+        .update_trigger(
+            &rig.company.id,
+            &trigger.id,
+            TriggerPatch {
+                release: true,
+                ..TriggerPatch::default()
+            },
+            tomorrow,
+        )
+        .unwrap();
+    assert_eq!(
+        rig.event("tomorrow", mail(62), tomorrow + MINUTE),
+        Some(TriggerOutcome::CreatedTask)
+    );
+}
+
+#[tokio::test]
 async fn caps_are_never_past_sixty_a_day() {
     let rig = rig();
     let mut new = NewTrigger {
