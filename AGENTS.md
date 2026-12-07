@@ -290,5 +290,5 @@ Needs stable Rust 1.89 or newer. Run from the repo root.
   OS-specific code in the runner's platform module (see `plan/03`).
 - **Git workflow:** every change, docs included, goes on its own branch with a
   pull request for the owner to review and merge. Never push to `main`.
-  Rulesets enforce it (2026-12-07): `main` takes changes only through a pull request (0 approvals; merge or squash), every commit signed, the GitGuardian check passing, no force push or deletion, and no bypass; `v*` tags cannot be moved or deleted. The CI checks are not required, because CI skips pull requests that only touch Markdown or `site/`.
+  Rulesets enforce it (2026-12-07): `main` takes changes only through a pull request (0 approvals; merge or squash), every commit signed, no force push or deletion, and no bypass; `v*` tags cannot be moved or deleted. No check is required: CI skips pull requests that only touch Markdown or `site/`, and GitGuardian's app is installed on the owner's account, not on the `Adoms-io` org, so it does not report here.
 - Never commit `.env` files or credentials.
