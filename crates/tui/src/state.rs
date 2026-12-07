@@ -3760,6 +3760,7 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyModifiers};
     use zerohead_core::governance::{AgentHold, ApprovalStatus, BudgetScope};
+    use zerohead_core::update::UpdateMode;
     use zerohead_core::{
         AdapterKind, AgentStatus, AgentTrust, ApprovalId, BudgetId, Event, MemoryAuthor, RunEvent,
         RunStatus,
@@ -5280,8 +5281,14 @@ mod tests {
             ('o', &['n', 'e', 'x', 'r']),
         ];
         let mut sent = 0;
+        let mut sent_by = std::collections::BTreeSet::new();
         for (section, actions) in sections {
             for action in actions {
+                // Pressing the mode it already has sends nothing, so `n` is tried from Off.
+                let mut base = base.clone();
+                if section == 'u' && *action == 'n' {
+                    base.settings.updates.data.as_mut().unwrap().mode = UpdateMode::Off;
+                }
                 for rows in 0..3 {
                     for enter_as_action in [false, true] {
                         let mut app = base.clone();
@@ -5298,6 +5305,7 @@ mod tests {
                         let sent_first = !is_quiet(&first);
                         if sent_first {
                             sent += 1;
+                            sent_by.insert((section, *action));
                         }
                         // The call may have succeeded before the key repeats (a fast server).
                         answer_ok(&mut app, &first);
@@ -5334,6 +5342,7 @@ mod tests {
                             let at_button = press(&mut app, KeyCode::Enter);
                             if !is_quiet(&at_button) {
                                 sent += 1;
+                                sent_by.insert((section, *action));
                                 sent_at_button = true;
                                 answer_ok(&mut app, &at_button);
                                 break;
@@ -5358,6 +5367,13 @@ mod tests {
         }
         // The sweep did reach writing actions (a sweep that never sends proves nothing).
         assert!(sent > 20, "only {sent} presses sent anything");
+        // Every key of Settings → Updates really sent, the mode keys included.
+        for action in ['c', 'u', 'o', 'n', 'a'] {
+            assert!(
+                sent_by.contains(&('u', action)),
+                "{action} on Updates never sent a call"
+            );
+        }
     }
 
     /// Opens Settings → Other computers on the row of the remembered computer, in a state that

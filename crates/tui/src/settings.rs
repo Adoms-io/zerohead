@@ -1539,6 +1539,12 @@ impl Settings {
         }
         let status = self.updates.data.clone()?;
         if self.update_busy || crate::updates::in_progress(&status) {
+            if matches!(ch, 'o' | 'n' | 'a') && crate::updates::in_progress(&status) {
+                // Nothing is sent: the mode waits for the update to end.
+                return Some(SettingsEffect::Notice(
+                    "The mode can be changed when the update is done.".into(),
+                ));
+            }
             return Some(SettingsEffect::Handled);
         }
         let call = match ch {
@@ -2684,6 +2690,36 @@ mod tests {
             Some(SettingsEffect::Handled)
         );
         assert!(s.overlay.is_none());
+    }
+
+    #[test]
+    fn the_mode_keys_say_why_while_an_update_is_going() {
+        let v = view_at(8, false);
+        let going = with_status(|st| {
+            st.phase = UpdatePhase::Waiting {
+                version: "0.2.0".into(),
+            };
+            st.runs_going = 2;
+        });
+        for key in ['o', 'n', 'a'] {
+            let mut s = updates_open(going.clone());
+            assert_eq!(
+                s.on_key(press(KeyCode::Char(key)), &v),
+                Some(SettingsEffect::Notice(
+                    "The mode can be changed when the update is done.".into()
+                )),
+                "{key}"
+            );
+            assert!(s.latch.is_none() && !s.update_busy, "{key} sent nothing");
+        }
+        // Check now and Update now stay quiet: the screen already says "One moment."
+        let mut s = updates_open(going);
+        for key in ['c', 'u'] {
+            assert_eq!(
+                s.on_key(press(KeyCode::Char(key)), &v),
+                Some(SettingsEffect::Handled)
+            );
+        }
     }
 
     fn with_status(change: impl FnOnce(&mut UpdateStatus)) -> UpdateStatus {

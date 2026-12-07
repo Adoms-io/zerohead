@@ -5108,7 +5108,6 @@ mod tests {
             &app,
             "updates-available",
             &[
-                "Running  zerohead 0.1.4",
                 "0.2.0 is available.",
                 "Mode",
                 "Notify",
@@ -5127,13 +5126,19 @@ mod tests {
         m7_shot(
             &up_to_date,
             "updates-up-to-date",
-            &["Up to date, checked 2 hours ago.", "c  Check now"],
+            &[
+                "zerohead 0.1.4. Up to date, checked 2 hours ago.",
+                "c  Check now",
+            ],
             &["u  Update now"],
         );
         m7_shot(
             &waiting(1),
             "updates-waiting",
-            &["Updating to 0.2.0: waiting for 1 run", "One moment."],
+            &[
+                "Updating to 0.2.0: waiting for 1 run to end.",
+                "One moment.",
+            ],
             &["u  Update now"],
         );
         m7_shot(
@@ -5149,13 +5154,52 @@ mod tests {
                 }
             }),
             "updates-restarting",
-            &["Restarting to finish the update."],
+            &["Restarting to finish the update to 0.2.0."],
+            &[],
+        );
+        // A computer that never checked says so; it does not claim to be up to date.
+        m7_shot(
+            &update_app(|s| {
+                s.available = None;
+                s.checked_at = None;
+                s.result = None;
+            }),
+            "updates-never-checked",
+            &["zerohead 0.1.4. Not checked yet.", "c  Check now"],
+            &["Up to date"],
+        );
+        m7_shot(
+            &update_app(|s| {
+                s.phase = UpdatePhase::Downloading {
+                    version: "0.2.0".into(),
+                }
+            }),
+            "updates-downloading",
+            &["Downloading 0.2.0."],
+            &[],
+        );
+        m7_shot(
+            &update_app(|s| {
+                s.running = "0.2.0".into();
+                s.phase = UpdatePhase::Trial {
+                    version: "0.2.0".into(),
+                }
+            }),
+            "updates-trial",
+            &["zerohead 0.2.0 has just started.", "Runs begin again"],
+            &[],
+        );
+        m7_shot(
+            &waiting(0),
+            "updates-waiting-none",
+            &["Updating to 0.2.0: no run is going, so it starts now."],
             &[],
         );
         m7_shot(
             &update_app(|s| {
                 s.running = "0.2.0".into();
                 s.available = None;
+                s.result = Some("Updated to 0.2.0.".into());
                 s.phase = UpdatePhase::Done {
                     version: "0.2.0".into(),
                 };

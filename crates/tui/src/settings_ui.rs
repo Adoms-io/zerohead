@@ -566,23 +566,11 @@ fn updates(
     let Some(status) = s.updates.data.as_ref() else {
         return 0;
     };
-    lines.push(muted_line(
-        fit(
-            &format!("Running  zerohead {}", clean(&status.running)),
-            width,
-        ),
-        palette,
-    ));
     for part in wrap_plain(
         &clean(&crate::updates::state_line(status, now_ms)),
         width.max(1),
     ) {
         lines.push(text_line(part, palette));
-    }
-    if let Some(error) = status.last_error.as_deref() {
-        for part in wrap_plain(&clean(error), width.max(1)) {
-            lines.push(muted_line(part, palette));
-        }
     }
     if !status.can_update {
         let why = status
