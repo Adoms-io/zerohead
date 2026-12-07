@@ -2,7 +2,7 @@
 
 How zerohead uses Composio to reach many outside apps: the owner signs in to an app once, agents get that app's tools under the same grants and approvals as today's connectors, and events from those apps (a new email, a new issue) reach zerohead as triggers that can start work under limits the owner sets.
 
-> **Status (2026-12-07): a plan, waiting on the owner's answers (§9).** The owner asked for it on 2026-12-04 ("use Composio for extensive access… and Composio triggers for events") and asked for this plan on 2026-12-07, triggers included. Nothing is built. What Composio offers was read from its documentation on 2026-12-07 (§2); none of it has been run.
+> **Status (2026-12-07): approved, being built.** The owner asked for it on 2026-12-04 ("use Composio for extensive access… and Composio triggers for events"), asked for this plan on 2026-12-07, triggers included, and the same day said to implement it and release without further approval; every recommendation of §9 is taken. Milestones 1–6 are built first; the terminal UI's screens (milestone 7) come after. What Composio offers was read from its documentation on 2026-12-07 (§2); none of it has been run.
 
 ## 1. What exists today
 
@@ -90,8 +90,8 @@ Settings → Connectors → a Composio toolkit → **Triggers**: list (type, acc
 
 ## 7. Protocol and screens
 
-- New methods (`API_LEVEL` 9): `composio.status`, `composio.set_key`, `composio.remove_key`, `composio.toolkits`, `composio.connect {toolkit}` (answers the link), `composio.accounts`, `composio.disconnect`, `triggers.list`, `triggers.types {toolkit}`, `triggers.create`, `triggers.update`, `triggers.delete`, `triggers.events`; events `composio.changed`, `trigger.event`. Composio connectors reuse `connectors.*` for grants, approvals and the call log. A remote session sees them and cannot set the key (as with updates).
-- Tables in `company.sqlite`: Composio connectors and their enabled tools beside `connectors`; `triggers`; `trigger_events` (status, the task it touched, the webhook ID); `instance.sqlite`: the sealed key, the webhook secret, the hook token.
+- New methods (`API_LEVEL` 11 for milestones 1–4, 12 for triggers): `composio.status`, `composio.set_key`, `composio.remove_key`, `composio.toolkits`, `composio.connect {toolkit}` (answers the link), `composio.accounts`, `composio.disconnect`, `triggers.list`, `triggers.types {toolkit}`, `triggers.create`, `triggers.update`, `triggers.delete`, `triggers.events`; events `composio.changed`, `trigger.event`. Composio connectors reuse `connectors.*` for grants, approvals and the call log. A remote session sees them and cannot set the key (as with updates).
+- Migrations: company `0012_composio.sql` and `0013_triggers.sql`, instance `0010_composio.sql` (and `0011` for triggers if needed), Connect `0005_hooks.sql`. Tables in `company.sqlite`: Composio connectors and their enabled tools beside `connectors`; `triggers`; `trigger_events` (status, the task it touched, the webhook ID); `instance.sqlite`: the sealed key, the webhook secret, the hook token.
 - Connect: the hook route and the encrypted queue in the computer's Durable Object, one migration, `connect/PROTOCOL.md` section for hook delivery.
 - Screens: web app first (Settings → Composio, the toolkit page with Connect and tool picker, Triggers); the terminal UI after, with the same words; site docs page "Composio".
 
@@ -111,7 +111,7 @@ Tests use a stand-in Composio server on loopback (tools, execute, connect links,
 
 ## 9. Questions for the owner
 
-Each has a recommendation; "go with recommendations" takes all of them.
+Each has a recommendation. **Answered 2026-12-07: all recommendations taken** ("Implement the composio things as well", with "build and release on your own, without my approval").
 
 1. **Whose Composio account?** Recommended: the owner's own free project and key, pasted into Settings. Other: zerohead runs one Composio project for everyone (no key to paste, but zerohead would hold every user's app tokens and pay for their calls).
 2. **How agents call Composio tools?** Recommended: direct execution behind zerohead's grants and approvals (§5). Other: the Tool Router's MCP address through today's gateway (less code, but per-tool grants and approvals stop working).
