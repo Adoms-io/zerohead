@@ -47,6 +47,13 @@ export interface Env {
   /** Most paired devices one computer may have. Default 8. */
   PAIRED_DEVICES_PER_COMPUTER?: string;
 
+  /** Hook queue (PROTOCOL.md §12): most deliveries kept per computer (default 1000), how long
+   * one is kept (default 72 hours) and how many are handed over before an acknowledgement
+   * (default 16). Tests lower them. */
+  HOOK_QUEUE_MAX?: string;
+  HOOK_QUEUE_TTL_MS?: string;
+  HOOK_IN_FLIGHT?: string;
+
   /** Optional upper bound on relay conn_id allocation (default 0xffffffff; for testing exhaustion). */
   RELAY_MAX_CONN_ID?: string;
 }

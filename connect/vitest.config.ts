@@ -52,6 +52,8 @@ export default defineConfig({
                 RELAY_DEVICE_RATE_LIMIT_WINDOW_MS: "10000",
                 RELAY_COMPUTER_RATE_LIMIT_MAX: "200",
                 RELAY_COMPUTER_RATE_LIMIT_WINDOW_MS: "10000",
+                HOOK_QUEUE_MAX: "5",
+                HOOK_IN_FLIGHT: "2",
               },
             },
           }),

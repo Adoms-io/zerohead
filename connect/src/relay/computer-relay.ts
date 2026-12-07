@@ -20,6 +20,8 @@ interface ComputerAttachment {
   role: "computer";
   computerId: string;
   sessionId: string;
+  /** The computer said it takes hook deliveries (PROTOCOL.md §12.4); only then are they sent. */
+  hooks?: boolean;
   connectedAt: number;
   rateWindowStart: number;
   rateCount: number;
@@ -44,6 +46,9 @@ const DEFAULT_DEVICE_RATE_MAX = 120;
 const DEFAULT_DEVICE_RATE_WINDOW_MS = 10_000;
 const DEFAULT_COMPUTER_RATE_MAX = 600;
 const DEFAULT_COMPUTER_RATE_WINDOW_MS = 10_000;
+const DEFAULT_HOOK_QUEUE_MAX = 1000;
+const DEFAULT_HOOK_QUEUE_TTL_MS = 72 * 60 * 60 * 1000;
+const DEFAULT_HOOK_IN_FLIGHT = 16;
 
 export class ComputerRelay extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -60,6 +65,12 @@ export class ComputerRelay extends DurableObject<Env> {
           value INTEGER NOT NULL
         );
         INSERT OR IGNORE INTO relay_meta (key, value) VALUES ('next_conn_id', 1);
+        CREATE TABLE IF NOT EXISTS hook_queue (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          sealed BLOB NOT NULL,
+          received_at INTEGER NOT NULL,
+          sent_session TEXT
+        );
       `);
     });
   }
@@ -172,7 +183,7 @@ export class ComputerRelay extends DurableObject<Env> {
     const computerId = request.headers.get("x-relay-computer-id") ?? "";
 
     if (role === "computer") {
-      return this.handleComputerConnect(computerId);
+      return this.handleComputerConnect(computerId, request.headers.get("x-zerohead-hooks") === "1");
     }
     if (role === "device") {
       const deviceId = request.headers.get("x-relay-device-id") ?? "";
@@ -182,7 +193,7 @@ export class ComputerRelay extends DurableObject<Env> {
     return new Response("Invalid relay role", { status: 400 });
   }
 
-  private handleComputerConnect(computerId: string): Response {
+  private handleComputerConnect(computerId: string, hooks: boolean): Response {
     const newSessionId = crypto.randomUUID();
 
     // Replace any existing computer socket and close devices tied to the old session.
@@ -207,11 +218,16 @@ export class ComputerRelay extends DurableObject<Env> {
       role: "computer",
       computerId,
       sessionId: newSessionId,
+      hooks,
       connectedAt: Date.now(),
       rateWindowStart: Date.now(),
       rateCount: 0,
     };
     server.serializeAttachment(attachment);
+
+    // Everything handed to an earlier socket and not acknowledged is handed over again.
+    this.ctx.storage.sql.exec(`UPDATE hook_queue SET sent_session = NULL`);
+    if (hooks) this.pumpHooks();
 
     return new Response(null, { status: 101, webSocket: client });
   }
@@ -419,7 +435,12 @@ export class ComputerRelay extends DurableObject<Env> {
       return;
     }
 
-    if (frame.type === RelayFrameType.OPEN) {
+    if (frame.type === RelayFrameType.HOOK_ACK) {
+      this.ackHook(frame.connId, att.sessionId);
+      return;
+    }
+
+    if (frame.type === RelayFrameType.OPEN || frame.type === RelayFrameType.HOOK) {
       this.closeDevicesForSession(
         att.sessionId,
         RELAY_CLOSE.COMPUTER_OFFLINE.code,
@@ -526,6 +547,109 @@ export class ComputerRelay extends DurableObject<Env> {
     this.safeClose(ws, 1011, "socket_error");
   }
 
+  // --- Hook deliveries (PROTOCOL.md §12) ---
+  // Only ciphertext is kept: the Worker seals each delivery to the computer before it gets here.
+
+  private hookLimits() {
+    return {
+      max: parsePositiveInt(this.env.HOOK_QUEUE_MAX, DEFAULT_HOOK_QUEUE_MAX),
+      ttlMs: parsePositiveInt(this.env.HOOK_QUEUE_TTL_MS, DEFAULT_HOOK_QUEUE_TTL_MS),
+      inFlight: parsePositiveInt(this.env.HOOK_IN_FLIGHT, DEFAULT_HOOK_IN_FLIGHT),
+    };
+  }
+
+  private purgeHooks(now: number): void {
+    this.ctx.storage.sql.exec(
+      `DELETE FROM hook_queue WHERE received_at < ?`,
+      now - this.hookLimits().ttlMs,
+    );
+  }
+
+  /** Queues one sealed delivery. `false` when the queue is full: the delivery is not kept. */
+  async enqueueHook(sealed: Uint8Array, receivedAt: number): Promise<boolean> {
+    this.purgeHooks(receivedAt);
+    const { max, ttlMs } = this.hookLimits();
+    const count = this.ctx.storage.sql
+      .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM hook_queue`)
+      .one().n;
+    if (count >= max) return false;
+    this.ctx.storage.sql.exec(
+      `INSERT INTO hook_queue (sealed, received_at) VALUES (?, ?)`,
+      sealed,
+      receivedAt,
+    );
+    if ((await this.ctx.storage.getAlarm()) === null) {
+      await this.ctx.storage.setAlarm(receivedAt + ttlMs);
+    }
+    this.pumpHooks();
+    return true;
+  }
+
+  /** How many deliveries wait (for tests and status). */
+  async queuedHooks(): Promise<number> {
+    return this.ctx.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM hook_queue`).one()
+      .n;
+  }
+
+  /** Drops every queued delivery: the computer turned its hook off or was unlinked. */
+  async clearHooks(): Promise<void> {
+    this.ctx.storage.sql.exec(`DELETE FROM hook_queue`);
+  }
+
+  override async alarm(): Promise<void> {
+    const now = Date.now();
+    this.purgeHooks(now);
+    const oldest = this.ctx.storage.sql
+      .exec<{ t: number | null }>(`SELECT MIN(received_at) AS t FROM hook_queue`)
+      .one().t;
+    if (oldest !== null) {
+      await this.ctx.storage.setAlarm(oldest + this.hookLimits().ttlMs);
+    }
+  }
+
+  /** Hands queued deliveries to the computer, at most `inFlight` unacknowledged at a time. */
+  private pumpHooks(): void {
+    const active = this.getActiveComputerSocket();
+    if (!active?.attachment.hooks) return;
+    const session = active.attachment.sessionId;
+    const { inFlight } = this.hookLimits();
+    const sent = this.ctx.storage.sql
+      .exec<{ n: number }>(
+        `SELECT COUNT(*) AS n FROM hook_queue WHERE sent_session = ?`,
+        session,
+      )
+      .one().n;
+    if (sent >= inFlight) return;
+    const rows = this.ctx.storage.sql
+      .exec<{ id: number; sealed: ArrayBuffer }>(
+        `SELECT id, sealed FROM hook_queue WHERE sent_session IS NULL ORDER BY id LIMIT ?`,
+        inFlight - sent,
+      )
+      .toArray();
+    for (const row of rows) {
+      try {
+        active.ws.send(encodeRelayFrame(RelayFrameType.HOOK, row.id, new Uint8Array(row.sealed)));
+      } catch {
+        return;
+      }
+      this.ctx.storage.sql.exec(
+        `UPDATE hook_queue SET sent_session = ? WHERE id = ?`,
+        session,
+        row.id,
+      );
+    }
+  }
+
+  /** The computer handled delivery `id`: it is removed, and the next one goes out. */
+  private ackHook(id: number, session: string): void {
+    const removed = this.ctx.storage.sql.exec(
+      `DELETE FROM hook_queue WHERE id = ? AND sent_session = ?`,
+      id,
+      session,
+    ).rowsWritten;
+    if (removed > 0) this.pumpHooks();
+  }
+
   async isComputerOnline(): Promise<boolean> {
     return this.getActiveComputerSocket() !== null;
   }
@@ -550,6 +674,7 @@ export class ComputerRelay extends DurableObject<Env> {
    * Immediately closes the computer socket and all connected device sockets.
    */
   async unlink(): Promise<void> {
+    this.ctx.storage.sql.exec(`DELETE FROM hook_queue`);
     for (const devWs of this.ctx.getWebSockets("device")) {
       this.safeClose(
         devWs,

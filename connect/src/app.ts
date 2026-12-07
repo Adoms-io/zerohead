@@ -38,6 +38,14 @@ import type { Env } from "./env.js";
 import { getIssuer } from "./env.js";
 import { ConnectError, errorResponse } from "./errors.js";
 import { serveApp } from "./hosted-app.js";
+import { base64UrlDecode, utf8Encode } from "./crypto/encoding.js";
+import { createHook, deleteHook, hookTarget } from "./hooks/db.js";
+import {
+  HOOK_MAX_BODY_BYTES,
+  HOOK_MAX_HEADER_BYTES,
+  sealHook,
+  type HookHeaders,
+} from "./hooks/seal.js";
 import { devicePageHeaders, renderDeviceApprovalPage } from "./pages/device.js";
 import { allowPushLoopback } from "./push/endpoint.js";
 import { sendPushNotification } from "./push/relay.js";
@@ -326,6 +334,33 @@ async function handleDeviceDecision(
   );
 }
 
+/** The whole body when it is at most `max` bytes, `null` when it is larger. */
+async function readCappedBody(request: Request, max: number): Promise<Uint8Array | null> {
+  const declared = Number(request.headers.get("content-length") ?? "0");
+  if (Number.isFinite(declared) && declared > max) return null;
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > max) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.byteLength;
+  }
+  return out;
+}
+
 export function createApp(options: AppOptions = {}) {
   // Not strict about a trailing slash: `/device/` and `/health/` are the service's routes too, and
   // must never fall through to the app's page.
@@ -573,6 +608,25 @@ export function createApp(options: AppOptions = {}) {
     }
     await c.env.COMPUTER_RELAY.getByName(computer.id).disconnectDevice(deviceId);
     return c.json({ removed: true, device_id: deviceId });
+  });
+
+  // --- Hook address for Composio triggers: the computer's side (PROTOCOL.md §12.1) ---
+
+  app.post("/v1/computers/me/hook", async (c) => {
+    const computer = await requireComputerAuth(c);
+    const { token, created_at } = await createHook(c.env.DB, computer.id);
+    return c.json(
+      { hook: { url: `${getIssuer(c.env)}/hooks/${computer.id}/${token}`, created_at } },
+      201,
+      { "Cache-Control": "no-store" },
+    );
+  });
+
+  app.delete("/v1/computers/me/hook", async (c) => {
+    const computer = await requireComputerAuth(c);
+    const removed = await deleteHook(c.env.DB, computer.id);
+    await c.env.COMPUTER_RELAY.getByName(computer.id).clearHooks();
+    return c.json({ removed });
   });
 
   // --- Pairing by code: the device's side ---
@@ -854,6 +908,47 @@ export function createApp(options: AppOptions = {}) {
     headers.set("x-relay-device-id", device.id);
 
     return stub.fetch(new Request(c.req.url, { headers }));
+  });
+
+  // --- Hook deliveries (PROTOCOL.md §12.2) ---
+  // Public: whoever holds the address may post. The body is never parsed: it is sealed to the
+  // computer at once with the three signature headers and the arrival time, and only the
+  // ciphertext is kept until the computer takes it.
+  app.post("/hooks/:computerId/:token", async (c) => {
+    const notFound = new ConnectError(404, "hook_not_found", "No hook at this address");
+    const computerId = c.req.param("computerId");
+    const target = await hookTarget(c.env.DB, computerId, c.req.param("token"));
+    if (!target) throw notFound;
+
+    const headers: HookHeaders = {
+      received_at: Date.now(),
+      webhook_id: c.req.header("webhook-id") ?? null,
+      webhook_timestamp: c.req.header("webhook-timestamp") ?? null,
+      webhook_signature: c.req.header("webhook-signature") ?? null,
+    };
+    for (const value of [headers.webhook_id, headers.webhook_timestamp, headers.webhook_signature]) {
+      if (value !== null && utf8Encode(value).byteLength > HOOK_MAX_HEADER_BYTES) {
+        throw new ConnectError(400, "invalid_request", "A webhook header is too long");
+      }
+    }
+    const body = await readCappedBody(c.req.raw, HOOK_MAX_BODY_BYTES);
+    if (!body) {
+      throw new ConnectError(413, "payload_too_large", "The body is larger than the limit");
+    }
+    const sealed = await sealHook(base64UrlDecode(target.public_key), computerId, headers, body);
+    const queued = await c.env.COMPUTER_RELAY.getByName(computerId).enqueueHook(
+      sealed,
+      headers.received_at,
+    );
+    if (!queued) {
+      throw new ConnectError(429, "queue_full", "Too many deliveries are waiting for this computer", {
+        retry_after_s: 60,
+      });
+    }
+    return c.json({ received: true });
+  });
+  app.all("/hooks/*", () => {
+    throw new ConnectError(404, "hook_not_found", "No hook at this address");
   });
 
   // --- The hosted web app ---

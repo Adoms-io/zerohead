@@ -1,0 +1,13 @@
+{
+  "description": "One hook delivery sealed with HPKE base mode (DHKEM(P-256, HKDF-SHA256), HKDF-SHA256, AES-256-GCM) to key-generation.json's computer key (PROTOCOL.md §12.3)",
+  "computer_id": "01950000-0000-7000-8000-000000000003",
+  "ephemeral_ikm_hex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+  "headers": {
+    "received_at": 1764350000123,
+    "webhook_id": "msg_vector_1",
+    "webhook_timestamp": "1764350000",
+    "webhook_signature": "v1,dmVjdG9yLXNpZ25hdHVyZQ"
+  },
+  "body_utf8": "{\"type\":\"composio.trigger.message\",\"data\":{\"subject\":\"héllo ✓\"}}",
+  "sealed_hex": "0104a1abb7146f606c848904ea40caaefc0a6067b8f3dbde610e44a93878fe640f73703fa1adf550f00ba454f3966ceae7413688bed869d465eaa8adf9f5dfcbb5717d4fb0820ec02e09aae2e301ecd44a4343f9b9e3ace5f9a7eb8dd46d30ec8470d0acdf1800e65dff9f6e97ee99e2727244619b068af20e9d77beef555a2e204beb4dac7dc73905d989e5fde9f567dd4920aec4c7a3f885eed2367b4814e0c074404a86a90c6c390bc080ed62033aa1539a61114f2db8166db5e655185a790da69b9a519209506e5007f9d5b8a730448d2adb73853c669abe639768bb85c10500d6767101d197e4a388cab9e424236264714ea73d445588364ed59238b6a0dd3f634fd4f66bc5d45ff82cf9a1665c5977d8ec4901d1351d86b4c6d1fb4481361ce6"
+}
