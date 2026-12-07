@@ -529,6 +529,18 @@ impl RpcClient {
         }
     }
 
+    /// `update.status` (API level 8). `None` below it, and when the call fails: Home says
+    /// nothing about updates then, and Settings asks again when it opens.
+    pub async fn load_update_status(
+        &self,
+        api_level: u32,
+    ) -> Result<Option<zerohead_core::update::UpdateStatus>, TuiError> {
+        if api_level < crate::updates::UPDATE_API_LEVEL {
+            return Ok(None);
+        }
+        Ok(self.call("update.status", &Empty {}).await.ok())
+    }
+
     pub async fn subscribe_company(&self, company_id: &CompanyId) -> Result<(), TuiError> {
         let _: Empty = self
             .call(

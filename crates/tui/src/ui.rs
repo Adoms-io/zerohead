@@ -681,6 +681,21 @@ fn render_home(
                 )));
             }
 
+            // New runs are held while an update waits for the ones going (`plan/10` §5). Plain
+            // text: an update never needs the owner, and the agents' state is unchanged.
+            if let Some(words) = app
+                .settings
+                .updates
+                .data
+                .as_ref()
+                .and_then(crate::updates::holding_words)
+            {
+                lines.push(Line::from(Span::styled(
+                    words,
+                    Style::default().fg(palette.text_secondary),
+                )));
+            }
+
             if app.company_data.partial_error {
                 lines.push(Line::from(Span::styled(
                     "Part of this could not be loaded, so it may be incomplete. Press r to try again.",
@@ -5056,5 +5071,200 @@ mod tests {
         old.screen = Screen::Home;
         old.computers.local_api_level = 6;
         m7_shot(&old, "computers-hidden-below-7", &[], &["[C]"]);
+    }
+
+    // ---- Milestone 6b: Updates -------------------------------------------------------------
+
+    fn update_app(change: impl FnOnce(&mut zerohead_core::update::UpdateStatus)) -> AppState {
+        let mut app = m8_app();
+        app.settings.section = crate::settings::Section::Updates;
+        let mut status = crate::updates::sample::status();
+        change(&mut status);
+        app.settings.updates.data = Some(status);
+        app
+    }
+
+    #[test]
+    fn renders_the_updates_screen_in_every_state_at_80x24_and_120x40() {
+        use zerohead_core::update::{UpdateMode, UpdatePhase};
+        let waiting = |n| {
+            update_app(|s| {
+                s.phase = UpdatePhase::Waiting {
+                    version: "0.2.0".into(),
+                };
+                s.runs_going = n;
+            })
+        };
+        // The overview names it, at API level 8.
+        let mut app = m8_app();
+        m7_shot(
+            &app,
+            "updates-overview",
+            &["Updates", "0.2.0 available"],
+            &[],
+        );
+        app.settings.section = crate::settings::Section::Updates;
+        m7_shot(
+            &app,
+            "updates-available",
+            &[
+                "Running  zerohead 0.1.4",
+                "0.2.0 is available.",
+                "Mode",
+                "Notify",
+                "(current)",
+                "c  Check now",
+                "u  Update now",
+            ],
+            &[],
+        );
+        let up_to_date = update_app(|s| {
+            s.available = None;
+            s.result = Some("Up to date.".into());
+            s.mode = UpdateMode::Auto;
+            s.checked_at = Some(NOW_2026 - 2 * 3_600_000);
+        });
+        m7_shot(
+            &up_to_date,
+            "updates-up-to-date",
+            &["Up to date, checked 2 hours ago.", "c  Check now"],
+            &["u  Update now"],
+        );
+        m7_shot(
+            &waiting(1),
+            "updates-waiting",
+            &["Updating to 0.2.0: waiting for 1 run", "One moment."],
+            &["u  Update now"],
+        );
+        m7_shot(
+            &waiting(2),
+            "updates-waiting-two",
+            &["waiting for 2 runs to end."],
+            &[],
+        );
+        m7_shot(
+            &update_app(|s| {
+                s.phase = UpdatePhase::Restarting {
+                    version: "0.2.0".into(),
+                }
+            }),
+            "updates-restarting",
+            &["Restarting to finish the update."],
+            &[],
+        );
+        m7_shot(
+            &update_app(|s| {
+                s.running = "0.2.0".into();
+                s.available = None;
+                s.phase = UpdatePhase::Done {
+                    version: "0.2.0".into(),
+                };
+            }),
+            "updates-done",
+            &["Updated to 0.2.0."],
+            &[],
+        );
+        m7_shot(
+            &update_app(|s| {
+                s.available = None;
+                s.result = Some("0.2.0 did not start, so zerohead went back to 0.1.4.".into());
+            }),
+            "updates-went-back",
+            &["0.2.0 did not start, so zerohead went back to 0.1.4."],
+            &[],
+        );
+        m7_shot(
+            &update_app(|s| {
+                s.available = None;
+                s.result = Some("The update to 0.2.0 did not finish.".into());
+            }),
+            "updates-did-not-finish",
+            &["The update to 0.2.0 did not finish."],
+            &[],
+        );
+        m7_shot(
+            &update_app(|s| {
+                s.can_update = false;
+                s.why_not = Some("zerohead is in a folder this user cannot change.".into());
+            }),
+            "updates-cannot",
+            &[
+                "zerohead is in a folder this user cannot change.",
+                "c  Check now",
+            ],
+            &["u  Update now"],
+        );
+        // The confirmation.
+        let mut confirm = update_app(|_| {});
+        confirm.handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Char('u'),
+            crossterm::event::KeyModifiers::NONE,
+        ));
+        m7_shot(
+            &confirm,
+            "updates-confirm",
+            &[
+                "Update zerohead to 0.2.0?",
+                "Go back",
+                "Update now",
+                "none is cut short",
+            ],
+            &[],
+        );
+        // A remembered computer: the state, and no buttons.
+        let mut remote = update_app(|_| {});
+        remote.computers.active = Some(zerohead_core::RemoteId::from("rem1"));
+        m7_shot(
+            &remote,
+            "updates-remote",
+            &["0.2.0 is available.", "Do this on the computer itself."],
+            &["c  Check now", "u  Update now"],
+        );
+        // Below API level 8 nothing about updates is on the overview.
+        let mut old = m8_app();
+        old.api_level = 7;
+        m7_shot(
+            &old,
+            "updates-level-7",
+            &["Agent tools"],
+            &["Updates", "available"],
+        );
+    }
+
+    #[test]
+    fn home_says_when_new_runs_are_held_and_only_then() {
+        use zerohead_core::update::UpdatePhase;
+        let held = |n| {
+            let mut app = update_app(|s| {
+                s.phase = UpdatePhase::Waiting {
+                    version: "0.2.0".into(),
+                };
+                s.runs_going = n;
+            });
+            app.screen = Screen::Home;
+            app
+        };
+        m7_shot(
+            &held(1),
+            "home-update-held-one",
+            &["Holding new runs to update zerohead.", "1 run is still"],
+            &[],
+        );
+        m7_shot(
+            &held(3),
+            "home-update-held-three",
+            &["Holding new runs to update zerohead.", "3 runs are still"],
+            &[],
+        );
+        // Not held (available, downloading, restarting): no line.
+        let mut idle = update_app(|_| {});
+        idle.screen = Screen::Home;
+        m7_shot(&idle, "home-update-idle", &[], &["Holding new runs"]);
+        // A computer of level 7 never loaded the state, so it says nothing.
+        let mut old = m8_app();
+        old.api_level = 7;
+        old.settings.updates.data = None;
+        old.screen = Screen::Home;
+        m7_shot(&old, "home-update-level-7", &[], &["Holding new runs"]);
     }
 }

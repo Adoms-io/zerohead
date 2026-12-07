@@ -27,6 +27,7 @@ pub mod team;
 pub mod team_ui;
 pub mod theme;
 pub mod ui;
+pub mod updates;
 pub mod what_happened;
 
 use std::net::SocketAddr;
@@ -148,6 +149,9 @@ enum LoopNote {
     Snapshot {
         generation: u64,
         harnesses: Option<Option<Vec<HarnessInfo>>>,
+        /// `update.status`, read with the snapshot at API level 8, so Home can say when new runs
+        /// are held without Settings having been opened.
+        update: Option<zerohead_core::update::UpdateStatus>,
         data: Option<Box<CompanyData>>,
     },
     RunLog {
@@ -231,11 +235,14 @@ async fn event_loop(
             maybe_note = s.note_rx.recv() => {
                 let Some(note) = maybe_note else { break };
                 match note {
-                    LoopNote::Snapshot { generation: note_gen, harnesses, data } => {
+                    LoopNote::Snapshot { generation: note_gen, harnesses, update, data } => {
                         s.gate.inflight = false;
                         if note_gen == s.generation {
                             if let Some(harnesses) = harnesses {
                                 app.harnesses = harnesses;
+                            }
+                            if let Some(update) = update {
+                                app.settings.note_update_status(&update);
                             }
                             if let Some(data) = data {
                                 let mut data = *data;
@@ -562,6 +569,12 @@ fn on_socket_closed(
     if *reconnecting || matches!(app.connection, ConnectionStatus::Disconnected(_)) {
         return;
     }
+    // The computer is swapping its program in: it is down for a few seconds on purpose. Say so,
+    // and let `r` reconnect, as for any closed socket.
+    if app.update_restarting() {
+        app.connection = ConnectionStatus::Disconnected(updates::RESTARTING.into());
+        return;
+    }
     if *auto_used {
         app.connection = ConnectionStatus::Disconnected("the server closed the connection".into());
         return;
@@ -655,6 +668,7 @@ fn request_refresh(
             let _ = client.subscribe_company(&company_id).await;
         }
         let harnesses = client.load_harnesses(api_level).await.ok();
+        let update = client.load_update_status(api_level).await.ok().flatten();
         let harness_ref = harnesses.as_ref().and_then(|list| list.as_deref());
         let data = client
             .load_company_snapshot(&company_id, api_level, harness_ref)
@@ -663,6 +677,7 @@ fn request_refresh(
         let _ = tx.send(LoopNote::Snapshot {
             generation,
             harnesses,
+            update,
             data: data.map(Box::new),
         });
     });
@@ -1014,5 +1029,70 @@ pub(crate) fn rpc_code_and_message(err: TuiError) -> (Option<zerohead_core::Erro
     match err {
         TuiError::Rpc { error, .. } => (Some(error.code), error.message),
         other => (None, other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zerohead_core::update::UpdatePhase;
+
+    fn closed(app: &mut AppState) -> bool {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let flags = SocketFlags::default();
+        let (mut reconnecting, mut auto_used) = (false, false);
+        on_socket_closed(
+            app,
+            &flags,
+            &mut reconnecting,
+            &mut auto_used,
+            std::path::Path::new("/nonexistent"),
+            SocketAddr::from(([127, 0, 0, 1], 9)),
+            &tx,
+            0,
+        );
+        reconnecting
+    }
+
+    #[test]
+    fn a_socket_closed_by_an_update_says_so_and_waits_for_r_instead_of_dialling() {
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            ..AppState::default()
+        };
+        let mut status = updates::sample::status();
+        status.phase = UpdatePhase::Restarting {
+            version: "0.2.0".into(),
+        };
+        app.settings.note_update_status(&status);
+        assert!(app.update_restarting());
+        assert!(!closed(&mut app), "no dial while the program is swapped");
+        assert_eq!(
+            app.connection,
+            ConnectionStatus::Disconnected("Restarting to finish the update".into())
+        );
+        // `r` reconnects, as for any closed socket.
+        assert_eq!(
+            state::refresh_intent(&app.connection),
+            state::RefreshIntent::Reconnect
+        );
+    }
+
+    #[test]
+    fn a_socket_closed_with_no_update_going_still_reconnects_by_itself() {
+        let mut app = AppState {
+            connection: ConnectionStatus::Connected,
+            ..AppState::default()
+        };
+        app.settings.note_update_status(&updates::sample::status());
+        assert!(!app.update_restarting());
+        // (The dial runs on a task, so this needs a runtime.)
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _guard = runtime.enter();
+        assert!(closed(&mut app));
+        assert_eq!(app.connection, ConnectionStatus::Reconnecting);
     }
 }
