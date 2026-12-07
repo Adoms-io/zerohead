@@ -489,7 +489,7 @@ Connect Link, and their tools reach agents as a `composio` connector.
 | OAuth sign-in and token refresh for `mcp` connectors | Needs app registrations, a sign-in screen and refresh; apps that need OAuth come through Composio instead |
 | Local `stdio` servers | Process management belongs in the runner, and the credential would sit in a process environment (section 4) |
 | Talking to agents from Slack or other chat | A channel is a way into zerohead, not a tool for agents; it would start runs, which a connector must never do |
-| Webhooks and events from services | Same: they would start runs |
+| Webhooks and events from MCP servers | Same: they would start runs. Events from apps come only through Composio triggers (`plan/11` §6), whose one way to start a run is a task the owner set up, under limits kept in the engine |
 | Answering a server's questions (elicitation), sampling, background tasks | Need a person or a model mid-call; the call fails as unsupported |
 | Resources and prompts of outside servers | Only tools are re-exposed |
 | Images, audio and files in results | zerohead's endpoint answers in text; they are named and left out |

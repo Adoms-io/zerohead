@@ -21,7 +21,7 @@ Success means the owner hands real work to agents and trusts the result. They de
 ## Positioning
 
 - **It runs on the owner's computer.** One Rust server and a web app. Every company lives in its own SQLite file and git repository in the owner's data folder. Agents use the owner's own command-line tools and subscriptions.
-- **It cannot run away with the owner's money.** Nothing retries by itself. A run whose budget cannot be checked does not start. Reports and notifications never wake an agent; only the owner's decision on an approval does, once. Usage with an unknown price is never counted as free.
+- **It cannot run away with the owner's money.** Nothing retries by itself. A run whose budget cannot be checked does not start. Reports and notifications never wake an agent; only the owner's decision on an approval does, once, and an app event the owner set a trigger to turn into a task, one open task at a time and within the trigger's caps. Usage with an unknown price is never counted as free.
 - **Company memory is alive.** Markdown pages in git that agents read and write through tools. Every change is a commit the owner can undo, and changes by agents the owner trusts less wait for approval.
 
 ## Operating Context

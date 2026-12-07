@@ -46,6 +46,10 @@ See [PROTOCOL.md](./PROTOCOL.md) for the full wire specification (HTTP routes, R
 
 ---
 
+## Hook deliveries (Composio triggers)
+
+A linked computer that turns Composio triggers on asks for a hook address (`POST /v1/computers/me/hook`) and gives it to Composio as its webhook address: `/hooks/<computer id>/<random token>`. The Worker takes a `POST` there only on the live token, reads at most 1,000,000 bytes, and at once seals the raw body, the three signature headers (`webhook-id`, `webhook-timestamp`, `webhook-signature`) and the time it received them to the computer's public key (HPKE base mode, the keys the relay already uses). Only the ciphertext is stored, in the computer's Durable Object: at most 1,000 deliveries for 72 hours (`HOOK_QUEUE_MAX`, `HOOK_QUEUE_TTL_MS`); a full queue answers `429`. The computer receives them as `HOOK` frames when its socket says `X-Zerohead-Hooks: 1` and removes each with `HOOK_ACK`. The service has no signing secret, so it can neither read nor forge an event; it sees that events arrive, their size and when. `DELETE /v1/computers/me/hook` and unlinking the computer drop the address and the queue. The wire contract is `PROTOCOL.md` §12; D1 migration `0005_hooks.sql`; tests in `test/hooks.test.ts`.
+
 ## Pairing by code
 
 A linked computer shows a short code (Settings → Pair a device in the app it serves). A person types it at this service on another device and that device becomes a device of that computer, with no account and no sign-in (PROTOCOL.md §10, revision 2). The pieces here:
