@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { AlertTriangle, CornerDownLeft } from "lucide-react";
 import {
@@ -10,6 +10,7 @@ import {
   useRestoreAgent,
   useCostsSummary,
   useCreateTask,
+  useKnownAgents,
   useProjects,
   useRunAgentNow,
   useRuns,
@@ -34,6 +35,7 @@ import { ADAPTER_LABELS, formatHeartbeat, formatCostE7 } from "../lib/format";
 import { agentHolds, pendingByAgent, runNowErrorMessage } from "../lib/governance";
 import {
   agentBudget,
+  agentDisplayName,
   archiveQuestion,
   archivedDeletedOn,
   deleteQuestion,
@@ -58,6 +60,8 @@ export function AgentDetailPage() {
 
   const agentQuery = useAgent(activeCompanyId, agentId ?? null);
   const agentsQuery = useAgents(activeCompanyId);
+  // Names only: a manager or an author may be archived or deleted by now.
+  const knownQuery = useKnownAgents(activeCompanyId);
   const tasksQuery = useTasks(activeCompanyId, agentId ? { assignee_agent_id: agentId } : undefined);
   const allTasksQuery = useTasks(activeCompanyId);
   const projectsQuery = useProjects(activeCompanyId);
@@ -77,6 +81,8 @@ export function AgentDetailPage() {
   const deleteAgent = useDeleteAgent();
   const navigate = useNavigate();
   const [asking, setAsking] = useState<"archive" | "delete" | null>(null);
+  // Restore is sent once per press: a second press before the page draws again sends nothing.
+  const restoring = useRef(false);
 
   const [editOpen, setEditOpen] = useState(false);
   const [taskTitle, setTaskTitle] = useState<string | null>(null);
@@ -94,7 +100,7 @@ export function AgentDetailPage() {
   const agent = agentQuery.data;
   const crumb = (
     <p className="crumb">
-      <Link to="/agents">Team</Link> / {agent?.name ?? "…"}
+      <Link to="/agents">Team</Link> / {agent ? agentDisplayName(agent) : "…"}
       {agent?.archived_at != null && agent.deleted_at == null ? " (archived)" : ""}
     </p>
   );
@@ -135,7 +141,8 @@ export function AgentDetailPage() {
   }
 
   const line = rows.find((r) => r.agent.id === agent.id)?.line ?? null;
-  const manager = agent.reports_to ? (agents.find((a) => a.id === agent.reports_to) ?? null) : null;
+  const known = knownQuery.data ?? agents;
+  const manager = agent.reports_to ? (known.find((a) => a.id === agent.reports_to) ?? null) : null;
   const directReports = agents.filter((a) => a.reports_to === agent.id);
   const runs = runsQuery.data ?? [];
   const pending = pendingApprovalsQuery.data ?? [];
@@ -149,7 +156,7 @@ export function AgentDetailPage() {
     if (!agent.instructions || !author?.startsWith("agent:")) return null;
     const authorId = author.slice("agent:".length);
     const authorName =
-      authorId === agent.id ? agent.name : (agents.find((a) => a.id === authorId)?.name ?? agent.name);
+      authorId === agent.id ? agent.name : (known.find((a) => a.id === authorId)?.name ?? agent.name);
     const at = agent.instructions_updated_at ?? agent.updated_at;
     const date = new Date(at).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
     return { name: authorName, date };
@@ -202,7 +209,8 @@ export function AgentDetailPage() {
   const deleteAsk = deleteQuestion(agent);
 
   async function handleRestore() {
-    if (!activeCompanyId || !agent || restoreAgent.isPending) return;
+    if (!activeCompanyId || !agent || restoring.current) return;
+    restoring.current = true;
     setActionError(null);
     setNotice(null);
     try {
@@ -210,6 +218,8 @@ export function AgentDetailPage() {
       setNotice(`${agent.name} is back, paused. Resume it when you are ready.`);
     } catch (err) {
       setActionError(formatErrorMessage(err, "Could not restore the agent."));
+    } finally {
+      restoring.current = false;
     }
   }
 
@@ -220,7 +230,7 @@ export function AgentDetailPage() {
           <header className="top">
             <div className="top-text">
               {crumb}
-              <h1 className="say say-name">{deleted ? `${agent.name}, deleted` : agent.name}</h1>
+              <h1 className="say say-name">{agentDisplayName(agent)}</h1>
               <p className="meta-row">
                 <span className="who">
                   <AgentFace name={agent.name} ring={line?.ring ?? null} small />
@@ -320,7 +330,8 @@ export function AgentDetailPage() {
           )}
           {actionError ? <InlineAlert className="mt-4">{actionError}</InlineAlert> : null}
 
-          {holds.length > 0 ? (
+          {/* A retired agent's holds are inert: nothing to say and nothing to act on. */}
+          {!retired && holds.length > 0 ? (
             <ul className="slips" aria-label="Why this agent is not running">
               {holds.map((hold) => {
                 const needsYou = hold.tone !== "info";
@@ -476,7 +487,7 @@ export function AgentDetailPage() {
                 agentName={agent.name}
                 tasks={tasksQuery.data ?? []}
                 loading={tasksQuery.isLoading}
-                onAssignTask={() => setTaskTitle("")}
+                onAssignTask={retired ? undefined : () => setTaskTitle("")}
               />
               {directReports.length > 0 ? (
                 <section>

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { AlertTriangle, CornerDownLeft } from "lucide-react";
-import { useCreateTask, useProjects, useTaskCosts, useTasks } from "../api/hooks";
+import { useCreateTask, useKnownAgents, useProjects, useTaskCosts, useTasks } from "../api/hooks";
 import { useApi } from "../api/provider";
 import type { Task, TaskStatus } from "../api/types";
 import { AgentFace } from "../components/AgentFace";
@@ -68,7 +68,12 @@ export function TasksPage() {
 
   const allTasks = tasksQuery.data;
   const projects = projectsQuery.data ?? [];
-  const agentsById = useMemo(() => new Map(state.agents.map((a) => [a.id, a])), [state.agents]);
+  // A finished task keeps its agent's name after it is archived or deleted; the filter stays live.
+  const known = useKnownAgents(companyId).data;
+  const agentsById = useMemo(
+    () => new Map((known ?? state.agents).map((a) => [a.id, a])),
+    [known, state.agents],
+  );
   const projectsById = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
   const costsByTask = useMemo(
     () => new Map((costsQuery.data ?? []).map((row) => [row.task_id, row])),

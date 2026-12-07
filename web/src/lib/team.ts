@@ -289,6 +289,11 @@ export function archiveQuestion(
   };
 }
 
+/** An agent's name as a record says it: "Bo, deleted" once it is deleted for good. */
+export function agentDisplayName(agent: Pick<Agent, "name" | "deleted_at">): string {
+  return agent.deleted_at != null ? `${agent.name}, deleted` : agent.name;
+}
+
 /**
  * Every agent a past record may name: the team, the archive, and deleted agents as "Bo, deleted".
  * `undefined` until the team itself is known.
@@ -302,7 +307,7 @@ export function knownAgents(
   return [
     ...live,
     ...(archived ?? []),
-    ...(deleted ?? []).map((agent) => ({ ...agent, name: `${agent.name}, deleted` })),
+    ...(deleted ?? []).map((agent) => ({ ...agent, name: agentDisplayName(agent) })),
   ];
 }
 

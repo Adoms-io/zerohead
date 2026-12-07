@@ -597,7 +597,8 @@ fn render_agent_detail(
     if agent.instructions.trim().is_empty() {
         lines.push(muted_line("No instructions yet.", palette));
     } else {
-        if let Some(byline) = instructions_byline(agent, &app.company_data.agents, &app.local_zone)
+        if let Some(byline) =
+            instructions_byline(agent, &app.company_data.known_agents(), &app.local_zone)
         {
             lines.push(muted_line(byline, palette));
         }

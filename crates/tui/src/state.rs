@@ -3380,9 +3380,11 @@ impl AppState {
     fn connectors_key(&mut self, key: KeyEvent) -> Option<KeyAction> {
         let company_id = self.active_company_id.clone()?;
         let effect = {
+            let known = self.company_data.known_agents();
             let view = crate::connectors::ConnView {
                 company_id: &company_id,
                 agents: &self.company_data.agents,
+                known: &known,
             };
             crate::connectors::on_key(&mut self.connectors, key, &view)?
         };

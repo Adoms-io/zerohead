@@ -4,6 +4,7 @@ import {
   ARCHIVE_KEEP_MS,
   agentBudget,
   archiveQuestion,
+  agentDisplayName,
   archivedDeletedOn,
   deleteQuestion,
   knownAgents,
@@ -270,6 +271,8 @@ describe("runDurationWords", () => {
 });
 
 describe("the archive's words", () => {
+  // Noon on the device's own clock: the date said is local, so the test holds in every time zone.
+  const NOW = new Date(2026, 11, 6, 12).getTime();
   const ADA = agent("a", "Ada");
   const BO = agent("b", "Bo", { reports_to: "a" });
 
@@ -297,7 +300,7 @@ describe("the archive's words", () => {
 
   it("keeps the agent 30 days", () => {
     expect(ARCHIVE_KEEP_MS).toBe(30 * 24 * 60 * 60 * 1000);
-    expect(archivedDeletedOn(Date.UTC(2026, 0, 1, 12))).toBe("31 Jan");
+    expect(archivedDeletedOn(new Date(2026, 0, 1, 12).getTime())).toBe("31 Jan");
   });
 
   it("asks before deleting for good", () => {
@@ -317,5 +320,13 @@ describe("the archive's words", () => {
       "Cy",
       "Bo, deleted",
     ]);
+  });
+
+  it("says a deleted agent's name as deleted, wherever one agent is read", () => {
+    expect(agentDisplayName(BO)).toBe("Bo");
+    const archived: Agent = { ...BO, archived_at: 5 };
+    const deleted: Agent = { ...BO, archived_at: 5, deleted_at: 9 };
+    expect(agentDisplayName(archived)).toBe("Bo");
+    expect(agentDisplayName(deleted)).toBe("Bo, deleted");
   });
 });

@@ -224,7 +224,8 @@ fn detail(
 ) {
     let c = &app.connectors;
     let width = usize::from(area.width);
-    let agents = &app.company_data.agents;
+    // Grants and calls are records: an archived agent's grant stays (inert), a deleted one's calls too.
+    let agents = &app.company_data.known_agents();
     let mut head = vec![
         Line::from(vec![
             Span::styled(

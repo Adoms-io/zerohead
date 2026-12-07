@@ -597,7 +597,8 @@ fn render_details(frame: &mut Frame, app: &AppState, draft: &DetailsDraft, palet
         &mut lines,
         &mut focus_end,
         "Assignee",
-        &browse::assignee_label(draft.assignee_id.as_ref(), view.agents),
+        // A finished task may still name its archived or deleted agent.
+        &browse::assignee_label(draft.assignee_id.as_ref(), &app.company_data.known_agents()),
         draft.focus == DetailsFocus::Assignee,
         width_cols,
         palette,

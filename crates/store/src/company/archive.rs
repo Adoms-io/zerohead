@@ -15,7 +15,8 @@ use crate::{Result, StoreError};
 #[derive(Debug, Clone)]
 pub struct Archived {
     pub agent: Agent,
-    /// The open tasks that were the agent's and are now unassigned.
+    /// The open tasks that were the agent's and are now unassigned, then any other task one of
+    /// its retired approvals unblocked (back to `todo`, its assignee kept).
     pub tasks: Vec<Task>,
     /// The `system` comment on each of those tasks.
     pub comments: Vec<TaskComment>,
@@ -165,6 +166,7 @@ impl CompanyDb {
             let rows = statement.query_map([id.as_str()], approval_from_row)?;
             rows.collect::<rusqlite::Result<_>>()?
         };
+        let mut unblocked: Vec<TaskId> = Vec::new();
         for approval in &pending {
             tx.execute(
                 "UPDATE approvals SET status = 'rejected', decided_by = ?2, decided_at = ?3,
@@ -180,12 +182,15 @@ impl CompanyDb {
             if approval.blocked_task
                 && let Some(task_id) = &approval.task_id
             {
-                tx.execute(
+                let changed = tx.execute(
                     "UPDATE tasks SET status = 'todo',
                          status_version = status_version + 1, updated_at = ?2
                      WHERE id = ?1 AND status = 'blocked'",
                     params![task_id.as_str(), now],
                 )?;
+                if changed > 0 && !unblocked.contains(task_id) {
+                    unblocked.push(task_id.clone());
+                }
             }
             insert_activity(
                 &tx,
@@ -249,6 +254,13 @@ impl CompanyDb {
             )?;
             tasks.push(get_task(&tx, &task_id)?);
             comments.push(comment);
+        }
+        // A task a retired approval unblocked that is not one of the above (given to another
+        // agent, or to no one, since the approval was asked): it changed too, so it is said.
+        for task_id in unblocked {
+            if !tasks.iter().any(|t| t.id == task_id) {
+                tasks.push(get_task(&tx, &task_id)?);
+            }
         }
 
         // Its reports: now under its manager, or at the top.
@@ -427,6 +439,48 @@ mod tests {
         )
         .unwrap();
         run.id
+    }
+
+    #[test]
+    fn a_task_a_retired_approval_unblocks_is_handed_back_even_when_it_is_not_the_agents() {
+        // Bo asked on a task that was later given to Ada. Archiving Bo retires the approval and
+        // unblocks the task: the task is in what archiving changed, so its event is sent.
+        let (_dir, db) = company_db();
+        let ada = db.create_agent(new_agent("Ada", None)).unwrap();
+        let bo = db.create_agent(new_agent("Bo", None)).unwrap();
+        let run = finish_run(&db, &bo.id);
+        let task = db.create_task(new_task("Ask first", Some(&bo.id))).unwrap();
+        db.request_approval(&ApprovalRequest {
+            kind: "decision".into(),
+            title: "Ship it?".into(),
+            details: String::new(),
+            agent_id: bo.id.clone(),
+            run_id: run,
+            task_id: Some(task.id.clone()),
+            actor: Actor::Agent(bo.id.clone()).to_string(),
+        })
+        .unwrap();
+        db.update_task(
+            &task.id,
+            crate::TaskPatch {
+                assignee_agent_id: Some(Some(ada.id.clone())),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(db.get_task(&task.id).unwrap().status, TaskStatus::Blocked);
+
+        let archived = db.archive_agent(&bo.id).unwrap();
+
+        let unblocked = archived
+            .tasks
+            .iter()
+            .find(|t| t.id == task.id)
+            .expect("the unblocked task is in what archiving changed");
+        assert_eq!(unblocked.status, TaskStatus::Todo);
+        assert_eq!(unblocked.assignee_agent_id.as_ref(), Some(&ada.id));
+        // It stays Ada's, with no comment: only the archived agent's own tasks get one.
+        assert!(archived.comments.iter().all(|c| c.task_id != task.id));
     }
 
     #[test]

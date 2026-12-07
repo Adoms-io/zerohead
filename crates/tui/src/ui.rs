@@ -605,10 +605,10 @@ fn render_home(
         return;
     }
 
+    // Names only: a record (a failed run) may name an archived or deleted agent.
     let agents_by_id: HashMap<&str, &zerohead_core::Agent> = app
         .company_data
-        .agents
-        .iter()
+        .known()
         .map(|a| (a.id.as_str(), a))
         .collect();
     let tasks_by_id: HashMap<&str, &Task> = app
@@ -4801,6 +4801,7 @@ mod tests {
         let view = crate::connectors::ConnView {
             company_id: &company,
             agents: &agents,
+            known: &agents,
         };
         let press = |c: &mut crate::connectors::Connectors, code: KeyCode| {
             crate::connectors::on_key(c, KeyEvent::new(code, KeyModifiers::NONE), &view)
@@ -5494,5 +5495,191 @@ mod tests {
         old.settings.updates.data = None;
         old.screen = Screen::Home;
         m7_shot(&old, "home-update-level-7", &[], &["Holding new runs"]);
+    }
+
+    /// plan/12: the byline of an agent's instructions names their author after it is archived.
+    #[test]
+    fn an_instructions_byline_names_an_archived_author() {
+        let mut app = sample_app();
+        let mut cy = app.company_data.agents[0].clone();
+        cy.id = AgentId::from("a3");
+        cy.name = "Cy".into();
+        cy.archived_at = Some(1_796_126_400_000);
+        app.company_data.archived_agents = vec![cy];
+        app.company_data.agents[0].instructions = "Check memory before editing.".into();
+        app.company_data.agents[0].instructions_author =
+            Some(zerohead_core::Actor::Agent(AgentId::from("a3")));
+        // 2026-12-02 10:00:00 UTC
+        app.company_data.agents[0].instructions_updated_at = Some(1_796_205_600_000);
+        app.screen = Screen::Team;
+        app.team.open_agent = Some("a1".into());
+        let text = render_text(&app, 120, 40, ColorMode::TrueColor);
+        assert!(text.contains("Written by Cy on 2 December 2026"), "{text}");
+    }
+
+    /// plan/12: a past record keeps a retired agent's name, "Bo, deleted" once it is deleted.
+    /// Costs, budget incidents, a connector's grants and calls, Home and a task's Details.
+    #[test]
+    fn retired_agents_keep_their_names_on_every_record() {
+        use crate::browse::{DetailsDraft, DetailsFocus, Overlay};
+        use crate::connectors::CallLog;
+        use crate::spending::SpendTab;
+        use crate::state::as_deleted;
+        use zerohead_core::connectors::{
+            ConnectorCall, ConnectorCallStatus, ConnectorGrant, ConnectorGrantScope,
+        };
+        use zerohead_core::governance::{
+            BudgetIncident, BudgetIncidentKind, BudgetScope, CostSummaryRow,
+        };
+        use zerohead_core::{Actor, TaskId, TaskKind, TaskPriority, TaskStatus};
+        use zerohead_core::{BudgetId, ConnectorCallId, ConnectorId, IncidentId};
+
+        let mut app = sample_app();
+        app.api_level = crate::team::ARCHIVE_API_LEVEL;
+        // Ada is archived and Bo deleted: neither is on the team any more.
+        let mut ada = app.company_data.agents.remove(0);
+        ada.status = AgentStatus::Paused;
+        ada.archived_at = Some(NOW_2026 - 86_400_000);
+        let mut bo = ada.clone();
+        bo.id = AgentId::from("a2");
+        bo.name = "Bo".into();
+        bo.deleted_at = Some(NOW_2026 - 3_600_000);
+        app.company_data.archived_agents = vec![ada];
+        app.company_data.deleted_agents = vec![as_deleted(bo)];
+        app.company_data.approvals.clear();
+
+        // Home: the archived agent's failed run, not yet seen.
+        let mut failed = app.company_data.runs.remove(0);
+        failed.id = RunId::from("r-fail");
+        failed.status = RunStatus::Failed;
+        failed.finished_at = Some(NOW_2026 - 60_000);
+        app.company_data.runs = vec![failed.clone()];
+        app.company_data.unseen_failed = vec![failed];
+        m7_shot(&app, "retired-home", &["Ada's run failed."], &["An agent"]);
+
+        // Spending: costs by agent, and incidents of both.
+        app.screen = Screen::Spending;
+        let cost = |agent: &str| CostSummaryRow {
+            agent_id: Some(AgentId::from(agent)),
+            day: None,
+            cost_e7: 10_000_000,
+            estimated_cost_e7: 0,
+            unpriced_input_tokens: 0,
+            unpriced_output_tokens: 0,
+        };
+        app.spending.incidents = vec![BudgetIncident {
+            id: IncidentId::from("i1"),
+            budget_id: BudgetId::from("b2"),
+            budget_scope: BudgetScope::Agent,
+            budget_agent_id: Some(AgentId::from("a2")),
+            agent_id: Some(AgentId::from("a1")),
+            kind: BudgetIncidentKind::Blocked,
+            month: "2026-12".into(),
+            spend_e7: 100_000_000,
+            limit_e7: 100_000_000,
+            reservation_e7: 5_000_000,
+            created_at: NOW_2026 - 7_200_000,
+        }];
+        app.spending.incidents_loaded = true;
+        let big = render_text_at(&app, 120, 40, NOW_2026);
+        assert!(big.contains("Bo, deleted's budget"), "{big}");
+        assert!(big.contains("Ada held"), "{big}");
+        app.spending.tab = SpendTab::Costs;
+        app.spending.costs_for = Some(app.spending.period);
+        app.spending.by_agent = vec![cost("a1"), cost("a2")];
+        let big = render_text_at(&app, 120, 40, NOW_2026);
+        assert!(big.contains("Ada"), "{big}");
+        assert!(big.contains("Bo, deleted"), "{big}");
+        assert!(
+            !big.contains("Agent a1") && !big.contains("Agent a2"),
+            "{big}"
+        );
+
+        // Connectors: the archived agent's inert grant, and the deleted agent's call.
+        app.screen = Screen::Connectors;
+        app.connectors.list = Some(vec![m7_connector("k1", "GitHub")]);
+        app.connectors.grants = Some(vec![ConnectorGrant {
+            agent_id: AgentId::from("a1"),
+            connector_id: ConnectorId::from("k1"),
+            scope: ConnectorGrantScope::Connector,
+            created_at: 1,
+        }]);
+        app.connectors.open = Some(ConnectorId::from("k1"));
+        app.connectors.calls.insert(
+            ConnectorId::from("k1"),
+            CallLog {
+                items: vec![ConnectorCall {
+                    id: ConnectorCallId::from("c1"),
+                    run_id: None,
+                    agent_id: AgentId::from("a2"),
+                    exposed_name: "x_github_list_issues".into(),
+                    connector_id: Some(ConnectorId::from("k1")),
+                    tool: Some("list_issues".into()),
+                    started_at: NOW_2026 - 120_000,
+                    duration_ms: 90,
+                    status: ConnectorCallStatus::Ok,
+                    detail: None,
+                    approved: false,
+                    approval_id: None,
+                    arguments_digest: "d".into(),
+                    arguments_summary: "state: open".into(),
+                    result_summary: None,
+                    result_bytes: None,
+                    created_at: NOW_2026 - 120_000,
+                }],
+                next: None,
+                loaded: true,
+                loading: false,
+                error: None,
+            },
+        );
+        let big = render_text_at(&app, 120, 40, NOW_2026);
+        assert!(big.contains("Ada"), "{big}");
+        assert!(big.contains("Bo, deleted"), "{big}");
+
+        // A finished task's Details: the assignee is the deleted agent, named.
+        app.screen = Screen::Tasks;
+        let task_id = TaskId::from("t-old");
+        app.company_data.tasks = vec![Task {
+            id: task_id.clone(),
+            number: 3,
+            title: "Write the old notes".into(),
+            description: String::new(),
+            status: TaskStatus::Done,
+            kind: TaskKind::Work,
+            priority: TaskPriority::Medium,
+            project_id: None,
+            assignee_agent_id: Some(AgentId::from("a2")),
+            checkout_run_id: None,
+            parent_task_id: None,
+            blocked_by: vec![],
+            status_version: 1,
+            created_by: Actor::User,
+            created_at: 1_000,
+            updated_at: 1_000,
+        }];
+        app.browse.open_id = Some(task_id.to_string());
+        app.browse.overlay = Some(Overlay::Details(DetailsDraft {
+            task_id,
+            title: "Write the old notes".into(),
+            description: String::new(),
+            status: TaskStatus::Done,
+            priority: TaskPriority::Medium,
+            assignee_id: Some(AgentId::from("a2")),
+            project_id: None,
+            parent_id: None,
+            blocked_by: vec![],
+            blocker_at: 0,
+            focus: DetailsFocus::Save,
+            submitting: false,
+            held: false,
+            error: None,
+        }));
+        let big = render_text_at(&app, 120, 40, NOW_2026);
+        let assignee = big
+            .lines()
+            .find(|line| line.contains("Assignee"))
+            .unwrap_or_default();
+        assert!(assignee.contains("Bo, deleted"), "{big}");
     }
 }

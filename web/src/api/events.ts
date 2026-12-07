@@ -267,13 +267,18 @@ export function applyEventToQueryCache(
     case "agent.updated": {
       const agent: Agent = frame.data.agent;
       // An archived agent leaves the team's list for the archive; a restored one comes back.
-      const archived = agent.archived_at != null;
+      // A deleted one is in neither: only its name stays, in the deleted list.
+      const deleted = agent.deleted_at != null;
+      const archived = !deleted && agent.archived_at != null;
       queryClient.setQueryData<Agent[]>(queryKeys.agents(companyId), (prev) =>
-        archived ? removeIfLoaded(prev, agent.id) : upsertIfLoaded(prev, agent),
+        archived || deleted ? removeIfLoaded(prev, agent.id) : upsertIfLoaded(prev, agent),
       );
       queryClient.setQueryData<Agent[]>(queryKeys.archivedAgents(companyId), (prev) =>
         archived ? upsertIfLoaded(prev, agent) : removeIfLoaded(prev, agent.id),
       );
+      if (deleted) {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.deletedAgents(companyId) });
+      }
       queryClient.setQueryData<Agent>(queryKeys.agent(companyId, agent.id), agent);
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       return;

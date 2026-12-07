@@ -610,4 +610,15 @@ describe("the archive in the cache (plan/12)", () => {
     expect(qc.getQueryData<Agent[]>(queryKeys.agents("c1"))).toEqual([]);
     expect(qc.getQueryData<Agent[]>(queryKeys.archivedAgents("c1"))).toEqual([]);
   });
+
+  it("never puts a deleted agent back in the team or the archive, even on agent.updated", () => {
+    const qc = new QueryClient();
+    const archived = { ...BO, archived_at: 5 };
+    qc.setQueryData<Agent[]>(queryKeys.agents("c1"), []);
+    qc.setQueryData<Agent[]>(queryKeys.archivedAgents("c1"), [archived]);
+    const gone = { ...archived, deleted_at: 9 };
+    applyEventToQueryCache(qc, { company_id: "c1", seq: 1, event: "agent.updated", data: { agent: gone } });
+    expect(qc.getQueryData<Agent[]>(queryKeys.agents("c1"))).toEqual([]);
+    expect(qc.getQueryData<Agent[]>(queryKeys.archivedAgents("c1"))).toEqual([]);
+  });
 });

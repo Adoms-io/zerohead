@@ -461,8 +461,7 @@ fn budgets_body(
                 .as_ref()
                 .map(|id| {
                     let name = data
-                        .agents
-                        .iter()
+                        .known()
                         .find(|a| &a.id == id)
                         .map_or("an agent".to_owned(), |a| clean(&a.name));
                     format!(" · {name} held")
@@ -475,7 +474,7 @@ fn budgets_body(
             fit(
                 &format!(
                     "    {} · {} · {}{held}",
-                    incident_budget_label(incident, &data.agents),
+                    incident_budget_label(incident, &data.known_agents()),
                     incident.month,
                     format_utc(incident.created_at)
                 ),
@@ -641,15 +640,10 @@ fn costs_body(app: &AppState, width: usize, palette: &Palette) -> Vec<Line<'stat
         .iter()
         .map(|row| {
             let name = match &row.agent_id {
-                Some(id) => app
-                    .company_data
-                    .agents
-                    .iter()
-                    .find(|a| &a.id == id)
-                    .map_or_else(
-                        || format!("Agent {}", id.as_str().chars().take(8).collect::<String>()),
-                        |a| clean(&a.name),
-                    ),
+                Some(id) => app.company_data.known().find(|a| &a.id == id).map_or_else(
+                    || format!("Agent {}", id.as_str().chars().take(8).collect::<String>()),
+                    |a| clean(&a.name),
+                ),
                 None => "No agent".into(),
             };
             (name, row)
