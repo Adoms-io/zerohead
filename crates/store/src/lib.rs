@@ -20,6 +20,10 @@ pub use company::{
     NewCost, NewEstimate, NewTask, RecordedProcess, RunFilter, RunFinish, StoredConnector,
     TaskFilter, TaskPatch,
 };
+pub use company::{
+    IncomingTriggerEvent, NewTrigger, TRIGGER_EVENTS_KEPT_MS, TRIGGER_NOTES_PER_TASK, TriggerPatch,
+    TriggerRecord, TriggerWords,
+};
 pub use composio::StoredComposioConfig;
 pub use connect::{StoredConnectDevice, UNNAMED_CONNECT_DEVICE};
 pub use instance::Store;

@@ -10,7 +10,7 @@
  */
 import { spawn, type ChildProcess } from "node:child_process";
 import { createECDH, randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { createRequire } from "node:module";
 import net, { type AddressInfo } from "node:net";
@@ -1373,7 +1373,13 @@ async function scenario(tmp: string, cleanups: Array<() => Promise<void>>): Prom
     assert(projectEvent["company_id"] === created["id"], "the project event is for another company");
     const statusAnswer = await zh.call("connect.status");
     const server = statusAnswer["server"] as Json;
-    assert(server["api_level"] === 7 && server["min_app_level"] === 1, `server: ${JSON.stringify(server)}`);
+    // The level the server says is the one this checkout's `crates/core` sets, whatever it is now.
+    const coreConnect = await readFile(path.join(repoRoot, "crates", "core", "src", "connect.rs"), "utf8");
+    const apiLevel = Number(/pub const API_LEVEL: u32 = (\d+);/.exec(coreConnect)?.[1]);
+    assert(
+      Number.isInteger(apiLevel) && server["api_level"] === apiLevel && server["min_app_level"] === 1,
+      `server: ${JSON.stringify(server)} (crates/core says ${apiLevel})`,
+    );
     const status = (statusAnswer["status"] as Json)["devices"] as Json[];
     const me = status.find((entry) => entry["connect_device_id"] === zhDevice.id);
     assert(me && me["sessions"] === 1, `zerohead does not list this session: ${JSON.stringify(status)}`);

@@ -48,7 +48,7 @@ Every run spends your subscription or your API budget, so these rules hold every
 
 - A bug must never make agents run in a loop. Nothing retries a failed run by itself.
 - When a budget or usage check cannot be made, the run does not start.
-- Reports, events and notifications never wake an agent. Only your decision on an approval does, once.
+- Reports, events and notifications never wake an agent. Only your decision on an approval does, once, and an app event you set a Composio trigger to turn into a task: one open task per trigger, later events added to it as notes, at most 6 tasks an hour and 30 a day unless you change it (never more than 60 a day).
 - Usage with an unknown price is never counted as free.
 - Spend that cannot be recorded stops that company until you acknowledge it.
 

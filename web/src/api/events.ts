@@ -20,6 +20,7 @@ import type {
   TaskComment,
   TaskId,
   TaskStatus,
+  Trigger,
 } from "./types";
 
 export interface RunsFilter {
@@ -127,6 +128,13 @@ export const queryKeys = {
   composioToolkitTools: (companyId: CompanyId, connectorId: string, search?: string) =>
     ["composio-toolkit-tools", companyId, connectorId, search ?? ""] as const,
   harnessWaiting: (companyId: CompanyId) => ["harness-waiting", companyId] as const,
+  /** Every trigger of a company (API level 12); each list is filtered in the app. */
+  triggers: (companyId: CompanyId) => ["triggers", companyId] as const,
+  triggerEventsAll: (companyId: CompanyId) => ["trigger-events", companyId] as const,
+  triggerEvents: (companyId: CompanyId, triggerId: string | null) =>
+    ["trigger-events", companyId, triggerId ?? "all"] as const,
+  triggerTypes: (companyId: CompanyId, connectorId: string) =>
+    ["trigger-types", companyId, connectorId] as const,
   connectorPresets: () => ["connector-presets"] as const,
   connectors: (companyId: CompanyId) => ["connectors", companyId] as const,
   connectorGrantsAll: (companyId: CompanyId) =>
@@ -547,6 +555,28 @@ export function applyEventToQueryCache(
     case "connector.granted":
     case "connector.revoked": {
       void queryClient.invalidateQueries({ queryKey: queryKeys.connectorGrantsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      return;
+    }
+
+    case "trigger.updated": {
+      const trigger = frame.data.trigger;
+      queryClient.setQueryData<Trigger[]>(queryKeys.triggers(companyId), (prev) =>
+        upsertIfLoaded(prev, trigger),
+      );
+      return;
+    }
+
+    case "trigger.deleted": {
+      queryClient.setQueryData<Trigger[]>(queryKeys.triggers(companyId), (prev) =>
+        removeIfLoaded(prev, frame.data.trigger_id),
+      );
+      void queryClient.invalidateQueries({ queryKey: queryKeys.triggerEventsAll(companyId) });
+      return;
+    }
+
+    case "trigger.event": {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.triggerEventsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       return;
     }

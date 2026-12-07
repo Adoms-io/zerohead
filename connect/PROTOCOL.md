@@ -1,6 +1,6 @@
-# zerohead Connect Protocol Specification (v1, revision 2)
+# zerohead Connect Protocol Specification (v1, revision 3)
 
-Revision 2 adds pairing by code (§10). It only adds: a client written for revision 1 keeps working unchanged (§11).
+Revision 2 adds pairing by code (§10); revision 3 adds hook deliveries for Composio triggers (§12). Each only adds: a client written for an earlier revision keeps working unchanged (§11).
 
 This document specifies the complete wire protocol for **zerohead Connect**: the hosted account service, WebSocket relay, offline-verifiable access passes, end-to-end encryption (E2EE), and Web Push relay.
 
@@ -986,7 +986,63 @@ A device that pairs again with the **same key** (a browser that lost its cookie 
 
 ---
 
+## 12. Hook Deliveries (revision 3)
+
+A computer at home has no public address, but Composio (`plan/11` §6) delivers trigger events by HTTPS POST to one. The service gives a linked computer one: a POST there is sealed to the computer at once and queued until the computer takes it over its relay socket. The service never keeps a delivery in the clear and cannot forge one (it never has the webhook signing secret, which stays on the computer).
+
+### 12.1 The computer's side (Computer Credential)
+
+#### `POST /v1/computers/me/hook`
+- **Response `201`** (`Cache-Control: no-store`): `{"hook": {"url": "<CONNECT_URL>/hooks/<computer_id>/<token>", "created_at": 1764350000000}}`. `token` is 32 random bytes, `base64url`. The address is answered here once; the service keeps only the SHA-256 of the token (D1 `hooks`, migration `0005_hooks.sql`). A new address replaces the computer's old one at once (one hook per computer); what is queued stays queued.
+- **Errors:** `401 unauthenticated`.
+
+#### `DELETE /v1/computers/me/hook`
+- Removes the address and drops every queued delivery. **Response `200`:** `{"removed": true}` (`false` when there was none). Unlinking the computer does the same.
+
+### 12.2 `POST /hooks/:computerId/:token` (public)
+
+- Whoever holds the address may post to it; nothing else is checked by the service. Any method other than `POST`, and any address that is not a live one, is `404 hook_not_found` (one answer for a wrong token, an unknown computer and a removed hook).
+- **The body is never parsed.** It is read up to **1,000,000 bytes** (`413 payload_too_large` beyond; the cap leaves room for the header and the seal inside one 1 MiB relay frame, §6.5). The headers `webhook-id`, `webhook-timestamp` and `webhook-signature` are taken as they are, each at most 1,024 bytes (`400 invalid_request` beyond); a missing one is sealed as `null` and the computer refuses the delivery.
+- The service seals them at once (§12.3) with the arrival time and hands the result to the computer's Durable Object, which keeps it in its own SQLite: **at most 1,000 deliveries** per computer (`429 queue_full`, `Retry-After: 60`, when full: the delivery is not kept, and the sender may try again), each for **72 hours** (an alarm removes older ones).
+- **Response `200`:** `{"received": true}`.
+
+### 12.3 Sealing
+
+HPKE (RFC 9180) **base mode** (`mode_base = 0x00`), the suite of §7.1 (`DHKEM(P-256, HKDF-SHA256)`, `HKDF-SHA256`, `AES-256-GCM`), single shot, to the computer's registered public key `pkR` (the one of §4.3):
+
+```text
+info      = UTF8("zerohead-connect-hook-v1:" || computer_id)
+plaintext = header_len (u32, big-endian) || header (UTF-8 JSON) || raw body
+header    = {"received_at": <ms>, "webhook_id": s|null, "webhook_timestamp": s|null, "webhook_signature": s|null}
+sealed    = 0x01 || enc (65 bytes) || Seal(aad = 0x01, plaintext)
+```
+
+`received_at` is when the service read the request (Unix milliseconds). It is inside the ciphertext, so a queued delivery cannot be given a new one without the service sealing it again, which it can only do while it still has the plaintext (at arrival). `connect/protocol/vectors/hook-delivery.json` is one delivery sealed by the service's code with a fixed ephemeral seed (`ephemeral_ikm_hex`); the service's tests reproduce it byte for byte and `crates/link` opens it.
+
+### 12.4 Handing deliveries over the relay
+
+- A computer that takes deliveries says so when it opens its relay socket (§6.1) with the header `X-Zerohead-Hooks: 1`. A socket opened without it never gets a hook frame, so a computer running an older `zerohead` (one that closes on an unknown frame type) keeps working and its deliveries wait.
+- Two frame types are added to the computer socket's framing (§6.3):
+
+| `type` | Name | Direction | `conn_id` | `payload` |
+|---|---|---|---|---|
+| `0x04` | `HOOK` | Relay → Computer | The delivery's queue ID (`>= 1`) | The sealed delivery (§12.3) |
+| `0x05` | `HOOK_ACK` | Computer → Relay | The queue ID of a `HOOK` it was given | Empty |
+
+- The relay hands over deliveries oldest first, at most **16 unacknowledged** at a time, and the next one when one is acknowledged. A `HOOK_ACK` removes that delivery; one for an ID that was not handed to this socket is ignored (not malformed). When the computer socket is replaced or reconnects, everything handed over and not acknowledged is handed over again. A computer that sends `HOOK` is malformed (`1002`, as for `OPEN`).
+- **The computer acknowledges a delivery once it has dealt with it for good:** recorded, or refused for a reason that will not change (it cannot be opened, its signature or time is wrong, it was seen before). It does not acknowledge one it could not record because of a passing fault (its database), so the relay hands it over again on the next connection. A delivery is therefore handled at least once, and the computer drops repeats by `webhook-id`.
+- `HOOK_ACK` frames count against the computer's rate limit (§6.5) like any frame; the computer's pacing covers them.
+
+### 12.5 What this does and does not protect against
+
+- **The service** sees that deliveries arrive, from where, how big they are and when; never their content or headers in the clear after the request has been read. It cannot forge a delivery the computer accepts (no signing secret), and it cannot replay one: the computer checks `webhook-timestamp` against `received_at` (300 seconds), refuses one that arrived more than 7 days before (it remembers `webhook-id`s for 30 days), and drops a repeated `webhook-id`.
+- **The address is a bearer secret.** Anyone who learns it can fill the queue (1,000 deliveries, then `429`) and so delay real deliveries, but cannot make the computer accept anything. The computer replaces it with a new one whenever triggers are turned off and on.
+- A compromised service at the moment of arrival sees that delivery's plaintext, as any HTTPS endpoint would.
+
+---
+
 ## 11. Revisions
 
 - **Revision 1:** the protocol as of §1–§9: accounts, device-code linking, devices registered from an account session, access passes, the relay, end-to-end encryption, Web Push.
 - **Revision 2:** pairing by code (§10). Only additions: the Device Credential, the routes of §10, a `computer_id` field on device records (always `null` for a device an account session registered), the codes `invalid_pairing_code`, `pairing_not_found`, `too_many_paired_devices` and `rate_limited`, and the device cookie. Nothing a revision-1 client sends or reads changes: it ignores `computer_id`, never meets a credential, and `GET /v1/devices` and plan counts are what they were for its devices. The service reports no revision number; a client finds out by calling the route (a service without it answers `404`). The computer's `API_LEVEL` 5 (the server's own, not this protocol's) is what tells an app that the computer can show a code.
+- **Revision 3:** hook deliveries (§12). Only additions: the routes of §12.1 and §12.2, the codes `hook_not_found`, `payload_too_large` and `queue_full`, the `X-Zerohead-Hooks` header and the frame types `HOOK` and `HOOK_ACK`, which only a computer that sent that header ever sees. A revision 1 or 2 computer sends no such header and sees nothing new.

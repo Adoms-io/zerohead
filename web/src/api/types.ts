@@ -282,3 +282,25 @@ export class ApiError extends Error {
 export function isApiError(error: unknown): error is ApiError {
   return error instanceof ApiError;
 }
+export type { Trigger } from "./generated/Trigger";
+export type { TriggerCap } from "./generated/TriggerCap";
+export type { TriggerEvent } from "./generated/TriggerEvent";
+export type { TriggerEventId } from "./generated/TriggerEventId";
+export type { TriggerHold } from "./generated/TriggerHold";
+export type { TriggerId } from "./generated/TriggerId";
+export type { TriggerOutcome } from "./generated/TriggerOutcome";
+export type { TriggerResult } from "./generated/TriggerResult";
+export type { TriggerResume } from "./generated/TriggerResume";
+export type { TriggerRule } from "./generated/TriggerRule";
+export type { TriggerType } from "./generated/TriggerType";
+export type { TriggersCreateParams } from "./generated/TriggersCreateParams";
+export type { TriggersDeleteParams } from "./generated/TriggersDeleteParams";
+export type { TriggersEventsParams } from "./generated/TriggersEventsParams";
+export type { TriggersEventsResult } from "./generated/TriggersEventsResult";
+export type { TriggersListParams } from "./generated/TriggersListParams";
+export type { TriggersListResult } from "./generated/TriggersListResult";
+export type { TriggersSetParams } from "./generated/TriggersSetParams";
+export type { TriggersStatus } from "./generated/TriggersStatus";
+export type { TriggersTypesParams } from "./generated/TriggersTypesParams";
+export type { TriggersTypesResult } from "./generated/TriggersTypesResult";
+export type { TriggersUpdateParams } from "./generated/TriggersUpdateParams";

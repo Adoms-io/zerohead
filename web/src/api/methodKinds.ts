@@ -70,6 +70,10 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   "composio.connect",
   "composio.disconnect",
   "composio.update_version",
+  "composio.set_triggers",
+  "triggers.create",
+  "triggers.update",
+  "triggers.delete",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -122,6 +126,9 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "composio.toolkits",
   "composio.accounts",
   "composio.toolkit_tools",
+  "triggers.list",
+  "triggers.types",
+  "triggers.events",
 ]);
 
 export function isMutatingMethod(method: string): boolean {

@@ -9,6 +9,11 @@
 //!   `DELETE /api/v3/connected_accounts/{id}`
 //! - `GET /api/v3/tools` (by toolkit, pinned version, tool_slugs, search, pagination)
 //! - `POST /api/v3.1/tools/execute/{tool_slug}`
+//! - `GET /api/v3/triggers_types`, `POST /api/v3/trigger_instances/{slug}/upsert`,
+//!   `PATCH`/`DELETE /api/v3/trigger_instances/manage/{id}`
+//! - `POST /api/v3/webhook_subscriptions`, `DELETE /api/v3/webhook_subscriptions/{id}`, and
+//!   signed webhooks sent to the subscription's address (`deliver`, `/_test/deliver` with
+//!   `{trigger_id | slug, webhook_id, data}`)
 //!
 //! Nothing contacts the real Composio service.
 
@@ -21,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -117,8 +122,27 @@ pub enum Fault {
     UnreadableJson,
 }
 
+#[derive(Debug, Clone)]
+pub struct FakeTriggerInstance {
+    pub id: String,
+    pub slug: String,
+    pub connected_account_id: String,
+    pub config: Value,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FakeSubscription {
+    pub id: String,
+    pub url: String,
+    pub secret: String,
+    pub events: Vec<String>,
+}
+
 struct Shared {
     api_key: String,
+    trigger_instances: HashMap<String, FakeTriggerInstance>,
+    subscription: Option<FakeSubscription>,
     toolkits: HashMap<String, FakeToolkit>,
     auth_configs: Vec<(String, String, String, bool)>, // (id, toolkit_slug, scheme, managed)
     accounts: HashMap<String, FakeAccount>,
@@ -127,6 +151,8 @@ struct Shared {
     toolkits_fault: Option<Fault>,
     account_get_fault: Option<Fault>,
     delete_account_fault: Option<Fault>,
+    /// Refuse the next webhook subscription with a 404 that quotes the address it was given.
+    refuse_subscription: bool,
     account_get_count: usize,
     next_id: u64,
     base_url: String,
@@ -142,6 +168,8 @@ impl Shared {
         }
         Self {
             api_key,
+            trigger_instances: HashMap::new(),
+            subscription: None,
             toolkits,
             auth_configs: Vec::new(),
             accounts: HashMap::new(),
@@ -150,6 +178,7 @@ impl Shared {
             toolkits_fault: None,
             account_get_fault: None,
             delete_account_fault: None,
+            refuse_subscription: false,
             account_get_count: 0,
             next_id: 1,
             base_url: String::new(),
@@ -203,6 +232,21 @@ impl ComposioStandin {
             )
             .route("/api/v3/tools", get(list_tools))
             .route("/api/v3.1/tools/execute/{tool_slug}", post(execute_tool))
+            .route("/api/v3/triggers_types", get(list_trigger_types))
+            .route(
+                "/api/v3/trigger_instances/{slug}/upsert",
+                post(upsert_trigger_instance),
+            )
+            .route(
+                "/api/v3/trigger_instances/manage/{id}",
+                patch(manage_trigger_instance).delete(delete_trigger_instance),
+            )
+            .route("/api/v3/webhook_subscriptions", post(create_subscription))
+            .route(
+                "/api/v3/webhook_subscriptions/{id}",
+                delete(delete_subscription),
+            )
+            .route("/_test/deliver", post(test_deliver))
             .route("/connect/{id}", get(complete_connect_page))
             // Test-only control endpoints for external E2E drivers.
             .route("/_test/activate/{id}", post(test_activate))
@@ -243,6 +287,11 @@ impl ComposioStandin {
         self.shared.lock().unwrap().delete_account_fault = fault;
     }
 
+    /// The next webhook subscription is refused with a 404 whose message quotes its address.
+    pub fn refuse_subscription(&self) {
+        self.shared.lock().unwrap().refuse_subscription = true;
+    }
+
     pub fn account_get_count(&self) -> usize {
         self.shared.lock().unwrap().account_get_count
     }
@@ -281,6 +330,60 @@ impl ComposioStandin {
 
     pub fn requests_count(&self) -> usize {
         self.shared.lock().unwrap().requests_count
+    }
+
+    pub fn trigger_instances(&self) -> Vec<FakeTriggerInstance> {
+        let mut list: Vec<_> = self
+            .shared
+            .lock()
+            .unwrap()
+            .trigger_instances
+            .values()
+            .cloned()
+            .collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list
+    }
+
+    pub fn subscription(&self) -> Option<FakeSubscription> {
+        self.shared.lock().unwrap().subscription.clone()
+    }
+
+    /// A trigger event for this instance, signed as Composio signs it: `(headers, body)`.
+    pub fn signed_trigger_event(
+        &self,
+        trigger_id: &str,
+        webhook_id: &str,
+        timestamp_s: i64,
+        data: Value,
+    ) -> (Vec<(String, String)>, Vec<u8>) {
+        signed_trigger_event(&self.shared, trigger_id, webhook_id, timestamp_s, data)
+    }
+
+    /// `composio.connected_account.expired` for an account, signed.
+    pub fn signed_expired_event(
+        &self,
+        account_id: &str,
+        webhook_id: &str,
+        timestamp_s: i64,
+    ) -> (Vec<(String, String)>, Vec<u8>) {
+        let guard = self.shared.lock().unwrap();
+        let user = guard.accounts.get(account_id).map(|a| a.user_id.clone());
+        let body = json!({
+            "id": webhook_id,
+            "type": "composio.connected_account.expired",
+            "timestamp": timestamp_s.to_string(),
+            "metadata": {"user_id": user},
+            "data": {"id": account_id, "status": "EXPIRED", "user_id": user},
+        });
+        sign(&guard, webhook_id, timestamp_s, body)
+    }
+
+    /// Sends a signed event to the subscription's address over plain HTTP on loopback, as
+    /// Composio would. Answers the HTTP status.
+    pub async fn deliver(&self, headers: &[(String, String)], body: &[u8]) -> u16 {
+        let url = self.subscription().expect("no webhook subscription").url;
+        post_loopback(&url, headers, body).await
     }
 
     pub fn accounts(&self) -> Vec<FakeAccount> {
@@ -1048,6 +1151,319 @@ async fn test_set_key(
         shared.lock().unwrap().api_key = key.to_owned();
     }
     (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+}
+
+fn signed_trigger_event(
+    shared: &Mutex<Shared>,
+    trigger_id: &str,
+    webhook_id: &str,
+    timestamp_s: i64,
+    data: Value,
+) -> (Vec<(String, String)>, Vec<u8>) {
+    let guard = shared.lock().unwrap();
+    let instance = guard.trigger_instances.get(trigger_id);
+    let account = instance.map(|t| t.connected_account_id.clone());
+    let user = account
+        .as_ref()
+        .and_then(|a| guard.accounts.get(a))
+        .map(|a| a.user_id.clone());
+    let body = json!({
+        "id": webhook_id,
+        "type": "composio.trigger.message",
+        "timestamp": timestamp_s.to_string(),
+        "metadata": {
+            "trigger_slug": instance.map(|t| t.slug.clone()),
+            "trigger_id": trigger_id,
+            "connected_account_id": account,
+            "user_id": user,
+            "log_id": format!("log_{webhook_id}"),
+        },
+        "data": data,
+    });
+    sign(&guard, webhook_id, timestamp_s, body)
+}
+
+fn sign(
+    shared: &Shared,
+    webhook_id: &str,
+    timestamp_s: i64,
+    body: Value,
+) -> (Vec<(String, String)>, Vec<u8>) {
+    let secret = shared
+        .subscription
+        .as_ref()
+        .map(|s| s.secret.clone())
+        .expect("no webhook subscription");
+    let bytes = body.to_string().into_bytes();
+    let timestamp = timestamp_s.to_string();
+    let signature =
+        zerohead_connectors::sign_composio_webhook(&secret, webhook_id, &timestamp, &bytes);
+    (
+        vec![
+            ("webhook-id".to_owned(), webhook_id.to_owned()),
+            ("webhook-timestamp".to_owned(), timestamp),
+            ("webhook-signature".to_owned(), signature),
+            ("content-type".to_owned(), "application/json".to_owned()),
+        ],
+        bytes,
+    )
+}
+
+/// One HTTP/1.1 POST to a loopback `http://` address, with no client library.
+async fn post_loopback(url: &str, headers: &[(String, String)], body: &[u8]) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rest = url
+        .strip_prefix("http://")
+        .expect("a loopback http address");
+    let (host, path) = rest
+        .split_once('/')
+        .map_or((rest, "/".to_owned()), |(h, p)| (h, format!("/{p}")));
+    let mut stream = tokio::net::TcpStream::connect(host).await.unwrap();
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\ncontent-length: {}\r\n",
+        body.len()
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer).await;
+    let text = String::from_utf8_lossy(&answer);
+    text.split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0)
+}
+
+async fn list_trigger_types(
+    State(shared): State<Arc<Mutex<Shared>>>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> axum::response::Response {
+    let mut guard = shared.lock().unwrap();
+    if let Err(e) = check_auth(&headers, &mut guard) {
+        return e.into_response();
+    }
+    let toolkit = query.get("toolkit_slugs").cloned().unwrap_or_default();
+    let items: Vec<Value> = match toolkit.as_str() {
+        "gmail" => vec![json!({
+            "slug": "GMAIL_NEW_GMAIL_MESSAGE",
+            "name": "New Gmail message",
+            "description": "When a new message arrives in the inbox.",
+            "config": {
+                "type": "object",
+                "properties": {
+                    "labelIds": {"type": "string", "title": "Label", "default": "INBOX"},
+                    "interval": {"type": "integer", "title": "Minutes between checks", "default": 1}
+                },
+                "required": ["labelIds"]
+            }
+        })],
+        "github" => vec![json!({
+            "slug": "GITHUB_COMMIT_EVENT",
+            "name": "New commit",
+            "description": "When a commit is pushed to a repository.",
+            "config": {
+                "type": "object",
+                "properties": {
+                    "owner": {"type": "string", "title": "Owner"},
+                    "repo": {"type": "string", "title": "Repository"}
+                },
+                "required": ["owner", "repo"]
+            }
+        })],
+        _ => Vec::new(),
+    };
+    (StatusCode::OK, Json(json!({"items": items}))).into_response()
+}
+
+async fn upsert_trigger_instance(
+    State(shared): State<Arc<Mutex<Shared>>>,
+    headers: HeaderMap,
+    Path(slug): Path<String>,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    let mut guard = shared.lock().unwrap();
+    if let Err(e) = check_auth(&headers, &mut guard) {
+        return e.into_response();
+    }
+    let Some(account) = body["connected_account_id"].as_str().map(str::to_owned) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "connected_account_id is required"}})),
+        )
+            .into_response();
+    };
+    if !guard.accounts.contains_key(&account) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"message": "Connected account not found"}})),
+        )
+            .into_response();
+    }
+    let id = guard.alloc_id("ti");
+    guard.trigger_instances.insert(
+        id.clone(),
+        FakeTriggerInstance {
+            id: id.clone(),
+            slug,
+            connected_account_id: account,
+            config: body["trigger_config"].clone(),
+            enabled: true,
+        },
+    );
+    (StatusCode::OK, Json(json!({"trigger_id": id}))).into_response()
+}
+
+async fn manage_trigger_instance(
+    State(shared): State<Arc<Mutex<Shared>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    let mut guard = shared.lock().unwrap();
+    if let Err(e) = check_auth(&headers, &mut guard) {
+        return e.into_response();
+    }
+    match guard.trigger_instances.get_mut(&id) {
+        Some(instance) => {
+            instance.enabled = body["status"].as_str() == Some("enable");
+            (StatusCode::OK, Json(json!({"status": "success"}))).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"message": "Trigger not found"}})),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_trigger_instance(
+    State(shared): State<Arc<Mutex<Shared>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    let mut guard = shared.lock().unwrap();
+    if let Err(e) = check_auth(&headers, &mut guard) {
+        return e.into_response();
+    }
+    match guard.trigger_instances.remove(&id) {
+        Some(_) => (StatusCode::OK, Json(json!({"status": "success"}))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"message": "Trigger not found"}})),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_subscription(
+    State(shared): State<Arc<Mutex<Shared>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    let mut guard = shared.lock().unwrap();
+    if let Err(e) = check_auth(&headers, &mut guard) {
+        return e.into_response();
+    }
+    let Some(url) = body["webhook_url"].as_str().map(str::to_owned) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "webhook_url is required"}})),
+        )
+            .into_response();
+    };
+    if std::mem::take(&mut guard.refuse_subscription) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"message": format!("No endpoint answers at {url}")}})),
+        )
+            .into_response();
+    }
+    let id = guard.alloc_id("ws");
+    // A made-up secret built at run time: base64 text, as Composio's `whsec_` secrets are.
+    let secret = format!("whsec_{}", ["bWFk", "ZS11", "cC1z", "aWdu"].join(""));
+    let events = body["enabled_events"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(|e| e.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    guard.subscription = Some(FakeSubscription {
+        id: id.clone(),
+        url,
+        secret: secret.clone(),
+        events,
+    });
+    (StatusCode::OK, Json(json!({"id": id, "secret": secret}))).into_response()
+}
+
+async fn delete_subscription(
+    State(shared): State<Arc<Mutex<Shared>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    let mut guard = shared.lock().unwrap();
+    if let Err(e) = check_auth(&headers, &mut guard) {
+        return e.into_response();
+    }
+    if guard.subscription.as_ref().is_some_and(|s| s.id == id) {
+        guard.subscription = None;
+    }
+    (StatusCode::OK, Json(json!({"status": "success"}))).into_response()
+}
+
+/// For the browser test: sends one signed event for a trigger instance (`{"trigger_id", "data",
+/// "webhook_id"}`) to the subscription's address, now.
+async fn test_deliver(
+    State(shared): State<Arc<Mutex<Shared>>>,
+    Json(body): Json<Value>,
+) -> axum::response::Response {
+    // The browser test knows only the trigger's type: `slug` picks its instance.
+    let trigger_id = match (body["trigger_id"].as_str(), body["slug"].as_str()) {
+        (Some(id), _) => id.to_owned(),
+        (None, Some(slug)) => shared
+            .lock()
+            .unwrap()
+            .trigger_instances
+            .values()
+            .find(|t| t.slug == slug)
+            .map(|t| t.id.clone())
+            .unwrap_or_default(),
+        (None, None) => String::new(),
+    };
+    let webhook_id = body["webhook_id"].as_str().unwrap_or("msg_e2e").to_owned();
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let (headers, bytes) = signed_trigger_event(
+        &shared,
+        &trigger_id,
+        &webhook_id,
+        now_s,
+        body["data"].clone(),
+    );
+    let url = shared
+        .lock()
+        .unwrap()
+        .subscription
+        .as_ref()
+        .map(|s| s.url.clone());
+    let Some(url) = url else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "no subscription"})),
+        )
+            .into_response();
+    };
+    let status = post_loopback(&url, &headers, &bytes).await;
+    (StatusCode::OK, Json(json!({"status": status}))).into_response()
 }
 
 fn default_toolkits() -> Vec<FakeToolkit> {

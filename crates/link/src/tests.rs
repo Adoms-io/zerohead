@@ -48,6 +48,7 @@ fn vector(path: &str) -> Value {
     serde_json::from_str(match path {
         "keys" => include_str!("../../../connect/protocol/vectors/key-generation.json"),
         "device" => include_str!("../../../connect/protocol/vectors/device-session.json"),
+        "hook" => include_str!("../../../connect/protocol/vectors/hook-delivery.json"),
         _ => include_str!("../../../connect/protocol/vectors/session-roundtrip.json"),
     })
     .unwrap()
@@ -269,6 +270,65 @@ fn deterministic_key_generation_vector_matches() {
             assert_eq!(crate::crypto::hash_b64(&pk), expected_hash);
         }
     }
+}
+
+/// `hook-delivery.json` was sealed by the Connect service's own code (PROTOCOL.md §12.3).
+#[test]
+fn committed_hook_vector_opens_with_the_computer_key_and_nothing_else() {
+    let v = vector("hook");
+    let k = vector("keys");
+    let keys = ComputerKeys {
+        private_key: hexbytes(k["computer_key"]["private_key_hex"].as_str().unwrap()),
+        public_key: hexbytes(k["computer_key"]["public_key_hex"].as_str().unwrap()),
+    };
+    let computer_id = v["computer_id"].as_str().unwrap();
+    let sealed = hexbytes(v["sealed_hex"].as_str().unwrap());
+    let opened = crate::crypto::open_hook(&keys, computer_id, &sealed).unwrap();
+    assert_eq!(
+        opened.received_at_ms,
+        v["headers"]["received_at"].as_i64().unwrap()
+    );
+    assert_eq!(
+        opened.webhook_id.as_deref(),
+        v["headers"]["webhook_id"].as_str()
+    );
+    assert_eq!(
+        opened.webhook_timestamp.as_deref(),
+        v["headers"]["webhook_timestamp"].as_str()
+    );
+    assert_eq!(
+        opened.webhook_signature.as_deref(),
+        v["headers"]["webhook_signature"].as_str()
+    );
+    assert_eq!(
+        String::from_utf8(opened.body.clone()).unwrap(),
+        v["body_utf8"].as_str().unwrap()
+    );
+
+    // Another computer's id, another key, a changed byte, a wrong version: all refused.
+    assert!(
+        crate::crypto::open_hook(&keys, "01950000-0000-7000-8000-00000000ffff", &sealed).is_err()
+    );
+    assert!(crate::crypto::open_hook(&generate_computer_keys(), computer_id, &sealed).is_err());
+    let mut tampered = sealed.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    assert!(crate::crypto::open_hook(&keys, computer_id, &tampered).is_err());
+    let mut wrong_version = sealed.clone();
+    wrong_version[0] = 2;
+    assert!(crate::crypto::open_hook(&keys, computer_id, &wrong_version).is_err());
+    assert!(crate::crypto::open_hook(&keys, computer_id, &sealed[..70]).is_err());
+
+    // What the stand-in service seals, the computer opens.
+    let resealed = crate::crypto::seal_hook(
+        &keys.public_key,
+        computer_id,
+        &opened.header_for_test(),
+        &opened.body,
+    )
+    .unwrap();
+    let again = crate::crypto::open_hook(&keys, computer_id, &resealed).unwrap();
+    assert_eq!(again.body, opened.body);
+    assert_eq!(again.webhook_id, opened.webhook_id);
 }
 
 #[test]
@@ -2384,7 +2444,7 @@ async fn secure_relay_socket(
                             .unwrap()
                             .insert(frame.conn_id, code);
                     }
-                    FrameType::Open => {}
+                    FrameType::Open | FrameType::Hook | FrameType::HookAck => {}
                 }
             }
         }

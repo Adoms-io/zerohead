@@ -2061,6 +2061,20 @@ async fn a_code_belongs_to_its_link_and_goes_when_the_computer_is_unlinked() {
 // Fix round 1: what a remote session may do, an older service, and one sign-in at a time.
 
 #[tokio::test]
+async fn a_remote_session_cannot_turn_triggers_on_or_off() {
+    let (service, _server, _client) = linked_server().await;
+    let phone = service.add_device("phone");
+    let mut remote = open_remote(&service, &phone).await;
+    for on in [true, false] {
+        let refused = remote
+            .call("composio.set_triggers", json!({"on": on}))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.message, "Do this on the computer itself.");
+    }
+}
+
+#[tokio::test]
 async fn a_remote_session_cannot_mint_access_but_can_take_it_away() {
     let (service, server, mut client) = linked_server().await;
     let phone = service.add_device("phone");

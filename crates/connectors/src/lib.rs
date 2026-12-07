@@ -27,9 +27,14 @@ mod vault;
 pub use catalog::{
     Catalog, CatalogTool, ExposedTool, SkipReason, SkippedTool, ToolOutput, arguments_digest,
 };
+#[cfg(feature = "test-support")]
+pub use composio::sign_composio_webhook;
 pub use composio::{
-    COMPOSIO_BASE_URL, ComposioAccountInfo, ComposioClient, ComposioConnectLink, ComposioTarget,
-    ComposioToolkitInfo, FEATURED_TOOLKITS, suggest_composio_slug, validate_composio_key,
+    COMPOSIO_ACCOUNT_EXPIRED_EVENT, COMPOSIO_BASE_URL, COMPOSIO_TRIGGER_EVENT, ComposioAccountInfo,
+    ComposioClient, ComposioConnectLink, ComposioEvent, ComposioTarget, ComposioToolkitInfo,
+    ComposioTriggerType, ComposioWebhookSubscription, FEATURED_TOOLKITS, WEBHOOK_MAX_AGE_MS,
+    WEBHOOK_TOLERANCE_MS, parse_composio_event, suggest_composio_slug, validate_composio_key,
+    verify_composio_webhook, webhook_timestamp_fits,
 };
 pub use config::{
     Access, ApprovalRule, AuthScheme, ConfigError, Connector, ConnectorConfig, Grant, GrantScope,

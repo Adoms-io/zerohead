@@ -663,6 +663,36 @@ pub async fn remove_paired_device(
     }
 }
 
+#[derive(Deserialize)]
+struct HookResponse {
+    hook: crate::HookAddress,
+}
+
+/// `POST /v1/computers/me/hook`: the computer's hook address, made new (PROTOCOL.md §12.1). The
+/// old one stops working at once; deliveries already queued stay.
+pub async fn create_hook(
+    cfg: &ConnectConfig,
+    link: &ComputerLink,
+) -> Result<crate::HookAddress, LinkError> {
+    let bytes = computer_call(cfg, link, reqwest::Method::POST, "v1/computers/me/hook").await?;
+    let created: HookResponse =
+        serde_json::from_slice(&bytes).map_err(|_| LinkError::InvalidResponse)?;
+    let url = url::Url::parse(created.hook.url()).map_err(|_| LinkError::InvalidResponse)?;
+    if url.origin() != cfg.base_url.origin() {
+        return Err(LinkError::InvalidResponse);
+    }
+    Ok(created.hook)
+}
+
+/// `DELETE /v1/computers/me/hook`: no address any more, and nothing queued. `false` when there
+/// was none.
+pub async fn delete_hook(cfg: &ConnectConfig, link: &ComputerLink) -> Result<bool, LinkError> {
+    let bytes = computer_call(cfg, link, reqwest::Method::DELETE, "v1/computers/me/hook").await?;
+    let answer: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| LinkError::InvalidResponse)?;
+    Ok(answer["removed"].as_bool().unwrap_or(false))
+}
+
 impl PairingOutcome {
     /// Whether the code can still be used.
     pub fn is_open(self) -> bool {

@@ -885,6 +885,27 @@ async fn unfinished_sign_in_ends_failed_not_expired_and_handles_polling_faults()
     let failed = rig.wait_connector_status(&gmail_id, "failed").await;
     assert_eq!(failed["composio"]["account_status"], "failed");
 
+    // 1b. Composio later calls that never-finished account EXPIRED: a refresh keeps it `failed`
+    //     ("Sign-in not finished"), because only a signed-in account can expire.
+    let gmail_acct = conn1["connected_account_id"].as_str().unwrap().to_owned();
+    rig.standin.set_account_status(&gmail_acct, "EXPIRED");
+    let refreshed = rig
+        .client
+        .ok(
+            "composio.accounts",
+            json!({"company_id": rig.company_id, "refresh": true}),
+        )
+        .await;
+    let gmail_now = refreshed["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["connector_id"] == gmail_id)
+        .unwrap();
+    assert_eq!(gmail_now["status"], "failed");
+    let gmail_stored = rig.wait_connector_status(&gmail_id, "failed").await;
+    assert_eq!(gmail_stored["composio"]["account_status"], "failed");
+
     // 2. Transient faults (429/500/bad JSON) during polling don't stop it; if user finishes
     //    before the deadline check, the final check at deadline sees ACTIVE and marks `active`.
     rig.standin.set_account_get_fault(Some(Fault::RateLimited));

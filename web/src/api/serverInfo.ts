@@ -94,6 +94,18 @@ export function hasComposio(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level the computer supports Composio triggers (`composio.set_triggers`,
+ * `triggers.*`, the `trigger.*` events and `triggers` on the Composio status, `plan/11` §6).
+ * Below it the app shows no Triggers section and calls none of those methods.
+ */
+export const TRIGGERS_API_LEVEL = 12;
+
+/** Whether the computer supports Composio triggers. */
+export function hasTriggers(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= TRIGGERS_API_LEVEL;
+}
+
+/**
  * From this level the computer can link itself to Connect from the app and show a pairing code
  * (`connect.account`, `connect.pair_start`, `connect.pair_cancel`, `connect.remove_device`).
  * Below it the app says to update the computer, and the command line still links it.

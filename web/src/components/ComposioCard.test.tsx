@@ -1,7 +1,7 @@
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it } from "vitest";
-import { COMPOSIO_API_LEVEL } from "../api/serverInfo";
+import { COMPOSIO_API_LEVEL, TRIGGERS_API_LEVEL } from "../api/serverInfo";
 import type { ComposioStatus } from "../api/types";
 import { mountHosted } from "../test/hostedHarness";
 import { renderInShell, type RpcHandlers } from "../test/harness";
@@ -26,18 +26,18 @@ describe("Settings → Composio", () => {
   it("saves a Composio API key once, clears the field, and never shows the key", async () => {
     const user = userEvent.setup();
     const key = ["made", "up", "composio", "ui", "key"].join("-");
-    let current: ComposioStatus = { key: { set: false } };
+    let current: ComposioStatus = { key: { set: false }, triggers: { on: false, linked: false } };
 
     const { calls } = await renderCard({
       "composio.status": () => current,
       "composio.set_key": (params) => {
         expect(params.api_key).toBe(key);
-        current = { key: { set: true }, verified_at: 1_700_000_000_000 };
+        current = { key: { set: true }, verified_at: 1_700_000_000_000, triggers: { on: false, linked: false } };
         return { status: current };
       },
       "composio.test_key": () => ({ ok: true, status: current }),
       "composio.remove_key": () => {
-        current = { key: { set: false } };
+        current = { key: { set: false }, triggers: { on: false, linked: false } };
         return current;
       },
     });
@@ -62,6 +62,36 @@ describe("Settings → Composio", () => {
     await waitFor(() => {
       expect(screen.getByTestId("composio-key-state")).toHaveTextContent("Not set");
     });
+  });
+
+  it("turns triggers on once, and only on a computer linked to Connect", async () => {
+    const user = userEvent.setup();
+    let current: ComposioStatus = { key: { set: true }, triggers: { on: false, linked: true } };
+    const { calls } = await renderCard(
+      {
+        "composio.status": () => current,
+        "composio.set_triggers": (params) => {
+          current = { ...current, triggers: { on: Boolean(params.on), linked: true, since: 1 } };
+          return current;
+        },
+      },
+      TRIGGERS_API_LEVEL,
+    );
+    await user.dblClick(await screen.findByRole("button", { name: "Turn on triggers" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("composio-triggers")).toHaveTextContent(/Triggers are on/);
+    });
+    expect(calls.filter((c) => c.method === "composio.set_triggers")).toHaveLength(1);
+    expect(calls.find((c) => c.method === "composio.set_triggers")?.params).toEqual({ on: true });
+  });
+
+  it("says triggers need Connect when the computer is not linked", async () => {
+    await renderCard(
+      { "composio.status": () => ({ key: { set: true }, triggers: { on: false, linked: false } }) },
+      TRIGGERS_API_LEVEL,
+    );
+    expect(await screen.findByText(/need this computer linked to zerohead Connect/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Turn on triggers" })).toBeNull();
   });
 
   it("shows read-only state and no key controls in a remote (hosted) session", async () => {

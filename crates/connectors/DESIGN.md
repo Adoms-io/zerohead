@@ -125,7 +125,8 @@ programs, so this is a real cost. The reasons:
 - Its credential travels in its environment, where any process of the same user can read it
   (`/proc/<pid>/environ`, `ps e`). That is a much shorter path to the credential than
   anything in the HTTP design.
-- All three presets are remote servers, so nothing named in the plan needs it.
+- The one preset (GitHub) is a remote server, and Composio toolkits are reached over HTTPS, so
+  nothing named in the plan needs it.
 
 A local server can still be used today by running it behind a loopback HTTP bridge and
 registering `http://127.0.0.1:<port>/...`. Adding `stdio` later is a second transport on the
@@ -488,7 +489,7 @@ Connect Link, and their tools reach agents as a `composio` connector.
 | OAuth sign-in and token refresh for `mcp` connectors | Needs app registrations, a sign-in screen and refresh; apps that need OAuth come through Composio instead |
 | Local `stdio` servers | Process management belongs in the runner, and the credential would sit in a process environment (section 4) |
 | Talking to agents from Slack or other chat | A channel is a way into zerohead, not a tool for agents; it would start runs, which a connector must never do |
-| Webhooks and events from services | Same: they would start runs |
+| Webhooks and events from MCP servers | Same: they would start runs. Events from apps come only through Composio triggers (`plan/11` §6), whose one way to start a run is a task the owner set up, under limits kept in the engine |
 | Answering a server's questions (elicitation), sampling, background tasks | Need a person or a model mid-call; the call fails as unsupported |
 | Resources and prompts of outside servers | Only tools are re-exposed |
 | Images, audio and files in results | zerohead's endpoint answers in text; they are named and left out |
@@ -517,7 +518,7 @@ Connect Link, and their tools reach agents as a `composio` connector.
 | `Connector::new(ConnectorConfig, Option<Secret>)` | Checks everything in section 2. `ConnectorConfig` is the storable, non-secret part |
 | `Grant`, `GrantScope`, `ApprovalRule`, `AuthScheme` | Storable as JSON |
 | `SecretKey::load_or_create(path)`, `seal(key, &[company_id, connector_id], secret)`, `open` | Credentials at rest. `SecretKey::decode` and `encode` are for a server that keeps the key elsewhere |
-| `presets()` and `Preset::connector(server, id)` | The three presets, and the connector each of their servers becomes |
+| `presets()` and `Preset::connector(server, id)` | The presets (GitHub; Slack and Google Workspace were retired for Composio), and the connector each of their servers becomes |
 | `is_connector_tool(name)`, `TOOL_PREFIX` | Routing at the tool endpoint |
 | `ExposedTool::to_mcp()`, `CallOutcome::for_agent()` | The exact JSON and text for the endpoint's answers |
 | `arguments_digest(&Value)` | Matching a repeated call to an approval. `null` and `{}` give one digest |

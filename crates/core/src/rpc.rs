@@ -127,7 +127,7 @@ impl RpcError {
 }
 
 /// Every method name, in the order of the design's table.
-pub const METHODS: [&str; 95] = [
+pub const METHODS: [&str; 102] = [
     "auth.login",
     "events.subscribe",
     "events.unsubscribe",
@@ -223,6 +223,13 @@ pub const METHODS: [&str; 95] = [
     "composio.disconnect",
     "composio.toolkit_tools",
     "composio.update_version",
+    "composio.set_triggers",
+    "triggers.list",
+    "triggers.types",
+    "triggers.create",
+    "triggers.update",
+    "triggers.delete",
+    "triggers.events",
 ];
 
 // Plain HTTP: the routes a WebSocket can't serve.
@@ -263,7 +270,7 @@ pub struct ErrorBody {
 
 /// For update params where a field can be left alone, cleared or set: a missing field is
 /// `None`, `null` is `Some(None)` and a value is `Some(Some(value))`.
-fn patch<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+pub(crate) fn patch<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     T: Deserialize<'de>,
     D: Deserializer<'de>,
@@ -1324,6 +1331,25 @@ pub struct Methods {
     pub composio_toolkit_tools: MethodDef<ComposioToolkitToolsParams, ComposioToolkitToolsResult>,
     #[ts(rename = "composio.update_version")]
     pub composio_update_version: MethodDef<ComposioUpdateVersionParams, ConnectorResult>,
+    #[ts(rename = "composio.set_triggers")]
+    pub composio_set_triggers: MethodDef<crate::triggers::TriggersSetParams, ComposioStatus>,
+    #[ts(rename = "triggers.list")]
+    pub triggers_list:
+        MethodDef<crate::triggers::TriggersListParams, crate::triggers::TriggersListResult>,
+    #[ts(rename = "triggers.types")]
+    pub triggers_types:
+        MethodDef<crate::triggers::TriggersTypesParams, crate::triggers::TriggersTypesResult>,
+    #[ts(rename = "triggers.create")]
+    pub triggers_create:
+        MethodDef<crate::triggers::TriggersCreateParams, crate::triggers::TriggerResult>,
+    #[ts(rename = "triggers.update")]
+    pub triggers_update:
+        MethodDef<crate::triggers::TriggersUpdateParams, crate::triggers::TriggerResult>,
+    #[ts(rename = "triggers.delete")]
+    pub triggers_delete: MethodDef<crate::triggers::TriggersDeleteParams, Empty>,
+    #[ts(rename = "triggers.events")]
+    pub triggers_events:
+        MethodDef<crate::triggers::TriggersEventsParams, crate::triggers::TriggersEventsResult>,
 }
 
 #[cfg(test)]

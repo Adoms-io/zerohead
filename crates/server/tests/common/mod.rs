@@ -152,6 +152,22 @@ pub struct Client {
 }
 
 impl Client {
+    /// A client of a socket already open.
+    #[allow(dead_code)]
+    pub fn from_socket(socket: WebSocketStream<MaybeTlsStream<TcpStream>>) -> Self {
+        Self {
+            socket,
+            next_id: 0,
+            events: VecDeque::new(),
+        }
+    }
+
+    /// Closes the socket.
+    #[allow(dead_code)]
+    pub async fn close(mut self) {
+        let _ = self.socket.close(None).await;
+    }
+
     /// Sends a request and waits for its response.
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
         self.next_id += 1;

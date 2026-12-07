@@ -60,6 +60,8 @@ id!(
     PushSubscriptionId,
     ConnectorId,
     ConnectorCallId,
+    TriggerId,
+    TriggerEventId,
 );
 
 #[cfg(test)]

@@ -17,11 +17,21 @@ import {
   hasHarnesses,
   hasSeenMark,
   hasTaskCosts,
+  hasTriggers,
   hasUpdates,
 } from "./serverInfo";
 import { isApiError } from "./types";
 import { scopeParams } from "../lib/memoryScope";
 import { knownAgents } from "../lib/team";
+import type {
+  Trigger,
+  TriggerEvent,
+  TriggerResult,
+  TriggerType,
+  TriggersCreateParams,
+  TriggersDeleteParams,
+  TriggersUpdateParams,
+} from "./types";
 import type {
   Agent,
   AgentId,
@@ -1907,6 +1917,124 @@ export function useUpdateComposioVersion() {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.composioAccountsAll(params.company_id),
       });
+    },
+  });
+}
+
+// Composio triggers (`plan/11` §6, API level 12)
+
+/** Turns trigger events on or off for this computer. Only on the computer itself. */
+export function useSetComposioTriggers() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<ComposioStatus, unknown, { on: boolean }>({
+    mutationFn: async (params) => await client.rpc("composio.set_triggers", params),
+    onSuccess: (status) => {
+      queryClient.setQueryData<ComposioStatus>(queryKeys.composioStatus(), status);
+    },
+  });
+}
+
+/** Every trigger of the company; filter by connector in the caller. */
+export function useTriggers(companyId: CompanyId | null) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<Trigger[]>({
+    queryKey: companyId ? queryKeys.triggers(companyId) : ["triggers", "none"],
+    queryFn: async () =>
+      (await client.rpc("triggers.list", { company_id: companyId! })).triggers,
+    enabled: connected && hasTriggers(connection.server) && Boolean(companyId),
+  });
+}
+
+export function useTriggerEvents(companyId: CompanyId | null, triggerId: string | null) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<TriggerEvent[]>({
+    queryKey: companyId
+      ? queryKeys.triggerEvents(companyId, triggerId)
+      : ["trigger-events", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("triggers.events", {
+          company_id: companyId!,
+          ...(triggerId ? { trigger_id: triggerId } : {}),
+          limit: 50,
+        })
+      ).events,
+    enabled: connected && hasTriggers(connection.server) && Boolean(companyId),
+  });
+}
+
+export function useTriggerTypes(
+  companyId: CompanyId | null,
+  connectorId: ConnectorId | null,
+  enabled: boolean,
+) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<TriggerType[]>({
+    queryKey:
+      companyId && connectorId
+        ? queryKeys.triggerTypes(companyId, connectorId)
+        : ["trigger-types", "none"],
+    queryFn: async () =>
+      (
+        await client.rpc("triggers.types", {
+          company_id: companyId!,
+          connector_id: connectorId!,
+        })
+      ).types,
+    enabled:
+      connected &&
+      hasTriggers(connection.server) &&
+      Boolean(companyId) &&
+      Boolean(connectorId) &&
+      enabled,
+    staleTime: 60_000,
+  });
+}
+
+function upsertTrigger(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: CompanyId,
+  trigger: Trigger,
+) {
+  queryClient.setQueryData<Trigger[]>(queryKeys.triggers(companyId), (prev) => {
+    if (!prev) return prev;
+    return prev.some((t) => t.id === trigger.id)
+      ? prev.map((t) => (t.id === trigger.id ? trigger : t))
+      : [...prev, trigger];
+  });
+}
+
+export function useCreateTrigger() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<TriggerResult, unknown, TriggersCreateParams>({
+    mutationFn: async (params) => await client.rpc("triggers.create", params),
+    onSuccess: (res, params) => upsertTrigger(queryClient, params.company_id, res.trigger),
+  });
+}
+
+export function useUpdateTrigger() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<TriggerResult, unknown, TriggersUpdateParams>({
+    mutationFn: async (params) => await client.rpc("triggers.update", params),
+    onSuccess: (res, params) => upsertTrigger(queryClient, params.company_id, res.trigger),
+  });
+}
+
+export function useDeleteTrigger() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<unknown, unknown, TriggersDeleteParams>({
+    mutationFn: async (params) => await client.rpc("triggers.delete", params),
+    onSuccess: (_res, params) => {
+      queryClient.setQueryData<Trigger[]>(queryKeys.triggers(params.company_id), (prev) =>
+        prev?.filter((t) => t.id !== params.trigger_id),
+      );
     },
   });
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Agent, AgentHold, Approval, Budget, Connector, MemoryProposal, Run } from "../api/types";
+import type { Agent, AgentHold, Approval, Budget, Connector, MemoryProposal, Run, Trigger } from "../api/types";
 import {
   agentLine,
   computeAgentsState,
@@ -464,5 +464,41 @@ describe("an expired Composio account", () => {
       kind: "composio_expired",
       connector: { id: "c-gmail", name: "Gmail" },
     });
+  });
+
+  it("needs the owner for a trigger held at its cap, named with its app, and not for a paused one", () => {
+    const trigger = (id: string, extra: Partial<Trigger>): Trigger => ({
+      id,
+      connector_id: "c-gmail",
+      toolkit: "gmail",
+      slug: "GMAIL_NEW_GMAIL_MESSAGE",
+      name: "New email",
+      config: {},
+      rule: "create_task",
+      agent_id: "a",
+      per_hour: 6,
+      per_day: 30,
+      resume: "owner",
+      paused: false,
+      tasks_today: 30,
+      created_at: 0,
+      updated_at: 0,
+      ...extra,
+    });
+    const held = { cap: "day" as const, limit: 30, since: 0 };
+    const result = computeAgentsState(
+      input({
+        connectors: [composio("c-gmail", "Gmail", "active", true)],
+        triggers: [
+          trigger("t1", { held }),
+          trigger("t2", {}),
+          trigger("t3", { held, paused: true }),
+          trigger("t4", { held, rule: "record" }),
+        ],
+      }),
+    );
+    expect(result.state).toBe("needs");
+    expect(result.needs.map((n) => n.key)).toEqual(["trigger:t1"]);
+    expect(result.needs[0]).toMatchObject({ kind: "trigger_held", appName: "Gmail" });
   });
 });

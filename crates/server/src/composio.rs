@@ -251,11 +251,14 @@ pub(crate) async fn dispatch(
             let p: ComposioUpdateVersionParams = rpc::params(raw)?;
             rpc::result(update_version(state, p, cancel).await?)
         }
+        m if m == "composio.set_triggers" || m.starts_with("triggers.") => {
+            crate::triggers::dispatch(state, method, raw, remote, cancel).await
+        }
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Outcome<T> + Send + 'static,
 ) -> Outcome<T> {
     tokio::task::spawn_blocking(work).await.map_err(|error| {
@@ -266,7 +269,8 @@ async fn blocking<T: Send + 'static>(
 
 async fn status(state: &AppState) -> Outcome<ComposioStatus> {
     let store = state.store.clone();
-    blocking(move || Ok(store.get_composio_config()?.to_status())).await
+    let status = blocking(move || Ok(store.get_composio_config()?.to_status())).await?;
+    Ok(crate::triggers::with_link(state, status))
 }
 
 async fn set_key(
@@ -305,14 +309,28 @@ async fn set_key(
         Ok(state_clone.store.set_composio_key(sealed, now_ms())?)
     })
     .await?;
-
+    let status = crate::triggers::with_link(state, status);
     state.composio.notify(status.clone());
     Ok(ComposioSetKeyResult { status })
 }
 
 async fn remove_key(state: &AppState) -> Outcome<ComposioStatus> {
+    // Triggers go with the key: off at Composio and at Connect while the key still works.
+    let store = state.store.clone();
+    if blocking(move || Ok(store.get_composio_config()?.triggers_on)).await? {
+        let cancel = state.shutdown.child_token();
+        let _ = crate::triggers::dispatch(
+            state,
+            "composio.set_triggers",
+            json!({"on": false}),
+            false,
+            &cancel,
+        )
+        .await;
+    }
     let store = state.store.clone();
     let status = blocking(move || Ok(store.clear_composio_key()?)).await?;
+    let status = crate::triggers::with_link(state, status);
     state.composio.notify(status.clone());
     Ok(status)
 }
@@ -348,6 +366,7 @@ async fn test_key(state: &AppState, cancel: &CancellationToken) -> Outcome<Compo
     let store = state.store.clone();
     let err_for_db = detail.clone();
     let st = blocking(move || Ok(store.set_composio_key_check(verified_at, err_for_db)?)).await?;
+    let st = crate::triggers::with_link(state, st);
     state.composio.notify(st.clone());
     Ok(ComposioTestKeyResult {
         ok,
@@ -356,7 +375,7 @@ async fn test_key(state: &AppState, cancel: &CancellationToken) -> Outcome<Compo
     })
 }
 
-async fn require_key(state: &AppState) -> Outcome<zc::Secret> {
+pub(crate) async fn require_key(state: &AppState) -> Outcome<zc::Secret> {
     let state_clone = state.clone();
     let secret = blocking(move || {
         open_api_key(&state_clone.store, &state_clone.connectors).map_err(Failure)
@@ -865,7 +884,17 @@ async fn accounts(
                     continue;
                 };
                 if let Some(found) = remote_accounts.iter().find(|a| a.id == acct_id) {
-                    let next_status = map_account_status(&found.status);
+                    let mut next_status = map_account_status(&found.status);
+                    // Only an account that was signed in can expire. A sign-in that never
+                    // finished stays "Sign-in not finished" (`failed`), never `expired`.
+                    if next_status == ComposioAccountStatus::Expired
+                        && matches!(
+                            comp.account_status,
+                            ComposioAccountStatus::Pending | ComposioAccountStatus::Failed
+                        )
+                    {
+                        next_status = ComposioAccountStatus::Failed;
+                    }
                     if next_status != comp.account_status {
                         let store = state.store.clone();
                         let cid = p.company_id.clone();
@@ -1205,8 +1234,9 @@ async fn update_version(
     Ok(ConnectorResult { connector })
 }
 
-/// Checks Composio after an `Unauthorized` tool call failure; if the connected account itself
-/// is expired, revoked, inactive, failed or gone, marks the connector `expired` and emits
+/// Checks Composio after an `Unauthorized` tool call failure; only when Composio confirms the
+/// connected account itself is expired, revoked or inactive (a readable status), or gone (a
+/// 404/410 with Composio's own JSON error), marks the connector `expired` and emits
 /// `Event::ConnectorUpdated` so Home shows it as needing the owner (`plan/11` §4).
 pub(crate) async fn check_and_mark_expired(
     state: &AppState,

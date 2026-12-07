@@ -298,6 +298,13 @@ pub(crate) async fn serve<T: Transport>(
                             | "composio.disconnect"
                             | "composio.toolkit_tools"
                             | "composio.update_version"
+                            | "composio.set_triggers"
+                            | "triggers.list"
+                            | "triggers.types"
+                            | "triggers.create"
+                            | "triggers.update"
+                            | "triggers.delete"
+                            | "triggers.events"
                     ) || (request.method == "update.check" && !session.remote))
                 {
                     let Some(slot) = TestSlot::take(&tests_running) else {
@@ -516,7 +523,7 @@ async fn run_slow(
     match request.method.as_str() {
         "connectors.test" => run_test(state, device, request, cancel).await,
         "update.check" => run_update_check(state, device, request, cancel).await,
-        m if m.starts_with("composio.") => {
+        m if m.starts_with("composio.") || m.starts_with("triggers.") => {
             run_composio(state, device, request, remote, cancel).await
         }
         _ => run_harness(state, device, request, cancel).await,

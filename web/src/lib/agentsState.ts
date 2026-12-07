@@ -8,10 +8,12 @@ import type {
   HarnessWaiting,
   MemoryProposal,
   Run,
+  Trigger,
   SpendFault,
   Task,
 } from "../api/types";
 import { unconnectedTools } from "./harness";
+import { showsHold } from "./triggers";
 
 /**
  * The agents' state of one company (plan/07 §2). When several apply, the first wins:
@@ -35,6 +37,7 @@ export type NeedItem =
     }
   | { kind: "approval"; key: string; approval: Approval }
   | { kind: "composio_expired"; key: string; connector: Connector }
+  | { kind: "trigger_held"; key: string; trigger: Trigger; appName: string }
   | { kind: "held_agent"; key: string; agent: Agent }
   | { kind: "proposal"; key: string; proposal: MemoryProposal }
   | { kind: "failed_run"; key: string; run: Run };
@@ -56,6 +59,8 @@ export interface AgentsStateInput {
   harnessWaiting?: readonly HarnessWaiting[] | undefined;
   /** The company's connectors, used to surface expired Composio sign-ins. */
   connectors?: readonly Connector[] | undefined;
+  /** The company's Composio triggers (API level 12), for the ones held at their cap. */
+  triggers?: readonly Trigger[] | undefined;
 }
 
 export interface AgentsStateResult {
@@ -141,6 +146,12 @@ export function computeAgentsState(input: AgentsStateInput): AgentsStateResult {
     .sort((a, b) => a.name.localeCompare(b.name));
   for (const connector of expiredComposio) {
     needs.push({ kind: "composio_expired", key: `composio:${connector.id}`, connector });
+  }
+  for (const trigger of input.triggers ?? []) {
+    if (!showsHold(trigger)) continue;
+    const appName =
+      input.connectors?.find((c) => c.id === trigger.connector_id)?.name ?? trigger.toolkit;
+    needs.push({ kind: "trigger_held", key: `trigger:${trigger.id}`, trigger, appName });
   }
   for (const agent of agents) {
     if (heldByOwnBudget(agent)) needs.push({ kind: "held_agent", key: `held:${agent.id}`, agent });

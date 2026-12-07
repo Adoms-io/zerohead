@@ -1,3 +1,4 @@
+import { heldTriggerSentence } from "../lib/triggers";
 import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import { AlertTriangle, CornerDownLeft } from "lucide-react";
@@ -214,6 +215,23 @@ export function HomePage() {
           >
             <Link to={`/connectors/${connector.id}`} className={main}>
               Reconnect
+            </Link>
+          </Slip>
+        );
+      }
+      case "trigger_held": {
+        const { trigger, appName } = item;
+        return (
+          <Slip
+            say={heldTriggerSentence(trigger, appName)}
+            meta={
+              trigger.resume === "owner"
+                ? "It keeps recording events and creates no task until you let it."
+                : "It keeps recording events and creates tasks again when the hour or day turns."
+            }
+          >
+            <Link to={`/connectors/${trigger.connector_id}`} className={main}>
+              Look
             </Link>
           </Slip>
         );

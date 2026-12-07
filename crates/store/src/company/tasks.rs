@@ -62,57 +62,9 @@ impl CompanyDb {
     }
 
     fn create_task_bundle(&self, new: NewTask, tool_run: Option<&RunId>) -> Result<Task> {
-        let id = TaskId::new();
-        let now = now_ms();
         let mut conn = self.conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT INTO tasks (id, number, title, description, status, kind, priority,
-                 project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at)
-             VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
-                 ?7, ?8, ?9, ?10, ?11, ?11)",
-            params![
-                id.as_str(),
-                new.title,
-                new.description,
-                enum_str(&new.status),
-                enum_str(&new.kind),
-                enum_str(&new.priority),
-                new.project_id.as_ref().map(ProjectId::as_str),
-                new.assignee_agent_id.as_ref().map(AgentId::as_str),
-                new.parent_task_id.as_ref().map(TaskId::as_str),
-                new.created_by.to_string(),
-                now,
-            ],
-        )?;
-        set_blockers(&tx, &id, &new.blocked_by, now)?;
-        insert_activity(
-            &tx,
-            &new.created_by,
-            "task.created",
-            "task",
-            id.as_str(),
-            json!({"title": new.title, "assignee_agent_id": new.assignee_agent_id}),
-            now,
-        )?;
-        if let Some(run_id) = tool_run
-            && let Some(agent_id) = new.created_by.agent_id()
-        {
-            insert_activity(
-                &tx,
-                &new.created_by,
-                "tool.task_create",
-                "agent",
-                agent_id.as_str(),
-                json!({"run_id": run_id, "ok": true, "error": null}),
-                now,
-            )?;
-        }
-        if let Some(agent) = &new.assignee_agent_id
-            && new.created_by.agent_id() != Some(agent)
-        {
-            insert_wakeup(&tx, agent, Some(&id), WakeReason::Assignment, now)?;
-        }
+        let id = insert_task_bundle(&tx, &new, tool_run, now_ms())?;
         let task = get_task(&tx, &id)?;
         tx.commit()?;
         Ok(task)
@@ -392,6 +344,66 @@ impl CompanyDb {
         let comments = statement.query_map([task_id.as_str()], comment_from_row)?;
         Ok(comments.collect::<rusqlite::Result<_>>()?)
     }
+}
+
+/// Inserts a task with its blockers, its activity and its assignee's `assignment` wakeup, inside
+/// the caller's transaction. Triggers use it too (`triggers.rs`), so a task a trigger makes wakes
+/// its agent exactly as any other task does.
+pub(super) fn insert_task_bundle(
+    tx: &Transaction<'_>,
+    new: &NewTask,
+    tool_run: Option<&RunId>,
+    now: i64,
+) -> Result<TaskId> {
+    let id = TaskId::new();
+    tx.execute(
+        "INSERT INTO tasks (id, number, title, description, status, kind, priority,
+             project_id, assignee_agent_id, parent_task_id, created_by, created_at, updated_at)
+         VALUES (?1, (SELECT COALESCE(MAX(number), 0) + 1 FROM tasks), ?2, ?3, ?4, ?5, ?6,
+             ?7, ?8, ?9, ?10, ?11, ?11)",
+        params![
+            id.as_str(),
+            new.title,
+            new.description,
+            enum_str(&new.status),
+            enum_str(&new.kind),
+            enum_str(&new.priority),
+            new.project_id.as_ref().map(ProjectId::as_str),
+            new.assignee_agent_id.as_ref().map(AgentId::as_str),
+            new.parent_task_id.as_ref().map(TaskId::as_str),
+            new.created_by.to_string(),
+            now,
+        ],
+    )?;
+    set_blockers(tx, &id, &new.blocked_by, now)?;
+    insert_activity(
+        tx,
+        &new.created_by,
+        "task.created",
+        "task",
+        id.as_str(),
+        json!({"title": new.title, "assignee_agent_id": new.assignee_agent_id}),
+        now,
+    )?;
+    if let Some(run_id) = tool_run
+        && let Some(agent_id) = new.created_by.agent_id()
+    {
+        insert_activity(
+            tx,
+            &new.created_by,
+            "tool.task_create",
+            "agent",
+            agent_id.as_str(),
+            json!({"run_id": run_id, "ok": true, "error": null}),
+            now,
+        )?;
+    }
+    if let Some(agent) = &new.assignee_agent_id
+        && new.created_by.agent_id() != Some(agent)
+    {
+        insert_wakeup(tx, agent, Some(&id), WakeReason::Assignment, now)?;
+    }
+    Ok(id)
 }
 
 fn update_task_inner(tx: &Transaction<'_>, id: &TaskId, patch: TaskPatch) -> Result<(Task, Task)> {

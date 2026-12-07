@@ -10,6 +10,7 @@ mod http;
 mod mcp;
 mod push;
 mod rpc;
+mod triggers;
 pub mod update;
 mod ws;
 
@@ -427,7 +428,10 @@ fn local_address(address: SocketAddr) -> SocketAddr {
 fn router(state: AppState, web_dir: Option<&std::path::Path>) -> Router {
     let api = Router::new()
         .route("/api/health", get(http::health))
-        .route("/api/pair", post(http::pair))
+        .route("/api/pair", post(http::pair));
+    #[cfg(feature = "test-composio")]
+    let api = api.route("/api/test/composio_hook", post(triggers::test_hook_route));
+    let api = api
         .route("/api/{*rest}", any(http::not_found))
         .route("/ws", get(ws::upgrade))
         .route("/mcp", post(mcp::handle))
