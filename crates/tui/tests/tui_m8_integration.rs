@@ -16,6 +16,7 @@ use serde_json::json;
 use zerohead_core::rpc::{
     CompaniesCreateParams, ConnectPairStartResult, ConnectStatusResult, Empty,
 };
+use zerohead_core::update::{UpdateMode, UpdateStatus};
 use zerohead_core::{AdapterKind, RemoteId};
 use zerohead_engine::EngineConfig;
 use zerohead_link::testing::FakeService;
@@ -29,9 +30,10 @@ use zerohead_tui::browse::Call;
 use zerohead_tui::client::RpcClient;
 use zerohead_tui::computers::{OpenError, Opened, open_computer, state_for};
 use zerohead_tui::problems::ProblemKind;
-use zerohead_tui::settings::{ComputersCall, ON_THE_COMPUTER, SettingsCall};
+use zerohead_tui::settings::{ComputersCall, ON_THE_COMPUTER, SettingsCall, SettingsResult};
 use zerohead_tui::state::{ActionPostEffect, ActionResult, AppState, KeyAction, Screen};
 use zerohead_tui::theme::ColorMode;
+use zerohead_tui::updates::UpdateCall;
 
 struct NoPush;
 
@@ -332,6 +334,53 @@ async fn adds_a_computer_by_code_switches_to_it_and_back_then_renames_and_remove
     press(&mut remote_app, KeyCode::Char('p'));
     assert_eq!(remote_app.status_notice.as_deref(), Some(ON_THE_COMPUTER));
 
+    // Updates on the remembered computer: the state is read, and every change is refused in the
+    // computer's own words. The screen says so without sending anything.
+    let state: UpdateStatus = remote
+        .client
+        .call("update.status", &Empty {})
+        .await
+        .expect("a remote session may read the update state");
+    for call in [
+        UpdateCall::Check,
+        UpdateCall::Apply,
+        UpdateCall::SetMode(UpdateMode::Off),
+    ] {
+        let SettingsResult::Update(_, Err(words)) =
+            zerohead_tui::settings::execute(&remote.client, SettingsCall::Update(call)).await
+        else {
+            panic!("{call:?} was not refused");
+        };
+        assert!(words.contains(ON_THE_COMPUTER), "{call:?}: {words}");
+    }
+    assert_eq!(
+        remote_app
+            .settings
+            .updates
+            .data
+            .as_ref()
+            .map(|s| &s.running),
+        Some(&state.running)
+    );
+    remote_app.status_notice = None;
+    press(&mut remote_app, KeyCode::Char('u'));
+    let text = frame_text(&remote_app);
+    assert!(text.contains("Updates"), "{text}");
+    assert!(
+        text.contains(&format!("zerohead {}", state.running)),
+        "{text}"
+    );
+    for key in ['c', 'u', 'o', 'n', 'a'] {
+        assert_eq!(press(&mut remote_app, KeyCode::Char(key)), KeyAction::None);
+        assert_eq!(
+            remote_app.status_notice.as_deref(),
+            Some(ON_THE_COMPUTER),
+            "{key}"
+        );
+        remote_app.status_notice = None;
+    }
+    press(&mut remote_app, KeyCode::Esc);
+
     // And back to this computer: the remote's socket is closed first.
     assert_eq!(
         {
@@ -548,4 +597,67 @@ async fn agent_tools_check_disconnect_and_connect_a_path_with_confirmations() {
     );
     // The pairing code never leaves this screen: the Pair section shows it only after `g`.
     let _ = (&pair.home, Screen::Settings);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_updates_reads_the_state_and_changes_the_mode_on_a_real_server() {
+    let pair = pair_of_computers().await;
+    let (opened, control) = open_local(&pair.work).await;
+    // The state came with the first read, so Home could use it.
+    let first = opened
+        .update
+        .clone()
+        .expect("API level 8 answers update.status when the computer opens");
+    let mut app = state_for(&AppState::default(), &opened, None);
+    app.computers.local_api_level = opened.api_level;
+    app.computers.held = false;
+    assert_eq!(app.settings.updates.data.as_ref(), Some(&first));
+    let on_open = calls(press(&mut app, KeyCode::Char(',')));
+    run(&opened.client, &control, &mut app, on_open).await;
+    assert!(frame_text(&app).contains("Updates"));
+    press(&mut app, KeyCode::Char('u'));
+    let text = frame_text(&app);
+    assert!(
+        text.contains(&format!("zerohead {}", first.running)),
+        "{text}"
+    );
+    assert!(text.contains("Mode"), "{text}");
+    // A program built from source cannot update itself, and says why; Update now is not offered.
+    assert!(!first.can_update, "a test build cannot update itself");
+    assert!(!text.contains("u  Update now"), "{text}");
+    // One press of a mode sends one call, and a held key sends nothing more.
+    let key = if first.mode == UpdateMode::Off {
+        'n'
+    } else {
+        'o'
+    };
+    let want = if first.mode == UpdateMode::Off {
+        UpdateMode::Notify
+    } else {
+        UpdateMode::Off
+    };
+    let sent = calls(press(&mut app, KeyCode::Char(key)));
+    assert_eq!(
+        sent,
+        vec![Call::Settings(SettingsCall::Update(UpdateCall::SetMode(
+            want
+        )))]
+    );
+    assert_eq!(press(&mut app, KeyCode::Char(key)), KeyAction::None);
+    for _ in 0..10 {
+        assert_eq!(press(&mut app, KeyCode::Enter), KeyAction::None);
+        assert_eq!(press(&mut app, KeyCode::Char(' ')), KeyAction::None);
+    }
+    run(&opened.client, &control, &mut app, sent).await;
+    assert_eq!(
+        app.settings.updates.data.as_ref().map(|s| s.mode),
+        Some(want)
+    );
+    // The computer's own answer is what is on the screen after a reload.
+    let status: UpdateStatus = opened
+        .client
+        .call("update.status", &Empty {})
+        .await
+        .unwrap();
+    assert_eq!(status.mode, want);
 }

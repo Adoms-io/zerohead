@@ -2137,6 +2137,17 @@ impl AppState {
         self.settings.poll(now_ms).map(Call::Settings)
     }
 
+    /// The computer says it is swapping its program in: when its socket closes now, that is the
+    /// update, not a fault (`plan/10` §6).
+    pub fn update_restarting(&self) -> bool {
+        self.settings.updates.data.as_ref().is_some_and(|status| {
+            matches!(
+                status.phase,
+                zerohead_core::update::UpdatePhase::Restarting { .. }
+            )
+        })
+    }
+
     /// The computer on show stopped answering, or turned this device away.
     pub fn show_computer_problem(&mut self, problem: crate::problems::Problem) {
         let name = self.computers.active_name();
@@ -3662,8 +3673,7 @@ impl AppState {
             // The control socket carries the remembered computers (`apply_control_event`); a
             // shown computer's own socket never needs them.
             InstallEvent::RemotesChanged { .. } => {}
-            // The terminal's Updates screen comes with milestone 6b.
-            InstallEvent::UpdateChanged { .. } => {}
+            InstallEvent::UpdateChanged { status } => self.settings.note_update_status(status),
         }
     }
 }
@@ -3750,6 +3760,7 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyModifiers};
     use zerohead_core::governance::{AgentHold, ApprovalStatus, BudgetScope};
+    use zerohead_core::update::UpdateMode;
     use zerohead_core::{
         AdapterKind, AgentStatus, AgentTrust, ApprovalId, BudgetId, Event, MemoryAuthor, RunEvent,
         RunStatus,
@@ -4201,6 +4212,49 @@ mod tests {
         });
         assert_eq!(app.connect_status, Some(status));
         assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn update_changed_moves_settings_and_home_without_a_reload() {
+        use zerohead_core::connect::{InstallEvent, InstallEventFrame};
+        use zerohead_core::update::UpdatePhase;
+        let mut app = AppState::default();
+        assert!(app.settings.updates.data.is_none());
+        let mut status = crate::updates::sample::status();
+        status.phase = UpdatePhase::Waiting {
+            version: "0.2.0".into(),
+        };
+        status.runs_going = 1;
+        let frame = |status: &zerohead_core::update::UpdateStatus, seq| InstallEventFrame {
+            seq,
+            event: InstallEvent::UpdateChanged {
+                status: Box::new(status.clone()),
+            },
+        };
+        app.apply_install_event(&frame(&status, 1));
+        assert_eq!(
+            app.settings
+                .updates
+                .data
+                .as_ref()
+                .and_then(crate::updates::holding_words)
+                .as_deref(),
+            Some("Holding new runs to update zerohead. 1 run is still going.")
+        );
+        // The event is not a screen, and the control socket's copy of it is not Settings' either.
+        assert_eq!(app.screen, Screen::Home);
+        assert!(!app.apply_control_event(&frame(&status, 2)));
+        // The hold ends: the line goes.
+        status.phase = UpdatePhase::Idle;
+        app.apply_install_event(&frame(&status, 3));
+        assert!(
+            app.settings
+                .updates
+                .data
+                .as_ref()
+                .and_then(crate::updates::holding_words)
+                .is_none()
+        );
     }
 
     #[test]
@@ -4955,7 +5009,8 @@ mod tests {
                 | Call::Settings(
                     crate::settings::SettingsCall::LoadDevices
                         | crate::settings::SettingsCall::LoadConnect
-                        | crate::settings::SettingsCall::LoadTools,
+                        | crate::settings::SettingsCall::LoadTools
+                        | crate::settings::SettingsCall::Update(crate::updates::UpdateCall::Load),
                 )
                 | Call::Computers(crate::settings::ComputersCall::List)
         )
@@ -5125,6 +5180,13 @@ mod tests {
                 Call::Settings(SettingsCall::Account { .. }) => {
                     ActionResult::Settings(Box::new(SettingsResult::Account(Ok(status()))))
                 }
+                Call::Settings(SettingsCall::Update(update)) => {
+                    let status = app.settings.updates.data.clone().unwrap();
+                    ActionResult::Settings(Box::new(SettingsResult::Update(
+                        *update,
+                        Ok(Box::new(status)),
+                    )))
+                }
                 Call::Settings(SettingsCall::PairCancel) => {
                     ActionResult::Settings(Box::new(SettingsResult::PairCancelled(Ok(status()))))
                 }
@@ -5210,16 +5272,23 @@ mod tests {
     fn a_held_key_sends_nothing_after_any_settings_action() {
         let mut base = memory_app();
         crate::settings::sample::load_into(&mut base, zerohead_core::now_ms());
-        let sections: [(char, &[char]); 5] = [
+        let sections: [(char, &[char]); 6] = [
             ('t', &['c', 'o', 'i', 'd', 'p']),
+            ('u', &['c', 'u', 'o', 'n', 'a']),
             ('d', &['x']),
             ('a', &['f', 'x']),
             ('p', &['g', 'x', 'l']),
             ('o', &['n', 'e', 'x', 'r']),
         ];
         let mut sent = 0;
+        let mut sent_by = std::collections::BTreeSet::new();
         for (section, actions) in sections {
             for action in actions {
+                // Pressing the mode it already has sends nothing, so `n` is tried from Off.
+                let mut base = base.clone();
+                if section == 'u' && *action == 'n' {
+                    base.settings.updates.data.as_mut().unwrap().mode = UpdateMode::Off;
+                }
                 for rows in 0..3 {
                     for enter_as_action in [false, true] {
                         let mut app = base.clone();
@@ -5236,6 +5305,7 @@ mod tests {
                         let sent_first = !is_quiet(&first);
                         if sent_first {
                             sent += 1;
+                            sent_by.insert((section, *action));
                         }
                         // The call may have succeeded before the key repeats (a fast server).
                         answer_ok(&mut app, &first);
@@ -5272,6 +5342,7 @@ mod tests {
                             let at_button = press(&mut app, KeyCode::Enter);
                             if !is_quiet(&at_button) {
                                 sent += 1;
+                                sent_by.insert((section, *action));
                                 sent_at_button = true;
                                 answer_ok(&mut app, &at_button);
                                 break;
@@ -5296,6 +5367,13 @@ mod tests {
         }
         // The sweep did reach writing actions (a sweep that never sends proves nothing).
         assert!(sent > 20, "only {sent} presses sent anything");
+        // Every key of Settings → Updates really sent, the mode keys included.
+        for action in ['c', 'u', 'o', 'n', 'a'] {
+            assert!(
+                sent_by.contains(&('u', action)),
+                "{action} on Updates never sent a call"
+            );
+        }
     }
 
     /// Opens Settings → Other computers on the row of the remembered computer, in a state that
