@@ -99,6 +99,7 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
             palette,
         ),
         Section::OpenRouter => openrouter(&mut lines, s, &view, width, now_ms, app, palette),
+        Section::Composio => composio(&mut lines, s, &view, width, now_ms, palette),
     };
     paint_scrolled(frame, area, lines, selected_row, palette);
     match s.overlay.as_ref() {
@@ -147,6 +148,17 @@ pub fn keybar(app: &AppState) -> String {
         Section::OpenRouter if app.computers.is_remote() => "r Reload  Esc Back".into(),
         Section::OpenRouter => {
             "s Set or replace key  t Test key  x Remove key  r Reload  Esc Back".into()
+        }
+        Section::Composio if app.computers.is_remote() => "r Reload  Esc Back".into(),
+        Section::Composio => {
+            let triggers = app.api_level >= crate::composio::TRIGGERS_API_LEVEL
+                && s.composio.data.as_ref().is_some_and(|c| c.key.set);
+            if triggers {
+                "s Set or replace key  t Test key  x Remove key  g Triggers on or off  r Reload  Esc Back"
+                    .into()
+            } else {
+                "s Set or replace key  t Test key  x Remove key  r Reload  Esc Back".into()
+            }
         }
     }
 }
@@ -248,6 +260,12 @@ fn overview(
                 .data
                 .as_ref()
                 .map(|o| crate::openrouter::state_words(o).to_lowercase())
+                .unwrap_or_default(),
+            Section::Composio => s
+                .composio
+                .data
+                .as_ref()
+                .map(|c| crate::composio::key_state_words(Some(c)).to_lowercase())
                 .unwrap_or_default(),
             Section::Overview => String::new(),
         };
@@ -703,6 +721,79 @@ fn openrouter(
     lines.push(Line::raw(""));
     for part in wrap_plain(OPENCODE_FIRST, width.max(1)) {
         lines.push(muted_line(part, palette));
+    }
+    0
+}
+
+/// Settings → Composio (`ComposioCard.tsx`): the key's state in a plain word, the error as plain
+/// text, and from API level 12 whether triggers are on. A remembered computer shows the state.
+fn composio(
+    lines: &mut Vec<Line<'static>>,
+    s: &Settings,
+    view: &SettingsView<'_>,
+    width: usize,
+    now_ms: i64,
+    palette: &Palette,
+) -> usize {
+    use crate::composio::{
+        INTRO, REMOTE_NOTE, TRIGGERS_API_LEVEL, key_state_words, triggers_words,
+    };
+    for part in wrap_plain(INTRO, width.max(1)) {
+        lines.push(muted_line(part, palette));
+    }
+    lines.push(Line::raw(""));
+    if load_note(lines, &s.composio, "the Composio key's state", palette) {
+        return 0;
+    }
+    let Some(status) = s.composio.data.as_ref() else {
+        return 0;
+    };
+    lines.push(text_line(
+        format!("Key  {}", key_state_words(Some(status))),
+        palette,
+    ));
+    if let Some(at) = status.verified_at {
+        lines.push(muted_line(
+            format!("Last verified {}.", ago_words(at, now_ms)),
+            palette,
+        ));
+    }
+    if let Some(error) = status.error.as_deref() {
+        for part in wrap_plain(&clean(error), width.max(1)) {
+            lines.push(text_line(part, palette));
+        }
+    }
+    lines.push(Line::raw(""));
+    if view.remote {
+        for part in wrap_plain(REMOTE_NOTE, width.max(1)) {
+            lines.push(muted_line(part, palette));
+        }
+    } else if s.composio_busy {
+        lines.push(muted_line("One moment.", palette));
+    } else if status.key.set {
+        lines.push(text_line("t  Test key", palette));
+        lines.push(text_line("s  Replace key", palette));
+        lines.push(text_line("x  Remove key. You are asked first.", palette));
+    } else {
+        lines.push(text_line("s  Add your Composio API key", palette));
+    }
+    if view.api_level >= TRIGGERS_API_LEVEL && status.key.set {
+        let triggers = &status.triggers;
+        lines.push(Line::raw(""));
+        lines.push(text_line("Triggers", palette));
+        for part in wrap_plain(triggers_words(triggers), width.max(1)) {
+            lines.push(muted_line(part, palette));
+        }
+        if !view.remote && !s.composio_busy {
+            if triggers.on {
+                lines.push(text_line(
+                    "g  Turn off triggers. You are asked first.",
+                    palette,
+                ));
+            } else if triggers.linked {
+                lines.push(text_line("g  Turn on triggers", palette));
+            }
+        }
     }
     0
 }

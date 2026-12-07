@@ -5,6 +5,7 @@ pub mod activity;
 pub mod auth;
 pub mod browse;
 pub mod client;
+pub mod composio;
 pub mod computers;
 pub mod confirm;
 pub mod connectors;

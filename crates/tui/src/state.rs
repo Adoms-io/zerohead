@@ -3828,8 +3828,8 @@ impl AppState {
             // shown computer's own socket never needs them.
             InstallEvent::RemotesChanged { .. } => {}
             InstallEvent::UpdateChanged { status } => self.settings.note_update_status(status),
-            // Terminal UI screens for Composio are milestone 7 (plan/11 §8).
-            InstallEvent::ComposioChanged { .. } => {}
+            // Settings → Composio, and Connectors (whether a key is set, triggers on).
+            InstallEvent::ComposioChanged { status } => self.settings.note_composio_status(status),
             // Settings → OpenRouter, and Home's need (plan/15).
             InstallEvent::OpenRouterChanged { status } => {
                 self.settings.note_openrouter_status(status);
@@ -5260,6 +5260,9 @@ mod tests {
                         | crate::settings::SettingsCall::Update(crate::updates::UpdateCall::Load)
                         | crate::settings::SettingsCall::OpenRouter(
                             crate::openrouter::OpenRouterCall::Load
+                        )
+                        | crate::settings::SettingsCall::Composio(
+                            crate::composio::ComposioCall::Load
                         ),
                 )
                 | Call::Computers(crate::settings::ComputersCall::List)
@@ -5500,6 +5503,22 @@ mod tests {
                         }),
                     )))
                 }
+                Call::Settings(SettingsCall::Composio(call)) => {
+                    let mut status = app.settings.composio.data.clone().unwrap_or_default();
+                    match call {
+                        crate::composio::ComposioCall::SetKey(_) => status.key.set = true,
+                        crate::composio::ComposioCall::Remove => status.key.set = false,
+                        crate::composio::ComposioCall::SetTriggers(on) => status.triggers.on = *on,
+                        _ => {}
+                    }
+                    ActionResult::Settings(Box::new(SettingsResult::Composio(
+                        call.asked(),
+                        Ok(crate::composio::ComposioAnswer {
+                            status,
+                            test_ok: Some(true),
+                        }),
+                    )))
+                }
                 _ => continue,
             };
             let _ = app.apply_action_result(result);
@@ -5533,7 +5552,8 @@ mod tests {
     fn a_held_key_sends_nothing_after_any_settings_action() {
         let mut base = memory_app();
         crate::settings::sample::load_into(&mut base, zerohead_core::now_ms());
-        let sections: [(char, &[char]); 6] = [
+        let sections: [(char, &[char]); 7] = [
+            ('i', &['s', 't', 'x', 'g']),
             ('t', &['c', 'o', 'i', 'd', 'p']),
             ('u', &['c', 'u', 'o', 'n', 'a']),
             ('d', &['x']),
@@ -5549,6 +5569,21 @@ mod tests {
                 let mut base = base.clone();
                 if section == 'u' && *action == 'n' {
                     base.settings.updates.data.as_mut().unwrap().mode = UpdateMode::Off;
+                }
+                // Settings → Composio, with a key and triggers that can be turned on.
+                if section == 'i' {
+                    base.api_level = crate::composio::TRIGGERS_API_LEVEL;
+                    base.settings
+                        .note_composio_status(&zerohead_core::ComposioStatus {
+                            key: zerohead_core::ComposioKeyState { set: true },
+                            verified_at: None,
+                            error: None,
+                            triggers: zerohead_core::TriggersStatus {
+                                on: false,
+                                linked: true,
+                                since: None,
+                            },
+                        });
                 }
                 for rows in 0..3 {
                     for enter_as_action in [false, true] {
@@ -5633,6 +5668,12 @@ mod tests {
             assert!(
                 sent_by.contains(&('u', action)),
                 "{action} on Updates never sent a call"
+            );
+        }
+        for action in ['s', 't', 'x', 'g'] {
+            assert!(
+                sent_by.contains(&('i', action)),
+                "{action} on Composio never sent a call"
             );
         }
     }

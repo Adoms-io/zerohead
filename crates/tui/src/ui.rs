@@ -5165,6 +5165,61 @@ mod tests {
     }
 
     #[test]
+    fn renders_composio_in_settings_with_its_triggers() {
+        use crate::settings::Section;
+        let mut app = m8_app();
+        app.api_level = crate::composio::TRIGGERS_API_LEVEL;
+        app.settings.section = Section::Composio;
+        let status = |set: bool, on: bool, linked: bool| zerohead_core::ComposioStatus {
+            key: zerohead_core::ComposioKeyState { set },
+            verified_at: set.then_some(NOW_2026 - 60_000),
+            error: None,
+            triggers: zerohead_core::TriggersStatus {
+                on,
+                linked,
+                since: None,
+            },
+        };
+        app.settings
+            .note_composio_status(&status(false, false, false));
+        m7_shot(
+            &app,
+            "settings-composio",
+            &["Composio", "Not set", "s  Add your Composio API key"],
+            &["x  Remove", "Triggers"],
+        );
+        app.settings
+            .note_composio_status(&status(true, false, true));
+        m7_shot(
+            &app,
+            "settings-composio-set",
+            &[
+                "Set",
+                "Last verified",
+                "x  Remove key",
+                "Triggers are off.",
+                "g  Turn on triggers",
+            ],
+            &[],
+        );
+        app.settings.note_composio_status(&status(true, true, true));
+        m7_shot(
+            &app,
+            "settings-composio-triggers-on",
+            &["Triggers are on.", "g  Turn off triggers"],
+            &[],
+        );
+        // A remembered computer: the state, and no control.
+        app.computers.active = Some(zerohead_core::RemoteId::from("rem1"));
+        m7_shot(
+            &app,
+            "settings-composio-remote",
+            &["Set", "Do this on the computer itself."],
+            &["x  Remove key", "g  Turn"],
+        );
+    }
+
+    #[test]
     fn renders_settings_screens_at_80x24_and_120x40() {
         use crate::settings::{Overlay, Section};
         let mut app = m8_app();
