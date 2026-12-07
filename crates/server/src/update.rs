@@ -3,10 +3,14 @@
 //! trial a freshly updated server starts on, and the request `zerohead update` writes while the
 //! service runs.
 //!
-//! **Up to the swap only.** An update downloads and checks the release, waits for a moment with no
-//! run going (the engine's hold, `zerohead_engine::Engine::hold_for_update`), and then records the
-//! phase `ready`, deletes the downloaded program, lifts the hold and says that this version cannot
-//! finish an update yet. The swap, the helper and the restart are milestone 5.
+//! **Applying (milestone 5).** An update downloads and checks the release, waits for a moment with
+//! no run going (the engine's hold, `zerohead_engine::Engine::hold_for_update`), hard-links the
+//! program to `.zerohead.previous` and starts the helper (`zerohead update --finish`, the old
+//! program, outside the unit: [`Unit::start_helper`]). The helper stops this server, copies the
+//! data, swaps the program and starts the new one (`crates/cli/src/finish.rs`). The hold stays on
+//! until this process stops; if the helper has not stopped it within [`UpdateTiming::helper_wait`]
+//! the update is given up. A server applies an update only when it is the service's own main
+//! process ([`Unit::main_pid`]).
 //!
 //! Nothing here creates, wakes, retries or cancels a run, and nothing here uses an agent's
 //! subscription: the only things that leave this computer are the plain GETs of
@@ -39,6 +43,13 @@ pub const ON_THE_COMPUTER: &str = "Do this on the computer itself.";
 /// the server after 30 seconds and removes it.
 const REQUEST_FRESH_MS: i64 = 30 * 1000;
 
+/// The program kept beside the one that runs (`plan/10` §4): what the helper runs, and what a
+/// rollback puts back.
+pub const PREVIOUS_FILE: &str = ".zerohead.previous";
+
+/// What a server that the service does not run says about updating itself (`plan/10` §4).
+pub const NOT_RUN_BY_SERVICE: &str = "zerohead is not run by its service, so it does not replace itself while it runs. `zerohead update` in a terminal replaces the program; then restart zerohead serve to use it.";
+
 /// What a refused update says during the trial.
 const ON_TRIAL: &str = "zerohead is finishing an update; try again in a few minutes.";
 
@@ -58,11 +69,15 @@ pub struct UpdateOptions {
     pub program: Option<PathBuf>,
     /// Why an update cannot be applied here, when it cannot (a folder this user cannot change).
     pub why_not: Option<String>,
-    /// Whether automatic mode goes on from a check that found a release to downloading it and
-    /// waiting for a gap. **Off until milestone 5**: with no swap, doing it would download, hold
-    /// and delete the release every day for nothing, so automatic mode stops after the check
-    /// and records the version as available. `update.apply` by the owner is not affected.
+    /// Whether automatic mode goes on from a check that found a release to downloading it,
+    /// waiting up to an hour for a gap and holding (`plan/10` §5). A release build turns it on
+    /// (`crates/cli/src/update.rs`); where the service cannot update this server it still stops at
+    /// "not run by the service". `update.apply` by the owner is not affected.
     pub auto_applies: bool,
+    /// The service's unit, when this program was started with one (`ZEROHEAD_SERVICE_NAME`): it
+    /// applies an update itself only when the manager says this process is that unit's main
+    /// process. `None`: not run by the service.
+    pub unit: Option<Arc<dyn Unit>>,
     pub timing: UpdateTiming,
 }
 
@@ -83,6 +98,9 @@ pub struct UpdateTiming {
     pub poll: Duration,
     /// A server on trial ends the trial by itself after this long.
     pub trial_cap: Duration,
+    /// How long the helper has to stop this server once it is started, before the update is
+    /// given up (`plan/10` §5).
+    pub helper_wait: Duration,
 }
 
 impl Default for UpdateTiming {
@@ -94,7 +112,84 @@ impl Default for UpdateTiming {
             auto_wait: Duration::from_secs(60 * 60),
             poll: Duration::from_secs(1),
             trial_cap: Duration::from_secs(3 * 60),
+            helper_wait: Duration::from_secs(5 * 60),
         }
+    }
+}
+
+/// The helper's start: what it is given (`zerohead update --finish --service <name> --to <version>
+/// --home <data dir>`, `plan/10` §4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Helper {
+    /// `.zerohead.previous`: the program that runs, linked, so a broken new one cannot break its
+    /// own rollback.
+    pub program: PathBuf,
+    pub to: String,
+    pub home: PathBuf,
+}
+
+/// The service's unit, as the server needs it. A trait so tests answer for it and never run
+/// `systemctl`.
+pub trait Unit: Send + Sync {
+    /// The unit's name, without `.service`.
+    fn name(&self) -> &str;
+    /// The unit's main process id from the service manager; 0 for none.
+    fn main_pid(&self) -> Result<u32, String>;
+    /// Starts the helper outside the unit and returns once it is started (it stops this
+    /// server, so it cannot be this server's child).
+    fn start_helper(&self, helper: &Helper) -> Result<(), String>;
+}
+
+/// The user's own service manager.
+pub struct SystemUnit {
+    service: zerohead_runner::platform::service::Service,
+}
+
+impl SystemUnit {
+    pub fn new(service: zerohead_runner::platform::service::Service) -> Self {
+        Self { service }
+    }
+}
+
+impl Unit for SystemUnit {
+    fn name(&self) -> &str {
+        &self.service.name
+    }
+
+    fn main_pid(&self) -> Result<u32, String> {
+        self.service.main_pid().map_err(|error| error.to_string())
+    }
+
+    fn start_helper(&self, helper: &Helper) -> Result<(), String> {
+        use zerohead_runner::platform::service::{Service, TransientCommand};
+        let mut env = Vec::new();
+        // What the helper's `service install` needs to write the unit as it was: the terminal's
+        // `PATH` the unit already has, and which folder a test unit lives in.
+        if let Some(path) = std::env::var_os("PATH") {
+            env.push(("PATH".to_owned(), path));
+        }
+        if self.service.runtime {
+            env.push(("ZEROHEAD_SERVICE_RUNTIME".to_owned(), "1".into()));
+        }
+        Service::run_transient(&TransientCommand {
+            unit: format!("{}-update", self.service.name),
+            program: helper.program.clone(),
+            args: [
+                "update",
+                "--finish",
+                "--service",
+                &self.service.name,
+                "--to",
+                &helper.to,
+                "--home",
+            ]
+            .map(Into::into)
+            .into_iter()
+            .chain([helper.home.clone().into_os_string()])
+            .collect(),
+            env,
+        })
+        .map_err(|error| error.to_string())
     }
 }
 
@@ -190,7 +285,28 @@ pub(crate) struct Updates {
     /// When this server started, the baseline for "a week without a good answer" before any
     /// good answer.
     started_at: i64,
+    /// Why the service cannot update this server (it is not the unit's main process), asked of the
+    /// manager once at start: the unit's main process cannot change while this server runs.
+    unit_why_not: Option<String>,
     shutdown: CancellationToken,
+}
+
+/// Asks the service manager whether this process is the unit's main process.
+fn unit_why_not(unit: Option<&Arc<dyn Unit>>) -> Option<String> {
+    let Some(unit) = unit else {
+        return Some(NOT_RUN_BY_SERVICE.to_owned());
+    };
+    match unit.main_pid() {
+        Ok(pid) if pid == std::process::id() => None,
+        Ok(_) => Some(NOT_RUN_BY_SERVICE.to_owned()),
+        Err(error) => {
+            tracing::warn!(%error, "could not ask the service manager for the main process");
+            Some(
+                "zerohead could not ask its service manager whether it runs as the service, so it does not replace itself."
+                    .to_owned(),
+            )
+        }
+    }
 }
 
 impl Updates {
@@ -201,11 +317,13 @@ impl Updates {
         options: UpdateOptions,
         shutdown: CancellationToken,
     ) -> Arc<Self> {
+        let unit_why_not = unit_why_not(options.unit.as_ref());
         Arc::new(Self {
             store,
             engine,
             harnesses,
             options,
+            unit_why_not,
             events: broadcast::channel(16).0,
             applying: AtomicBool::new(false),
             waiting_on: std::sync::atomic::AtomicU32::new(0),
@@ -232,9 +350,12 @@ impl Updates {
                 self.engine.set_on_trial(true);
                 Ok(true)
             }
+            // `Restarting` found at start: the helper never got to the trial (it stopped the old
+            // server and died, or this is the old program started again), so nothing is going on.
             UpdatePhase::Checking
             | UpdatePhase::Downloading { .. }
             | UpdatePhase::Waiting { .. }
+            | UpdatePhase::Restarting { .. }
             | UpdatePhase::Ready { .. } => {
                 self.store.set_update_phase(&UpdatePhase::Idle)?;
                 Ok(false)
@@ -263,7 +384,11 @@ impl Updates {
         if self.options.program.is_none() && self.options.why_not.is_none() {
             return Some("zerohead could not find its own program file.".to_owned());
         }
-        self.options.why_not.clone()
+        // The folder first: what the owner can fix there is the same whoever runs the program.
+        self.options
+            .why_not
+            .clone()
+            .or_else(|| self.unit_why_not.clone())
     }
 
     pub(crate) fn status(&self) -> Result<UpdateStatus, RpcError> {
@@ -358,25 +483,32 @@ impl Updates {
     }
 
     async fn update(&self, hold_at_once: bool) {
-        let ended = self.update_to_ready(hold_at_once).await;
+        let ended = self.update_to_the_helper(hold_at_once).await;
         // The words come first: whoever follows the update reads them when the phase leaves its
         // step.
+        let failed = ended.is_err();
         if let Err(words) = ended {
             let store = self.store.clone();
             let _ = blocking(move || store.set_update_result(&words, Some(&words))).await;
         }
-        // Whatever happened, the phase does not stay on a step nobody is doing.
+        // Whatever happened, the phase does not stay on a step nobody is doing. `restarting` is
+        // the helper's: it stays when this server is stopping (the helper goes on), and goes back
+        // to `idle` only when the update was given up.
         let store = self.store.clone();
         let phase = blocking(move || store.update_state().map(|state| state.phase)).await;
-        if phase.is_ok_and(|phase| phase.is_going()) {
+        let stuck = phase.is_ok_and(|phase| {
+            phase.is_going() || (failed && matches!(phase, UpdatePhase::Restarting { .. }))
+        });
+        if stuck {
             self.set_phase(UpdatePhase::Idle).await;
         } else {
             self.announce().await;
         }
     }
 
-    /// The steps of `plan/10` §5 up to the swap. `Err` carries the words of a step that failed.
-    async fn update_to_ready(&self, hold_at_once: bool) -> Result<(), String> {
+    /// The steps of `plan/10` §5 up to the helper's start and the wait for it to stop this server.
+    /// `Err` carries the words of a step that failed.
+    async fn update_to_the_helper(&self, hold_at_once: bool) -> Result<(), String> {
         let updater = self
             .options
             .updater
@@ -433,7 +565,8 @@ impl Updates {
                 return Err(failure_words(&self.store));
             }
         };
-        // The downloaded program is deleted on every way out of here: this milestone never swaps.
+        // The downloaded program is deleted on every way out of here but one: the helper has it
+        // (below).
         let downloaded = RemoveOnDrop(fetched.program);
 
         // The phase stays `downloading` while automatic mode looks for a gap: nothing is held
@@ -445,6 +578,9 @@ impl Updates {
         // cancelled.
         let hold = self.engine.hold_for_update().await;
         let installs = self.harnesses.hold_installs();
+        // The count first, so whoever reads `waiting` never reads it with no runs going while
+        // some are (nothing new can start now, so it only goes down).
+        self.waiting_on.store(self.busy(), Ordering::Relaxed);
         self.set_phase(UpdatePhase::Waiting {
             version: version.clone(),
         })
@@ -467,13 +603,65 @@ impl Updates {
             }
         }
         self.waiting_on.store(0, Ordering::Relaxed);
-        // Milestone 5 swaps the program here, still holding. For now: the download is deleted and
-        // the hold lifted before `ready` is said, so whoever reads `ready` finds both done.
-        drop(downloaded);
-        drop(installs);
-        drop(hold);
-        self.set_phase(UpdatePhase::Ready { version }).await;
-        Ok(())
+
+        // Still holding: link the program as `.zerohead.previous` and start the helper, the old
+        // program, outside the unit (`plan/10` §4).
+        let program = self
+            .options
+            .program
+            .clone()
+            .ok_or_else(|| "zerohead could not find its own program file.".to_owned())?;
+        let unit = self
+            .options
+            .unit
+            .clone()
+            .ok_or_else(|| NOT_RUN_BY_SERVICE.to_owned())?;
+        let started = {
+            let (program, dir) = (program.clone(), dir.clone());
+            let (unit, version, home) =
+                (unit.clone(), version.clone(), self.store.root().to_owned());
+            blocking(move || start_the_helper(&*unit, &program, &dir, &version, home)).await
+        };
+        if let Err(words) = started {
+            // Nothing was stopped or swapped: the program is as it was. Not tried again by itself.
+            return Err(self.give_up(&version, words).await);
+        }
+        self.set_phase(UpdatePhase::Restarting {
+            version: version.clone(),
+        })
+        .await;
+
+        // The hold stays until this process stops: the helper stops it, and a run claimed between
+        // here and then would be cut by the stop.
+        tokio::select! {
+            () = self.shutdown.cancelled() => {
+                // Stopping. Nothing is lifted or deleted: the hold must outlast the engine's own
+                // shutdown, and the helper is about to rename `.zerohead.new` over the program.
+                std::mem::forget(hold);
+                std::mem::forget(installs);
+                std::mem::forget(downloaded);
+                Ok(())
+            }
+            () = tokio::time::sleep(self.options.timing.helper_wait) => {
+                // The helper never stopped this server. The program file never changed, so the
+                // next start, whenever it comes, is the old version.
+                drop(downloaded);
+                drop(installs);
+                drop(hold);
+                Err(self
+                    .give_up(&version, format!("The update to {version} did not finish."))
+                    .await)
+            }
+        }
+    }
+
+    /// An update that did not go on: the version is not tried again by itself, and the words are
+    /// the owner's.
+    async fn give_up(&self, version: &str, words: String) -> String {
+        let store = self.store.clone();
+        let skip = version.to_owned();
+        let _ = blocking(move || store.set_update_skip(Some(&skip))).await;
+        words
     }
 
     /// In automatic mode: waits up to the time in `UpdateTiming::auto_wait` for a moment with no
@@ -490,6 +678,30 @@ impl Updates {
             }
         }
     }
+}
+
+/// Links the program as `.zerohead.previous` (replacing an older one) and starts the helper.
+fn start_the_helper(
+    unit: &dyn Unit,
+    program: &Path,
+    dir: &Path,
+    version: &str,
+    home: PathBuf,
+) -> Result<(), String> {
+    let previous = dir.join(PREVIOUS_FILE);
+    match std::fs::remove_file(&previous) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("Could not prepare the update ({error}).")),
+    }
+    std::fs::hard_link(program, &previous)
+        .map_err(|error| format!("Could not keep the program for a way back ({error})."))?;
+    unit.start_helper(&Helper {
+        program: previous,
+        to: version.to_owned(),
+        home,
+    })
+    .map_err(|error| format!("Could not start the update ({error})."))
 }
 
 /// What a failed download left on the state, said as the one sentence the owner sees.
@@ -529,7 +741,7 @@ struct StatusReader {
 impl StatusReader {
     fn read(self, store: &Store) -> Result<UpdateStatus, RpcError> {
         let state = store.update_state().map_err(internal)?;
-        let running = env!("CARGO_PKG_VERSION").to_owned();
+        let running = zerohead_core::version().to_owned();
         let running_version = semver::Version::parse(&running).ok();
         let available = state.available.clone().filter(|found| {
             semver::Version::parse(found).is_ok_and(|found| {
@@ -545,6 +757,9 @@ impl StatusReader {
             .filter(|_| now_ms() - state.checked_ok_at.unwrap_or(self.started_at) > A_WEEK_MS);
         let detail = match &state.phase {
             UpdatePhase::Ready { version } => Some(ready_words(version)),
+            UpdatePhase::Restarting { version } => {
+                Some(format!("Restarting to finish the update to {version}."))
+            }
             _ => None,
         };
         let runs_going = match state.phase {
@@ -567,7 +782,8 @@ impl StatusReader {
     }
 }
 
-/// What an update that stopped at `ready` says (this milestone has no swap).
+/// What a database left at `ready` by milestone 4 says (that milestone had no swap; this one never
+/// writes `ready`).
 pub fn ready_words(version: &str) -> String {
     format!(
         "zerohead {version} was downloaded and checked, and no run was going, but this version \
@@ -709,7 +925,8 @@ async fn daily_check(updates: Arc<Updates>) {
         return;
     }
     match updates.check_now().await {
-        // Until milestone 5 has a swap, automatic mode stops at the check (`auto_applies`).
+        // Automatic mode goes on to download, wait for a gap and hold (`auto_applies`); where the
+        // service cannot update this server, `begin` says why and nothing is downloaded.
         Ok(Outcome::Available(_))
             if matches!(mode, Ok(UpdateMode::Auto)) && updates.options.auto_applies =>
         {
@@ -751,7 +968,8 @@ mod tests {
         assert_eq!(timing.trial_cap, Duration::from_secs(3 * 60));
         assert!(
             !UpdateOptions::default().auto_applies,
-            "automatic mode stops at the check until milestone 5"
+            "only a release program applies by itself (`crates/cli/src/update.rs`)"
         );
+        assert_eq!(timing.helper_wait, Duration::from_secs(5 * 60));
     }
 }

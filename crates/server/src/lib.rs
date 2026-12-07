@@ -322,7 +322,7 @@ impl Server {
 /// This server's version and levels, as `auth.login` and `connect.status` report them. The
 /// levels are `zerohead_core::API_LEVEL` and `MIN_APP_LEVEL`; their comments say when each goes up.
 pub(crate) fn server_info() -> zerohead_core::ServerInfo {
-    zerohead_core::ServerInfo::current(env!("CARGO_PKG_VERSION"))
+    zerohead_core::ServerInfo::current(zerohead_core::version())
 }
 
 /// A server bound to every interface is reached through loopback.

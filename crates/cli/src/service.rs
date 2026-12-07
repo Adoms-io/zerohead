@@ -17,8 +17,8 @@ use zerohead_store::Store;
 
 /// How long `install` waits for the server to answer.
 const PATIENCE: Duration = Duration::from_secs(30);
-const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
-const DEFAULT_PORT: u16 = 4747;
+pub const DEFAULT_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+pub const DEFAULT_PORT: u16 = 4747;
 
 /// The settings of this command. `home` is the default data folder when it was not given.
 pub struct Wanted {
@@ -32,13 +32,34 @@ pub struct Wanted {
 
 /// The data folder, bind address and port an installed unit passes to `serve`.
 #[derive(Debug, Default, PartialEq)]
-struct UnitSettings {
-    home: Option<PathBuf>,
-    bind: Option<IpAddr>,
-    port: Option<u16>,
+pub struct UnitSettings {
+    pub home: Option<PathBuf>,
+    pub bind: Option<IpAddr>,
+    pub port: Option<u16>,
 }
 
-fn unit_settings(service: &Service) -> Result<Option<UnitSettings>> {
+/// The bind address and port to look for the server at: the ones given, else the installed
+/// service's own (so `zerohead update` finds a service that is not on the default port), else the
+/// defaults.
+pub fn server_address(
+    unit: Option<&UnitSettings>,
+    bind: IpAddr,
+    bind_given: bool,
+    port: u16,
+    port_given: bool,
+) -> (IpAddr, u16) {
+    let theirs = |given: bool| if given { None } else { unit };
+    (
+        theirs(bind_given)
+            .and_then(|unit| unit.bind)
+            .unwrap_or(bind),
+        theirs(port_given)
+            .and_then(|unit| unit.port)
+            .unwrap_or(port),
+    )
+}
+
+pub fn unit_settings(service: &Service) -> Result<Option<UnitSettings>> {
     let Some(args) = service.installed_args()? else {
         return Ok(None);
     };
@@ -129,7 +150,7 @@ fn ours(service: &Service, port: u16) -> Result<bool> {
     Ok(active && service.listens_on(port)?)
 }
 
-pub fn install(service: &Service, wanted: &Wanted) -> Result<()> {
+pub fn install(service: &Service, wanted: &Wanted, no_pairing_link: bool) -> Result<()> {
     let unit = unit_settings(service)?.unwrap_or_default();
     let (home, bind, port, said) = resolve(wanted, &unit);
     let home = std::path::absolute(home)?;
@@ -208,6 +229,11 @@ pub fn install(service: &Service, wanted: &Wanted) -> Result<()> {
     println!("Service file: {}", unit.display());
     println!("Data folder: {}", home.display());
     println!("Address: http://localhost:{port}");
+    // The update helper asks for no link: it runs in the journal, which must never hold a code,
+    // and it makes none (`zerohead pair` makes one when the owner asks).
+    if no_pairing_link {
+        return Ok(());
+    }
     let store = Store::open(&home)?;
     if store.list_devices()?.is_empty() {
         println!();
@@ -305,6 +331,21 @@ pub fn status(service: &Service) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_server_is_looked_for_where_the_service_listens_unless_told_otherwise() {
+        let unit = UnitSettings {
+            home: None,
+            bind: Some("127.0.0.2".parse().unwrap()),
+            port: Some(5151),
+        };
+        let at = |unit: Option<&UnitSettings>, given: bool| {
+            server_address(unit, DEFAULT_BIND, given, DEFAULT_PORT, given)
+        };
+        assert_eq!(at(Some(&unit), false), ("127.0.0.2".parse().unwrap(), 5151));
+        assert_eq!(at(Some(&unit), true), (DEFAULT_BIND, DEFAULT_PORT));
+        assert_eq!(at(None, false), (DEFAULT_BIND, DEFAULT_PORT));
+    }
 
     fn wanted(given: bool) -> Wanted {
         Wanted {

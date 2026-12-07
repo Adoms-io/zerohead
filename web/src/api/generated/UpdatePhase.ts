@@ -3,4 +3,4 @@
 /**
  * What an update is doing. Kept as text in `update_state.phase` (`UpdatePhase::to_text`).
  */
-export type UpdatePhase = { "state": "idle" } | { "state": "checking" } | { "state": "downloading", version: string, } | { "state": "waiting", version: string, } | { "state": "ready", version: string, } | { "state": "trial", version: string, } | { "state": "done", version: string, };
+export type UpdatePhase = { "state": "idle" } | { "state": "checking" } | { "state": "downloading", version: string, } | { "state": "waiting", version: string, } | { "state": "ready", version: string, } | { "state": "restarting", version: string, } | { "state": "trial", version: string, } | { "state": "done", version: string, };

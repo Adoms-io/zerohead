@@ -1,8 +1,11 @@
 //! The `zerohead` binary: `serve`, `pair`, `tui`, `status`, `update`, `service`, `harness`, `connect` and `disconnect`.
 
 mod connect;
+mod finish;
 mod harness;
 mod service;
+#[cfg(feature = "test-update")]
+mod test_update;
 mod update;
 #[cfg(test)]
 #[path = "../../update/tests/common/mod.rs"]
@@ -23,7 +26,6 @@ use zerohead_store::Store;
 #[derive(Parser)]
 #[command(
     name = "zerohead",
-    version,
     about = "A control plane for autonomous AI companies"
 )]
 struct Cli {
@@ -137,6 +139,16 @@ enum Command {
             value_parser = clap::builder::BoolishValueParser::new()
         )]
         service_runtime: bool,
+        /// The helper of an update (`plan/10` §4): stop the service, copy the data, swap the
+        /// program and start the new one, or go back. Started by the server, never by hand.
+        #[arg(long, hide = true, requires_all = ["service", "to"], conflicts_with_all = ["check", "mode"])]
+        finish: bool,
+        /// The service the helper updates.
+        #[arg(long, hide = true, requires = "finish")]
+        service: Option<String>,
+        /// The version the helper installs.
+        #[arg(long, hide = true, requires = "finish")]
+        to: Option<String>,
     },
     /// Run zerohead as your own background service, which starts again when you log in.
     Service {
@@ -189,7 +201,12 @@ enum HarnessAction {
 #[derive(Subcommand)]
 enum ServiceAction {
     /// Install the service and start it; run again to restart it after an update.
-    Install,
+    Install {
+        /// Print no pairing link and make no pairing code, so none reaches a journal (the update
+        /// helper uses it).
+        #[arg(long, hide = true)]
+        no_pairing_link: bool,
+    },
     /// Stop the service and remove it. Your data is kept.
     Uninstall,
     /// Whether the service is installed and running.
@@ -210,7 +227,11 @@ enum ConnectAction {
 }
 
 fn main() -> Result<()> {
-    let matches = Cli::command().get_matches();
+    #[cfg(feature = "test-update")]
+    test_update::init();
+    let matches = Cli::command()
+        .version(zerohead_core::version())
+        .get_matches();
     let cli = Cli::from_arg_matches(&matches)?;
     // Whether a global setting was given on this command, as a flag or its variable.
     let given = |id: &str| {
@@ -300,7 +321,9 @@ fn main() -> Result<()> {
         Command::Disconnect => connect::disconnect(&home),
         Command::Harness { action } => match action {
             HarnessAction::Status { name } => harness::status(&home, name),
-            HarnessAction::Install { name } => harness::install(&home, name),
+            HarnessAction::Install { name } => {
+                harness::install(&home, local_address(cli.bind, cli.port), name)
+            }
             HarnessAction::Connect { name, path } => harness::connect(&home, name, path.as_deref()),
             HarnessAction::Disconnect { name } => harness::disconnect(&home, name),
         },
@@ -309,13 +332,35 @@ fn main() -> Result<()> {
             mode,
             service_name,
             service_runtime,
+            finish,
+            service,
+            to,
         } => {
+            if finish {
+                let (Some(service), Some(to)) = (service, to) else {
+                    unreachable!("clap requires both with --finish")
+                };
+                return update::finish_command(&home, &service, service_runtime, &to);
+            }
             let action = match (mode, check) {
                 (Some(mode), _) => update::Action::Mode(mode),
                 (None, true) => update::Action::Check,
                 (None, false) => update::Action::Apply,
             };
-            let address = local_address(cli.bind, cli.port);
+            // The service's own address, when none was given: the installed service may not be on
+            // the default port.
+            let unit =
+                zerohead_runner::platform::service::Service::new(&service_name, service_runtime)
+                    .ok()
+                    .and_then(|service| service::unit_settings(&service).ok().flatten());
+            let (bind, port) = service::server_address(
+                unit.as_ref(),
+                cli.bind,
+                given("bind"),
+                cli.port,
+                given("port"),
+            );
+            let address = local_address(bind, port);
             update::run(
                 action,
                 cfg!(feature = "updater"),
@@ -331,7 +376,7 @@ fn main() -> Result<()> {
         } => {
             let service = zerohead_runner::platform::service::Service::new(&name, runtime)?;
             match action {
-                ServiceAction::Install => service::install(
+                ServiceAction::Install { no_pairing_link } => service::install(
                     &service,
                     &service::Wanted {
                         home,
@@ -341,6 +386,7 @@ fn main() -> Result<()> {
                         port: cli.port,
                         port_given: given("port"),
                     },
+                    no_pairing_link,
                 ),
                 ServiceAction::Uninstall => service::uninstall(&service, &home),
                 ServiceAction::Status => service::status(&service),
@@ -451,7 +497,7 @@ fn update_line(store: Option<&Store>) -> Result<String> {
     Ok(update::status_line(
         cfg!(feature = "updater"),
         &state,
-        env!("CARGO_PKG_VERSION"),
+        zerohead_core::version(),
     ))
 }
 

@@ -117,9 +117,34 @@ pub fn disconnect(home: &Path, kind: AdapterKind) -> Result<()> {
     Ok(())
 }
 
-pub fn install(home: &Path, kind: AdapterKind) -> Result<()> {
-    let tools = harnesses(home)?;
+/// Whether a server that answers at `address` holds new runs and installs for an update (the
+/// phase `waiting` or `restarting`, `plan/10` §5). The server refuses `harness.install` then; this
+/// command, which does not go through it, says the same. A phase left behind by a server that is
+/// not running holds nothing, so a server must answer.
+pub fn held_for_update(home: &Path, address: std::net::SocketAddr) -> bool {
+    use zerohead_core::UpdatePhase;
+    let held = Store::open_read_only(home)
+        .and_then(|store| store.update_state())
+        .is_ok_and(|state| {
+            matches!(
+                state.phase,
+                UpdatePhase::Waiting { .. } | UpdatePhase::Restarting { .. }
+            )
+        });
+    held && super::health(address).is_some()
+}
+
+pub fn install(home: &Path, address: std::net::SocketAddr, kind: AdapterKind) -> Result<()> {
+    let tools = harnesses_to_look_at(home).or_else(|_| harnesses(home))?;
     let info = tools.info(kind).or_else(fail)?;
+    if held_for_update(home, address) {
+        // The server's own words (`crates/server/src/harness.rs`).
+        bail!(
+            "zerohead is updating; install {} when it is done.",
+            info.label
+        );
+    }
+    let tools = harnesses(home)?;
     println!(
         "Installing {} with the vendor's own installer ({}).",
         info.label, info.install.vendor_url
@@ -137,6 +162,48 @@ pub fn install(home: &Path, kind: AdapterKind) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hold_counts_only_while_a_server_answers() {
+        use zerohead_core::UpdatePhase;
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::open(home.path()).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let answer = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let mut buffer = [0; 1024];
+                let _ = stream.read(&mut buffer);
+                let body = r#"{"ok":true,"version":"0.1.4"}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let phase = |phase: UpdatePhase| store.set_update_phase(&phase).unwrap();
+        let version = || "0.2.0".to_owned();
+        assert!(!held_for_update(home.path(), address), "idle holds nothing");
+        phase(UpdatePhase::Waiting { version: version() });
+        assert!(held_for_update(home.path(), address));
+        phase(UpdatePhase::Restarting { version: version() });
+        assert!(held_for_update(home.path(), address));
+        phase(UpdatePhase::Trial { version: version() });
+        assert!(
+            !held_for_update(home.path(), address),
+            "a trial holds runs, not installs"
+        );
+        answer.join().unwrap();
+        // Nothing answers any more: a phase left behind holds nothing.
+        phase(UpdatePhase::Waiting { version: version() });
+        assert!(!held_for_update(home.path(), address));
+        // No database at all.
+        let empty = tempfile::tempdir().unwrap();
+        assert!(!held_for_update(empty.path(), address));
+    }
 
     #[test]
     fn names_are_forgiving_and_only_harnesses_are_names() {

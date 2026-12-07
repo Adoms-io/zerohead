@@ -43,7 +43,11 @@ pub enum ServiceFacts {
 pub trait Host {
     fn service(&self) -> ServiceFacts;
     /// Whether a `zerohead serve` answers for this data directory's address.
-    fn serve_answers(&self) -> bool;
+    fn serve_answers(&self) -> bool {
+        self.server_version().is_some()
+    }
+    /// The version `/api/health` answers at the address, `None` when nothing answers.
+    fn server_version(&self) -> Option<String>;
 }
 
 /// The real machine: the user's service manager, and the address `zerohead serve` answers at.
@@ -60,8 +64,15 @@ impl Host for SystemHost {
         }
     }
 
-    fn serve_answers(&self) -> bool {
-        super::health(self.address).is_some()
+    fn server_version(&self) -> Option<String> {
+        let body = super::health(self.address)?;
+        // Something answered; a body that is not zerohead's says no version.
+        Some(
+            serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|health| health.get("version")?.as_str().map(str::to_owned))
+                .unwrap_or_default(),
+        )
     }
 }
 
@@ -95,11 +106,11 @@ pub fn system_env(
         // The file behind a symlink, wherever the system says the program is.
         .and_then(std::fs::canonicalize)
         .map_err(|error| format!("could not find the zerohead program's file ({error})"));
-    let updater = Updater::new(env!("CARGO_PKG_VERSION"))?;
+    let updater = make_updater()?;
     let service = zerohead_runner::platform::service::Service::new(service_name, runtime)?;
     Ok(Env {
         home: home.to_owned(),
-        current: env!("CARGO_PKG_VERSION").to_owned(),
+        current: zerohead_core::version().to_owned(),
         program,
         uid: own_uid().map_err(|error| error.to_string()),
         service_name: service_name.to_owned(),
@@ -107,6 +118,17 @@ pub fn system_env(
         host: Box::new(SystemHost { service, address }),
         follow: Follow::default(),
     })
+}
+
+/// The updater of this program: the release's (`Updater::new`), or, in a program built for the end-to-end
+/// run of updating (feature `test-update`, never in a release), the one the program's own
+/// trailer names (`crates/cli/src/test_update.rs`).
+fn make_updater() -> Result<Updater, zerohead_update::SetupError> {
+    #[cfg(feature = "test-update")]
+    if let Some(test) = super::test_update::settings() {
+        return Ok(Updater::for_test(&test.version, &test.url, &[test.key]));
+    }
+    Updater::new(zerohead_core::version())
 }
 
 /// Everything one run of `check` or `apply` works with.
@@ -134,6 +156,9 @@ pub struct Follow {
     pub every: std::time::Duration,
     /// How long the service has to take the request before the command gives up.
     pub answer_within: std::time::Duration,
+    /// How long, once the service is restarting, the new version has to answer: the helper stops
+    /// the service (up to 60 seconds), copies the data and gives the new version 60 seconds.
+    pub restart_within: std::time::Duration,
 }
 
 impl Default for Follow {
@@ -141,6 +166,7 @@ impl Default for Follow {
         Self {
             every: std::time::Duration::from_millis(500),
             answer_within: std::time::Duration::from_secs(30),
+            restart_within: std::time::Duration::from_secs(4 * 60),
         }
     }
 }
@@ -403,15 +429,22 @@ fn follow_service(env: &Env, store: &Store, out: &mut dyn Write) -> Result<()> {
                 "Waiting for the runs going to end before updating to {version}. New runs wait."
             )),
             UpdatePhase::Ready { version } => Some(zerohead_server::update::ready_words(version)),
-            UpdatePhase::Trial { .. } | UpdatePhase::Done { .. } | UpdatePhase::Idle => {
-                state.result.clone()
-            }
+            UpdatePhase::Restarting { version } | UpdatePhase::Trial { version } => Some(format!(
+                "Restarting zerohead to finish the update to {version}."
+            )),
+            UpdatePhase::Done { .. } | UpdatePhase::Idle => state.result.clone(),
         };
         if let Some(words) = words
             && said.as_deref() != Some(words.as_str())
         {
             writeln!(out, "{words}")?;
             said = Some(words);
+        }
+        // From here the server is stopped and started again by the helper: this command's own
+        // connection to the database ends with the old program's file, so it asks the new
+        // server instead (`follow_restart`).
+        if let UpdatePhase::Restarting { version } | UpdatePhase::Trial { version } = &state.phase {
+            return follow_restart(env, version, out);
         }
         if !state.phase.is_going() {
             return match state.error {
@@ -424,6 +457,86 @@ fn follow_service(env: &Env, store: &Store, out: &mut dyn Write) -> Result<()> {
     }
 }
 
+/// Waits for the update to end after the service was handed to the helper: the new version answers
+/// `/api/health` (done), or the helper gave up or went back (the state says so in words). The
+/// database is opened afresh each time: a rollback puts the file back, and the new version may
+/// have migrated it past what this older program reads, in which case only the answer counts.
+fn follow_restart(env: &Env, version: &str, out: &mut dyn Write) -> Result<()> {
+    let started = std::time::Instant::now();
+    loop {
+        std::thread::sleep(env.follow.every);
+        if env.host.server_version().as_deref() == Some(version) {
+            writeln!(out, "Updated to {version}.")?;
+            return Ok(());
+        }
+        if let Ok(store) = Store::open_read_only(&env.home)
+            && let Ok(state) = store.update_state()
+            && state.phase == UpdatePhase::Idle
+            && let Some(error) = state.error
+        {
+            // The helper went back to the old version, or the server was never stopped.
+            return Err(anyhow!("{error}"));
+        }
+        if started.elapsed() >= env.follow.restart_within {
+            bail!(
+                "zerohead did not answer as {version} in time. `zerohead status` says what runs; \
+                 `journalctl --user -u {}-update` has the helper's log.",
+                env.service_name
+            );
+        }
+    }
+}
+
+/// The helper of an update (`zerohead update --finish`, `plan/10` §4), run by the server outside
+/// its unit. Everything is checked before the first thing is stopped.
+pub fn finish_command(home: &Path, service_name: &str, runtime: bool, to: &str) -> Result<()> {
+    use anyhow::Context;
+    let service = zerohead_runner::platform::service::Service::new(service_name, runtime)?;
+    Version::parse(to).with_context(|| format!("`{to}` is not a version"))?;
+    let exe = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .context("could not find the helper's own file")?;
+    let dir = exe.parent().context("the helper's file has no folder")?;
+    let program = dir.join("zerohead");
+    if !dir.join(".zerohead.new").is_file() {
+        bail!(
+            "there is no downloaded program ({}) to install, so nothing was changed",
+            dir.join(".zerohead.new").display()
+        );
+    }
+    let unit = super::service::unit_settings(&service)?
+        .with_context(|| format!("no service called {service_name} is installed"))?;
+    let address = super::local_address(
+        unit.bind.unwrap_or(super::service::DEFAULT_BIND),
+        unit.port.unwrap_or(super::service::DEFAULT_PORT),
+    );
+    let plan = super::finish::Plan {
+        home: home.to_owned(),
+        program,
+        from: zerohead_core::version().to_owned(),
+        to: to.to_owned(),
+        health_wait: std::time::Duration::from_secs(60),
+        poll: std::time::Duration::from_millis(250),
+    };
+    let machine = super::finish::SystemMachine { service, address };
+    super::finish::finish(&plan, &machine, &mut std::io::stdout()).map(drop)
+}
+
+/// The service's unit when this program was started with one: the unit names itself in its
+/// environment (`ZEROHEAD_SERVICE_NAME`, written by `zerohead service install`), and says when it
+/// lives in the runtime folder. A terminal's `zerohead serve` has neither.
+fn unit_from_environment() -> Option<std::sync::Arc<dyn zerohead_server::update::Unit>> {
+    let name = std::env::var("ZEROHEAD_SERVICE_NAME").ok()?;
+    let runtime = matches!(
+        std::env::var("ZEROHEAD_SERVICE_RUNTIME").as_deref(),
+        Ok("1" | "true" | "yes" | "on")
+    );
+    let service = zerohead_runner::platform::service::Service::new(&name, runtime).ok()?;
+    Some(std::sync::Arc::new(
+        zerohead_server::update::SystemUnit::new(service),
+    ))
+}
+
 /// The options a serving release program gives the server (`plan/10` §2 and §4): its updater, its
 /// own file and, when it cannot replace itself, why. A build from source has none of it.
 pub fn server_options(built_for_updates: bool) -> zerohead_server::update::UpdateOptions {
@@ -432,7 +545,7 @@ pub fn server_options(built_for_updates: bool) -> zerohead_server::update::Updat
         return UpdateOptions::default();
     }
     let program = std::env::current_exe().and_then(std::fs::canonicalize).ok();
-    let updater = Updater::new(env!("CARGO_PKG_VERSION"));
+    let updater = make_updater();
     let why_not = match (&program, own_uid(), &updater) {
         // A release program that cannot set up its updater says so; it is not a source build.
         (_, _, Err(error)) => Some(format!(
@@ -449,7 +562,10 @@ pub fn server_options(built_for_updates: bool) -> zerohead_server::update::Updat
         updater: updater.ok().map(std::sync::Arc::new),
         program,
         why_not,
-        auto_applies: false,
+        // Automatic mode goes on from a check to downloading, waiting for a gap and holding; where
+        // the service cannot update this server `begin` says why and nothing is downloaded.
+        auto_applies: true,
+        unit: unit_from_environment(),
         timing: Default::default(),
     }
 }
@@ -515,10 +631,14 @@ mod tests {
 
     const SERVICE: &str = "zerohead-test";
 
+    /// What `/api/health` answers, shared with a fake helper that "starts the new version".
+    type Answering = std::sync::Arc<std::sync::Mutex<Option<String>>>;
+
     struct FakeHost {
         service: ServiceFacts,
         serve: bool,
         asked: Rc<Cell<u32>>,
+        answering: Answering,
     }
 
     impl Host for FakeHost {
@@ -529,6 +649,9 @@ mod tests {
         fn serve_answers(&self) -> bool {
             self.serve
         }
+        fn server_version(&self) -> Option<String> {
+            self.answering.lock().unwrap().clone()
+        }
     }
 
     /// A made-up bucket and server, a program in a temporary folder and a data folder.
@@ -537,6 +660,7 @@ mod tests {
         server: Server,
         programs: tempfile::TempDir,
         home: tempfile::TempDir,
+        answering: Answering,
     }
 
     impl Fixture {
@@ -555,6 +679,7 @@ mod tests {
                 server,
                 programs,
                 home: tempfile::tempdir().unwrap(),
+                answering: Answering::default(),
             }
         }
 
@@ -581,10 +706,12 @@ mod tests {
                     service,
                     serve,
                     asked: Rc::default(),
+                    answering: self.answering.clone(),
                 }),
                 follow: Follow {
                     every: std::time::Duration::from_millis(20),
                     answer_within: std::time::Duration::from_secs(5),
+                    restart_within: std::time::Duration::from_secs(5),
                 },
             }
         }
@@ -692,8 +819,32 @@ mod tests {
         }
     }
 
+    /// The service's unit as the manager says it: this process is its main one. Starting the
+    /// helper runs `helper` on a thread of its own, which plays what the helper does.
+    struct FakeUnit {
+        helper: std::sync::Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl zerohead_server::update::Unit for FakeUnit {
+        fn name(&self) -> &str {
+            SERVICE
+        }
+        fn main_pid(&self) -> Result<u32, String> {
+            Ok(std::process::id())
+        }
+        fn start_helper(&self, _: &zerohead_server::update::Helper) -> Result<(), String> {
+            let helper = self.helper.clone();
+            std::thread::spawn(move || helper());
+            Ok(())
+        }
+    }
+
     /// A real server on the fixture's data folder, updating from the fixture's stand-in site.
-    fn serve(fixture: &Fixture, rt: &tokio::runtime::Runtime) -> zerohead_server::Server {
+    fn serve(
+        fixture: &Fixture,
+        rt: &tokio::runtime::Runtime,
+        helper: impl Fn() + Send + Sync + 'static,
+    ) -> zerohead_server::Server {
         use zerohead_server::update::{UpdateOptions, UpdateTiming};
         let config = zerohead_server::Config {
             home: fixture.home.path().to_owned(),
@@ -714,6 +865,9 @@ mod tests {
                 program: Some(fixture.program()),
                 why_not: None,
                 auto_applies: false,
+                unit: Some(std::sync::Arc::new(FakeUnit {
+                    helper: std::sync::Arc::new(helper),
+                })),
                 timing: UpdateTiming {
                     first_check: std::time::Duration::from_secs(3600),
                     poll: std::time::Duration::from_millis(30),
@@ -729,11 +883,45 @@ mod tests {
         rt.block_on(zerohead_server::Server::start(config)).unwrap()
     }
 
+    /// What the helper does to the state, as the real one does: `trial`, the new version
+    /// answering, then `done`.
+    fn helper_that_succeeds(home: PathBuf, answering: Answering) -> impl Fn() + Send + Sync {
+        move || {
+            use zerohead_store::{HelperOutcome, write_update_outcome};
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let trial = UpdatePhase::Trial {
+                version: "0.2.0".into(),
+            };
+            let phase = |phase: &UpdatePhase, words| {
+                write_update_outcome(
+                    &home,
+                    &HelperOutcome {
+                        phase,
+                        words,
+                        skip: None,
+                    },
+                )
+                .unwrap();
+            };
+            phase(&trial, None);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            *answering.lock().unwrap() = Some("0.2.0".into());
+            let done = UpdatePhase::Done {
+                version: "0.2.0".into(),
+            };
+            phase(&done, Some(("Updated to 0.2.0.", false)));
+        }
+    }
+
     #[test]
-    fn a_running_service_is_asked_and_followed_to_the_end_and_nothing_is_swapped() {
+    fn a_running_service_is_asked_and_followed_through_the_restart_to_the_new_version() {
         let fixture = Fixture::new(Some(Release::good("0.2.0")));
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let server = serve(&fixture, &rt);
+        let server = serve(
+            &fixture,
+            &rt,
+            helper_that_succeeds(fixture.home.path().to_owned(), fixture.answering.clone()),
+        );
         let (result, said) = fixture.go(Action::Apply, fixture.env(ServiceFacts::Running, true));
         result.unwrap();
         assert!(said.contains("0.2.0 is available."), "{said}");
@@ -742,20 +930,76 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("Downloading 0.2.0."), "{said}");
-        assert!(said.contains("cannot finish an update yet"), "{said}");
+        assert!(
+            said.contains("Restarting zerohead to finish the update to 0.2.0."),
+            "{said}"
+        );
+        assert!(said.contains("Updated to 0.2.0."), "{said}");
         // Each step once, in order.
         let at = |step: &str| said.find(step).unwrap_or_else(|| panic!("{step}: {said}"));
-        assert!(at("Asked") < at("Downloading") && at("Downloading") < at("cannot finish"));
+        assert!(at("Asked") < at("Downloading") && at("Downloading") < at("Restarting"));
+        assert!(at("Restarting") < at("Updated to 0.2.0."));
         assert_eq!(said.matches("Downloading 0.2.0.").count(), 1, "{said}");
-        // Until milestone 5 it ends at ready: the program is as it was.
+        // The server linked the program for the helper and left the swap to it.
         assert_eq!(fixture.says(&fixture.program()), "zerohead 0.1.4");
-        assert_eq!(listing(fixture.programs.path()), ["zerohead"]);
+        assert_eq!(
+            listing(fixture.programs.path()),
+            [".zerohead.new", ".zerohead.previous", "zerohead"]
+        );
         assert_eq!(
             fixture.archive_requests(),
             1,
             "the server downloaded it, once"
         );
         assert_eq!(fixture.state().requested_at, None, "the request was taken");
+        rt.block_on(server.shutdown());
+    }
+
+    #[test]
+    fn a_rolled_back_update_is_said_in_the_words_the_helper_wrote_and_the_command_fails() {
+        let fixture = Fixture::new(Some(Release::good("0.2.0")));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let home = fixture.home.path().to_owned();
+        let answering = fixture.answering.clone();
+        let server = serve(&fixture, &rt, move || {
+            use zerohead_store::{HelperOutcome, write_update_outcome};
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            // The old version is back, and answers as itself.
+            *answering.lock().unwrap() = Some("0.1.4".into());
+            write_update_outcome(
+                &home,
+                &HelperOutcome {
+                    phase: &UpdatePhase::Idle,
+                    words: Some(("0.2.0 did not start, so zerohead went back to 0.1.4.", true)),
+                    skip: Some("0.2.0"),
+                },
+            )
+            .unwrap();
+        });
+        let (result, said) = fixture.go(Action::Apply, fixture.env(ServiceFacts::Running, true));
+        assert_eq!(
+            err(result),
+            "0.2.0 did not start, so zerohead went back to 0.1.4."
+        );
+        assert!(said.contains("Restarting zerohead"), "{said}");
+        assert!(!said.contains("Updated to 0.2.0."), "{said}");
+        assert_eq!(fixture.state().skip.as_deref(), Some("0.2.0"));
+        rt.block_on(server.shutdown());
+    }
+
+    #[test]
+    fn a_new_version_that_never_answers_ends_the_wait_in_words() {
+        let fixture = Fixture::new(Some(Release::good("0.2.0")));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let server = serve(&fixture, &rt, || {});
+        let mut env = fixture.env(ServiceFacts::Running, true);
+        env.follow.restart_within = std::time::Duration::from_millis(400);
+        let said = err(fixture.go(Action::Apply, env).0);
+        assert!(said.contains("did not answer as 0.2.0 in time"), "{said}");
+        assert!(
+            said.contains("journalctl --user -u zerohead-test-update"),
+            "{said}"
+        );
         rt.block_on(server.shutdown());
     }
 

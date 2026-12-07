@@ -31,6 +31,19 @@ pub struct ServiceCommand {
     pub path: Option<OsString>,
 }
 
+/// A one-off job the user's service manager runs outside any unit of ours, for the update helper
+/// (`plan/10` §4): stopping a unit kills everything in its control group, so the process that stops
+/// the server and starts the new one cannot be a child of it.
+#[derive(Debug, Clone)]
+pub struct TransientCommand {
+    /// The transient unit's name, without `.service`.
+    pub unit: String,
+    pub program: PathBuf,
+    pub args: Vec<OsString>,
+    /// Environment the job gets (`--setenv`), besides the manager's own.
+    pub env: Vec<(String, OsString)>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Installed {
     /// The unit is written, enabled and (re)started.
@@ -123,6 +136,41 @@ impl Service {
         }
     }
 
+    /// The unit's main process id from the manager (`MainPID`); 0 when it has none.
+    pub fn main_pid(&self) -> io::Result<u32> {
+        #[cfg(target_os = "linux")]
+        return systemd::main_pid(self);
+        #[cfg(not(target_os = "linux"))]
+        Err(unsupported())
+    }
+
+    /// Stops the unit and waits until it has stopped. Does nothing else to it.
+    pub fn stop(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        return systemd::stop(self);
+        #[cfg(not(target_os = "linux"))]
+        Err(unsupported())
+    }
+
+    /// Forgets a failed state, so the start limit does not block the next start.
+    pub fn reset_failed(&self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        return systemd::reset_failed(self);
+        #[cfg(not(target_os = "linux"))]
+        Err(unsupported())
+    }
+
+    /// Runs `command` as a transient unit of the user's manager and returns once it is started.
+    pub fn run_transient(command: &TransientCommand) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        return systemd::run_transient(command);
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = command;
+            Err(unsupported())
+        }
+    }
+
     /// Whether this user's services keep running after their last session ends (systemd's
     /// "linger"). `None` when it cannot be told. Only read, never changed.
     pub fn lingers() -> Option<bool> {
@@ -148,13 +196,13 @@ mod systemd {
     use std::path::PathBuf;
     use std::process::Command;
 
-    use super::{Installed, Service, ServiceCommand, ServiceState};
+    use super::{Installed, Service, ServiceCommand, ServiceState, TransientCommand};
 
     pub(super) fn install(service: &Service, command: &ServiceCommand) -> io::Result<Installed> {
         if let Err(reason) = manager() {
             return Ok(Installed::NoManager { reason });
         }
-        let text = unit_text(command)?;
+        let text = unit_text(service, command)?;
         let unit = unit_path(service)?;
         let dir = unit.parent().expect("a unit file has a folder");
         std::fs::create_dir_all(dir)?;
@@ -278,14 +326,68 @@ mod systemd {
         Ok(words)
     }
 
-    pub(super) fn listens_on(service: &Service, port: u16) -> io::Result<bool> {
+    /// `systemctl show -p MainPID --value`: a number, and anything else is no process.
+    pub(super) fn parse_pid(text: &str) -> u32 {
+        text.trim().parse().unwrap_or(0)
+    }
+
+    pub(super) fn main_pid(service: &Service) -> io::Result<u32> {
         let output = Command::new("systemctl")
             .args(["--user", "show", "-p", "MainPID", "--value", &file(service)])
             .output()?;
-        let pid: u32 = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .unwrap_or(0);
+        if !output.status.success() {
+            return Err(io::Error::other(format!(
+                "`systemctl --user show` failed for {}: {}",
+                service.name,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(parse_pid(&String::from_utf8_lossy(&output.stdout)))
+    }
+
+    pub(super) fn stop(service: &Service) -> io::Result<()> {
+        // `stop` returns once the unit is down (or failed to stop within its own time limit).
+        systemctl(service, &["stop", &file(service)])
+    }
+
+    pub(super) fn reset_failed(service: &Service) -> io::Result<()> {
+        systemctl(service, &["reset-failed", &file(service)])
+    }
+
+    /// The arguments of `systemd-run` for a transient unit.
+    pub(super) fn run_args(command: &TransientCommand) -> Vec<std::ffi::OsString> {
+        let mut args: Vec<std::ffi::OsString> = vec![
+            "--user".into(),
+            "--collect".into(),
+            "--quiet".into(),
+            format!("--unit={}", command.unit).into(),
+        ];
+        for (name, value) in &command.env {
+            let mut setting = std::ffi::OsString::from(format!("--setenv={name}="));
+            setting.push(value);
+            args.push(setting);
+        }
+        args.push(command.program.clone().into_os_string());
+        args.extend(command.args.iter().cloned());
+        args
+    }
+
+    pub(super) fn run_transient(command: &TransientCommand) -> io::Result<()> {
+        let output = Command::new("systemd-run")
+            .args(run_args(command))
+            .output()?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "`systemd-run` could not start {}: {}",
+            command.unit,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+
+    pub(super) fn listens_on(service: &Service, port: u16) -> io::Result<bool> {
+        let pid = main_pid(service).unwrap_or(0);
         if pid == 0 {
             return Ok(false);
         }
@@ -444,7 +546,7 @@ mod systemd {
             .unwrap_or_else(|| "unknown".to_owned())
     }
 
-    pub(super) fn unit_text(command: &ServiceCommand) -> io::Result<String> {
+    pub(super) fn unit_text(service: &Service, command: &ServiceCommand) -> io::Result<String> {
         let mut exec = vec![quote(command.program.as_os_str(), true)?];
         for arg in &command.args {
             exec.push(quote(arg, true)?);
@@ -464,6 +566,19 @@ mod systemd {
             let mut value = OsStr::new("PATH=").to_owned();
             value.push(path);
             text.push_str(&format!("Environment={}\n", quote(&value, false)?));
+        }
+        // Which unit this is, so the server can ask the manager whether it is that unit's main
+        // process (`plan/10` §4). A unit in the runtime folder (tests) says so, so an update puts
+        // it back in the same place.
+        text.push_str(&format!(
+            "Environment={}\n",
+            quote(
+                OsStr::new(&format!("ZEROHEAD_SERVICE_NAME={}", service.name)),
+                false
+            )?
+        ));
+        if service.runtime {
+            text.push_str("Environment=\"ZEROHEAD_SERVICE_RUNTIME=1\"\n");
         }
         text.push_str(
             "Restart=on-failure\n\
@@ -510,13 +625,16 @@ mod tests {
 
     #[test]
     fn the_unit_runs_the_program_with_its_arguments_and_path() {
-        let text = systemd::unit_text(&ServiceCommand {
-            program: PathBuf::from("/home/a b/.local/bin/zerohead"),
-            args: ["--home", "/data/100%/$x \"q\"", "serve"]
-                .map(OsString::from)
-                .to_vec(),
-            path: Some(OsString::from("/home/a b/.local/bin:/usr/bin")),
-        })
+        let text = systemd::unit_text(
+            &Service::new("zerohead", false).unwrap(),
+            &ServiceCommand {
+                program: PathBuf::from("/home/a b/.local/bin/zerohead"),
+                args: ["--home", "/data/100%/$x \"q\"", "serve"]
+                    .map(OsString::from)
+                    .to_vec(),
+                path: Some(OsString::from("/home/a b/.local/bin:/usr/bin")),
+            },
+        )
         .unwrap();
         assert!(
             text.contains(
@@ -532,6 +650,74 @@ mod tests {
         assert!(text.contains("WantedBy=default.target\n"), "{text}");
     }
 
+    /// The unit says which service it is, so the server can ask the manager whether it is that
+    /// unit's main process (`plan/10` §4, "Which unit"); a unit in the runtime folder says so too,
+    /// so an update installs it back where it was.
+    #[test]
+    fn the_unit_names_itself_and_whether_it_is_a_runtime_unit() {
+        let command = ServiceCommand {
+            program: PathBuf::from("/bin/zerohead"),
+            args: vec![],
+            path: None,
+        };
+        let usual =
+            systemd::unit_text(&Service::new("zerohead", false).unwrap(), &command).unwrap();
+        assert!(
+            usual.contains("Environment=\"ZEROHEAD_SERVICE_NAME=zerohead\"\n"),
+            "{usual}"
+        );
+        assert!(!usual.contains("ZEROHEAD_SERVICE_RUNTIME"), "{usual}");
+        let test =
+            systemd::unit_text(&Service::new("zerohead-t_1", true).unwrap(), &command).unwrap();
+        assert!(
+            test.contains("Environment=\"ZEROHEAD_SERVICE_NAME=zerohead-t_1\"\n"),
+            "{test}"
+        );
+        assert!(
+            test.contains("Environment=\"ZEROHEAD_SERVICE_RUNTIME=1\"\n"),
+            "{test}"
+        );
+    }
+
+    #[test]
+    fn a_main_pid_is_read_as_a_number_and_nothing_is_zero() {
+        assert_eq!(systemd::parse_pid("1062363\n"), 1062363);
+        for odd in ["", "0\n", "n/a", "-3", "12 13"] {
+            assert_eq!(systemd::parse_pid(odd), 0, "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn the_transient_unit_runs_the_program_with_the_settings_it_is_given() {
+        let args = systemd::run_args(&TransientCommand {
+            unit: "zerohead-update".into(),
+            program: PathBuf::from("/bin/.zerohead.previous"),
+            args: vec![OsString::from("update"), OsString::from("--finish")],
+            env: vec![
+                ("PATH".into(), OsString::from("/usr/bin")),
+                ("ZEROHEAD_SERVICE_RUNTIME".into(), OsString::from("1")),
+            ],
+        });
+        let words: Vec<String> = args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            words,
+            [
+                "--user",
+                "--collect",
+                "--quiet",
+                "--unit=zerohead-update",
+                "--setenv=PATH=/usr/bin",
+                "--setenv=ZEROHEAD_SERVICE_RUNTIME=1",
+                "/bin/.zerohead.previous",
+                "update",
+                "--finish"
+            ]
+        );
+    }
+
     #[test]
     fn the_unit_reads_back_its_own_arguments() {
         let args = [
@@ -544,11 +730,14 @@ mod tests {
             "serve",
             "--no-pairing-code",
         ];
-        let text = systemd::unit_text(&ServiceCommand {
-            program: PathBuf::from("/home/a b/.local/bin/zerohead"),
-            args: args.map(OsString::from).to_vec(),
-            path: Some(OsString::from("/usr/bin")),
-        })
+        let text = systemd::unit_text(
+            &Service::new("zerohead", false).unwrap(),
+            &ServiceCommand {
+                program: PathBuf::from("/home/a b/.local/bin/zerohead"),
+                args: args.map(OsString::from).to_vec(),
+                path: Some(OsString::from("/usr/bin")),
+            },
+        )
         .unwrap();
         let line = text
             .lines()
@@ -580,11 +769,14 @@ mod tests {
 
     #[test]
     fn a_line_break_is_refused() {
-        let error = systemd::unit_text(&ServiceCommand {
-            program: PathBuf::from("/bin/zerohead"),
-            args: vec![OsString::from("a\nb")],
-            path: None,
-        })
+        let error = systemd::unit_text(
+            &Service::new("zerohead", false).unwrap(),
+            &ServiceCommand {
+                program: PathBuf::from("/bin/zerohead"),
+                args: vec![OsString::from("a\nb")],
+                path: None,
+            },
+        )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }

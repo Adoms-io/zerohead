@@ -5,7 +5,9 @@
 #
 # The release program must have `zerohead`'s `updater` feature, and must not have
 # `zerohead-update`'s `test-support` feature, which adds a way to give another public key and
-# another download address and is only for tests. `cargo tree` prints the features of this very
+# another download address and is only for tests, nor `zerohead-core`'s `test-version` (a program
+# that says another version), nor `zerohead`'s own `test-update` (which turns both on, for
+# scripts/test-update.sh). `cargo tree` prints the features of this very
 # command line; `--edges normal,build` leaves out the dev-dependencies that turn `test-support`
 # on for tests. Used by scripts/release-linux.sh, tested by scripts/test-release-features.sh.
 set -euo pipefail
@@ -17,14 +19,22 @@ target="${2:-x86_64-unknown-linux-musl}"
 tree="$(cargo tree --locked -p zerohead --features "$features" --target "$target" \
   --edges normal,build --prefix none --format '{p}|{f}')"
 update_line="$(grep -m1 '^zerohead-update v' <<<"$tree" || true)"
+core_line="$(grep -m1 '^zerohead-core v' <<<"$tree" || true)"
 cli_line="$(grep -m1 '^zerohead v' <<<"$tree" || true)"
 [ -n "$update_line" ] || { echo "the release program does not depend on zerohead-update" >&2; exit 1; }
 case ",${cli_line##*|}," in
   *,updater,*) ;;
   *) echo "the release program is not built with the updater feature: $cli_line" >&2; exit 1 ;;
 esac
+case ",${cli_line##*|}," in
+  *,test-update,*) echo "the release program would be built with its test-update feature: $cli_line" >&2; exit 1 ;;
+esac
 case ",${update_line##*|}," in
   *,test-support,*) echo "the release program would be built with zerohead-update's test-support: $update_line" >&2; exit 1 ;;
+esac
+[ -n "$core_line" ] || { echo "the release program does not depend on zerohead-core" >&2; exit 1; }
+case ",${core_line##*|}," in
+  *,test-version,*) echo "the release program would be built with zerohead-core's test-version: $core_line" >&2; exit 1 ;;
 esac
 echo "$cli_line"
 echo "$update_line"

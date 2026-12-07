@@ -32,6 +32,11 @@ expect ok "updater"
 # `test-support` first, last and alone among the updater's features.
 expect refused "embedded-web,updater,zerohead-update/test-support" "test-support"
 expect refused "updater,zerohead-update/test-support" "test-support"
+# The program built for the end-to-end run of updating (scripts/test-update.sh): its own feature,
+# and the two it turns on in other crates, are each refused, however they are asked for.
+expect refused "embedded-web,updater,test-update" "test-update"
+expect refused "updater,test-update" "test-update"
+expect refused "embedded-web,updater,zerohead-core/test-version" "test-version"
 # No updater, with and without `test-support`.
 expect refused "embedded-web" "updater feature"
 expect refused "embedded-web,zerohead-update/test-support" "updater feature"

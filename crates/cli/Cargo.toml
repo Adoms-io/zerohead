@@ -18,6 +18,12 @@ embedded-web = ["zerohead-server/embedded-web"]
 # is always compiled (so the tests and clippy cover it); this switch says whether the program may
 # use it.
 updater = []
+# Only for the end-to-end run of updating (`scripts/test-update.sh`): the program says the version
+# and trusts the key and address of a trailer appended to its own file
+# (`crates/cli/src/test_update.rs`). It turns on `zerohead-core`'s `test-version` and
+# `zerohead-update`'s `test-support`. Never in a release: `scripts/check-release-features.sh`
+# refuses all three.
+test-update = ["zerohead-core/test-version", "zerohead-update/test-support"]
 
 [dependencies]
 zerohead-core.workspace = true

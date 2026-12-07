@@ -2,6 +2,8 @@
 //! what it found, a version to skip and the phase of an update. Install-wide: the program is one
 //! per computer.
 
+use std::path::{Path, PathBuf};
+
 use rusqlite::{OptionalExtension, params};
 
 use crate::instance::Store;
@@ -226,9 +228,312 @@ impl Store {
     }
 }
 
+/// What the update helper writes about how an update went (`plan/10` §4).
+pub struct HelperOutcome<'a> {
+    pub phase: &'a UpdatePhase,
+    /// The words of how it ended (`result`), and whether they say it ended badly (`error`).
+    pub words: Option<(&'a str, bool)>,
+    /// A version not to be tried again until a later one appears.
+    pub skip: Option<&'a str>,
+}
+
+/// Writes `update_state` as the helper does, **without** the schema check `Store::open` makes. The
+/// helper is the old program, and the database it writes to may already be the new version's, which
+/// `Store::open` refuses ("written by a newer zerohead"). It touches only these columns of the
+/// row, which every version keeps: `phase`, `result`, `error`, `available` and `skip`. A release
+/// that changes them must say how an update goes (`plan/10` §4).
+pub fn write_update_outcome(home: &Path, outcome: &HelperOutcome<'_>) -> Result<()> {
+    let conn = rusqlite::Connection::open(home.join("instance.sqlite"))?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    let (result, error) = match outcome.words {
+        Some((words, true)) => (Some(words), Some(words)),
+        Some((words, false)) => (Some(words), None),
+        None => (None, None),
+    };
+    conn.execute(
+        "INSERT INTO update_state (id, phase, result, error, skip) VALUES (1, ?1, ?2, ?3, ?4)
+         ON CONFLICT (id) DO UPDATE SET
+             phase = excluded.phase,
+             result = COALESCE(excluded.result, update_state.result),
+             error = CASE WHEN excluded.result IS NULL THEN update_state.error ELSE excluded.error END,
+             available = CASE WHEN excluded.result IS NULL THEN update_state.available ELSE NULL END,
+             skip = COALESCE(excluded.skip, update_state.skip)",
+        params![outcome.phase.to_text(), result, error, outcome.skip],
+    )?;
+    Ok(())
+}
+
+/// Where an update keeps the copy of the databases it made before the swap: `updates/<old
+/// version>/` in the data folder (`plan/10` §4, step 2).
+pub fn data_copy_dir(home: &Path, old_version: &str) -> PathBuf {
+    home.join("updates").join(old_version)
+}
+
+/// The databases an update copies and restores, as paths relative to the data folder:
+/// `instance.sqlite` and each `companies/<id>/company.sqlite`. Memory repositories, run logs and
+/// `memory-index.sqlite` are not among them: no migration touches them.
+fn data_files(home: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    if home.join("instance.sqlite").is_file() {
+        files.push(PathBuf::from("instance.sqlite"));
+    }
+    let companies = home.join("companies");
+    if companies.is_dir() {
+        let mut ids: Vec<_> = std::fs::read_dir(&companies)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|entry| entry.file_name())
+            .collect();
+        ids.sort();
+        for id in ids {
+            let file = Path::new("companies").join(&id).join("company.sqlite");
+            if home.join(&file).is_file() {
+                files.push(file);
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Copies every database of the data folder into `copy` with SQLite's backup API, so each copy is
+/// whole and consistent whatever state its journal was in. The server is stopped, so nothing
+/// writes; an older copy of the same folder is replaced. Returns what was copied.
+pub fn copy_data(home: &Path, copy: &Path) -> Result<Vec<PathBuf>> {
+    match std::fs::remove_dir_all(copy) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let files = data_files(home)?;
+    for file in &files {
+        let to = copy.join(file);
+        std::fs::create_dir_all(to.parent().expect("a file in a folder"))?;
+        let from = rusqlite::Connection::open(home.join(file))?;
+        let mut into = rusqlite::Connection::open(&to)?;
+        let backup = rusqlite::backup::Backup::new(&from, &mut into)?;
+        backup.run_to_completion(256, std::time::Duration::ZERO, None)?;
+    }
+    Ok(files)
+}
+
+/// Puts the databases of `copy` back (the server is stopped): each one's `-wal` and `-shm`
+/// files, which belong to the database that is being replaced, are deleted first, then the copy
+/// is written beside it and renamed over it. Returns what was put back.
+pub fn restore_data(copy: &Path, home: &Path) -> Result<Vec<PathBuf>> {
+    let files = data_files(copy)?;
+    for file in &files {
+        let target = home.join(file);
+        let side = |suffix: &str| {
+            let mut name = target.file_name().expect("a file name").to_owned();
+            name.push(suffix);
+            target.with_file_name(name)
+        };
+        for stale in [side("-wal"), side("-shm")] {
+            match std::fs::remove_file(&stale) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let partial = side(".restoring");
+        std::fs::copy(copy.join(file), &partial)?;
+        std::fs::rename(&partial, &target)?;
+    }
+    Ok(files)
+}
+
+/// Deletes every older copy in `updates/`, keeping only `keep` (the last one made).
+pub fn prune_data_copies(home: &Path, keep: &str) -> Result<()> {
+    let updates = home.join("updates");
+    let Ok(entries) = std::fs::read_dir(&updates) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        if entry.file_name() != keep {
+            let path = entry.path();
+            if path.is_dir() {
+                std::fs::remove_dir_all(path)?;
+            } else {
+                std::fs::remove_file(path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rows(path: &Path) -> Vec<String> {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let mut stmt = conn.prepare("SELECT v FROM t ORDER BY v").unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect()
+    }
+
+    fn database(path: &Path, rows: &[&str]) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS t (v TEXT)")
+            .unwrap();
+        for row in rows {
+            conn.execute("INSERT INTO t VALUES (?1)", [row]).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_helper_writes_the_phase_and_the_words_even_when_the_schema_is_newer() {
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::open(home.path()).unwrap();
+        store.set_update_mode(UpdateMode::Notify).unwrap();
+        store
+            .set_update_phase(&UpdatePhase::Restarting {
+                version: "0.2.0".into(),
+            })
+            .unwrap();
+        drop(store);
+        // The new version migrated the database: `Store::open` of this one refuses it now.
+        rusqlite::Connection::open(home.path().join("instance.sqlite"))
+            .unwrap()
+            .pragma_update(None, "user_version", 9999)
+            .unwrap();
+        assert!(Store::open(home.path()).is_err());
+
+        let done = UpdatePhase::Done {
+            version: "0.2.0".into(),
+        };
+        write_update_outcome(
+            home.path(),
+            &HelperOutcome {
+                phase: &done,
+                words: Some(("Updated to 0.2.0.", false)),
+                skip: None,
+            },
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(home.path().join("instance.sqlite")).unwrap();
+        let row: (String, String, Option<String>, String) = conn
+            .query_row(
+                "SELECT phase, result, error, mode FROM update_state",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                "done: 0.2.0".into(),
+                "Updated to 0.2.0.".into(),
+                None,
+                "notify".into()
+            )
+        );
+        // A bad ending says so, and skips the version.
+        write_update_outcome(
+            home.path(),
+            &HelperOutcome {
+                phase: &UpdatePhase::Idle,
+                words: Some(("0.2.0 did not start, so zerohead went back to 0.1.4.", true)),
+                skip: Some("0.2.0"),
+            },
+        )
+        .unwrap();
+        let row: (String, Option<String>, Option<String>) = conn
+            .query_row("SELECT phase, error, skip FROM update_state", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                "idle".into(),
+                Some("0.2.0 did not start, so zerohead went back to 0.1.4.".into()),
+                Some("0.2.0".into())
+            )
+        );
+    }
+
+    #[test]
+    fn the_install_and_every_company_database_is_copied_and_put_back() {
+        let home = tempfile::tempdir().unwrap();
+        let (instance, one, two) = (
+            home.path().join("instance.sqlite"),
+            home.path().join("companies/a/company.sqlite"),
+            home.path().join("companies/b/company.sqlite"),
+        );
+        database(&instance, &["i1"]);
+        database(&one, &["a1", "a2"]);
+        database(&two, &["b1"]);
+        // A memory repository and a run log are not copied.
+        std::fs::write(home.path().join("companies/a/notes.md"), "x").unwrap();
+        let copy = data_copy_dir(home.path(), "0.1.4");
+        assert_eq!(copy, home.path().join("updates/0.1.4"));
+        let copied = copy_data(home.path(), &copy).unwrap();
+        assert_eq!(
+            copied,
+            [
+                PathBuf::from("instance.sqlite"),
+                PathBuf::from("companies/a/company.sqlite"),
+                PathBuf::from("companies/b/company.sqlite"),
+            ]
+        );
+        assert_eq!(rows(&copy.join("companies/a/company.sqlite")), ["a1", "a2"]);
+        assert!(!copy.join("companies/a/notes.md").exists());
+
+        // What the new version does to them, with its -wal and -shm beside them.
+        database(&instance, &["i2"]);
+        database(&one, &["a3"]);
+        std::fs::remove_file(&two).unwrap();
+        database(&two, &["changed"]);
+        let wal = home.path().join("instance.sqlite-wal");
+        std::fs::write(&wal, "stale journal").unwrap();
+        std::fs::write(home.path().join("instance.sqlite-shm"), "stale").unwrap();
+
+        let back = restore_data(&copy, home.path()).unwrap();
+        assert_eq!(back.len(), 3);
+        assert_eq!(rows(&instance), ["i1"]);
+        assert_eq!(rows(&one), ["a1", "a2"]);
+        assert_eq!(rows(&two), ["b1"]);
+        assert!(!wal.exists() && !home.path().join("instance.sqlite-shm").exists());
+        assert!(std::fs::read_dir(home.path()).unwrap().all(|e| {
+            !e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains("restoring")
+        }));
+    }
+
+    #[test]
+    fn only_the_last_copy_is_kept_and_a_second_copy_of_one_version_replaces_the_first() {
+        let home = tempfile::tempdir().unwrap();
+        database(&home.path().join("instance.sqlite"), &["x"]);
+        for old in ["0.1.3", "0.1.4"] {
+            copy_data(home.path(), &data_copy_dir(home.path(), old)).unwrap();
+        }
+        prune_data_copies(home.path(), "0.1.4").unwrap();
+        let kept: Vec<_> = std::fs::read_dir(home.path().join("updates"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(kept, ["0.1.4"]);
+        // The same version again: whatever an earlier try left is gone, the new copy is whole.
+        let copy = data_copy_dir(home.path(), "0.1.4");
+        std::fs::write(copy.join("stray"), "x").unwrap();
+        copy_data(home.path(), &copy).unwrap();
+        assert!(!copy.join("stray").exists());
+        assert_eq!(rows(&copy.join("instance.sqlite")), ["x"]);
+    }
+
+    #[test]
+    fn a_folder_with_no_databases_copies_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let copy = home.path().join("updates/0.1.4");
+        assert!(copy_data(home.path(), &copy).unwrap().is_empty());
+    }
 
     #[test]
     fn an_unset_mode_reads_as_automatic_and_a_set_one_is_kept() {

@@ -16,3 +16,8 @@ ts-rs.workspace = true
 uuid.workspace = true
 thiserror.workspace = true
 zeroize = "1"
+
+[features]
+# Lets a program built for the end-to-end run of updating report another version
+# (`zerohead_core::set_test_version`). Never in a release: `scripts/check-release-features.sh`.
+test-version = []
