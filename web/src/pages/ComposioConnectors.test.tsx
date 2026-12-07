@@ -256,4 +256,34 @@ describe("Composio connectors UI", () => {
       expect(calls.some((c) => c.method === "composio.disconnect")).toBe(true);
     });
   });
+
+  it("shows 'Sign-in not finished' with a way to start again for an unfinished sign-in", async () => {
+    const unfinished = gmailConnector({
+      composio: {
+        toolkit: "gmail",
+        version: "20260101_00",
+        account_id: "ca-unfinished",
+        account_status: "failed",
+      },
+    });
+
+    await renderInShell({
+      entry: "/connectors/conn-gmail",
+      routes: ROUTES,
+      serverApiLevel: COMPOSIO_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "connectors.list": () => ({ connectors: [unfinished] }),
+        "connectors.grants": () => ({ grants: [] }),
+        "composio.status": () => ({ key: { set: true } }),
+        "composio.accounts": () => ({ accounts: [], month: "2026-12", calls_this_month: 0 }),
+        "composio.toolkit_tools": () => GMAIL_TOOLS,
+      },
+    });
+
+    expect(await screen.findByTestId("composio-account-status")).toHaveTextContent(
+      "Sign-in not finished",
+    );
+    expect(screen.getByRole("button", { name: "Start sign-in again" })).toBeInTheDocument();
+  });
 });

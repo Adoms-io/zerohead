@@ -134,10 +134,14 @@ impl CallOutcome {
                 "This call needs the owner's approval. It has not been made.".to_owned(),
                 true,
             ),
-            Self::Failed(failure) => (
-                format!("The connector did not complete the call: {failure}."),
-                true,
-            ),
+            Self::Failed(failure) => {
+                let text = if failure.detail.ends_with('.') {
+                    format!("The connector did not complete the call: {failure}")
+                } else {
+                    format!("The connector did not complete the call: {failure}.")
+                };
+                (text, true)
+            }
         }
     }
 }

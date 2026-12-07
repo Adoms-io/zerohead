@@ -422,7 +422,7 @@ describe("an expired Composio account", () => {
   const composio = (
     id: string,
     name: string,
-    status: "active" | "expired" | "disconnected",
+    status: "active" | "pending" | "expired" | "failed" | "disconnected",
     enabled = true,
   ): Connector => ({
     id,
@@ -446,12 +446,14 @@ describe("an expired Composio account", () => {
     updated_at: 1,
   });
 
-  it("needs the owner for an enabled expired Composio connector and ignores active or disabled ones", () => {
+  it("needs the owner for an enabled expired Composio connector and ignores active, pending, unfinished (failed) or disabled ones", () => {
     const result = computeAgentsState(
       input({
         connectors: [
           composio("c-gmail", "Gmail", "expired", true),
           composio("c-slack", "Slack", "active", true),
+          composio("c-linear", "Linear", "pending", true),
+          composio("c-github", "GitHub", "failed", true),
           composio("c-notion", "Notion", "expired", false),
         ],
       }),

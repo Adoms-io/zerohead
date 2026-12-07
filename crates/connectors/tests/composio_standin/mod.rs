@@ -81,6 +81,38 @@ pub enum ExecuteMode {
     DelayMs(u64),
     /// Returns an oversized body (over 1 MiB).
     HugeBody,
+    /// Returns HTTP 401 Unauthorized with a JSON error body (simulating a transient auth error
+    /// or expired account while the account record itself can be configured separately).
+    Unauthorized,
+    /// Returns HTTP 429 Too Many Requests with a JSON error body.
+    RateLimited,
+    /// Returns HTTP 5xx (e.g. 500, 502, 503) with a JSON error body.
+    ServerError(u16),
+    /// Returns HTTP 200 with non-JSON text (e.g. an HTML proxy error page).
+    BadJson,
+    /// Returns HTTP 200 with valid JSON that lacks the expected execute fields.
+    UnreadableJson,
+}
+
+/// Fault injected on a non-execute Composio route (key check, account get/poll, delete).
+#[derive(Debug, Clone)]
+pub enum Fault {
+    /// HTTP 401 Unauthorized with a JSON error body.
+    Unauthorized,
+    /// HTTP 404 Not Found with a JSON error body.
+    NotFound,
+    /// HTTP 410 Gone with a JSON error body.
+    Gone,
+    /// HTTP 429 Too Many Requests with a JSON error body.
+    RateLimited,
+    /// HTTP 5xx with a JSON error body.
+    ServerError(u16),
+    /// Delays the response by `ms` milliseconds, then answers normally (to trigger timeouts).
+    DelayMs(u64),
+    /// HTTP 200 with invalid non-JSON text.
+    BadJson,
+    /// HTTP 200 with valid JSON missing required fields.
+    UnreadableJson,
 }
 
 struct Shared {
@@ -90,6 +122,10 @@ struct Shared {
     accounts: HashMap<String, FakeAccount>,
     executions: Vec<RecordedExecution>,
     execute_mode: ExecuteMode,
+    toolkits_fault: Option<Fault>,
+    account_get_fault: Option<Fault>,
+    delete_account_fault: Option<Fault>,
+    account_get_count: usize,
     next_id: u64,
     base_url: String,
     page_size: usize,
@@ -109,6 +145,10 @@ impl Shared {
             accounts: HashMap::new(),
             executions: Vec::new(),
             execute_mode: ExecuteMode::Normal,
+            toolkits_fault: None,
+            account_get_fault: None,
+            delete_account_fault: None,
+            account_get_count: 0,
             next_id: 1,
             base_url: String::new(),
             page_size: 50,
@@ -189,6 +229,26 @@ impl ComposioStandin {
         self.shared.lock().unwrap().execute_mode = mode;
     }
 
+    pub fn set_toolkits_fault(&self, fault: Option<Fault>) {
+        self.shared.lock().unwrap().toolkits_fault = fault;
+    }
+
+    pub fn set_account_get_fault(&self, fault: Option<Fault>) {
+        self.shared.lock().unwrap().account_get_fault = fault;
+    }
+
+    pub fn set_delete_account_fault(&self, fault: Option<Fault>) {
+        self.shared.lock().unwrap().delete_account_fault = fault;
+    }
+
+    pub fn account_get_count(&self) -> usize {
+        self.shared.lock().unwrap().account_get_count
+    }
+
+    pub fn clear_executions(&self) {
+        self.shared.lock().unwrap().executions.clear();
+    }
+
     pub fn set_account_status(&self, account_id: &str, status: &str) {
         if let Some(acct) = self.shared.lock().unwrap().accounts.get_mut(account_id) {
             acct.status = status.to_owned();
@@ -248,15 +308,66 @@ fn check_auth(headers: &HeaderMap, shared: &mut Shared) -> Result<(), (StatusCod
     }
 }
 
+fn fault_response(fault: Fault, api_key: &str) -> axum::response::Response {
+    match fault {
+        Fault::Unauthorized => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": {"message": format!("Unauthorized for key {api_key}")}})),
+        )
+            .into_response(),
+        Fault::NotFound => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"message": "Connected account not found"}})),
+        )
+            .into_response(),
+        Fault::Gone => (
+            StatusCode::GONE,
+            Json(json!({"error": {"message": "Connected account is gone"}})),
+        )
+            .into_response(),
+        Fault::RateLimited => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": {"message": format!("Rate limit exceeded (key {api_key})")}})),
+        )
+            .into_response(),
+        Fault::ServerError(code) => (
+            StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(json!({"error": {"message": format!("Upstream error {code} for {api_key}")}})),
+        )
+            .into_response(),
+        Fault::BadJson => (
+            StatusCode::OK,
+            format!("<html>502 bad gateway {api_key}</html>"),
+        )
+            .into_response(),
+        Fault::UnreadableJson => (StatusCode::OK, Json(json!({"unexpected": true}))).into_response(),
+        Fault::DelayMs(_) => unreachable!("DelayMs is handled before fault_response"),
+    }
+}
+
 async fn list_toolkits(
     State(shared): State<Arc<Mutex<Shared>>>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    let mut guard = shared.lock().unwrap();
-    if let Err(err) = check_auth(&headers, &mut guard) {
-        return err.into_response();
+    let fault = {
+        let mut guard = shared.lock().unwrap();
+        if let Err(err) = check_auth(&headers, &mut guard) {
+            return err.into_response();
+        }
+        guard
+            .toolkits_fault
+            .clone()
+            .map(|f| (f, guard.api_key.clone()))
+    };
+    if let Some((fault, api_key)) = fault {
+        if let Fault::DelayMs(ms) = fault {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        } else {
+            return fault_response(fault, &api_key);
+        }
     }
+    let guard = shared.lock().unwrap();
     let search = params
         .get("search")
         .map(|s| s.trim().to_ascii_lowercase())
@@ -538,10 +649,25 @@ async fn get_connected_account(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let mut guard = shared.lock().unwrap();
-    if let Err(err) = check_auth(&headers, &mut guard) {
-        return err.into_response();
+    let fault = {
+        let mut guard = shared.lock().unwrap();
+        if let Err(err) = check_auth(&headers, &mut guard) {
+            return err.into_response();
+        }
+        guard.account_get_count += 1;
+        guard
+            .account_get_fault
+            .clone()
+            .map(|f| (f, guard.api_key.clone()))
+    };
+    if let Some((fault, api_key)) = fault {
+        if let Fault::DelayMs(ms) = fault {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        } else {
+            return fault_response(fault, &api_key);
+        }
     }
+    let guard = shared.lock().unwrap();
     match guard.accounts.get(&id) {
         Some(a) => (StatusCode::OK, Json(account_json(a))).into_response(),
         None => (
@@ -557,10 +683,24 @@ async fn delete_connected_account(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
-    let mut guard = shared.lock().unwrap();
-    if let Err(err) = check_auth(&headers, &mut guard) {
-        return err.into_response();
+    let fault = {
+        let mut guard = shared.lock().unwrap();
+        if let Err(err) = check_auth(&headers, &mut guard) {
+            return err.into_response();
+        }
+        guard
+            .delete_account_fault
+            .clone()
+            .map(|f| (f, guard.api_key.clone()))
+    };
+    if let Some((fault, api_key)) = fault {
+        if let Fault::DelayMs(ms) = fault {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        } else {
+            return fault_response(fault, &api_key);
+        }
     }
+    let mut guard = shared.lock().unwrap();
     match guard.accounts.remove(&id) {
         Some(_) => (StatusCode::OK, Json(json!({"deleted": true}))).into_response(),
         None => (
@@ -796,6 +936,11 @@ async fn execute_tool(
             )
                 .into_response()
         }
+        ExecuteMode::Unauthorized => fault_response(Fault::Unauthorized, &api_key),
+        ExecuteMode::RateLimited => fault_response(Fault::RateLimited, &api_key),
+        ExecuteMode::ServerError(code) => fault_response(Fault::ServerError(code), &api_key),
+        ExecuteMode::BadJson => fault_response(Fault::BadJson, &api_key),
+        ExecuteMode::UnreadableJson => fault_response(Fault::UnreadableJson, &api_key),
     }
 }
 

@@ -9,7 +9,7 @@ export function describeAccountStatus(status: ComposioAccountStatus): string {
     case "expired":
       return "Sign-in expired";
     case "failed":
-      return "Sign-in failed";
+      return "Sign-in not finished";
     case "disconnected":
       return "Disconnected";
   }

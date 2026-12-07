@@ -97,6 +97,7 @@ const FAILURE_WORDS: Record<string, string> = {
   timed_out: "The server took too long.",
   cancelled: "The test was cancelled.",
   unauthorized: "The server refused the credential.",
+  not_found: "The server could not find that resource.",
   unreachable: "The server could not be reached.",
   protocol: "The server did not answer the way an MCP server does.",
   too_large: "The server sent more than zerohead accepts.",

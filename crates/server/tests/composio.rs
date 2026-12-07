@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{Client, HoldingAdapter, PATIENCE, TestServer, next_run, post};
-use composio_standin::{ComposioStandin, ExecuteMode, FakeTool};
+use composio_standin::{ComposioStandin, ExecuteMode, FakeTool, FakeToolkit, Fault};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedReceiver;
 use zerohead_connectors::Limits;
@@ -68,25 +68,47 @@ struct Rig {
 
 impl Rig {
     async fn new() -> Self {
+        Self::with_options(
+            Limits {
+                connect_timeout: Duration::from_secs(5),
+                list_timeout: Duration::from_secs(5),
+                call_timeout: Duration::from_secs(5),
+                ..Limits::default()
+            },
+            Duration::from_millis(40),
+            None,
+        )
+        .await
+    }
+
+    async fn with_options(
+        limits: Limits,
+        poll_interval: Duration,
+        poll_max: Option<Duration>,
+    ) -> Self {
         let api_key = made_up_key();
         let standin = ComposioStandin::start(&api_key).await;
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = config(&dir);
         let specs = HoldingAdapter::install(&mut cfg);
-        let limits = Limits {
-            connect_timeout: Duration::from_secs(5),
-            list_timeout: Duration::from_secs(5),
-            call_timeout: Duration::from_secs(5),
-            ..Limits::default()
+        let server = match poll_max {
+            Some(max) => {
+                Server::start_with_composio_poll_for_test(
+                    cfg,
+                    limits,
+                    standin.url.clone(),
+                    poll_interval,
+                    max,
+                )
+                .await
+                .unwrap()
+            }
+            None => {
+                Server::start_with_composio_for_test(cfg, limits, standin.url.clone(), poll_interval)
+                    .await
+                    .unwrap()
+            }
         };
-        let server = Server::start_with_composio_for_test(
-            cfg,
-            limits,
-            standin.url.clone(),
-            Duration::from_millis(40),
-        )
-        .await
-        .unwrap();
         let server = TestServer { server, dir };
         server.connect_harnesses().await;
         let mut client = server.client().await;
@@ -571,5 +593,471 @@ async fn milestone_2_and_3_connect_poll_tools_approvals_versions_expiry_and_usag
     assert_eq!(
         disconnected["connector"]["composio"]["account_status"],
         "disconnected"
+    );
+}
+
+#[tokio::test]
+async fn transient_failures_never_mark_account_expired_and_use_plain_words() {
+    let limits = Limits {
+        connect_timeout: Duration::from_millis(120),
+        list_timeout: Duration::from_secs(5),
+        call_timeout: Duration::from_millis(120),
+        ..Limits::default()
+    };
+    let mut rig = Rig::with_options(limits, Duration::from_millis(40), None).await;
+    rig.client
+        .ok("composio.set_key", json!({"api_key": rig.api_key}))
+        .await;
+
+    // Connect Gmail and activate it.
+    let connected = rig
+        .client
+        .ok(
+            "composio.connect",
+            json!({"company_id": rig.company_id, "toolkit": "gmail"}),
+        )
+        .await;
+    let connector_id = connected["connector"]["id"].as_str().unwrap().to_owned();
+    let account_id = connected["connected_account_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    rig.standin.set_account_status(&account_id, "ACTIVE");
+    rig.wait_connector_status(&connector_id, "active").await;
+
+    let agent_id = rig.create_agent("Ada").await;
+    rig.client
+        .ok(
+            "connectors.set_tool_approval",
+            json!({
+                "company_id": rig.company_id,
+                "connector_id": connector_id,
+                "tool": "GMAIL_FETCH_EMAILS",
+                "needs_approval": false,
+            }),
+        )
+        .await;
+    rig.client
+        .ok(
+            "connectors.grant",
+            json!({
+                "company_id": rig.company_id,
+                "connector_id": connector_id,
+                "agent_id": agent_id,
+                "scope": {"type": "tools", "tools": ["GMAIL_FETCH_EMAILS"]},
+            }),
+        )
+        .await;
+    let spec = rig.start_run(&agent_id).await;
+    let plain = "Composio could not be reached. Try again later.";
+
+    // 1. Direct execute failures: 429, 500, 503, timeout, bad JSON, unreadable JSON.
+    let mut expected_calls = 0i64;
+    for (idx, (label, mode)) in [
+        ("429", ExecuteMode::RateLimited),
+        ("500", ExecuteMode::ServerError(500)),
+        ("503", ExecuteMode::ServerError(503)),
+        ("timeout", ExecuteMode::DelayMs(300)),
+        ("bad_json", ExecuteMode::BadJson),
+        ("unreadable_json", ExecuteMode::UnreadableJson),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rig.standin.clear_executions();
+        rig.standin.set_execute_mode(mode);
+        let res = rig
+            .mcp(
+                &spec,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + idx,
+                    "method": "tools/call",
+                    "params": {"name": "x_gmail_GMAIL_FETCH_EMAILS", "arguments": {}}
+                }),
+            )
+            .await;
+        assert_eq!(res["result"]["isError"], true, "isError for {label}");
+        let text = res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains(plain),
+            "expected plain words on {label}, got: {text}"
+        );
+        assert!(!text.contains(&rig.api_key), "leaked key on {label}");
+        assert_eq!(
+            rig.standin.executions().len(),
+            1,
+            "no retry on {label}"
+        );
+        expected_calls += 1;
+        let accts = rig
+            .client
+            .ok("composio.accounts", json!({"company_id": rig.company_id}))
+            .await;
+        assert_eq!(
+            accts["calls_this_month"], expected_calls,
+            "call must not be counted twice on {label}"
+        );
+        assert_eq!(
+            accts["accounts"][0]["status"], "active",
+            "account must stay active on execute {label}"
+        );
+    }
+
+    // 2. Execute returns 401, then GET /connected_accounts/{id} fails transiently:
+    //    401, 429, 500, 503, timeout, bad JSON, unreadable JSON -> account MUST stay active!
+    rig.standin.set_execute_mode(ExecuteMode::Unauthorized);
+    for (idx, (label, fault)) in [
+        ("401", Fault::Unauthorized),
+        ("429", Fault::RateLimited),
+        ("500", Fault::ServerError(500)),
+        ("503", Fault::ServerError(503)),
+        ("timeout", Fault::DelayMs(300)),
+        ("bad_json", Fault::BadJson),
+        ("unreadable_json", Fault::UnreadableJson),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rig.standin.set_account_get_fault(Some(fault));
+        let res = rig
+            .mcp(
+                &spec,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 200 + idx,
+                    "method": "tools/call",
+                    "params": {"name": "x_gmail_GMAIL_FETCH_EMAILS", "arguments": {}}
+                }),
+            )
+            .await;
+        assert_eq!(res["result"]["isError"], true, "isError on confirm {label}");
+        let accts = rig
+            .client
+            .ok("composio.accounts", json!({"company_id": rig.company_id}))
+            .await;
+        assert_eq!(
+            accts["accounts"][0]["status"], "active",
+            "account must NOT be marked expired when confirmation GET returns {label}"
+        );
+    }
+
+    // 3. Confirmed expiry: REVOKED, INACTIVE, or explicit 404/410 DO mark expired.
+    for (idx, (label, setup)) in [
+        ("REVOKED", (None, Some("REVOKED"))),
+        ("INACTIVE", (None, Some("INACTIVE"))),
+        ("404", (Some(Fault::NotFound), None)),
+        ("410", (Some(Fault::Gone), None)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Reset connector back to active by reconnecting via stand-in.
+        rig.standin.set_account_get_fault(None);
+        rig.standin.set_execute_mode(ExecuteMode::Normal);
+        let re = rig
+            .client
+            .ok(
+                "composio.connect",
+                json!({"company_id": rig.company_id, "toolkit": "gmail"}),
+            )
+            .await;
+        let new_acct = re["connected_account_id"].as_str().unwrap().to_owned();
+        rig.standin.set_account_status(&new_acct, "ACTIVE");
+        rig.wait_connector_status(&connector_id, "active").await;
+
+        if let Some(status) = setup.1 {
+            rig.standin.set_account_status(&new_acct, status);
+        }
+        rig.standin.set_account_get_fault(setup.0);
+        rig.standin.set_execute_mode(ExecuteMode::Unauthorized);
+        let res = rig
+            .mcp(
+                &spec,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 300 + idx,
+                    "method": "tools/call",
+                    "params": {"name": "x_gmail_GMAIL_FETCH_EMAILS", "arguments": {}}
+                }),
+            )
+            .await;
+        assert_eq!(res["result"]["isError"], true, "isError for {label}");
+        let marked = rig.wait_connector_status(&connector_id, "expired").await;
+        assert_eq!(
+            marked["composio"]["account_status"], "expired",
+            "confirmed {label} should mark account expired"
+        );
+    }
+}
+
+#[tokio::test]
+async fn key_check_handles_401_429_5xx_timeout_and_bad_json() {
+    let limits = Limits {
+        connect_timeout: Duration::from_millis(120),
+        list_timeout: Duration::from_secs(5),
+        call_timeout: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let mut rig = Rig::with_options(limits, Duration::from_millis(40), None).await;
+    let plain = "Composio could not be reached. Try again later.";
+
+    for (label, fault, expect_plain) in [
+        ("401", Fault::Unauthorized, false),
+        ("429", Fault::RateLimited, true),
+        ("500", Fault::ServerError(500), true),
+        ("timeout", Fault::DelayMs(300), true),
+        ("bad_json", Fault::BadJson, true),
+        ("unreadable_json", Fault::UnreadableJson, true),
+    ] {
+        rig.standin.set_toolkits_fault(Some(fault));
+        let err = rig
+            .client
+            .call("composio.set_key", json!({"api_key": rig.api_key}))
+            .await
+            .expect_err(&format!("set_key should fail on {label}"));
+        assert!(!err.message.contains(&rig.api_key), "set_key leaked key on {label}");
+        if expect_plain {
+            assert!(
+                err.message.contains(plain),
+                "set_key on {label} expected plain words, got: {}",
+                err.message
+            );
+        }
+    }
+
+    // Save the valid key, then test_key under each fault.
+    rig.standin.set_toolkits_fault(None);
+    rig.client
+        .ok("composio.set_key", json!({"api_key": rig.api_key}))
+        .await;
+
+    for (label, fault, expect_plain) in [
+        ("401", Fault::Unauthorized, false),
+        ("429", Fault::RateLimited, true),
+        ("500", Fault::ServerError(500), true),
+        ("timeout", Fault::DelayMs(300), true),
+        ("bad_json", Fault::BadJson, true),
+        ("unreadable_json", Fault::UnreadableJson, true),
+    ] {
+        rig.standin.set_toolkits_fault(Some(fault));
+        let res = rig.client.ok("composio.test_key", json!({})).await;
+        assert_eq!(res["ok"], false, "test_key ok=false on {label}");
+        let detail = res["detail"].as_str().unwrap_or("");
+        assert!(!detail.contains(&rig.api_key), "test_key leaked key on {label}");
+        if expect_plain {
+            assert_eq!(detail, plain, "test_key wording on {label}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unfinished_sign_in_ends_failed_not_expired_and_handles_polling_faults() {
+    let limits = Limits {
+        connect_timeout: Duration::from_millis(100),
+        list_timeout: Duration::from_secs(5),
+        call_timeout: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let mut rig = Rig::with_options(
+        limits,
+        Duration::from_millis(30),
+        Some(Duration::from_millis(140)),
+    )
+    .await;
+    rig.client
+        .ok("composio.set_key", json!({"api_key": rig.api_key}))
+        .await;
+
+    // 1. Unfinished sign-in (stays INITIATED past poll_max) ends `failed`, never `expired`.
+    let conn1 = rig
+        .client
+        .ok(
+            "composio.connect",
+            json!({"company_id": rig.company_id, "toolkit": "gmail"}),
+        )
+        .await;
+    let gmail_id = conn1["connector"]["id"].as_str().unwrap().to_owned();
+    let failed = rig.wait_connector_status(&gmail_id, "failed").await;
+    assert_eq!(failed["composio"]["account_status"], "failed");
+
+    // 2. Transient faults (429/500/bad JSON) during polling don't stop it; if user finishes
+    //    before the deadline check, the final check at deadline sees ACTIVE and marks `active`.
+    rig.standin.set_account_get_fault(Some(Fault::RateLimited));
+    let conn2 = rig
+        .client
+        .ok(
+            "composio.connect",
+            json!({"company_id": rig.company_id, "toolkit": "slack"}),
+        )
+        .await;
+    let slack_id = conn2["connector"]["id"].as_str().unwrap().to_owned();
+    let slack_acct = conn2["connected_account_id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    // Still pending while fault is active.
+    let list = rig
+        .client
+        .ok("connectors.list", json!({"company_id": rig.company_id}))
+        .await;
+    let slack_now = list["connectors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == slack_id)
+        .unwrap();
+    assert_eq!(slack_now["composio"]["account_status"], "pending");
+    // Clear fault and activate before deadline -> finishes active.
+    rig.standin.set_account_status(&slack_acct, "ACTIVE");
+    rig.standin.set_account_get_fault(None);
+    let active = rig.wait_connector_status(&slack_id, "active").await;
+    assert_eq!(active["composio"]["account_status"], "active");
+
+    // 3. Persistent 500/bad JSON through the deadline ends `failed`, never `expired`.
+    rig.standin.set_account_get_fault(Some(Fault::BadJson));
+    let conn3 = rig
+        .client
+        .ok(
+            "composio.connect",
+            json!({"company_id": rig.company_id, "toolkit": "linear"}),
+        )
+        .await;
+    let linear_id = conn3["connector"]["id"].as_str().unwrap().to_owned();
+    let linear_failed = rig.wait_connector_status(&linear_id, "failed").await;
+    assert_eq!(linear_failed["composio"]["account_status"], "failed");
+    rig.standin.set_account_get_fault(None);
+
+    // 4. Removing the Composio key while polling transitions pending -> failed (no stuck pending).
+    let conn4 = rig
+        .client
+        .ok(
+            "composio.connect",
+            json!({"company_id": rig.company_id, "toolkit": "notion"}),
+        )
+        .await;
+    let notion_id = conn4["connector"]["id"].as_str().unwrap().to_owned();
+    rig.client.ok("composio.remove_key", json!({})).await;
+    let notion_failed = rig.wait_connector_status(&notion_id, "failed").await;
+    assert_eq!(notion_failed["composio"]["account_status"], "failed");
+}
+
+#[tokio::test]
+async fn disconnected_call_not_counted_missing_version_refused_and_failed_disconnect_recorded() {
+    let mut rig = Rig::new().await;
+    rig.client
+        .ok("composio.set_key", json!({"api_key": rig.api_key}))
+        .await;
+
+    // Minor 2: toolkit with no reported version is refused instead of inventing "20260101_00".
+    rig.standin.add_toolkit(FakeToolkit {
+        slug: "noversion".into(),
+        name: "No Version App".into(),
+        description: "Reports no version.".into(),
+        auth_schemes: vec!["OAUTH2".into()],
+        managed_auth_schemes: vec!["OAUTH2".into()],
+        versions: vec![],
+        tools_by_version: Default::default(),
+    });
+    let err = rig
+        .client
+        .call(
+            "composio.connect",
+            json!({"company_id": rig.company_id, "toolkit": "noversion"}),
+        )
+        .await
+        .expect_err("toolkit with no version must be refused");
+    assert!(
+        err.message.to_ascii_lowercase().contains("version"),
+        "expected version error, got: {}",
+        err.message
+    );
+
+    // Connect Gmail, activate, grant, then disconnect while Composio DELETE returns 500 (Minor 3).
+    let conn = rig
+        .client
+        .ok(
+            "composio.connect",
+            json!({"company_id": rig.company_id, "toolkit": "gmail"}),
+        )
+        .await;
+    let connector_id = conn["connector"]["id"].as_str().unwrap().to_owned();
+    let account_id = conn["connected_account_id"].as_str().unwrap().to_owned();
+    rig.standin.set_account_status(&account_id, "ACTIVE");
+    rig.wait_connector_status(&connector_id, "active").await;
+
+    let agent_id = rig.create_agent("Ada").await;
+    rig.client
+        .ok(
+            "connectors.set_tool_approval",
+            json!({
+                "company_id": rig.company_id,
+                "connector_id": connector_id,
+                "tool": "GMAIL_FETCH_EMAILS",
+                "needs_approval": false,
+            }),
+        )
+        .await;
+    rig.client
+        .ok(
+            "connectors.grant",
+            json!({
+                "company_id": rig.company_id,
+                "connector_id": connector_id,
+                "agent_id": agent_id,
+                "scope": {"type": "tools", "tools": ["GMAIL_FETCH_EMAILS"]},
+            }),
+        )
+        .await;
+
+    rig.standin
+        .set_delete_account_fault(Some(Fault::ServerError(500)));
+    let disc = rig
+        .client
+        .ok(
+            "composio.disconnect",
+            json!({"company_id": rig.company_id, "connector_id": connector_id}),
+        )
+        .await;
+    assert_eq!(
+        disc["connector"]["composio"]["account_status"],
+        "disconnected"
+    );
+    rig.standin.set_delete_account_fault(None);
+
+    // Activity entry records that remote deletion failed.
+    let activity = rig
+        .client
+        .ok("activity.list", json!({"company_id": rig.company_id}))
+        .await;
+    let disc_entry = activity["activity"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["action"] == "composio.disconnected")
+        .expect("expected composio.disconnected activity entry");
+    assert_eq!(disc_entry["details"]["remote_deleted"], false);
+    assert!(disc_entry["details"]["remote_error"].is_string());
+
+    // Minor 1: calling a disconnected Composio connector must NOT increment calls_this_month.
+    let spec = rig.start_run(&agent_id).await;
+    let res = rig
+        .mcp(
+            &spec,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "x_gmail_GMAIL_FETCH_EMAILS", "arguments": {}}
+            }),
+        )
+        .await;
+    assert_eq!(res["result"]["isError"], true);
+    assert!(rig.standin.executions().is_empty());
+    let accts = rig
+        .client
+        .ok("composio.accounts", json!({"company_id": rig.company_id}))
+        .await;
+    assert_eq!(
+        accts["calls_this_month"], 0,
+        "local not-signed-in refusal must not increment monthly call count"
     );
 }

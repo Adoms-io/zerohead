@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -42,7 +43,8 @@ const LOCAL_ONLY: &str = "Do this on the computer itself.";
 /// Install-level Composio runtime: broadcasts status changes and tracks active Connect Link polls.
 pub(crate) struct ComposioRuntime {
     changes: broadcast::Sender<ComposioStatus>,
-    polls: StdMutex<HashMap<(CompanyId, ConnectorId), CancellationToken>>,
+    polls: StdMutex<HashMap<(CompanyId, ConnectorId), (u64, CancellationToken)>>,
+    next_poll_id: AtomicU64,
     poll_interval: Duration,
     poll_max: Duration,
 }
@@ -57,11 +59,17 @@ impl ComposioRuntime {
         Self::with_poll(poll_interval, DEFAULT_POLL_MAX)
     }
 
+    #[cfg(feature = "test-composio")]
+    pub(crate) fn with_poll_for_test(poll_interval: Duration, poll_max: Duration) -> Self {
+        Self::with_poll(poll_interval, poll_max)
+    }
+
     fn with_poll(poll_interval: Duration, poll_max: Duration) -> Self {
         let (changes, _) = broadcast::channel(32);
         Self {
             changes,
             polls: StdMutex::new(HashMap::new()),
+            next_poll_id: AtomicU64::new(1),
             poll_interval,
             poll_max,
         }
@@ -77,7 +85,7 @@ impl ComposioRuntime {
 
     /// Cancels any active Connect Link poll for `(company_id, connector_id)`.
     pub(crate) fn cancel_poll(&self, company_id: &CompanyId, connector_id: &ConnectorId) {
-        if let Some(token) = self
+        if let Some((_, token)) = self
             .polls
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -87,19 +95,32 @@ impl ComposioRuntime {
         }
     }
 
+    /// Removes the poll entry only if it still belongs to `poll_id`.
+    fn clear_poll(&self, company_id: &CompanyId, connector_id: &ConnectorId, poll_id: u64) {
+        let mut guard = self.polls.lock().unwrap_or_else(|p| p.into_inner());
+        let key = (company_id.clone(), connector_id.clone());
+        if guard.get(&key).is_some_and(|(id, _)| *id == poll_id) {
+            guard.remove(&key);
+        }
+    }
+
     fn register_poll(
         &self,
         company_id: &CompanyId,
         connector_id: &ConnectorId,
         parent: &CancellationToken,
-    ) -> CancellationToken {
+    ) -> (u64, CancellationToken) {
+        let poll_id = self.next_poll_id.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.polls.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(prev) = guard.remove(&(company_id.clone(), connector_id.clone())) {
+        if let Some((_, prev)) = guard.remove(&(company_id.clone(), connector_id.clone())) {
             prev.cancel();
         }
         let child = parent.child_token();
-        guard.insert((company_id.clone(), connector_id.clone()), child.clone());
-        child
+        guard.insert(
+            (company_id.clone(), connector_id.clone()),
+            (poll_id, child.clone()),
+        );
+        (poll_id, child)
     }
 }
 
@@ -430,6 +451,23 @@ async fn connect(
         })?;
     let user_id = user_id_for_company(&p.company_id);
 
+    // Pin the version Composio actually reports; refuse cleanly if Composio reports none.
+    let version = match existing.as_ref().and_then(|s| s.connector.composio.as_ref()) {
+        Some(comp) => comp.version.clone(),
+        None => tk_info
+            .latest_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                RpcError::invalid(format!(
+                    "Composio did not report a version for {}. Try again later.",
+                    tk_info.name
+                ))
+            })?,
+    };
+
     // Determine whether this connect uses an API key or a hosted Connect Link.
     let uses_api_key = provider_key.is_some();
     if !uses_api_key
@@ -511,10 +549,6 @@ async fn connect(
             )
         };
 
-    let version = tk_info
-        .latest_version
-        .clone()
-        .unwrap_or_else(|| "20260101_00".to_owned());
     let display_name = p
         .name
         .as_deref()
@@ -639,9 +673,10 @@ fn spawn_connect_poller(
     connector_id: ConnectorId,
     account_id: String,
 ) {
-    let token = state
-        .composio
-        .register_poll(&company_id, &connector_id, &state.shutdown);
+    let (poll_id, token) =
+        state
+            .composio
+            .register_poll(&company_id, &connector_id, &state.shutdown);
     let interval = state.composio.poll_interval;
     let deadline = Instant::now() + state.composio.poll_max;
     tokio::spawn(async move {
@@ -649,27 +684,31 @@ fn spawn_connect_poller(
         loop {
             tokio::select! {
                 biased;
-                () = token.cancelled() => return,
+                () = token.cancelled() => {
+                    state.composio.clear_poll(&company_id, &connector_id, poll_id);
+                    return;
+                }
                 () = tokio::time::sleep(interval) => {}
             }
-            if Instant::now() >= deadline {
-                finish_poll(
-                    &state,
-                    &company_id,
-                    &connector_id,
-                    &account_id,
-                    ComposioAccountStatus::Expired,
-                )
-                .await;
-                return;
-            }
+            let at_deadline = Instant::now() >= deadline;
             let api_key = {
                 let s = state.clone();
                 match tokio::task::spawn_blocking(move || open_api_key(&s.store, &s.connectors))
                     .await
                 {
                     Ok(Ok(Some(k))) => k,
-                    _ => return,
+                    _ => {
+                        finish_poll(
+                            &state,
+                            &company_id,
+                            &connector_id,
+                            &account_id,
+                            ComposioAccountStatus::Failed,
+                            poll_id,
+                        )
+                        .await;
+                        return;
+                    }
                 }
             };
             match client
@@ -678,14 +717,51 @@ fn spawn_connect_poller(
             {
                 Ok(info) => {
                     let mapped = map_account_status(&info.status);
-                    if mapped != ComposioAccountStatus::Pending {
-                        finish_poll(&state, &company_id, &connector_id, &account_id, mapped).await;
+                    if mapped == ComposioAccountStatus::Active {
+                        finish_poll(
+                            &state,
+                            &company_id,
+                            &connector_id,
+                            &account_id,
+                            ComposioAccountStatus::Active,
+                            poll_id,
+                        )
+                        .await;
+                        return;
+                    }
+                    // A sign-in that was never finished is never marked `expired` (Home's amber
+                    // "sign in again" is strictly for a confirmed expiry of an active account).
+                    if mapped != ComposioAccountStatus::Pending || at_deadline {
+                        finish_poll(
+                            &state,
+                            &company_id,
+                            &connector_id,
+                            &account_id,
+                            ComposioAccountStatus::Failed,
+                            poll_id,
+                        )
+                        .await;
                         return;
                     }
                 }
-                Err(f) if f.kind == zc::FailureKind::Cancelled => return,
+                Err(f) if f.kind == zc::FailureKind::Cancelled => {
+                    state.composio.clear_poll(&company_id, &connector_id, poll_id);
+                    return;
+                }
                 Err(_) => {
-                    // Transient network error while polling: try again next tick until deadline.
+                    if at_deadline {
+                        finish_poll(
+                            &state,
+                            &company_id,
+                            &connector_id,
+                            &account_id,
+                            ComposioAccountStatus::Failed,
+                            poll_id,
+                        )
+                        .await;
+                        return;
+                    }
+                    // Transient network/rate-limit/5xx error while polling: try again next tick until deadline.
                 }
             }
         }
@@ -698,6 +774,7 @@ async fn finish_poll(
     connector_id: &ConnectorId,
     account_id: &str,
     next_status: ComposioAccountStatus,
+    poll_id: u64,
 ) {
     let store = state.store.clone();
     let cid = company_id.clone();
@@ -738,7 +815,7 @@ async fn finish_poll(
             .engine
             .publish(company_id, Event::ConnectorUpdated { connector });
     }
-    state.composio.cancel_poll(company_id, connector_id);
+    state.composio.clear_poll(company_id, connector_id, poll_id);
 }
 
 async fn accounts(
@@ -866,23 +943,47 @@ async fn disconnect(
     if stored.connector.kind != ConnectorKind::Composio {
         return Err(RpcError::invalid("that connector is not a Composio toolkit").into());
     }
+    let mut remote_error: Option<String> = None;
     if let Some(account_id) = stored
         .connector
         .composio
         .as_ref()
         .and_then(|c| c.account_id.as_deref())
-        && let Ok(api_key) = require_key(state).await
     {
-        let client = state.connectors.gateway.composio_client();
-        let _ = client
-            .delete_connected_account(&api_key, account_id, cancel)
-            .await;
+        match require_key(state).await {
+            Ok(api_key) => {
+                let client = state.connectors.gateway.composio_client();
+                if let Err(err) = client
+                    .delete_connected_account(&api_key, account_id, cancel)
+                    .await
+                {
+                    tracing::warn!(
+                        connector = %stored.connector.id,
+                        kind = %enum_str(&err.kind),
+                        detail = %err.detail,
+                        "could not delete connected account at Composio during disconnect"
+                    );
+                    remote_error = Some(err.detail);
+                }
+            }
+            Err(_) => {
+                tracing::warn!(
+                    connector = %stored.connector.id,
+                    "no Composio API key set; could not delete connected account at Composio during disconnect"
+                );
+                remote_error = Some(
+                    "No Composio API key is set, so the connected account was not removed at Composio."
+                        .to_owned(),
+                );
+            }
+        }
     }
 
     let connector = {
         let store = state.store.clone();
         let company_id = p.company_id.clone();
         let connector_id = p.connector_id.clone();
+        let remote_error_for_db = remote_error.clone();
         blocking(move || {
             let db = store.company(&company_id)?;
             let updated = db.update_composio_connector(
@@ -894,12 +995,19 @@ async fn disconnect(
                     ..ComposioConnectorPatch::default()
                 },
             )?;
+            let mut details = json!({
+                "slug": updated.slug,
+                "remote_deleted": remote_error_for_db.is_none(),
+            });
+            if let Some(err) = remote_error_for_db {
+                details["remote_error"] = Value::String(err);
+            }
             let _ = db.add_activity(
                 &Actor::User,
                 "composio.disconnected",
                 "connector",
                 updated.id.as_str(),
-                json!({"slug": updated.slug}),
+                details,
             );
             Ok(updated)
         })
@@ -1127,15 +1235,11 @@ pub(crate) async fn check_and_mark_expired(
         .get_connected_account(&api_key, &account_id, &cancel)
         .await
     {
-        Ok(info) => matches!(
-            map_account_status(&info.status),
-            ComposioAccountStatus::Expired
-                | ComposioAccountStatus::Failed
-                | ComposioAccountStatus::Disconnected
-        ),
-        // HTTP 404 or 410 from Composio for the account itself means the account is gone/expired;
-        // HTTP 401/403 here would mean the project key itself failed, so don't mislabel one account.
-        Err(f) => f.kind == zc::FailureKind::Protocol || f.detail.contains("HTTP 404"),
+        Ok(info) => map_account_status(&info.status) == ComposioAccountStatus::Expired,
+        // Explicit HTTP 404 or 410 from Composio for this connected account confirms it is gone.
+        // 401/403 (project key issue), 429, 5xx, timeouts and unreadable answers are NOT confirmation
+        // and must leave the account status as it was.
+        Err(f) => f.kind == zc::FailureKind::NotFound,
     };
     if !should_mark_expired {
         return;

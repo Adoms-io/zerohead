@@ -643,31 +643,74 @@ pub(crate) fn set_credential(
 pub(crate) fn delete(state: &AppState, p: ConnectorsDeleteParams) -> Outcome<Empty> {
     let db = require_company(state, &p.company_id)?;
     let connector = db.get_connector(&p.connector_id)?;
+    let mut remote_delete_skipped: Option<&'static str> = None;
     if connector.kind == ConnectorKind::Composio {
         state.composio.cancel_poll(&p.company_id, &p.connector_id);
         if let Some(account_id) = connector
             .composio
             .as_ref()
             .and_then(|c| c.account_id.clone())
-            && let Ok(Some(api_key)) =
-                crate::composio::open_api_key(&state.store, &state.connectors)
         {
-            let client = state.connectors.gateway.composio_client();
-            let cancel = state.shutdown.child_token();
-            tokio::spawn(async move {
-                let _ = client
-                    .delete_connected_account(&api_key, &account_id, &cancel)
-                    .await;
-            });
+            match crate::composio::open_api_key(&state.store, &state.connectors) {
+                Ok(Some(api_key)) => {
+                    let client = state.connectors.gateway.composio_client();
+                    let cancel = state.shutdown.child_token();
+                    let store = state.store.clone();
+                    let company_id = p.company_id.clone();
+                    let connector_id = p.connector_id.clone();
+                    let slug = connector.slug.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = client
+                            .delete_connected_account(&api_key, &account_id, &cancel)
+                            .await
+                        {
+                            tracing::warn!(
+                                connector = %connector_id,
+                                kind = %enum_str(&err.kind),
+                                detail = %err.detail,
+                                "could not delete connected account at Composio when removing connector"
+                            );
+                            let detail = err.detail;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Ok(db) = store.company(&company_id) {
+                                    let _ = db.add_activity(
+                                        &Actor::System,
+                                        "composio.remote_delete_failed",
+                                        "connector",
+                                        connector_id.as_str(),
+                                        json!({"slug": slug, "error": detail}),
+                                    );
+                                }
+                            })
+                            .await;
+                        }
+                    });
+                }
+                Ok(None) => {
+                    tracing::warn!(
+                        connector = %p.connector_id,
+                        "no Composio API key set; skipped deleting connected account at Composio when removing connector"
+                    );
+                    remote_delete_skipped = Some("no Composio API key is set");
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        connector = %p.connector_id,
+                        detail = %err.message,
+                        "could not open Composio API key; skipped deleting connected account at Composio when removing connector"
+                    );
+                    remote_delete_skipped = Some("Composio API key could not be opened");
+                }
+            }
         }
     }
     db.delete_connector(&p.connector_id)?;
-    log_activity(
-        &db,
-        "connector.deleted",
-        &p.connector_id,
-        json!({"slug": connector.slug}),
-    );
+    let mut details = json!({"slug": connector.slug});
+    if let Some(reason) = remote_delete_skipped {
+        details["remote_deleted"] = Value::Bool(false);
+        details["remote_error"] = Value::String(reason.to_owned());
+    }
+    log_activity(&db, "connector.deleted", &p.connector_id, details);
     state.engine.publish(
         &p.company_id,
         Event::ConnectorDeleted {

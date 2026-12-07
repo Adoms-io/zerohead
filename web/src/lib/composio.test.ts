@@ -12,7 +12,7 @@ describe("composio helpers", () => {
     expect(describeAccountStatus("active")).toBe("Connected");
     expect(describeAccountStatus("pending")).toBe("Waiting for sign-in");
     expect(describeAccountStatus("expired")).toBe("Sign-in expired");
-    expect(describeAccountStatus("failed")).toBe("Sign-in failed");
+    expect(describeAccountStatus("failed")).toBe("Sign-in not finished");
     expect(describeAccountStatus("disconnected")).toBe("Disconnected");
   });
 

@@ -276,6 +276,29 @@ async fn composio_gateway_enforces_grants_approvals_pinned_versions_and_redactio
     assert_eq!(again.outcome, CallOutcome::Denied(Denial::ApprovalUsed));
     assert_eq!(standin.executions().len(), 2);
 
+    // Tampering with approved arguments or the tool name is refused without spending the claim.
+    let mut changed_args = req.clone();
+    changed_args.arguments = json!({"to": "attacker@example.test", "subject": "Hi"});
+    let mismatch_args = gateway
+        .call_approved(&access, &changed_args, || async { true }, &cancel)
+        .await;
+    assert_eq!(
+        mismatch_args.outcome,
+        CallOutcome::Denied(Denial::ApprovalMismatch)
+    );
+    assert_eq!(standin.executions().len(), 2);
+
+    let mut other_tool = req.clone();
+    other_tool.tool = "GMAIL_FETCH_EMAILS".into();
+    let mismatch_tool = gateway
+        .call_approved(&access, &other_tool, || async { true }, &cancel)
+        .await;
+    assert_eq!(
+        mismatch_tool.outcome,
+        CallOutcome::Denied(Denial::ApprovalMismatch)
+    );
+    assert_eq!(standin.executions().len(), 2);
+
     // 4. Pinned version isolation: adding a new version with a new tool does not expose it until pinned version updates.
     standin.add_version(
         "gmail",
@@ -374,4 +397,196 @@ fn slack_and_google_workspace_presets_are_retired_and_github_stays() {
     let list = presets();
     let ids: Vec<&str> = list.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(ids, ["github"]);
+}
+
+#[tokio::test]
+async fn composio_failure_modes_never_retry_never_leak_and_use_plain_words() {
+    use composio_standin::Fault;
+    use zerohead_connectors::Stage;
+
+    let key = made_up_key();
+    let standin = ComposioStandin::start(&key).await;
+    let short_limits = Limits {
+        connect_timeout: Duration::from_millis(80),
+        list_timeout: Duration::from_secs(5),
+        call_timeout: Duration::from_millis(80),
+        ..Limits::default()
+    };
+    let client = ComposioClient::for_test(standin.url.clone(), short_limits.clone()).unwrap();
+    let cancel = CancellationToken::new();
+    let plain = "Composio could not be reached. Try again later.";
+
+    // 1. Key check failure modes: 401, 429, 500, 503, timeout, bad JSON, unreadable JSON.
+    for (label, fault, expected_kind, expect_plain) in [
+        ("401", Fault::Unauthorized, FailureKind::Unauthorized, false),
+        ("429", Fault::RateLimited, FailureKind::Unreachable, true),
+        ("500", Fault::ServerError(500), FailureKind::Unreachable, true),
+        ("503", Fault::ServerError(503), FailureKind::Unreachable, true),
+        ("timeout", Fault::DelayMs(300), FailureKind::TimedOut, true),
+        ("bad_json", Fault::BadJson, FailureKind::Protocol, true),
+        ("unreadable_json", Fault::UnreadableJson, FailureKind::Protocol, true),
+    ] {
+        standin.set_toolkits_fault(Some(fault));
+        let err = client
+            .verify_key(&Secret::new(&key), &cancel)
+            .await
+            .expect_err(&format!("verify_key should fail on {label}"));
+        assert_eq!(err.kind, expected_kind, "verify_key kind for {label}");
+        assert!(!err.detail.contains(&key), "verify_key leaked key on {label}");
+        if expect_plain {
+            assert_eq!(err.detail, plain, "verify_key wording for {label}");
+        }
+    }
+    standin.set_toolkits_fault(None);
+
+    // Set up an active Gmail account.
+    let ac = client
+        .ensure_managed_auth_config(&Secret::new(&key), "gmail", &cancel)
+        .await
+        .unwrap();
+    let link = client
+        .create_connect_link(&Secret::new(&key), &ac, "zh-cmp_1", &cancel)
+        .await
+        .unwrap();
+    standin.set_account_status(&link.connected_account_id, "ACTIVE");
+
+    // 2. Account get failure modes: 401, 404, 410, 429, 500, timeout, bad JSON, unreadable JSON.
+    for (label, fault, expected_kind) in [
+        ("401", Fault::Unauthorized, FailureKind::Unauthorized),
+        ("404", Fault::NotFound, FailureKind::NotFound),
+        ("410", Fault::Gone, FailureKind::NotFound),
+        ("429", Fault::RateLimited, FailureKind::Unreachable),
+        ("500", Fault::ServerError(500), FailureKind::Unreachable),
+        ("timeout", Fault::DelayMs(300), FailureKind::TimedOut),
+        ("bad_json", Fault::BadJson, FailureKind::Protocol),
+        ("unreadable_json", Fault::UnreadableJson, FailureKind::Protocol),
+    ] {
+        standin.set_account_get_fault(Some(fault));
+        let err = client
+            .get_connected_account(&Secret::new(&key), &link.connected_account_id, &cancel)
+            .await
+            .expect_err(&format!("get_connected_account should fail on {label}"));
+        assert_eq!(err.kind, expected_kind, "get_connected_account kind for {label}");
+        assert!(
+            !err.detail.contains(&key),
+            "get_connected_account leaked key on {label}"
+        );
+    }
+    standin.set_account_get_fault(None);
+
+    // 3. Tool execution failure modes: 429, 500, 503, timeout, bad JSON, unreadable JSON.
+    let gateway = Gateway::with_composio_base_url(short_limits, standin.url.clone()).unwrap();
+    let connector = composio_connector(
+        "c_gmail",
+        "gmail",
+        "Gmail",
+        "gmail",
+        "20260101_00",
+        Some(&link.connected_account_id),
+        ApprovalRule::Never,
+        &key,
+    );
+    let access = Access::new(
+        vec![connector],
+        vec![Grant {
+            agent_id: "agent_1".into(),
+            connector_id: "c_gmail".into(),
+            scope: GrantScope::Tools(BTreeSet::from(["GMAIL_FETCH_EMAILS".to_owned()])),
+        }],
+    )
+    .unwrap();
+
+    for (label, mode, expected_status, expected_kind) in [
+        ("429", ExecuteMode::RateLimited, CallStatus::Failed, FailureKind::Unreachable),
+        ("500", ExecuteMode::ServerError(500), CallStatus::Failed, FailureKind::Unreachable),
+        ("503", ExecuteMode::ServerError(503), CallStatus::Failed, FailureKind::Unreachable),
+        ("timeout", ExecuteMode::DelayMs(300), CallStatus::TimedOut, FailureKind::TimedOut),
+        ("bad_json", ExecuteMode::BadJson, CallStatus::Failed, FailureKind::Protocol),
+        ("unreadable_json", ExecuteMode::UnreadableJson, CallStatus::Failed, FailureKind::Protocol),
+    ] {
+        standin.clear_executions();
+        standin.set_execute_mode(mode);
+        let report = gateway
+            .call(
+                &access,
+                CallRequest {
+                    agent_id: "agent_1".into(),
+                    tool: "x_gmail_GMAIL_FETCH_EMAILS".into(),
+                    arguments: json!({"q": "test"}),
+                },
+                &cancel,
+            )
+            .await;
+        assert_eq!(report.record.status, expected_status, "status for {label}");
+        assert_eq!(
+            standin.executions().len(),
+            1,
+            "execute must not retry on {label}"
+        );
+        let CallOutcome::Failed(ref failure) = report.outcome else {
+            panic!("expected Failed for {label}, got {:?}", report.outcome);
+        };
+        assert_eq!(failure.kind, expected_kind, "failure kind for {label}");
+        assert_eq!(failure.detail, plain, "failure detail for {label}");
+        let (agent_text, is_error) = report.outcome.for_agent();
+        assert!(is_error, "agent error flag for {label}");
+        assert!(
+            agent_text.contains(plain),
+            "agent text for {label} should contain plain words, got: {agent_text}"
+        );
+        assert!(
+            !agent_text.contains(".."),
+            "agent text for {label} should not end with double period: {agent_text}"
+        );
+        assert!(
+            !agent_text.contains(&key),
+            "agent text leaked key on {label}"
+        );
+    }
+
+    // 4. Disconnected connector refuses locally before Stage::Call and sends nothing to execute.
+    standin.clear_executions();
+    standin.set_execute_mode(ExecuteMode::Normal);
+    let disconnected = composio_connector(
+        "c_gmail",
+        "gmail",
+        "Gmail",
+        "gmail",
+        "20260101_00",
+        None,
+        ApprovalRule::Never,
+        &key,
+    );
+    let disconnected_access = Access::new(
+        vec![disconnected],
+        vec![Grant {
+            agent_id: "agent_1".into(),
+            connector_id: "c_gmail".into(),
+            scope: GrantScope::Tools(BTreeSet::from(["GMAIL_FETCH_EMAILS".to_owned()])),
+        }],
+    )
+    .unwrap();
+    let local_refusal = gateway
+        .call(
+            &disconnected_access,
+            CallRequest {
+                agent_id: "agent_1".into(),
+                tool: "x_gmail_GMAIL_FETCH_EMAILS".into(),
+                arguments: json!({}),
+            },
+            &cancel,
+        )
+        .await;
+    assert!(
+        standin.executions().is_empty(),
+        "disconnected call must not hit execute"
+    );
+    let CallOutcome::Failed(ref failure) = local_refusal.outcome else {
+        panic!("expected Failed for disconnected connector");
+    };
+    assert_eq!(
+        failure.stage,
+        Stage::Connect,
+        "local not-signed-in refusal must not report Stage::Call"
+    );
 }

@@ -344,6 +344,12 @@ function ComposioHeader({
         </InlineAlert>
       ) : null}
 
+      {composio.account_status === "failed" ? (
+        <p className="rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-3 text-xs text-[var(--text-secondary)]">
+          Sign-in was not finished. Start sign-in again to connect {connector.name}.
+        </p>
+      ) : null}
+
       <div className="flex flex-wrap items-center gap-2">
         <Button
           size="sm"
@@ -356,7 +362,9 @@ function ComposioHeader({
             ? "Opening…"
             : composio.account_status === "disconnected"
               ? "Connect"
-              : "Reconnect"}
+              : composio.account_status === "failed"
+                ? "Start sign-in again"
+                : "Reconnect"}
         </Button>
 
         {canDisconnect && !confirmDisconnect ? (

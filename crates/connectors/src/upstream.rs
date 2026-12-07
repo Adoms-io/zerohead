@@ -62,6 +62,8 @@ pub enum FailureKind {
     Cancelled,
     /// The server refused the credential, or it has expired.
     Unauthorized,
+    /// The server reported that the requested resource does not exist or is gone (HTTP 404/410).
+    NotFound,
     /// The server could not be reached, or the connection broke.
     Unreachable,
     /// The server answered with something that is not the protocol, or with a protocol error.
@@ -394,6 +396,13 @@ impl Upstream {
                 );
                 if !listed.tools.iter().any(|t| t.name == tool) {
                     return Ok(None);
+                }
+                if target.connected_account_id.is_none() {
+                    return Err(Failure::new(
+                        FailureKind::Unauthorized,
+                        Stage::Connect,
+                        "this toolkit is not signed in; connect or reconnect it in Connectors",
+                    ));
                 }
                 progress.enter(Stage::Call);
                 let out = client

@@ -207,6 +207,30 @@ impl Server {
         Self::start_inner(config, connectors, composio).await
     }
 
+    /// Test-only constructor that also shortens the Connect Link poll deadline.
+    #[cfg(feature = "test-composio")]
+    pub async fn start_with_composio_poll_for_test(
+        config: Config,
+        connector_limits: zerohead_connectors::Limits,
+        composio_base_url: String,
+        poll_interval: Duration,
+        poll_max: Duration,
+    ) -> Result<Self, ServerError> {
+        let connectors = Arc::new(
+            connectors::ConnectorRuntime::with_composio_base_url(
+                &config.home,
+                connector_limits,
+                composio_base_url,
+            )
+            .map_err(ServerError::Connectors)?,
+        );
+        let composio = Arc::new(composio::ComposioRuntime::with_poll_for_test(
+            poll_interval,
+            poll_max,
+        ));
+        Self::start_inner(config, connectors, composio).await
+    }
+
     async fn start_inner(
         config: Config,
         connectors: Arc<connectors::ConnectorRuntime>,

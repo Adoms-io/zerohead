@@ -154,6 +154,13 @@ export default defineConfig(({ mode }) => {
     setupFiles: ["./src/test/setup.ts"],
     globals: true,
     css: false,
+    // Cap parallel jsdom forks so the single-threaded Vite transform server is not starved
+    // while lazy route chunks load during tests (e.g. App.reconnect.test.tsx).
+    poolOptions: {
+      forks: {
+        maxForks: 4,
+      },
+    },
     exclude: ["e2e/**", "node_modules/**", "dist/**"],
   },
 };

@@ -19,6 +19,9 @@ use crate::upstream::{Failure, FailureKind, Stage};
 /// The fixed Composio API origin in all production and release builds.
 pub const COMPOSIO_BASE_URL: &str = "https://backend.composio.dev";
 
+/// Plain-word error surfaced when Composio returns 429, 5xx, times out, or sends an unreadable answer.
+pub const COMPOSIO_UNREACHABLE_MSG: &str = "Composio could not be reached. Try again later.";
+
 /// Toolkits surfaced by name before searching (`plan/11` §9 Q6).
 pub const FEATURED_TOOLKITS: &[&str] = &[
     "gmail",
@@ -156,7 +159,7 @@ impl ComposioClient {
     ) -> Result<(), Failure> {
         let url = format!("{}/api/v3/toolkits?limit=1", self.base_url);
         let redactor = Redactor::new([api_key]);
-        let _ = self
+        let body = self
             .get_json(
                 &url,
                 api_key,
@@ -166,6 +169,9 @@ impl ComposioClient {
                 cancel,
             )
             .await?;
+        if !body["items"].is_array() {
+            return Err(Failure::protocol(Stage::Connect, COMPOSIO_UNREACHABLE_MSG));
+        }
         Ok(())
     }
 
@@ -463,9 +469,8 @@ impl ComposioClient {
                 cancel,
             )
             .await?;
-        parse_account(&body).ok_or_else(|| {
-            Failure::protocol(Stage::Connect, "Composio returned an unreadable account")
-        })
+        parse_account(&body)
+            .ok_or_else(|| Failure::protocol(Stage::Connect, COMPOSIO_UNREACHABLE_MSG))
     }
 
     /// Lists connected accounts for one company (`zh-<company_id>`).
@@ -603,14 +608,14 @@ impl ComposioClient {
         let Some(ref account_id) = target.connected_account_id else {
             return Err(Failure::new_pub(
                 FailureKind::Unauthorized,
-                Stage::Call,
+                Stage::Connect,
                 "this toolkit is not signed in; connect or reconnect it in Connectors",
             ));
         };
         let mut url = reqwest::Url::parse(&format!("{}/api/v3.1/tools/execute", self.base_url))
-            .map_err(|_| Failure::protocol(Stage::Call, "invalid Composio address"))?;
+            .map_err(|_| Failure::protocol(Stage::Connect, "invalid Composio address"))?;
         url.path_segments_mut()
-            .map_err(|()| Failure::protocol(Stage::Call, "invalid Composio address"))?
+            .map_err(|()| Failure::protocol(Stage::Connect, "invalid Composio address"))?
             .push(tool_slug);
 
         let payload = json!({
@@ -631,7 +636,9 @@ impl ComposioClient {
             )
             .await?;
 
-        let successful = body["successful"].as_bool().unwrap_or(true);
+        let Some(successful) = body.get("successful").and_then(Value::as_bool) else {
+            return Err(Failure::protocol(Stage::Call, COMPOSIO_UNREACHABLE_MSG));
+        };
         if successful {
             let data = &body["data"];
             if data.is_null() {
@@ -756,7 +763,7 @@ async fn send_bounded(
             Err(_) => Err(Failure::new_pub(
                 FailureKind::TimedOut,
                 stage,
-                format!("Composio did not answer within {} seconds", timeout.as_secs_f32()),
+                COMPOSIO_UNREACHABLE_MSG,
             )),
         }
     }
@@ -774,6 +781,37 @@ fn parse_json_response(
             "Composio refused the credential: the API key or connected account is wrong or has expired",
         ));
     }
+    if resp.status == 429 || (500..600).contains(&resp.status) {
+        return Err(Failure::new_pub(
+            FailureKind::Unreachable,
+            stage,
+            COMPOSIO_UNREACHABLE_MSG,
+        ));
+    }
+    if resp.status == 404 || resp.status == 410 {
+        if let Ok(val) = serde_json::from_slice::<Value>(&resp.bytes)
+            && let Some(msg) = val["error"]["message"]
+                .as_str()
+                .or_else(|| val["error"].as_str())
+                .or_else(|| val["message"].as_str())
+        {
+            let shown = redactor.show(msg, Shape::Line, MAX_DETAIL);
+            let mut text = shown.text;
+            if shown.cut {
+                text.push('…');
+            }
+            return Err(Failure::new_pub(
+                FailureKind::NotFound,
+                stage,
+                format!("Composio answered HTTP {}: {text}", resp.status),
+            ));
+        }
+        return Err(Failure::new_pub(
+            FailureKind::NotFound,
+            stage,
+            format!("Composio answered HTTP {}", resp.status),
+        ));
+    }
     if !(200..300).contains(&resp.status) {
         // Only quote short JSON error message if present, redacted through the one door.
         if let Ok(val) = serde_json::from_slice::<Value>(&resp.bytes)
@@ -788,11 +826,7 @@ fn parse_json_response(
                 text.push('…');
             }
             return Err(Failure::new_pub(
-                if resp.status == 410 {
-                    FailureKind::Unauthorized
-                } else {
-                    FailureKind::Protocol
-                },
+                FailureKind::Protocol,
                 stage,
                 format!("Composio answered HTTP {}: {text}", resp.status),
             ));
@@ -800,7 +834,7 @@ fn parse_json_response(
         return Err(status_failure(resp.status, stage));
     }
     serde_json::from_slice(&resp.bytes)
-        .map_err(|_| Failure::protocol(stage, "Composio's answer was not valid JSON"))
+        .map_err(|_| Failure::protocol(stage, COMPOSIO_UNREACHABLE_MSG))
 }
 
 fn status_failure(status: u16, stage: Stage) -> Failure {
@@ -809,6 +843,16 @@ fn status_failure(status: u16, stage: Stage) -> Failure {
             FailureKind::Unauthorized,
             stage,
             "Composio refused the credential: the API key or connected account is wrong or has expired",
+        ),
+        404 | 410 => Failure::new_pub(
+            FailureKind::NotFound,
+            stage,
+            format!("Composio answered HTTP {status}"),
+        ),
+        429 | 500..=599 => Failure::new_pub(
+            FailureKind::Unreachable,
+            stage,
+            COMPOSIO_UNREACHABLE_MSG,
         ),
         _ => Failure::new_pub(
             FailureKind::Unreachable,
@@ -819,14 +863,12 @@ fn status_failure(status: u16, stage: Stage) -> Failure {
 }
 
 fn network_failure(error: &reqwest::Error, stage: Stage) -> Failure {
-    let detail = if error.is_connect() {
-        "could not connect to Composio"
-    } else if error.is_timeout() {
-        "Composio did not answer in time"
+    let kind = if error.is_timeout() {
+        FailureKind::TimedOut
     } else {
-        "the connection to Composio broke"
+        FailureKind::Unreachable
     };
-    Failure::new_pub(FailureKind::Unreachable, stage, detail)
+    Failure::new_pub(kind, stage, COMPOSIO_UNREACHABLE_MSG)
 }
 
 fn parse_toolkit(raw: &Value, redactor: &Redactor) -> Option<ComposioToolkitInfo> {
@@ -910,13 +952,16 @@ fn parse_account(raw: &Value) -> Option<ComposioAccountInfo> {
     if id.is_empty() {
         return None;
     }
+    let status = raw["status"].as_str()?.trim().to_owned();
+    if status.is_empty() {
+        return None;
+    }
     let user_id = raw["user_id"].as_str().unwrap_or("").to_owned();
     let toolkit_slug = raw["toolkit"]["slug"]
         .as_str()
         .or_else(|| raw["toolkit_slug"].as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let status = raw["status"].as_str().unwrap_or("UNKNOWN").to_owned();
     let auth_config_id = raw["auth_config"]["id"].as_str().map(str::to_owned);
     let auth_scheme = raw["auth_config"]["auth_scheme"]
         .as_str()
