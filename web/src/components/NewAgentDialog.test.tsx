@@ -1,11 +1,11 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import type { Agent, HarnessInfo } from "../api/types";
 import { AgentDetailPage } from "../pages/AgentDetailPage";
 import { AgentsPage } from "../pages/AgentsPage";
 import { HomePage } from "../pages/HomePage";
-import { ADA, renderInShell } from "../test/harness";
+import { ADA, COMPANY, NEVER_ANSWERED, renderInShell } from "../test/harness";
 
 const ROUTES = [
   { index: true, element: <HomePage /> },
@@ -58,313 +58,239 @@ const NONE_CONNECTED = [
   harness("codex", "Codex", "not_installed"),
 ];
 
-describe("NewAgentDialog and agent onboarding", () => {
-  it("walks all three steps, defaults reports_to to the first root, and creates with introduce: true", async () => {
+describe("NewAgentDialog: the New agent sheet", () => {
+  const CREATED: Agent = {
+    ...ADA,
+    id: "agent-3",
+    name: "Cy",
+    title: "Writes backend tests",
+    reports_to: null,
+    adapter: "codex",
+  };
+
+  async function openSheet(options: {
+    agents?: Agent[];
+    harnesses?: HarnessInfo[];
+    level?: number;
+    create?: (params: Record<string, unknown>) => unknown;
+  }) {
     const user = userEvent.setup();
     const sent: Record<string, unknown>[] = [];
-    const created: Agent = {
-      ...ADA,
-      id: "agent-3",
-      name: "Cy",
-      title: "Writes backend tests",
-      reports_to: ADA.id,
-      adapter: "codex",
-    };
-
-    const { router } = await renderInShell({
+    let created: Agent = CREATED;
+    const rendered = await renderInShell({
       entry: "/agents",
       routes: ROUTES,
-      serverApiLevel: 6,
+      serverApiLevel: options.level ?? 10,
       handlers: {
-        "agents.list": () => ({ agents: [ADA, BO] }),
+        "agents.list": () => ({ agents: options.agents ?? [ADA, BO] }),
         "agents.get": () => ({ agent: created }),
-        "harness.list": () => ({ harnesses: TWO_CONNECTED }),
+        "harness.list": () => ({ harnesses: options.harnesses ?? TWO_CONNECTED }),
         "agents.create": (params) => {
           sent.push(params);
+          if (options.create) return options.create(params);
+          created = { ...CREATED, independent: params.independent === true };
           return { agent: created };
         },
       },
     });
-
     await user.click(await screen.findByRole("button", { name: "New agent" }));
-    const dialog = await screen.findByRole("dialog");
-    expect(dialog).toHaveAttribute("data-fullscreen", "true");
-    expect(within(dialog).getByRole("heading", { name: "What should it do?" })).toBeInTheDocument();
-    expect(within(dialog).getByText("1 of 3")).toBeInTheDocument();
-    expect(within(dialog).getByTestId("onboard-progress")).toHaveAttribute("data-progress", "1/3");
-    expect(within(dialog).getByRole("button", { name: "More settings" })).toBeInTheDocument();
-    expect(within(dialog).getByLabelText("Name")).toHaveFocus();
+    const sheet = await screen.findByRole("dialog", { name: "New agent" });
+    return { user, sent, sheet, ...rendered };
+  }
 
-    await user.type(within(dialog).getByLabelText("Name"), "Cy");
-    await user.type(within(dialog).getByLabelText("What it does"), "Writes backend tests");
-    await user.click(within(dialog).getByRole("button", { name: "Next" }));
-
-    // Step 2: square icon cards in an accessible radiogroup (no HTTP or process, no radio inputs).
-    expect(within(dialog).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
-    expect(within(dialog).getByText("2 of 3")).toBeInTheDocument();
-    expect(within(dialog).getByTestId("onboard-progress")).toHaveAttribute("data-progress", "2/3");
-    const group = within(dialog).getByRole("radiogroup", { name: "Which tool runs it?" });
-    expect(group.querySelector('input[type="radio"]')).toBeNull();
-    const claudeCard = within(group).getByRole("radio", { name: "Claude Code" });
-    const codexCard = within(group).getByRole("radio", { name: "Codex" });
-    expect(claudeCard).toHaveAttribute("aria-checked", "true");
-    expect(claudeCard).toHaveAttribute("data-selected", "true");
-    expect(codexCard).toHaveAttribute("aria-checked", "false");
-    expect(claudeCard.querySelector("svg[aria-hidden='true']")).not.toBeNull();
-    expect(within(group).queryByText("Cursor")).toBeNull();
-    expect(within(group).queryByText("HTTP")).toBeNull();
-    expect(within(group).queryByText("Process")).toBeNull();
-    // Description line sits below the grid for the selected tool only, not inside the card.
-    expect(claudeCard.textContent).toBe("Claude Code");
-    expect(within(dialog).getByTestId("onboard-tool-status")).toHaveTextContent(/Connected/);
-
-    // Arrow keys move the selection and focus; Space and Enter pick a card.
-    claudeCard.focus();
-    await user.keyboard("{ArrowRight}");
-    expect(codexCard).toHaveAttribute("aria-checked", "true");
-    expect(codexCard).toHaveAttribute("data-selected", "true");
-    expect(codexCard).toHaveFocus();
-    await user.keyboard("{ArrowLeft}");
-    expect(claudeCard).toHaveAttribute("aria-checked", "true");
-    expect(claudeCard).toHaveFocus();
-    await user.keyboard("{ArrowDown}");
-    expect(codexCard).toHaveAttribute("aria-checked", "true");
-    await user.keyboard(" ");
-    expect(codexCard).toHaveAttribute("aria-checked", "true");
-    await user.keyboard("{Enter}");
-    expect(codexCard).toHaveAttribute("aria-checked", "true");
-    // Pressing Enter on the card picks it and does not skip past step 2.
-    expect(within(dialog).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
-
-    await user.click(within(dialog).getByRole("button", { name: "Next" }));
-
-    // Step 3: reports to, defaulting to the first root (Ada).
-    expect(within(dialog).getByRole("heading", { name: "Who does it report to?" })).toBeInTheDocument();
-    expect(within(dialog).getByText("3 of 3")).toBeInTheDocument();
-    expect(within(dialog).getByTestId("onboard-progress")).toHaveAttribute("data-progress", "3/3");
-    expect(within(dialog).getByRole("radio", { name: /Ada/ })).toBeChecked();
-    expect(within(dialog).getByRole("radio", { name: /Bo/ })).not.toBeChecked();
-    expect(
-      within(dialog).getByText(/reading your company's memory and writing its own instructions/i),
-    ).toBeInTheDocument();
-
-    await user.click(within(dialog).getByRole("button", { name: "Create" }));
-    await waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]).toEqual({
-      company_id: "comp-1",
-      name: "Cy",
-      title: "Writes backend tests",
-      reports_to: ADA.id,
-      adapter: "codex",
-      trust: "trusted",
-      introduce: true,
-    });
-    expect("adapter_config" in sent[0]!).toBe(false);
-    expect("heartbeat_interval_s" in sent[0]!).toBe(false);
-    expect("instructions" in sent[0]!).toBe(false);
-
-    // Meet screen after Create: working face, plain line, Open Cy and Done.
-    expect(await within(dialog).findByRole("heading", { name: "Meet Cy" })).toBeInTheDocument();
-    expect(within(dialog).getByTestId("onboard-progress")).toHaveAttribute("data-progress", "done");
-    expect(
-      within(dialog).getByText("It starts by reading your company's memory and writing its own instructions."),
-    ).toBeInTheDocument();
-    expect(dialog.querySelector(".face[data-ring='working']")).not.toBeNull();
-    expect(within(dialog).getByRole("button", { name: "Done" })).toBeInTheDocument();
-
-    await user.click(within(dialog).getByRole("button", { name: "Open Cy" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    await waitFor(() => expect(router.state.location.pathname).toBe("/agents/agent-3"));
-  });
-
-  it("skips step 2 when exactly one tool is connected and skips step 3 when there are no agents", async () => {
-    const user = userEvent.setup();
-    const sent: Record<string, unknown>[] = [];
-
-    await renderInShell({
-      entry: "/agents",
-      routes: ROUTES,
-      serverApiLevel: 6,
-      handlers: {
-        "agents.list": () => ({ agents: [] }),
-        "harness.list": () => ({ harnesses: ONE_CONNECTED }),
-        "agents.create": (params) => {
-          sent.push(params);
-          return { agent: { ...ADA, name: String(params.name), title: String(params.title) } };
-        },
-      },
-    });
-
-    await user.click(await screen.findByRole("button", { name: "New agent" }));
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByRole("heading", { name: "What should it do?" })).toBeInTheDocument();
-    expect(within(dialog).getByText("1 of 1")).toBeInTheDocument();
-    expect(
-      within(dialog).getByText(/reading your company's memory and writing its own instructions/i),
-    ).toBeInTheDocument();
-
-    await user.type(within(dialog).getByLabelText("Name"), "Ada");
-    await user.type(within(dialog).getByLabelText("What it does"), "Builds the product");
-    await user.click(within(dialog).getByRole("button", { name: "Create" }));
-
-    await waitFor(() => expect(sent).toHaveLength(1));
-    expect(sent[0]).toEqual({
-      company_id: "comp-1",
-      name: "Ada",
-      title: "Builds the product",
-      adapter: "claude_code",
-      trust: "trusted",
-      introduce: true,
-    });
-    expect(await within(dialog).findByRole("heading", { name: "Meet Ada" })).toBeInTheDocument();
-    await user.click(within(dialog).getByRole("button", { name: "Done" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  });
-
-  it("marks reduced motion on the flow and switches steps at once under prefers-reduced-motion", async () => {
-    const origMatchMedia = window.matchMedia;
-    window.matchMedia = ((query: string) => ({
-      matches: query === "(prefers-reduced-motion: reduce)",
-      media: query,
-      onchange: null,
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      addListener: () => {},
-      removeListener: () => {},
-      dispatchEvent: () => false,
-    })) as typeof window.matchMedia;
-    try {
-      const user = userEvent.setup();
-      await renderInShell({
-        entry: "/agents",
-        routes: ROUTES,
-        serverApiLevel: 6,
-        handlers: {
-          "agents.list": () => ({ agents: [ADA] }),
-          "harness.list": () => ({ harnesses: TWO_CONNECTED }),
-        },
-      });
-
-      await user.click(await screen.findByRole("button", { name: "New agent" }));
-      const dialog = await screen.findByRole("dialog");
-      expect(dialog).toHaveAttribute("data-reduced-motion", "true");
-
-      await user.type(within(dialog).getByLabelText("Name"), "Cy");
-      await user.type(within(dialog).getByLabelText("What it does"), "Writes tests");
-      await user.click(within(dialog).getByRole("button", { name: "Next" }));
-
-      expect(within(dialog).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
-      // No outgoing transition layer when reduced motion is active.
-      expect(dialog.querySelector("[data-step-phase='out']")).toBeNull();
-    } finally {
-      window.matchMedia = origMatchMedia;
+  it("is one small sheet: name, a line, the tool chips, Reports to You, More settings and Create", async () => {
+    const { user, sheet } = await openSheet({});
+    expect(sheet).not.toHaveAttribute("data-fullscreen");
+    expect(within(sheet).getByLabelText("Name")).toHaveFocus();
+    expect(within(sheet).getByLabelText("Name")).toHaveAttribute("placeholder", "Name");
+    expect(within(sheet).getByLabelText("What it does")).toHaveAttribute(
+      "placeholder",
+      "What it does, in a few words",
+    );
+    // No step bars, no Cancel, Back or Next.
+    for (const gone of ["Cancel", "Back", "Next", "Done"]) {
+      expect(within(sheet).queryByRole("button", { name: gone })).toBeNull();
     }
+    expect(within(sheet).queryByText(/of 3/)).toBeNull();
+    expect(within(sheet).getByRole("button", { name: "More settings" })).toBeInTheDocument();
+    const create = within(sheet).getByRole("button", { name: "Create" });
+    expect(create).toBeDisabled();
+
+    // The face follows the name.
+    await user.type(within(sheet).getByLabelText("Name"), "cy");
+    expect(sheet.querySelector(".face")).toHaveTextContent("C");
+    expect(create).toBeDisabled();
+    await user.type(within(sheet).getByLabelText("What it does"), "Writes backend tests");
+    expect(create).toBeEnabled();
+
+    // The tool chips: connected tools only, the first chosen, with its limit under them.
+    const chips = within(sheet).getByRole("radiogroup", { name: "Runs on" });
+    expect(within(chips).getAllByRole("radio")).toHaveLength(2);
+    const claude = within(chips).getByRole("radio", { name: "Claude Code" });
+    const codex = within(chips).getByRole("radio", { name: "Codex" });
+    expect(claude).toHaveAttribute("aria-checked", "true");
+    expect(within(sheet).getByTestId("limit-note")).toHaveTextContent(/five-hour and seven-day/);
+    await user.click(codex);
+    expect(codex).toHaveAttribute("aria-checked", "true");
+    expect(within(sheet).getByTestId("limit-note")).toHaveTextContent(/Codex reports no price/);
+    // Arrow keys move the choice.
+    codex.focus();
+    await user.keyboard("{ArrowLeft}");
+    expect(claude).toHaveAttribute("aria-checked", "true");
+    expect(claude).toHaveFocus();
+
+    // Reports to You by default, and the switch under it, off.
+    expect(within(sheet).getByRole("button", { name: /Reports to You/ })).toBeInTheDocument();
+    expect(within(sheet).getByRole("switch", { name: /Works on its own/ })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
   });
 
-  it("skips only step 2 when one tool is connected and agents already exist", async () => {
-    const user = userEvent.setup();
-    await renderInShell({
-      entry: "/agents",
-      routes: ROUTES,
-      serverApiLevel: 6,
-      handlers: {
-        "agents.list": () => ({ agents: [ADA] }),
-        "harness.list": () => ({ harnesses: ONE_CONNECTED }),
+  it("creates with one agents.create {introduce: true}, closes and opens the new agent's page", async () => {
+    const { user, sent, sheet, router } = await openSheet({});
+    await user.type(within(sheet).getByLabelText("Name"), "Cy");
+    await user.type(within(sheet).getByLabelText("What it does"), "Writes backend tests");
+    await user.click(within(sheet).getByRole("radio", { name: "Codex" }));
+    await user.click(within(sheet).getByRole("button", { name: "Create" }));
+
+    await waitFor(() => expect(router.state.location.pathname).toBe("/agents/agent-3"));
+    expect(screen.queryByRole("dialog", { name: "New agent" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: /Discard/ })).toBeNull();
+    expect(sent).toEqual([
+      {
+        company_id: COMPANY.id,
+        name: "Cy",
+        title: "Writes backend tests",
+        adapter: "codex",
+        trust: "trusted",
+        introduce: true,
       },
-    });
-
-    await user.click(await screen.findByRole("button", { name: "New agent" }));
-    const dialog = await screen.findByRole("dialog");
-    expect(within(dialog).getByText("1 of 2")).toBeInTheDocument();
-    await user.type(within(dialog).getByLabelText("Name"), "Bo");
-    await user.type(within(dialog).getByLabelText("What it does"), "Designs screens");
-    await user.click(within(dialog).getByRole("button", { name: "Next" }));
-
-    expect(within(dialog).getByRole("heading", { name: "Who does it report to?" })).toBeInTheDocument();
-    expect(within(dialog).getByText("2 of 2")).toBeInTheDocument();
+    ]);
+    expect(
+      await screen.findByText("Cy is reading company memory and writing its instructions."),
+    ).toBeInTheDocument();
   });
 
-  it("says when no tool is connected, links to Agent tools, and disables Create", async () => {
-    const user = userEvent.setup();
-    const { router } = await renderInShell({
-      entry: "/agents",
-      routes: ROUTES,
-      serverApiLevel: 6,
-      handlers: {
-        "agents.list": () => ({ agents: [] }),
-        "harness.list": () => ({ harnesses: NONE_CONNECTED }),
-      },
-    });
+  it("lists You, then the team in Reports to, never an archived agent or one on its own; the switch is only for You", async () => {
+    const archived: Agent = { ...ADA, id: "agent-9", name: "Old", archived_at: 5 };
+    const ownWay: Agent = { ...ADA, id: "agent-8", name: "Solo", independent: true };
+    const { user, sent, sheet } = await openSheet({ agents: [ADA, BO, archived, ownWay] });
 
-    await user.click(await screen.findByRole("button", { name: "New agent" }));
-    const dialog = await screen.findByRole("dialog");
-    await user.type(within(dialog).getByLabelText("Name"), "Ada");
-    await user.type(within(dialog).getByLabelText("What it does"), "Builds things");
-    await user.click(within(dialog).getByRole("button", { name: "Next" }));
+    await user.click(within(sheet).getByRole("button", { name: /Reports to You/ }));
+    const menu = await screen.findByRole("menu");
+    const items = within(menu).getAllByRole("menuitemradio");
+    expect(items.map((i) => i.textContent?.trim())).toEqual(["You", "Ada", "Bo"]);
+    expect(items[0]).toHaveAttribute("aria-checked", "true");
+    await user.click(within(menu).getByRole("menuitemradio", { name: "Ada" }));
 
-    expect(within(dialog).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
-    expect(within(dialog).getByText(/No agent tool is connected/i)).toBeInTheDocument();
-    expect(within(dialog).getByRole("button", { name: "Create" })).toBeDisabled();
+    expect(within(sheet).getByRole("button", { name: /Reports to Ada/ })).toBeInTheDocument();
+    expect(within(sheet).queryByRole("switch")).toBeNull();
 
-    const link = within(dialog).getByRole("link", { name: /Agent tools/i });
+    await user.type(within(sheet).getByLabelText("Name"), "Cy");
+    await user.type(within(sheet).getByLabelText("What it does"), "Writes backend tests");
+    await user.click(within(sheet).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({ reports_to: ADA.id, introduce: true });
+    expect(sent[0]).not.toHaveProperty("independent");
+  });
+
+  it("sends independent: true with introduce: true when Works on its own is on", async () => {
+    const { user, sent, sheet } = await openSheet({});
+    const toggle = within(sheet).getByRole("switch", { name: /Works on its own/ });
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    await user.type(within(sheet).getByLabelText("Name"), "Cy");
+    await user.type(within(sheet).getByLabelText("What it does"), "Keeps my week in order");
+    await user.click(within(sheet).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({ independent: true, introduce: true });
+    expect(sent[0]).not.toHaveProperty("reports_to");
+    expect(
+      await screen.findByText("Cy is reading its own memory and writing its instructions."),
+    ).toBeInTheDocument();
+  });
+
+  it("hides the switch on a computer below INDEPENDENT_API_LEVEL", async () => {
+    const { user, sent, sheet } = await openSheet({ level: 9 });
+    expect(within(sheet).queryByRole("switch")).toBeNull();
+    await user.type(within(sheet).getByLabelText("Name"), "Cy");
+    await user.type(within(sheet).getByLabelText("What it does"), "Writes backend tests");
+    await user.click(within(sheet).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).not.toHaveProperty("independent");
+  });
+
+  it("says 'Runs on Claude Code' with one tool, and 'Connect a tool first' with none while Create still works", async () => {
+    const one = await openSheet({ harnesses: ONE_CONNECTED });
+    expect(within(one.sheet).queryByRole("radiogroup")).toBeNull();
+    expect(within(one.sheet).getByText("Runs on Claude Code")).toBeInTheDocument();
+    expect(within(one.sheet).getByTestId("limit-note")).toHaveTextContent(/five-hour/);
+    cleanup();
+
+    const none = await openSheet({ harnesses: NONE_CONNECTED });
+    const link = within(none.sheet).getByRole("link", { name: "Connect a tool first" });
     expect(link).toHaveAttribute("href", "/settings/agent-tools");
-    await user.click(link);
-    await waitFor(() => expect(router.state.location.pathname).toBe("/settings/agent-tools"));
+    expect(within(none.sheet).queryByTestId("limit-note")).toBeNull();
+    await none.user.type(within(none.sheet).getByLabelText("Name"), "Cy");
+    await none.user.type(within(none.sheet).getByLabelText("What it does"), "Writes backend tests");
+    await none.user.click(within(none.sheet).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(none.sent).toHaveLength(1));
+    expect(none.sent[0]).toMatchObject({ adapter: "claude_code", introduce: true });
   });
 
-  it("enforces required fields, supports Back, and asks before discarding typed text on Cancel", async () => {
-    const user = userEvent.setup();
-    await renderInShell({
-      entry: "/agents",
-      routes: ROUTES,
-      serverApiLevel: 6,
-      handlers: {
-        "agents.list": () => ({ agents: [] }),
-        "harness.list": () => ({ harnesses: TWO_CONNECTED }),
-      },
-    });
+  it("creates on Enter only when both fields are filled", async () => {
+    const { user, sent, sheet } = await openSheet({});
+    await user.type(within(sheet).getByLabelText("Name"), "Cy{Enter}");
+    expect(sent).toHaveLength(0);
+    expect(screen.getByRole("dialog", { name: "New agent" })).toBeInTheDocument();
+    await user.type(within(sheet).getByLabelText("What it does"), "Writes backend tests{Enter}");
+    await waitFor(() => expect(sent).toHaveLength(1));
+  });
 
-    await user.click(await screen.findByRole("button", { name: "New agent" }));
-    const dialog = await screen.findByRole("dialog");
+  it("sends one agents.create per press, however often it is pressed", async () => {
+    const { user, sent, sheet } = await openSheet({ create: () => NEVER_ANSWERED });
+    await user.type(within(sheet).getByLabelText("Name"), "Cy");
+    await user.type(within(sheet).getByLabelText("What it does"), "Writes backend tests");
+    const create = within(sheet).getByRole("button", { name: "Create" });
+    await user.keyboard("{Enter}");
+    await user.click(create);
+    await user.click(create);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sent).toHaveLength(1);
+  });
 
-    // Empty submit stays on step 1 with a message.
-    await user.click(within(dialog).getByRole("button", { name: "Next" }));
-    expect(within(dialog).getByRole("alert")).toBeInTheDocument();
-    expect(within(dialog).getByRole("heading", { name: "What should it do?" })).toBeInTheDocument();
+  it("closes at once when nothing was typed, and asks 'Discard Cy?' when something was", async () => {
+    const { user, sheet } = await openSheet({});
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New agent" })).toBeNull());
+    expect(screen.queryByRole("dialog", { name: /Discard/ })).toBeNull();
 
-    // Cancel with nothing typed closes freely.
-    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-
-    // Open again, type Name only -> missing what-it-does refused.
     await user.click(screen.getByRole("button", { name: "New agent" }));
-    const dialog2 = await screen.findByRole("dialog");
-    await user.type(within(dialog2).getByLabelText("Name"), "Ada");
-    await user.click(within(dialog2).getByRole("button", { name: "Next" }));
-    expect(within(dialog2).getByRole("alert")).toBeInTheDocument();
+    const again = await screen.findByRole("dialog", { name: "New agent" });
+    await user.type(within(again).getByLabelText("Name"), "Cy");
+    await user.click(within(again).getByRole("button", { name: "Close" }));
+    const ask = await screen.findByRole("dialog", { name: "Discard Cy?" });
+    await user.click(within(ask).getByRole("button", { name: "Keep editing" }));
+    expect(screen.getByRole("dialog", { name: "New agent" })).toBeInTheDocument();
+    expect(within(again).getByLabelText("Name")).toHaveValue("Cy");
 
-    // Fill both -> go to step 2 -> Back keeps text.
-    await user.type(within(dialog2).getByLabelText("What it does"), "Builds things");
-    await user.click(within(dialog2).getByRole("button", { name: "Next" }));
-    expect(within(dialog2).getByRole("heading", { name: "Which tool runs it?" })).toBeInTheDocument();
-    await user.click(within(dialog2).getByRole("button", { name: "Back" }));
-    expect(within(dialog2).getByLabelText("Name")).toHaveValue("Ada");
-    expect(within(dialog2).getByLabelText("What it does")).toHaveValue("Builds things");
-
-    // Cancel with typed text asks to confirm.
-    await user.click(within(dialog2).getByRole("button", { name: "Cancel" }));
-    const confirm = await screen.findByRole("dialog", { name: "Discard unsaved changes?" });
-    await user.click(within(confirm).getByRole("button", { name: "Keep editing" }));
-    expect(within(dialog2).getByLabelText("Name")).toHaveValue("Ada");
-
-    // Discard closes it.
-    await user.click(within(dialog2).getByRole("button", { name: "Cancel" }));
-    const confirm2 = await screen.findByRole("dialog", { name: "Discard unsaved changes?" });
-    await user.click(within(confirm2).getByRole("button", { name: "Discard changes" }));
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await user.keyboard("{Escape}");
+    const ask2 = await screen.findByRole("dialog", { name: "Discard Cy?" });
+    await user.click(within(ask2).getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New agent" })).toBeNull());
+    void sheet;
   });
 
-  it("More settings on step 1 opens the full AgentForm sheet", async () => {
+  it("asks 'Discard this agent?' when only the line was typed", async () => {
+    const { user, sheet } = await openSheet({});
+    await user.type(within(sheet).getByLabelText("What it does"), "Writes tests");
+    await user.keyboard("{Escape}");
+    expect(await screen.findByRole("dialog", { name: "Discard this agent?" })).toBeInTheDocument();
+  });
+
+  it("More settings opens the full AgentForm sheet", async () => {
     const user = userEvent.setup();
     await renderInShell({
       entry: "/agents",
@@ -397,7 +323,7 @@ describe("NewAgentDialog and agent onboarding", () => {
     await user.click(await screen.findByRole("button", { name: "New agent" }));
     expect(await screen.findByLabelText("Adapter")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create agent" })).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "What should it do?" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "New agent" })).toHaveTextContent(/Configure/);
   });
 
   it("opens the dialog from the Setup sheet 'Add an agent' step", async () => {
@@ -418,7 +344,7 @@ describe("NewAgentDialog and agent onboarding", () => {
     const agentStep = within(setup).getByText("Add an agent").closest("li")!;
     await user.click(within(agentStep).getByRole("link", { name: "Go" }));
 
-    expect(await screen.findByRole("heading", { name: "What should it do?" })).toBeInTheDocument();
+    expect(await screen.findByLabelText("What it does")).toBeInTheDocument();
   });
 
   it("opens the dialog from Home when there are no agents yet", async () => {
@@ -435,7 +361,7 @@ describe("NewAgentDialog and agent onboarding", () => {
 
     const main = screen.getByRole("main");
     await user.click(await within(main).findByRole("link", { name: "Team" }));
-    expect(await screen.findByRole("heading", { name: "What should it do?" })).toBeInTheDocument();
+    expect(await screen.findByLabelText("What it does")).toBeInTheDocument();
   });
 
   it("shows 'Written by <name> on <date>' with Edit on the agent page and removes it after owner edit", async () => {

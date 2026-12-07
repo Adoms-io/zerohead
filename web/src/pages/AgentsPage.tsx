@@ -181,6 +181,7 @@ export function AgentsPage() {
         submitting={createAgent.isPending}
         onCreate={(params) => createAgent.mutateAsync(params)}
         onMoreSettings={() => setCreateMode("sheet")}
+        canWorkOnItsOwn={hasIndependentAgents(connection.server)}
       />
       <Sheet
         open={createMode === "sheet"}

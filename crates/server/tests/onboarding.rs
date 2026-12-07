@@ -761,3 +761,89 @@ async fn introduction_respects_unconnected_harness() {
 
     server.stop().await;
 }
+
+/// The New agent sheet sends `independent: true` with `introduce: true` when "Works on its own"
+/// is on: the introduction runs once for such an agent and its instructions are its own.
+#[tokio::test]
+async fn an_agent_on_its_own_runs_its_introduction_once_and_writes_its_instructions() {
+    let server = TestServer::start().await;
+    let mut client = server.client().await;
+    let company_id = setup_company(&mut client).await;
+
+    let created = client
+        .ok(
+            "agents.create",
+            json!({
+                "company_id": company_id,
+                "name": "Bo",
+                "title": "Keeps my week in order",
+                "adapter": "claude_code",
+                "adapter_config": {
+                    "env": {
+                        "ZEROHEAD_FAKE_SCENARIO": "introduce",
+                        "ZEROHEAD_FAKE_INSTRUCTIONS": "Ask the owner before booking anything.",
+                    }
+                },
+                "independent": true,
+                "introduce": true,
+            }),
+        )
+        .await;
+    let agent_id = created["agent"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["agent"]["independent"], true);
+
+    let tasks = client
+        .ok("tasks.list", json!({"company_id": company_id}))
+        .await["tasks"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(tasks.len(), 1);
+    let intro_task = &tasks[0];
+    assert_eq!(
+        intro_task["title"],
+        "Get to know the owner and write your instructions"
+    );
+    assert_eq!(intro_task["assignee_agent_id"], agent_id);
+
+    let finished = client.event_named("run.finished").await;
+    assert_eq!(finished["data"]["run"]["status"], "succeeded");
+    assert_eq!(finished["data"]["run"]["task_id"], intro_task["id"]);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let runs = client
+        .ok(
+            "runs.list",
+            json!({"company_id": company_id, "agent_id": agent_id}),
+        )
+        .await["runs"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(runs.len(), 1, "expected exactly one run: {runs:?}");
+
+    let agent = client
+        .ok(
+            "agents.get",
+            json!({"company_id": company_id, "agent_id": agent_id}),
+        )
+        .await["agent"]
+        .clone();
+    assert_eq!(
+        agent["instructions"],
+        "Ask the owner before booking anything."
+    );
+    assert_eq!(agent["instructions_author"], format!("agent:{agent_id}"));
+    assert_eq!(agent["independent"], true);
+
+    let task_after = client
+        .ok(
+            "tasks.get",
+            json!({"company_id": company_id, "task_id": intro_task["id"]}),
+        )
+        .await["task"]
+        .clone();
+    assert_eq!(task_after["status"], "done");
+
+    server.stop().await;
+}

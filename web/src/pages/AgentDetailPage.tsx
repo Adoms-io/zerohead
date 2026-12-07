@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
 import { AlertTriangle, CornerDownLeft } from "lucide-react";
 import {
   useAgent,
@@ -95,6 +95,8 @@ export function AgentDetailPage() {
   const restoreAgent = useRestoreAgent();
   const deleteAgent = useDeleteAgent();
   const navigate = useNavigate();
+  // Set by the New agent sheet: the introduction has just been asked for.
+  const introduced = (useLocation().state as { introduced?: boolean } | null)?.introduced === true;
   const [asking, setAsking] = useState<"archive" | "delete" | null>(null);
   // Restore is sent once per press: a second press before the page draws again sends nothing.
   const restoring = useRef(false);
@@ -388,6 +390,11 @@ export function AgentDetailPage() {
             <div className="prose-box">
               {agent.instructions ? (
                 <p>{agent.instructions}</p>
+              ) : introduced ? (
+                <p>
+                  {agent.name} is reading {agent.independent ? "its own memory" : "company memory"}{" "}
+                  and writing its instructions.
+                </p>
               ) : (
                 <p>
                   No instructions yet. {agent.name} works from the task and from{" "}
