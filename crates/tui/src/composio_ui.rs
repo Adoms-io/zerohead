@@ -24,7 +24,7 @@ use crate::memory_ui::{
     muted_style, picker_value, secondary_style, text_line, text_style, wrap_plain,
 };
 use crate::spending_ui::paint_split;
-use crate::state::{AppState, ago_words};
+use crate::state::{AppState, ago_words, clock_time};
 use crate::theme::Palette;
 use crate::triggers::{
     FieldValue, Focus, INTRO_END, INTRO_START, TriggerForm, describe_hold, describe_outcome,
@@ -59,7 +59,15 @@ pub fn choose_lines(
     if page.has_composio() {
         lines.push(bold("Composio apps", palette));
         match page.composio {
-            None => lines.push(muted_line("Checking Composio key…", palette)),
+            None => match app.settings.composio.error.as_deref() {
+                Some(error) if !app.settings.composio.loading => {
+                    for row in wrap_plain(&format!("▲ {}", clean(error)), width) {
+                        lines.push(text_line(row, palette));
+                    }
+                    lines.push(muted_line("Press r to try again.", palette));
+                }
+                _ => lines.push(muted_line("Checking Composio key…", palette)),
+            },
             Some(status) if !status.key.set => {
                 for row in wrap_plain(NO_KEY, width) {
                     lines.push(muted_line(row, palette));
@@ -108,8 +116,9 @@ pub fn choose_lines(
         if matches!(row, ChooseRow::Preset(_) | ChooseRow::Custom) && !presets_heading {
             presets_heading = true;
             lines.push(Line::raw(""));
-            if page.has_composio() {
-                lines.push(bold("MCP servers", palette));
+            // The app's heading over its presets; "Any other MCP server" names itself.
+            if page.has_composio() && matches!(row, ChooseRow::Preset(_)) {
+                lines.push(bold("MCP presets", palette));
             }
         }
         if selected {
@@ -334,7 +343,8 @@ pub fn detail(
                 &format!("Your sign-in for {name} expired. Reconnect so agents can use it again."),
                 width,
             ) {
-                lines.push(Line::from(Span::styled(row, amber_style(palette))));
+                // Plain, as the app's alert: the amber is on the state above.
+                lines.push(text_line(row, palette));
             }
         }
         ComposioAccountStatus::Failed => {
@@ -596,7 +606,8 @@ fn trigger_lines(
                                         &format!(
                                             "    {}  {}",
                                             cap_outside_text(&clean(&event.summary), 120),
-                                            ago_words(event.received_at, now_ms)
+                                            // A time, as the app's (`formatTimestamp`).
+                                            clock_time(event.received_at, now_ms, &app.local_zone)
                                         ),
                                         width,
                                     ),
@@ -651,7 +662,7 @@ pub fn detail_keybar(app: &AppState, connector: &Connector) -> String {
                 "Enter Events",
                 "e Change",
                 "p Pause",
-                "y Let it go",
+                "y Let it create tasks again",
                 "x Remove",
             ];
         } else if page.triggers_on() {

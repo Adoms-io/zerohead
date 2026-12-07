@@ -552,9 +552,11 @@ impl TriggerForm {
                     self.focus = enter_next(self.focus, next);
                     return FormOutcome::Stay;
                 }
+                // The task title takes 200 characters, as the app's; other fields 500.
+                let max = if i == self.rule_at + 2 { 200 } else { 500 };
                 match &mut self.fields[i].value {
                     FieldValue::Text(value) => {
-                        if edit_line(value, key, 500) {
+                        if edit_line(value, key, max) {
                             self.error = None;
                         }
                     }
@@ -664,7 +666,13 @@ impl TriggerForm {
             }
             Purpose::Change { trigger } => {
                 let agent = self.chosen_agent();
-                if creates && agent.is_none() && trigger.agent_id.is_none() {
+                // "Choose…" keeps the agent only when it is not live (archived, so the list
+                // cannot show it); a live agent un-chosen is refused, as when adding.
+                let kept = trigger
+                    .agent_id
+                    .as_ref()
+                    .is_some_and(|id| !self.agent_ids.contains(id));
+                if creates && agent.is_none() && !kept {
                     return self.reject("Choose the agent its tasks go to.");
                 }
                 let mut params = TriggersUpdateParams {
@@ -943,6 +951,31 @@ mod tests {
         for _ in 0..5 {
             assert_eq!(form.key(press(KeyCode::Enter), &company), FormOutcome::Stay);
         }
+    }
+
+    #[test]
+    fn a_task_title_stops_at_200_and_a_live_agent_cannot_be_unchosen() {
+        let company = CompanyId::from("c1");
+        let agents = [agent("a1", "Ada")];
+        let t = sample::trigger("g1", "k1");
+        let mut form = TriggerForm::change(&t, &agents);
+        // `TriggersCard.tsx`: the task title takes 200 characters.
+        let title = form.rule_at + 2;
+        form.focus = Focus::Field(title);
+        for _ in 0..250 {
+            form.key(press(KeyCode::Char('w')), &company);
+        }
+        assert_eq!(form.text_of(title).chars().count(), 200);
+        // Ada is live: choosing "Choose…" again is refused, not a silent keep.
+        form.focus = Focus::Field(form.rule_at + 1);
+        form.key(press(KeyCode::Left), &company);
+        assert_eq!(form.choice_index(form.rule_at + 1), 0);
+        form.focus = Focus::Send;
+        assert_eq!(form.key(press(KeyCode::Enter), &company), FormOutcome::Stay);
+        assert_eq!(
+            form.error.as_deref(),
+            Some("Choose the agent its tasks go to.")
+        );
     }
 
     #[test]

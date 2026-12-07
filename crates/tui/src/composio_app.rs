@@ -7,7 +7,7 @@
 //! be copied, never opens a browser, and follows the account's state through `connector.updated`
 //! (the server's own poller sends it). Nothing here asks again on a timer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent};
 use zerohead_core::composio::{
@@ -76,8 +76,10 @@ pub struct AppState {
     pub link: Option<(ConnectorId, SignInLink)>,
     /// A `composio.connect`, `disconnect` or `update_version` is on its way.
     pub busy: bool,
-    /// The hold the owner asked to release (`held.since`), so one hold is released once.
-    pub released: Option<(TriggerId, i64)>,
+    /// Each hold the owner asked to release (`held.since`), so one hold is released once.
+    pub released: HashSet<(TriggerId, i64)>,
+    /// The triggers whose pause or resume is on its way: the next `p` waits for its answer.
+    pub pausing: HashSet<TriggerId>,
 }
 
 impl AppState {
@@ -162,6 +164,8 @@ impl AppState {
             }
         }
         self.events.remove(id);
+        self.pausing.remove(id);
+        self.released.retain(|(of, _)| of != id);
         if self.events_open.as_ref() == Some(id) {
             self.events_open = None;
         }
@@ -242,6 +246,8 @@ pub enum AppResult {
     Types(Result<Vec<TriggerType>, String>),
     TriggerSaved {
         what: TriggerWrite,
+        /// The trigger a change was for; `None` for a new one.
+        trigger_id: Option<TriggerId>,
         result: Result<Trigger, String>,
     },
     TriggerDeleted {
@@ -320,6 +326,7 @@ pub async fn execute(client: &RpcClient, call: AppCall) -> AppResult {
         ),
         AppCall::CreateTrigger(p) => AppResult::TriggerSaved {
             what: TriggerWrite::Create,
+            trigger_id: None,
             result: client
                 .call_slow::<_, TriggerResult>("triggers.create", &*p)
                 .await
@@ -328,6 +335,7 @@ pub async fn execute(client: &RpcClient, call: AppCall) -> AppResult {
         },
         AppCall::UpdateTrigger { params, what } => AppResult::TriggerSaved {
             what,
+            trigger_id: Some(params.trigger_id.clone()),
             result: client
                 .call_slow::<_, TriggerResult>("triggers.update", &*params)
                 .await
@@ -517,54 +525,65 @@ pub fn apply(c: &mut Connectors, view: &PageView<'_>, result: AppResult) -> Appl
                 });
             }
         }
-        AppResult::TriggerSaved { what, result } => match result {
-            Ok(trigger) => {
-                if matches!(what, TriggerWrite::Create | TriggerWrite::Change)
-                    && matches!(c.overlay, Some(ConnOverlay::Trigger(_)))
-                {
-                    c.overlay = None;
-                }
-                let name = clean(&trigger.name);
-                let id = trigger.id.clone();
-                let connector_id = trigger.connector_id.clone();
-                c.app.upsert_trigger(trigger);
-                applied.notice = Some(match what {
-                    TriggerWrite::Create => format!("Added {name}."),
-                    TriggerWrite::Change => format!("{name} is saved."),
-                    TriggerWrite::Pause(true) => format!("{name} is paused."),
-                    TriggerWrite::Pause(false) => format!("{name} is on again."),
-                    TriggerWrite::Release => format!("{name} can create tasks again."),
-                });
-                if what == TriggerWrite::Create && c.open.as_ref() == Some(&connector_id) {
-                    let rows = c.detail_rows();
-                    let target = DetailRow::Trigger(id);
-                    if let Some(at) = rows.iter().position(|r| r == &target) {
-                        c.detail_index = at;
-                    }
-                }
-                c.clamp_rows();
+        AppResult::TriggerSaved {
+            what,
+            trigger_id,
+            result,
+        } => {
+            if let (TriggerWrite::Pause(_), Some(id)) = (what, trigger_id.as_ref()) {
+                c.app.pausing.remove(id);
             }
-            Err(message) => {
-                let fallback = match what {
-                    TriggerWrite::Create => "Could not add the trigger.",
-                    TriggerWrite::Change => "Could not save the trigger.",
-                    TriggerWrite::Pause(true) => "Could not pause the trigger.",
-                    TriggerWrite::Pause(false) => "Could not resume the trigger.",
-                    TriggerWrite::Release => "Could not let the trigger create tasks again.",
-                };
-                if what == TriggerWrite::Release {
-                    c.app.released = None;
-                }
-                match c.overlay.as_mut() {
-                    Some(ConnOverlay::Trigger(form))
-                        if matches!(what, TriggerWrite::Create | TriggerWrite::Change) =>
+            match result {
+                Ok(trigger) => {
+                    if matches!(what, TriggerWrite::Create | TriggerWrite::Change)
+                        && matches!(c.overlay, Some(ConnOverlay::Trigger(_)))
                     {
-                        form.fail(&message, fallback);
+                        c.overlay = None;
                     }
-                    _ => applied.notice = Some(or_words(&message, fallback)),
+                    let name = clean(&trigger.name);
+                    let id = trigger.id.clone();
+                    let connector_id = trigger.connector_id.clone();
+                    c.app.upsert_trigger(trigger);
+                    applied.notice = Some(match what {
+                        TriggerWrite::Create => format!("Added {name}."),
+                        TriggerWrite::Change => format!("{name} is saved."),
+                        TriggerWrite::Pause(true) => format!("{name} is paused."),
+                        TriggerWrite::Pause(false) => format!("{name} is on again."),
+                        TriggerWrite::Release => format!("{name} can create tasks again."),
+                    });
+                    if what == TriggerWrite::Create && c.open.as_ref() == Some(&connector_id) {
+                        let rows = c.detail_rows();
+                        let target = DetailRow::Trigger(id);
+                        if let Some(at) = rows.iter().position(|r| r == &target) {
+                            c.detail_index = at;
+                        }
+                    }
+                    c.clamp_rows();
+                }
+                Err(message) => {
+                    let fallback = match what {
+                        TriggerWrite::Create => "Could not add the trigger.",
+                        TriggerWrite::Change => "Could not save the trigger.",
+                        TriggerWrite::Pause(true) => "Could not pause the trigger.",
+                        TriggerWrite::Pause(false) => "Could not resume the trigger.",
+                        TriggerWrite::Release => "Could not let the trigger create tasks again.",
+                    };
+                    if what == TriggerWrite::Release
+                        && let Some(id) = trigger_id.as_ref()
+                    {
+                        c.app.released.retain(|(of, _)| of != id);
+                    }
+                    match c.overlay.as_mut() {
+                        Some(ConnOverlay::Trigger(form))
+                            if matches!(what, TriggerWrite::Create | TriggerWrite::Change) =>
+                        {
+                            form.fail(&message, fallback);
+                        }
+                        _ => applied.notice = Some(or_words(&message, fallback)),
+                    }
                 }
             }
-        },
+        }
         AppResult::TriggerDeleted { trigger_id, result } => match result {
             Ok(()) => {
                 if matches!(c.overlay, Some(ConnOverlay::Confirm(_))) {
@@ -643,6 +662,19 @@ pub fn ensure_toolkits(c: &mut Connectors, view: &PageView<'_>) -> Vec<ConnCall>
     }))]
 }
 
+/// `composio.accounts`, once: the month's Composio calls, which the list and an app's page
+/// show. Without `refresh` it reads only this computer's records.
+pub fn ensure_accounts(c: &mut Connectors, view: &PageView<'_>) -> Vec<ConnCall> {
+    if !view.has_composio() || c.app.accounts.is_some() {
+        return Vec::new();
+    }
+    c.app.accounts = Some(Load::Loading);
+    vec![ConnCall::App(AppCall::Accounts(ComposioAccountsParams {
+        company_id: view.company_id.clone(),
+        refresh: None,
+    }))]
+}
+
 /// What an app's page asks for when it opens: its tools, the month's calls and its triggers,
 /// each once. An MCP connector asks for none of these.
 pub fn page_calls(c: &mut Connectors, view: &PageView<'_>, connector: &Connector) -> Vec<ConnCall> {
@@ -655,13 +687,7 @@ pub fn page_calls(c: &mut Connectors, view: &PageView<'_>, connector: &Connector
         c.app.tools.insert(id.clone(), Load::Loading);
         calls.push(tools_call(view.company_id, id));
     }
-    if c.app.accounts.is_none() {
-        c.app.accounts = Some(Load::Loading);
-        calls.push(ConnCall::App(AppCall::Accounts(ComposioAccountsParams {
-            company_id: view.company_id.clone(),
-            refresh: None,
-        })));
-    }
+    calls.extend(ensure_accounts(c, view));
     if view.has_triggers() && !c.app.triggers.contains_key(id) {
         c.app.triggers.insert(id.clone(), Load::Loading);
         calls.push(ConnCall::App(AppCall::Triggers(TriggersListParams {
@@ -866,6 +892,9 @@ fn trigger_key(
             Some(ConnEffect::Handled)
         }
         KeyCode::Char('p') => {
+            if !c.app.pausing.insert(trigger.id.clone()) {
+                return Some(ConnEffect::Handled);
+            }
             let paused = !trigger.paused;
             Some(send(
                 c,
@@ -883,13 +912,12 @@ fn trigger_key(
             let since = trigger.held.as_ref().map(|h| h.since);
             let Some(since) = since.filter(|_| shows_hold(trigger)) else {
                 return Some(ConnEffect::Notice(
-                    "This trigger is not held, so there is nothing to let go.".into(),
+                    "This trigger is not held, so it can already create tasks.".into(),
                 ));
             };
-            if c.app.released == Some((trigger.id.clone(), since)) {
+            if !c.app.released.insert((trigger.id.clone(), since)) {
                 return Some(ConnEffect::Handled);
             }
-            c.app.released = Some((trigger.id.clone(), since));
             Some(send(
                 c,
                 key,
@@ -1352,6 +1380,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_key_of_spaces_is_not_sent_and_left_right_move_between_connect_and_back() {
+        let world = World::new(11, Some(status(true, false)));
+        let mut c = base();
+        on_key(&mut c, press(KeyCode::Char('n')), &world.view());
+        c.app.toolkits = Some(Load::Done(vec![toolkit("brevo", "Brevo", true, true)]));
+        on_key(&mut c, press(KeyCode::Enter), &world.view());
+        let focus = |c: &Connectors| match &c.overlay {
+            Some(ConnOverlay::Add(f)) => f.focus,
+            other => panic!("{other:?}"),
+        };
+        // ←/→ in the key field do not leave it.
+        on_key(&mut c, press(KeyCode::Right), &world.view());
+        assert_eq!(focus(&c), AddFocus::AppKey);
+        for _ in 0..3 {
+            on_key(&mut c, press(KeyCode::Char(' ')), &world.view());
+        }
+        on_key(&mut c, press(KeyCode::Tab), &world.view());
+        assert_eq!(focus(&c), AddFocus::Connect);
+        // Only spaces: the app's words, and nothing goes.
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Enter), &world.view()),
+            Some(ConnEffect::Handled)
+        );
+        let Some(ConnOverlay::Add(flow)) = c.overlay.as_ref() else {
+            panic!("the form closed")
+        };
+        assert_eq!(flow.error.as_deref(), Some("Type the Brevo API key."));
+        // The two buttons sit side by side: → and ← move between them.
+        on_key(&mut c, press(KeyCode::Right), &world.view());
+        assert_eq!(focus(&c), AddFocus::Back);
+        on_key(&mut c, press(KeyCode::Left), &world.view());
+        assert_eq!(focus(&c), AddFocus::Connect);
+    }
+
+    #[test]
     fn the_sign_in_is_followed_by_events_and_its_link_goes_when_it_ends() {
         let world = World::new(11, Some(status(true, false)));
         let mut c = on_page(&world, ComposioAccountStatus::Pending);
@@ -1562,6 +1625,25 @@ pub(crate) mod tests {
         );
     }
 
+    /// `plan/11` §5: an app's grant never starts on every tool, even before its tools come.
+    #[test]
+    fn a_grant_on_an_app_starts_on_named_tools_while_its_tools_load() {
+        let world = World::new(11, Some(status(true, false)));
+        let mut c = on_page(&world, ComposioAccountStatus::Active);
+        c.app.tools.insert(ConnectorId::from("k1"), Load::Loading);
+        on_key(&mut c, press(KeyCode::Char('g')), &world.view());
+        let Some(ConnOverlay::Grant(form)) = c.overlay.as_ref() else {
+            panic!("no grant form")
+        };
+        assert!(!form.whole && form.picker.is_none());
+        c.overlay = None;
+        c.app
+            .tools
+            .insert(ConnectorId::from("k1"), Load::Failed("down".into()));
+        on_key(&mut c, press(KeyCode::Char('g')), &world.view());
+        assert!(matches!(&c.overlay, Some(ConnOverlay::Grant(f)) if !f.whole));
+    }
+
     fn held_trigger() -> Trigger {
         crate::triggers::sample::trigger("g1", "k1")
     }
@@ -1661,6 +1743,127 @@ pub(crate) mod tests {
             },
         );
         assert!(c.app.triggers_of(&ConnectorId::from("k1")).is_empty());
+    }
+
+    /// The review's sequences: two held triggers, and a pause pressed again while it goes.
+    #[test]
+    fn each_hold_is_released_once_and_a_pause_waits_for_its_answer() {
+        let world = World::new(12, Some(status(true, true)));
+        let mut c = on_page(&world, ComposioAccountStatus::Active);
+        let mut g2 = crate::triggers::sample::trigger("g2", "k1");
+        g2.name = "Other email".into();
+        apply(
+            &mut c,
+            &world.view().page(),
+            AppResult::Triggers {
+                connector_id: ConnectorId::from("k1"),
+                result: Ok(vec![held_trigger(), g2]),
+            },
+        );
+        let row = |c: &Connectors, id: &str| {
+            c.detail_rows()
+                .iter()
+                .position(|r| r == &DetailRow::Trigger(TriggerId::from(id)))
+                .unwrap()
+        };
+        // Selects a trigger with a key the latch does not hold, as the owner would.
+        let select = |c: &mut Connectors, id: &str| {
+            on_key(c, press(KeyCode::Char('j')), &world.view());
+            c.detail_index = row(c, id);
+        };
+        let release_of = |sent: &[ConnCall]| match sent {
+            [
+                ConnCall::App(AppCall::UpdateTrigger {
+                    params,
+                    what: TriggerWrite::Release,
+                }),
+            ] if params.release == Some(true) => params.trigger_id.to_string(),
+            other => panic!("{other:?}"),
+        };
+        select(&mut c, "g1");
+        let sent = calls(on_key(&mut c, press(KeyCode::Char('y')), &world.view()));
+        assert_eq!(release_of(&sent), "g1");
+        select(&mut c, "g2");
+        let sent = calls(on_key(&mut c, press(KeyCode::Char('y')), &world.view()));
+        assert_eq!(release_of(&sent), "g2");
+        // Back on g1: its hold was released once already.
+        select(&mut c, "g1");
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Char('y')), &world.view()),
+            Some(ConnEffect::Handled)
+        );
+        // g2's release fails: only g2's guard goes.
+        apply(
+            &mut c,
+            &world.view().page(),
+            AppResult::TriggerSaved {
+                what: TriggerWrite::Release,
+                trigger_id: Some(TriggerId::from("g2")),
+                result: Err(String::new()),
+            },
+        );
+        select(&mut c, "g1");
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Char('y')), &world.view()),
+            Some(ConnEffect::Handled)
+        );
+        select(&mut c, "g2");
+        let sent = calls(on_key(&mut c, press(KeyCode::Char('y')), &world.view()));
+        assert_eq!(release_of(&sent), "g2");
+
+        // p, move away and back, p: the first pause is still on its way, so nothing more goes.
+        select(&mut c, "g1");
+        let sent = calls(on_key(&mut c, press(KeyCode::Char('p')), &world.view()));
+        assert!(matches!(
+            sent.as_slice(),
+            [ConnCall::App(AppCall::UpdateTrigger {
+                what: TriggerWrite::Pause(true),
+                ..
+            })]
+        ));
+        on_key(&mut c, press(KeyCode::Char('j')), &world.view());
+        on_key(&mut c, press(KeyCode::Char('k')), &world.view());
+        c.detail_index = row(&c, "g1");
+        assert_eq!(
+            on_key(&mut c, press(KeyCode::Char('p')), &world.view()),
+            Some(ConnEffect::Handled)
+        );
+        // Its answer frees it: the next p resumes the trigger it paused.
+        let mut paused = held_trigger();
+        paused.paused = true;
+        apply(
+            &mut c,
+            &world.view().page(),
+            AppResult::TriggerSaved {
+                what: TriggerWrite::Pause(true),
+                trigger_id: Some(TriggerId::from("g1")),
+                result: Ok(paused),
+            },
+        );
+        select(&mut c, "g1");
+        let sent = calls(on_key(&mut c, press(KeyCode::Char('p')), &world.view()));
+        assert!(matches!(
+            sent.as_slice(),
+            [ConnCall::App(AppCall::UpdateTrigger {
+                what: TriggerWrite::Pause(false),
+                ..
+            })]
+        ));
+        // A failure frees it too.
+        apply(
+            &mut c,
+            &world.view().page(),
+            AppResult::TriggerSaved {
+                what: TriggerWrite::Pause(false),
+                trigger_id: Some(TriggerId::from("g1")),
+                result: Err(String::new()),
+            },
+        );
+        select(&mut c, "g1");
+        assert!(matches!(
+            on_key(&mut c, press(KeyCode::Char('p')), &world.view()),
+            Some(ConnEffect::Calls(_))
+        ));
     }
 
     #[test]

@@ -101,6 +101,14 @@ pub fn keybar(app: &AppState) -> String {
                 AddStep::Choose if search => {
                     "j/k Move  Enter Choose  / Search Composio apps  Esc Cancel".into()
                 }
+                AddStep::Choose
+                    if app.api_level >= crate::composio::COMPOSIO_API_LEVEL
+                        && app.settings.composio.data.is_none()
+                        && app.settings.composio.error.is_some()
+                        && !app.settings.composio.loading =>
+                {
+                    "j/k Move  Enter Choose  r Try again  Esc Cancel".into()
+                }
                 AddStep::Choose => "j/k Move  Enter Choose  Esc Cancel".into(),
                 AddStep::Fields | AddStep::App => {
                     "Tab Next  ←/→ Change  Enter Press  Esc Back".into()
@@ -153,6 +161,44 @@ fn credential_words(connector: &Connector) -> &'static str {
     }
 }
 
+/// "no agent may use it", "1 agent may use it" (`ConnectorsPage.tsx`).
+fn who_may_use(grants: usize) -> String {
+    match grants {
+        0 => "no agent may use it".into(),
+        1 => "1 agent may use it".into(),
+        n => format!("{n} agents may use it"),
+    }
+}
+
+/// The month's Composio calls, shown when the app shows them (`showMonthlyCalls`): at level 11,
+/// once `composio.accounts` has answered, and when a key is set, an app is added or a call was
+/// made.
+fn monthly_calls(app: &AppState) -> Option<i64> {
+    if app.api_level < crate::composio::COMPOSIO_API_LEVEL {
+        return None;
+    }
+    let count = app
+        .connectors
+        .app
+        .accounts
+        .as_ref()?
+        .done()?
+        .calls_this_month;
+    let key_set = app
+        .settings
+        .composio
+        .data
+        .as_ref()
+        .is_some_and(|s| s.key.set);
+    let has_app = app
+        .connectors
+        .list
+        .iter()
+        .flatten()
+        .any(crate::composio_app::is_composio);
+    (key_set || has_app || count > 0).then_some(count)
+}
+
 fn list(
     frame: &mut Frame,
     area: Rect,
@@ -172,6 +218,12 @@ fn list(
             palette,
         ),
     ];
+    if let Some(count) = monthly_calls(app) {
+        head.push(muted_line(
+            crate::composio::describe_monthly_calls(count),
+            palette,
+        ));
+    }
     if let Some(notice) = app.status_notice.as_deref() {
         head.push(text_line(fit(&clean(notice), width), palette));
     }
@@ -201,6 +253,10 @@ fn list(
             selected_at = lines.len();
         }
         let grants = c.grant_count(&connector.id);
+        let composio = connector
+            .composio
+            .as_ref()
+            .filter(|_| app.api_level >= crate::composio::COMPOSIO_API_LEVEL);
         lines.push(row_line(
             selected,
             fit(
@@ -218,6 +274,43 @@ fn list(
             ),
             palette,
         ));
+        if let Some(composio) = composio {
+            // As the app: "Composio", the account's state (amber only when expired), who may
+            // use it, then the toolkit and its pinned version.
+            let state = crate::composio::describe_account_status(composio.account_status);
+            let expired =
+                composio.account_status == zerohead_core::composio::ComposioAccountStatus::Expired;
+            lines.push(Line::from(vec![
+                Span::styled("    Composio  ·  ", muted_style(palette)),
+                Span::styled(
+                    state,
+                    if expired {
+                        amber_style(palette)
+                    } else {
+                        muted_style(palette)
+                    },
+                ),
+                Span::styled(
+                    fit(
+                        &format!("  ·  {}", who_may_use(grants)),
+                        width.saturating_sub(state.chars().count() + 17),
+                    ),
+                    muted_style(palette),
+                ),
+            ]));
+            lines.push(muted_line(
+                fit(
+                    &format!(
+                        "    Toolkit {} · pinned {}",
+                        clean(&composio.toolkit),
+                        clean(&composio.version)
+                    ),
+                    width,
+                ),
+                palette,
+            ));
+            continue;
+        }
         lines.push(muted_line(
             fit(
                 &format!(

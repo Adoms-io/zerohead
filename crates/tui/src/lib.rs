@@ -504,7 +504,13 @@ async fn event_loop(
                             }
                         }
                     }
-                    Some(ServerMessage::InstallEvent(frame)) => app.apply_install_event(&frame),
+                    Some(ServerMessage::InstallEvent(frame)) => {
+                        for call in app.apply_install_event(&frame) {
+                            spawn_browse_call(
+                                &s.client, &s.control, call, &s.action_tx, &s.note_tx, s.generation,
+                            );
+                        }
+                    }
                     Some(ServerMessage::Closed) | None => {
                         s.events = None;
                         on_socket_closed(

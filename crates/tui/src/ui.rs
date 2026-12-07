@@ -5226,6 +5226,131 @@ mod tests {
         );
     }
 
+    /// The cells of the first place `needle` is drawn, on a line that also holds `on_line`.
+    fn cells_of(app: &AppState, on_line: &str, needle: &str) -> Vec<ratatui::buffer::Cell> {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| render(frame, app, NOW_2026, ColorMode::TrueColor))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        for y in 0..buf.area.height {
+            let row: Vec<&ratatui::buffer::Cell> =
+                (0..buf.area.width).map(|x| &buf[(x, y)]).collect();
+            let text: String = row.iter().map(|c| c.symbol()).collect();
+            if !text.contains(on_line) {
+                continue;
+            }
+            if let Some(at) = text.find(needle) {
+                let start = text[..at].chars().count();
+                return row[start..start + needle.chars().count()]
+                    .iter()
+                    .map(|c| (*c).clone())
+                    .collect();
+            }
+        }
+        panic!("{needle:?} on a line with {on_line:?} is not drawn");
+    }
+
+    /// The Connectors list shows a Composio app as the app does (`ConnectorsPage.tsx`):
+    /// "Composio", the account's state (amber only when expired), the toolkit and pinned
+    /// version, who may use it, and the month's calls above the list.
+    #[test]
+    fn renders_composio_apps_on_the_connectors_list() {
+        use crate::composio_app::Load;
+        use crate::composio_app::tests::app_connector;
+        use zerohead_core::composio::{ComposioAccountStatus, ComposioAccountsResult};
+        let mut app = sample_app();
+        app.api_level = crate::composio::COMPOSIO_API_LEVEL;
+        app.screen = Screen::Connectors;
+        let mut status = zerohead_core::ComposioStatus::default();
+        status.key.set = true;
+        app.settings.note_composio_status(&status);
+        app.connectors.list = Some(vec![
+            app_connector("k1", "Gmail", ComposioAccountStatus::Expired),
+            app_connector("k2", "Notion", ComposioAccountStatus::Active),
+        ]);
+        app.connectors.grants = Some(vec![]);
+        app.connectors.presets = Some(vec![]);
+        app.connectors.app.accounts = Some(Load::Done(ComposioAccountsResult {
+            accounts: vec![],
+            month: "2026-12".into(),
+            calls_this_month: 1234,
+        }));
+        m7_shot(
+            &app,
+            "connectors-composio-list",
+            &[
+                "Composio  ·  Sign-in expired",
+                "Composio  ·  Connected",
+                "Toolkit gmail · pinned 20250101_00",
+                "no agent may use it",
+                "1,234 Composio calls this month",
+            ],
+            &["credential saved", "127.0.0.1:9"],
+        );
+        let light = ratatui::style::Color::Rgb(0xe9, 0xa4, 0x3e);
+        let expired = cells_of(&app, "Composio  ·", "Sign-in expired");
+        assert!(expired.iter().all(|c| c.fg == light), "{expired:?}");
+        let connected = cells_of(&app, "Composio  ·  Connected", "Connected");
+        assert!(connected.iter().all(|c| c.fg != light), "{connected:?}");
+        // Below level 11 the list asks nothing of Composio and draws no count.
+        app.api_level = crate::composio::COMPOSIO_API_LEVEL - 1;
+        m7_shot(
+            &app,
+            "connectors-composio-list-old",
+            &["Gmail"],
+            &["Composio calls this month"],
+        );
+    }
+
+    /// New connector before or after a failed `composio.status`, the MCP presets' heading, and
+    /// an app's expired banner in plain text (the app's `InlineAlert`).
+    #[test]
+    fn renders_a_failed_composio_status_in_new_connector() {
+        use crate::composio_app::tests::app_connector;
+        use crate::connectors::ConnOverlay;
+        use zerohead_core::ConnectorId;
+        use zerohead_core::composio::ComposioAccountStatus;
+        let mut app = sample_app();
+        app.api_level = crate::composio::COMPOSIO_API_LEVEL;
+        app.screen = Screen::Connectors;
+        app.connectors.list = Some(vec![]);
+        app.connectors.grants = Some(vec![]);
+        app.connectors.presets = Some(vec![m7_preset("github", "GitHub", true)]);
+        app.connectors.overlay = Some(ConnOverlay::Add(Box::default()));
+        app.settings.composio.error = Some("Composio could not be reached.".into());
+        m7_shot(
+            &app,
+            "composio-add-status-failed",
+            &[
+                "Composio could not be reached.",
+                "Press r to try again.",
+                "MCP presets",
+                "GitHub",
+            ],
+            &["Checking Composio key"],
+        );
+        // No presets: no heading over "Any other MCP server".
+        app.connectors.presets = Some(vec![]);
+        m7_shot(
+            &app,
+            "composio-add-no-presets",
+            &["Any other MCP server"],
+            &["MCP presets"],
+        );
+
+        app.connectors.overlay = None;
+        app.connectors.list = Some(vec![app_connector(
+            "k1",
+            "Gmail",
+            ComposioAccountStatus::Expired,
+        )]);
+        app.connectors.open = Some(ConnectorId::from("k1"));
+        let light = ratatui::style::Color::Rgb(0xe9, 0xa4, 0x3e);
+        let banner = cells_of(&app, "Your sign-in for Gmail", "Your sign-in");
+        assert!(banner.iter().all(|c| c.fg != light), "{banner:?}");
+    }
+
     #[test]
     fn renders_composio_in_settings_with_its_triggers() {
         use crate::settings::Section;
@@ -5329,7 +5454,7 @@ mod tests {
             &[
                 "Search",
                 "Connect Gmail",
-                "MCP servers",
+                "MCP presets",
                 "Any other MCP server",
             ],
             &[],
@@ -5419,6 +5544,7 @@ mod tests {
         // The grant picker.
         let mut form = GrantForm::new(
             ConnectorId::from("k1"),
+            true,
             Some(vec![tool("list_emails", true), tool("send_email", false)]),
         );
         form.picked.insert("list_emails".into());

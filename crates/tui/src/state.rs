@@ -2249,7 +2249,8 @@ impl AppState {
                 if let Some(notice) = applied.notice {
                     self.status_notice = Some(notice);
                 }
-                let calls: Vec<Call> = applied.calls.into_iter().map(Call::Settings).collect();
+                let mut calls: Vec<Call> = applied.calls.into_iter().map(Call::Settings).collect();
+                calls.extend(self.composio_status_came());
                 match (calls.is_empty(), applied.agents_changed) {
                     (true, false) => ActionPostEffect::None,
                     (true, true) => ActionPostEffect::RefreshCompanySummary,
@@ -3252,6 +3253,8 @@ impl AppState {
         if screen != Screen::Connectors {
             self.connectors.overlay = None;
             self.connectors.latch = None;
+            // A sign-in link is only on its app's page.
+            self.connectors.app.forget_link();
         }
         if screen != Screen::Spending {
             self.spending.overlay = None;
@@ -3550,6 +3553,13 @@ impl AppState {
             crate::connectors::ConnEffect::Calls(calls) => calls_action(wrap(calls)),
             crate::connectors::ConnEffect::Reload(calls) if calls.is_empty() => KeyAction::Refresh,
             crate::connectors::ConnEffect::Reload(calls) => KeyAction::ReloadWith(wrap(calls)),
+            crate::connectors::ConnEffect::RetryComposioStatus => calls_action(
+                self.settings
+                    .composio_retry(self.api_level)
+                    .map(Call::Settings)
+                    .into_iter()
+                    .collect(),
+            ),
             crate::connectors::ConnEffect::OpenComposioSettings => {
                 self.connectors.overlay = None;
                 let mut calls = match self.go_screen(Screen::Settings) {
@@ -3614,6 +3624,22 @@ impl AppState {
                     company_id: company_id.clone(),
                     call,
                 })
+                // The month's Composio calls, shown above the list.
+                .chain(
+                    crate::composio_app::ensure_accounts(
+                        &mut self.connectors,
+                        &crate::composio_app::PageView {
+                            company_id: &company_id,
+                            api_level: self.api_level,
+                            composio: self.settings.composio.data.as_ref(),
+                        },
+                    )
+                    .into_iter()
+                    .map(|call| Call::Connectors {
+                        company_id: company_id.clone(),
+                        call,
+                    }),
+                )
                 // Whether a Composio key is set decides what New connector offers.
                 .chain(
                     self.settings
@@ -3921,6 +3947,8 @@ impl AppState {
                     }
                     Event::ConnectorDeleted { connector_id } => {
                         data.connectors.retain(|k| &k.id != connector_id);
+                        // The server deletes its triggers with it and says nothing more.
+                        data.triggers.retain(|t| &t.connector_id != connector_id);
                     }
                     Event::TriggerUpdated { trigger } => {
                         match data.triggers.iter_mut().find(|t| t.id == trigger.id) {
@@ -3939,7 +3967,35 @@ impl AppState {
         }
     }
 
-    pub fn apply_install_event(&mut self, frame: &InstallEventFrame) {
+    /// `composio.status` came (an answer or `composio.changed`) while New connector is open:
+    /// the apps are asked for then, once, with no key press.
+    fn composio_status_came(&mut self) -> Vec<Call> {
+        let Some(company_id) = self.active_company_id.clone() else {
+            return Vec::new();
+        };
+        if !matches!(
+            self.connectors.overlay,
+            Some(crate::connectors::ConnOverlay::Add(_))
+        ) {
+            return Vec::new();
+        }
+        let page = crate::composio_app::PageView {
+            company_id: &company_id,
+            api_level: self.api_level,
+            composio: self.settings.composio.data.as_ref(),
+        };
+        crate::composio_app::ensure_toolkits(&mut self.connectors, &page)
+            .into_iter()
+            .map(|call| Call::Connectors {
+                company_id: company_id.clone(),
+                call,
+            })
+            .collect()
+    }
+
+    /// An install event; the calls are what it makes the screen on show ask for.
+    #[must_use]
+    pub fn apply_install_event(&mut self, frame: &InstallEventFrame) -> Vec<Call> {
         match &frame.event {
             InstallEvent::ConnectChanged { status } => {
                 self.connect_status = Some((**status).clone());
@@ -3950,7 +4006,10 @@ impl AppState {
             InstallEvent::RemotesChanged { .. } => {}
             InstallEvent::UpdateChanged { status } => self.settings.note_update_status(status),
             // Settings → Composio, and Connectors (whether a key is set, triggers on).
-            InstallEvent::ComposioChanged { status } => self.settings.note_composio_status(status),
+            InstallEvent::ComposioChanged { status } => {
+                self.settings.note_composio_status(status);
+                return self.composio_status_came();
+            }
             // Settings → OpenRouter, and Home's need (plan/15).
             InstallEvent::OpenRouterChanged { status } => {
                 self.settings.note_openrouter_status(status);
@@ -3960,6 +4019,7 @@ impl AppState {
                 }
             }
         }
+        Vec::new()
     }
 }
 
@@ -4580,7 +4640,7 @@ mod tests {
             devices: vec![],
             pairing: None,
         };
-        app.apply_install_event(&InstallEventFrame {
+        let _ = app.apply_install_event(&InstallEventFrame {
             seq: 1,
             event: InstallEvent::ConnectChanged {
                 status: Box::new(status.clone()),
@@ -4607,7 +4667,7 @@ mod tests {
                 status: Box::new(status.clone()),
             },
         };
-        app.apply_install_event(&frame(&status, 1));
+        let _ = app.apply_install_event(&frame(&status, 1));
         assert_eq!(
             app.settings
                 .updates
@@ -4622,7 +4682,7 @@ mod tests {
         assert!(!app.apply_control_event(&frame(&status, 2)));
         // The hold ends: the line goes.
         status.phase = UpdatePhase::Idle;
-        app.apply_install_event(&frame(&status, 3));
+        let _ = app.apply_install_event(&frame(&status, 3));
         assert!(
             app.settings
                 .updates
@@ -5972,7 +6032,7 @@ mod tests {
             )
         );
         // `openrouter.changed` with a key: the need goes.
-        app.apply_install_event(&zerohead_core::InstallEventFrame {
+        let _ = app.apply_install_event(&zerohead_core::InstallEventFrame {
             seq: 1,
             event: InstallEvent::OpenRouterChanged {
                 status: Box::new(zerohead_core::OpenRouterStatus {
@@ -6116,6 +6176,223 @@ mod tests {
         assert!(app.company_data.triggers.is_empty());
     }
 
+    /// The server deletes a connector's triggers with it and says only `connector.deleted`:
+    /// its held trigger must leave Home then, not at the next snapshot.
+    #[test]
+    fn removing_a_connector_takes_its_held_trigger_off_home() {
+        use crate::composio_app::tests::app_connector;
+        use zerohead_core::composio::ComposioAccountStatus;
+        let mut app = memory_app();
+        app.api_level = crate::composio::TRIGGERS_API_LEVEL;
+        app.company_data.connectors =
+            vec![app_connector("k2", "Gmail", ComposioAccountStatus::Active)];
+        app.company_data.triggers = vec![crate::triggers::sample::trigger("t1", "k2")];
+        let held = |app: &AppState| {
+            app.agents_state()
+                .unwrap()
+                .needs
+                .iter()
+                .any(|n| matches!(n, NeedItem::TriggerHeld { .. }))
+        };
+        assert!(held(&app));
+        app.apply_event(&EventFrame {
+            company_id: CompanyId::from("c1"),
+            seq: 1,
+            event: Event::ConnectorDeleted {
+                connector_id: ConnectorId::from("k2"),
+            },
+        });
+        assert!(!held(&app));
+        assert!(app.company_data.triggers.is_empty());
+    }
+
+    fn toolkit_calls(calls: &[Call]) -> usize {
+        use crate::composio_app::AppCall;
+        use crate::connectors::ConnCall;
+        calls
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    Call::Connectors {
+                        call: ConnCall::App(AppCall::Toolkits(_)),
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    /// Connectors open, `composio.status` asked and not answered, New connector open.
+    fn add_open_before_status() -> AppState {
+        let mut app = memory_app();
+        app.api_level = crate::composio::COMPOSIO_API_LEVEL;
+        let action = press(&mut app, KeyCode::Char('8'));
+        assert!(calls_in(&action).iter().any(|c| matches!(
+            c,
+            Call::Settings(crate::settings::SettingsCall::Composio(
+                crate::composio::ComposioCall::Load
+            ))
+        )));
+        app.connectors.list = Some(vec![]);
+        app.connectors.list_loading = false;
+        app.connectors.grants = Some(vec![]);
+        app.connectors.presets = Some(vec![]);
+        app.connectors.presets_loading = false;
+        let action = press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(
+            app.connectors.overlay,
+            Some(crate::connectors::ConnOverlay::Add(_))
+        ));
+        assert_eq!(toolkit_calls(calls_in(&action)), 0);
+        app
+    }
+
+    fn key_status(set: bool) -> zerohead_core::ComposioStatus {
+        zerohead_core::ComposioStatus {
+            key: zerohead_core::ComposioKeyState { set },
+            ..Default::default()
+        }
+    }
+
+    /// New connector opened before `composio.status` came: the apps are asked for as soon as
+    /// it comes, by its answer or by `composio.changed`, once, with no key press.
+    #[test]
+    fn new_connector_opened_early_asks_for_the_apps_when_the_status_comes() {
+        use crate::composio::{ComposioAnswer, ComposioAsked};
+        let mut app = add_open_before_status();
+        let effect = app.apply_action_result(ActionResult::Settings(Box::new(
+            crate::settings::SettingsResult::Composio(
+                ComposioAsked::Load,
+                Ok(ComposioAnswer {
+                    status: key_status(true),
+                    test_ok: None,
+                }),
+            ),
+        )));
+        let ActionPostEffect::Calls(calls) = effect else {
+            panic!("{effect:?}")
+        };
+        assert_eq!(toolkit_calls(&calls), 1);
+        // Asked once: the same status again asks nothing.
+        let calls = app.apply_install_event(&InstallEventFrame {
+            seq: 1,
+            event: InstallEvent::ComposioChanged {
+                status: Box::new(key_status(true)),
+            },
+        });
+        assert_eq!(toolkit_calls(&calls), 0);
+
+        // `composio.changed` alone does it too: the key was saved elsewhere.
+        let mut app = add_open_before_status();
+        let calls = app.apply_install_event(&InstallEventFrame {
+            seq: 1,
+            event: InstallEvent::ComposioChanged {
+                status: Box::new(key_status(false)),
+            },
+        });
+        assert_eq!(toolkit_calls(&calls), 0);
+        let calls = app.apply_install_event(&InstallEventFrame {
+            seq: 2,
+            event: InstallEvent::ComposioChanged {
+                status: Box::new(key_status(true)),
+            },
+        });
+        assert_eq!(toolkit_calls(&calls), 1);
+    }
+
+    /// `composio.status` failed: the popup says so, and r asks once more (never by itself).
+    #[test]
+    fn a_failed_composio_status_in_new_connector_says_so_and_r_tries_again() {
+        use crate::composio::{ComposioAsked, ComposioCall};
+        let mut app = add_open_before_status();
+        let effect = app.apply_action_result(ActionResult::Settings(Box::new(
+            crate::settings::SettingsResult::Composio(
+                ComposioAsked::Load,
+                Err("Composio could not be reached.".into()),
+            ),
+        )));
+        assert_eq!(effect, ActionPostEffect::None);
+        let loads = |action: &KeyAction| {
+            calls_in(action)
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c,
+                        Call::Settings(crate::settings::SettingsCall::Composio(ComposioCall::Load))
+                    )
+                })
+                .count()
+        };
+        let action = press(&mut app, KeyCode::Char('r'));
+        assert_eq!(loads(&action), 1);
+        assert!(matches!(
+            app.connectors.overlay,
+            Some(crate::connectors::ConnOverlay::Add(_))
+        ));
+        // While it goes, r asks nothing more.
+        let action = press(&mut app, KeyCode::Char('r'));
+        assert_eq!(loads(&action), 0);
+    }
+
+    /// The Connectors list shows the month's Composio calls: `composio.accounts` once when the
+    /// screen opens and after r, and never below level 11.
+    #[test]
+    fn connectors_asks_for_the_months_composio_calls_once() {
+        use crate::composio_app::AppCall;
+        use crate::connectors::ConnCall;
+        let accounts = |action: &KeyAction| {
+            calls_in(action)
+                .iter()
+                .filter(|c| {
+                    matches!(
+                        c,
+                        Call::Connectors {
+                            call: ConnCall::App(AppCall::Accounts(_)),
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        let mut app = memory_app();
+        app.api_level = crate::composio::COMPOSIO_API_LEVEL;
+        assert_eq!(accounts(&press(&mut app, KeyCode::Char('8'))), 1);
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(accounts(&press(&mut app, KeyCode::Char('8'))), 0);
+        app.connectors.list = Some(vec![]);
+        app.connectors.list_loading = false;
+        assert_eq!(accounts(&press(&mut app, KeyCode::Char('r'))), 1);
+
+        let mut old = memory_app();
+        old.api_level = crate::composio::COMPOSIO_API_LEVEL - 1;
+        assert_eq!(accounts(&press(&mut old, KeyCode::Char('8'))), 0);
+    }
+
+    /// A sign-in link lives only on its app's page: leaving Connectors drops it.
+    #[test]
+    fn leaving_connectors_drops_the_sign_in_link() {
+        use crate::composio::SignInLink;
+        let mut app = memory_app();
+        app.api_level = crate::composio::COMPOSIO_API_LEVEL;
+        app.screen = Screen::Connectors;
+        let link = || SignInLink::new(["https://", "connect.example.test/x"].concat());
+        app.connectors.open = Some(ConnectorId::from("k1"));
+        app.connectors.app.link = Some((ConnectorId::from("k1"), link()));
+        press(&mut app, KeyCode::Char('1'));
+        assert!(app.connectors.app.link.is_none());
+        // Home opening another app's page drops one too.
+        app.connectors.app.link = Some((ConnectorId::from("k1"), link()));
+        let page = crate::composio_app::PageView {
+            company_id: &CompanyId::from("c1"),
+            api_level: app.api_level,
+            composio: None,
+        };
+        app.connectors
+            .open_page(&page, &ConnectorId::from("k2"), None);
+        assert!(app.connectors.app.link.is_none());
+    }
+
     /// Every key milestone 7 adds, pressed through the app's own dispatch (where the global
     /// keys are), and where each one lands.
     #[test]
@@ -6144,7 +6421,8 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         };
-        let mut app = memory_app();
+        // A remembered computer, so the global `C` would open the switcher if a key fell through.
+        let mut app = m8_state();
         app.api_level = crate::composio::TRIGGERS_API_LEVEL;
         app.settings
             .note_composio_status(&zerohead_core::ComposioStatus {
@@ -6307,6 +6585,18 @@ mod tests {
             }
         ));
         reset(&mut app);
+        // Enter shows its events (one read), Space hides them again, `x` asks before removing.
+        assert!(matches!(
+            app_call(&press(&mut app, KeyCode::Enter)),
+            AppCall::Events(_)
+        ));
+        assert!(app.connectors.app.events_open.is_some());
+        assert!(calls_in(&press(&mut app, KeyCode::Char(' '))).is_empty());
+        assert!(app.connectors.app.events_open.is_none());
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(&app.connectors.overlay,
+            Some(ConnOverlay::Confirm(c)) if matches!(c.kind, ConnConfirm::DeleteTrigger { .. })));
+        reset(&mut app);
 
         // The grant picker: Ctrl-A takes the read-only tools, Ctrl-X clears them.
         press(&mut app, KeyCode::Char('g'));
@@ -6325,6 +6615,48 @@ mod tests {
         assert_eq!(picked(&app), ["list_emails"]);
         ctrl(&mut app, 'x');
         assert!(picked(&app).is_empty());
+        // Space picks the tool the picker is on.
+        press(&mut app, KeyCode::Char(' '));
+        assert_eq!(picked(&app), ["list_emails"]);
+        reset(&mut app);
+        app.connectors.open = None;
+
+        // New connector's app step: ←/→ move between Connect and Back.
+        app.connectors.app.toolkits =
+            Some(Load::Done(vec![zerohead_core::composio::ComposioToolkit {
+                slug: "gmail".into(),
+                name: "Gmail".into(),
+                description: String::new(),
+                auth_schemes: vec!["OAUTH2".into()],
+                managed_auth_schemes: vec!["OAUTH2".into()],
+                latest_version: None,
+                featured: true,
+            }]));
+        press(&mut app, KeyCode::Char('n'));
+        press(&mut app, KeyCode::Enter);
+        let focus = |app: &AppState| match &app.connectors.overlay {
+            Some(ConnOverlay::Add(flow)) => flow.focus,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(focus(&app), crate::connectors::AddFocus::Back);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(focus(&app), crate::connectors::AddFocus::Connect);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(focus(&app), crate::connectors::AddFocus::Back);
+        reset(&mut app);
+
+        // New connector when `composio.status` failed: `r` asks for it once more.
+        app.settings.composio = crate::settings::Load {
+            error: Some("Composio could not be reached.".into()),
+            asked: true,
+            ..Default::default()
+        };
+        press(&mut app, KeyCode::Char('n'));
+        assert!(matches!(
+            only(&press(&mut app, KeyCode::Char('r'))),
+            Call::Settings(SettingsCall::Composio(ComposioCall::Load))
+        ));
+        assert!(matches!(app.connectors.overlay, Some(ConnOverlay::Add(_))));
     }
 
     #[test]

@@ -476,7 +476,7 @@ impl AddFlow {
         self.error = None;
         let toolkit = self.toolkit.clone()?;
         let needs = self.app_needs_key();
-        if needs && self.app_key.is_empty() {
+        if needs && self.app_key.reveal().trim().is_empty() {
             self.error = Some(format!(
                 "Type the {} API key.",
                 crate::memory_ui::clean(&toolkit.name)
@@ -637,12 +637,17 @@ impl WritesOnPress for GrantFocus {
 }
 
 impl GrantForm {
-    pub(crate) fn new(connector_id: ConnectorId, picker: Option<Vec<ConnectorToolInfo>>) -> Self {
+    /// A Composio app's grant starts on the tools the owner names, as in the app, even while
+    /// its tools load (then they are typed): it never starts on every tool.
+    pub(crate) fn new(
+        connector_id: ConnectorId,
+        is_composio: bool,
+        picker: Option<Vec<ConnectorToolInfo>>,
+    ) -> Self {
         Self {
             connector_id,
             agent_index: None,
-            // A Composio app starts on the tools the owner picks, as in the app.
-            whole: picker.is_none(),
+            whole: !is_composio,
             tools: String::new(),
             picker,
             picked: BTreeSet::new(),
@@ -1031,6 +1036,7 @@ impl Connectors {
         connector: Option<&Connector>,
     ) -> Vec<ConnCall> {
         self.overlay = None;
+        self.app.forget_link();
         self.open = Some(id.clone());
         self.detail_index = 0;
         if let Some(i) = self.list.iter().flatten().position(|k| &k.id == id) {
@@ -1092,6 +1098,7 @@ impl Connectors {
             calls.extend(self.ensure_calls(company_id, &connector.id));
             calls.extend(crate::composio_app::page_calls(self, page, &connector));
         }
+        calls.extend(crate::composio_app::ensure_accounts(self, page));
         if matches!(self.overlay, Some(ConnOverlay::Add(_))) {
             calls.extend(crate::composio_app::ensure_toolkits(self, page));
         }
@@ -1667,6 +1674,8 @@ pub enum ConnEffect {
     Reload(Vec<ConnCall>),
     /// No Composio key yet: open Settings → Composio.
     OpenComposioSettings,
+    /// `composio.status` failed: ask for it once more.
+    RetryComposioStatus,
 }
 
 pub fn on_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<ConnEffect> {
@@ -1881,14 +1890,16 @@ fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
                 ));
             }
             // A Composio app's tools, once loaded, are picked from a list.
-            let picker = c
-                .open_connector()
-                .filter(|k| is_composio(k))
-                .and_then(|_| c.app.tools.get(&id))
+            let composio = c.open_connector().is_some_and(is_composio);
+            let picker = composio
+                .then(|| c.app.tools.get(&id))
+                .flatten()
                 .and_then(Load::done)
                 .map(|found| found.tools.clone())
                 .filter(|tools| !tools.is_empty());
-            c.overlay = Some(ConnOverlay::Grant(Box::new(GrantForm::new(id, picker))));
+            c.overlay = Some(ConnOverlay::Grant(Box::new(GrantForm::new(
+                id, composio, picker,
+            ))));
             Some(ConnEffect::Handled)
         }
         KeyCode::Char('x') => {
@@ -2120,6 +2131,10 @@ fn add_key(
                     flow.choose_index = cycle(flow.choose_index, rows.len(), false);
                 }
                 KeyCode::Char('/') if page.key_set() => flow.searching = true,
+                // `composio.status` has not come: r asks again (Settings says whether it failed).
+                KeyCode::Char('r') if page.has_composio() && page.composio.is_none() => {
+                    effect = ConnEffect::RetryComposioStatus;
+                }
                 KeyCode::Enter => match rows.get(flow.choose_index).cloned() {
                     Some(ChooseRow::Settings) => return ConnEffect::OpenComposioSettings,
                     Some(ChooseRow::Toolkit(toolkit)) => flow.open_app(toolkit),
@@ -2145,6 +2160,16 @@ fn add_key(
             KeyCode::Esc => flow.back(),
             KeyCode::Tab | KeyCode::Down => flow.move_focus(true),
             KeyCode::BackTab | KeyCode::Up => flow.move_focus(false),
+            // Connect and Back sit side by side: ←/→ move between them, never from the key.
+            KeyCode::Left | KeyCode::Right
+                if matches!(flow.focus, AddFocus::Connect | AddFocus::Back) =>
+            {
+                flow.focus = if flow.focus == AddFocus::Connect {
+                    AddFocus::Back
+                } else {
+                    AddFocus::Connect
+                };
+            }
             _ => match flow.focus {
                 AddFocus::AppKey => {
                     if key.code == KeyCode::Enter {

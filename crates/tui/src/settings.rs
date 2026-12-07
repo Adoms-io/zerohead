@@ -967,6 +967,15 @@ impl Settings {
         Some(SettingsCall::Composio(ComposioCall::Load))
     }
 
+    /// `r` after `composio.status` failed: asks once more, and nothing while it is on its way.
+    pub fn composio_retry(&mut self, api_level: u32) -> Option<SettingsCall> {
+        if self.composio.loading {
+            return None;
+        }
+        self.composio.asked = false;
+        self.composio_load(api_level)
+    }
+
     /// A `connect.changed` event: the status moved on.
     pub fn note_connect_status(&mut self, status: &ConnectStatus) {
         let default = self
