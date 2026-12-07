@@ -14,7 +14,7 @@ import {
 } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
 import { memoryPageHref } from "../lib/memory";
-import { useMemoryScope } from "../lib/memoryScope";
+import { memoryName, useMemoryScope } from "../lib/memoryScope";
 
 const DEBOUNCE_MS = 250;
 
@@ -45,7 +45,7 @@ export function MemorySearchPage() {
     <div className="space-y-4">
       <PageHeader
         title="Search memory"
-        subtitle="Full-text search across every page in company memory."
+        subtitle={`Full-text search across every page in ${memoryName(scope)}.`}
       />
 
       <div className="relative">

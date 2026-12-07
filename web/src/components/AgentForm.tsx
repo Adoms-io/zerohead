@@ -432,7 +432,7 @@ export function AgentForm({
           </label>
           <p className="-mt-2 pl-[26px] text-xs text-[var(--text-muted)]">
             {independent
-              ? "It works for you outside the team, with a memory of its own. Company memory is out of its reach."
+              ? "It works for you outside the team, with a memory of its own. Its memory tools do not reach company memory; it is not sandboxed."
               : "Off: it is on the team and uses company memory."}
           </p>
         </div>

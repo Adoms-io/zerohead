@@ -19,8 +19,8 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zerohead_core::{
-    Actor, AgentId, AgentTrust, Event, RpcError, Task, TaskId, TaskKind, TaskPriority, TaskStatus,
-    enum_str, parse_enum,
+    Actor, Agent, AgentId, AgentTrust, Event, RpcError, Task, TaskId, TaskKind, TaskPriority,
+    TaskStatus, enum_str, parse_enum,
 };
 use zerohead_engine::memory::{
     MemoryScope, agent_memory_dir, author_for_agent, to_core_change, to_core_page,
@@ -621,8 +621,9 @@ impl Caller<'_> {
     /// The memory this agent's tools use: its own when it works on its own, else the company's
     /// (`plan/14`). Read from the agent as it is now, on every call, so switching takes effect at
     /// once. A tool never names another memory: no other agent's, and not the company's for an
-    /// agent that works on its own.
-    fn memory(&self) -> Result<(Arc<MemoryRepo>, MemoryScope), String> {
+    /// agent that works on its own. Also returns the agent as read, so a write's author, trust
+    /// and memory come from one read.
+    fn memory(&self) -> Result<(Arc<MemoryRepo>, MemoryScope, Agent), String> {
         let agent = self
             .db
             .get_agent(&self.context.agent_id)
@@ -643,15 +644,15 @@ impl Caller<'_> {
                 }
                 other => {
                     tracing::error!(%other, repo = %repo_path.display(), "memory open failed");
-                    "company memory is unavailable right now".into()
+                    "memory is unavailable right now".into()
                 }
             })?;
-        Ok((repo, scope))
+        Ok((repo, scope, agent))
     }
 
     fn memory_search(&self, args: MemorySearch) -> ToolOutcome {
         let limit = args.limit.unwrap_or(20).clamp(1, 100) as usize;
-        let (repo, _) = self.memory()?;
+        let (repo, _, _) = self.memory()?;
         let hits: Vec<_> = repo
             .search(&args.query, limit)
             .map_err(|error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message)?
@@ -662,7 +663,7 @@ impl Caller<'_> {
     }
 
     fn memory_list(&self, args: MemoryList) -> ToolOutcome {
-        let (repo, _) = self.memory()?;
+        let (repo, _, _) = self.memory()?;
         let pages: Vec<_> = repo
             .list(args.folder.as_deref())
             .map_err(|error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message)?
@@ -673,7 +674,7 @@ impl Caller<'_> {
     }
 
     fn memory_read(&self, args: MemoryRead) -> ToolOutcome {
-        let (repo, _) = self.memory()?;
+        let (repo, _, _) = self.memory()?;
         let page = to_core_page(repo.read(&args.path).map_err(|error| {
             crate::rpc::map_memory_error(error, Some(repo.repo_path())).message
         })?);
@@ -700,12 +701,8 @@ impl Caller<'_> {
         if message.is_empty() {
             return Err("message must not be empty".into());
         }
-        let agent = self
-            .db
-            .get_agent(&self.context.agent_id)
-            .map_err(|error| error.to_string())?;
+        let (repo, scope, agent) = self.memory()?;
         let author = author_for_agent(&agent);
-        let (repo, scope) = self.memory()?;
         match agent.trust {
             AgentTrust::Trusted => {
                 let change =

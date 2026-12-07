@@ -24,7 +24,7 @@ import {
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import { formatProposalAuthor } from "../lib/memory";
-import { scopeParams, useMemoryScope } from "../lib/memoryScope";
+import { memoryName, scopeParams, useMemoryScope } from "../lib/memoryScope";
 
 const STALE_PROPOSAL_MESSAGE =
   "This page changed after the proposal was made. Reject it and let the agent propose again.";
@@ -275,7 +275,7 @@ export function MemoryProposalsPage() {
         <EmptyState
           icon={<Inbox className="h-5 w-5" aria-hidden="true" />}
           title="No pending proposals"
-          description="When an agent with low trust writes to company memory, its changes wait here until you approve or reject them."
+          description={`When an agent with low trust writes to ${memoryName(scope)}, its changes wait here until you approve or reject them.`}
           action={
             <Link to="/agents">
               <Button variant="secondary">Manage agent trust</Button>

@@ -33,7 +33,7 @@ import { formatErrorMessage } from "../lib/errors";
 import { agoWords } from "../lib/agentsState";
 import { formatTimestamp } from "../lib/format";
 import { useNow } from "../lib/useNow";
-import { scopeParams, useMemoryScope } from "../lib/memoryScope";
+import { memoryName, scopeParams, useMemoryScope } from "../lib/memoryScope";
 import {
   crumbPath,
   decodeMemoryPageSplat,
@@ -766,7 +766,7 @@ export function MemoryPageViewPage() {
         open={deleteOpen}
         onOpenChange={setDeleteOpen}
         title="Delete memory page?"
-        description={`This deletes ${pagePath} from company memory. You can still restore it later by undoing the deletion in the Changes feed.`}
+        description={`This deletes ${pagePath} from ${memoryName(scope)}. You can still restore it later by undoing the deletion in the Changes feed.`}
         confirmLabel={deletePage.isPending ? "Deleting…" : "Delete page"}
         confirmVariant="danger"
         busy={deletePage.isPending}

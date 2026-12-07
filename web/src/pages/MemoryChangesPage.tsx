@@ -39,7 +39,7 @@ import {
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import { formatMemoryAuthor, memoryPageHref } from "../lib/memory";
-import { scopeParams, useMemoryScope } from "../lib/memoryScope";
+import { memoryName, scopeParams, useMemoryScope } from "../lib/memoryScope";
 
 const ACTION_BADGE: Record<
   MemoryPathAction,
@@ -284,7 +284,7 @@ export function MemoryChangesPage() {
     <div className="space-y-4">
       <PageHeader
         title="Changes"
-        subtitle="Every commit to company memory, newest first."
+        subtitle={`Every commit to ${memoryName(scope)}, newest first.`}
       />
 
       {pathFilter ? (

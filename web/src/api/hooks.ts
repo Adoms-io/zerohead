@@ -5,6 +5,7 @@ import {
   useQuery,
   useQueryClient,
   type UseMutationOptions,
+  type UseQueryResult,
 } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { mergeRunLogEntries, queryKeys } from "./events";
@@ -411,6 +412,12 @@ export function useUpdateAgent() {
       void queryClient.invalidateQueries({
         queryKey: queryKeys.agents(params.company_id),
       });
+      // Switched on or off, its own memory may now exist (`plan/14`).
+      if (params.independent !== undefined) {
+        void queryClient.invalidateQueries({
+          queryKey: queryKeys.memoryPagesAll(params.company_id, agent.id),
+        });
+      }
     },
   });
 }
@@ -924,10 +931,10 @@ export function useMemoryProposals(companyId: CompanyId | null, agentId?: AgentI
 }
 
 /**
- * The pages of one agent's own memory (`plan/14`), for its page: `null` when it has none (the
- * server says `invalid` for an agent in the team with no memory of its own). Shares its cache with
- * the memory screens. Pass `enabled: false` below `INDEPENDENT_API_LEVEL`, where `agent_id` would
- * not be understood.
+ * The pages of one agent's own memory (`plan/14`), for its page. An agent in the team with no
+ * memory of its own is an error (`invalid`), not asked again: `data` stays a page list or nothing,
+ * as `useMemoryPages` keeps it under the same key. Pass `enabled: false` below
+ * `INDEPENDENT_API_LEVEL`, where `agent_id` would not be understood.
  */
 export function useAgentMemoryPages(
   companyId: CompanyId | null,
@@ -936,28 +943,46 @@ export function useAgentMemoryPages(
 ) {
   const { client } = useApi();
   const connected = useIsConnected();
-  return useQuery<MemoryPageInfo[] | null>({
+  return useQuery<MemoryPageInfo[]>({
     queryKey:
       companyId && agentId
         ? queryKeys.memoryPages(companyId, undefined, agentId)
         : ["memory-pages", "none"],
-    queryFn: async () => {
-      try {
-        return (await client.rpc("memory.list", { company_id: companyId!, agent_id: agentId! })).pages;
-      } catch (err) {
-        if (isApiError(err) && err.code === "invalid") return null;
-        throw err;
-      }
-    },
+    queryFn: async () =>
+      (await client.rpc("memory.list", { company_id: companyId!, agent_id: agentId! })).pages,
+    retry: (count, err) => !(isApiError(err) && err.code === "invalid") && count < 1,
     enabled: enabled && connected && Boolean(companyId) && Boolean(agentId),
   });
+}
+
+/** Proposals per agent, in the order asked, with whether all answered and a retry of the failed. */
+export interface AgentsProposals {
+  byAgent: (MemoryProposal[] | undefined)[];
+  ready: boolean;
+  failed: boolean;
+  retry: () => void;
+}
+
+// Module-level, so the combined result keeps its identity while the answers do not change.
+function combineProposals(results: UseQueryResult<MemoryProposal[]>[]): AgentsProposals {
+  return {
+    byAgent: results.map((q) => q.data),
+    ready: results.every((q) => q.data !== undefined || q.isError),
+    failed: results.some((q) => q.isError && q.data === undefined),
+    retry: () => {
+      for (const q of results) if (q.isError) void q.refetch();
+    },
+  };
 }
 
 /**
  * The proposals waiting in the own memory of each of these agents (agents that work on their
  * own), one call per agent, for Home's count (`plan/14` §4).
  */
-export function useAgentsMemoryProposals(companyId: CompanyId | null, agentIds: AgentId[]) {
+export function useAgentsMemoryProposals(
+  companyId: CompanyId | null,
+  agentIds: AgentId[],
+): AgentsProposals {
   const { client } = useApi();
   const connected = useIsConnected();
   return useQueries({
@@ -974,6 +999,7 @@ export function useAgentsMemoryProposals(companyId: CompanyId | null, agentIds: 
         ).proposals,
       enabled: connected && Boolean(companyId),
     })),
+    combine: combineProposals,
   });
 }
 

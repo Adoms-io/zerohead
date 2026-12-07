@@ -14,7 +14,7 @@ import {
   pagesByRecency,
 } from "../lib/memory";
 import { useNow } from "../lib/useNow";
-import { useMemoryScope } from "../lib/memoryScope";
+import { memoryName, memoryReaders, useMemoryScope } from "../lib/memoryScope";
 import { SearchSnippet } from "../components/memory/SearchSnippet";
 
 const DEBOUNCE_MS = 250;
@@ -124,8 +124,8 @@ export function MemoryPagesPage() {
                       </p>
                       <p className="slip-meta">
                         {isUpdate
-                          ? "Agents read the old page until you approve the change."
-                          : "It waits for your review before agents can read it."}{" "}
+                          ? `${scope.agentId ? `${memoryReaders(scope)} reads` : "Agents read"} the old page until you approve the change.`
+                          : `It waits for your review before ${memoryReaders(scope)} can read it.`}{" "}
                         {asSentence(`Proposed ${agoWords(proposal.created_at, now)}`)}
                       </p>
                     </div>
@@ -179,7 +179,7 @@ export function MemoryPagesPage() {
           ) : pagesQuery.isError ? (
             <ErrorState
               title="Could not load memory pages"
-              message={formatErrorMessage(pagesQuery.error, "Could not load company memory.")}
+              message={formatErrorMessage(pagesQuery.error, `Could not load ${memoryName(scope)}.`)}
               onRetry={() => void pagesQuery.refetch()}
             />
           ) : searching ? (

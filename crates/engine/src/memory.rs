@@ -109,14 +109,24 @@ impl Engine {
     }
 
     /// Opens (lazily, creating it when missing) and returns the memory of `scope`. An agent's
-    /// own memory is opened only for an agent of this company (`NotFound` otherwise), so an id
-    /// never becomes a path unchecked.
+    /// own memory is opened only for an agent of this company (`NotFound` otherwise, with nothing
+    /// cached or made), so an id never becomes a path unchecked.
     pub fn memory_in(
         &self,
         company_id: &CompanyId,
         scope: &MemoryScope,
     ) -> Result<Arc<MemoryRepo>> {
         self.inner.store.get_company(company_id)?;
+        // An agent's memory is for an agent of this company only: checked before anything is
+        // cached, and the folder is built from the stored id, never the caller's.
+        let company_dir = self.inner.store.company_dir(company_id);
+        let dir = match scope {
+            MemoryScope::Company => company_dir,
+            MemoryScope::Agent(agent_id) => {
+                let agent = self.inner.store.company(company_id)?.get_agent(agent_id)?;
+                agent_memory_dir(&company_dir, &agent.id)
+            }
+        };
         let slot = {
             let mut map = lock(&self.inner.memory);
             map.entry((company_id.clone(), scope.agent_id().cloned()))
@@ -127,14 +137,6 @@ impl Engine {
         if let Some(repo) = guard.repo.as_ref() {
             return Ok(repo.clone());
         }
-        let company_dir = self.inner.store.company_dir(company_id);
-        let dir = match scope {
-            MemoryScope::Company => company_dir,
-            MemoryScope::Agent(agent_id) => {
-                let agent = self.inner.store.company(company_id)?.get_agent(agent_id)?;
-                agent_memory_dir(&company_dir, &agent.id)
-            }
-        };
         let repo = match guard.git_program.as_deref() {
             Some(git) => MemoryRepo::open_with_git(&dir, git)?,
             None => MemoryRepo::open(&dir)?,
@@ -183,8 +185,9 @@ impl Engine {
             Err(error) => {
                 tracing::warn!(
                     company = %company_id,
+                    ?scope,
                     %error,
-                    "could not open company memory while building prompt"
+                    "could not open memory while building prompt"
                 );
                 return None;
             }
@@ -201,8 +204,9 @@ impl Engine {
             Err(error) => {
                 tracing::warn!(
                     company = %company_id,
+                    ?scope,
                     %error,
-                    "could not build company memory summary for prompt"
+                    "could not build memory summary for prompt"
                 );
                 String::new()
             }
@@ -487,6 +491,30 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent's memory is opened only for an agent of the company: an unknown id is refused
+    /// before anything is cached or made on disk.
+    #[test]
+    fn an_unknown_agent_gets_no_memory_slot_and_no_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(zerohead_store::Store::open(dir.path()).unwrap());
+        let engine = Engine::new(store.clone(), crate::EngineConfig::default());
+        let company = store.create_company("Acme").unwrap();
+        let ghost = AgentId::new();
+        let result = engine.memory_in(&company.id, &MemoryScope::Agent(ghost.clone()));
+        assert!(
+            matches!(
+                result,
+                Err(crate::EngineError::Store(
+                    zerohead_store::StoreError::NotFound(_)
+                ))
+            ),
+            "{:?}",
+            result.err()
+        );
+        assert!(lock(&engine.inner.memory).is_empty(), "nothing cached");
+        assert!(!agent_memory_dir(&store.company_dir(&company.id), &ghost).exists());
+    }
 
     #[test]
     fn utc_formatting_matches_known_timestamps() {

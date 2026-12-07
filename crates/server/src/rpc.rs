@@ -52,7 +52,7 @@ pub(crate) fn map_memory_error_with(
 ) -> RpcError {
     match error {
         MemoryError::GitUnavailable => RpcError::internal(
-            "git is required for company memory; install git and make sure it is on PATH",
+            "git is required for memory; install git and make sure it is on PATH",
         ),
         MemoryError::InvalidPath(path) => {
             RpcError::invalid(format!("invalid memory page path: {path}"))
@@ -68,7 +68,7 @@ pub(crate) fn map_memory_error_with(
         }
         other => {
             log(&other);
-            RpcError::internal("company memory is unavailable right now")
+            RpcError::internal("memory is unavailable right now")
         }
     }
 }
@@ -1185,7 +1185,7 @@ mod tests {
             |detail| logged.push(detail.to_string()),
         );
         assert_eq!(git_err.code, zerohead_core::ErrorCode::Internal);
-        assert_eq!(git_err.message, "company memory is unavailable right now");
+        assert_eq!(git_err.message, "memory is unavailable right now");
         assert!(!git_err.message.contains("/secret/path"));
         assert_eq!(logged.len(), 1);
         assert!(
@@ -1203,7 +1203,7 @@ mod tests {
             |detail| io_logged = Some(detail.to_string()),
         );
         assert_eq!(io_err.code, zerohead_core::ErrorCode::Internal);
-        assert_eq!(io_err.message, "company memory is unavailable right now");
+        assert_eq!(io_err.message, "memory is unavailable right now");
         assert!(io_logged.as_deref().unwrap().contains("/var/lib/zerohead"));
     }
 
@@ -1215,7 +1215,7 @@ mod tests {
             |detail| logged = Some(detail.to_string()),
         );
         assert_eq!(error.code, zerohead_core::ErrorCode::Internal);
-        assert_eq!(error.message, "company memory is unavailable right now");
+        assert_eq!(error.message, "memory is unavailable right now");
         assert!(logged.unwrap().contains("memory root is a symlink"));
     }
 }

@@ -677,3 +677,143 @@ async fn the_introduction_of_an_agent_on_its_own_points_at_its_own_memory() {
     assert_eq!(title, "Get to know the owner and write your instructions");
     s.server.stop().await;
 }
+
+/// Two agents that each work on their own never reach each other's memory, through any of the
+/// four tools: the same path holds different words in each.
+#[tokio::test]
+async fn two_agents_on_their_own_never_reach_each_others_memory() {
+    let mut s = setup().await;
+    let bo = s.agent("Bo", json!({"independent": true})).await;
+    let cy = s.agent("Cy", json!({"independent": true})).await;
+    s.write(
+        Some(&bo),
+        "knowledge/trip.md",
+        "# Trip\n\nBo flies to Lisbon.",
+    )
+    .await;
+    s.write(
+        Some(&bo),
+        "knowledge/only-bo.md",
+        "# Bo\n\nBo grows quince.",
+    )
+    .await;
+    s.write(
+        Some(&cy),
+        "knowledge/trip.md",
+        "# Trip\n\nCy takes the train to Oslo.",
+    )
+    .await;
+    let (bo_token, _) = s.run(&bo).await;
+    let (cy_token, _) = s.run(&cy).await;
+    let server = &s.server;
+
+    let read = tool(
+        server,
+        &cy_token,
+        "memory_read",
+        json!({"path": "knowledge/trip.md"}),
+    )
+    .await
+    .unwrap();
+    assert!(read.contains("Oslo") && !read.contains("Lisbon"), "{read}");
+    let read = tool(
+        server,
+        &bo_token,
+        "memory_read",
+        json!({"path": "knowledge/trip.md"}),
+    )
+    .await
+    .unwrap();
+    assert!(read.contains("Lisbon") && !read.contains("Oslo"), "{read}");
+    assert!(
+        tool(
+            server,
+            &cy_token,
+            "memory_read",
+            json!({"path": "knowledge/only-bo.md"})
+        )
+        .await
+        .is_err()
+    );
+    let listed = tool(server, &cy_token, "memory_list", json!({}))
+        .await
+        .unwrap();
+    assert!(!listed.contains("only-bo"), "{listed}");
+    let hits = tool(
+        server,
+        &cy_token,
+        "memory_search",
+        json!({"query": "quince"}),
+    )
+    .await
+    .unwrap();
+    assert!(!hits.contains("only-bo"), "{hits}");
+
+    tool(
+        server,
+        &cy_token,
+        "memory_write",
+        json!({"path": "knowledge/cy.md", "content": "# Cy\n\nCy's note.", "message": "note"}),
+    )
+    .await
+    .unwrap();
+    let event = changed(&mut s.client, "knowledge/cy.md").await;
+    assert_eq!(event["data"]["agent_id"], cy["id"], "{event}");
+    assert!(
+        s.memory("memory.read", Some(&bo), json!({"path": "knowledge/cy.md"}))
+            .await
+            .is_err()
+    );
+    assert!(
+        s.memory("memory.read", Some(&cy), json!({"path": "knowledge/cy.md"}))
+            .await
+            .is_ok()
+    );
+    s.server.stop().await;
+}
+
+/// `memory.reject` with `agent_id` rejects a proposal in that agent's own memory only.
+#[tokio::test]
+async fn a_proposal_in_an_agents_own_memory_is_rejected_there() {
+    let mut s = setup().await;
+    let lo = s
+        .agent("Lo", json!({"independent": true, "trust": "low"}))
+        .await;
+    let (token, _) = s.run(&lo).await;
+    let proposed = tool(
+        &s.server,
+        &token,
+        "memory_write",
+        json!({"path": "knowledge/lo.md", "content": "# Lo's note", "message": "note"}),
+    )
+    .await
+    .unwrap();
+    let proposal_id = serde_json::from_str::<Value>(&proposed).unwrap()["proposal_id"].clone();
+    let refused = s
+        .memory("memory.reject", None, json!({"proposal_id": proposal_id}))
+        .await
+        .unwrap_err();
+    assert_eq!(code(&refused), "not_found");
+    s.memory(
+        "memory.reject",
+        Some(&lo),
+        json!({"proposal_id": proposal_id}),
+    )
+    .await
+    .unwrap();
+    let event = s.client.event_named("memory.proposal_resolved").await;
+    assert_eq!(event["data"]["agent_id"], lo["id"], "{event}");
+    assert_eq!(
+        s.memory("memory.proposals", Some(&lo), json!({}))
+            .await
+            .unwrap()["proposals"],
+        json!([])
+    );
+    assert!(
+        s.memory("memory.read", Some(&lo), json!({"path": "knowledge/lo.md"}))
+            .await
+            .is_err(),
+        "a rejected proposal writes nothing"
+    );
+    s.server.stop().await;
+}

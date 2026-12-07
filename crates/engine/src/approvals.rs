@@ -212,15 +212,21 @@ impl Engine {
 
     fn write_decision_page(&self, company_id: &CompanyId, db: &CompanyDb, approval: &Approval) {
         // The page goes to the memory the asking agent uses: an agent that works on its own
-        // keeps its requests out of company memory (`plan/14`).
+        // keeps its requests out of company memory (`plan/14`). When the agent cannot be read,
+        // which memory it uses cannot be told either, so no page is written anywhere.
         let (agent_name, scope) = match db.get_agent(&approval.agent_id) {
             Ok(agent) => {
                 let scope = crate::memory::MemoryScope::for_agent(&agent);
                 (agent.name, scope)
             }
             Err(error) => {
-                tracing::warn!(%error, "could not name the agent on an approval decision page");
-                ("unknown".into(), crate::memory::MemoryScope::Company)
+                tracing::warn!(
+                    company = %company_id,
+                    approval = %approval.id,
+                    %error,
+                    "could not read the asking agent; no decision page written"
+                );
+                return;
             }
         };
         let repo = match self.memory_in(company_id, &scope) {

@@ -22,6 +22,16 @@ export function useMemoryScope(): MemoryScope {
   return useContext(MemoryScopeContext);
 }
 
+/** How the memory screens name this memory: "company memory", or "Sol's memory". */
+export function memoryName(scope: MemoryScope): string {
+  return scope.agentId ? `${scope.agentName ?? "this agent"}'s memory` : "company memory";
+}
+
+/** Who reads this memory's pages, for "before … can read it": agents, or its one agent. */
+export function memoryReaders(scope: MemoryScope): string {
+  return scope.agentId ? (scope.agentName ?? "its agent") : "agents";
+}
+
 export function agentMemoryBase(agentId: AgentId): string {
   return `/agents/${encodeURIComponent(agentId)}/memory`;
 }

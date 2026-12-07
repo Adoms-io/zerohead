@@ -2173,6 +2173,59 @@ async fn a_decision_for_an_agent_on_its_own_goes_to_its_own_memory() {
     ));
 }
 
+/// When the asking agent cannot be read, the decision stands and no page is written anywhere:
+/// never company memory for an agent that may work on its own (`plan/14` §7).
+#[tokio::test]
+async fn a_decision_page_is_not_written_when_the_agent_cannot_be_read() {
+    let h = harness();
+    let mut bo = h.agent("Bo");
+    bo.independent = true;
+    let bo = h.db.save_agent(&bo).unwrap();
+    h.enqueue(succeeded(vec![]));
+    h.task("Ship it", &bo);
+    h.run_once().await;
+    let run_id = h.runs()[0].id.clone();
+    let approval = h
+        .engine
+        .request_approval(
+            &h.company.id,
+            ApprovalAsk {
+                agent_id: bo.id.clone(),
+                run_id,
+                task_id: None,
+                title: "Book the flight".into(),
+                details: "Paris, Tuesday.".into(),
+                kind: None,
+            },
+        )
+        .unwrap();
+    company_sql(&h, "UPDATE agents SET adapter = 'unreadable'");
+    assert!(h.db.get_agent(&bo.id).is_err(), "the agent cannot be read");
+
+    let decided = h
+        .engine
+        .decide_approval(
+            &h.company.id,
+            &approval.id,
+            zerohead_core::ApprovalDecision::Approved,
+            None,
+        )
+        .expect("the decision stands");
+    assert_eq!(decided.status, zerohead_core::ApprovalStatus::Approved);
+    let path = format!("decisions/approval-{}.md", approval.id);
+    assert!(matches!(
+        h.engine.memory(&h.company.id).unwrap().read(&path),
+        Err(zerohead_memory::MemoryError::NotFound(_))
+    ));
+    let own_dir =
+        zerohead_engine::memory::agent_memory_dir(&h.store.company_dir(&h.company.id), &bo.id);
+    let own = zerohead_memory::MemoryRepo::open(&own_dir).unwrap();
+    assert!(matches!(
+        own.read(&path),
+        Err(zerohead_memory::MemoryError::NotFound(_))
+    ));
+}
+
 #[tokio::test]
 async fn an_unsaved_window_can_be_cleared_by_the_owner() {
     let h = harness();

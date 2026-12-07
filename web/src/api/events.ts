@@ -71,7 +71,6 @@ export const queryKeys = {
   activity: (companyId: CompanyId, limit?: number) =>
     ["activity", companyId, limit ?? 50] as const,
   // Memory keys carry whose memory they are: "company", or an agent's id (`plan/14`).
-  memoryPagesEvery: (companyId: CompanyId) => ["memory-pages", companyId] as const,
   memoryPagesAll: (companyId: CompanyId, agentId?: AgentId | null) =>
     ["memory-pages", companyId, agentId ?? "company"] as const,
   memoryPages: (companyId: CompanyId, folder?: string, agentId?: AgentId | null) =>
@@ -273,6 +272,10 @@ export function applyEventToQueryCache(
       );
       queryClient.setQueryData<Agent>(queryKeys.agent(companyId, agent.id), agent);
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      // Switched to work on its own, from any client: its own memory may exist now (`plan/14`).
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.memoryPagesAll(companyId, agent.id),
+      });
       return;
     }
 

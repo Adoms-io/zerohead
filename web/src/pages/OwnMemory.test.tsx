@@ -1,9 +1,10 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Agent, MemoryProposal } from "../api/types";
 import { AgentMemoryScope } from "../components/memory/AgentMemoryScope";
-import { ADA, renderInShell } from "../test/harness";
+import { ADA, RpcFailure, renderInShell } from "../test/harness";
+import { AgentDetailPage } from "./AgentDetailPage";
 import { AgentsPage } from "./AgentsPage";
 import { HomePage } from "./HomePage";
 import { MemoryPageViewPage } from "./MemoryPageViewPage";
@@ -51,6 +52,7 @@ const handlers = {
 const ROUTES = [
   { index: true, element: <HomePage /> },
   { path: "agents", element: <AgentsPage /> },
+  { path: "agents/:agentId", element: <AgentDetailPage /> },
   {
     path: "agents/:agentId/memory",
     element: <AgentMemoryScope />,
@@ -85,6 +87,7 @@ describe("Agents on their own", () => {
     const pages = await main().findByRole("list", { name: "Memory pages" });
     expect(pages).toHaveTextContent("The owner");
     expect(pages).not.toHaveTextContent("Company plan");
+    expect(main().getByText(/It waits for your review before Sol can read it\./)).toBeInTheDocument();
     // The screen asks its agent's memory; the shell's setup steps still look at company memory.
     expect(calls.some((c) => c.method === "memory.list" && c.params.agent_id === SOL.id)).toBe(true);
     expect(calls.some((c) => c.method === "memory.proposals" && c.params.agent_id === SOL.id)).toBe(true);
@@ -110,5 +113,185 @@ describe("Agents on their own", () => {
     await screen.findByRole("heading", { level: 1 });
     await new Promise((r) => setTimeout(r, 50));
     expect(calls.some((c) => "agent_id" in c.params && c.method.startsWith("memory."))).toBe(false);
+  });
+});
+
+describe("The words of an agent's own memory", () => {
+  it("name its memory, not company memory", async () => {
+    await renderInShell({
+      entry: "/agents/agent-sol/memory/proposals",
+      routes: ROUTES,
+      handlers: { ...handlers, "memory.proposals": () => ({ proposals: [] }) },
+      serverApiLevel: 10,
+    });
+    expect(
+      await main().findByText(/When an agent with low trust writes to Sol's memory, its changes wait here/),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("Home with agents on their own", () => {
+  it("keeps the same hooks as agents switch on: no React warning", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await renderInShell({ entry: "/", routes: ROUTES, handlers, serverApiLevel: 10 });
+      await waitFor(() =>
+        expect(
+          main()
+            .getAllByRole("link", { name: "Read it" })
+            .some((a) => a.getAttribute("href") === "/agents/agent-sol/memory/proposals"),
+        ).toBe(true),
+      );
+      const changedSize = errors.mock.calls.filter((args) => String(args[0]).includes("changed size"));
+      expect(changedSize).toEqual([]);
+    } finally {
+      errors.mockRestore();
+    }
+  });
+
+  it("names a failed own-memory answer, and Try again asks it again", async () => {
+    const user = userEvent.setup();
+    let failOnce = true;
+    await renderInShell({
+      entry: "/",
+      routes: ROUTES,
+      handlers: {
+        ...handlers,
+        "memory.proposals": (p: Record<string, unknown>) => {
+          if (scoped(p) && failOnce) {
+            failOnce = false;
+            throw new RpcFailure("internal", "memory is unavailable right now");
+          }
+          return { proposals: scoped(p) ? [PROPOSAL] : [] };
+        },
+      },
+      serverApiLevel: 10,
+    });
+    const notice = await main().findByText(/Part of this could not be loaded/);
+    await user.click(within(notice).getByRole("button", { name: "Try again" }));
+    await waitFor(() =>
+      expect(
+        main()
+          .getAllByRole("link", { name: "Read it" })
+          .some((a) => a.getAttribute("href") === "/agents/agent-sol/memory/proposals"),
+      ).toBe(true),
+    );
+  });
+
+  it("says who reads a page waiting in an agent's own memory", async () => {
+    await renderInShell({ entry: "/", routes: ROUTES, handlers, serverApiLevel: 10 });
+    expect(await main().findByText(/It waits for your review before Sol can read it\./)).toBeInTheDocument();
+  });
+});
+
+describe("An agent's page and its own memory", () => {
+  const TEAM_ADA: Agent = { ...ADA, independent: false };
+  const ownHandlers = (agent: { current: Agent }, ownPages: { current: unknown[] | null }) => ({
+    ...handlers,
+    "agents.list": () => ({ agents: [agent.current, SOL] }),
+    "agents.get": (p: Record<string, unknown>) => ({ agent: p.agent_id === SOL.id ? SOL : agent.current }),
+    "memory.list": (p: Record<string, unknown>) => {
+      if (p.agent_id === ADA.id) {
+        if (ownPages.current === null) {
+          throw new RpcFailure("invalid", "Ada does not work on its own and has no memory of its own");
+        }
+        return { pages: ownPages.current };
+      }
+      return handlers["memory.list"](p);
+    },
+    "memory.proposals": (p: Record<string, unknown>) =>
+      p.agent_id === ADA.id ? { proposals: [] } : handlers["memory.proposals"](p),
+  });
+
+  it("shows its memory as soon as it is switched to work on its own", async () => {
+    const agent = { current: TEAM_ADA };
+    const ownPages: { current: unknown[] | null } = { current: null };
+    const { emit } = await renderInShell({
+      entry: `/agents/${ADA.id}`,
+      routes: ROUTES,
+      handlers: ownHandlers(agent, ownPages),
+      serverApiLevel: 10,
+    });
+    await main().findByRole("heading", { level: 1, name: "Ada" });
+    await waitFor(() => expect(screen.queryByTestId("agent-memory")).toBeNull());
+
+    agent.current = { ...TEAM_ADA, independent: true };
+    ownPages.current = [{ path: "knowledge/owner.md", title: "The owner", changed_at: Date.now(), changed_by: null }];
+    await emit("agent.updated", { agent: agent.current });
+    const section = await screen.findByTestId("agent-memory");
+    await waitFor(() => expect(section).toHaveTextContent("with 1 page."));
+  });
+
+  it("shows its memory as soon as the owner saves Works on its own, with no event", async () => {
+    const user = userEvent.setup();
+    const agent = { current: TEAM_ADA };
+    const ownPages: { current: unknown[] | null } = { current: null };
+    await renderInShell({
+      entry: `/agents/${ADA.id}`,
+      routes: ROUTES,
+      handlers: {
+        ...ownHandlers(agent, ownPages),
+        "agents.update": (p: Record<string, unknown>) => {
+          agent.current = { ...agent.current, independent: Boolean(p.independent) };
+          ownPages.current = [{ path: "knowledge/owner.md", title: "The owner", changed_at: Date.now(), changed_by: null }];
+          return { agent: agent.current };
+        },
+      },
+      serverApiLevel: 10,
+    });
+    await main().findByRole("heading", { level: 1, name: "Ada" });
+    await waitFor(() => expect(screen.queryByTestId("agent-memory")).toBeNull());
+    await user.click(main().getByRole("button", { name: "Edit" }));
+    await user.click(await screen.findByLabelText("Works on its own"));
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    const section = await screen.findByTestId("agent-memory");
+    await waitFor(() => expect(section).toHaveTextContent("with 1 page."));
+  });
+
+  it("its memory screen says a team agent has none, never that it is empty", async () => {
+    const agent = { current: TEAM_ADA };
+    const ownPages: { current: unknown[] | null } = { current: null };
+    const { router } = await renderInShell({
+      entry: `/agents/${ADA.id}`,
+      routes: ROUTES,
+      handlers: ownHandlers(agent, ownPages),
+      serverApiLevel: 10,
+    });
+    await main().findByRole("heading", { level: 1, name: "Ada" });
+    await new Promise((r) => setTimeout(r, 20));
+    await router.navigate(`/agents/${ADA.id}/memory`);
+    expect(await main().findByText(/has no memory of its own/)).toBeInTheDocument();
+    expect(main().queryByText("Memory is empty.")).toBeNull();
+  });
+
+  it("keeps its memory on its page after it is switched off", async () => {
+    const agent = { current: TEAM_ADA };
+    const ownPages: { current: unknown[] | null } = {
+      current: [
+        { path: "a.md", title: "A", changed_at: 1, changed_by: null },
+        { path: "b.md", title: "B", changed_at: 1, changed_by: null },
+      ],
+    };
+    await renderInShell({
+      entry: `/agents/${ADA.id}`,
+      routes: ROUTES,
+      handlers: ownHandlers(agent, ownPages),
+      serverApiLevel: 10,
+    });
+    const section = await screen.findByTestId("agent-memory");
+    await waitFor(() =>
+      expect(section).toHaveTextContent("Ada uses company memory again. Its own memory is kept, with 2 pages"),
+    );
+    expect(within(section).getByRole("link", { name: "Open its memory" })).toHaveAttribute(
+      "href",
+      `/agents/${ADA.id}/memory`,
+    );
+  });
+
+  it("an agent on its own with no budget is pointed at one", async () => {
+    await renderInShell({ entry: `/agents/${SOL.id}`, routes: ROUTES, handlers, serverApiLevel: 10 });
+    expect(await main().findByText(/None of its own yet, so only the company's budget caps it/)).toBeInTheDocument();
+    expect(main().getByRole("link", { name: "Give it a budget" })).toHaveAttribute("href", "/budgets");
+    expect(await screen.findByTestId("agent-memory")).toHaveTextContent("Sol has a memory of its own");
   });
 });

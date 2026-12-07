@@ -554,7 +554,7 @@ function OwnMemory({
     <div className="prose-box">
       <p>
         {independent
-          ? `${agentName} has a memory of its own, with ${pageWords}. Only ${agentName} reads it, and it does not read company memory.`
+          ? `${agentName} has a memory of its own, with ${pageWords}. Through zerohead's memory tools, only ${agentName} reads it, and it does not read company memory.`
           : `${agentName} uses company memory again. Its own memory is kept, with ${pageWords}; nothing was copied.`}
       </p>
       <p className="own-memory-links">
