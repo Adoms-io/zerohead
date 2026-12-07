@@ -465,6 +465,10 @@ svg.i {
   max-width: 68ch;
   min-width: 0;
 }
+/* The privacy page: one column, the docs page's top spacing. */
+.legal {
+  padding-top: 36px;
+}
 .crumb {
   margin: 0;
   font-size: 13.5px;
