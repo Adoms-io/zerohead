@@ -34,6 +34,14 @@ fn harnesses(home: &Path) -> Result<Harnesses> {
     ))
 }
 
+/// For `status`, which only looks: nothing is migrated, made or written in the data folder.
+fn harnesses_to_look_at(home: &Path) -> Result<Harnesses> {
+    Ok(Harnesses::new(
+        Arc::new(Store::open_read_only(home)?),
+        HarnessOptions::default(),
+    ))
+}
+
 fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Runtime::new()?)
 }
@@ -43,7 +51,7 @@ fn fail<T>(error: zerohead_core::RpcError) -> Result<T> {
 }
 
 pub fn status(home: &Path, only: Option<AdapterKind>) -> Result<()> {
-    let tools = harnesses(home)?;
+    let tools = harnesses_to_look_at(home)?;
     let rows = match only {
         Some(kind) => vec![tools.info(kind).or_else(fail)?],
         None => tools.list().or_else(fail)?,

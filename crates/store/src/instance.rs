@@ -19,12 +19,15 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/instance/0004_connect_device_link.sql"),
     include_str!("../migrations/instance/0005_harnesses.sql"),
     include_str!("../migrations/instance/0006_harness_paths.sql"),
+    include_str!("../migrations/instance/0007_update_state.sql"),
 ];
 
 /// All of zerohead's data under one data directory.
 pub struct Store {
     root: PathBuf,
     instance: Mutex<Connection>,
+    /// Opened by [`Store::open_read_only`]: it makes no folder or company database either.
+    read_only: bool,
     companies: Mutex<HashMap<CompanyId, Arc<CompanyDb>>>,
 }
 
@@ -37,8 +40,39 @@ impl Store {
         Ok(Self {
             root,
             instance: Mutex::new(instance),
+            read_only: false,
             companies: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Opens the data directory only to look: nothing is created, migrated or written, and a
+    /// `instance.sqlite` whose schema is not this program's is refused in words (`Conflict`).
+    /// With no `instance.sqlite` it is a blank install database in memory, so a command that
+    /// looks sees an install with nothing in it and still leaves the folder as it was. Company
+    /// databases are never opened this way, so reading a company through it is an error.
+    pub fn open_read_only(root: impl Into<PathBuf>) -> Result<Self> {
+        let root = root.into();
+        let path = root.join("instance.sqlite");
+        let instance = if path.is_file() {
+            db::open_read_only(&path, MIGRATIONS)?
+        } else {
+            db::open_blank(MIGRATIONS)?
+        };
+        Ok(Self {
+            root,
+            instance: Mutex::new(instance),
+            read_only: true,
+            companies: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn writable(&self) -> Result<()> {
+        if self.read_only {
+            return Err(StoreError::Conflict(
+                "this data folder was opened only to look at it".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// The data directory.
@@ -59,6 +93,7 @@ impl Store {
 
     /// Creates the company's folder and database, then lists it in the install database.
     pub fn create_company(&self, name: &str) -> Result<Company> {
+        self.writable()?;
         let now = now_ms();
         let company = Company {
             id: CompanyId::new(),
@@ -106,6 +141,7 @@ impl Store {
     /// The company's database. Fails with `NotFound` unless the company is listed in the install
     /// database, so a path is never built from an ID a client made up.
     pub fn company(&self, id: &CompanyId) -> Result<Arc<CompanyDb>> {
+        self.writable()?;
         if let Some(company_db) = self.cache().get(id) {
             return Ok(company_db.clone());
         }
@@ -381,6 +417,25 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn a_store_opened_to_look_makes_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let blank = Store::open_read_only(&data).unwrap();
+        assert!(blank.list_companies().unwrap().is_empty());
+        assert!(blank.list_devices().unwrap().is_empty());
+        assert_eq!(blank.update_state().unwrap(), crate::UpdateState::unset());
+        assert!(blank.create_company("x").is_err());
+        assert!(blank.company(&CompanyId::new()).is_err());
+        assert!(!data.exists(), "no folder made");
+
+        // An existing current database is read, and a write is refused.
+        drop(Store::open(&data).unwrap());
+        let looking = Store::open_read_only(&data).unwrap();
+        assert!(looking.list_companies().unwrap().is_empty());
+        assert!(looking.set_update_mode(crate::UpdateMode::Off).is_err());
     }
 
     #[test]

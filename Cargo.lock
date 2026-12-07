@@ -4556,9 +4556,16 @@ name = "zerohead"
 version = "0.1.4"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "etcetera",
+ "flate2",
+ "ring",
+ "rusqlite",
+ "semver",
  "serde_json",
+ "sha2 0.11.2",
+ "tar",
  "tempfile",
  "tokio",
  "tracing",
@@ -4572,6 +4579,7 @@ dependencies = [
  "zerohead-server",
  "zerohead-store",
  "zerohead-tui",
+ "zerohead-update",
 ]
 
 [[package]]
