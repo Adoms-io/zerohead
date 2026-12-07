@@ -786,6 +786,8 @@ pub enum AgentFormField {
     /// "Works on its own" (`plan/14`), only with no manager and on a computer that knows it.
     Independent,
     Adapter,
+    /// "Use OpenRouter" (`plan/15`): Pi and OpenCode on a computer of API level 13.
+    OpenRouter,
     Setting(usize),
     SecretRow(usize),
     SecretAdd,
@@ -824,6 +826,8 @@ pub struct AgentFormDialog {
     pub independent: bool,
     /// The computer knows agents that work on their own (`INDEPENDENT_API_LEVEL`).
     pub can_independent: bool,
+    /// The computer keeps an OpenRouter key (`OPENROUTER_API_LEVEL`).
+    pub can_openrouter: bool,
     pub heartbeat: String,
     pub status: AgentStatus,
     pub instructions: String,
@@ -937,6 +941,7 @@ impl AgentFormDialog {
             trust: AgentTrust::Trusted,
             independent: false,
             can_independent: false,
+            can_openrouter: false,
             heartbeat: String::new(),
             status: AgentStatus::Active,
             instructions: String::new(),
@@ -972,6 +977,7 @@ impl AgentFormDialog {
             trust: agent.trust,
             independent: agent.independent,
             can_independent: false,
+            can_openrouter: false,
             heartbeat: agent
                 .heartbeat_interval_s
                 .map(|s| s.to_string())
@@ -997,6 +1003,9 @@ impl AgentFormDialog {
             list.push(AgentFormField::Independent);
         }
         list.push(AgentFormField::Adapter);
+        if self.can_openrouter && crate::openrouter::routes(self.adapter) {
+            list.push(AgentFormField::OpenRouter);
+        }
         for i in 0..spec.fields.len() {
             list.push(AgentFormField::Setting(i));
         }
@@ -1013,6 +1022,34 @@ impl AgentFormDialog {
         list.push(AgentFormField::Save);
         list.push(AgentFormField::Cancel);
         list
+    }
+
+    /// Whether the settings as typed run on OpenRouter (an empty field is not sent).
+    pub fn uses_openrouter(&self) -> bool {
+        let mut config = serde_json::Map::new();
+        for key in ["provider", "model"] {
+            if let Some(text) = self.text_values.get(key).filter(|t| !t.trim().is_empty()) {
+                config.insert(key.into(), Value::String(text.trim().to_owned()));
+            }
+        }
+        crate::openrouter::model_slug(self.adapter, &Value::Object(config)).is_some()
+    }
+
+    /// The OpenRouter switch: Pi's provider and model, or OpenCode's `openrouter/` prefix.
+    pub fn toggle_openrouter(&mut self) {
+        let on = !self.uses_openrouter();
+        let mut provider = self
+            .text_values
+            .get("provider")
+            .cloned()
+            .unwrap_or_default();
+        let mut model = self.text_values.get("model").cloned().unwrap_or_default();
+        crate::openrouter::set_openrouter(self.adapter, &mut provider, &mut model, on);
+        if self.adapter == AdapterKind::Pi {
+            self.text_values.insert("provider".into(), provider);
+        }
+        self.text_values.insert("model".into(), model);
+        self.error = None;
     }
 
     pub fn focused(&self) -> AgentFormField {
@@ -1443,6 +1480,7 @@ fn agent_detail_key(team: &mut Team, key: KeyEvent, view: &TeamView<'_>) -> Opti
         KeyCode::Char('e') => {
             let mut form = AgentFormDialog::new_edit(view.company_id.clone(), agent, view.agents);
             form.can_independent = view.api_level >= INDEPENDENT_API_LEVEL;
+            form.can_openrouter = view.api_level >= crate::openrouter::OPENROUTER_API_LEVEL;
             team.overlay = Some(TeamOverlay::AgentForm(Box::new(form)));
             Some(TeamEffect::Handled)
         }
@@ -1877,6 +1915,7 @@ fn onboard_key(
                 let chosen = d.chosen_adapter();
                 let mut form = AgentFormDialog::new_create(view.company_id.clone(), view.agents);
                 form.can_independent = view.api_level >= INDEPENDENT_API_LEVEL;
+                form.can_openrouter = view.api_level >= crate::openrouter::OPENROUTER_API_LEVEL;
                 form.name = d.name;
                 form.title = d.role;
                 if let Some(kind) = chosen {
@@ -2279,6 +2318,17 @@ fn agent_form_key(team: &mut Team, mut form: AgentFormDialog, key: KeyEvent) -> 
                 form.error = None;
             }
         }
+        AgentFormField::OpenRouter => match key.code {
+            KeyCode::Left
+            | KeyCode::Right
+            | KeyCode::Char('h')
+            | KeyCode::Char('l')
+            | KeyCode::Char(' ') => form.toggle_openrouter(),
+            KeyCode::Enter => {
+                form.focus_index = cycle(form.focus_index, fields.len(), true);
+            }
+            _ => {}
+        },
         AgentFormField::Independent => match key.code {
             KeyCode::Left
             | KeyCode::Right
@@ -3150,6 +3200,76 @@ mod tests {
     }
 
     /// Opens Ada's edit form, applies `change`, presses Save, and returns what was sent.
+    #[test]
+    fn use_openrouter_sets_pi_provider_and_model_from_level_13() {
+        let mut ada = make_agent(
+            "a1",
+            "Ada",
+            "Writer",
+            None,
+            AdapterKind::Pi,
+            AgentStatus::Active,
+        );
+        ada.adapter_config = json!({ "model": "anthropic/claude-sonnet-4-5" });
+        // Below 13: no switch, and the settings go as they are.
+        let sent = save_edit(
+            &ada,
+            &[],
+            crate::openrouter::OPENROUTER_API_LEVEL - 1,
+            |form| {
+                assert!(!form.fields().contains(&AgentFormField::OpenRouter));
+            },
+        );
+        assert!(sent.adapter_config.is_none());
+        // At 13: Space on the switch turns it on, and Save sends provider and model.
+        let sent = save_edit(&ada, &[], crate::openrouter::OPENROUTER_API_LEVEL, |form| {
+            assert!(!form.uses_openrouter());
+            form.focus_index = form
+                .fields()
+                .iter()
+                .position(|f| *f == AgentFormField::OpenRouter)
+                .expect("the switch");
+            form.toggle_openrouter();
+            assert!(form.uses_openrouter());
+        });
+        let cfg = sent.adapter_config.expect("settings sent");
+        assert_eq!(cfg["provider"], "openrouter");
+        assert_eq!(cfg["model"], "anthropic/claude-sonnet-4-5");
+
+        // OpenCode: the switch puts the model behind openrouter/, and takes it off again.
+        let mut oc = ada.clone();
+        oc.adapter = AdapterKind::Opencode;
+        oc.adapter_config = json!({ "model": "openrouter/a/b" });
+        let sent = save_edit(&oc, &[], crate::openrouter::OPENROUTER_API_LEVEL, |form| {
+            assert!(form.uses_openrouter());
+            form.focus_index = form
+                .fields()
+                .iter()
+                .position(|f| *f == AgentFormField::OpenRouter)
+                .unwrap();
+            form.toggle_openrouter();
+        });
+        assert_eq!(sent.adapter_config.expect("settings sent")["model"], "a/b");
+
+        // Claude Code has no switch.
+        let claude = make_agent(
+            "a2",
+            "Bo",
+            "Dev",
+            None,
+            AdapterKind::ClaudeCode,
+            AgentStatus::Active,
+        );
+        save_edit(
+            &claude,
+            &[],
+            crate::openrouter::OPENROUTER_API_LEVEL,
+            |form| {
+                assert!(!form.fields().contains(&AgentFormField::OpenRouter));
+            },
+        );
+    }
+
     fn save_edit(
         ada: &Agent,
         others: &[Agent],
