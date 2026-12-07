@@ -1,7 +1,15 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import { Check, ChevronDown, Route, X } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 import { Link, useNavigate } from "react-router";
 import type {
   AdapterKind,
@@ -12,7 +20,7 @@ import type {
   HarnessInfo,
 } from "../api/types";
 import { formatErrorMessage } from "../lib/errors";
-import { AGENT_TOOLS_PATH, isHarnessAdapter } from "../lib/harness";
+import { AGENT_TOOLS_PATH, isHarnessAdapter, toolLine } from "../lib/harness";
 import { limitNote } from "../lib/limitNote";
 import {
   OPENROUTER_ADAPTERS,
@@ -22,14 +30,56 @@ import {
 } from "../lib/openrouter";
 import { ToolIcon } from "./agent/toolIcons";
 import { AgentFace } from "./AgentFace";
-import { ConfirmDialog } from "./memory/ConfirmDialog";
 import { useUnsavedGuard } from "./UnsavedGuard";
 
+type StepId = "role" | "tool" | "manager";
+type StepDir = "none" | "forward" | "back";
+
+const STEP_TITLES: Record<StepId, string> = {
+  role: "What should it do?",
+  tool: "Which tool runs it?",
+  manager: "Who does it report to?",
+};
+
+const STEP_SUBTITLES: Record<StepId, string> = {
+  role: "Give it a name and one line so you and the team know what to hand it.",
+  tool: "Each run uses the command-line tool you connected on this computer.",
+  manager: "It can see tasks assigned to itself and anyone below it in the tree.",
+};
+
 const MAX_TITLE_CHARS = 200;
-/** What an agent sends with no tool connected: it waits for the tool, as the full form's default. */
+const STEP_TRANSITION_MS = 220;
+const CLOSE_TRANSITION_MS = 150;
+const PICK_SETTLE_MS = 160;
+/** What is sent when the tools could not be checked: it waits for the tool, as the full form's default. */
 const FALLBACK_ADAPTER: AdapterKind = "claude_code";
-/** The OpenRouter chip's value among the tools' (`plan/15`). */
+/** The OpenRouter card's value among the tools' (`plan/15`). */
 const OPENROUTER = "openrouter";
+
+/** Follows prefers-reduced-motion so CSS and step transitions stop together. */
+function useReducedMotion(): boolean {
+  const [reduced, setReduced] = useState<boolean>(() =>
+    typeof window !== "undefined" && typeof window.matchMedia === "function"
+      ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+      : false,
+  );
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    setReduced(mq.matches);
+    const onChange = (e: MediaQueryListEvent) => setReduced(e.matches);
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    return undefined;
+  }, []);
+
+  return reduced;
+}
 
 /** Orders agents in org-tree order (roots first, then their reports). */
 function orderAgentsTree(agents: readonly Agent[]): Agent[] {
@@ -48,10 +98,22 @@ function orderAgentsTree(agents: readonly Agent[]): Agent[] {
   const ordered: Agent[] = [];
   const visit = (agent: Agent) => {
     ordered.push(agent);
-    for (const child of children.get(agent.id) ?? []) visit(child);
+    for (const child of children.get(agent.id) ?? []) {
+      visit(child);
+    }
   };
-  roots.forEach(visit);
+  for (const root of roots) {
+    visit(root);
+  }
   return ordered;
+}
+
+/** What the new agent does first, or what it waits for: only what is true is said. */
+function firstWords(onItsOwn: boolean, waits: string | null): string {
+  const memory = onItsOwn ? "its own memory" : "your company's memory";
+  return waits
+    ? `${waits} Then it reads ${memory} and writes its own instructions.`
+    : `It starts by reading ${memory} and writing its own instructions.`;
 }
 
 export interface NewAgentDialogProps {
@@ -60,7 +122,7 @@ export interface NewAgentDialogProps {
   companyId: CompanyId;
   agents: Agent[];
   harnesses: HarnessInfo[] | undefined;
-  /** `harness.list` failed: the sheet says so, offers Try again, and Create still works. */
+  /** `harness.list` failed: the tool step says so, offers Try again, and Create still works. */
   harnessesFailed?: boolean;
   onRetryHarnesses?: () => void;
   submitting: boolean;
@@ -68,24 +130,29 @@ export interface NewAgentDialogProps {
   onMoreSettings: () => void;
   /** The computer is at `INDEPENDENT_API_LEVEL`: the "Works on its own" switch shows. */
   canWorkOnItsOwn?: boolean;
-  /** The computer is at `OPENROUTER_API_LEVEL`: whether its OpenRouter key is set. Left out
-   * below it, and then there is no OpenRouter chip. */
-  /** `keySet` is undefined while `openrouter.status` loads or when it failed. */
+  /** The computer is at `OPENROUTER_API_LEVEL`: whether its OpenRouter key is set (`keySet` is
+   * undefined while `openrouter.status` loads or when it failed). Left out below it, and then
+   * there is no OpenRouter card. */
   openRouter?: { keySet: boolean | undefined } | undefined;
 }
 
 /**
- * New agent (`plan/13`): one small sheet. A name beside the agent's face, what it does, the
- * tool it runs on, who it reports to (You by default, with "Works on its own" under You), More
- * settings and Create. Create sends one `agents.create {introduce: true}` per press, closes the
- * sheet and opens the new agent's page.
+ * New agent: a full-screen flow of up to three steps (what it does, which tool runs it, who it
+ * reports to), then "Meet <name>". Create sends one `agents.create {introduce: true}` per press.
+ * `plan/13` tells how the steps came back and what was kept from the small sheet.
  */
 export function NewAgentDialog(props: NewAgentDialogProps) {
   if (!props.open) return null;
-  return <NewAgentSheet {...props} />;
+  return <NewAgentDialogBody {...props} />;
 }
 
-function NewAgentSheet({
+interface LeavingStep {
+  step: StepId;
+  dir: "forward" | "back";
+  seq: number;
+}
+
+function NewAgentDialogBody({
   onOpenChange,
   companyId,
   agents,
@@ -99,10 +166,15 @@ function NewAgentSheet({
   openRouter,
 }: NewAgentDialogProps) {
   const navigate = useNavigate();
-  const { setUnsavedGuard } = useUnsavedGuard();
+  const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
+  const reducedMotion = useReducedMotion();
+  const onClose = useCallback(() => onOpenChange(false), [onOpenChange]);
 
-  const tools = useMemo(
-    () => (harnesses ?? []).filter((h) => h.state === "connected" && isHarnessAdapter(h.harness)),
+  const connectedTools = useMemo(
+    () =>
+      (harnesses ?? []).filter(
+        (h) => h.state === "connected" && isHarnessAdapter(h.harness),
+      ),
     [harnesses],
   );
   // Archived agents and agents on their own take no reports (`AgentForm`'s rule).
@@ -110,413 +182,848 @@ function NewAgentSheet({
     () => orderAgentsTree(agents.filter((a) => !a.archived_at && !a.deleted_at && !a.independent)),
     [agents],
   );
+  const firstRootId = managers[0]?.id ?? "";
 
-  const [name, setName] = useState("");
-  const [line, setLine] = useState("");
-  const [picked, setPicked] = useState<string | null>(null);
-  const [model, setModel] = useState("");
-  const [through, setThrough] = useState<AdapterKind | null>(null);
-  const [reportsTo, setReportsTo] = useState<AgentId | "">("");
-  const [onItsOwn, setOnItsOwn] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [askDiscard, setAskDiscard] = useState(false);
-  const sending = useRef(false);
-  // The control that opened the sheet gets the focus back when the owner closes it: there is no
-  // Dialog.Trigger to do it. Not when it hands over to the full form or to the new agent's page.
-  const opener = useRef(document.activeElement instanceof HTMLElement ? document.activeElement : null);
-  const handedOver = useRef(false);
-  const chipsRef = useRef<HTMLDivElement>(null);
-
-  // OpenRouter is a chip of its own when Pi or OpenCode is connected; it runs through one of them.
-  const routers = tools.filter((t) => OPENROUTER_ADAPTERS.includes(t.harness));
+  // OpenRouter is a card of its own when Pi or OpenCode is connected; it runs through one of them.
+  const routers = connectedTools.filter((t) => OPENROUTER_ADAPTERS.includes(t.harness));
   const options = [
-    ...tools.map((t) => ({ value: t.harness as string, label: t.label, harness: t.harness })),
+    ...connectedTools.map((t) => ({ value: t.harness as string, label: t.label, harness: t.harness })),
     ...(openRouter && routers.length > 0
       ? [{ value: OPENROUTER, label: "OpenRouter", harness: null }]
       : []),
   ];
+  const optionCount = options.length;
+  // `harness.list` failed: the tools are not known, and the agent is made on the fallback.
+  const toolsUnknown = harnesses === undefined && harnessesFailed;
+
+  const steps = useMemo<StepId[]>(() => {
+    const list: StepId[] = ["role"];
+    if (harnesses === undefined || optionCount !== 1) {
+      list.push("tool");
+    }
+    if (managers.length > 0) {
+      list.push("manager");
+    }
+    return list;
+  }, [harnesses, optionCount, managers.length]);
+
+  const [stepIndex, setStepIndex] = useState(0);
+  const [stepDir, setStepDir] = useState<StepDir>("none");
+  const [leaving, setLeaving] = useState<LeavingStep | null>(null);
+  const [closing, setClosing] = useState(false);
+  const [pickedKey, setPickedKey] = useState<string | null>(null);
+  const [createdAgent, setCreatedAgent] = useState<Agent | null>(null);
+
+  const [name, setName] = useState("");
+  const [roleSentence, setRoleSentence] = useState("");
+  const [picked, setPicked] = useState<string | null>(null);
+  const [model, setModel] = useState("");
+  const [through, setThrough] = useState<AdapterKind | null>(null);
+  const [reportsTo, setReportsTo] = useState<string>(firstRootId);
+  const [onItsOwn, setOnItsOwn] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const activePaneRef = useRef<HTMLDivElement>(null);
+  const toolGridRef = useRef<HTMLDivElement>(null);
+  const seqRef = useRef(0);
+  const stepTimerRef = useRef<number | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const pickTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(false);
+  // One press, one `agents.create`: `submitting` arrives a render late. It stays closed after a
+  // create that worked.
+  const sending = useRef(false);
+  // The control that opened the flow gets the focus back when the owner closes it: there is no
+  // Dialog.Trigger to do it. Not when it hands over to the full form or to another screen.
+  const opener = useRef(document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  const handedOver = useRef(false);
+
+  // Clear pending timers on unmount.
+  useEffect(() => {
+    return () => {
+      if (stepTimerRef.current !== null) window.clearTimeout(stepTimerRef.current);
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+      if (pickTimerRef.current !== null) window.clearTimeout(pickTimerRef.current);
+    };
+  }, []);
+
+  // If reduced motion turns on mid-transition, drop any outgoing layer at once.
+  useEffect(() => {
+    if (!reducedMotion) return;
+    if (stepTimerRef.current !== null) {
+      window.clearTimeout(stepTimerRef.current);
+      stepTimerRef.current = null;
+    }
+    setLeaving(null);
+    setStepDir("none");
+  }, [reducedMotion]);
+
+  // Clamp step index if the step list shrinks while open (e.g., harnesses finish loading with 1 tool).
+  const safeIndex = Math.min(stepIndex, steps.length - 1);
+  const step = steps[safeIndex]!;
+  const isLastStep = safeIndex === steps.length - 1;
+  const activeView = createdAgent ? "meet" : step;
+
+  // The chosen tool: OpenRouter through Pi or OpenCode, else the picked one, else the first.
   const onOpenRouter = picked === OPENROUTER && options.some((o) => o.value === OPENROUTER);
-  const router = routers.find((t) => t.harness === through) ?? routers.find((t) => t.harness === "pi") ?? routers[0];
-  const adapter: AdapterKind =
+  const router =
+    routers.find((t) => t.harness === through) ?? routers.find((t) => t.harness === "pi") ?? routers[0];
+  const chosenAdapter: AdapterKind | null =
     onOpenRouter && router
       ? router.harness
-      : (tools.find((t) => t.harness === picked)?.harness ?? tools[0]?.harness ?? FALLBACK_ADAPTER);
-  const chosen = onOpenRouter ? OPENROUTER : adapter;
+      : (connectedTools.find((t) => t.harness === picked)?.harness ??
+        connectedTools[0]?.harness ??
+        (toolsUnknown ? FALLBACK_ADAPTER : null));
+  const chosen = onOpenRouter ? OPENROUTER : chosenAdapter;
+  const selectedToolInfo = onOpenRouter
+    ? null
+    : (connectedTools.find((h) => h.harness === chosenAdapter) ?? null);
+  const modelProblem = onOpenRouter ? slugProblem(model.trim()) : null;
+  const note =
+    chosenAdapter && connectedTools.length > 0
+      ? limitNote(chosenAdapter, { openrouter: onOpenRouter })
+      : null;
+
+  // Only an agent that reports to the owner can work on its own (`plan/14`).
   const manager = managers.find((a) => a.id === reportsTo) ?? null;
   const independent = canWorkOnItsOwn && manager === null && onItsOwn;
-  const note = tools.length > 0 ? limitNote(adapter, { openrouter: onOpenRouter }) : null;
-  const modelProblem = onOpenRouter ? slugProblem(model.trim()) : null;
+  // The switch sits under "You" on the manager step; with nobody to report to yet, that step is
+  // not shown and the switch is on the last one.
+  const offersOwnWay =
+    canWorkOnItsOwn &&
+    manager === null &&
+    (step === "manager" || (!steps.includes("manager") && isLastStep));
+  // Why its first run does not start at once, when that is so.
+  const waits = toolsUnknown
+    ? "It waits if Claude Code is not connected."
+    : onOpenRouter && openRouter?.keySet === false
+      ? "It waits for your OpenRouter key."
+      : null;
 
-  const dirty = name.trim() !== "" || line.trim() !== "" || model.trim() !== "";
-  // Not known yet: Create waits. Could not be checked: Create sends the fallback, which waits for
-  // its tool when it is not connected (the engine leaves the wake-up pending).
-  const toolsUnknown = harnesses === undefined && harnessesFailed;
-  const ready =
-    name.trim() !== "" &&
-    line.trim() !== "" &&
-    (harnesses !== undefined || toolsUnknown) &&
-    modelProblem === null;
+  const dirty =
+    createdAgent === null &&
+    (name.trim().length > 0 || roleSentence.trim().length > 0 || model.trim().length > 0);
 
   useEffect(() => {
     setUnsavedGuard(dirty);
     return () => setUnsavedGuard(false);
   }, [dirty, setUnsavedGuard]);
 
-  function close() {
+  const focusActiveStep = useCallback(() => {
+    const pane = activePaneRef.current;
+    if (!pane) return;
+    if (activeView === "role") {
+      pane.querySelector<HTMLInputElement>("#onboard-agent-name")?.focus();
+      return;
+    }
+    if (activeView === "tool") {
+      const checked = pane.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]');
+      if (checked) {
+        checked.focus();
+        return;
+      }
+      const firstControl = pane.querySelector<HTMLElement>('[role="radio"], a[href], button');
+      firstControl?.focus();
+      return;
+    }
+    if (activeView === "manager") {
+      const checked = pane.querySelector<HTMLInputElement>('input[type="radio"]:checked');
+      if (checked) {
+        checked.focus();
+        return;
+      }
+      const firstInput = pane.querySelector<HTMLElement>('input[type="radio"]');
+      firstInput?.focus();
+      return;
+    }
+    pane.querySelector<HTMLButtonElement>("button")?.focus();
+  }, [activeView]);
+
+  // Move focus to the first control whenever the active step changes (initial focus is handled by onOpenAutoFocus).
+  useEffect(() => {
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      return;
+    }
+    focusActiveStep();
+  }, [activeView, focusActiveStep]);
+
+  const finishClose = useCallback(() => {
+    if (closing) return;
     setUnsavedGuard(false);
-    onOpenChange(false);
-  }
+    if (reducedMotion) {
+      onClose();
+      return;
+    }
+    setClosing(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      onClose();
+    }, CLOSE_TRANSITION_MS);
+  }, [closing, onClose, reducedMotion, setUnsavedGuard]);
 
   function requestClose() {
-    if (sending.current) return;
-    if (dirty) setAskDiscard(true);
-    else close();
+    if (submitting || closing) return;
+    if (dirty) {
+      confirmLeave(finishClose);
+    } else {
+      finishClose();
+    }
   }
 
-  function pickTool(index: number) {
-    const option = options[index];
-    if (!option) return;
-    setPicked(option.value);
-    chipsRef.current?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[index]?.focus();
+  function transitionTo(nextIndex: number, dir: "forward" | "back") {
+    if (stepTimerRef.current !== null) {
+      window.clearTimeout(stepTimerRef.current);
+      stepTimerRef.current = null;
+    }
+    if (reducedMotion) {
+      setLeaving(null);
+      setStepDir("none");
+      setStepIndex(nextIndex);
+      return;
+    }
+    seqRef.current += 1;
+    const seq = seqRef.current;
+    setLeaving({ step, dir, seq });
+    setStepDir(dir);
+    setStepIndex(nextIndex);
+    stepTimerRef.current = window.setTimeout(() => {
+      setLeaving((cur) => (cur && cur.seq === seq ? null : cur));
+    }, STEP_TRANSITION_MS);
   }
 
-  function chipKey(e: KeyboardEvent<HTMLButtonElement>, index: number) {
-    const n = options.length;
-    const next =
-      e.key === "ArrowRight" || e.key === "ArrowDown"
-        ? (index + 1) % n
-        : e.key === "ArrowLeft" || e.key === "ArrowUp"
-          ? (index - 1 + n) % n
-          : e.key === "Home"
-            ? 0
-            : e.key === "End"
-              ? n - 1
-              : null;
-    if (next === null) return;
+  function markPicked(key: string) {
+    if (reducedMotion) return;
+    if (pickTimerRef.current !== null) {
+      window.clearTimeout(pickTimerRef.current);
+    }
+    setPickedKey(key);
+    pickTimerRef.current = window.setTimeout(() => {
+      setPickedKey((cur) => (cur === key ? null : cur));
+    }, PICK_SETTLE_MS);
+  }
+
+  function selectTool(value: string) {
+    setPicked(value);
+    markPicked(`tool:${value}`);
+    setError(null);
+  }
+
+  function handleToolCardKeyDown(e: KeyboardEvent<HTMLButtonElement>, index: number) {
+    if (submitting || optionCount === 0) return;
+    let nextIndex: number | null = null;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      nextIndex = (index + 1) % optionCount;
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      nextIndex = (index - 1 + optionCount) % optionCount;
+    } else if (e.key === "Home") {
+      nextIndex = 0;
+    } else if (e.key === "End") {
+      nextIndex = optionCount - 1;
+    } else if (e.key === " " || e.key === "Enter") {
+      e.preventDefault();
+      selectTool(options[index]!.value);
+      return;
+    }
+    if (nextIndex === null) return;
     e.preventDefault();
-    pickTool(next);
+    selectTool(options[nextIndex]!.value);
+    const cards = toolGridRef.current?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+    cards?.[nextIndex]?.focus();
   }
 
-  async function create(e: FormEvent) {
+  function handleMoreSettings() {
+    handedOver.current = true;
+    setUnsavedGuard(false);
+    onMoreSettings();
+  }
+
+  /** A link out of the flow (Agent tools, the OpenRouter key): the flow closes behind it. */
+  function handleLeaveByLink() {
+    handedOver.current = true;
+    setUnsavedGuard(false);
+    onClose();
+  }
+
+  function handleOpenAgent() {
+    if (!createdAgent) return;
+    handedOver.current = true;
+    setUnsavedGuard(false);
+    onClose();
+    void navigate(`/agents/${createdAgent.id}`);
+  }
+
+  const noToolAvailable = chosenAdapter === null;
+  const toolReady = !noToolAvailable && modelProblem === null;
+  const canProceed = step === "tool" || isLastStep ? toolReady : true;
+
+  async function handleSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!ready || submitting || sending.current) return;
+    if (submitting || closing || createdAgent || sending.current) return;
+
+    if (step === "role") {
+      if (!name.trim()) {
+        setError("Give the agent a name.");
+        return;
+      }
+      if (!roleSentence.trim()) {
+        setError("Say what the agent does in one sentence.");
+        return;
+      }
+    }
+
+    if (!isLastStep) {
+      if (step === "tool" && !toolReady) return;
+      setError(null);
+      transitionTo(safeIndex + 1, "forward");
+      return;
+    }
+
+    if (!chosenAdapter || !toolReady) return;
+
     sending.current = true;
     setError(null);
     try {
       const agent = await onCreate({
         company_id: companyId,
         name: name.trim(),
-        title: line.trim(),
+        title: roleSentence.trim(),
         ...(manager ? { reports_to: manager.id } : {}),
-        adapter,
-        ...(onOpenRouter ? { adapter_config: configForOpenRouter(adapter, model) } : {}),
+        adapter: chosenAdapter,
+        ...(onOpenRouter ? { adapter_config: configForOpenRouter(chosenAdapter, model) } : {}),
         trust: "trusted",
         ...(independent ? { independent: true } : {}),
         introduce: true,
       });
-      // The latch stays closed: the sheet is done, and nothing may send a second create.
-      handedOver.current = true;
-      close();
-      void navigate(`/agents/${agent.id}`);
+      // The latch stays closed: the agent exists, and nothing may send a second create.
+      setUnsavedGuard(false);
+      if (stepTimerRef.current !== null) {
+        window.clearTimeout(stepTimerRef.current);
+        stepTimerRef.current = null;
+      }
+      if (!reducedMotion) {
+        seqRef.current += 1;
+        const seq = seqRef.current;
+        setLeaving({ step, dir: "forward", seq });
+        setStepDir("forward");
+        stepTimerRef.current = window.setTimeout(() => {
+          setLeaving((cur) => (cur && cur.seq === seq ? null : cur));
+        }, STEP_TRANSITION_MS);
+      } else {
+        setLeaving(null);
+        setStepDir("none");
+      }
+      setCreatedAgent(agent);
     } catch (err) {
       sending.current = false;
-      setError(formatErrorMessage(err, "Could not create the agent."));
+      setError(formatErrorMessage(err, "Could not create agent."));
     }
   }
 
-  const busy = submitting;
-  const typedName = name.trim();
+  const progressValue = createdAgent ? "done" : `${safeIndex + 1}/${steps.length}`;
+  const stepLabel = createdAgent ? "Ready" : `${safeIndex + 1} of ${steps.length}`;
+  const typedModel = model.trim() !== "";
+
+  function renderLeavingPreview(prev: StepId) {
+    return (
+      <div className="onboard-head">
+        <p className="onboard-title">{STEP_TITLES[prev]}</p>
+        <p className="onboard-subtitle">{STEP_SUBTITLES[prev]}</p>
+      </div>
+    );
+  }
 
   return (
-    <>
-      <Dialog.Root
-        open
-        onOpenChange={(next) => {
-          if (!next) requestClose();
-        }}
-      >
-        <Dialog.Portal>
-          <Dialog.Overlay className="new-agent-overlay" />
-          <Dialog.Content
-            className="new-agent"
-            aria-describedby={undefined}
-            onOpenAutoFocus={(e) => {
-              e.preventDefault();
-              document.getElementById("new-agent-name")?.focus();
-            }}
-            onCloseAutoFocus={(e) => {
-              e.preventDefault();
-              if (!handedOver.current) opener.current?.focus();
-            }}
-          >
-            <Dialog.Title className="sr-only">New agent</Dialog.Title>
-            <Dialog.Close asChild>
-              <button type="button" aria-label="Close" className="new-agent-close" disabled={busy}>
-                <X aria-hidden="true" />
-              </button>
-            </Dialog.Close>
+    <Dialog.Root
+      open
+      onOpenChange={(next) => {
+        if (!next) requestClose();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Content
+          className="onboard-screen"
+          data-fullscreen="true"
+          data-motion-state={closing ? "closing" : "open"}
+          data-reduced-motion={reducedMotion ? "true" : undefined}
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            focusActiveStep();
+          }}
+          onCloseAutoFocus={(e) => {
+            e.preventDefault();
+            if (!handedOver.current) opener.current?.focus();
+          }}
+        >
+          <header className="onboard-top">
+            <div className="onboard-top-inner">
+              <p className="onboard-step-label">{stepLabel}</p>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  aria-label="Close"
+                  className="onboard-close"
+                  disabled={submitting || closing}
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </Dialog.Close>
+            </div>
+            <div className="onboard-progress" aria-hidden="true">
+              <div
+                className="onboard-progress-fill"
+                data-testid="onboard-progress"
+                data-progress={progressValue}
+              />
+            </div>
+          </header>
 
-            <form onSubmit={create} noValidate>
-              <div className="new-agent-who">
-                <AgentFace name={name} />
-                <div className="new-agent-fields">
-                  <input
-                    id="new-agent-name"
-                    className="new-agent-name"
-                    aria-label="Name"
-                    placeholder="Name"
-                    autoComplete="off"
-                    value={name}
-                    onChange={(e) => {
-                      setName(e.target.value);
-                      setError(null);
-                    }}
-                    disabled={busy}
-                  />
-                  <input
-                    className="new-agent-line"
-                    aria-label="What it does"
-                    placeholder="What it does, in a few words"
-                    autoComplete="off"
-                    maxLength={MAX_TITLE_CHARS}
-                    value={line}
-                    onChange={(e) => {
-                      setLine(e.target.value);
-                      setError(null);
-                    }}
-                    disabled={busy}
-                  />
+          {createdAgent ? (
+            <div className="onboard-scroll">
+              <div className="onboard-col">
+                <div className="onboard-stage">
+                  {leaving ? (
+                    <div
+                      key={`out-${leaving.seq}`}
+                      className="onboard-pane"
+                      data-step-phase="out"
+                      data-step-dir={leaving.dir}
+                      aria-hidden="true"
+                    >
+                      {renderLeavingPreview(leaving.step)}
+                    </div>
+                  ) : null}
+
+                  <div
+                    ref={activePaneRef}
+                    key="in-meet"
+                    className="onboard-pane onboard-meet"
+                    data-step-phase={stepDir !== "none" ? "in" : undefined}
+                    data-step-dir={stepDir !== "none" ? stepDir : undefined}
+                  >
+                    <div className="onboard-meet-face">
+                      <AgentFace name={createdAgent.name} ring={waits ? null : "working"} />
+                    </div>
+                    <div className="onboard-meet-text">
+                      <Dialog.Title className="onboard-title">
+                        Meet {createdAgent.name}
+                      </Dialog.Title>
+                      <Dialog.Description className="onboard-subtitle">
+                        {firstWords(independent, waits)}
+                      </Dialog.Description>
+                    </div>
+                    <div className="onboard-meet-actions">
+                      <button
+                        type="button"
+                        className="btn btn-main"
+                        onClick={handleOpenAgent}
+                      >
+                        Open {createdAgent.name}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={finishClose}
+                      >
+                        Done
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <form className="onboard-form" onSubmit={handleSubmit} noValidate>
+              <div className="onboard-scroll">
+                <div className="onboard-col">
+                  <div className="onboard-stage">
+                    {leaving ? (
+                      <div
+                        key={`out-${leaving.seq}`}
+                        className="onboard-pane"
+                        data-step-phase="out"
+                        data-step-dir={leaving.dir}
+                        aria-hidden="true"
+                      >
+                        {renderLeavingPreview(leaving.step)}
+                      </div>
+                    ) : null}
+
+                    <div
+                      ref={activePaneRef}
+                      key={`in-${step}`}
+                      className="onboard-pane"
+                      data-step-phase={stepDir !== "none" ? "in" : undefined}
+                      data-step-dir={stepDir !== "none" ? stepDir : undefined}
+                    >
+                      <div className="onboard-head">
+                        <Dialog.Title id="onboard-step-title" className="onboard-title">
+                          {STEP_TITLES[step]}
+                        </Dialog.Title>
+                        <Dialog.Description className="onboard-subtitle">
+                          {STEP_SUBTITLES[step]}
+                        </Dialog.Description>
+                      </div>
+
+                      {step === "role" ? (
+                        <div className="onboard-fields">
+                          <div className="onboard-field">
+                            <label htmlFor="onboard-agent-name" className="onboard-label">
+                              Name
+                            </label>
+                            <input
+                              id="onboard-agent-name"
+                              className="onboard-input"
+                              type="text"
+                              placeholder="Ada"
+                              value={name}
+                              onChange={(e) => {
+                                setName(e.target.value);
+                                setError(null);
+                              }}
+                              disabled={submitting}
+                              required
+                            />
+                          </div>
+
+                          <div className="onboard-field">
+                            <label htmlFor="onboard-agent-title" className="onboard-label">
+                              What it does
+                            </label>
+                            <input
+                              id="onboard-agent-title"
+                              className="onboard-input"
+                              type="text"
+                              placeholder="Builds and tests changes in the main repo"
+                              maxLength={MAX_TITLE_CHARS}
+                              value={roleSentence}
+                              onChange={(e) => {
+                                setRoleSentence(e.target.value);
+                                setError(null);
+                              }}
+                              disabled={submitting}
+                              required
+                            />
+                          </div>
+
+                          {/* One tool connected: there is no tool step, so its limit is said here. */}
+                          {!steps.includes("tool") && selectedToolInfo ? (
+                            <div className="onboard-tool-section">
+                              <p className="onboard-tool-status">Runs on {selectedToolInfo.label}</p>
+                              {note ? (
+                                <p className="onboard-note" data-testid="limit-note">
+                                  {note}
+                                </p>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      {step === "tool" ? (
+                        toolsUnknown ? (
+                          <div className="onboard-empty">
+                            <p className="onboard-empty-text">
+                              Could not check your tools. A new agent runs on Claude Code, and waits
+                              if it is not connected.
+                            </p>
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={onRetryHarnesses}
+                              disabled={submitting}
+                            >
+                              Try again
+                            </button>
+                          </div>
+                        ) : harnesses === undefined ? (
+                          <p className="onboard-note">Checking connected agent tools…</p>
+                        ) : connectedTools.length === 0 ? (
+                          <div className="onboard-empty">
+                            <p className="onboard-empty-text">
+                              No agent tool is connected yet. Connect one first so this agent can run.
+                            </p>
+                            <Link
+                              to={AGENT_TOOLS_PATH}
+                              className="btn"
+                              onClick={handleLeaveByLink}
+                            >
+                              Open Agent tools
+                            </Link>
+                          </div>
+                        ) : (
+                          <div className="onboard-tool-section">
+                            <div
+                              ref={toolGridRef}
+                              role="radiogroup"
+                              aria-labelledby="onboard-step-title"
+                              className="onboard-tool-grid"
+                            >
+                              {options.map((option, index) => {
+                                const selected = chosen === option.value;
+                                const key = `tool:${option.value}`;
+                                return (
+                                  <button
+                                    key={option.value}
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={selected}
+                                    tabIndex={selected ? 0 : -1}
+                                    className="onboard-tool-card"
+                                    data-selected={selected ? "true" : undefined}
+                                    data-picked={pickedKey === key ? "true" : undefined}
+                                    onClick={() => selectTool(option.value)}
+                                    onKeyDown={(e) => handleToolCardKeyDown(e, index)}
+                                    disabled={submitting}
+                                  >
+                                    <span className="onboard-tool-check" aria-hidden="true">
+                                      <Check className="h-3.5 w-3.5" strokeWidth={2.25} />
+                                    </span>
+                                    {option.harness ? (
+                                      <ToolIcon
+                                        harness={option.harness}
+                                        className="onboard-tool-icon"
+                                      />
+                                    ) : (
+                                      <Route className="onboard-tool-icon" aria-hidden="true" />
+                                    )}
+                                    <span className="onboard-tool-name">{option.label}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            {selectedToolInfo ? (
+                              <p
+                                className="onboard-tool-status"
+                                data-testid="onboard-tool-status"
+                              >
+                                {toolLine(selectedToolInfo)}
+                              </p>
+                            ) : null}
+                            {onOpenRouter && router ? (
+                              <div className="onboard-field onboard-openrouter">
+                                <label htmlFor="onboard-agent-model" className="onboard-label">
+                                  Model
+                                </label>
+                                <input
+                                  id="onboard-agent-model"
+                                  className="onboard-input"
+                                  type="text"
+                                  placeholder="anthropic/claude-sonnet-4-5"
+                                  autoComplete="off"
+                                  spellCheck={false}
+                                  value={model}
+                                  onChange={(e) => {
+                                    setModel(e.target.value);
+                                    setError(null);
+                                  }}
+                                  aria-invalid={typedModel && modelProblem !== null}
+                                  aria-describedby={
+                                    typedModel && modelProblem ? "onboard-model-problem" : undefined
+                                  }
+                                  disabled={submitting}
+                                />
+                                {typedModel && modelProblem ? (
+                                  <p className="onboard-note" id="onboard-model-problem">
+                                    {modelProblem}
+                                  </p>
+                                ) : null}
+                                {routers.length > 1 ? (
+                                  <DropdownMenu.Root>
+                                    <DropdownMenu.Trigger asChild disabled={submitting}>
+                                      <button type="button" className="onboard-through">
+                                        Through <strong>{router.label}</strong>
+                                        <ChevronDown aria-hidden="true" />
+                                      </button>
+                                    </DropdownMenu.Trigger>
+                                    <DropdownMenu.Portal>
+                                      <DropdownMenu.Content
+                                        className="menu onboard-menu"
+                                        align="start"
+                                        sideOffset={4}
+                                      >
+                                        <DropdownMenu.RadioGroup
+                                          value={router.harness}
+                                          onValueChange={(v) => setThrough(v as AdapterKind)}
+                                        >
+                                          {routers.map((tool) => (
+                                            <DropdownMenu.RadioItem
+                                              key={tool.harness}
+                                              className="menu-item"
+                                              value={tool.harness}
+                                            >
+                                              {tool.label}
+                                              <DropdownMenu.ItemIndicator className="menu-check">
+                                                <Check aria-hidden="true" />
+                                              </DropdownMenu.ItemIndicator>
+                                            </DropdownMenu.RadioItem>
+                                          ))}
+                                        </DropdownMenu.RadioGroup>
+                                      </DropdownMenu.Content>
+                                    </DropdownMenu.Portal>
+                                  </DropdownMenu.Root>
+                                ) : (
+                                  <p className="onboard-tool-status">Through {router.label}</p>
+                                )}
+                                {openRouter?.keySet === false ? (
+                                  <Link
+                                    to={OPENROUTER_SETTINGS_PATH}
+                                    className="onboard-more"
+                                    onClick={handleLeaveByLink}
+                                  >
+                                    Add your OpenRouter key in Settings
+                                  </Link>
+                                ) : null}
+                              </div>
+                            ) : null}
+                            {note ? (
+                              <p className="onboard-note" data-testid="limit-note">
+                                {note}
+                              </p>
+                            ) : null}
+                          </div>
+                        )
+                      ) : null}
+
+                      {step === "manager" ? (
+                        <fieldset className="onboard-choices">
+                          <legend className="sr-only">Manager</legend>
+                          {managers.map((agent) => {
+                            const selected = manager?.id === agent.id;
+                            const key = `manager:${agent.id}`;
+                            return (
+                              <label
+                                key={agent.id}
+                                className="onboard-choice"
+                                data-selected={selected ? "true" : undefined}
+                                data-picked={pickedKey === key ? "true" : undefined}
+                              >
+                                <input
+                                  type="radio"
+                                  name="onboard-manager"
+                                  className="onboard-radio"
+                                  value={agent.id}
+                                  checked={selected}
+                                  onChange={() => {
+                                    setReportsTo(agent.id);
+                                    markPicked(key);
+                                    setError(null);
+                                  }}
+                                  disabled={submitting}
+                                />
+                                <span className="onboard-dot" aria-hidden="true" />
+                                <span className="onboard-choice-body">
+                                  <span className="onboard-choice-name">{agent.name}</span>
+                                  <span className="onboard-choice-meta">{agent.title}</span>
+                                </span>
+                              </label>
+                            );
+                          })}
+                          <label
+                            className="onboard-choice"
+                            data-selected={manager === null ? "true" : undefined}
+                            data-picked={pickedKey === "manager:" ? "true" : undefined}
+                          >
+                            <input
+                              type="radio"
+                              name="onboard-manager"
+                              className="onboard-radio"
+                              value=""
+                              checked={manager === null}
+                              onChange={() => {
+                                setReportsTo("");
+                                markPicked("manager:");
+                                setError(null);
+                              }}
+                              disabled={submitting}
+                            />
+                            <span className="onboard-dot" aria-hidden="true" />
+                            <span className="onboard-choice-body">
+                              <span className="onboard-choice-name">You</span>
+                              <span className="onboard-choice-meta">No manager, top of the org</span>
+                            </span>
+                          </label>
+                        </fieldset>
+                      ) : null}
+
+                      {offersOwnWay ? (
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={onItsOwn}
+                          className="onboard-switch"
+                          onClick={() => setOnItsOwn((on) => !on)}
+                          disabled={submitting}
+                        >
+                          <span className="onboard-switch-text">
+                            <span>Works on its own</span>
+                            <span className="onboard-note">Its own memory, outside the team</span>
+                          </span>
+                          <span className="onboard-track" aria-hidden="true" />
+                        </button>
+                      ) : null}
+
+                      {isLastStep && !noToolAvailable ? (
+                        <p className="onboard-note">{firstWords(independent, waits)}</p>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {error ? (
+                    <p role="alert" className="onboard-error">
+                      {error}
+                    </p>
+                  ) : null}
                 </div>
               </div>
 
-              <div className="new-agent-row">
-                {toolsUnknown ? (
-                  <>
-                    <p className="new-agent-quiet">
-                      Could not check your tools. A new agent runs on Claude Code, and waits if it
-                      is not connected.
-                    </p>
+              <div className="onboard-foot-bar">
+                <div className="onboard-foot">
+                  {safeIndex === 0 ? (
                     <button
                       type="button"
-                      className="new-agent-link"
-                      onClick={onRetryHarnesses}
-                      disabled={busy}
+                      className="onboard-more"
+                      onClick={handleMoreSettings}
+                      disabled={submitting}
                     >
-                      Try again
+                      More settings
                     </button>
-                  </>
-                ) : harnesses === undefined ? (
-                  <p className="new-agent-quiet">Checking your tools…</p>
-                ) : tools.length === 0 ? (
-                  <Link
-                    to={AGENT_TOOLS_PATH}
-                    className="new-agent-link"
-                    onClick={() => setUnsavedGuard(false)}
-                  >
-                    Connect a tool first
-                  </Link>
-                ) : options.length === 1 ? (
-                  <p className="new-agent-quiet">Runs on {tools[0]!.label}</p>
-                ) : (
-                  <>
-                    <span className="new-agent-label" id="new-agent-runs-on">
-                      Runs on
-                    </span>
-                    <div
-                      ref={chipsRef}
-                      role="radiogroup"
-                      aria-labelledby="new-agent-runs-on"
-                      className="new-agent-chips"
-                    >
-                      {options.map((option, index) => {
-                        const on = option.value === chosen;
-                        return (
-                          <button
-                            key={option.value}
-                            type="button"
-                            role="radio"
-                            aria-checked={on}
-                            tabIndex={on ? 0 : -1}
-                            className="new-agent-chip"
-                            onClick={() => pickTool(index)}
-                            onKeyDown={(e) => chipKey(e, index)}
-                            disabled={busy}
-                          >
-                            {option.harness ? (
-                              <ToolIcon harness={option.harness} />
-                            ) : (
-                              <Route aria-hidden="true" />
-                            )}
-                            {option.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </>
-                )}
-              </div>
-              {onOpenRouter && router ? (
-                <div className="new-agent-row new-agent-openrouter">
-                  <input
-                    className="new-agent-line"
-                    aria-label="Model"
-                    placeholder="anthropic/claude-sonnet-4-5"
-                    autoComplete="off"
-                    spellCheck={false}
-                    value={model}
-                    onChange={(e) => {
-                      setModel(e.target.value);
-                      setError(null);
-                    }}
-                    aria-invalid={model.trim() !== "" && modelProblem !== null}
-                    aria-describedby={model.trim() !== "" && modelProblem ? "new-agent-model-problem" : undefined}
-                    disabled={busy}
-                  />
-                  {routers.length > 1 ? (
-                    <DropdownMenu.Root>
-                      <DropdownMenu.Trigger asChild disabled={busy}>
-                        <button type="button" className="new-agent-reports">
-                          <span className="new-agent-label">Through</span>{" "}
-                          <strong>{router.label}</strong>
-                          <ChevronDown aria-hidden="true" />
-                        </button>
-                      </DropdownMenu.Trigger>
-                      <DropdownMenu.Portal>
-                        <DropdownMenu.Content className="menu new-agent-menu" align="start" sideOffset={4}>
-                          <DropdownMenu.RadioGroup
-                            value={router.harness}
-                            onValueChange={(v) => setThrough(v as AdapterKind)}
-                          >
-                            {routers.map((tool) => (
-                              <DropdownMenu.RadioItem key={tool.harness} className="menu-item" value={tool.harness}>
-                                {tool.label}
-                                <DropdownMenu.ItemIndicator className="menu-check">
-                                  <Check aria-hidden="true" />
-                                </DropdownMenu.ItemIndicator>
-                              </DropdownMenu.RadioItem>
-                            ))}
-                          </DropdownMenu.RadioGroup>
-                        </DropdownMenu.Content>
-                      </DropdownMenu.Portal>
-                    </DropdownMenu.Root>
                   ) : (
-                    <p className="new-agent-label">Through {router.label}</p>
-                  )}
-                </div>
-              ) : null}
-              {onOpenRouter && model.trim() !== "" && modelProblem ? (
-                <p className="new-agent-note" id="new-agent-model-problem">
-                  {modelProblem}
-                </p>
-              ) : null}
-              {onOpenRouter && openRouter?.keySet === false ? (
-                <Link
-                  to={OPENROUTER_SETTINGS_PATH}
-                  className="new-agent-link new-agent-key-link"
-                  onClick={() => setUnsavedGuard(false)}
-                >
-                  Add your OpenRouter key in Settings
-                </Link>
-              ) : null}
-              {note ? (
-                <p className="new-agent-note" data-testid="limit-note">
-                  {note}
-                </p>
-              ) : null}
-
-              <div className="new-agent-row">
-                <DropdownMenu.Root>
-                  <DropdownMenu.Trigger asChild disabled={busy}>
-                    <button type="button" className="new-agent-reports">
-                      <span className="new-agent-label">Reports to</span>{" "}
-                      <strong>{manager ? manager.name : "You"}</strong>
-                      <ChevronDown aria-hidden="true" />
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        setError(null);
+                        transitionTo(safeIndex - 1, "back");
+                      }}
+                      disabled={submitting}
+                    >
+                      Back
                     </button>
-                  </DropdownMenu.Trigger>
-                  <DropdownMenu.Portal>
-                    <DropdownMenu.Content className="menu new-agent-menu" align="start" sideOffset={4}>
-                      <DropdownMenu.RadioGroup
-                        value={reportsTo}
-                        onValueChange={(v) => setReportsTo(v as AgentId | "")}
-                      >
-                        <DropdownMenu.RadioItem className="menu-item" value="">
-                          You
-                          <DropdownMenu.ItemIndicator className="menu-check">
-                            <Check aria-hidden="true" />
-                          </DropdownMenu.ItemIndicator>
-                        </DropdownMenu.RadioItem>
-                        {managers.map((agent) => (
-                          <DropdownMenu.RadioItem key={agent.id} className="menu-item" value={agent.id}>
-                            {agent.name}
-                            <DropdownMenu.ItemIndicator className="menu-check">
-                              <Check aria-hidden="true" />
-                            </DropdownMenu.ItemIndicator>
-                          </DropdownMenu.RadioItem>
-                        ))}
-                      </DropdownMenu.RadioGroup>
-                    </DropdownMenu.Content>
-                  </DropdownMenu.Portal>
-                </DropdownMenu.Root>
-              </div>
+                  )}
 
-              {canWorkOnItsOwn && manager === null ? (
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={onItsOwn}
-                  className="new-agent-switch"
-                  onClick={() => setOnItsOwn((on) => !on)}
-                  disabled={busy}
-                >
-                  <span className="new-agent-switch-text">
-                    <span>Works on its own</span>
-                    <span className="new-agent-quiet">Its own memory, outside the team</span>
-                  </span>
-                  <span className="new-agent-track" aria-hidden="true" />
-                </button>
-              ) : null}
-
-              {error ? (
-                <p role="alert" className="new-agent-error">
-                  {error}
-                </p>
-              ) : null}
-
-              <div className="new-agent-foot">
-                <button
-                  type="button"
-                  className="new-agent-link"
-                  onClick={() => {
-                    handedOver.current = true;
-                    setUnsavedGuard(false);
-                    onMoreSettings();
-                  }}
-                  disabled={busy}
-                >
-                  More settings
-                </button>
-                <button type="submit" className="btn btn-main" disabled={!ready || busy}>
-                  {busy ? "Creating…" : "Create"}
-                </button>
+                  <div className="onboard-foot-actions">
+                    <button
+                      type="button"
+                      className="btn btn-plain"
+                      onClick={requestClose}
+                      disabled={submitting}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      className="btn btn-main"
+                      disabled={submitting || !canProceed}
+                    >
+                      {isLastStep ? (submitting ? "Creating…" : "Create") : "Next"}
+                    </button>
+                  </div>
+                </div>
               </div>
             </form>
-          </Dialog.Content>
-        </Dialog.Portal>
-      </Dialog.Root>
-
-      <ConfirmDialog
-        open={askDiscard}
-        onOpenChange={setAskDiscard}
-        title={`Discard ${typedName || "this agent"}?`}
-        description="What you typed goes."
-        confirmLabel="Discard"
-        cancelLabel="Keep editing"
-        confirmVariant="danger"
-        onConfirm={() => {
-          setAskDiscard(false);
-          close();
-        }}
-      />
-    </>
+          )}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

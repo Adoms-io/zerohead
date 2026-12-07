@@ -2,7 +2,24 @@
 
 The New agent flow, redrawn as one small sheet instead of a full-screen, three-step wizard.
 
-> **Status (2026-12-07): approved and built.** The owner, on 2026-12-07: "I still don't like the agent creation dialogue, make it modern looking and less cluttered." The owner left the design to the build. Web only; the terminal UI keeps its own form.
+> **Status (2026-12-08): reversed by the owner.** The owner, on 2026-12-08: the default flow of steps "was fine"; the dialog they did not like is the one **More settings** opens (the full form, `AgentForm.tsx`). So the steps are back as they were before this plan (up to three full-screen steps, the progress line, the tool cards, the manager step, More settings on the first step, "Meet <name>" after Create), and the full form was redesigned instead (§5). The small sheet of §2 is gone. Web only.
+>
+> Kept from the sheet, carried into the steps:
+> - **The limit line.** Under the tool cards, one quiet line says which limit applies to the chosen tool (`limitNote(adapter)`, shared with the full form). With one tool connected there is no tool step, so the first step says "Runs on Claude Code" and the line.
+> - **OpenRouter** (`plan/15`). At `OPENROUTER_API_LEVEL`, with Pi or OpenCode connected, OpenRouter is one more card on the tool step. Choosing it asks for the **Model** (Next and Create wait for one that looks like `vendor/model`), says "Through Pi" (a small menu when both are connected) and links to the key in Settings while it is not set. A computer with Pi alone therefore has a tool step (Pi, OpenRouter).
+> - **Works on its own** (`plan/14`). A switch under **You** on the manager step, only at `INDEPENDENT_API_LEVEL`; `independent: true` is sent only with You chosen and the switch on. With nobody to report to yet there is no manager step, and the switch is on the last step. The step's last choice is named **You** ("No manager, top of the org"), as the sheet and the app's outline say it. Archived agents and agents on their own are never offered as a manager.
+> - **One press, one call.** A ref latch around `agents.create`, since `submitting` arrives a render late; it stays closed once the agent exists.
+> - **Focus** goes back to the control that opened the flow when the owner closes it; not when it hands over to the full form, to the new agent's page or to a link out.
+> - **A failed `harness.list`.** The tool step says "Could not check your tools. A new agent runs on Claude Code, and waits if it is not connected." with **Try again**, and Create sends `claude_code`.
+> - **The agent's page** still says "<name> is reading company memory and writing its instructions." only while that is true (`introductionUnderway`).
+> - **Only what is true.** The line about the first run ("It starts by reading your company's memory and writing its own instructions.") says "its own memory" for an agent on its own, and "It waits for your OpenRouter key. Then it reads…" or "It waits if Claude Code is not connected. Then it reads…" when the first run cannot start at once; "Meet <name>" then shows no working ring.
+>
+> Not kept, and why:
+> - **Create with no tool connected.** The steps say "No agent tool is connected yet. Connect one first so this agent can run." with a link to Agent tools, and Create waits, as before this plan. The full form still makes such an agent.
+> - **"Discard Bo?"** The steps ask the app's own "Discard unsaved changes?", as before.
+> - **Reports to You by default.** The manager step starts on the first agent at the top of the org, as before.
+>
+> **Status (2026-12-07): approved and built** (the small sheet; reversed on 2026-12-08, above)**.** The owner, on 2026-12-07: "I still don't like the agent creation dialogue, make it modern looking and less cluttered." The owner left the design to the build. Web only; the terminal UI keeps its own form.
 >
 > Decided while building:
 > - **No tool connected.** Create still works and sends `claude_code`, the full form's default; the agent's wake-up stays pending until a tool is connected (as for any agent of an unconnected tool). While the tools are still loading, the row says "Checking your tools…" and Create waits. When `harness.list` fails, the row says "Could not check your tools. A new agent runs on Claude Code, and waits if it is not connected." with **Try again**, and Create works (it sends `claude_code`).
