@@ -6,12 +6,13 @@ import {
   useQueryClient,
   type UseMutationOptions,
 } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { mergeRunLogEntries, queryKeys } from "./events";
 import { fetchHealth } from "./http";
 import { useApi } from "./provider";
-import { hasHarnesses, hasSeenMark, hasTaskCosts, hasUpdates } from "./serverInfo";
+import { hasArchive, hasHarnesses, hasSeenMark, hasTaskCosts, hasUpdates } from "./serverInfo";
 import { isApiError } from "./types";
+import { knownAgents } from "../lib/team";
 import type {
   Agent,
   AgentId,
@@ -371,6 +372,47 @@ export function useAgents(companyId: CompanyId | null) {
   });
 }
 
+/** The archive: archived agents not deleted yet. Empty below API level 9 (`plan/12`). */
+export function useArchivedAgents(companyId: CompanyId | null) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  const archive = hasArchive(connection.server);
+  return useQuery<Agent[]>({
+    queryKey: companyId ? queryKeys.archivedAgents(companyId) : ["agents-archived", "none"],
+    queryFn: async () =>
+      (await client.rpc("agents.list", { company_id: companyId!, archived: true })).agents,
+    enabled: connected && archive && Boolean(companyId),
+  });
+}
+
+/** Deleted agents, only so past records keep their names. Level 9 only. */
+export function useDeletedAgents(companyId: CompanyId | null) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  const archive = hasArchive(connection.server);
+  return useQuery<Agent[]>({
+    queryKey: companyId ? queryKeys.deletedAgents(companyId) : ["agents-deleted", "none"],
+    queryFn: async () =>
+      (await client.rpc("agents.list", { company_id: companyId!, deleted: true })).agents,
+    enabled: connected && archive && Boolean(companyId),
+  });
+}
+
+/**
+ * Every agent a past record may name: the team, the archive and deleted agents ("Bo, deleted").
+ * Only for names; a picker, the sidebar and Home use `useAgents`, which leaves them out.
+ */
+export function useKnownAgents(companyId: CompanyId | null): { data: Agent[] | undefined } {
+  const live = useAgents(companyId);
+  const archived = useArchivedAgents(companyId);
+  const deleted = useDeletedAgents(companyId);
+  const data = useMemo(
+    () => knownAgents(live.data, archived.data, deleted.data),
+    [live.data, archived.data, deleted.data],
+  );
+  return { data };
+}
+
 export function useAgent(companyId: CompanyId | null, agentId: AgentId | null) {
   const { client } = useApi();
   const connected = useIsConnected();
@@ -412,6 +454,38 @@ export function useUpdateAgent() {
       });
     },
   });
+}
+
+function useAgentLifecycle<R>(method: "agents.archive" | "agents.restore" | "agents.delete") {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: { company_id: CompanyId; agent_id: AgentId }) =>
+      (await client.rpc(method, params)) as R,
+    onSuccess: (_result, params) => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.agents(params.company_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.archivedAgents(params.company_id) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.deletedAgents(params.company_id) });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.agent(params.company_id, params.agent_id),
+      });
+    },
+  });
+}
+
+/** Archives an agent: it stops, its open tasks are unassigned, its reports move up. */
+export function useArchiveAgent() {
+  return useAgentLifecycle<{ agent: Agent }>("agents.archive");
+}
+
+/** Takes an agent out of the archive, paused. */
+export function useRestoreAgent() {
+  return useAgentLifecycle<{ agent: Agent }>("agents.restore");
+}
+
+/** Deletes an archived agent for good. */
+export function useDeleteAgent() {
+  return useAgentLifecycle<Record<string, never>>("agents.delete");
 }
 
 export function useRunAgentNow() {

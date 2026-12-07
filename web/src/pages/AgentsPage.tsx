@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { useCostsSummary, useCreateAgent, useHarnesses } from "../api/hooks";
+import { useArchivedAgents, useCostsSummary, useCreateAgent, useHarnesses } from "../api/hooks";
 import { useApi } from "../api/provider";
 import { hasAgentOnboarding } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
@@ -12,6 +12,7 @@ import { ErrorState, OfflineState } from "../components/ui";
 import { ADAPTER_LABELS } from "../lib/format";
 import {
   agentBudget,
+  archivedDeletedOn,
   leadsWords,
   roleWords,
   spendWords,
@@ -40,6 +41,7 @@ export function AgentsPage() {
   const { state, rows } = useAgentLines(companyId);
   const month = useThisMonth();
   const costs = useCostsSummary(companyId, month, "agent");
+  const archived = useArchivedAgents(companyId).data ?? [];
 
   const useOnboardDialog = hasAgentOnboarding(connection.server);
   const [createMode, setCreateMode] = useState<"closed" | "dialog" | "sheet">("closed");
@@ -142,6 +144,29 @@ export function AgentsPage() {
                 );
               })}
             </ul>
+          ) : null}
+
+          {archived.length > 0 ? (
+            <details className="task-details archived-agents">
+              <summary>Archived ({archived.length})</summary>
+              <ul className="tree" aria-label="Archived agents">
+                {archived.map((agent) => (
+                  <li key={agent.id}>
+                    <Link to={`/agents/${agent.id}`} className="tree-row">
+                      <AgentFace name={agent.name} ring={null} />
+                      <span className="tree-main">
+                        <b>{agent.name}</b>
+                        <span className="role">{roleWords(agent.title)}</span>
+                      </span>
+                      <span className="doing">
+                        Deleted for good on {archivedDeletedOn(agent.archived_at ?? 0)}
+                      </span>
+                      <span className="tree-end">{ADAPTER_LABELS[agent.adapter]}</span>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            </details>
           ) : null}
         </div>
       </div>

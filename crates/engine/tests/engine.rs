@@ -2151,3 +2151,175 @@ async fn agents_without_a_harness_are_not_held_and_a_disconnect_stops_the_next_r
     );
     drop(db);
 }
+
+// Archiving and deleting an agent (plan/12)
+
+#[tokio::test]
+async fn archiving_is_refused_while_the_agent_works_and_allowed_once_it_stops() {
+    let h = harness(Mode::Hold);
+    let bo = h.agent("Bo");
+    h.task("Long job", Some(&bo));
+    h.engine.tick().await.unwrap();
+    eventually("the run starts", || h.db.has_active_run(&bo.id).unwrap()).await;
+
+    match h.engine.archive_agent(&h.company.id, &bo.id) {
+        Err(EngineError::Store(StoreError::Conflict(message))) => assert_eq!(
+            message,
+            "Bo is working. Cancel its run or wait for it to end, then archive it."
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(h.db.get_agent(&bo.id).unwrap().archived_at, None);
+
+    let run = h.runs().remove(0);
+    h.engine.cancel_run(&h.company.id, &run.id).unwrap();
+    tokio::time::timeout(PATIENCE, h.engine.idle())
+        .await
+        .unwrap();
+    let archived = h.engine.archive_agent(&h.company.id, &bo.id).unwrap();
+    assert!(archived.archived_at.is_some());
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_archived_agent_is_never_run_assigned_or_woken() {
+    let h = harness(Mode::Succeed);
+    let bo = h.agent_with("Bo", |new| new.heartbeat_interval_s = Some(1));
+    let task = h.task("Open", Some(&bo));
+    let mut events = h.engine.subscribe();
+    h.engine.archive_agent(&h.company.id, &bo.id).unwrap();
+    let seen: Vec<_> = drain(&mut events).iter().map(event_name).collect();
+    assert!(seen.contains(&"agent.updated".to_owned()), "{seen:?}");
+    assert!(seen.contains(&"task.updated".to_owned()), "{seen:?}");
+    assert!(seen.contains(&"comment.created".to_owned()), "{seen:?}");
+    assert!(h.pending().is_empty(), "its wakeups are dropped");
+
+    // Hours later, with its heartbeat long due: still nothing.
+    let later = zerohead_core::now_ms() + 6 * 60 * 60 * 1000;
+    h.engine.tick_at(later).await.unwrap();
+    tokio::time::timeout(PATIENCE, h.engine.idle())
+        .await
+        .unwrap();
+    assert!(h.runs().is_empty());
+    assert!(h.pending().is_empty());
+
+    assert!(matches!(
+        h.engine.run_now(&h.company.id, &bo.id, None),
+        Err(EngineError::Store(StoreError::Conflict(_)))
+    ));
+    assert!(matches!(
+        h.update(&Actor::User, &task, assign(Some(&bo))),
+        Err(EngineError::Store(StoreError::Conflict(_)))
+    ));
+    assert!(
+        h.engine
+            .create_task(&h.company.id, new_task("New", Some(&bo), Actor::User))
+            .is_err()
+    );
+    h.comment(&Actor::User, &task, "Anyone?");
+    assert!(h.pending().is_empty(), "the unassigned task wakes nobody");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn restoring_leaves_the_agent_paused_and_wakes_nothing() {
+    let h = harness(Mode::Succeed);
+    let bo = h.agent_with("Bo", |new| new.heartbeat_interval_s = Some(1));
+    h.engine.archive_agent(&h.company.id, &bo.id).unwrap();
+    let restored = h.engine.restore_agent(&h.company.id, &bo.id).unwrap();
+    assert_eq!(restored.status, AgentStatus::Paused);
+    assert_eq!(restored.archived_at, None);
+    h.engine
+        .tick_at(zerohead_core::now_ms() + 60 * 60 * 1000)
+        .await
+        .unwrap();
+    tokio::time::timeout(PATIENCE, h.engine.idle())
+        .await
+        .unwrap();
+    assert!(h.runs().is_empty(), "paused: the owner resumes it");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn deleting_removes_the_agents_own_folder_and_no_project_folder() {
+    let h = harness(Mode::Succeed);
+    let bo = h.agent("Bo");
+    h.task("Make its folder", Some(&bo));
+    h.run_once().await;
+    let agents = h.store.company_dir(&h.company.id).join("agents");
+    let own = agents.join(bo.id.as_str());
+    assert!(own.is_dir());
+    let project = h._dir.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("keep.txt"), "kept").unwrap();
+    h.db.create_project("Site", project.to_str().unwrap())
+        .unwrap();
+    let other = h.agent("Cy");
+    std::fs::create_dir_all(agents.join(other.id.as_str())).unwrap();
+
+    assert!(matches!(
+        h.engine.delete_agent(&h.company.id, &bo.id),
+        Err(EngineError::Store(StoreError::Conflict(_)))
+    ));
+    assert!(own.is_dir(), "not archived: nothing removed");
+    h.engine.archive_agent(&h.company.id, &bo.id).unwrap();
+    let mut events = h.engine.subscribe();
+    h.engine.delete_agent(&h.company.id, &bo.id).unwrap();
+
+    assert!(!own.exists());
+    assert!(project.join("keep.txt").is_file());
+    assert!(agents.join(other.id.as_str()).is_dir());
+    let seen: Vec<_> = drain(&mut events).iter().map(event_name).collect();
+    assert_eq!(seen, ["agent.deleted"]);
+    assert!(h.db.get_agent(&bo.id).unwrap().deleted_at.is_some());
+    assert_eq!(h.runs().len(), 1, "its past run stays");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_agent_is_deleted_even_when_its_folder_cannot_be_removed() {
+    let h = harness(Mode::Succeed);
+    let bo = h.agent("Bo");
+    let agents = h.store.company_dir(&h.company.id).join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    // A file where the folder would be: removing it as a folder fails.
+    std::fs::write(agents.join(bo.id.as_str()), "not a folder").unwrap();
+    h.engine.archive_agent(&h.company.id, &bo.id).unwrap();
+    h.engine.delete_agent(&h.company.id, &bo.id).unwrap();
+    assert!(h.db.get_agent(&bo.id).unwrap().deleted_at.is_some());
+    assert!(agents.join(bo.id.as_str()).is_file(), "left, and logged");
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_sweep_deletes_at_thirty_days_and_not_before() {
+    let h = harness(Mode::Succeed);
+    let bo = h.agent("Bo");
+    let cy = h.agent("Cy");
+    let archived_at = h
+        .engine
+        .archive_agent(&h.company.id, &bo.id)
+        .unwrap()
+        .archived_at
+        .unwrap();
+    let due = archived_at + zerohead_engine::ARCHIVE_KEEP_MS;
+
+    assert_eq!(h.engine.sweep_archived_at(due - 1).unwrap(), 0);
+    assert_eq!(h.db.get_agent(&bo.id).unwrap().deleted_at, None);
+    let mut events = h.engine.subscribe();
+    assert_eq!(h.engine.sweep_archived_at(due).unwrap(), 1);
+    assert!(h.db.get_agent(&bo.id).unwrap().deleted_at.is_some());
+    assert_eq!(h.db.get_agent(&cy.id).unwrap().deleted_at, None);
+    let seen: Vec<_> = drain(&mut events).iter().map(event_name).collect();
+    assert_eq!(seen, ["agent.deleted"]);
+    let entry =
+        h.db.list_activity(5)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.action == "agent.deleted")
+            .unwrap();
+    assert_eq!(entry.actor, Actor::System);
+    assert_eq!(h.engine.sweep_archived_at(due + 1).unwrap(), 0, "once");
+    assert!(h.runs().is_empty(), "the sweep starts nothing");
+    h.shutdown().await;
+}

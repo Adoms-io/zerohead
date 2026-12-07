@@ -2328,6 +2328,8 @@ mod tests {
             instructions: String::new(),
             instructions_author: None,
             instructions_updated_at: None,
+            archived_at: None,
+            deleted_at: None,
             created_at: 1_000,
             updated_at: 1_000,
         };
@@ -3400,6 +3402,127 @@ mod tests {
     }
 
     #[test]
+    fn renders_the_archive_and_its_questions_at_80x24_and_120x40() {
+        use crate::confirm::Confirm;
+        use crate::team::{ARCHIVE_API_LEVEL, Lifecycle, LifecycleAsk, TeamOverlay};
+
+        let mut app = sample_app();
+        app.api_level = ARCHIVE_API_LEVEL;
+        let mut dee = app.company_data.agents[0].clone();
+        dee.id = AgentId::from("dee");
+        dee.name = "Dee".into();
+        dee.title = "Writer".into();
+        dee.status = AgentStatus::Paused;
+        // 1 Dec 2026 at noon UTC: deleted for good on 31 Dec.
+        dee.archived_at = Some(1_796_126_400_000);
+        app.company_data.archived_agents = vec![dee.clone()];
+        app.screen = Screen::Team;
+
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("team-archived-{w}x{h}.txt"), &text);
+            assert!(text.contains("Archived (1)"), "{w}x{h}:\n{text}");
+            assert!(
+                text.contains("Deleted for good on 31 Dec"),
+                "{w}x{h}:\n{text}"
+            );
+        }
+
+        // An archived agent's page offers Restore and Delete now, never Run now.
+        app.team.open_agent = Some("dee".into());
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("agent-archived-{w}x{h}.txt"), &text);
+            assert!(text.contains("Team / Dee (archived)"), "{w}x{h}:\n{text}");
+            assert!(
+                text.contains("Archived. Deleted for good on 31 Dec."),
+                "{w}x{h}:\n{text}"
+            );
+            assert!(text.contains("u Restore  d Delete now"), "{w}x{h}:\n{text}");
+            assert!(!text.contains("R Run now"), "{w}x{h}:\n{text}");
+        }
+
+        // The archive question, on a live agent.
+        app.team.open_agent = Some("a1".into());
+        let (title, body) = {
+            let view = crate::team::TeamView {
+                company_id: &CompanyId::from("c1"),
+                api_level: ARCHIVE_API_LEVEL,
+                agents: &app.company_data.agents,
+                projects: &[],
+                harnesses: None,
+                archived: &app.company_data.archived_agents,
+                tasks: &app.company_data.tasks,
+                zone: None,
+            };
+            crate::team::archive_question(&app.company_data.agents[0], &view, 1_796_126_400_000)
+        };
+        app.team.overlay = Some(TeamOverlay::Lifecycle(Confirm::new(
+            LifecycleAsk {
+                action: Lifecycle::Archive,
+                agent_id: AgentId::from("a1"),
+                agent_name: "Ada".into(),
+            },
+            title,
+            body,
+            "Archive",
+            "Archiving…",
+        )));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("agent-archive-question-{w}x{h}.txt"), &text);
+            assert!(text.contains("Archive Ada?"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Go back"), "{w}x{h}:\n{text}");
+        }
+
+        // The restore question, on the archived agent.
+        app.team.open_agent = Some("dee".into());
+        app.team.overlay = Some(TeamOverlay::Lifecycle(Confirm::new(
+            LifecycleAsk {
+                action: Lifecycle::Restore,
+                agent_id: dee.id.clone(),
+                agent_name: dee.name.clone(),
+            },
+            "Restore Dee?",
+            "Dee comes back paused. Nothing runs until you resume it.",
+            "Restore",
+            "Restoring…",
+        )));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("agent-restore-question-{w}x{h}.txt"), &text);
+            assert!(text.contains("Restore Dee?"), "{w}x{h}:\n{text}");
+            assert!(text.contains("comes back paused"), "{w}x{h}:\n{text}");
+        }
+
+        let (title, body) = crate::team::delete_question(&dee);
+        app.team.overlay = Some(TeamOverlay::Lifecycle(Confirm::new(
+            LifecycleAsk {
+                action: Lifecycle::Delete,
+                agent_id: dee.id.clone(),
+                agent_name: dee.name.clone(),
+            },
+            title,
+            body,
+            "Delete for good",
+            "Deleting…",
+        )));
+        for (w, h) in [(80, 24), (120, 40)] {
+            let text = render_text(&app, w, h, ColorMode::TrueColor);
+            maybe_write_snapshot(&format!("agent-delete-question-{w}x{h}.txt"), &text);
+            assert!(text.contains("Delete Dee for good?"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Go back"), "{w}x{h}:\n{text}");
+            assert!(text.contains("Delete for good"), "{w}x{h}:\n{text}");
+        }
+
+        // A live agent's page names Archive at level 9.
+        app.team.overlay = None;
+        app.team.open_agent = Some("a1".into());
+        let text = render_text(&app, 120, 40, ColorMode::TrueColor);
+        assert!(text.contains("a Archive"), "{text}");
+    }
+
+    #[test]
     fn renders_team_agent_detail_forms_and_projects_at_80x24_and_120x40() {
         use crate::team::{
             AgentFormDialog, AgentOnboardDialog, AgentRunNowConfirm, ProjectFormDialog, SecretRow,
@@ -3448,6 +3571,8 @@ mod tests {
             instructions: String::new(),
             instructions_author: None,
             instructions_updated_at: None,
+            archived_at: None,
+            deleted_at: None,
             created_at: 2,
             updated_at: 2,
         };

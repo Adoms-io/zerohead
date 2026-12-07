@@ -40,4 +40,14 @@ instructions_author?: Actor,
 /**
  * When `instructions` was last written (Unix ms). Omitted when unset.
  */
-instructions_updated_at?: number, created_at: number, updated_at: number, };
+instructions_updated_at?: number, 
+/**
+ * When the owner archived the agent (Unix ms). An archived agent starts nothing and is
+ * deleted for good 30 days later unless restored (`plan/12`). Omitted when unset.
+ */
+archived_at?: number, 
+/**
+ * When the agent was deleted for good (Unix ms). Only `agents.get` answers a deleted agent,
+ * so a past run can still show its name. Omitted when unset.
+ */
+deleted_at?: number, created_at: number, updated_at: number, };

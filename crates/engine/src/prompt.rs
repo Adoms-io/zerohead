@@ -300,6 +300,8 @@ mod tests {
             instructions: "Write tests first.".into(),
             instructions_author: None,
             instructions_updated_at: None,
+            archived_at: None,
+            deleted_at: None,
             created_at: 0,
             updated_at: 0,
         }

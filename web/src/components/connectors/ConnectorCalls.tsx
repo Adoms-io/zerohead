@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import { Link } from "react-router";
-import { useAgents, useConnectorCalls, type ConnectorFilter } from "../../api/hooks";
+import { useKnownAgents, useConnectorCalls, type ConnectorFilter } from "../../api/hooks";
 import { useApi } from "../../api/provider";
 import type { AgentId, ConnectorCall } from "../../api/types";
 import { CALL_STATUS_LABEL, callTone, capOutsideText } from "../../lib/connectors";
@@ -33,7 +33,7 @@ export function ConnectorCalls({
 }) {
   const { activeCompanyId } = useApi();
   const query = useConnectorCalls(activeCompanyId, filter);
-  const agentsQuery = useAgents(activeCompanyId);
+  const agentsQuery = useKnownAgents(activeCompanyId);
   const names = useMemo(
     () => new Map<AgentId, string>((agentsQuery.data ?? []).map((a) => [a.id, a.name])),
     [agentsQuery.data],

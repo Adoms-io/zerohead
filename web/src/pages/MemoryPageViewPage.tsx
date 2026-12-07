@@ -5,7 +5,7 @@ import { Link, useNavigate, useParams } from "react-router";
 import { AlertTriangle, Eye, Pencil, RefreshCw, Save } from "lucide-react";
 import { queryKeys } from "../api/events";
 import {
-  useAgents,
+  useKnownAgents,
   useDeleteMemoryPage,
   useMemoryChanges,
   useMemoryPage,
@@ -60,7 +60,7 @@ export function MemoryPageViewPage() {
   const pageQuery = useMemoryPage(activeCompanyId, pagePath);
   // Set when the owner undoes the change that wrote this page: the undo removes it.
   const [undoneAway, setUndoneAway] = useState(false);
-  const agentsQuery = useAgents(activeCompanyId);
+  const agentsQuery = useKnownAgents(activeCompanyId);
   const proposalsQuery = useMemoryProposals(activeCompanyId);
   const historyQuery = useMemoryChanges(activeCompanyId, { path: pagePath });
   const now = useNow(true, 30_000);

@@ -167,15 +167,10 @@ pub fn actor_label(actor: &Actor, app: &AppState) -> String {
     match actor {
         Actor::User => "You".into(),
         Actor::System => "System".into(),
-        Actor::Agent(id) => app
-            .company_data
-            .agents
-            .iter()
-            .find(|a| &a.id == id)
-            .map_or_else(
-                || format!("Agent {}", short(id.as_str())),
-                |a| clean(&a.name),
-            ),
+        Actor::Agent(id) => app.company_data.known().find(|a| &a.id == id).map_or_else(
+            || format!("Agent {}", short(id.as_str())),
+            |a| clean(&a.name),
+        ),
     }
 }
 
@@ -193,8 +188,7 @@ pub fn entity_label(entry: &Activity, app: &AppState) -> String {
             |t| format!("#{} {}", t.number, clean(&t.title)),
         ),
         "agent" => data
-            .agents
-            .iter()
+            .known()
             .find(|a| a.id.as_str() == id)
             .map_or_else(|| format!("Agent {}", short(id)), |a| clean(&a.name)),
         "run" => format!("Run {}", short(id)),

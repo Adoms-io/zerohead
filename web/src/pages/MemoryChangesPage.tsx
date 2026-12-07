@@ -11,7 +11,7 @@ import {
   X,
 } from "lucide-react";
 import {
-  useAgents,
+  useKnownAgents,
   useMemoryChangeDiff,
   useMemoryChanges,
   useUndoMemoryChange,
@@ -220,7 +220,7 @@ export function MemoryChangesPage() {
   const pathFilter = searchParams.get("path")?.trim() || null;
 
   const changesQuery = useMemoryChanges(activeCompanyId, { path: pathFilter });
-  const agentsQuery = useAgents(activeCompanyId);
+  const agentsQuery = useKnownAgents(activeCompanyId);
   const undoChange = useUndoMemoryChange();
 
   const [expandedId, setExpandedId] = useState<string | null>(null);

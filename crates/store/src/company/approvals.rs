@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use zerohead_core::{
     ActivityId, AgentId, Approval, ApprovalDecision, ApprovalId, ApprovalStatus,
     EXTERNAL_APPROVAL_TTL_MS, ExternalAction, MAX_PENDING_APPROVALS, RunId, TaskId, WakeReason,
-    WakeupId, enum_str, now_ms, parse_enum,
+    enum_str, now_ms, parse_enum,
 };
 
 use super::CompanyDb;
@@ -316,16 +316,12 @@ impl CompanyDb {
                 params![task_id.as_str(), now],
             )?;
         }
-        tx.execute(
-            "INSERT INTO wakeups (id, agent_id, task_id, reason, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?5) ON CONFLICT DO NOTHING",
-            params![
-                WakeupId::new().as_str(),
-                current.agent_id.as_str(),
-                current.task_id.as_ref().map(TaskId::as_str),
-                enum_str(&WakeReason::Approval),
-                now,
-            ],
+        super::tasks::insert_wakeup(
+            &tx,
+            &current.agent_id,
+            current.task_id.as_ref(),
+            WakeReason::Approval,
+            now,
         )?;
         tx.execute(
             "INSERT INTO activity (id, actor, action, entity_type, entity_id, details, created_at)
@@ -394,7 +390,7 @@ impl CompanyDb {
     }
 }
 
-fn approval_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Approval> {
+pub(super) fn approval_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Approval> {
     let status: String = row.get("status")?;
     let status: ApprovalStatus = parse_enum(&status).ok_or_else(|| bad_value("status", &status))?;
     let decided_at: Option<i64> = row.get("decided_at")?;

@@ -5,6 +5,7 @@
 
 pub mod agent_config;
 mod approvals;
+mod archive;
 mod budgets;
 mod harness;
 pub mod memory;
@@ -17,6 +18,7 @@ mod update;
 mod usage;
 
 pub use approvals::ApprovalAsk;
+pub use archive::ARCHIVE_KEEP_MS;
 pub use harness::not_connected_message;
 pub use update::{UPDATING, UpdateHold};
 

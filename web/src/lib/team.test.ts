@@ -1,7 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { Agent, Budget, CostSummaryRow, Run } from "../api/types";
 import {
+  ARCHIVE_KEEP_MS,
   agentBudget,
+  archiveQuestion,
+  archivedDeletedOn,
+  deleteQuestion,
+  knownAgents,
   leadsWords,
   reportsToWords,
   roleWords,
@@ -261,5 +266,56 @@ describe("runDurationWords", () => {
     expect(runDurationWords(at(NOW - 90_000, NOW), NOW)).toBe("1m 30s");
     expect(runDurationWords(at(NOW - 400, NOW), NOW)).toBe("");
     expect(runDurationWords(at(null, null), NOW)).toBe("");
+  });
+});
+
+describe("the archive's words", () => {
+  const ADA = agent("a", "Ada");
+  const BO = agent("b", "Bo", { reports_to: "a" });
+
+  it("says exactly what archiving does", () => {
+    const archivedAt = NOW;
+    expect(
+      archiveQuestion(BO, { openTasks: 3, manager: ADA, reports: [agent("c", "Cy")] }, NOW),
+    ).toEqual({
+      title: "Archive Bo?",
+      body: "Bo stops working. Its 3 open tasks become unassigned and Ada now manages Cy. Bo is deleted for good on 5 Jan; until then you can restore it.",
+    });
+    expect(archivedDeletedOn(archivedAt)).toBe("5 Jan");
+  });
+
+  it("says one task, several reports and the owner", () => {
+    expect(
+      archiveQuestion(ADA, { openTasks: 1, manager: null, reports: [BO, agent("c", "Cy")] }, NOW).body,
+    ).toBe(
+      "Ada stops working. Its open task becomes unassigned and Bo and Cy now report to you. Ada is deleted for good on 5 Jan; until then you can restore it.",
+    );
+    expect(archiveQuestion(ADA, { openTasks: 0, manager: null, reports: [] }, NOW).body).toBe(
+      "Ada stops working. Ada is deleted for good on 5 Jan; until then you can restore it.",
+    );
+  });
+
+  it("keeps the agent 30 days", () => {
+    expect(ARCHIVE_KEEP_MS).toBe(30 * 24 * 60 * 60 * 1000);
+    expect(archivedDeletedOn(Date.UTC(2026, 0, 1, 12))).toBe("31 Jan");
+  });
+
+  it("asks before deleting for good", () => {
+    expect(deleteQuestion(BO)).toEqual({
+      title: "Delete Bo for good?",
+      body: "Its settings, instructions and own files are removed now. Past runs and costs keep its name.",
+    });
+  });
+  it("names every agent a past record may name, a deleted one as deleted", () => {
+    const ada = { ...BO, id: "ada", name: "Ada" } as Agent;
+    const cy = { ...BO, id: "cy", name: "Cy", archived_at: 5 } as Agent;
+    const gone = { ...BO, archived_at: 5, deleted_at: 9 } as Agent;
+    expect(knownAgents(undefined, [cy], [gone])).toBeUndefined();
+    expect(knownAgents([ada], undefined, undefined)?.map((a) => a.name)).toEqual(["Ada"]);
+    expect(knownAgents([ada], [cy], [gone])?.map((a) => a.name)).toEqual([
+      "Ada",
+      "Cy",
+      "Bo, deleted",
+    ]);
   });
 });
