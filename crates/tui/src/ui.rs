@@ -2328,6 +2328,7 @@ mod tests {
             instructions: String::new(),
             instructions_author: None,
             instructions_updated_at: None,
+            independent: false,
             created_at: 1_000,
             updated_at: 1_000,
         };
@@ -3448,6 +3449,7 @@ mod tests {
             instructions: String::new(),
             instructions_author: None,
             instructions_updated_at: None,
+            independent: false,
             created_at: 2,
             updated_at: 2,
         };

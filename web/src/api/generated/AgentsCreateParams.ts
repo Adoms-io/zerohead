@@ -14,4 +14,8 @@ trust?: AgentTrust, heartbeat_interval_s?: number, instructions?: string,
  * When true, create an introduction task assigned to the new agent and wake it once so it
  * can read company memory and write its own instructions. Defaults to false.
  */
-introduce?: boolean, };
+introduce?: boolean, 
+/**
+ * The agent works on its own (`plan/14`). Only with no `reports_to`. Defaults to false.
+ */
+independent?: boolean, };

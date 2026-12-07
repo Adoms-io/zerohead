@@ -606,6 +606,7 @@ impl RpcClient {
         };
         let proposals_params = MemoryProposalsParams {
             company_id: company_id.clone(),
+            agent_id: None,
         };
         let budgets_params = BudgetsListParams {
             company_id: company_id.clone(),
@@ -629,6 +630,7 @@ impl RpcClient {
         let pages_params = MemoryListParams {
             company_id: company_id.clone(),
             folder: None,
+            agent_id: None,
         };
         let costs_params = CostsSummaryParams {
             company_id: company_id.clone(),

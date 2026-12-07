@@ -433,6 +433,9 @@ pub struct AgentsCreateParams {
     /// can read company memory and write its own instructions. Defaults to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub introduce: Option<bool>,
+    /// The agent works on its own (`plan/14`). Only with no `reports_to`. Defaults to false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -470,6 +473,9 @@ pub struct AgentsUpdateParams {
     pub heartbeat_interval_s: Option<Option<i64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Turns working on its own on or off. On only with no manager (`plan/14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub independent: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -705,6 +711,10 @@ pub struct ActivityListResult {
 #[ts(export, optional_fields)]
 pub struct MemoryListParams {
     pub company_id: CompanyId,
+    /// Work on this agent's own memory instead of the company's (`plan/14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<AgentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
 }
@@ -719,6 +729,10 @@ pub struct MemoryListResult {
 #[ts(export)]
 pub struct MemoryReadParams {
     pub company_id: CompanyId,
+    /// Work on this agent's own memory instead of the company's (`plan/14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<AgentId>,
     pub path: String,
 }
 
@@ -732,6 +746,10 @@ pub struct MemoryPageResult {
 #[ts(export, optional_fields)]
 pub struct MemoryWriteParams {
     pub company_id: CompanyId,
+    /// Work on this agent's own memory instead of the company's (`plan/14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<AgentId>,
     pub path: String,
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -745,6 +763,10 @@ pub struct MemoryWriteParams {
 #[ts(export, optional_fields)]
 pub struct MemoryDeleteParams {
     pub company_id: CompanyId,
+    /// Work on this agent's own memory instead of the company's (`plan/14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<AgentId>,
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
@@ -770,6 +792,10 @@ pub struct MemoryChangeResult {
 #[ts(export, optional_fields)]
 pub struct MemorySearchParams {
     pub company_id: CompanyId,
+    /// Work on this agent's own memory instead of the company's (`plan/14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<AgentId>,
     pub query: String,
     /// Defaults to 50, at most 500.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -786,6 +812,10 @@ pub struct MemorySearchResult {
 #[ts(export, optional_fields)]
 pub struct MemoryChangesParams {
     pub company_id: CompanyId,
+    /// Work on this agent's own memory instead of the company's (`plan/14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<AgentId>,
     /// Newest first. Defaults to 50, at most 500.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
@@ -810,6 +840,10 @@ pub struct MemoryChangesResult {
 #[ts(export)]
 pub struct MemoryChangeDiffParams {
     pub company_id: CompanyId,
+    /// Work on this agent's own memory instead of the company's (`plan/14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<AgentId>,
     pub change_id: String,
 }
 
@@ -824,6 +858,10 @@ pub struct MemoryChangeDiffResult {
 #[ts(export)]
 pub struct MemoryUndoParams {
     pub company_id: CompanyId,
+    /// Work on this agent's own memory instead of the company's (`plan/14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<AgentId>,
     pub change_id: String,
 }
 
@@ -831,6 +869,10 @@ pub struct MemoryUndoParams {
 #[ts(export)]
 pub struct MemoryProposalsParams {
     pub company_id: CompanyId,
+    /// Work on this agent's own memory instead of the company's (`plan/14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<AgentId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -843,6 +885,10 @@ pub struct MemoryProposalsResult {
 #[ts(export)]
 pub struct MemoryApproveParams {
     pub company_id: CompanyId,
+    /// Work on this agent's own memory instead of the company's (`plan/14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<AgentId>,
     pub proposal_id: String,
 }
 
@@ -850,6 +896,10 @@ pub struct MemoryApproveParams {
 #[ts(export, optional_fields)]
 pub struct MemoryRejectParams {
     pub company_id: CompanyId,
+    /// Work on this agent's own memory instead of the company's (`plan/14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<AgentId>,
     pub proposal_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

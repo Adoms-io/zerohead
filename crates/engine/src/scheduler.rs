@@ -452,7 +452,7 @@ impl Engine {
             }),
             None => None,
         };
-        let memory = self.memory_brief(company_id, brief.as_ref().map(|b| &b.task));
+        let memory = self.memory_brief(company_id, agent, brief.as_ref().map(|b| &b.task));
         // A grant is read once per run, for the standing line about outside tools. A grant
         // that cannot be read means no line, never a failed run.
         let connectors = db
@@ -859,6 +859,7 @@ mod tests {
             instructions: String::new(),
             instructions_author: None,
             instructions_updated_at: None,
+            independent: false,
             created_at: 1_000_000,
             updated_at: 1_000_000,
         };
@@ -908,6 +909,7 @@ mod tests {
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            independent: false,
         };
         // The pass listed the agents before "Late" was created and woken.
         let early = db.create_agent(new_agent("Early")).unwrap();
@@ -954,6 +956,7 @@ mod tests {
                 trust: AgentTrust::Trusted,
                 heartbeat_interval_s: None,
                 instructions: String::new(),
+                independent: false,
             })
             .unwrap();
         engine

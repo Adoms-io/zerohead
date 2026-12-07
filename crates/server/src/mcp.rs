@@ -23,8 +23,8 @@ use zerohead_core::{
     enum_str, parse_enum,
 };
 use zerohead_engine::memory::{
-    author_for_agent, to_core_change, to_core_page, to_core_page_info, to_core_proposal,
-    to_core_search_hit,
+    MemoryScope, agent_memory_dir, author_for_agent, to_core_change, to_core_page,
+    to_core_page_info, to_core_proposal, to_core_search_hit,
 };
 use zerohead_engine::{EngineError, RunContext, tree};
 use zerohead_memory::MemoryRepo;
@@ -197,26 +197,27 @@ const TOOLS: [Tool; 12] = [
     },
     Tool {
         name: "memory_search",
-        description: "Search company memory pages by full-text query.",
+        description: "Search memory pages by full-text query: company memory, or your own \
+                      memory when you work on your own.",
         properties: r#"{"query": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}"#,
         required: &["query"],
     },
     Tool {
         name: "memory_list",
-        description: "List company memory pages, optionally restricted to one folder.",
+        description: "List memory pages, optionally restricted to one folder.",
         properties: r#"{"folder": {"type": "string", "enum": ["decisions", "skills", "knowledge", "handoffs"]}}"#,
         required: &[],
     },
     Tool {
         name: "memory_read",
-        description: "Read a company memory page by its path.",
+        description: "Read a memory page by its path.",
         properties: r#"{"path": {"type": "string"}}"#,
         required: &["path"],
     },
     Tool {
         name: "memory_write",
-        description: "Create or update a company memory page under decisions/, skills/ or \
-                      knowledge/. Agents cannot write under handoffs/.",
+        description: "Create or update a memory page under decisions/, skills/ or knowledge/. \
+                      Agents cannot write under handoffs/.",
         properties: r#"{"path": {"type": "string"}, "content": {"type": "string"}, "message": {"type": "string"}}"#,
         required: &["path", "content", "message"],
     },
@@ -617,15 +618,25 @@ impl Caller<'_> {
         Ok(summary(&task).to_string())
     }
 
-    fn memory(&self) -> Result<Arc<MemoryRepo>, String> {
-        let repo_path = self
+    /// The memory this agent's tools use: its own when it works on its own, else the company's
+    /// (`plan/14`). Read from the agent as it is now, on every call, so switching takes effect at
+    /// once. A tool never names another memory: no other agent's, and not the company's for an
+    /// agent that works on its own.
+    fn memory(&self) -> Result<(Arc<MemoryRepo>, MemoryScope), String> {
+        let agent = self
+            .db
+            .get_agent(&self.context.agent_id)
+            .map_err(|error| error.to_string())?;
+        let scope = MemoryScope::for_agent(&agent);
+        let company_dir = self.state.store.company_dir(&self.context.company_id);
+        let repo_path = match &scope {
+            MemoryScope::Company => company_dir.join("memory"),
+            MemoryScope::Agent(id) => agent_memory_dir(&company_dir, id).join("memory"),
+        };
+        let repo = self
             .state
-            .store
-            .company_dir(&self.context.company_id)
-            .join("memory");
-        self.state
             .engine
-            .memory(&self.context.company_id)
+            .memory_in(&self.context.company_id, &scope)
             .map_err(|error| match error {
                 EngineError::Memory(error) => {
                     crate::rpc::map_memory_error(error, Some(&repo_path)).message
@@ -634,12 +645,13 @@ impl Caller<'_> {
                     tracing::error!(%other, repo = %repo_path.display(), "memory open failed");
                     "company memory is unavailable right now".into()
                 }
-            })
+            })?;
+        Ok((repo, scope))
     }
 
     fn memory_search(&self, args: MemorySearch) -> ToolOutcome {
         let limit = args.limit.unwrap_or(20).clamp(1, 100) as usize;
-        let repo = self.memory()?;
+        let (repo, _) = self.memory()?;
         let hits: Vec<_> = repo
             .search(&args.query, limit)
             .map_err(|error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message)?
@@ -650,7 +662,7 @@ impl Caller<'_> {
     }
 
     fn memory_list(&self, args: MemoryList) -> ToolOutcome {
-        let repo = self.memory()?;
+        let (repo, _) = self.memory()?;
         let pages: Vec<_> = repo
             .list(args.folder.as_deref())
             .map_err(|error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message)?
@@ -661,7 +673,7 @@ impl Caller<'_> {
     }
 
     fn memory_read(&self, args: MemoryRead) -> ToolOutcome {
-        let repo = self.memory()?;
+        let (repo, _) = self.memory()?;
         let page = to_core_page(repo.read(&args.path).map_err(|error| {
             crate::rpc::map_memory_error(error, Some(repo.repo_path())).message
         })?);
@@ -693,7 +705,7 @@ impl Caller<'_> {
             .get_agent(&self.context.agent_id)
             .map_err(|error| error.to_string())?;
         let author = author_for_agent(&agent);
-        let repo = self.memory()?;
+        let (repo, scope) = self.memory()?;
         match agent.trust {
             AgentTrust::Trusted => {
                 let change =
@@ -701,12 +713,9 @@ impl Caller<'_> {
                         |error| crate::rpc::map_memory_error(error, Some(repo.repo_path())).message,
                     )?);
                 if change.changed {
-                    self.state.engine.publish(
-                        &self.context.company_id,
-                        Event::MemoryChanged {
-                            change: change.clone(),
-                        },
-                    );
+                    self.state
+                        .engine
+                        .publish(&self.context.company_id, scope.changed(change.clone()));
                 }
                 Ok(json!({"status": "committed", "change": change}).to_string())
             }
@@ -719,9 +728,7 @@ impl Caller<'_> {
                 );
                 self.state.engine.publish(
                     &self.context.company_id,
-                    Event::MemoryProposalCreated {
-                        proposal: proposal.clone(),
-                    },
+                    scope.proposal_created(proposal.clone()),
                 );
                 Ok(json!({
                     "status": "pending_approval",

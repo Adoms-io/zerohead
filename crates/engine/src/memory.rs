@@ -1,14 +1,16 @@
 //! Company memory integration: lazy per-company [`MemoryRepo`] opening, type conversions,
-//! prompt summaries and automatic task handoffs.
+//! prompt summaries and automatic task handoffs. An agent that works on its own has a memory of
+//! its own (`plan/14`); [`MemoryScope`] says which memory is meant, and every run-side use goes
+//! through [`MemoryScope::for_agent`].
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use zerohead_core::{
-    Actor, Agent, AgentTrust, CompanyId, Event, MemoryAuthor, MemoryChange, MemoryChangedPath,
-    MemoryPage, MemoryPageInfo, MemoryPathAction, MemoryProposal, MemorySearchHit,
-    MemorySnippetPart, Run, Task, enum_str, now_ms,
+    Actor, Agent, AgentId, AgentTrust, CompanyId, Event, MemoryAuthor, MemoryChange,
+    MemoryChangedPath, MemoryPage, MemoryPageInfo, MemoryPathAction, MemoryProposal,
+    MemoryProposalResolution, MemorySearchHit, MemorySnippetPart, Run, Task, enum_str, now_ms,
 };
 use zerohead_memory::{
     Author, Change, ChangedPath, MemoryError, MemoryRepo, Page, PageInfo, PathAction, Proposal,
@@ -36,14 +38,88 @@ pub(crate) struct MemorySlotState {
 /// other companies, and a failed open (e.g. missing `git`) can be retried later.
 pub(crate) type MemorySlot = Arc<Mutex<MemorySlotState>>;
 
+/// Whose memory: the company's, or the own memory of one agent that works on its own.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MemoryScope {
+    Company,
+    Agent(AgentId),
+}
+
+impl MemoryScope {
+    /// The memory an agent's runs use: its own when it works on its own, else the company's.
+    /// Read from the agent as it is now, so switching takes effect from the next call.
+    pub fn for_agent(agent: &Agent) -> Self {
+        if agent.independent {
+            Self::Agent(agent.id.clone())
+        } else {
+            Self::Company
+        }
+    }
+
+    /// The agent whose own memory this is; `None` for company memory.
+    pub fn agent_id(&self) -> Option<&AgentId> {
+        match self {
+            Self::Company => None,
+            Self::Agent(id) => Some(id),
+        }
+    }
+
+    /// `memory.changed` for this memory. Every publish of a memory event is built here, so none
+    /// can leave out whose memory it is.
+    pub fn changed(&self, change: MemoryChange) -> Event {
+        Event::MemoryChanged {
+            change,
+            agent_id: self.agent_id().cloned(),
+        }
+    }
+
+    /// `memory.proposal_created` for this memory.
+    pub fn proposal_created(&self, proposal: MemoryProposal) -> Event {
+        Event::MemoryProposalCreated {
+            proposal,
+            agent_id: self.agent_id().cloned(),
+        }
+    }
+
+    /// `memory.proposal_resolved` for this memory.
+    pub fn proposal_resolved(
+        &self,
+        proposal_id: String,
+        resolution: MemoryProposalResolution,
+    ) -> Event {
+        Event::MemoryProposalResolved {
+            proposal_id,
+            resolution,
+            agent_id: self.agent_id().cloned(),
+        }
+    }
+}
+
+/// The folder an agent's own memory is opened on: its own folder, `agents/<id>` in the company's
+/// folder. The repository is `memory` inside it, beside the agent's working files.
+pub fn agent_memory_dir(company_dir: &Path, agent_id: &AgentId) -> PathBuf {
+    company_dir.join("agents").join(agent_id.as_str())
+}
+
 impl Engine {
     /// Opens (lazily) and returns the company's [`MemoryRepo`]. Fails with `NotFound` if the
     /// company is not listed in the install database.
     pub fn memory(&self, company_id: &CompanyId) -> Result<Arc<MemoryRepo>> {
+        self.memory_in(company_id, &MemoryScope::Company)
+    }
+
+    /// Opens (lazily, creating it when missing) and returns the memory of `scope`. An agent's
+    /// own memory is opened only for an agent of this company (`NotFound` otherwise), so an id
+    /// never becomes a path unchecked.
+    pub fn memory_in(
+        &self,
+        company_id: &CompanyId,
+        scope: &MemoryScope,
+    ) -> Result<Arc<MemoryRepo>> {
         self.inner.store.get_company(company_id)?;
         let slot = {
             let mut map = lock(&self.inner.memory);
-            map.entry(company_id.clone())
+            map.entry((company_id.clone(), scope.agent_id().cloned()))
                 .or_insert_with(|| Arc::new(Mutex::new(MemorySlotState::default())))
                 .clone()
         };
@@ -52,13 +128,29 @@ impl Engine {
             return Ok(repo.clone());
         }
         let company_dir = self.inner.store.company_dir(company_id);
+        let dir = match scope {
+            MemoryScope::Company => company_dir,
+            MemoryScope::Agent(agent_id) => {
+                let agent = self.inner.store.company(company_id)?.get_agent(agent_id)?;
+                agent_memory_dir(&company_dir, &agent.id)
+            }
+        };
         let repo = match guard.git_program.as_deref() {
-            Some(git) => MemoryRepo::open_with_git(&company_dir, git)?,
-            None => MemoryRepo::open(&company_dir)?,
+            Some(git) => MemoryRepo::open_with_git(&dir, git)?,
+            None => MemoryRepo::open(&dir)?,
         };
         let repo = Arc::new(repo);
         guard.repo = Some(repo.clone());
         Ok(repo)
+    }
+
+    /// Whether the agent has a memory of its own on disk, without creating one.
+    pub fn has_agent_memory(&self, company_id: &CompanyId, agent_id: &AgentId) -> bool {
+        let company_dir = self.inner.store.company_dir(company_id);
+        agent_memory_dir(&company_dir, agent_id)
+            .join("memory")
+            .join(".git")
+            .is_dir()
     }
 
     /// Overrides the `git` executable path used for one company's memory repository, so tests can
@@ -67,7 +159,7 @@ impl Engine {
     pub fn set_memory_git_for_test(&self, company_id: &CompanyId, git_program: impl Into<PathBuf>) {
         let slot = {
             let mut map = lock(&self.inner.memory);
-            map.entry(company_id.clone())
+            map.entry((company_id.clone(), None))
                 .or_insert_with(|| Arc::new(Mutex::new(MemorySlotState::default())))
                 .clone()
         };
@@ -76,14 +168,17 @@ impl Engine {
         guard.repo = None;
     }
 
-    /// Reads the relevant summary and (when present) the task's handoff for a run's prompt.
-    /// Any memory failure is logged and treated as empty so it never prevents a run.
+    /// Reads the relevant summary and (when present) the task's handoff for a run's prompt, from
+    /// the memory the agent uses. Any memory failure is logged and treated as empty so it never
+    /// prevents a run.
     pub(crate) fn memory_brief(
         &self,
         company_id: &CompanyId,
+        agent: &Agent,
         task: Option<&Task>,
     ) -> Option<MemoryBrief> {
-        let repo = match self.memory(company_id) {
+        let scope = MemoryScope::for_agent(agent);
+        let repo = match self.memory_in(company_id, &scope) {
             Ok(repo) => repo,
             Err(error) => {
                 tracing::warn!(
@@ -180,14 +275,16 @@ impl Engine {
         if agent.trust == AgentTrust::Low {
             return;
         }
-        let repo = match self.memory(company_id) {
+        // The handoff goes to the memory the agent uses: its own when it works on its own.
+        let scope = MemoryScope::for_agent(&agent);
+        let repo = match self.memory_in(company_id, &scope) {
             Ok(repo) => repo,
             Err(error) => {
                 tracing::warn!(
                     company = %company_id,
                     run = %run.id,
                     %error,
-                    "could not open company memory to write task handoff"
+                    "could not open memory to write task handoff"
                 );
                 return;
             }
@@ -215,12 +312,7 @@ impl Engine {
         match repo.write(&path, &content, &author_for_system(), &message) {
             Ok(change) => {
                 if change.changed {
-                    self.publish(
-                        company_id,
-                        Event::MemoryChanged {
-                            change: to_core_change(change),
-                        },
-                    );
+                    self.publish(company_id, scope.changed(to_core_change(change)));
                 }
             }
             Err(error) => {

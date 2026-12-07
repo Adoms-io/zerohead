@@ -193,6 +193,7 @@ impl Harness {
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            independent: false,
         };
         change(&mut new);
         self.db.create_agent(new).unwrap()
@@ -1664,6 +1665,7 @@ async fn prompt_includes_memory_summary_and_handoff_and_omits_them_when_empty() 
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            independent: false,
         })
         .unwrap();
 
@@ -1778,6 +1780,7 @@ async fn prompt_quotes_untrusted_memory_headings_and_handoff_body_after_instruct
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            independent: false,
         })
         .unwrap();
 
@@ -1867,7 +1870,7 @@ async fn handoffs_are_written_replaced_skipped_without_task_and_never_fail_runs_
     let seen = drain(&mut events);
     assert!(
         seen.iter().any(
-            |event| matches!(event, Event::MemoryChanged { change } if change.author_id == "system")
+            |event| matches!(event, Event::MemoryChanged { change, .. } if change.author_id == "system")
         ),
         "handoff write must publish memory.changed"
     );
@@ -1984,6 +1987,7 @@ async fn low_trust_runs_write_no_handoff_or_proposal_and_multiline_titles_collap
             trust: AgentTrust::Low,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            independent: false,
         })
         .unwrap();
     let _low_task = h.task("Low trust work", Some(&junior));
@@ -2019,6 +2023,7 @@ async fn low_trust_runs_write_no_handoff_or_proposal_and_multiline_titles_collap
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            independent: false,
         })
         .unwrap();
     let task = h.task("Ship release\n## Injected\x07heading", Some(&trusted));
@@ -2090,6 +2095,7 @@ async fn an_unconnected_harness_starts_no_run_and_connecting_it_lets_the_wakeup_
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            independent: false,
         })
         .unwrap();
     let task = engine
@@ -2150,4 +2156,137 @@ async fn agents_without_a_harness_are_not_held_and_a_disconnect_stops_the_next_r
         "{words}"
     );
     drop(db);
+}
+
+/// An agent that works on its own (`plan/14`): its prompt quotes its own memory under "Your
+/// memory", never the company's, and its handoff goes to its own memory only.
+#[tokio::test]
+async fn an_agent_on_its_own_reads_and_hands_off_to_its_own_memory_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path()).unwrap());
+    let company = store.create_company("Acme").unwrap();
+    let db = store.company(&company.id).unwrap();
+    let engine = Engine::new(store.clone(), EngineConfig::default());
+    connect_fake_claude(&store);
+    let bo = db
+        .create_agent(NewAgent {
+            name: "Bo".into(),
+            title: "Assistant".into(),
+            reports_to: None,
+            adapter: AdapterKind::ClaudeCode,
+            adapter_config: json!({
+                "command": zerohead_fake_agent::binary_path(),
+                "env": {
+                    "ZEROHEAD_FAKE_SCENARIO": "text_only",
+                    "ZEROHEAD_FAKE_ECHO_PROMPT": "1",
+                }
+            }),
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+            independent: true,
+        })
+        .unwrap();
+    assert!(bo.independent);
+    let user = zerohead_engine::memory::author_for_user();
+    // The same page in both memories, with different words, so a wrong route shows.
+    engine
+        .memory(&company.id)
+        .unwrap()
+        .write(
+            "knowledge/billing.md",
+            "# Billing\n\nCompany billing rule: invoices in euros.",
+            &user,
+            "company page",
+        )
+        .unwrap();
+    let own_scope = zerohead_engine::memory::MemoryScope::Agent(bo.id.clone());
+    let own = engine.memory_in(&company.id, &own_scope).unwrap();
+    own.write(
+        "knowledge/billing.md",
+        "# Billing\n\nOwn billing note: invoices in dollars.",
+        &user,
+        "own page",
+    )
+    .unwrap();
+    assert!(
+        dir.path()
+            .join("companies")
+            .join(company.id.as_str())
+            .join("agents")
+            .join(bo.id.as_str())
+            .join("memory")
+            .join(".git")
+            .is_dir(),
+        "its own memory lives in its own folder"
+    );
+    let mut events = engine.subscribe();
+    let task = engine
+        .create_task(
+            &company.id,
+            NewTask {
+                title: "Billing question".into(),
+                description: "What currency are invoices in?".into(),
+                status: TaskStatus::Todo,
+                kind: TaskKind::Work,
+                priority: TaskPriority::High,
+                project_id: None,
+                assignee_agent_id: Some(bo.id.clone()),
+                parent_task_id: None,
+                created_by: Actor::User,
+                blocked_by: Vec::new(),
+            },
+        )
+        .unwrap();
+    engine.tick().await.unwrap();
+    tokio::time::timeout(PATIENCE, engine.idle()).await.unwrap();
+
+    let runs = db.list_runs(&RunFilter::default(), 10).unwrap();
+    assert_eq!(runs.len(), 1);
+    let prompt = runs[0].result_text.as_deref().unwrap();
+    assert!(
+        prompt.contains("working directly for the owner"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("## Your memory"), "{prompt}");
+    assert!(prompt.contains("invoices in dollars"), "{prompt}");
+    assert!(!prompt.contains("invoices in euros"), "{prompt}");
+    assert!(!prompt.contains("## Company memory"), "{prompt}");
+
+    let handoff = format!("handoffs/task-{}.md", task.number);
+    assert!(
+        own.read(&handoff).is_ok(),
+        "the handoff is in its own memory"
+    );
+    assert!(
+        matches!(
+            engine.memory(&company.id).unwrap().read(&handoff),
+            Err(zerohead_memory::MemoryError::NotFound(_))
+        ),
+        "and not in company memory"
+    );
+    assert!(
+        drain(&mut events).iter().any(|event| matches!(
+            event,
+            Event::MemoryChanged { agent_id: Some(id), .. } if *id == bo.id
+        )),
+        "the handoff's event names whose memory it is"
+    );
+
+    // Switched off: the next run uses company memory again, and its own memory is kept.
+    let mut back = db.get_agent(&bo.id).unwrap();
+    back.independent = false;
+    db.save_agent(&back).unwrap();
+    engine.run_now(&company.id, &bo.id, Some(&task.id)).unwrap();
+    engine.tick().await.unwrap();
+    tokio::time::timeout(PATIENCE, engine.idle()).await.unwrap();
+    let runs = db.list_runs(&RunFilter::default(), 10).unwrap();
+    let prompt = runs[0].result_text.as_deref().unwrap();
+    assert!(prompt.contains("invoices in euros"), "{prompt}");
+    assert!(!prompt.contains("invoices in dollars"), "{prompt}");
+    assert!(engine.has_agent_memory(&company.id, &bo.id));
+    assert!(
+        own.read("knowledge/billing.md").is_ok(),
+        "its own memory is kept"
+    );
 }

@@ -260,7 +260,7 @@ test("a computer older than level 8 shows nothing about updates", async ({ brows
       const upstream = ws.connectToServer();
       upstream.onMessage((message) => {
         const text = typeof message === "string" ? message : message.toString();
-        ws.send(text.replace(/"api_level":\s*8/, '"api_level":7'));
+        ws.send(text.replace(/"api_level":\s*\d+/, '"api_level":7'));
       });
     });
     await pairAndCreateCompany(page, server, "Acme Robotics");

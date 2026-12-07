@@ -211,23 +211,28 @@ impl Engine {
     }
 
     fn write_decision_page(&self, company_id: &CompanyId, db: &CompanyDb, approval: &Approval) {
-        let repo = match self.memory(company_id) {
+        // The page goes to the memory the asking agent uses: an agent that works on its own
+        // keeps its requests out of company memory (`plan/14`).
+        let (agent_name, scope) = match db.get_agent(&approval.agent_id) {
+            Ok(agent) => {
+                let scope = crate::memory::MemoryScope::for_agent(&agent);
+                (agent.name, scope)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not name the agent on an approval decision page");
+                ("unknown".into(), crate::memory::MemoryScope::Company)
+            }
+        };
+        let repo = match self.memory_in(company_id, &scope) {
             Ok(repo) => repo,
             Err(error) => {
                 tracing::warn!(
                     company = %company_id,
                     approval = %approval.id,
                     %error,
-                    "could not open company memory for an approval decision"
+                    "could not open memory for an approval decision"
                 );
                 return;
-            }
-        };
-        let agent_name = match db.get_agent(&approval.agent_id) {
-            Ok(agent) => agent.name,
-            Err(error) => {
-                tracing::warn!(%error, "could not name the agent on an approval decision page");
-                "unknown".into()
             }
         };
         // Never over an existing page: the record of what the owner decided is not rewritten.
@@ -243,12 +248,7 @@ impl Engine {
         match repo.write(&path, &content, &author_for_user(), &message) {
             Ok(change) => {
                 if change.changed {
-                    self.publish(
-                        company_id,
-                        Event::MemoryChanged {
-                            change: to_core_change(change),
-                        },
-                    );
+                    self.publish(company_id, scope.changed(to_core_change(change)));
                 }
             }
             Err(error) => {

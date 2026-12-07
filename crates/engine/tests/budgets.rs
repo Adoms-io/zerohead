@@ -199,6 +199,7 @@ impl Harness {
                 trust: AgentTrust::Trusted,
                 heartbeat_interval_s: None,
                 instructions: String::new(),
+                independent: false,
             })
             .unwrap()
     }
@@ -1483,6 +1484,7 @@ fn other_company(h: &Harness) -> (Company, Arc<CompanyDb>, Agent) {
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            independent: false,
         })
         .unwrap();
     (company, db, agent)
@@ -2125,6 +2127,50 @@ async fn a_decision_page_is_never_written_over_an_existing_page() {
         "{}",
         page.content
     );
+}
+
+/// The decision page of an agent that works on its own goes to its own memory: its request's
+/// words stay out of company memory (`plan/14`).
+#[tokio::test]
+async fn a_decision_for_an_agent_on_its_own_goes_to_its_own_memory() {
+    let h = harness();
+    let mut bo = h.agent("Bo");
+    bo.independent = true;
+    let bo = h.db.save_agent(&bo).unwrap();
+    h.enqueue(succeeded(vec![]));
+    h.task("Ship it", &bo);
+    h.run_once().await;
+    let run_id = h.runs()[0].id.clone();
+    let approval = h
+        .engine
+        .request_approval(
+            &h.company.id,
+            ApprovalAsk {
+                agent_id: bo.id.clone(),
+                run_id,
+                task_id: None,
+                title: "Book the flight".into(),
+                details: "Paris, Tuesday.".into(),
+                kind: None,
+            },
+        )
+        .unwrap();
+    h.engine
+        .decide_approval(
+            &h.company.id,
+            &approval.id,
+            zerohead_core::ApprovalDecision::Approved,
+            None,
+        )
+        .unwrap();
+    let path = format!("decisions/approval-{}.md", approval.id);
+    let scope = zerohead_engine::memory::MemoryScope::Agent(bo.id.clone());
+    let own = h.engine.memory_in(&h.company.id, &scope).unwrap();
+    assert!(own.read(&path).unwrap().content.contains("Book the flight"));
+    assert!(matches!(
+        h.engine.memory(&h.company.id).unwrap().read(&path),
+        Err(zerohead_memory::MemoryError::NotFound(_))
+    ));
 }
 
 #[tokio::test]

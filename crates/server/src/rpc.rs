@@ -12,8 +12,8 @@ use zerohead_core::{
     MemoryProposalResolution, RpcError, TaskKind, TaskPriority, TaskStatus, now_ms,
 };
 use zerohead_engine::memory::{
-    author_for_user, to_core_change, to_core_page, to_core_page_info, to_core_proposal,
-    to_core_search_hit,
+    MemoryScope, author_for_user, to_core_change, to_core_page, to_core_page_info,
+    to_core_proposal, to_core_search_hit,
 };
 use zerohead_engine::{EngineError, agent_config, tree};
 use zerohead_memory::MemoryError;
@@ -360,6 +360,8 @@ fn projects_update(state: &AppState, p: ProjectsUpdateParams) -> Outcome<Project
 pub(crate) const MAX_AGENT_TITLE_CHARS: usize = 200;
 
 const INTRO_TASK_TITLE: &str = "Get to know the company and write your instructions";
+/// The introduction of an agent that works on its own: it works for the owner, not a company.
+const INTRO_TASK_TITLE_ON_ITS_OWN: &str = "Get to know the owner and write your instructions";
 
 fn check_agent_title(text: &str) -> Outcome<String> {
     let title = required(text, "title")?;
@@ -388,6 +390,25 @@ fn intro_task_description(title: &str) -> String {
     )
 }
 
+/// The introduction of an agent that works on its own (`plan/14` §3): its own memory, empty at
+/// first, and the owner to ask.
+fn intro_task_description_on_its_own(title: &str) -> String {
+    format!(
+        "You have just started working directly for the owner as \"{title}\". You work on your \
+         own: you have a memory of your own, which only you can read.\n\
+         \n\
+         1. Read your own memory using memory_list, memory_search and memory_read. It is empty \
+         at first.\n\
+         2. Ask the owner, with task_comment, what you should know: what they want from you, how \
+         they like to work, and anything you should remember.\n\
+         3. Call set_my_instructions with clear, concise starting instructions for your future \
+         runs (and an updated title if helpful).\n\
+         4. Set this task to in_review with task_set_status while you wait. When the owner \
+         answers you are run again: save what they told you with memory_write, update your \
+         instructions if needed, and mark this task done."
+    )
+}
+
 fn check_heartbeat(interval_s: Option<i64>) -> Outcome<()> {
     match interval_s {
         Some(seconds) if seconds <= 0 => {
@@ -409,11 +430,18 @@ fn prepare_adapter_config(
 }
 
 /// The org tree must stay a tree: the boss exists and is not the agent itself or someone below
-/// it.
+/// it. An agent that works on its own has nobody reporting to it (`plan/14` §2).
 fn check_boss(db: &CompanyDb, agent: Option<&AgentId>, boss: &AgentId) -> Outcome<()> {
     let agents = db.list_agents()?;
-    if !agents.iter().any(|other| other.id == *boss) {
+    let Some(boss_agent) = agents.iter().find(|other| other.id == *boss) else {
         return Err(RpcError::invalid(format!("reports_to: agent {boss} does not exist")).into());
+    };
+    if boss_agent.independent {
+        return Err(RpcError::invalid(format!(
+            "{} works on its own, so nobody can report to it.",
+            boss_agent.name
+        ))
+        .into());
     }
     if let Some(agent) = agent
         && tree::subtree(&agents, agent).contains(boss)
@@ -421,6 +449,41 @@ fn check_boss(db: &CompanyDb, agent: Option<&AgentId>, boss: &AgentId) -> Outcom
         return Err(RpcError::invalid(
             "reports_to: an agent cannot report to itself or to someone below it",
         )
+        .into());
+    }
+    Ok(())
+}
+
+/// An agent that works on its own has no manager and nobody reporting to it (`plan/14` §2).
+/// Checks the agent as it will be once the change is made, so moving it to the top and turning
+/// it on in one call is allowed. `turning_on` says which of the two sentences fits.
+fn check_on_its_own(db: &CompanyDb, agent: &Agent, turning_on: bool) -> Outcome<()> {
+    if !agent.independent {
+        return Ok(());
+    }
+    if agent.reports_to.is_some() {
+        let message = if turning_on {
+            format!(
+                "{} has a manager. Move it to report to you before it works on its own.",
+                agent.name
+            )
+        } else {
+            format!(
+                "{} works on its own. Turn that off before giving it a manager.",
+                agent.name
+            )
+        };
+        return Err(RpcError::invalid(message).into());
+    }
+    let agents = db.list_agents()?;
+    if let Some(report) = agents
+        .iter()
+        .find(|other| other.reports_to.as_ref() == Some(&agent.id))
+    {
+        return Err(RpcError::invalid(format!(
+            "{} reports to {}. Nobody reports to an agent that works on its own: move {} first.",
+            report.name, agent.name, report.name
+        ))
         .into());
     }
     Ok(())
@@ -480,6 +543,13 @@ fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult
     }
     let name = required(&p.name, "name")?;
     let title = check_agent_title(&p.title)?;
+    let independent = p.independent == Some(true);
+    if independent && p.reports_to.is_some() {
+        return Err(RpcError::invalid(format!(
+            "{name} has a manager. Move it to report to you before it works on its own."
+        ))
+        .into());
+    }
     let new = NewAgent {
         name,
         title: title.clone(),
@@ -489,11 +559,18 @@ fn agents_create(state: &AppState, p: AgentsCreateParams) -> Outcome<AgentResult
         trust: p.trust.unwrap_or(AgentTrust::Trusted),
         heartbeat_interval_s: p.heartbeat_interval_s,
         instructions: p.instructions.unwrap_or_default(),
+        independent,
     };
     let agent = if p.introduce == Some(true) {
-        let description = intro_task_description(&title);
-        let (agent, task) =
-            db.create_agent_with_introduction(new, INTRO_TASK_TITLE, &description)?;
+        let (intro_title, description) = if independent {
+            (
+                INTRO_TASK_TITLE_ON_ITS_OWN,
+                intro_task_description_on_its_own(&title),
+            )
+        } else {
+            (INTRO_TASK_TITLE, intro_task_description(&title))
+        };
+        let (agent, task) = db.create_agent_with_introduction(new, intro_title, &description)?;
         state.engine.publish(
             &p.company_id,
             Event::AgentCreated {
@@ -559,6 +636,11 @@ fn agents_update(state: &AppState, p: AgentsUpdateParams) -> Outcome<AgentResult
         agent.instructions_author = Some(Actor::User);
         agent.instructions_updated_at = Some(now_ms());
     }
+    let turning_on = p.independent == Some(true) && !agent.independent;
+    if let Some(independent) = p.independent {
+        agent.independent = independent;
+    }
+    check_on_its_own(&db, &agent, turning_on)?;
     let agent = db.save_agent(&agent)?;
     announce_agent(state, &p.company_id, &db, &agent, false)?;
     Ok(AgentResult {
@@ -736,18 +818,58 @@ fn activity_list(state: &AppState, p: ActivityListParams) -> Outcome<ActivityLis
 
 // Memory
 
+/// Whose memory a `memory.*` call is about: the company's, or with `agent_id` that agent's own.
+/// The agent must be of this company (`not_found`), and work on its own or already have a
+/// memory of its own (`invalid`); a refused call makes none.
+fn memory_scope(
+    state: &AppState,
+    company_id: &CompanyId,
+    agent_id: Option<&AgentId>,
+) -> Outcome<MemoryScope> {
+    let Some(agent_id) = agent_id else {
+        return Ok(MemoryScope::Company);
+    };
+    let agent = state.store.company(company_id)?.get_agent(agent_id)?;
+    if !agent.independent && !state.engine.has_agent_memory(company_id, &agent.id) {
+        return Err(RpcError::invalid(format!(
+            "{} does not work on its own and has no memory of its own",
+            agent.name
+        ))
+        .into());
+    }
+    Ok(MemoryScope::Agent(agent.id))
+}
+
 fn open_memory(
     state: &AppState,
     company_id: &CompanyId,
-) -> Outcome<std::sync::Arc<zerohead_memory::MemoryRepo>> {
-    let repo_path = state.store.company_dir(company_id).join("memory");
-    state
+    agent_id: Option<&AgentId>,
+) -> Outcome<(std::sync::Arc<zerohead_memory::MemoryRepo>, MemoryScope)> {
+    let scope = memory_scope(state, company_id, agent_id)?;
+    let company_dir = state.store.company_dir(company_id);
+    let repo_path = match &scope {
+        MemoryScope::Company => company_dir.join("memory"),
+        MemoryScope::Agent(id) => {
+            zerohead_engine::memory::agent_memory_dir(&company_dir, id).join("memory")
+        }
+    };
+    let repo = state
         .engine
-        .memory(company_id)
+        .memory_in(company_id, &scope)
         .map_err(|error| match error {
             EngineError::Memory(error) => Failure(map_memory_error(error, Some(&repo_path))),
             other => Failure::from(other),
-        })
+        })?;
+    Ok((repo, scope))
+}
+
+/// The activity details of an owner's memory change, naming the agent when it is in its own
+/// memory.
+fn memory_details(change_id: &str, scope: &MemoryScope) -> Value {
+    match scope.agent_id() {
+        Some(agent_id) => json!({"change_id": change_id, "agent_id": agent_id}),
+        None => json!({"change_id": change_id}),
+    }
 }
 
 fn memory_err(repo: &zerohead_memory::MemoryRepo) -> impl FnOnce(MemoryError) -> Failure + '_ {
@@ -777,7 +899,7 @@ fn memory_message(requested: Option<&str>, fallback: String) -> String {
 }
 
 fn memory_list(state: &AppState, p: MemoryListParams) -> Outcome<MemoryListResult> {
-    let repo = open_memory(state, &p.company_id)?;
+    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
     let pages = repo
         .list(p.folder.as_deref())
         .map_err(memory_err(&repo))?
@@ -788,14 +910,14 @@ fn memory_list(state: &AppState, p: MemoryListParams) -> Outcome<MemoryListResul
 }
 
 fn memory_read(state: &AppState, p: MemoryReadParams) -> Outcome<MemoryPageResult> {
-    let repo = open_memory(state, &p.company_id)?;
+    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
     let page = to_core_page(repo.read(&p.path).map_err(memory_err(&repo))?);
     Ok(MemoryPageResult { page })
 }
 
 fn memory_write(state: &AppState, p: MemoryWriteParams) -> Outcome<MemoryWriteResult> {
     let db = state.store.company(&p.company_id)?;
-    let repo = open_memory(state, &p.company_id)?;
+    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
     let message = memory_message(p.message.as_deref(), format!("Update {}", p.path));
     let written = repo
         .write_checked(
@@ -814,14 +936,11 @@ fn memory_write(state: &AppState, p: MemoryWriteParams) -> Outcome<MemoryWriteRe
             "memory.written",
             "memory",
             &p.path,
-            json!({"change_id": change.id}),
+            memory_details(&change.id, &scope),
         );
-        state.engine.publish(
-            &p.company_id,
-            Event::MemoryChanged {
-                change: change.clone(),
-            },
-        );
+        state
+            .engine
+            .publish(&p.company_id, scope.changed(change.clone()));
     }
     Ok(MemoryWriteResult {
         change,
@@ -831,7 +950,7 @@ fn memory_write(state: &AppState, p: MemoryWriteParams) -> Outcome<MemoryWriteRe
 
 fn memory_delete(state: &AppState, p: MemoryDeleteParams) -> Outcome<MemoryChangeResult> {
     let db = state.store.company(&p.company_id)?;
-    let repo = open_memory(state, &p.company_id)?;
+    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
     let message = memory_message(p.message.as_deref(), format!("Delete {}", p.path));
     let change = to_core_change(
         repo.delete_checked(
@@ -849,20 +968,17 @@ fn memory_delete(state: &AppState, p: MemoryDeleteParams) -> Outcome<MemoryChang
             "memory.deleted",
             "memory",
             &p.path,
-            json!({"change_id": change.id}),
+            memory_details(&change.id, &scope),
         );
-        state.engine.publish(
-            &p.company_id,
-            Event::MemoryChanged {
-                change: change.clone(),
-            },
-        );
+        state
+            .engine
+            .publish(&p.company_id, scope.changed(change.clone()));
     }
     Ok(MemoryChangeResult { change })
 }
 
 fn memory_search(state: &AppState, p: MemorySearchParams) -> Outcome<MemorySearchResult> {
-    let repo = open_memory(state, &p.company_id)?;
+    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
     let hits = repo
         .search(&p.query, limit(p.limit) as usize)
         .map_err(memory_err(&repo))?
@@ -873,7 +989,7 @@ fn memory_search(state: &AppState, p: MemorySearchParams) -> Outcome<MemorySearc
 }
 
 fn memory_changes(state: &AppState, p: MemoryChangesParams) -> Outcome<MemoryChangesResult> {
-    let repo = open_memory(state, &p.company_id)?;
+    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
     let page_size = limit(p.limit) as usize;
     let mut changes: Vec<_> = repo
         .changes_for_path(page_size + 1, p.before.as_deref(), p.path.as_deref())
@@ -897,7 +1013,7 @@ fn memory_change_diff(
     state: &AppState,
     p: MemoryChangeDiffParams,
 ) -> Outcome<MemoryChangeDiffResult> {
-    let repo = open_memory(state, &p.company_id)?;
+    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
     let diff = repo.change_diff(&p.change_id).map_err(memory_err(&repo))?;
     Ok(MemoryChangeDiffResult {
         change_id: p.change_id,
@@ -907,7 +1023,7 @@ fn memory_change_diff(
 
 fn memory_undo(state: &AppState, p: MemoryUndoParams) -> Outcome<MemoryChangeResult> {
     let db = state.store.company(&p.company_id)?;
-    let repo = open_memory(state, &p.company_id)?;
+    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
     let change = to_core_change(
         repo.undo(&p.change_id, &author_for_user())
             .map_err(memory_err(&repo))?,
@@ -919,20 +1035,17 @@ fn memory_undo(state: &AppState, p: MemoryUndoParams) -> Outcome<MemoryChangeRes
             "memory.undone",
             "memory",
             &p.change_id,
-            json!({"change_id": change.id}),
+            memory_details(&change.id, &scope),
         );
-        state.engine.publish(
-            &p.company_id,
-            Event::MemoryChanged {
-                change: change.clone(),
-            },
-        );
+        state
+            .engine
+            .publish(&p.company_id, scope.changed(change.clone()));
     }
     Ok(MemoryChangeResult { change })
 }
 
 fn memory_proposals(state: &AppState, p: MemoryProposalsParams) -> Outcome<MemoryProposalsResult> {
-    let repo = open_memory(state, &p.company_id)?;
+    let (repo, _) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
     let proposals = repo
         .proposals()
         .map_err(memory_err(&repo))?
@@ -944,7 +1057,7 @@ fn memory_proposals(state: &AppState, p: MemoryProposalsParams) -> Outcome<Memor
 
 fn memory_approve(state: &AppState, p: MemoryApproveParams) -> Outcome<MemoryChangeResult> {
     let db = state.store.company(&p.company_id)?;
-    let repo = open_memory(state, &p.company_id)?;
+    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
     let change = to_core_change(
         repo.approve(&p.proposal_id, &author_for_user())
             .map_err(memory_err(&repo))?,
@@ -956,28 +1069,22 @@ fn memory_approve(state: &AppState, p: MemoryApproveParams) -> Outcome<MemoryCha
             "memory.proposal_approved",
             "memory",
             &p.proposal_id,
-            json!({"change_id": change.id}),
+            memory_details(&change.id, &scope),
         );
-        state.engine.publish(
-            &p.company_id,
-            Event::MemoryChanged {
-                change: change.clone(),
-            },
-        );
+        state
+            .engine
+            .publish(&p.company_id, scope.changed(change.clone()));
     }
     state.engine.publish(
         &p.company_id,
-        Event::MemoryProposalResolved {
-            proposal_id: p.proposal_id,
-            resolution: MemoryProposalResolution::Approved,
-        },
+        scope.proposal_resolved(p.proposal_id, MemoryProposalResolution::Approved),
     );
     Ok(MemoryChangeResult { change })
 }
 
 fn memory_reject(state: &AppState, p: MemoryRejectParams) -> Outcome<Empty> {
     let db = state.store.company(&p.company_id)?;
-    let repo = open_memory(state, &p.company_id)?;
+    let (repo, scope) = open_memory(state, &p.company_id, p.agent_id.as_ref())?;
     let reason = p.reason.as_deref().unwrap_or("");
     repo.reject(&p.proposal_id, &author_for_user(), reason)
         .map_err(memory_err(&repo))?;
@@ -987,14 +1094,14 @@ fn memory_reject(state: &AppState, p: MemoryRejectParams) -> Outcome<Empty> {
         "memory.proposal_rejected",
         "memory",
         &p.proposal_id,
-        json!({"reason": reason}),
+        match scope.agent_id() {
+            Some(agent_id) => json!({"reason": reason, "agent_id": agent_id}),
+            None => json!({"reason": reason}),
+        },
     );
     state.engine.publish(
         &p.company_id,
-        Event::MemoryProposalResolved {
-            proposal_id: p.proposal_id,
-            resolution: MemoryProposalResolution::Rejected,
-        },
+        scope.proposal_resolved(p.proposal_id, MemoryProposalResolution::Rejected),
     );
     Ok(Empty {})
 }

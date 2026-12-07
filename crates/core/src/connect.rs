@@ -21,14 +21,16 @@ use crate::ids::{DeviceId, RemoteId};
 /// `remotes.remove`, the `remotes.changed` event, and `remote_id` on `auth.login`).
 /// 8: updates (`update.status`, `update.check`, `update.apply`, `update.set_mode` and the
 /// `update.changed` event).
-pub const API_LEVEL: u32 = 8;
+/// 10: agents that work on their own (`independent` on `Agent`, `agents.create` and
+/// `agents.update`; `agent_id` on every `memory.*` method and on the `memory.*` events).
+pub const API_LEVEL: u32 = 10;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
 pub const MIN_APP_LEVEL: u32 = 1;
 
 /// What a client learns about the server it talks to, in `auth.login` and `connect.status`:
-/// `{"version": "0.1.0", "api_level": 8, "min_app_level": 1}`.
+/// `{"version": "0.1.0", "api_level": 10, "min_app_level": 1}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ServerInfo {
@@ -242,7 +244,7 @@ mod tests {
 
     #[test]
     fn remembered_computers_round_trip_at_api_level_eight() {
-        assert_eq!(API_LEVEL, 8);
+        assert_eq!(API_LEVEL, 10);
         let remote = RemoteComputer {
             id: crate::ids::RemoteId::new(),
             name: "Home".into(),

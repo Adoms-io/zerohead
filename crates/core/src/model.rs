@@ -245,6 +245,12 @@ pub struct Agent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub instructions_updated_at: Option<i64>,
+    /// The agent works on its own: it has no manager, nobody reports to it, and its memory
+    /// tools, prompt and handoffs use its own memory instead of the company's (`plan/14`).
+    /// Left out when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(optional = nullable, type = "boolean")]
+    pub independent: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }

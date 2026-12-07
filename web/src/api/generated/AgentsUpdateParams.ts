@@ -14,4 +14,8 @@ reports_to?: AgentId | null, adapter?: AdapterKind, adapter_config?: JsonValue, 
 /**
  * `null` turns the heartbeat off.
  */
-heartbeat_interval_s?: number | null, instructions?: string, };
+heartbeat_interval_s?: number | null, instructions?: string, 
+/**
+ * Turns working on its own on or off. On only with no manager (`plan/14`).
+ */
+independent?: boolean, };

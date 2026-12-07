@@ -715,6 +715,7 @@ mod tests {
                 instructions: String::new(),
                 instructions_author: None,
                 instructions_updated_at: None,
+                independent: false,
                 created_at: 1,
                 updated_at: 1,
             }],

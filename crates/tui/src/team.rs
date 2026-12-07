@@ -1684,6 +1684,7 @@ fn onboard_key(
                 heartbeat_interval_s: None,
                 instructions: None,
                 introduce: Some(true),
+                independent: None,
             };
             team.overlay = Some(TeamOverlay::Onboard(Box::new(d)));
             TeamEffect::Calls(vec![Call::CreateAgent(params)])
@@ -2128,6 +2129,7 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             trust: Some(form.trust),
             heartbeat_interval_s: Some(parsed_heartbeat),
             instructions: Some(form.instructions.clone()),
+            independent: None,
         })
     } else {
         Call::CreateAgent(AgentsCreateParams {
@@ -2141,6 +2143,7 @@ fn submit_agent_form(team: &mut Team, mut form: AgentFormDialog) -> TeamEffect {
             heartbeat_interval_s: parsed_heartbeat,
             instructions: (!form.instructions.is_empty()).then(|| form.instructions.clone()),
             introduce: Some(false),
+            independent: None,
         })
     };
 
@@ -2237,6 +2240,7 @@ fn pause_key(
                 trust: None,
                 heartbeat_interval_s: None,
                 instructions: None,
+                independent: None,
             };
             team.overlay = Some(TeamOverlay::Pause(confirm));
             TeamEffect::Calls(vec![Call::UpdateAgent(params)])
@@ -2480,6 +2484,7 @@ mod tests {
             instructions: String::new(),
             instructions_author: None,
             instructions_updated_at: None,
+            independent: false,
             created_at: 1,
             updated_at: 1,
         }
