@@ -65,6 +65,17 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "remotes.list": { remotes: [], local_name: "This computer" },
 };
 
+/** A computer that updates itself (API level 8): the answer of `update.status` unless a test changes it. */
+export const UPDATE_STATUS = {
+  mode: "notify",
+  running: "0.1.4",
+  phase: { state: "idle" },
+  runs_going: 0,
+  can_update: true,
+  checked_at: 1,
+  result: "Up to date.",
+};
+
 /**
  * Mounts routes inside the real AppShell (so the badge, the unsaved-text guard and the router
  * blocker are the real ones) over a fake socket that answers from `handlers`.
@@ -73,7 +84,7 @@ export async function renderInShell(options: {
   entry: string;
   routes: RouteObject[];
   handlers: RpcHandlers;
-  /** The computer's `api_level` in its answer to `auth.login` (default: this server's, 7). */
+  /** The computer's `api_level` in its answer to `auth.login` (default: 7; 8 has `update.*`). */
   serverApiLevel?: number;
 }) {
   window.localStorage.setItem("zerohead.device_token", "tok-1");
@@ -148,5 +159,13 @@ export async function renderInShell(options: {
     });
   }
 
-  return { sockets, client, queryClient, router, calls, emit };
+  /** An event about the whole install (`update.changed`): it has no company. */
+  async function emitInstall(event: string, data: unknown) {
+    seq += 1;
+    await act(async () => {
+      sockets[0]!.triggerMessage({ event, seq, data });
+    });
+  }
+
+  return { sockets, client, queryClient, router, calls, emit, emitInstall };
 }

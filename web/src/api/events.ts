@@ -106,6 +106,7 @@ export const queryKeys = {
   ) => ["costs", companyId, from, to, groupBy] as const,
   usageWindows: () => ["usage-windows"] as const,
   harnesses: () => ["harnesses"] as const,
+  updateStatus: () => ["update-status"] as const,
   harnessWaiting: (companyId: CompanyId) => ["harness-waiting", companyId] as const,
   connectorPresets: () => ["connector-presets"] as const,
   connectors: (companyId: CompanyId) => ["connectors", companyId] as const,

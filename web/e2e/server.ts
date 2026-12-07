@@ -66,6 +66,8 @@ export interface StartServerOptions {
   fakeScenario?: string;
   /** Extra environment for the server (and so for the fake agents it starts). */
   env?: Record<string, string>;
+  /** The program to serve with, a copy of the build somewhere of the test's own (default: the build). */
+  program?: string;
 }
 
 /**
@@ -107,7 +109,7 @@ export async function startZeroheadServer(
   const isolated = isolatedPath(tempRoot);
 
   const child: ChildProcess = spawn(
-    ZEROHEAD_BIN,
+    options.program ?? ZEROHEAD_BIN,
     [
       "--home",
       homeDir,

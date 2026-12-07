@@ -38,6 +38,7 @@ import { ComputerSwitcher } from "./ComputerSwitcher";
 import { MoreMenu } from "./MoreMenu";
 import { SetupSheet, useSetupSteps } from "./SetupSteps";
 import { UnsavedGuardProvider } from "./UnsavedGuard";
+import { UpdateNotice } from "./UpdateNotice";
 import { Button } from "./ui";
 
 /** The mark: two peaks holding a dot. The dot is water while any agent runs. */
@@ -383,6 +384,8 @@ export function AppShell({ companies }: { companies: Company[] }) {
               </div>
             </div>
           ) : null}
+
+          <UpdateNotice />
 
           <main id="content" tabIndex={-1} className="main-area">
             {drawn ? (

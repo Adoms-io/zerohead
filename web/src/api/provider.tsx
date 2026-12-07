@@ -409,6 +409,9 @@ export function ApiProvider({
       if (frame.event === "connect.changed") {
         queryClient.setQueryData(queryKeys.connectStatus(), frame.data.status);
       }
+      if (frame.event === "update.changed") {
+        queryClient.setQueryData(queryKeys.updateStatus(), frame.data.status);
+      }
     });
 
     const offReconnect = client.onReconnect(() => {
