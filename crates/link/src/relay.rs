@@ -35,6 +35,11 @@ const SHUTDOWN_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long one socket write may take. Long enough for a full-size frame on a
 /// slow link; short enough that a peer which stopped reading is noticed.
 pub(crate) const DEFAULT_WS_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// The computer pings the relay this often (`PROTOCOL.md` §6.4; the edge answers `"pong"`
+/// without waking the relay).
+pub(crate) const DEFAULT_WS_PING_INTERVAL: Duration = Duration::from_secs(30);
+/// A link that hears nothing at all for this long is treated as dead and dialled again.
+pub(crate) const DEFAULT_WS_SILENCE_LIMIT: Duration = Duration::from_secs(90);
 /// How long a device socket may stay open before its handshake (Message 0) arrives. The same
 /// time a `/ws` connection has to sign in.
 pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -653,6 +658,13 @@ async fn connect_once(
     let (control_tx, mut control_rx) = mpsc::unbounded_channel::<CloseRequest>();
     let mut sweep = tokio::time::interval(Duration::from_secs(1));
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The computer pings the relay, and a link that hears nothing at all for the silence limit
+    // is dead (a half-open socket after a sleep or a network change): it is dropped and dialled
+    // again, so the computer never shows online while the relay has forgotten it.
+    let mut last_heard = Instant::now();
+    let mut keepalive =
+        tokio::time::interval_at(Instant::now() + cfg.ws_ping_interval, cfg.ws_ping_interval);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         if *stop.borrow() {
@@ -728,6 +740,17 @@ async fn connect_once(
                     return ConnectEnd::Retryable { was_online: true };
                 }
             }
+            _ = keepalive.tick() => {
+                if last_heard.elapsed() >= cfg.ws_silence_limit {
+                    return ConnectEnd::Retryable { was_online: true };
+                }
+                if send_bounded(&mut sink, stop, write_timeout, &mut pacer, Message::Text("ping".into()))
+                    .await
+                    .is_err()
+                {
+                    return ConnectEnd::Retryable { was_online: true };
+                }
+            }
             Some(id) = next_ack(hooks), if pacer.data_allowed() => {
                 if send_hook_ack(&mut sink, stop, write_timeout, &mut pacer, id).await.is_err() {
                     return ConnectEnd::Retryable { was_online: true };
@@ -796,7 +819,10 @@ async fn connect_once(
                 let Ok(message) = message else {
                     return ConnectEnd::Retryable { was_online: true };
                 };
+                last_heard = Instant::now();
                 match message {
+                    // The answer to the computer's own ping (§6.4).
+                    Message::Text(text) if text == "pong" => {}
                     Message::Text(text) if text == "ping" => {
                         if send_bounded(&mut sink, stop, write_timeout, &mut pacer, Message::Text("pong".into()))
                             .await

@@ -1391,6 +1391,11 @@ async fn relay_socket(inner: Arc<Inner>, comp_id: String, socket: WebSocket, hoo
         }
     });
     while let Some(Ok(message)) = stream.next().await {
+        // The edge answers the computer's keepalive before the relay sees it (PROTOCOL.md §6.4).
+        if matches!(&message, Message::Text(text) if *text == "ping") {
+            let _ = out.send(Message::Text("pong".into()));
+            continue;
+        }
         let position = {
             let mut frames = inner.computer_frames.lock().unwrap();
             frames.push(std::time::Instant::now());

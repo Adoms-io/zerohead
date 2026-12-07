@@ -50,6 +50,10 @@ pub struct ConnectConfig {
     pub(crate) client: reqwest::Client,
     pub(crate) ws_connect_timeout: Duration,
     pub(crate) ws_write_timeout: Duration,
+    /// How often the computer pings the relay, and how long a link may hear nothing before
+    /// it is dropped and dialled again (a half-open socket after a sleep or a network change).
+    pub(crate) ws_ping_interval: Duration,
+    pub(crate) ws_silence_limit: Duration,
 }
 
 impl ConnectConfig {
@@ -68,6 +72,8 @@ impl ConnectConfig {
             client,
             ws_connect_timeout: DEFAULT_WS_CONNECT_TIMEOUT,
             ws_write_timeout: relay::DEFAULT_WS_WRITE_TIMEOUT,
+            ws_ping_interval: relay::DEFAULT_WS_PING_INTERVAL,
+            ws_silence_limit: relay::DEFAULT_WS_SILENCE_LIMIT,
         })
     }
 
@@ -80,6 +86,17 @@ impl ConnectConfig {
     #[cfg(test)]
     pub(crate) fn with_ws_connect_timeout(mut self, timeout: Duration) -> Self {
         self.ws_connect_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_ws_keepalive(
+        mut self,
+        ping_interval: Duration,
+        silence_limit: Duration,
+    ) -> Self {
+        self.ws_ping_interval = ping_interval;
+        self.ws_silence_limit = silence_limit;
         self
     }
 

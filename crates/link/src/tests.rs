@@ -4465,3 +4465,108 @@ fn access_pass_claims_parse_goes_through_parse_claims() {
         "claims must be parsed by parse_claims, calls={calls}"
     );
 }
+
+/// A relay that accepts the computer's socket and answers pings like the edge does
+/// (`answer_pings`), or goes silent while keeping the connection open (a half-open link
+/// after a sleep or a network change). Counts the sockets and the pings it gets.
+async fn keepalive_relay(
+    answer_pings: bool,
+) -> (
+    String,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let sockets = Arc::new(AtomicUsize::new(0));
+    let pings = Arc::new(AtomicUsize::new(0));
+    let (s, p) = (sockets.clone(), pings.clone());
+    let app = Router::new()
+        .route("/v1/computers/me", get(fake_me))
+        .route(
+            "/.well-known/jwks.json",
+            get(|| async { Json(json!({"keys": []})) }),
+        )
+        .route(
+            "/v1/relay/computer",
+            get(move |ws: WebSocketUpgrade| {
+                let (s, p) = (s.clone(), p.clone());
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        s.fetch_add(1, Ordering::SeqCst);
+                        while let Some(Ok(msg)) = socket.recv().await {
+                            if matches!(&msg, AxumWsMessage::Text(t) if *t == "ping") {
+                                p.fetch_add(1, Ordering::SeqCst);
+                                if answer_pings {
+                                    let _ = socket.send(AxumWsMessage::Text("pong".into())).await;
+                                }
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (base, sockets, pings, server)
+}
+
+fn keepalive_link(base: &str) -> Link {
+    let cfg = ConnectConfig::new(base.parse().unwrap())
+        .unwrap()
+        .with_ws_keepalive(Duration::from_millis(100), Duration::from_millis(400));
+    let (link, _rx) = Link::start(
+        cfg,
+        ComputerLink {
+            computer_id: "computer-id".into(),
+            user_id: "user-id".into(),
+            credential: "credential-secret".into(),
+        },
+        generate_computer_keys(),
+        Arc::new(MemoryPins::default()),
+    );
+    link
+}
+
+#[tokio::test]
+async fn a_silent_relay_is_left_and_dialled_again() {
+    let (base, sockets, pings, server) = keepalive_relay(false).await;
+    let link = keepalive_link(&base);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while sockets.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a link that hears nothing must drop the socket and connect again");
+    assert!(
+        pings.load(Ordering::SeqCst) >= 1,
+        "the computer pings the relay"
+    );
+    link.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_relay_that_answers_pings_keeps_one_link() {
+    let (base, sockets, pings, server) = keepalive_relay(true).await;
+    let link = keepalive_link(&base);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(link.status(), LinkStatus::Online) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("online");
+    // Five silence limits: only the pongs keep it alive.
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    assert_eq!(
+        sockets.load(Ordering::SeqCst),
+        1,
+        "an answered link is kept"
+    );
+    assert!(matches!(link.status(), LinkStatus::Online));
+    assert!(pings.load(Ordering::SeqCst) >= 10, "a ping every interval");
+    link.shutdown().await;
+    server.abort();
+}
