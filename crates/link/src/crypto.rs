@@ -618,3 +618,108 @@ fn pass_claims_zeroize_clears_jti() {
     claims.zeroize();
     assert!(claims.jti.is_empty());
 }
+
+/// The version byte of a sealed hook delivery (PROTOCOL.md §12.3).
+const HOOK_SEAL_VERSION: u8 = 1;
+
+fn hook_info(computer_id: &str) -> String {
+    format!("zerohead-connect-hook-v1:{computer_id}")
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub(crate) struct HookHeader {
+    pub(crate) received_at: i64,
+    pub(crate) webhook_id: Option<String>,
+    pub(crate) webhook_timestamp: Option<String>,
+    pub(crate) webhook_signature: Option<String>,
+}
+
+/// One opened hook delivery: what the service read, as it read it.
+pub(crate) struct OpenedHook {
+    pub(crate) received_at_ms: i64,
+    pub(crate) webhook_id: Option<String>,
+    pub(crate) webhook_timestamp: Option<String>,
+    pub(crate) webhook_signature: Option<String>,
+    pub(crate) body: Vec<u8>,
+}
+
+#[cfg(test)]
+impl OpenedHook {
+    pub(crate) fn header_for_test(&self) -> HookHeader {
+        HookHeader {
+            received_at: self.received_at_ms,
+            webhook_id: self.webhook_id.clone(),
+            webhook_timestamp: self.webhook_timestamp.clone(),
+            webhook_signature: self.webhook_signature.clone(),
+        }
+    }
+}
+
+/// Opens a delivery the service sealed to this computer: HPKE base mode, single shot.
+pub(crate) fn open_hook(
+    keys: &ComputerKeys,
+    computer_id: &str,
+    sealed: &[u8],
+) -> Result<OpenedHook, LinkError> {
+    if sealed.len() < 1 + 65 + 16 + 4 || sealed[0] != HOOK_SEAL_VERSION || sealed[1] != 4 {
+        return Err(LinkError::Crypto);
+    }
+    let enc = <KemSuite as Kem>::EncappedKey::from_bytes(&sealed[1..66])
+        .map_err(|_| LinkError::Crypto)?;
+    let sk_r = <KemSuite as Kem>::PrivateKey::from_bytes(keys.private_key_bytes())
+        .map_err(|_| LinkError::Crypto)?;
+    let plaintext = hpke::single_shot_open::<AesGcm256, HkdfSha256, KemSuite>(
+        &OpModeR::Base,
+        &sk_r,
+        &enc,
+        hook_info(computer_id).as_bytes(),
+        &sealed[66..],
+        &sealed[..1],
+    )
+    .map_err(|_| LinkError::Crypto)?;
+    let header_len =
+        u32::from_be_bytes(plaintext[..4].try_into().map_err(|_| LinkError::Crypto)?) as usize;
+    let body_at = 4usize
+        .checked_add(header_len)
+        .filter(|end| *end <= plaintext.len())
+        .ok_or(LinkError::Crypto)?;
+    let header: HookHeader =
+        serde_json::from_slice(&plaintext[4..body_at]).map_err(|_| LinkError::Crypto)?;
+    Ok(OpenedHook {
+        received_at_ms: header.received_at,
+        webhook_id: header.webhook_id,
+        webhook_timestamp: header.webhook_timestamp,
+        webhook_signature: header.webhook_signature,
+        body: plaintext[body_at..].to_vec(),
+    })
+}
+
+/// Seals a delivery as the service does. Only the stand-in service and the tests seal.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn seal_hook(
+    computer_public_key: &[u8],
+    computer_id: &str,
+    header: &HookHeader,
+    body: &[u8],
+) -> Result<Vec<u8>, LinkError> {
+    let pk_r = <KemSuite as Kem>::PublicKey::from_bytes(computer_public_key)
+        .map_err(|_| LinkError::Crypto)?;
+    let header = serde_json::to_vec(header).map_err(|_| LinkError::Crypto)?;
+    let mut plaintext = Vec::with_capacity(4 + header.len() + body.len());
+    plaintext.extend_from_slice(&(header.len() as u32).to_be_bytes());
+    plaintext.extend_from_slice(&header);
+    plaintext.extend_from_slice(body);
+    let (enc, ct) = hpke::single_shot_seal::<AesGcm256, HkdfSha256, KemSuite, _>(
+        &hpke::OpModeS::Base,
+        &pk_r,
+        hook_info(computer_id).as_bytes(),
+        &plaintext,
+        &[HOOK_SEAL_VERSION],
+        &mut OsRng,
+    )
+    .map_err(|_| LinkError::Crypto)?;
+    let mut out = vec![HOOK_SEAL_VERSION];
+    out.extend_from_slice(&enc.to_bytes());
+    out.extend_from_slice(&ct);
+    Ok(out)
+}

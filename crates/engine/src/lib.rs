@@ -14,12 +14,14 @@ mod run_log;
 mod scheduler;
 mod tasks;
 pub mod tree;
+mod triggers;
 mod update;
 mod usage;
 
 pub use approvals::ApprovalAsk;
 pub use archive::ARCHIVE_KEEP_MS;
 pub use harness::not_connected_message;
+pub use triggers::{OWN_ACTION_WINDOW_MS, TriggerDelivery};
 pub use update::{UPDATING, UpdateHold};
 
 use std::collections::{HashMap, HashSet};
@@ -158,6 +160,9 @@ struct Inner {
     /// Exhausted windows that could not be stored. They hold their adapter until their reset
     /// time, a newer stored observation, or `usage.clear`. A restart forgets them.
     unsaved_windows: Mutex<HashMap<(AdapterKind, String), UsageWindow>>,
+    /// Ids that zerohead's own Composio calls returned in the last minutes, per company, for the
+    /// triggers' loop check (`triggers.rs`). Kept in memory only.
+    own_actions: Mutex<HashMap<CompanyId, Vec<(i64, String)>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -183,6 +188,7 @@ impl Engine {
                 spend_faults: Mutex::default(),
                 announced_faults: Mutex::default(),
                 unsaved_windows: Mutex::default(),
+                own_actions: Mutex::default(),
             }),
         }
     }

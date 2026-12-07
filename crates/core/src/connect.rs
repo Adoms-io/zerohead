@@ -29,7 +29,10 @@ use crate::ids::{DeviceId, RemoteId};
 /// 11: Composio (`composio.status`, `set_key`, `remove_key`, `test_key`, `toolkits`, `connect`,
 /// `accounts`, `disconnect`, `toolkit_tools`, `update_version`, `composio.changed` event,
 /// `Connector.kind = "composio"` and `Connector.composio`).
-pub const API_LEVEL: u32 = 11;
+/// 12: Composio triggers (`composio.set_triggers`, `triggers` on `ComposioStatus`,
+/// `triggers.list`, `types`, `create`, `update`, `delete`, `events`, and the `trigger.event`,
+/// `trigger.updated` and `trigger.deleted` events).
+pub const API_LEVEL: u32 = 12;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.

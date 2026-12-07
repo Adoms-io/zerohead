@@ -14,6 +14,7 @@ pub mod ids;
 pub mod model;
 pub mod rpc;
 pub mod run_event;
+pub mod triggers;
 pub mod update;
 
 pub use composio::*;
@@ -26,6 +27,7 @@ pub use ids::*;
 pub use model::*;
 pub use rpc::{ErrorCode, Request, Response, RpcError};
 pub use run_event::{RunEvent, RunLogEntry, RunOutcome};
+pub use triggers::*;
 pub use update::*;
 
 use serde::{Serialize, de::DeserializeOwned};

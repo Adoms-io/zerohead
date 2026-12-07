@@ -9,6 +9,7 @@ mod costs;
 mod faults;
 mod runs;
 mod tasks;
+mod triggers;
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -32,6 +33,10 @@ pub use connectors::{
 pub use costs::{BudgetPosition, NewCost, NewEstimate};
 pub use runs::{RecordedProcess, RunFilter, RunFinish};
 pub use tasks::{NewTask, TaskFilter, TaskPatch};
+pub use triggers::{
+    IncomingTriggerEvent, NewTrigger, TRIGGER_EVENTS_KEPT_MS, TRIGGER_NOTES_PER_TASK, TriggerPatch,
+    TriggerRecord, TriggerWords,
+};
 
 const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0001_init.sql"),
@@ -46,6 +51,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0010_agent_archive.sql"),
     include_str!("../../migrations/company/0011_agent_independent.sql"),
     include_str!("../../migrations/company/0012_composio.sql"),
+    include_str!("../../migrations/company/0013_triggers.sql"),
 ];
 
 pub struct CompanyDb {

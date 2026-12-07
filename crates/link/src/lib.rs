@@ -29,13 +29,15 @@ pub use device::{
 };
 pub use framing::{CloseFrame, Frame, FrameType};
 pub use http::{
-    account_info, cancel_pairing_code, create_pairing_code, delete_paired_device_self,
-    fetch_access_pass, list_account_devices, pairing_status, poll_device_login,
-    redeem_pairing_code, register_computer, remove_paired_device, send_push, sign_in_with_password,
-    sign_out, sign_up_with_password, start_device_login, unlink_computer, unlink_this_computer,
+    account_info, cancel_pairing_code, create_hook, create_pairing_code, delete_hook,
+    delete_paired_device_self, fetch_access_pass, list_account_devices, pairing_status,
+    poll_device_login, redeem_pairing_code, register_computer, remove_paired_device, send_push,
+    sign_in_with_password, sign_out, sign_up_with_password, start_device_login, unlink_computer,
+    unlink_this_computer,
 };
 pub use relay::{
-    CloseDone, DEVICE_REFUSED, Link, LinkStatus, Session, SessionCloser, SessionParts, Urgency,
+    CloseDone, DEVICE_REFUSED, HookDelivery, Link, LinkStatus, Session, SessionCloser,
+    SessionParts, Urgency,
 };
 
 const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -356,6 +358,34 @@ impl fmt::Debug for PairingCode {
 impl Drop for PairingCode {
     fn drop(&mut self) {
         self.code.zeroize();
+    }
+}
+
+/// The computer's hook address (`POST /v1/computers/me/hook`, PROTOCOL.md §12.1). Whoever holds
+/// it can post deliveries, so it is a secret: [`fmt::Debug`] redacts it and [`Drop`] zeroizes it.
+#[derive(Clone, Deserialize)]
+pub struct HookAddress {
+    url: String,
+    /// Unix milliseconds.
+    pub created_at: i64,
+}
+impl HookAddress {
+    /// The address, to give to the sender (Composio) and nobody else.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+}
+impl fmt::Debug for HookAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HookAddress")
+            .field("url", &"[REDACTED]")
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+impl Drop for HookAddress {
+    fn drop(&mut self) {
+        self.url.zeroize();
     }
 }
 

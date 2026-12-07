@@ -206,6 +206,55 @@ impl CloseDone {
     }
 }
 
+/// Deliveries opened and not yet taken by the application. Past this the link waits to hand
+/// more over (they stay queued at the service and come again).
+const HOOK_BUFFER: usize = 64;
+
+/// One hook delivery, opened (PROTOCOL.md §12): the raw body and the three signature headers as
+/// the service read them, and when it read them. Nothing here has been checked yet: the
+/// application verifies the signature and the time.
+pub struct HookDelivery {
+    pub received_at_ms: i64,
+    pub webhook_id: Option<String>,
+    pub webhook_timestamp: Option<String>,
+    pub webhook_signature: Option<String>,
+    pub body: Vec<u8>,
+    id: u32,
+    acks: mpsc::UnboundedSender<u32>,
+}
+
+impl HookDelivery {
+    /// The delivery was dealt with for good: the service removes it.
+    pub fn ack(self) {
+        let _ = self.acks.send(self.id);
+    }
+}
+
+impl std::fmt::Debug for HookDelivery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HookDelivery")
+            .field("id", &self.id)
+            .field("received_at_ms", &self.received_at_ms)
+            .field("webhook_id", &self.webhook_id)
+            .field("body_bytes", &self.body.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The link's side of hook deliveries.
+struct HookSide {
+    deliveries: mpsc::Sender<HookDelivery>,
+    acks: mpsc::UnboundedSender<u32>,
+    acks_rx: mpsc::UnboundedReceiver<u32>,
+}
+
+async fn next_ack(hooks: &mut Option<HookSide>) -> Option<u32> {
+    match hooks {
+        Some(side) => side.acks_rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 pub struct Link {
     status: Arc<Mutex<LinkStatus>>,
     stop: watch::Sender<bool>,
@@ -218,9 +267,54 @@ impl Link {
         keys: ComputerKeys,
         pins: Arc<dyn DevicePins>,
     ) -> (Self, mpsc::Receiver<Session>) {
+        let (this, sessions, _) = Self::start_inner(cfg, link, keys, pins, false);
+        (this, sessions)
+    }
+
+    /// As [`Link::start`], and the computer also takes hook deliveries (PROTOCOL.md §12.4): it
+    /// says so when it opens its socket, opens each sealed delivery, and hands it over on the
+    /// third receiver. A delivery is removed from the service's queue only when
+    /// [`HookDelivery::ack`] is called; one that is dropped unacknowledged is handed over again on
+    /// the next connection. One that cannot be opened is acknowledged at once and never handed
+    /// on, since it never will open.
+    pub fn start_with_hooks(
+        cfg: ConnectConfig,
+        link: ComputerLink,
+        keys: ComputerKeys,
+        pins: Arc<dyn DevicePins>,
+    ) -> (Self, mpsc::Receiver<Session>, mpsc::Receiver<HookDelivery>) {
+        let (this, sessions, hooks) = Self::start_inner(cfg, link, keys, pins, true);
+        (this, sessions, hooks.expect("hooks were asked for"))
+    }
+
+    fn start_inner(
+        cfg: ConnectConfig,
+        link: ComputerLink,
+        keys: ComputerKeys,
+        pins: Arc<dyn DevicePins>,
+        hooks: bool,
+    ) -> (
+        Self,
+        mpsc::Receiver<Session>,
+        Option<mpsc::Receiver<HookDelivery>>,
+    ) {
         let (sessions_tx, sessions_rx) = mpsc::channel(16);
         let (stop_tx, stop_rx) = watch::channel(false);
         let status = Arc::new(Mutex::new(LinkStatus::Connecting));
+        let (hook_side, hooks_rx) = if hooks {
+            let (deliveries, deliveries_rx) = mpsc::channel(HOOK_BUFFER);
+            let (acks, acks_rx) = mpsc::unbounded_channel();
+            (
+                Some(HookSide {
+                    deliveries,
+                    acks,
+                    acks_rx,
+                }),
+                Some(deliveries_rx),
+            )
+        } else {
+            (None, None)
+        };
         let task = tokio::spawn(link_loop(
             cfg,
             link,
@@ -229,6 +323,7 @@ impl Link {
             sessions_tx,
             status.clone(),
             stop_rx,
+            hook_side,
         ));
         (
             Self {
@@ -237,6 +332,7 @@ impl Link {
                 task: Some(task),
             },
             sessions_rx,
+            hooks_rx,
         )
     }
 
@@ -345,6 +441,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn link_loop(
     cfg: ConnectConfig,
     link: ComputerLink,
@@ -353,6 +450,7 @@ async fn link_loop(
     sessions_tx: mpsc::Sender<Session>,
     status: Arc<Mutex<LinkStatus>>,
     mut stop: watch::Receiver<bool>,
+    mut hooks: Option<HookSide>,
 ) {
     let verifier = AccessPassVerifier::new();
     let mut backoff = 1u64;
@@ -376,6 +474,7 @@ async fn link_loop(
             &mut jwks_fetched_at,
             &mut jwks_refresh_at,
             &mut stop,
+            &mut hooks,
         )
         .await
         {
@@ -422,6 +521,7 @@ async fn connect_once(
     jwks_fetched_at: &mut Option<Instant>,
     jwks_refresh_at: &mut Option<Instant>,
     stop: &mut watch::Receiver<bool>,
+    hooks: &mut Option<HookSide>,
 ) -> ConnectEnd {
     let Ok(me_url) = cfg.endpoint("v1/computers/me") else {
         return ConnectEnd::Retryable { was_online: false };
@@ -516,6 +616,12 @@ async fn connect_once(
         return ConnectEnd::Retryable { was_online: false };
     };
     req.headers_mut().insert("authorization", auth_value);
+    if hooks.is_some() {
+        req.headers_mut().insert(
+            "x-zerohead-hooks",
+            tokio_tungstenite::tungstenite::http::HeaderValue::from_static("1"),
+        );
+    }
 
     let Some(connect_res) = cancellable(
         stop,
@@ -622,6 +728,11 @@ async fn connect_once(
                     return ConnectEnd::Retryable { was_online: true };
                 }
             }
+            Some(id) = next_ack(hooks), if pacer.data_allowed() => {
+                if send_hook_ack(&mut sink, stop, write_timeout, &mut pacer, id).await.is_err() {
+                    return ConnectEnd::Retryable { was_online: true };
+                }
+            }
             outbound = out_rx.recv(), if pacer.data_allowed() => {
                 // A close requested before this item was queued is in the control channel by
                 // now (a session's own `1000` close comes only after its closer has spoken):
@@ -723,6 +834,36 @@ async fn connect_once(
                             }
                         };
                         match frame.kind {
+                            FrameType::Hook => {
+                                let Some(side) = hooks.as_ref() else {
+                                    // Never asked for: a relay that sends one anyway is ignored.
+                                    continue;
+                                };
+                                match crate::crypto::open_hook(keys, &link.computer_id, &frame.payload) {
+                                    Ok(opened) => {
+                                        // A full or closed receiver leaves it unacknowledged: it
+                                        // stays queued and comes again on the next connection.
+                                        let _ = side.deliveries.try_send(HookDelivery {
+                                            received_at_ms: opened.received_at_ms,
+                                            webhook_id: opened.webhook_id,
+                                            webhook_timestamp: opened.webhook_timestamp,
+                                            webhook_signature: opened.webhook_signature,
+                                            body: opened.body,
+                                            id: frame.conn_id,
+                                            acks: side.acks.clone(),
+                                        });
+                                    }
+                                    Err(_) => {
+                                        // It will never open: done with for good.
+                                        let _ = side.acks.send(frame.conn_id);
+                                    }
+                                }
+                            }
+                            FrameType::HookAck => {
+                                // Only the computer sends these.
+                                let _ = close_ws(&mut sink, stop, write_timeout, &mut pacer, 1002, "protocol_error").await;
+                                return ConnectEnd::Retryable { was_online: true };
+                            }
                             FrameType::Open => {
                                 if live.contains_key(&frame.conn_id) || expect_open.contains_key(&frame.conn_id) {
                                     let _ = close_ws(&mut sink, stop, write_timeout, &mut pacer, 1002, "protocol_error").await;
@@ -1143,6 +1284,32 @@ where
 /// the caller leaves `connect_once` and drops the socket, because a tungstenite
 /// send that was cut short cannot be resumed.
 /// Every write is counted in `pacer`, whatever it carries.
+async fn send_hook_ack<S>(
+    sink: &mut S,
+    stop: &mut watch::Receiver<bool>,
+    write_timeout: Duration,
+    pacer: &mut Pacer,
+    id: u32,
+) -> Result<(), LinkError>
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let frame = Frame {
+        kind: FrameType::HookAck,
+        conn_id: id,
+        payload: Vec::new(),
+    }
+    .encode()?;
+    send_bounded(
+        sink,
+        stop,
+        write_timeout,
+        pacer,
+        Message::Binary(frame.into()),
+    )
+    .await
+}
+
 async fn send_bounded<S>(
     sink: &mut S,
     stop: &mut watch::Receiver<bool>,

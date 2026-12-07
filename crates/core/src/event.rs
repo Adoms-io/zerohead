@@ -104,6 +104,18 @@ pub enum Event {
     },
     #[serde(rename = "connector.call")]
     ConnectorCall { call: ConnectorCall },
+    /// A trigger's event was recorded (API level 12), with what became of it.
+    #[serde(rename = "trigger.event")]
+    TriggerEvent {
+        event: Box<crate::triggers::TriggerEvent>,
+    },
+    /// A trigger was made, changed (paused, held, released, its count) or removed.
+    #[serde(rename = "trigger.updated")]
+    TriggerUpdated {
+        trigger: Box<crate::triggers::Trigger>,
+    },
+    #[serde(rename = "trigger.deleted")]
+    TriggerDeleted { trigger_id: TriggerId },
 }
 
 impl Event {

@@ -307,6 +307,11 @@ struct ComputerState {
     socket: Option<Socket>,
     channels: HashMap<u32, LiveChannel>,
     pairing: Option<FakePairing>,
+    /// The live hook token (PROTOCOL.md §12.1), and the sealed deliveries waiting, by queue id,
+    /// with the socket generation each was handed to.
+    hook_token: Option<String>,
+    hooks: std::collections::BTreeMap<u32, (Vec<u8>, Option<u64>)>,
+    next_hook: u32,
 }
 
 /// The one pairing code the stand-in keeps per computer (a computer has one live code).
@@ -321,6 +326,8 @@ struct FakePairing {
 struct Socket {
     generation: u64,
     out: mpsc::UnboundedSender<Message>,
+    /// The computer asked for hook deliveries (`X-Zerohead-Hooks: 1`).
+    hooks: bool,
 }
 
 struct Inner {
@@ -473,6 +480,11 @@ impl FakeService {
             .route("/.well-known/jwks.json", get(jwks))
             .route("/v1/push/send", post(push_send))
             .route("/v1/relay/computer", get(relay))
+            .route(
+                "/v1/computers/me/hook",
+                post(create_hook_route).delete(delete_hook_route),
+            )
+            .route("/hooks/{id}/{token}", post(post_hook))
             .layer(middleware::from_fn_with_state(inner.clone(), count))
             .with_state(inner.clone());
         let task = tokio::spawn(async move {
@@ -486,6 +498,21 @@ impl FakeService {
     }
 
     /// While down, every HTTP request answers 503 and the relay refuses sockets.
+    /// How many hook deliveries wait for this computer.
+    pub fn queued_hooks(&self, computer_id: &str) -> usize {
+        self.inner
+            .computers
+            .lock()
+            .unwrap()
+            .get(computer_id)
+            .map_or(0, |comp| comp.hooks.len())
+    }
+
+    /// Queues bytes as if they were a sealed delivery (for a delivery that cannot be opened).
+    pub fn queue_raw_hook(&self, computer_id: &str, bytes: Vec<u8>) {
+        assert!(self.inner.queue_hook(computer_id, bytes));
+    }
+
     pub fn set_down(&self, down: bool) {
         self.inner.down.store(down, Ordering::SeqCst);
         if down {
@@ -949,6 +976,24 @@ impl Inner {
         computers.keys().next().cloned()
     }
 
+    /// Queues one sealed delivery (at most 1,000) and hands it over if the computer is there.
+    fn queue_hook(&self, comp_id: &str, sealed: Vec<u8>) -> bool {
+        {
+            let mut computers = self.computers.lock().unwrap();
+            let Some(comp) = computers.get_mut(comp_id) else {
+                return false;
+            };
+            if comp.hooks.len() >= 1000 {
+                return false;
+            }
+            let id = comp.next_hook;
+            comp.next_hook += 1;
+            comp.hooks.insert(id, (sealed, None));
+        }
+        pump_hooks(self, comp_id);
+        true
+    }
+
     fn computer_id_for_headers(&self, headers: &HeaderMap) -> Option<String> {
         let token = bearer(headers)?;
         self.computers
@@ -1199,6 +1244,9 @@ async fn register(
             socket: None,
             channels: HashMap::new(),
             pairing: None,
+            hook_token: None,
+            hooks: std::collections::BTreeMap::new(),
+            next_hook: 1,
         },
     );
     *inner.latest_computer_id.lock().unwrap() = Some(id.clone());
@@ -1300,12 +1348,15 @@ async fn relay(
         return error(StatusCode::UNAUTHORIZED, "unauthenticated");
     };
     inner.relay_connects.fetch_add(1, Ordering::SeqCst);
+    let hooks = headers
+        .get("x-zerohead-hooks")
+        .is_some_and(|value| value == "1");
     upgrade
         .max_message_size(2 * 1024 * 1024)
-        .on_upgrade(move |socket| relay_socket(inner, comp_id, socket))
+        .on_upgrade(move |socket| relay_socket(inner, comp_id, socket, hooks))
 }
 
-async fn relay_socket(inner: Arc<Inner>, comp_id: String, socket: WebSocket) {
+async fn relay_socket(inner: Arc<Inner>, comp_id: String, socket: WebSocket, hooks: bool) {
     let (mut sink, mut stream) = socket.split();
     let (out, mut out_rx) = mpsc::unbounded_channel::<Message>();
     let generation = u64::from(inner.generation.fetch_add(1, Ordering::SeqCst)) + 1;
@@ -1317,7 +1368,11 @@ async fn relay_socket(inner: Arc<Inner>, comp_id: String, socket: WebSocket) {
         let previous = comp.socket.replace(Socket {
             generation,
             out: out.clone(),
+            hooks,
         });
+        for (_, sent) in comp.hooks.values_mut() {
+            *sent = None;
+        }
         if let Some(previous) = previous {
             let _ = previous.out.send(Message::Close(Some(WsCloseFrame {
                 code: 4001,
@@ -1326,6 +1381,7 @@ async fn relay_socket(inner: Arc<Inner>, comp_id: String, socket: WebSocket) {
             end_computer_channels(comp, 4005, "computer_reconnected");
         }
     }
+    pump_hooks(&inner, &comp_id);
     let writer = tokio::spawn(async move {
         while let Some(message) = out_rx.recv().await {
             let closing = matches!(message, Message::Close(_));
@@ -1353,6 +1409,18 @@ async fn relay_socket(inner: Arc<Inner>, comp_id: String, socket: WebSocket) {
         let Ok(frame) = Frame::decode(&bytes) else {
             break;
         };
+        if frame.kind == FrameType::HookAck {
+            if let Some(comp) = inner.computers.lock().unwrap().get_mut(&comp_id)
+                && comp
+                    .hooks
+                    .get(&frame.conn_id)
+                    .is_some_and(|(_, sent)| *sent == Some(generation))
+            {
+                comp.hooks.remove(&frame.conn_id);
+            }
+            pump_hooks(&inner, &comp_id);
+            continue;
+        }
         let channel_tx = {
             let computers = inner.computers.lock().unwrap();
             computers
@@ -1385,7 +1453,7 @@ async fn relay_socket(inner: Arc<Inner>, comp_id: String, socket: WebSocket) {
                     reason: close.reason,
                 });
             }
-            FrameType::Open => break,
+            FrameType::Open | FrameType::Hook | FrameType::HookAck => break,
         }
     }
     writer.abort();
@@ -1448,6 +1516,117 @@ async fn sign_in(State(inner): State<Arc<Inner>>, Json(body): Json<Value>) -> Re
 }
 
 const PAIRING_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+
+/// Hands waiting deliveries to a computer that asked for them, 16 unacknowledged at a time.
+fn pump_hooks(inner: &Inner, comp_id: &str) {
+    let mut computers = inner.computers.lock().unwrap();
+    let Some(comp) = computers.get_mut(comp_id) else {
+        return;
+    };
+    let Some(socket) = comp.socket.as_ref().filter(|socket| socket.hooks) else {
+        return;
+    };
+    let generation = socket.generation;
+    let out = socket.out.clone();
+    let mut in_flight = comp
+        .hooks
+        .values()
+        .filter(|(_, sent)| *sent == Some(generation))
+        .count();
+    for (id, (sealed, sent)) in comp.hooks.iter_mut() {
+        if in_flight >= 16 {
+            break;
+        }
+        if sent.is_some() {
+            continue;
+        }
+        let frame = Frame {
+            kind: FrameType::Hook,
+            conn_id: *id,
+            payload: sealed.clone(),
+        };
+        if let Ok(encoded) = frame.encode()
+            && out.send(Message::Binary(encoded.into())).is_ok()
+        {
+            *sent = Some(generation);
+            in_flight += 1;
+        }
+    }
+}
+
+async fn create_hook_route(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
+    let Some(comp_id) = inner.computer_id_for_headers(&headers) else {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    };
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    let token = URL_SAFE_NO_PAD.encode(bytes);
+    if let Some(comp) = inner.computers.lock().unwrap().get_mut(&comp_id) {
+        comp.hook_token = Some(token.clone());
+    }
+    let base = inner.url.lock().unwrap().trim_end_matches('/').to_owned();
+    (
+        StatusCode::CREATED,
+        Json(json!({"hook": {"url": format!("{base}/hooks/{comp_id}/{token}"), "created_at": now_ms()}})),
+    )
+        .into_response()
+}
+
+async fn delete_hook_route(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
+    let Some(comp_id) = inner.computer_id_for_headers(&headers) else {
+        return error(StatusCode::UNAUTHORIZED, "unauthenticated");
+    };
+    let mut computers = inner.computers.lock().unwrap();
+    let removed = computers.get_mut(&comp_id).is_some_and(|comp| {
+        comp.hooks.clear();
+        comp.hook_token.take().is_some()
+    });
+    Json(json!({"removed": removed})).into_response()
+}
+
+async fn post_hook(
+    State(inner): State<Arc<Inner>>,
+    Path((comp_id, token)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    let public_key = {
+        let computers = inner.computers.lock().unwrap();
+        match computers.get(&comp_id) {
+            Some(comp) if comp.hook_token.as_deref() == Some(token.as_str()) => {
+                comp.public_key.clone()
+            }
+            _ => return error(StatusCode::NOT_FOUND, "hook_not_found"),
+        }
+    };
+    if body.len() > 1_000_000 {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    }
+    let sealed = match crate::crypto::seal_hook(
+        &public_key,
+        &comp_id,
+        &crate::crypto::HookHeader {
+            received_at: now_ms(),
+            webhook_id: header("webhook-id"),
+            webhook_timestamp: header("webhook-timestamp"),
+            webhook_signature: header("webhook-signature"),
+        },
+        &body,
+    ) {
+        Ok(sealed) => sealed,
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+    };
+    if !inner.queue_hook(&comp_id, sealed) {
+        return error(StatusCode::TOO_MANY_REQUESTS, "queue_full");
+    }
+    Json(json!({"received": true})).into_response()
+}
 
 async fn create_pairing_code(State(inner): State<Arc<Inner>>, headers: HeaderMap) -> Response {
     inner.pairing_requests.fetch_add(1, Ordering::SeqCst);

@@ -28,6 +28,9 @@ pub struct ComposioStatus {
     /// Last verification error in plain words, if the last check failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether trigger events reach this computer (API level 12; `plan/11` §6).
+    #[serde(default)]
+    pub triggers: crate::triggers::TriggersStatus,
 }
 
 /// Lifecycle state of one Composio connected account inside a company.
@@ -224,6 +227,7 @@ mod tests {
             key: ComposioKeyState { set: true },
             verified_at: Some(1234),
             error: None,
+            triggers: Default::default(),
         };
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["key"], serde_json::json!({"set": true}));
