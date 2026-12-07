@@ -103,6 +103,8 @@ pub enum Fault {
     NotFound,
     /// HTTP 410 Gone with a JSON error body.
     Gone,
+    /// HTTP 404 with a body that is not JSON (a proxy's page, not Composio speaking).
+    NotFoundUnreadable,
     /// HTTP 429 Too Many Requests with a JSON error body.
     RateLimited,
     /// HTTP 5xx with a JSON error body.
@@ -325,6 +327,9 @@ fn fault_response(fault: Fault, api_key: &str) -> axum::response::Response {
             Json(json!({"error": {"message": "Connected account is gone"}})),
         )
             .into_response(),
+        Fault::NotFoundUnreadable => {
+            (StatusCode::NOT_FOUND, "<html>not found</html>").into_response()
+        }
         Fault::RateLimited => (
             StatusCode::TOO_MANY_REQUESTS,
             Json(json!({"error": {"message": format!("Rate limit exceeded (key {api_key})")}})),
@@ -340,7 +345,9 @@ fn fault_response(fault: Fault, api_key: &str) -> axum::response::Response {
             format!("<html>502 bad gateway {api_key}</html>"),
         )
             .into_response(),
-        Fault::UnreadableJson => (StatusCode::OK, Json(json!({"unexpected": true}))).into_response(),
+        Fault::UnreadableJson => {
+            (StatusCode::OK, Json(json!({"unexpected": true}))).into_response()
+        }
         Fault::DelayMs(_) => unreachable!("DelayMs is handled before fault_response"),
     }
 }

@@ -179,6 +179,11 @@ describe("Composio connectors UI", () => {
       );
     });
     expect(await screen.findByText("Waiting for sign-in")).toBeInTheDocument();
+    // The popup was blocked (window.open answered null): the page offers the link itself.
+    expect(await screen.findByRole("link", { name: "Open sign-in page" })).toHaveAttribute(
+      "href",
+      "https://connect.composio.dev/link/abc",
+    );
   });
 
   it("shows read-only-first tools, interactive tool picker, version update, and disconnect on a Composio toolkit page", async () => {

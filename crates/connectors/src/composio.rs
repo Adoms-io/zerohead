@@ -806,10 +806,11 @@ fn parse_json_response(
                 format!("Composio answered HTTP {}: {text}", resp.status),
             ));
         }
+        // An unreadable 404 or 410 (a proxy page, say) is not Composio saying the account is gone.
         return Err(Failure::new_pub(
-            FailureKind::NotFound,
+            FailureKind::Unreachable,
             stage,
-            format!("Composio answered HTTP {}", resp.status),
+            COMPOSIO_UNREACHABLE_MSG,
         ));
     }
     if !(200..300).contains(&resp.status) {
@@ -844,16 +845,9 @@ fn status_failure(status: u16, stage: Stage) -> Failure {
             stage,
             "Composio refused the credential: the API key or connected account is wrong or has expired",
         ),
-        404 | 410 => Failure::new_pub(
-            FailureKind::NotFound,
-            stage,
-            format!("Composio answered HTTP {status}"),
-        ),
-        429 | 500..=599 => Failure::new_pub(
-            FailureKind::Unreachable,
-            stage,
-            COMPOSIO_UNREACHABLE_MSG,
-        ),
+        429 | 500..=599 => {
+            Failure::new_pub(FailureKind::Unreachable, stage, COMPOSIO_UNREACHABLE_MSG)
+        }
         _ => Failure::new_pub(
             FailureKind::Unreachable,
             stage,
@@ -863,6 +857,12 @@ fn status_failure(status: u16, stage: Stage) -> Failure {
 }
 
 fn network_failure(error: &reqwest::Error, stage: Stage) -> Failure {
+    // A connection that never opened sent nothing, so it is not a call (nor counted as one).
+    let stage = if error.is_connect() {
+        Stage::Connect
+    } else {
+        stage
+    };
     let kind = if error.is_timeout() {
         FailureKind::TimedOut
     } else {
@@ -1025,4 +1025,30 @@ pub(crate) fn normalize_composio_tool(raw: &Value) -> Value {
         "inputSchema": input_schema,
         "readOnlyHint": read_only,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A connection that never opened sent nothing: it is not a call, so it is not counted.
+    #[tokio::test]
+    async fn a_refused_connection_is_a_connect_failure_not_a_call() {
+        // Bind, note the port, and close it again: nothing listens there now.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let error = crate::upstream::http_client(&Limits::default())
+            .unwrap()
+            .post(format!("http://127.0.0.1:{port}/api/v3.1/tools/execute/X"))
+            .send()
+            .await
+            .expect_err("nothing listens on that port");
+        let failure = network_failure(&error, Stage::Call);
+        assert_eq!(failure.stage, Stage::Connect);
+        assert_eq!(failure.kind, FailureKind::Unreachable);
+        assert_eq!(failure.detail, COMPOSIO_UNREACHABLE_MSG);
+    }
 }

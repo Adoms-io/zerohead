@@ -420,11 +420,26 @@ async fn composio_failure_modes_never_retry_never_leak_and_use_plain_words() {
     for (label, fault, expected_kind, expect_plain) in [
         ("401", Fault::Unauthorized, FailureKind::Unauthorized, false),
         ("429", Fault::RateLimited, FailureKind::Unreachable, true),
-        ("500", Fault::ServerError(500), FailureKind::Unreachable, true),
-        ("503", Fault::ServerError(503), FailureKind::Unreachable, true),
+        (
+            "500",
+            Fault::ServerError(500),
+            FailureKind::Unreachable,
+            true,
+        ),
+        (
+            "503",
+            Fault::ServerError(503),
+            FailureKind::Unreachable,
+            true,
+        ),
         ("timeout", Fault::DelayMs(300), FailureKind::TimedOut, true),
         ("bad_json", Fault::BadJson, FailureKind::Protocol, true),
-        ("unreadable_json", Fault::UnreadableJson, FailureKind::Protocol, true),
+        (
+            "unreadable_json",
+            Fault::UnreadableJson,
+            FailureKind::Protocol,
+            true,
+        ),
     ] {
         standin.set_toolkits_fault(Some(fault));
         let err = client
@@ -432,7 +447,10 @@ async fn composio_failure_modes_never_retry_never_leak_and_use_plain_words() {
             .await
             .expect_err(&format!("verify_key should fail on {label}"));
         assert_eq!(err.kind, expected_kind, "verify_key kind for {label}");
-        assert!(!err.detail.contains(&key), "verify_key leaked key on {label}");
+        assert!(
+            !err.detail.contains(&key),
+            "verify_key leaked key on {label}"
+        );
         if expect_plain {
             assert_eq!(err.detail, plain, "verify_key wording for {label}");
         }
@@ -455,18 +473,30 @@ async fn composio_failure_modes_never_retry_never_leak_and_use_plain_words() {
         ("401", Fault::Unauthorized, FailureKind::Unauthorized),
         ("404", Fault::NotFound, FailureKind::NotFound),
         ("410", Fault::Gone, FailureKind::NotFound),
+        (
+            "404_unreadable",
+            Fault::NotFoundUnreadable,
+            FailureKind::Unreachable,
+        ),
         ("429", Fault::RateLimited, FailureKind::Unreachable),
         ("500", Fault::ServerError(500), FailureKind::Unreachable),
         ("timeout", Fault::DelayMs(300), FailureKind::TimedOut),
         ("bad_json", Fault::BadJson, FailureKind::Protocol),
-        ("unreadable_json", Fault::UnreadableJson, FailureKind::Protocol),
+        (
+            "unreadable_json",
+            Fault::UnreadableJson,
+            FailureKind::Protocol,
+        ),
     ] {
         standin.set_account_get_fault(Some(fault));
         let err = client
             .get_connected_account(&Secret::new(&key), &link.connected_account_id, &cancel)
             .await
             .expect_err(&format!("get_connected_account should fail on {label}"));
-        assert_eq!(err.kind, expected_kind, "get_connected_account kind for {label}");
+        assert_eq!(
+            err.kind, expected_kind,
+            "get_connected_account kind for {label}"
+        );
         assert!(
             !err.detail.contains(&key),
             "get_connected_account leaked key on {label}"
@@ -497,12 +527,42 @@ async fn composio_failure_modes_never_retry_never_leak_and_use_plain_words() {
     .unwrap();
 
     for (label, mode, expected_status, expected_kind) in [
-        ("429", ExecuteMode::RateLimited, CallStatus::Failed, FailureKind::Unreachable),
-        ("500", ExecuteMode::ServerError(500), CallStatus::Failed, FailureKind::Unreachable),
-        ("503", ExecuteMode::ServerError(503), CallStatus::Failed, FailureKind::Unreachable),
-        ("timeout", ExecuteMode::DelayMs(300), CallStatus::TimedOut, FailureKind::TimedOut),
-        ("bad_json", ExecuteMode::BadJson, CallStatus::Failed, FailureKind::Protocol),
-        ("unreadable_json", ExecuteMode::UnreadableJson, CallStatus::Failed, FailureKind::Protocol),
+        (
+            "429",
+            ExecuteMode::RateLimited,
+            CallStatus::Failed,
+            FailureKind::Unreachable,
+        ),
+        (
+            "500",
+            ExecuteMode::ServerError(500),
+            CallStatus::Failed,
+            FailureKind::Unreachable,
+        ),
+        (
+            "503",
+            ExecuteMode::ServerError(503),
+            CallStatus::Failed,
+            FailureKind::Unreachable,
+        ),
+        (
+            "timeout",
+            ExecuteMode::DelayMs(300),
+            CallStatus::TimedOut,
+            FailureKind::TimedOut,
+        ),
+        (
+            "bad_json",
+            ExecuteMode::BadJson,
+            CallStatus::Failed,
+            FailureKind::Protocol,
+        ),
+        (
+            "unreadable_json",
+            ExecuteMode::UnreadableJson,
+            CallStatus::Failed,
+            FailureKind::Protocol,
+        ),
     ] {
         standin.clear_executions();
         standin.set_execute_mode(mode);

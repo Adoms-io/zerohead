@@ -322,8 +322,8 @@ pub struct ConnectorSkippedTool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ConnectorTestError {
-    /// `timed_out`, `cancelled`, `unauthorized`, `unreachable`, `protocol`, `too_large` or
-    /// `unsupported`.
+    /// `timed_out`, `cancelled`, `unauthorized`, `not_found`, `unreachable`, `protocol`,
+    /// `too_large` or `unsupported`.
     pub kind: String,
     /// `connect`, `list` or `call`.
     pub stage: String,

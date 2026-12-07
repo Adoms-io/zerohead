@@ -452,7 +452,10 @@ async fn connect(
     let user_id = user_id_for_company(&p.company_id);
 
     // Pin the version Composio actually reports; refuse cleanly if Composio reports none.
-    let version = match existing.as_ref().and_then(|s| s.connector.composio.as_ref()) {
+    let version = match existing
+        .as_ref()
+        .and_then(|s| s.connector.composio.as_ref())
+    {
         Some(comp) => comp.version.clone(),
         None => tk_info
             .latest_version
@@ -745,7 +748,9 @@ fn spawn_connect_poller(
                     }
                 }
                 Err(f) if f.kind == zc::FailureKind::Cancelled => {
-                    state.composio.clear_poll(&company_id, &connector_id, poll_id);
+                    state
+                        .composio
+                        .clear_poll(&company_id, &connector_id, poll_id);
                     return;
                 }
                 Err(_) => {

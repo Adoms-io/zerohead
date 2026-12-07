@@ -92,22 +92,23 @@ impl Rig {
         let mut cfg = config(&dir);
         let specs = HoldingAdapter::install(&mut cfg);
         let server = match poll_max {
-            Some(max) => {
-                Server::start_with_composio_poll_for_test(
-                    cfg,
-                    limits,
-                    standin.url.clone(),
-                    poll_interval,
-                    max,
-                )
-                .await
-                .unwrap()
-            }
-            None => {
-                Server::start_with_composio_for_test(cfg, limits, standin.url.clone(), poll_interval)
-                    .await
-                    .unwrap()
-            }
+            Some(max) => Server::start_with_composio_poll_for_test(
+                cfg,
+                limits,
+                standin.url.clone(),
+                poll_interval,
+                max,
+            )
+            .await
+            .unwrap(),
+            None => Server::start_with_composio_for_test(
+                cfg,
+                limits,
+                standin.url.clone(),
+                poll_interval,
+            )
+            .await
+            .unwrap(),
         };
         let server = TestServer { server, dir };
         server.connect_harnesses().await;
@@ -684,11 +685,7 @@ async fn transient_failures_never_mark_account_expired_and_use_plain_words() {
             "expected plain words on {label}, got: {text}"
         );
         assert!(!text.contains(&rig.api_key), "leaked key on {label}");
-        assert_eq!(
-            rig.standin.executions().len(),
-            1,
-            "no retry on {label}"
-        );
+        assert_eq!(rig.standin.executions().len(), 1, "no retry on {label}");
         expected_calls += 1;
         let accts = rig
             .client
@@ -715,6 +712,7 @@ async fn transient_failures_never_mark_account_expired_and_use_plain_words() {
         ("timeout", Fault::DelayMs(300)),
         ("bad_json", Fault::BadJson),
         ("unreadable_json", Fault::UnreadableJson),
+        ("404_unreadable", Fault::NotFoundUnreadable),
     ]
     .into_iter()
     .enumerate()
@@ -816,7 +814,10 @@ async fn key_check_handles_401_429_5xx_timeout_and_bad_json() {
             .call("composio.set_key", json!({"api_key": rig.api_key}))
             .await
             .expect_err(&format!("set_key should fail on {label}"));
-        assert!(!err.message.contains(&rig.api_key), "set_key leaked key on {label}");
+        assert!(
+            !err.message.contains(&rig.api_key),
+            "set_key leaked key on {label}"
+        );
         if expect_plain {
             assert!(
                 err.message.contains(plain),
@@ -844,7 +845,10 @@ async fn key_check_handles_401_429_5xx_timeout_and_bad_json() {
         let res = rig.client.ok("composio.test_key", json!({})).await;
         assert_eq!(res["ok"], false, "test_key ok=false on {label}");
         let detail = res["detail"].as_str().unwrap_or("");
-        assert!(!detail.contains(&rig.api_key), "test_key leaked key on {label}");
+        assert!(
+            !detail.contains(&rig.api_key),
+            "test_key leaked key on {label}"
+        );
         if expect_plain {
             assert_eq!(detail, plain, "test_key wording on {label}");
         }
@@ -912,18 +916,35 @@ async fn unfinished_sign_in_ends_failed_not_expired_and_handles_polling_faults()
     let active = rig.wait_connector_status(&slack_id, "active").await;
     assert_eq!(active["composio"]["account_status"], "active");
 
-    // 3. Persistent 500/bad JSON through the deadline ends `failed`, never `expired`.
-    rig.standin.set_account_get_fault(Some(Fault::BadJson));
-    let conn3 = rig
-        .client
-        .ok(
-            "composio.connect",
-            json!({"company_id": rig.company_id, "toolkit": "linear"}),
-        )
-        .await;
-    let linear_id = conn3["connector"]["id"].as_str().unwrap().to_owned();
-    let linear_failed = rig.wait_connector_status(&linear_id, "failed").await;
-    assert_eq!(linear_failed["composio"]["account_status"], "failed");
+    // 3. Each fault, lasting through the deadline, ends `failed`, never `expired`.
+    for (label, fault) in [
+        ("401", Fault::Unauthorized),
+        ("429", Fault::RateLimited),
+        ("500", Fault::ServerError(500)),
+        ("503", Fault::ServerError(503)),
+        ("timeout", Fault::DelayMs(300)),
+        ("bad_json", Fault::BadJson),
+        ("unreadable_json", Fault::UnreadableJson),
+    ] {
+        rig.standin.set_account_get_fault(Some(fault));
+        let conn3 = rig
+            .client
+            .ok(
+                "composio.connect",
+                json!({"company_id": rig.company_id, "toolkit": "linear"}),
+            )
+            .await;
+        assert_eq!(
+            conn3["connector"]["composio"]["account_status"], "pending",
+            "{label}"
+        );
+        let linear_id = conn3["connector"]["id"].as_str().unwrap().to_owned();
+        let linear_failed = rig.wait_connector_status(&linear_id, "failed").await;
+        assert_eq!(
+            linear_failed["composio"]["account_status"], "failed",
+            "polling through {label}"
+        );
+    }
     rig.standin.set_account_get_fault(None);
 
     // 4. Removing the Composio key while polling transitions pending -> failed (no stuck pending).
