@@ -156,7 +156,9 @@ pub struct UpdateStatus {
     pub available: Option<String>,
     pub phase: UpdatePhase,
     /// How many runs (and agent tool installs) are still going while an update waits for them.
-    /// New runs and installs are held for as long as the phase is `waiting`, and only then.
+    /// Only counted while the phase is `waiting`; 0 in every other phase. New runs and installs
+    /// are held from `waiting` (once the update holds them) through `restarting`, until the
+    /// program is replaced, and through the trial of the new version after it.
     pub runs_going: u32,
     /// When the last check ended (ms since the epoch).
     #[serde(default, skip_serializing_if = "Option::is_none")]

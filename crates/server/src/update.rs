@@ -225,7 +225,8 @@ pub fn forget_unfinished_skip(store: &Store) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn is_unfinished(skip: &Option<String>) -> bool {
+/// Whether the skip is the one [`unfinished_skip`] wrote.
+pub fn is_unfinished(skip: &Option<String>) -> bool {
     skip.as_deref()
         .and_then(|skip| semver::Version::parse(skip).ok())
         .is_some_and(|skip| skip.build.as_str() == "unfinished")
@@ -240,9 +241,12 @@ pub fn record_outcome(store: &Store, outcome: &Outcome) -> Result<bool, StoreErr
         Outcome::Available(release) => is_skipped(&state.skip, release.version()),
         _ => false,
     };
+    // An unfinished version is left alone by automatic mode (`skipped` is true) but still offered
+    // to the owner, whose Update tries it again.
+    let hidden = skipped && !is_unfinished(&state.skip);
     let (result, error, available) = match outcome {
         Outcome::UpToDate => ("Up to date.".to_owned(), None, None),
-        Outcome::Available(release) if skipped => (
+        Outcome::Available(release) if hidden => (
             format!("{} is available but skipped.", release.version()),
             None,
             None,
@@ -429,10 +433,6 @@ impl Updates {
             .why_not
             .clone()
             .or_else(|| self.unit_why_not.clone())
-    }
-
-    pub(crate) fn status(&self) -> Result<UpdateStatus, RpcError> {
-        self.status_reader().read(&self.store)
     }
 
     /// Tells every connected client the state now.
@@ -817,7 +817,7 @@ impl StatusReader {
                 running_version
                     .as_ref()
                     .is_none_or(|running| found > *running)
-                    && !is_skipped(&state.skip, &found)
+                    && (is_unfinished(&state.skip) || !is_skipped(&state.skip, &found))
             })
         });
         let last_error = state
@@ -996,14 +996,16 @@ async fn daily_check(updates: Arc<Updates>) {
     match updates.check_now().await {
         // Automatic mode goes on to download, wait for a gap and hold (`auto_applies`); where the
         // service cannot update this server, `begin` says why and nothing is downloaded.
-        Ok(Outcome::Available(_))
+        Ok(Outcome::Available(release))
             if matches!(mode, Ok(UpdateMode::Auto)) && updates.options.auto_applies =>
         {
-            // The status says whether it is skipped; a skipped release is not downloaded.
-            let available = updates.status().map(|status| status.available.is_some());
-            if available.unwrap_or(false)
-                && let Err(error) = updates.begin(false).await
-            {
+            // A skipped release (rolled back, unusable, or unfinished: the status still offers
+            // that one to the owner) is not downloaded by itself.
+            let store = updates.store.clone();
+            let skipped = blocking(move || store.update_state())
+                .await
+                .map_or(true, |state| is_skipped(&state.skip, release.version()));
+            if !skipped && let Err(error) = updates.begin(false).await {
                 tracing::info!(why = %error.message, "no automatic update");
             }
         }

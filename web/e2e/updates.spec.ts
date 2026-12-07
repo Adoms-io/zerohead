@@ -225,7 +225,11 @@ for (const size of SIZES) {
       const running = runs.find((r) => r.status === "running");
       expect(running, "the hang run is going").toBeTruthy();
       await rpc(page, "runs.cancel", { company_id, run_id: running!.id });
-      await expect(hold).toHaveCount(0, { timeout: 30_000 });
+      // New runs are still held until the program is replaced, so Home says so in its own words.
+      await expect(hold).toHaveText("Holding new runs while zerohead restarts to update.", {
+        timeout: 30_000,
+      });
+      await shoot(page, size, "home-restarting");
       await openUpdates(page, size);
       await expect(page.getByTestId("updates-line")).toHaveText(
         `Restarting to finish the update to ${NEW}.`,

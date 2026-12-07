@@ -63,7 +63,7 @@ export function UpdatesCard() {
           <p className="text-sm text-[var(--text)]" data-testid="updates-line">
             {updateLine(current, now)}
           </p>
-          {current.detail && current.phase.state !== "restarting" ? (
+          {current.detail && current.phase.state !== "restarting" && current.phase.state !== "ready" ? (
             <p className="text-xs text-[var(--text-secondary)]">{current.detail}</p>
           ) : null}
           {!current.can_update && current.why_not ? (

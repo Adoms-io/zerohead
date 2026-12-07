@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { UpdateStatus } from "../api/types";
 import {
+  canApply,
   canChangeUpdates,
   dismissedVersion,
   dismissVersion,
@@ -167,11 +168,45 @@ describe("Home's line while held", () => {
     expect(holdSentence(waiting(0))).toBe("Holding new runs to update zerohead.");
   });
 
-  it("is absent in every other phase", () => {
+  it("says it while zerohead restarts, because new runs are still held until the program is replaced", () => {
+    expect(holdSentence(status({ phase: { state: "restarting", version: "0.2.0" } }))).toBe(
+      "Holding new runs while zerohead restarts to update.",
+    );
+  });
+
+  it("says it during the trial of the new version, and says when runs begin again", () => {
+    expect(
+      holdSentence(status({ running: "0.2.0", phase: { state: "trial", version: "0.2.0" } })),
+    ).toBe("zerohead 0.2.0 has just started. New runs begin again in a moment.");
+  });
+
+  it("is absent where nothing is held", () => {
     expect(holdSentence(status())).toBeNull();
+    expect(holdSentence(status({ phase: { state: "checking" } }))).toBeNull();
     expect(holdSentence(status({ phase: { state: "downloading", version: "0.2.0" } }))).toBeNull();
-    expect(holdSentence(status({ phase: { state: "restarting", version: "0.2.0" } }))).toBeNull();
+    expect(holdSentence(status({ phase: { state: "done", version: "0.2.0" } }))).toBeNull();
     expect(holdSentence(undefined)).toBeNull();
+  });
+});
+
+describe("after an update that did not finish", () => {
+  const unfinished = status({
+    available: "0.2.0",
+    result: "The update to 0.2.0 did not finish.",
+  });
+
+  it("offers Update now again: the owner may press it (plan/10 §5 step 4)", () => {
+    expect(canApply(unfinished)).toBe(true);
+  });
+
+  it("the line keeps the computer's words, and the notice offers it again in notify mode", () => {
+    expect(updateLine(unfinished, NOW)).toBe("The update to 0.2.0 did not finish.");
+    // A later check says it is available, and the line says that.
+    expect(updateLine({ ...unfinished, result: "0.2.0 is available." }, NOW)).toBe("0.2.0 is available.");
+    expect(noticeFor(unfinished, null)).toEqual({
+      version: "0.2.0",
+      text: "zerohead 0.2.0 is available.",
+    });
   });
 });
 

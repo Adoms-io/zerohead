@@ -54,18 +54,56 @@ describe("Settings → Updates", () => {
     expect(screen.getByRole("radio", { name: /Automatic/ })).toBeDisabled();
   });
 
-  it("a change of mode is sent once and the answer is shown", async () => {
+  it("a change of mode is sent once and the controls wait while the call goes", async () => {
     const user = userEvent.setup();
     const { calls } = await card({
       "update.status": () => UPDATE_STATUS,
-      "update.set_mode": (p) => ({ ...UPDATE_STATUS, mode: p.mode }),
+      "update.set_mode": () => NEVER_ANSWERED,
     });
     const auto = await screen.findByRole("radio", { name: /Automatic/ });
     await user.dblClick(auto);
+    expect(callsOf(calls, "update.set_mode")).toBe(1);
+    expect(calls.find((c) => c.method === "update.set_mode")!.params).toEqual({ mode: "auto" });
+    await waitFor(() => expect(screen.getByRole("radio", { name: /Automatic/ })).toBeDisabled());
+    expect(screen.getByRole("radio", { name: /Off/ })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Check now" })).toBeDisabled();
+  });
+
+  it("a change of mode shows the computer's answer", async () => {
+    const user = userEvent.setup();
+    await card({
+      "update.status": () => UPDATE_STATUS,
+      "update.set_mode": (p) => ({ ...UPDATE_STATUS, mode: p.mode }),
+    });
+    await user.click(await screen.findByRole("radio", { name: /Automatic/ }));
     await waitFor(() => expect(screen.getByRole("radio", { name: /Automatic/ })).toBeChecked());
-    const sent = calls.filter((c) => c.method === "update.set_mode");
-    expect(sent).toHaveLength(1);
-    expect(sent[0]!.params).toEqual({ mode: "auto" });
+  });
+
+  it("says the computer's detail once in the ready phase, not twice", async () => {
+    const detail = "zerohead 0.2.0 was downloaded and checked. Nothing was changed.";
+    await card({
+      "update.status": () => ({
+        ...AVAILABLE,
+        phase: { state: "ready", version: "0.2.0" },
+        detail,
+      }),
+    });
+    await screen.findByText(detail);
+    expect(screen.getAllByText(detail)).toHaveLength(1);
+  });
+
+  it("after an update that did not finish, says so and offers Update now again", async () => {
+    const user = userEvent.setup();
+    const { calls } = await card({
+      "update.status": () => ({
+        ...AVAILABLE,
+        result: "The update to 0.2.0 did not finish.",
+      }),
+      "update.apply": () => NEVER_ANSWERED,
+    });
+    expect(await screen.findByText("The update to 0.2.0 did not finish.")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Update now" }));
+    expect(callsOf(calls, "update.apply")).toBe(1);
   });
 
   it("Check now asks once and shows the answer", async () => {

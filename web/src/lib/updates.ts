@@ -48,8 +48,13 @@ export function updateLine(status: UpdateStatus, now: number): string {
     case "done":
       break;
   }
-  if (status.available) return `${status.available} is available.`;
   const result = status.result?.trim();
+  // A version that did not finish is still available (the owner's Update tries it again), and
+  // the computer's own sentence says what happened.
+  if (status.available && result === `The update to ${status.available} did not finish.`) {
+    return result;
+  }
+  if (status.available) return `${status.available} is available.`;
   if (!result) return `zerohead ${status.running}. Not checked yet.`;
   if (result === "Up to date.") {
     const when = status.checked_at ? `, checked ${agoWords(status.checked_at, now)}` : "";
@@ -77,13 +82,27 @@ export const MODE_WORDS = {
   auto: { label: "Automatic", detail: "Checks every day and updates by itself, between runs." },
 } as const;
 
-/** Home's line while new runs are held for an update. Absent in every other phase. */
+/**
+ * Home's line while new runs are held for an update: from the wait for the runs going, through the
+ * restart, to the new version's trial (the server's phases; `crates/server/src/update.rs`).
+ * Absent while nothing is held.
+ */
 export function holdSentence(status: UpdateStatus | undefined): string | null {
-  if (!status || status.phase.state !== "waiting") return null;
-  const hold = "Holding new runs to update zerohead.";
-  if (status.runs_going <= 0) return hold;
-  const n = status.runs_going;
-  return `${hold} ${n} ${n === 1 ? "run is" : "runs are"} still going.`;
+  if (!status) return null;
+  switch (status.phase.state) {
+    case "waiting": {
+      const hold = "Holding new runs to update zerohead.";
+      const n = status.runs_going;
+      if (n <= 0) return hold;
+      return `${hold} ${n} ${n === 1 ? "run is" : "runs are"} still going.`;
+    }
+    case "restarting":
+      return "Holding new runs while zerohead restarts to update.";
+    case "trial":
+      return `zerohead ${status.running} has just started. New runs begin again in a moment.`;
+    default:
+      return null;
+  }
 }
 
 export const NOTICE_DISMISSED_KEY = "zerohead.update_notice_dismissed";

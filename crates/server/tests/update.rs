@@ -1199,9 +1199,9 @@ async fn a_helper_that_never_stops_the_server_is_given_up_on_and_the_hold_is_lif
         !site.new_file().exists(),
         "the downloaded program is deleted when the update is given up"
     );
-    assert!(
-        said.get("available").is_none(),
-        "not tried again by itself: {said}"
+    assert_eq!(
+        said["available"], NEXT,
+        "the owner may press Update again (`plan/10` §5 step 4): it is offered, not hidden"
     );
     assert_eq!(
         server
@@ -1212,8 +1212,12 @@ async fn a_helper_that_never_stops_the_server_is_given_up_on_and_the_hold_is_lif
             .skip
             .as_deref(),
         Some("9.9.9+unfinished"),
-        "not tried again by itself, but the owner may press Update"
+        "not tried again by itself"
     );
+    // A later check keeps offering it, and downloads nothing.
+    let checked = client.ok("update.check", json!({})).await;
+    assert_eq!(checked["available"], NEXT, "{checked}");
+    assert_eq!(site.archive_requests(), 1, "a check downloads nothing");
     assert_eq!(
         *site.unit.helper_stops.lock().unwrap(),
         [true],
@@ -1305,6 +1309,45 @@ async fn a_version_that_was_rolled_back_stays_skipped_even_when_the_owner_presse
     .await;
     assert_eq!(site.archive_requests(), 0, "not downloaded");
     assert!(site.unit.started().is_empty());
+    let checked = client.ok("update.check", json!({})).await;
+    assert!(
+        checked.get("available").is_none(),
+        "a rolled-back version is never offered: {checked}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn automatic_mode_does_not_try_an_unfinished_version_again_by_itself() {
+    let site = Site::good();
+    let server = TestServer::start_with({
+        let timing = UpdateTiming {
+            first_check: Duration::from_millis(200),
+            ..quick()
+        };
+        |config| {
+            // Set before the server starts, so the first check cannot come before it.
+            let store = Store::open(&config.home).unwrap();
+            store
+                .set_update_mode(zerohead_store::UpdateMode::Auto)
+                .unwrap();
+            store
+                .set_update_skip(Some(&zerohead_server::update::unfinished_skip(NEXT)))
+                .unwrap();
+            config.update = site.options(timing);
+            config.update.auto_applies = true;
+        }
+    })
+    .await;
+    let mut client = server.client().await;
+    eventually("the daily check found the release", async || {
+        status(&mut client).await["available"] == NEXT
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(site.archive_requests(), 0, "automatic mode left it alone");
+    assert!(site.unit.started().is_empty());
+    assert_eq!(status(&mut client).await["phase"], json!({"state": "idle"}));
     server.stop().await;
 }
 

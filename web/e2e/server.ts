@@ -108,6 +108,21 @@ export async function startZeroheadServer(
   fs.cpSync(WEB_DIST_DIR, webDir, { recursive: true });
   const isolated = isolatedPath(tempRoot);
 
+  // The shared build may be one with the updater: its daily check goes to the real site 10
+  // minutes after start, and a leaked server must never get that far. Mode off never asks by
+  // itself. A build from source has no updater and says so; that is fine. A test that gives its
+  // own `program` (`updates.spec.ts`) has a stand-in site of its own.
+  if (!options.program) {
+    try {
+      execFileSync(ZEROHEAD_BIN, ["--home", homeDir, "update", "--mode", "off"], {
+        env: { ...process.env, HOME: userHomeDir, USERPROFILE: userHomeDir, PATH: isolated },
+        stdio: "pipe",
+      });
+    } catch {
+      // Built from source: nothing asks by itself either.
+    }
+  }
+
   const child: ChildProcess = spawn(
     options.program ?? ZEROHEAD_BIN,
     [

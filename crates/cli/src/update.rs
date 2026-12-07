@@ -226,7 +226,7 @@ pub fn status_line(built_for_updates: bool, state: &UpdateState, current: &str) 
         .as_deref()
         .and_then(|v| Version::parse(v).ok())
         && current.is_none_or(|current| found > current)
-        && !is_skipped(state, &found)
+        && (zerohead_server::update::is_unfinished(&state.skip) || !is_skipped(state, &found))
     {
         line.push_str(&format!(" {found} is available."));
     }
@@ -1526,6 +1526,9 @@ mod tests {
         state.available = Some("0.2.0".into());
         state.skip = Some("0.2.0".into());
         assert_eq!(line(&state), "Updates: notify.");
+        // An update that did not finish is still offered: the owner's Update tries it again.
+        state.skip = Some(zerohead_server::update::unfinished_skip("0.2.0"));
+        assert_eq!(line(&state), "Updates: notify. 0.2.0 is available.");
         assert_eq!(
             status_line(false, &blank, "0.1.4"),
             "Updates: this zerohead was built from source and does not update itself."

@@ -363,7 +363,30 @@ describe("Home", () => {
           "Holding new runs to update zerohead. 2 runs are still going.",
         ),
       );
-      await emitInstall("update.changed", { status: { ...UPDATE_STATUS, phase: { state: "restarting", version: "0.2.0" } } });
+      await emitInstall("update.changed", { status: { ...UPDATE_STATUS, phase: { state: "idle" } } });
+      await waitFor(() => expect(screen.queryByTestId("home-update-hold")).toBeNull());
+    });
+
+    it("keeps saying it while zerohead restarts and through the trial, in words that fit each", async () => {
+      const { emitInstall } = await home({ "agents.list": () => ({ agents: [ADA] }), "update.status": () => waiting(0) }, 8);
+      await screen.findByTestId("home-update-hold");
+      await emitInstall("update.changed", {
+        status: { ...UPDATE_STATUS, phase: { state: "restarting", version: "0.2.0" } },
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("home-update-hold")).toHaveTextContent(
+          "Holding new runs while zerohead restarts to update.",
+        ),
+      );
+      await emitInstall("update.changed", {
+        status: { ...UPDATE_STATUS, running: "0.2.0", phase: { state: "trial", version: "0.2.0" } },
+      });
+      await waitFor(() =>
+        expect(screen.getByTestId("home-update-hold")).toHaveTextContent(
+          "zerohead 0.2.0 has just started. New runs begin again in a moment.",
+        ),
+      );
+      await emitInstall("update.changed", { status: { ...UPDATE_STATUS, phase: { state: "done", version: "0.2.0" } } });
       await waitFor(() => expect(screen.queryByTestId("home-update-hold")).toBeNull());
     });
 
