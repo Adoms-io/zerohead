@@ -2175,7 +2175,12 @@ impl AppState {
                 if !self.same_company(&company_id) {
                     return ActionPostEffect::None;
                 }
-                let applied = crate::connectors::apply(&mut self.connectors, &company_id, result);
+                let page = crate::composio_app::PageView {
+                    company_id: &company_id,
+                    api_level: self.api_level,
+                    composio: self.settings.composio.data.as_ref(),
+                };
+                let applied = crate::connectors::apply(&mut self.connectors, &page, result);
                 if let Some(notice) = applied.notice {
                     self.status_notice = Some(notice);
                 }
@@ -3449,6 +3454,8 @@ impl AppState {
                 company_id: &company_id,
                 agents: &self.company_data.agents,
                 known: &known,
+                api_level: self.api_level,
+                composio: self.settings.composio.data.as_ref(),
             };
             crate::connectors::on_key(&mut self.connectors, key, &view)?
         };
@@ -3470,6 +3477,15 @@ impl AppState {
             crate::connectors::ConnEffect::Calls(calls) => calls_action(wrap(calls)),
             crate::connectors::ConnEffect::Reload(calls) if calls.is_empty() => KeyAction::Refresh,
             crate::connectors::ConnEffect::Reload(calls) => KeyAction::ReloadWith(wrap(calls)),
+            crate::connectors::ConnEffect::OpenComposioSettings => {
+                self.connectors.overlay = None;
+                let mut calls = match self.go_screen(Screen::Settings) {
+                    KeyAction::Calls(calls) => calls,
+                    _ => Vec::new(),
+                };
+                calls.extend(self.settings_go(crate::settings::Section::Composio));
+                calls_action(calls)
+            }
         })
     }
 
@@ -3525,6 +3541,12 @@ impl AppState {
                     company_id: company_id.clone(),
                     call,
                 })
+                // Whether a Composio key is set decides what New connector offers.
+                .chain(
+                    self.settings
+                        .composio_load(self.api_level)
+                        .map(Call::Settings),
+                )
                 .collect(),
             Screen::Activity => self
                 .activity

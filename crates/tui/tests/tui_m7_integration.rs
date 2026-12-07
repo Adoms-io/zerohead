@@ -119,6 +119,14 @@ async fn run(client: &RpcClient, app: &mut AppState, first: Vec<Call>) {
                         ActionResult::Activity { company_id, result },
                     )
                 }
+                // Opening Connectors reads whether a Composio key is set (API level 11).
+                Call::Settings(call) => {
+                    let result = zerohead_tui::settings::execute(client, call).await;
+                    (
+                        zerohead_core::CompanyId::from(""),
+                        ActionResult::Settings(Box::new(result)),
+                    )
+                }
                 other => panic!("unexpected call {other:?}"),
             };
             let _ = company_id;
@@ -313,8 +321,13 @@ async fn spending_connectors_and_activity_work_against_a_real_server() {
     let opened = calls(press(&mut app, KeyCode::Char('8')));
     run(&client, &mut app, opened).await;
     let presets = app.connectors.presets.as_ref().unwrap().len();
+    // This computer has no Composio key: "Open Settings → Composio" comes first.
+    assert_eq!(
+        app.settings.composio.data.as_ref().map(|s| s.key.set),
+        Some(false)
+    );
     assert_eq!(press(&mut app, KeyCode::Char('n')), KeyAction::None);
-    for _ in 0..presets {
+    for _ in 0..presets + 1 {
         press(&mut app, KeyCode::Down);
     }
     press(&mut app, KeyCode::Enter); // Any other MCP server

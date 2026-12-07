@@ -11,7 +11,6 @@ use ratatui::widgets::Clear;
 use zerohead_core::Agent;
 use zerohead_core::connectors::{
     Connector, ConnectorApproval, ConnectorAuth, ConnectorCall, ConnectorCallStatus,
-    ConnectorPresetStatus,
 };
 
 use crate::connectors::{
@@ -56,18 +55,30 @@ pub fn render(frame: &mut Frame, area: Rect, app: &AppState, now_ms: i64, palett
         return;
     }
     if let Some(connector) = c.open_connector() {
-        detail(frame, area, app, connector, now_ms, palette);
+        if crate::composio_app::is_composio(connector)
+            && app.api_level >= crate::composio::COMPOSIO_API_LEVEL
+        {
+            crate::composio_ui::detail(frame, area, app, connector, now_ms, palette);
+        } else {
+            detail(frame, area, app, connector, now_ms, palette);
+        }
     } else {
         list(frame, area, app, width, now_ms, palette);
     }
     if let Some(overlay) = c.overlay.as_ref() {
         match overlay {
-            ConnOverlay::Add(flow) => render_add(frame, flow, c, palette),
+            ConnOverlay::Add(flow) => render_add(frame, flow, app, palette),
             ConnOverlay::Grant(form) => {
                 render_grant(frame, form, c, &app.company_data.agents, palette)
             }
             ConnOverlay::Replace(form) => render_replace(frame, form, c, palette),
             ConnOverlay::Confirm(confirm) => crate::confirm::render(frame, confirm, palette),
+            ConnOverlay::TriggerTypes(pick) => {
+                crate::composio_ui::render_types(frame, pick, palette)
+            }
+            ConnOverlay::Trigger(form) => {
+                crate::composio_ui::render_trigger_form(frame, form, palette)
+            }
         }
     }
 }
@@ -76,13 +87,36 @@ pub fn keybar(app: &AppState) -> String {
     let c = &app.connectors;
     match c.overlay.as_ref() {
         Some(ConnOverlay::Add(flow)) => {
+            let search = app.api_level >= crate::composio::COMPOSIO_API_LEVEL
+                && app
+                    .settings
+                    .composio
+                    .data
+                    .as_ref()
+                    .is_some_and(|s| s.key.set);
             return match flow.step {
+                AddStep::Choose if flow.searching => {
+                    "Type to search  Enter Search  Esc Stop".into()
+                }
+                AddStep::Choose if search => {
+                    "j/k Move  Enter Choose  / Search Composio apps  Esc Cancel".into()
+                }
                 AddStep::Choose => "j/k Move  Enter Choose  Esc Cancel".into(),
-                AddStep::Fields => "Tab Next  ←/→ Change  Enter Press  Esc Back".into(),
+                AddStep::Fields | AddStep::App => {
+                    "Tab Next  ←/→ Change  Enter Press  Esc Back".into()
+                }
             };
         }
-        Some(ConnOverlay::Grant(_)) => {
-            return "Tab Next  ←/→ Change  Enter Press  Esc Cancel".into();
+        Some(ConnOverlay::Grant(form)) => {
+            return if form.picker.is_some() && form.focus == GrantFocus::Tools {
+                "↑/↓ Move  Space Pick  Ctrl-A Read-only  Ctrl-X Clear  type Filter  Tab Next".into()
+            } else {
+                "Tab Next  ←/→ Change  Enter Press  Esc Cancel".into()
+            };
+        }
+        Some(ConnOverlay::TriggerTypes(_)) => return "j/k Move  Enter Choose  Esc Cancel".into(),
+        Some(ConnOverlay::Trigger(_)) => {
+            return "Tab Next  ←/→ Change  Enter Next field  Esc Cancel".into();
         }
         Some(ConnOverlay::Replace(_)) => {
             return "Tab Next  Enter Press  Esc Cancel".into();
@@ -90,14 +124,18 @@ pub fn keybar(app: &AppState) -> String {
         Some(ConnOverlay::Confirm(_)) => return "Tab Move  Enter Press  Esc Go back".into(),
         None => {}
     }
-    if c.open.is_some() {
+    if let Some(connector) = c.open_connector().filter(|k| {
+        crate::composio_app::is_composio(k) && app.api_level >= crate::composio::COMPOSIO_API_LEVEL
+    }) {
+        crate::composio_ui::detail_keybar(app, connector)
+    } else if c.open.is_some() {
         "Esc Back  t Test  Space Approval  g Grant  x Revoke  D Remove  L Older calls".into()
     } else {
         "j/k Move  Enter Open  n New connector  x Remove  r Reload".into()
     }
 }
 
-fn row_line(selected: bool, label: String, palette: &Palette) -> Line<'static> {
+pub(crate) fn row_line(selected: bool, label: String, palette: &Palette) -> Line<'static> {
     let style = if selected {
         text_style(palette).add_modifier(Modifier::BOLD | Modifier::REVERSED)
     } else {
@@ -383,31 +421,9 @@ fn detail(
     lines.push(Line::raw(""));
 
     // Grants
-    lines.push(bold("Who may use it", palette));
-    let grants: Vec<_> = c.grants_of(&connector.id).collect();
-    if c.grants.is_none() {
-        lines.push(muted_line("Loading access…", palette));
-    } else if grants.is_empty() {
-        lines.push(muted_line(
-            "No agent has access yet. Press g to give one access.",
-            palette,
-        ));
-    }
-    for grant in &grants {
-        let selected = rows.get(c.detail_index) == Some(&DetailRow::Grant(grant.agent_id.clone()));
-        let name = agent_name(agents, &grant.agent_id);
-        if selected {
-            selected_at = lines.len();
-            selected_rows = 1;
-        }
-        lines.push(row_line(
-            selected,
-            fit(
-                &format!("{}  ·  {}", name, describe_scope(&grant.scope)),
-                width.saturating_sub(2),
-            ),
-            palette,
-        ));
+    if let Some(at) = grant_lines(&mut lines, c, connector, agents, &rows, width, palette) {
+        selected_at = at;
+        selected_rows = 1;
     }
     lines.push(Line::raw(""));
 
@@ -424,14 +440,53 @@ fn detail(
     paint_split(frame, area, head, lines, scroll, palette);
 }
 
-fn agent_name(agents: &[Agent], id: &zerohead_core::AgentId) -> String {
+/// "Who may use it": the grants of this connector; the selected one's line, if it is one.
+pub(crate) fn grant_lines(
+    lines: &mut Vec<Line<'static>>,
+    c: &Connectors,
+    connector: &Connector,
+    agents: &[Agent],
+    rows: &[DetailRow],
+    width: usize,
+    palette: &Palette,
+) -> Option<usize> {
+    let mut selected_at = None;
+    lines.push(bold("Who may use it", palette));
+    let grants: Vec<_> = c.grants_of(&connector.id).collect();
+    if c.grants.is_none() {
+        lines.push(muted_line("Loading access…", palette));
+    } else if grants.is_empty() {
+        lines.push(muted_line(
+            "No agent has access yet. Press g to give one access.",
+            palette,
+        ));
+    }
+    for grant in &grants {
+        let selected = rows.get(c.detail_index) == Some(&DetailRow::Grant(grant.agent_id.clone()));
+        let name = agent_name(agents, &grant.agent_id);
+        if selected {
+            selected_at = Some(lines.len());
+        }
+        lines.push(row_line(
+            selected,
+            fit(
+                &format!("{}  ·  {}", name, describe_scope(&grant.scope)),
+                width.saturating_sub(2),
+            ),
+            palette,
+        ));
+    }
+    selected_at
+}
+
+pub(crate) fn agent_name(agents: &[Agent], id: &zerohead_core::AgentId) -> String {
     agents.iter().find(|a| &a.id == id).map_or_else(
         || format!("Agent {}", id.as_str().chars().take(8).collect::<String>()),
         |a| clean(&a.name),
     )
 }
 
-fn call_lines(
+pub(crate) fn call_lines(
     log: &CallLog,
     agents: &[Agent],
     width: usize,
@@ -512,7 +567,7 @@ fn call_line(
 // ---- Overlays ----------------------------------------------------------------
 
 /// Paints a form in a box sized to its content, scrolled so the focused row shows.
-fn form_popup(
+pub(crate) fn form_popup(
     frame: &mut Frame,
     title: &str,
     lines: Vec<Line<'static>>,
@@ -536,7 +591,7 @@ fn form_popup(
     paint_on(frame, inner, lines, scroll, palette.raised_bg);
 }
 
-fn dots(secret: &Masked) -> String {
+pub(crate) fn dots(secret: &Masked) -> String {
     if secret.is_empty() {
         return String::new();
     }
@@ -547,7 +602,8 @@ fn dots(secret: &Masked) -> String {
     )
 }
 
-fn render_add(frame: &mut Frame, flow: &AddFlow, c: &Connectors, palette: &Palette) {
+fn render_add(frame: &mut Frame, flow: &AddFlow, app: &AppState, palette: &Palette) {
+    let c = &app.connectors;
     let area = frame.area();
     let inner_w = usize::from(area.width.saturating_sub(4).min(68).saturating_sub(4)).max(1);
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -556,42 +612,14 @@ fn render_add(frame: &mut Frame, flow: &AddFlow, c: &Connectors, palette: &Palet
         AddStep::Choose => {
             lines.push(muted_line("Choose what to connect.", palette));
             lines.push(Line::raw(""));
-            let presets = c.presets.as_deref().unwrap_or(&[]);
-            for (i, preset) in presets.iter().enumerate() {
-                let selected = flow.choose_index == i;
-                if selected {
-                    focus_row = lines.len();
-                }
-                let note = if preset.status == ConnectorPresetStatus::Ready {
-                    String::new()
-                } else {
-                    "  (waits on a sign-in zerohead does not have yet)".into()
-                };
-                lines.push(row_line(
-                    selected,
-                    fit(
-                        &format!("{}{note}", clean(&preset.name)),
-                        inner_w.saturating_sub(2),
-                    ),
-                    palette,
-                ));
-                if selected {
-                    for row in wrap_plain(&clean(&preset.status_note), inner_w.saturating_sub(4)) {
-                        lines.push(muted_line(format!("    {row}"), palette));
-                    }
-                }
-            }
-            let own = flow.choose_index == presets.len();
-            if own {
-                focus_row = lines.len();
-            }
-            lines.push(row_line(own, "Any other MCP server".into(), palette));
-            if own {
-                lines.push(muted_line(
-                    "    Give its address and how to sign in.",
-                    palette,
-                ));
-            }
+            let (rows, at) = crate::composio_ui::choose_lines(flow, c, app, inner_w, palette);
+            focus_row = lines.len() + at;
+            lines.extend(rows);
+        }
+        AddStep::App => {
+            let (rows, at) = crate::composio_ui::app_step_lines(flow, inner_w, palette);
+            focus_row = at;
+            lines.extend(rows);
         }
         AddStep::Fields => {
             let ring = flow.ring();
@@ -775,15 +803,57 @@ fn render_grant(
         palette,
     ));
     lines.push(picker_value(
-        if form.whole {
-            "Every tool"
-        } else {
-            "Only the tools I name"
+        match (form.whole, form.picker.is_some()) {
+            (true, _) => "Every tool",
+            (false, true) => "Only the tools I pick",
+            (false, false) => "Only the tools I name",
         },
         focused(GrantFocus::Scope),
         palette,
     ));
-    if !form.whole {
+    if !form.whole && form.picker.is_some() {
+        if focused(GrantFocus::Tools) {
+            focus_row = lines.len();
+        }
+        lines.push(field_label(
+            &format!("Pick tools ({} selected)", form.picked.len()),
+            focused(GrantFocus::Tools),
+            palette,
+        ));
+        lines.push(input_value(
+            &form.filter,
+            "Filter tools…",
+            focused(GrantFocus::Tools),
+            palette,
+        ));
+        let shown = form.shown_tools();
+        if shown.is_empty() {
+            lines.push(muted_line("  No matching tools.", palette));
+        }
+        for (i, tool) in shown.iter().enumerate() {
+            let on_it = focused(GrantFocus::Tools) && i == form.pick_index;
+            if on_it {
+                focus_row = lines.len();
+            }
+            let mark = if form.picked.contains(&tool.name) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            lines.push(row_line(
+                on_it,
+                fit(
+                    &format!(
+                        "{mark} {}{}",
+                        clean(&tool.name),
+                        if tool.read_only { "  Read-only" } else { "" }
+                    ),
+                    inner_w.saturating_sub(2),
+                ),
+                palette,
+            ));
+        }
+    } else if !form.whole {
         if focused(GrantFocus::Tools) {
             focus_row = lines.len();
         }
