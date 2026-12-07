@@ -23,11 +23,6 @@ const MAX_TITLE_CHARS = 200;
 /** What an agent sends with no tool connected: it waits for the tool, as the full form's default. */
 const FALLBACK_ADAPTER: AdapterKind = "claude_code";
 
-/** Router state the agent's page reads to say the introduction has started (`AgentDetailPage`). */
-export interface IntroducedState {
-  introduced: true;
-}
-
 /** Orders agents in org-tree order (roots first, then their reports). */
 function orderAgentsTree(agents: readonly Agent[]): Agent[] {
   const byId = new Map<AgentId, Agent>(agents.map((a) => [a.id, a]));
@@ -57,6 +52,9 @@ export interface NewAgentDialogProps {
   companyId: CompanyId;
   agents: Agent[];
   harnesses: HarnessInfo[] | undefined;
+  /** `harness.list` failed: the sheet says so, offers Try again, and Create still works. */
+  harnessesFailed?: boolean;
+  onRetryHarnesses?: () => void;
   submitting: boolean;
   onCreate: (params: AgentsCreateParams) => Promise<Agent>;
   onMoreSettings: () => void;
@@ -80,6 +78,8 @@ function NewAgentSheet({
   companyId,
   agents,
   harnesses,
+  harnessesFailed = false,
+  onRetryHarnesses,
   submitting,
   onCreate,
   onMoreSettings,
@@ -106,6 +106,10 @@ function NewAgentSheet({
   const [error, setError] = useState<string | null>(null);
   const [askDiscard, setAskDiscard] = useState(false);
   const sending = useRef(false);
+  // The control that opened the sheet gets the focus back when the owner closes it: there is no
+  // Dialog.Trigger to do it. Not when it hands over to the full form or to the new agent's page.
+  const opener = useRef(document.activeElement instanceof HTMLElement ? document.activeElement : null);
+  const handedOver = useRef(false);
   const chipsRef = useRef<HTMLDivElement>(null);
 
   const adapter: AdapterKind =
@@ -115,7 +119,11 @@ function NewAgentSheet({
   const note = tools.length > 0 ? limitNote(adapter) : null;
 
   const dirty = name.trim() !== "" || line.trim() !== "";
-  const ready = name.trim() !== "" && line.trim() !== "" && harnesses !== undefined;
+  // Not known yet: Create waits. Could not be checked: Create sends the fallback, which waits for
+  // its tool when it is not connected (the engine leaves the wake-up pending).
+  const toolsUnknown = harnesses === undefined && harnessesFailed;
+  const ready =
+    name.trim() !== "" && line.trim() !== "" && (harnesses !== undefined || toolsUnknown);
 
   useEffect(() => {
     setUnsavedGuard(dirty);
@@ -173,13 +181,13 @@ function NewAgentSheet({
         ...(independent ? { independent: true } : {}),
         introduce: true,
       });
+      // The latch stays closed: the sheet is done, and nothing may send a second create.
+      handedOver.current = true;
       close();
-      const state: IntroducedState = { introduced: true };
-      void navigate(`/agents/${agent.id}`, { state });
+      void navigate(`/agents/${agent.id}`);
     } catch (err) {
-      setError(formatErrorMessage(err, "Could not create the agent."));
-    } finally {
       sending.current = false;
+      setError(formatErrorMessage(err, "Could not create the agent."));
     }
   }
 
@@ -202,6 +210,10 @@ function NewAgentSheet({
             onOpenAutoFocus={(e) => {
               e.preventDefault();
               document.getElementById("new-agent-name")?.focus();
+            }}
+            onCloseAutoFocus={(e) => {
+              e.preventDefault();
+              if (!handedOver.current) opener.current?.focus();
             }}
           >
             <Dialog.Title className="sr-only">New agent</Dialog.Title>
@@ -245,7 +257,22 @@ function NewAgentSheet({
               </div>
 
               <div className="new-agent-row">
-                {harnesses === undefined ? (
+                {toolsUnknown ? (
+                  <>
+                    <p className="new-agent-quiet">
+                      Could not check your tools. A new agent runs on Claude Code, and waits if it
+                      is not connected.
+                    </p>
+                    <button
+                      type="button"
+                      className="new-agent-link"
+                      onClick={onRetryHarnesses}
+                      disabled={busy}
+                    >
+                      Try again
+                    </button>
+                  </>
+                ) : harnesses === undefined ? (
                   <p className="new-agent-quiet">Checking your tools…</p>
                 ) : tools.length === 0 ? (
                   <Link
@@ -360,6 +387,7 @@ function NewAgentSheet({
                   type="button"
                   className="new-agent-link"
                   onClick={() => {
+                    handedOver.current = true;
                     setUnsavedGuard(false);
                     onMoreSettings();
                   }}

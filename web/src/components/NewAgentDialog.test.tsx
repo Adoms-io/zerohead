@@ -1,11 +1,12 @@
 import { cleanup, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
-import type { Agent, HarnessInfo } from "../api/types";
+import type { Agent, HarnessInfo, Run, Task } from "../api/types";
 import { AgentDetailPage } from "../pages/AgentDetailPage";
 import { AgentsPage } from "../pages/AgentsPage";
 import { HomePage } from "../pages/HomePage";
-import { ADA, COMPANY, NEVER_ANSWERED, renderInShell } from "../test/harness";
+import { ADA, COMPANY, NEVER_ANSWERED, RpcFailure, renderInShell } from "../test/harness";
+import { NewAgentDialog } from "./NewAgentDialog";
 
 const ROUTES = [
   { index: true, element: <HomePage /> },
@@ -53,6 +54,50 @@ const ONE_CONNECTED = [
   harness("codex", "Codex", "not_installed"),
 ];
 
+/** The introduction task the server makes with the agent: same `created_at` as the agent. */
+function introTask(agent: Agent, extra: Partial<Task> = {}): Task {
+  return {
+    id: "task-intro",
+    number: 1,
+    title: "Get to know the company and write your instructions",
+    description: "",
+    status: "todo",
+    kind: "work",
+    priority: "medium",
+    project_id: null,
+    assignee_agent_id: agent.id,
+    parent_task_id: null,
+    created_by: "user",
+    checkout_run_id: null,
+    status_version: 0,
+    blocked_by: [],
+    created_at: agent.created_at,
+    updated_at: agent.created_at,
+    ...extra,
+  };
+}
+
+function introRun(agent: Agent, status: Run["status"]): Run {
+  const ended = status !== "queued" && status !== "running";
+  return {
+    id: "run-intro",
+    agent_id: agent.id,
+    task_id: "task-intro",
+    status,
+    started_at: 2,
+    finished_at: ended ? 3 : null,
+    exit_code: null,
+    error: null,
+    session_id: null,
+    result_text: null,
+    input_tokens: null,
+    output_tokens: null,
+    cost_e7: null,
+    created_at: 2,
+    updated_at: 2,
+  };
+}
+
 const NONE_CONNECTED = [
   harness("claude_code", "Claude Code", "not_connected"),
   harness("codex", "Codex", "not_installed"),
@@ -73,10 +118,15 @@ describe("NewAgentDialog: the New agent sheet", () => {
     harnesses?: HarnessInfo[];
     level?: number;
     create?: (params: Record<string, unknown>) => unknown;
+    /** The introduction's run once the agent exists: running unless a test says otherwise. */
+    run?: Run["status"] | null;
+    harnessList?: () => unknown;
   }) {
     const user = userEvent.setup();
     const sent: Record<string, unknown>[] = [];
     let created: Agent = CREATED;
+    let exists = false;
+    const run = options.run === undefined ? "running" : options.run;
     const rendered = await renderInShell({
       entry: "/agents",
       routes: ROUTES,
@@ -84,11 +134,15 @@ describe("NewAgentDialog: the New agent sheet", () => {
       handlers: {
         "agents.list": () => ({ agents: options.agents ?? [ADA, BO] }),
         "agents.get": () => ({ agent: created }),
-        "harness.list": () => ({ harnesses: options.harnesses ?? TWO_CONNECTED }),
+        "tasks.list": () => ({ tasks: exists ? [introTask(created)] : [] }),
+        "runs.list": () => ({ runs: exists && run ? [introRun(created, run)] : [] }),
+        "harness.list":
+          options.harnessList ?? (() => ({ harnesses: options.harnesses ?? TWO_CONNECTED })),
         "agents.create": (params) => {
           sent.push(params);
           if (options.create) return options.create(params);
           created = { ...CREATED, independent: params.independent === true };
+          exists = true;
           return { agent: created };
         },
       },
@@ -306,6 +360,10 @@ describe("NewAgentDialog: the New agent sheet", () => {
     await user.click(await screen.findByRole("button", { name: "More settings" }));
     expect(await screen.findByLabelText("Adapter")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create agent" })).toBeInTheDocument();
+    // The focus stays in the full form: the small sheet does not hand it back behind it.
+    const form = screen.getByRole("dialog", { name: "New agent" });
+    await new Promise((r) => setTimeout(r, 50));
+    expect(form.contains(document.activeElement)).toBe(true);
   });
 
   it("gates the dialog on API level 6 and keeps the sheet on an older computer", async () => {
@@ -408,4 +466,209 @@ describe("NewAgentDialog: the New agent sheet", () => {
     expect(await screen.findByText("Owner-written instructions.")).toBeInTheDocument();
     expect(screen.queryByText(/Written by Ada/)).toBeNull();
   });
+});
+
+describe("NewAgentDialog: what the sheet and the page say", () => {
+  const CY: Agent = { ...ADA, id: "agent-3", name: "Cy", title: "Writes backend tests", created_at: 40 };
+
+  function pageWith(options: { agent?: Agent; run: Run["status"] | null; harnesses?: HarnessInfo[] }) {
+    const agent = options.agent ?? CY;
+    return renderInShell({
+      entry: `/agents/${agent.id}`,
+      routes: ROUTES,
+      serverApiLevel: 10,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA, agent] }),
+        "agents.get": () => ({ agent }),
+        "tasks.list": () => ({ tasks: [introTask(agent)] }),
+        "runs.list": () => ({ runs: options.run ? [introRun(agent, options.run)] : [] }),
+        "harness.list": () => ({ harnesses: options.harnesses ?? ONE_CONNECTED }),
+      },
+    });
+  }
+
+  it("says the agent is reading memory while its introduction runs, opened straight from the address", async () => {
+    await pageWith({ run: "running" });
+    expect(
+      await screen.findByText("Cy is reading company memory and writing its instructions."),
+    ).toBeInTheDocument();
+  });
+
+  it("says nothing of an introduction that ended without instructions", async () => {
+    await pageWith({ run: "failed" });
+    expect(
+      await screen.findByText("No instructions yet. Cy works from the task and from company memory alone."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/is reading/)).toBeNull();
+  });
+
+  it("says nothing of it while a hold stops the agent", async () => {
+    const held: Agent = { ...CY, holds: [{ type: "spend_fault" }] };
+    await pageWith({ agent: held, run: "queued" });
+    expect(await screen.findByText(/No instructions yet/)).toBeInTheDocument();
+    expect(screen.queryByText(/is reading/)).toBeNull();
+  });
+
+  it("after Create with no tool connected, says to connect it and never that the agent is reading memory", async () => {
+    const user = userEvent.setup();
+    let exists = false;
+    const created: Agent = { ...CY, adapter: "claude_code" };
+    await renderInShell({
+      entry: "/agents",
+      routes: ROUTES,
+      serverApiLevel: 10,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "agents.get": () => ({ agent: created }),
+        "agents.create": () => {
+          exists = true;
+          return { agent: created };
+        },
+        "tasks.list": () => ({ tasks: exists ? [introTask(created)] : [] }),
+        // A wake-up waits for the tool: no run is made.
+        "runs.list": () => ({ runs: [] }),
+        "harness.list": () => ({ harnesses: NONE_CONNECTED }),
+      },
+    });
+    await user.click(await screen.findByRole("button", { name: "New agent" }));
+    const sheet = await screen.findByRole("dialog", { name: "New agent" });
+    await user.type(within(sheet).getByLabelText("Name"), "Cy");
+    await user.type(within(sheet).getByLabelText("What it does"), "Writes backend tests");
+    await user.click(within(sheet).getByRole("button", { name: "Create" }));
+    expect(await screen.findByText(/Connect Claude Code first/)).toBeInTheDocument();
+    expect(await screen.findByText(/No instructions yet/)).toBeInTheDocument();
+    expect(screen.queryByText(/is reading/)).toBeNull();
+  });
+
+  it("keeps its send latch closed after a create that worked", async () => {
+    const user = userEvent.setup();
+    const sent: unknown[] = [];
+    // The sheet stays mounted whatever it asks, so a second press reaches it.
+    function StaysOpen() {
+      return (
+        <NewAgentDialog
+          open
+          onOpenChange={() => {}}
+          companyId={COMPANY.id}
+          agents={[]}
+          harnesses={ONE_CONNECTED}
+          submitting={false}
+          onCreate={async (params) => {
+            sent.push(params);
+            return CY;
+          }}
+          onMoreSettings={() => {}}
+        />
+      );
+    }
+    // A layout route under a screen the shell draws itself: the sheet stays mounted when Create
+    // moves to the agent's address.
+    await renderInShell({
+      entry: "/agents",
+      routes: [{ element: <StaysOpen />, children: [{ path: "*", element: null }] }],
+      handlers: {},
+    });
+    const sheet = await screen.findByRole("dialog", { name: "New agent" });
+    await user.type(within(sheet).getByLabelText("Name"), "Cy");
+    await user.type(within(sheet).getByLabelText("What it does"), "Writes backend tests");
+    const create = within(sheet).getByRole("button", { name: "Create" });
+    await user.click(create);
+    await waitFor(() => expect(sent).toHaveLength(1));
+    // Still the same sheet, still filled in: only the latch stands between it and a second call.
+    const still = screen.getByRole("dialog", { name: "New agent" });
+    expect(within(still).getByLabelText("Name")).toHaveValue("Cy");
+    await user.click(within(still).getByRole("button", { name: "Create" }));
+    await user.click(within(still).getByRole("button", { name: "Create" }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(sent).toHaveLength(1);
+  });
+
+  it("says when it could not check the tools, lets the owner create anyway or try again", async () => {
+    let asked = 0;
+    const { user, sent, sheet } = await openSheetFor({
+      harnessList: () => {
+        asked += 1;
+        throw new RpcFailure("internal", "boom");
+      },
+    });
+    expect(await within(sheet).findByText(/Could not check your tools\./)).toBeInTheDocument();
+    expect(within(sheet).queryByText("Checking your tools…")).toBeNull();
+    const before = asked;
+    await user.click(within(sheet).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(asked).toBe(before + 1));
+
+    await user.type(within(sheet).getByLabelText("Name"), "Cy");
+    await user.type(within(sheet).getByLabelText("What it does"), "Writes backend tests");
+    await user.click(within(sheet).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({ adapter: "claude_code", introduce: true });
+  });
+
+  it("says 'Checking your tools…' and waits while the list has not come", async () => {
+    const { user, sheet } = await openSheetFor({ harnessList: () => NEVER_ANSWERED });
+    expect(within(sheet).getByText("Checking your tools…")).toBeInTheDocument();
+    await user.type(within(sheet).getByLabelText("Name"), "Cy");
+    await user.type(within(sheet).getByLabelText("What it does"), "Writes backend tests");
+    expect(within(sheet).getByRole("button", { name: "Create" })).toBeDisabled();
+  });
+
+  it("shows a failed create as an alert and sends again on the next press", async () => {
+    let tries = 0;
+    const { user, sent, sheet } = await openSheetFor({
+      create: () => {
+        tries += 1;
+        if (tries === 1) throw new RpcFailure("conflict", "Name taken.");
+        return { agent: CY };
+      },
+    });
+    await user.type(within(sheet).getByLabelText("Name"), "Cy");
+    await user.type(within(sheet).getByLabelText("What it does"), "Writes backend tests");
+    await user.click(within(sheet).getByRole("button", { name: "Create" }));
+    expect(await within(sheet).findByRole("alert")).toHaveTextContent("Name taken.");
+    await user.click(within(sheet).getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(sent).toHaveLength(2));
+  });
+
+  it("closes on a click outside when nothing was typed, and gives the focus back to New agent", async () => {
+    const { user } = await openSheetFor({});
+    const overlay = document.querySelector(".new-agent-overlay")!;
+    await user.pointer({ target: overlay, keys: "[MouseLeft]" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New agent" })).toBeNull());
+    await waitFor(() => expect(screen.getByRole("button", { name: "New agent" })).toHaveFocus());
+  });
+
+  it("gives the focus back to New agent after Discard", async () => {
+    const { user, sheet } = await openSheetFor({});
+    await user.type(within(sheet).getByLabelText("Name"), "Cy");
+    await user.keyboard("{Escape}");
+    const ask = await screen.findByRole("dialog", { name: "Discard Cy?" });
+    await user.click(within(ask).getByRole("button", { name: "Discard" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New agent" })).toBeNull());
+    await waitFor(() => expect(screen.getByRole("button", { name: "New agent" })).toHaveFocus());
+  });
+
+  async function openSheetFor(options: {
+    harnessList?: () => unknown;
+    create?: () => unknown;
+  }) {
+    const user = userEvent.setup();
+    const sent: Record<string, unknown>[] = [];
+    await renderInShell({
+      entry: "/agents",
+      routes: ROUTES,
+      serverApiLevel: 10,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "agents.get": () => ({ agent: CY }),
+        "harness.list": options.harnessList ?? (() => ({ harnesses: ONE_CONNECTED })),
+        "agents.create": (params) => {
+          sent.push(params);
+          return options.create ? options.create() : { agent: CY };
+        },
+      },
+    });
+    await user.click(await screen.findByRole("button", { name: "New agent" }));
+    const sheet = await screen.findByRole("dialog", { name: "New agent" });
+    return { user, sent, sheet };
+  }
 });

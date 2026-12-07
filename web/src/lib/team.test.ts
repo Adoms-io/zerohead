@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Agent, Budget, CostSummaryRow, Run } from "../api/types";
+import type { Agent, Budget, CostSummaryRow, Run, Task } from "../api/types";
 import {
   ARCHIVE_KEEP_MS,
   agentBudget,
@@ -7,6 +7,7 @@ import {
   agentDisplayName,
   archivedDeletedOn,
   deleteQuestion,
+  introductionUnderway,
   knownAgents,
   leadsWords,
   onTheirOwn,
@@ -346,5 +347,88 @@ describe("the archive's words", () => {
     const deleted: Agent = { ...BO, archived_at: 5, deleted_at: 9 };
     expect(agentDisplayName(archived)).toBe("Bo");
     expect(agentDisplayName(deleted)).toBe("Bo, deleted");
+  });
+});
+
+describe("introductionUnderway", () => {
+  // The introduction task is made with the agent, in one transaction, so it carries the agent's
+  // `created_at` (`create_agent_with_introduction`).
+  const BO = agent("bo", "Bo", { created_at: 500 });
+  const intro: Task = {
+    id: "t-intro",
+    number: 1,
+    title: "Get to know the company and write your instructions",
+    description: "",
+    status: "todo",
+    kind: "work",
+    priority: "medium",
+    project_id: null,
+    assignee_agent_id: "bo",
+    parent_task_id: null,
+    created_by: "user",
+    checkout_run_id: null,
+    status_version: 0,
+    blocked_by: [],
+    created_at: 500,
+    updated_at: 500,
+  };
+  const run = (status: Run["status"], extra: Partial<Run> = {}): Run => ({
+    id: "r",
+    agent_id: "bo",
+    task_id: "t-intro",
+    status,
+    started_at: 600,
+    finished_at: status === "running" || status === "queued" ? null : 700,
+    exit_code: null,
+    error: null,
+    session_id: null,
+    result_text: null,
+    input_tokens: null,
+    output_tokens: null,
+    cost_e7: null,
+    created_at: 600,
+    updated_at: 600,
+    ...extra,
+  });
+
+  it("is true only while a run of the introduction is queued or running", () => {
+    expect(introductionUnderway(BO, [intro], [run("queued")], false)).toBe(true);
+    expect(introductionUnderway(BO, [intro], [run("running")], false)).toBe(true);
+  });
+
+  it("is false before any run starts: a tool not connected leaves the wake-up pending", () => {
+    expect(introductionUnderway(BO, [intro], [], false)).toBe(false);
+  });
+
+  it("is false when the tool is not connected or a hold stops it, even with a run listed", () => {
+    expect(introductionUnderway(BO, [intro], [run("queued")], true)).toBe(false);
+  });
+
+  it("is false for a paused, archived or deleted agent", () => {
+    const r = [run("running")];
+    expect(introductionUnderway({ ...BO, status: "paused" }, [intro], r, false)).toBe(false);
+    expect(introductionUnderway({ ...BO, archived_at: 900 }, [intro], r, false)).toBe(false);
+    expect(introductionUnderway({ ...BO, deleted_at: 900 }, [intro], r, false)).toBe(false);
+  });
+
+  it("is false once the run ended, whether it failed, timed out, was cancelled or wrote nothing", () => {
+    for (const status of ["failed", "timed_out", "cancelled", "succeeded"] as const) {
+      expect(introductionUnderway(BO, [intro], [run(status)], false)).toBe(false);
+    }
+  });
+
+  it("is false once the instructions are written or the task is closed", () => {
+    const r = [run("running")];
+    expect(introductionUnderway({ ...BO, instructions: "Be kind." }, [intro], r, false)).toBe(false);
+    expect(introductionUnderway(BO, [{ ...intro, status: "done" }], r, false)).toBe(false);
+    expect(introductionUnderway(BO, [{ ...intro, status: "cancelled" }], r, false)).toBe(false);
+  });
+
+  it("is false for a run of any other task", () => {
+    const other: Task = { ...intro, id: "t-other", created_at: 800 };
+    const r = [run("running", { task_id: "t-other" })];
+    expect(introductionUnderway(BO, [intro, other], r, false)).toBe(false);
+    // A task the owner gave it later is not its introduction, even when it is the only one.
+    expect(introductionUnderway(BO, [other], r, false)).toBe(false);
   });
 });

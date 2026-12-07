@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from "react";
-import { Link, useLocation, useNavigate, useParams } from "react-router";
+import { Link, useNavigate, useParams } from "react-router";
 import { AlertTriangle, CornerDownLeft } from "lucide-react";
 import {
   useAgent,
@@ -41,6 +41,7 @@ import {
   archiveQuestion,
   archivedDeletedOn,
   deleteQuestion,
+  introductionUnderway,
   runDurationWords,
   runStateWords,
   spendWords,
@@ -95,8 +96,6 @@ export function AgentDetailPage() {
   const restoreAgent = useRestoreAgent();
   const deleteAgent = useDeleteAgent();
   const navigate = useNavigate();
-  // Set by the New agent sheet: the introduction has just been asked for.
-  const introduced = (useLocation().state as { introduced?: boolean } | null)?.introduced === true;
   const [asking, setAsking] = useState<"archive" | "delete" | null>(null);
   // Restore is sent once per press: a second press before the page draws again sends nothing.
   const restoring = useRef(false);
@@ -215,6 +214,12 @@ export function AgentDetailPage() {
   const deleted = agent.deleted_at != null;
   // Archived or deleted: nothing here starts, wakes or changes it, but Restore and Delete now.
   const retired = archived || deleted;
+  const introducing = introductionUnderway(
+    agent,
+    tasksQuery.data ?? [],
+    runs,
+    Boolean(toolWaiting) || holds.length > 0,
+  );
   const openTasks = (tasksQuery.data ?? []).filter(
     (t) => t.status !== "done" && t.status !== "cancelled",
   ).length;
@@ -390,7 +395,7 @@ export function AgentDetailPage() {
             <div className="prose-box">
               {agent.instructions ? (
                 <p>{agent.instructions}</p>
-              ) : introduced ? (
+              ) : introducing ? (
                 <p>
                   {agent.name} is reading {agent.independent ? "its own memory" : "company memory"}{" "}
                   and writing its instructions.
