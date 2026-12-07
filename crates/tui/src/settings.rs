@@ -26,9 +26,14 @@ use zerohead_core::rpc::{
     RemotesRemoveParams, RemotesRenameParams,
 };
 use zerohead_core::update::{UpdateMode, UpdateStatus};
-use zerohead_core::{AdapterKind, Device, DeviceId, OpenRouterStatus, RemoteComputer, RemoteId};
+use zerohead_core::{
+    AdapterKind, ComposioStatus, Device, DeviceId, OpenRouterStatus, RemoteComputer, RemoteId,
+};
 
 use crate::client::RpcClient;
+use crate::composio::{
+    COMPOSIO_API_LEVEL, ComposioAnswer, ComposioAsked, ComposioCall, TRIGGERS_API_LEVEL,
+};
 use crate::confirm::{Confirm, ConfirmKey};
 use crate::connectors::Masked;
 use crate::keys::{WritesOnPress, edit_line, held_confirm};
@@ -307,6 +312,8 @@ pub enum AddKind {
     AddComputer,
     /// Settings → OpenRouter: the key, typed into a masked field (`plan/15`).
     OpenRouterKey,
+    /// Settings → Composio: the project key, typed into a masked field (`plan/11`).
+    ComposioKey,
     Rename(usize),
     Account,
     ToolPath(AdapterKind),
@@ -355,6 +362,9 @@ pub enum SettingsCall {
     Update(UpdateCall),
     /// `openrouter.status`, `set_key`, `test_key` and `remove_key` (API level 13).
     OpenRouter(OpenRouterCall),
+    /// `composio.status`, `set_key`, `test_key`, `remove_key` (API level 11) and
+    /// `set_triggers` (API level 12).
+    Composio(ComposioCall),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -404,6 +414,8 @@ pub enum SettingsResult {
     Update(UpdateCall, Result<Box<UpdateStatus>, String>),
     /// What every `openrouter.*` call answers: the status, never the key.
     OpenRouter(OpenRouterAsked, Result<OpenRouterStatus, String>),
+    /// What every install-level `composio.*` call answers: the status, never the key.
+    Composio(ComposioAsked, Result<ComposioAnswer, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -568,6 +580,10 @@ pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
             let asked = call.asked();
             SettingsResult::OpenRouter(asked, crate::openrouter::execute(client, call).await)
         }
+        SettingsCall::Composio(call) => {
+            let asked = call.asked();
+            SettingsResult::Composio(asked, crate::composio::execute(client, call).await)
+        }
         SettingsCall::InstallTool { harness, command } => tool(
             harness,
             ToolAction::Install,
@@ -656,6 +672,7 @@ pub enum Section {
     Tools,
     Updates,
     OpenRouter,
+    Composio,
 }
 
 impl Section {
@@ -669,6 +686,7 @@ impl Section {
             Section::Tools => "Agent tools",
             Section::Updates => "Updates",
             Section::OpenRouter => "OpenRouter",
+            Section::Composio => "Composio",
         }
     }
 }
@@ -750,6 +768,8 @@ pub enum ConfirmKind {
         version: String,
     },
     RemoveOpenRouterKey,
+    RemoveComposioKey,
+    TriggersOff,
 }
 
 #[derive(Debug, Clone)]
@@ -803,6 +823,11 @@ pub struct Settings {
     pub openrouter: Load<OpenRouterStatus>,
     /// An `openrouter.*` change is going: the next press waits for its answer.
     pub openrouter_busy: bool,
+    /// `composio.status` of the computer on show (API level 11), kept current by
+    /// `composio.changed`. Connectors reads it too (whether a key is set, triggers on).
+    pub composio: Load<ComposioStatus>,
+    /// A `composio.*` change is going: the next press waits for its answer.
+    pub composio_busy: bool,
     /// Tools already looked at once on open. A failed check is never asked again.
     pub checked: HashSet<AdapterKind>,
     pub overlay: Option<Overlay>,
@@ -829,6 +854,8 @@ impl Default for Settings {
             update_busy: false,
             openrouter: Load::default(),
             openrouter_busy: false,
+            composio: Load::default(),
+            composio_busy: false,
             checked: HashSet::new(),
             overlay: None,
             shown: None,
@@ -857,6 +884,10 @@ pub fn overview_rows(view: &SettingsView<'_>) -> Vec<(Section, char)> {
     if view.api_level >= OPENROUTER_API_LEVEL {
         // Not `k`: `walk` takes it as Up.
         rows.push((Section::OpenRouter, 'e'));
+    }
+    if view.api_level >= COMPOSIO_API_LEVEL {
+        // Not `c` (the company picker) nor `k` (Up): compos`i`o.
+        rows.push((Section::Composio, 'i'));
     }
     rows
 }
@@ -920,6 +951,31 @@ impl Settings {
         self.openrouter.error = None;
     }
 
+    /// `composio.changed`, or an answer that carries the status.
+    pub fn note_composio_status(&mut self, status: &ComposioStatus) {
+        self.composio.data = Some(status.clone());
+        self.composio.loading = false;
+        self.composio.error = None;
+    }
+
+    /// `composio.status` once, for a screen other than Settings that needs it (Connectors).
+    pub fn composio_load(&mut self, api_level: u32) -> Option<SettingsCall> {
+        if api_level < COMPOSIO_API_LEVEL || self.composio.asked {
+            return None;
+        }
+        self.composio.begin();
+        Some(SettingsCall::Composio(ComposioCall::Load))
+    }
+
+    /// `r` after `composio.status` failed: asks once more, and nothing while it is on its way.
+    pub fn composio_retry(&mut self, api_level: u32) -> Option<SettingsCall> {
+        if self.composio.loading {
+            return None;
+        }
+        self.composio.asked = false;
+        self.composio_load(api_level)
+    }
+
     /// A `connect.changed` event: the status moved on.
     pub fn note_connect_status(&mut self, status: &ConnectStatus) {
         let default = self
@@ -937,6 +993,7 @@ impl Settings {
             view.api_level >= HARNESS_API_LEVEL,
             view.api_level >= UPDATE_API_LEVEL,
             view.api_level >= OPENROUTER_API_LEVEL,
+            view.api_level >= COMPOSIO_API_LEVEL,
         )
     }
 
@@ -944,7 +1001,7 @@ impl Settings {
     fn reload_basic(&mut self) -> Vec<SettingsCall> {
         self.devices.asked = false;
         self.connect.asked = false;
-        self.open_calls_for(self.section, false, false, false)
+        self.open_calls_for(self.section, false, false, false, false)
     }
 
     fn open_calls_for(
@@ -953,6 +1010,7 @@ impl Settings {
         tools_ok: bool,
         updates_ok: bool,
         openrouter_ok: bool,
+        composio_ok: bool,
     ) -> Vec<SettingsCall> {
         let mut calls = Vec::new();
         let wants_devices = matches!(section, Section::Overview | Section::Device);
@@ -981,6 +1039,12 @@ impl Settings {
             self.openrouter.begin();
             calls.push(SettingsCall::OpenRouter(OpenRouterCall::Load));
         }
+        let wants_composio =
+            matches!(section, Section::Overview | Section::Composio) && composio_ok;
+        if wants_composio && !self.composio.asked {
+            self.composio.begin();
+            calls.push(SettingsCall::Composio(ComposioCall::Load));
+        }
         calls
     }
 
@@ -991,6 +1055,7 @@ impl Settings {
         self.tools.asked = false;
         self.updates.asked = false;
         self.openrouter.asked = false;
+        self.composio.asked = false;
         self.open_calls(self.section, view)
     }
 
@@ -1213,6 +1278,54 @@ impl Settings {
                     }
                 }
             }
+            SettingsResult::Composio(asked, result) => {
+                if asked != ComposioAsked::Load {
+                    self.composio_busy = false;
+                }
+                match (asked, result) {
+                    (_, Ok(answer)) => {
+                        if !matches!(asked, ComposioAsked::Load | ComposioAsked::Test) {
+                            self.close_overlay();
+                        }
+                        applied.notice =
+                            match asked {
+                                ComposioAsked::SetKey => {
+                                    Some("Key saved and verified with Composio.".into())
+                                }
+                                ComposioAsked::Remove => Some("Composio key removed.".into()),
+                                ComposioAsked::Test if answer.test_ok == Some(true) => {
+                                    Some("Key is working.".into())
+                                }
+                                ComposioAsked::Test => {
+                                    Some(answer.status.error.clone().unwrap_or_else(|| {
+                                        "Composio rejected the saved key.".into()
+                                    }))
+                                }
+                                ComposioAsked::Load | ComposioAsked::SetTriggers(_) => None,
+                            };
+                        self.note_composio_status(&answer.status);
+                    }
+                    (ComposioAsked::Load, Err(message)) => {
+                        self.composio.done(Err(message), "the Composio key's state");
+                    }
+                    (ComposioAsked::SetKey, Err(message)) => self.fail_overlay_with_secrets(
+                        &or_words(message, "Could not save the Composio API key."),
+                    ),
+                    (ComposioAsked::Remove, Err(message)) => {
+                        self.fail_overlay(&or_words(message, "Could not remove the Composio key."))
+                    }
+                    (ComposioAsked::SetTriggers(false), Err(message)) => {
+                        self.fail_overlay(&or_words(message, "Could not turn off triggers."))
+                    }
+                    (ComposioAsked::SetTriggers(true), Err(message)) => {
+                        applied.notice = Some(or_words(message, "Could not turn on triggers."));
+                    }
+                    (ComposioAsked::Test, Err(message)) => {
+                        applied.notice =
+                            Some(or_words(message, "Could not test the Composio key."));
+                    }
+                }
+            }
             SettingsResult::Tool {
                 harness,
                 action,
@@ -1379,6 +1492,7 @@ impl Settings {
             (Section::Tools, _) => self.tools_key(key, view),
             (Section::Updates, _) => self.updates_key(key, view),
             (Section::OpenRouter, _) => self.openrouter_key(key, view),
+            (Section::Composio, _) => self.composio_key(key, view),
         }
     }
 
@@ -1722,6 +1836,73 @@ impl Settings {
         }
     }
 
+    /// `s` Set or Replace key, `t` Test key, `x` Remove key (behind a question), and from API
+    /// level 12 `g` turns triggers on, or off behind a question (`ComposioCard.tsx`). Enter and
+    /// Space do nothing here. A remembered computer shows the state only.
+    fn composio_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
+        let KeyCode::Char(ch @ ('s' | 't' | 'x' | 'g')) = key.code else {
+            return None;
+        };
+        if view.remote {
+            return Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()));
+        }
+        let status = self.composio.data.clone()?;
+        let set = status.key.set;
+        if self.composio_busy {
+            return Some(SettingsEffect::Handled);
+        }
+        match ch {
+            's' => {
+                self.overlay = Some(Overlay::Form(Box::new(composio_form(set))));
+                Some(SettingsEffect::Handled)
+            }
+            't' if set => {
+                self.composio_busy = true;
+                self.latch = Some(key.code);
+                Some(SettingsEffect::Calls(vec![SettingsCall::Composio(
+                    ComposioCall::Test,
+                )]))
+            }
+            'x' if set => {
+                self.overlay = Some(Overlay::Confirm(Confirm::new(
+                    ConfirmKind::RemoveComposioKey,
+                    crate::composio::REMOVE_TITLE,
+                    crate::composio::REMOVE_BODY,
+                    "Confirm remove",
+                    "Removing…",
+                )));
+                Some(SettingsEffect::Handled)
+            }
+            'g' if set && view.api_level >= TRIGGERS_API_LEVEL => {
+                let triggers = &status.triggers;
+                if triggers.on {
+                    self.overlay = Some(Overlay::Confirm(Confirm::new(
+                        ConfirmKind::TriggersOff,
+                        crate::composio::OFF_TITLE,
+                        crate::composio::OFF_BODY,
+                        "Turn them off",
+                        "Turning off…",
+                    )));
+                    Some(SettingsEffect::Handled)
+                } else if triggers.linked {
+                    self.composio_busy = true;
+                    self.latch = Some(key.code);
+                    Some(SettingsEffect::Calls(vec![SettingsCall::Composio(
+                        ComposioCall::SetTriggers(true),
+                    )]))
+                } else {
+                    Some(SettingsEffect::Notice(
+                        crate::composio::triggers_words(triggers).into(),
+                    ))
+                }
+            }
+            'g' => Some(SettingsEffect::Handled),
+            _ => Some(SettingsEffect::Notice(
+                "No Composio key is set. Press s to add one.".into(),
+            )),
+        }
+    }
+
     fn tools_key(&mut self, key: KeyEvent, view: &SettingsView<'_>) -> Option<SettingsEffect> {
         let len = self.tools.data.as_ref().map_or(0, Vec::len);
         if self.walk(key.code, len) {
@@ -1863,6 +2044,18 @@ impl Settings {
                                 OpenRouterCall::Remove,
                             )])
                         }
+                        ConfirmKind::RemoveComposioKey => {
+                            self.composio_busy = true;
+                            SettingsEffect::Calls(vec![SettingsCall::Composio(
+                                ComposioCall::Remove,
+                            )])
+                        }
+                        ConfirmKind::TriggersOff => {
+                            self.composio_busy = true;
+                            SettingsEffect::Calls(vec![SettingsCall::Composio(
+                                ComposioCall::SetTriggers(false),
+                            )])
+                        }
                     };
                     self.overlay = Some(Overlay::Confirm(confirm));
                     effect
@@ -1923,6 +2116,26 @@ impl Settings {
                                     // The server trims it; nothing else is done to it here.
                                     SettingsEffect::Calls(vec![SettingsCall::OpenRouter(
                                         OpenRouterCall::SetKey(key),
+                                    )])
+                                }
+                                None => SettingsEffect::Handled,
+                            }
+                        }
+                    }
+                    AddKind::ComposioKey => {
+                        let empty = form
+                            .secret_mut(0)
+                            .is_none_or(|s| s.reveal().trim().is_empty());
+                        if empty {
+                            form.reject("Paste your Composio API key.");
+                            SettingsEffect::Handled
+                        } else {
+                            match form.secret_mut(0).map(Masked::take) {
+                                Some(key) => {
+                                    self.composio_busy = true;
+                                    // The server trims it; nothing else is done to it here.
+                                    SettingsEffect::Calls(vec![SettingsCall::Composio(
+                                        ComposioCall::SetKey(key),
                                     )])
                                 }
                                 None => SettingsEffect::Handled,
@@ -2052,6 +2265,31 @@ pub fn openrouter_form(replacing: bool) -> Form<AddKind> {
         "Save and test key",
         "Checking…",
     )
+}
+
+/// Settings → Composio: Save and test key, or Replace key (`ComposioCard.tsx`).
+pub fn composio_form(replacing: bool) -> Form<AddKind> {
+    Form::new(
+        AddKind::ComposioKey,
+        if replacing {
+            "Replace the Composio key"
+        } else {
+            "Add your Composio API key"
+        },
+        crate::composio::KEY_HINT,
+        vec![FormField::secret("Composio API key", None, false)],
+        "Save and test key",
+        "Checking…",
+    )
+}
+
+/// A failure's words, or the app's own when the server said nothing.
+fn or_words(message: String, fallback: &str) -> String {
+    if message.trim().is_empty() {
+        fallback.to_owned()
+    } else {
+        message
+    }
 }
 
 pub fn add_form() -> Form<AddKind> {
@@ -3088,6 +3326,206 @@ mod tests {
         let remote = view_at(13, true);
         let mut s = openrouter_open(true);
         for ch in ['s', 't', 'x'] {
+            assert_eq!(
+                s.on_key(press(KeyCode::Char(ch)), &remote),
+                Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()))
+            );
+        }
+        assert!(s.overlay.is_none());
+    }
+
+    // ---- Composio (plan/11, milestone 7) -----------------------------------------------
+
+    fn composio_open(set: bool, on: bool, linked: bool) -> Settings {
+        let mut s = Settings::default();
+        s.section = Section::Composio;
+        s.note_composio_status(&ComposioStatus {
+            key: zerohead_core::ComposioKeyState { set },
+            verified_at: None,
+            error: None,
+            triggers: zerohead_core::TriggersStatus {
+                on,
+                linked,
+                since: None,
+            },
+        });
+        s
+    }
+
+    #[test]
+    fn composio_exists_only_from_api_level_11_on_i() {
+        let at = |level| overview_rows(&view_at(level, false));
+        assert!(
+            at(11)
+                .iter()
+                .any(|(s, k)| *s == Section::Composio && *k == 'i')
+        );
+        assert!(at(10).iter().all(|(s, _)| *s != Section::Composio));
+        let mut s = Settings::default();
+        s.on_key(press(KeyCode::Char('i')), &view_at(11, false));
+        assert_eq!(s.section, Section::Composio);
+        let mut s = Settings::default();
+        assert!(
+            !s.open_calls(Section::Composio, &view_at(10, false))
+                .contains(&SettingsCall::Composio(ComposioCall::Load))
+        );
+        let mut s = Settings::default();
+        let calls = s.open_calls(Section::Composio, &view_at(11, false));
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| **c == SettingsCall::Composio(ComposioCall::Load))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn the_composio_key_is_typed_masked_and_sent_once_then_gone() {
+        let v = view_at(11, false);
+        let mut s = composio_open(false, false, false);
+        s.on_key(press(KeyCode::Char('s')), &v);
+        let typed = ["made", "up", "composio", "key"].join("-");
+        {
+            let Some(Overlay::Form(form)) = s.overlay.as_mut() else {
+                panic!("no form")
+            };
+            for ch in typed.chars() {
+                form.secret_mut(0).unwrap().push_for_test(ch);
+            }
+            assert!(!format!("{form:?}").contains(&typed));
+        }
+        assert_eq!(
+            s.on_key(press(KeyCode::Enter), &v),
+            Some(SettingsEffect::Handled)
+        );
+        s.on_key(press(KeyCode::Tab), &v);
+        let mut sent = Vec::new();
+        for _ in 0..5 {
+            sent.extend(calls_of(s.on_key(press(KeyCode::Enter), &v)));
+        }
+        assert_eq!(sent.len(), 1);
+        let SettingsCall::Composio(ComposioCall::SetKey(key)) = &sent[0] else {
+            panic!("{sent:?}")
+        };
+        assert_eq!(key.expose(), typed);
+        assert!(
+            !format!("{s:?}").contains(&typed),
+            "the state prints the key"
+        );
+        let Some(Overlay::Form(form)) = s.overlay.as_mut() else {
+            panic!("no form")
+        };
+        assert!(form.secret_mut(0).unwrap().is_empty());
+        // Saved: the form closes and says so in the app's words.
+        let applied = s.apply(SettingsResult::Composio(
+            ComposioAsked::SetKey,
+            Ok(ComposioAnswer {
+                status: composio_open(true, false, false).composio.data.unwrap(),
+                test_ok: None,
+            }),
+        ));
+        assert!(s.overlay.is_none());
+        assert_eq!(
+            applied.notice.as_deref(),
+            Some("Key saved and verified with Composio.")
+        );
+    }
+
+    #[test]
+    fn composio_test_and_remove_use_the_apps_words() {
+        let v = view_at(11, false);
+        let mut s = composio_open(true, false, false);
+        assert_eq!(
+            calls_of(s.on_key(press(KeyCode::Char('t')), &v)),
+            vec![SettingsCall::Composio(ComposioCall::Test)]
+        );
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('t')), &v),
+            Some(SettingsEffect::Handled)
+        );
+        let status = s.composio.data.clone().unwrap();
+        let applied = s.apply(SettingsResult::Composio(
+            ComposioAsked::Test,
+            Ok(ComposioAnswer {
+                status: status.clone(),
+                test_ok: Some(true),
+            }),
+        ));
+        assert_eq!(applied.notice.as_deref(), Some("Key is working."));
+        let applied = s.apply(SettingsResult::Composio(
+            ComposioAsked::Test,
+            Ok(ComposioAnswer {
+                status,
+                test_ok: Some(false),
+            }),
+        ));
+        assert_eq!(
+            applied.notice.as_deref(),
+            Some("Composio rejected the saved key.")
+        );
+
+        s.latch = None;
+        s.on_key(press(KeyCode::Char('x')), &v);
+        let Some(Overlay::Confirm(confirm)) = s.overlay.as_ref() else {
+            panic!("no question")
+        };
+        assert_eq!(confirm.title, crate::composio::REMOVE_TITLE);
+        assert_eq!(
+            s.on_key(press(KeyCode::Enter), &v),
+            Some(SettingsEffect::Handled)
+        );
+        assert!(s.overlay.is_none(), "Enter on Go back only closes");
+        s.latch = None;
+        s.on_key(press(KeyCode::Char('x')), &v);
+        s.on_key(press(KeyCode::Left), &v);
+        assert_eq!(
+            calls_of(s.on_key(press(KeyCode::Enter), &v)),
+            vec![SettingsCall::Composio(ComposioCall::Remove)]
+        );
+    }
+
+    #[test]
+    fn triggers_turn_on_at_once_and_off_only_after_a_question() {
+        let v = view_at(12, false);
+        // Off and linked: `g` turns them on, once.
+        let mut s = composio_open(true, false, true);
+        assert_eq!(
+            calls_of(s.on_key(press(KeyCode::Char('g')), &v)),
+            vec![SettingsCall::Composio(ComposioCall::SetTriggers(true))]
+        );
+        assert_eq!(
+            s.on_key(press(KeyCode::Char('g')), &v),
+            Some(SettingsEffect::Handled)
+        );
+        // On: `g` asks first, in the app's words, starting on Go back.
+        let mut s = composio_open(true, true, true);
+        s.on_key(press(KeyCode::Char('g')), &v);
+        let Some(Overlay::Confirm(confirm)) = s.overlay.as_ref() else {
+            panic!("no question")
+        };
+        assert_eq!(confirm.title, crate::composio::OFF_TITLE);
+        assert_eq!(confirm.body, crate::composio::OFF_BODY);
+        s.on_key(press(KeyCode::Left), &v);
+        assert_eq!(
+            calls_of(s.on_key(press(KeyCode::Enter), &v)),
+            vec![SettingsCall::Composio(ComposioCall::SetTriggers(false))]
+        );
+        // Not linked: nothing to switch. Below level 12: no triggers at all.
+        let mut s = composio_open(true, false, false);
+        assert!(calls_of(s.on_key(press(KeyCode::Char('g')), &v)).is_empty());
+        let mut s = composio_open(true, false, true);
+        assert!(calls_of(s.on_key(press(KeyCode::Char('g')), &view_at(11, false))).is_empty());
+        // No key: no triggers either (the app shows them only with a key).
+        let mut s = composio_open(false, false, true);
+        assert!(calls_of(s.on_key(press(KeyCode::Char('g')), &v)).is_empty());
+    }
+
+    #[test]
+    fn a_remote_session_sees_composio_and_changes_nothing() {
+        let remote = view_at(12, true);
+        let mut s = composio_open(true, true, true);
+        for ch in ['s', 't', 'x', 'g'] {
             assert_eq!(
                 s.on_key(press(KeyCode::Char(ch)), &remote),
                 Some(SettingsEffect::Notice(ON_THE_COMPUTER.into()))

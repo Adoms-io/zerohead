@@ -45,7 +45,7 @@ use zerohead_core::{
 
 use crate::TuiError;
 use crate::auth;
-use crate::state::{self, CompanyData, ConnectorLabel, unconnected_tools};
+use crate::state::{self, CompanyData, unconnected_tools};
 
 const SEEN_MARK_API_LEVEL: u32 = 2;
 const TASK_COSTS_API_LEVEL: u32 = 3;
@@ -813,7 +813,8 @@ impl RpcClient {
             data.deleted_agents = res.agents.into_iter().map(state::as_deleted).collect();
         }
 
-        // Names only. A failure is not an incomplete company and does not wake anything.
+        // Names, and Home's expired Composio accounts. A failure is not an incomplete company
+        // and does not wake anything.
         if let Ok(res) = self
             .call::<_, ConnectorsListResult>(
                 "connectors.list",
@@ -823,14 +824,21 @@ impl RpcClient {
             )
             .await
         {
-            data.connectors = res
-                .connectors
-                .into_iter()
-                .map(|connector| ConnectorLabel {
-                    slug: connector.slug,
-                    name: connector.name,
-                })
-                .collect();
+            data.connectors = res.connectors;
+        }
+        // Home's triggers held at their cap (API level 12). A failure leaves Home quiet about it.
+        if api_level >= crate::composio::TRIGGERS_API_LEVEL
+            && let Ok(res) = self
+                .call::<_, zerohead_core::triggers::TriggersListResult>(
+                    "triggers.list",
+                    &zerohead_core::triggers::TriggersListParams {
+                        company_id: company_id.clone(),
+                        connector_id: None,
+                    },
+                )
+                .await
+        {
+            data.triggers = res.triggers;
         }
 
         // Load logs for currently running runs so Home can show each run's latest step.

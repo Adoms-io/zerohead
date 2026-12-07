@@ -10,22 +10,29 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use zerohead_core::composio::{ComposioConnectParams, ComposioStatus, ComposioToolkit};
 use zerohead_core::connectors::{
     Connector, ConnectorApproval, ConnectorAuth, ConnectorCall, ConnectorCallStatus,
     ConnectorGrant, ConnectorGrantResult, ConnectorGrantScope, ConnectorPreset,
-    ConnectorPresetStatus, ConnectorResult, ConnectorTestResult, ConnectorsCallsParams,
-    ConnectorsCallsResult, ConnectorsCreateParams, ConnectorsDeleteParams, ConnectorsGrantParams,
-    ConnectorsGrantsParams, ConnectorsGrantsResult, ConnectorsListParams, ConnectorsListResult,
-    ConnectorsPresetsResult, ConnectorsRevokeParams, ConnectorsSetCredentialParams,
-    ConnectorsSetToolApprovalParams, ConnectorsTestParams, ConnectorsUpdateParams, Credential,
+    ConnectorPresetStatus, ConnectorResult, ConnectorTestResult, ConnectorToolInfo,
+    ConnectorsCallsParams, ConnectorsCallsResult, ConnectorsCreateParams, ConnectorsDeleteParams,
+    ConnectorsGrantParams, ConnectorsGrantsParams, ConnectorsGrantsResult, ConnectorsListParams,
+    ConnectorsListResult, ConnectorsPresetsResult, ConnectorsRevokeParams,
+    ConnectorsSetCredentialParams, ConnectorsSetToolApprovalParams, ConnectorsTestParams,
+    ConnectorsUpdateParams, Credential,
 };
 use zerohead_core::rpc::Empty;
-use zerohead_core::{Agent, AgentId, CompanyId, ConnectorCallId, ConnectorId, ErrorCode, Event};
+use zerohead_core::{
+    Agent, AgentId, CompanyId, ConnectorCallId, ConnectorId, ErrorCode, Event, TriggerId,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::client::RpcClient;
+use crate::composio::toolkit_needs_api_key;
+use crate::composio_app::{AppCall, AppResult, AppState, Load, PageView, TypePick, is_composio};
 use crate::confirm::{Confirm, ConfirmKey};
 use crate::keys::{WritesOnPress, cycle, edit_line as edit_text, enter_next};
+use crate::triggers::TriggerForm;
 
 /// The calls page of the app.
 pub const CALLS_PAGE: u32 = 20;
@@ -244,6 +251,42 @@ fn is_cycle_key(code: KeyCode) -> Option<bool> {
 pub enum AddStep {
     Choose,
     Fields,
+    /// A Composio app was chosen: its API key when it takes one, then Connect.
+    App,
+}
+
+/// One row of the Choose step: Composio's apps first, as in the app, then the presets, then
+/// any other MCP server.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChooseRow {
+    /// No Composio key yet: this row opens Settings → Composio.
+    Settings,
+    Toolkit(ComposioToolkit),
+    Preset(ConnectorPreset),
+    Custom,
+}
+
+pub fn choose_rows(c: &Connectors, page: &PageView<'_>) -> Vec<ChooseRow> {
+    let mut rows = Vec::new();
+    if page.has_composio() {
+        match page.composio {
+            Some(status) if !status.key.set => rows.push(ChooseRow::Settings),
+            Some(_) => {
+                if let Some(Load::Done(list)) = c.app.toolkits.as_ref() {
+                    rows.extend(
+                        crate::composio::shown_toolkits(list, &c.app.toolkits_search)
+                            .into_iter()
+                            .cloned()
+                            .map(ChooseRow::Toolkit),
+                    );
+                }
+            }
+            None => {}
+        }
+    }
+    rows.extend(c.presets.iter().flatten().cloned().map(ChooseRow::Preset));
+    rows.push(ChooseRow::Custom);
+    rows
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,13 +298,17 @@ pub enum AddFocus {
     Auth,
     HeaderName,
     Credential,
+    /// A Composio app's own API key.
+    AppKey,
     Add,
+    /// "Connect <app>".
+    Connect,
     Back,
 }
 
 impl WritesOnPress for AddFocus {
     fn writes(self) -> bool {
-        self == Self::Add
+        matches!(self, Self::Add | Self::Connect)
     }
 }
 
@@ -289,11 +336,30 @@ pub struct AddFlow {
     pub error: Option<String>,
     pub submitting: bool,
     pub held: bool,
+    /// `/` on the Choose step: the search of Composio's apps being typed.
+    pub searching: bool,
+    pub search: String,
+    /// The Composio app chosen (`AddStep::App`).
+    pub toolkit: Option<ComposioToolkit>,
+    /// Its API key, when it takes one. Gone once sent, as the credential is.
+    pub app_key: Masked,
+    pub app_key_sent: bool,
+}
+
+impl Default for AddFlow {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AddFlow {
     fn new() -> Self {
         Self {
+            searching: false,
+            search: String::new(),
+            toolkit: None,
+            app_key: Masked::default(),
+            app_key_sent: false,
             step: AddStep::Choose,
             choose_index: 0,
             preset: None,
@@ -320,8 +386,19 @@ impl AddFlow {
         }
     }
 
+    pub fn app_needs_key(&self) -> bool {
+        self.toolkit.as_ref().is_some_and(toolkit_needs_api_key)
+    }
+
     pub fn ring(&self) -> Vec<AddFocus> {
         let mut ring = Vec::new();
+        if self.step == AddStep::App {
+            if self.app_needs_key() {
+                ring.push(AddFocus::AppKey);
+            }
+            ring.extend([AddFocus::Connect, AddFocus::Back]);
+            return ring;
+        }
         match &self.preset {
             Some(preset) => {
                 if preset.servers.len() > 1 {
@@ -375,6 +452,57 @@ impl AddFlow {
         self.error = None;
         self.credential.wipe();
         self.credential_sent = false;
+        self.toolkit = None;
+        self.app_key.wipe();
+        self.app_key_sent = false;
+    }
+
+    /// A Composio app was chosen. The focus starts on its key, or on Back: Tab reaches Connect.
+    fn open_app(&mut self, toolkit: ComposioToolkit) {
+        self.step = AddStep::App;
+        self.toolkit = Some(toolkit);
+        self.error = None;
+        self.app_key.wipe();
+        self.app_key_sent = false;
+        self.focus = if self.app_needs_key() {
+            AddFocus::AppKey
+        } else {
+            AddFocus::Back
+        };
+    }
+
+    /// Moves an API-key app's key into the call; the field is empty afterwards.
+    fn submit_app(&mut self, company_id: &CompanyId) -> Option<ComposioConnectParams> {
+        self.error = None;
+        let toolkit = self.toolkit.clone()?;
+        let needs = self.app_needs_key();
+        if needs && self.app_key.reveal().trim().is_empty() {
+            self.error = Some(format!(
+                "Type the {} API key.",
+                crate::memory_ui::clean(&toolkit.name)
+            ));
+            return None;
+        }
+        let api_key = needs.then(|| self.app_key.take());
+        self.app_key_sent = needs;
+        self.submitting = true;
+        self.held = true;
+        Some(ComposioConnectParams {
+            company_id: company_id.clone(),
+            toolkit: toolkit.slug,
+            name: Some(toolkit.name),
+            slug: None,
+            api_key,
+        })
+    }
+
+    pub fn fail_app(&mut self, message: &str) {
+        self.submitting = false;
+        self.error = Some(if self.app_key_sent {
+            format!("{message} The API key is not kept here; type it again.")
+        } else {
+            message.to_owned()
+        });
     }
 
     pub fn fail(&mut self, message: &str) {
@@ -491,6 +619,11 @@ pub struct GrantForm {
     /// Every tool of the connector, or only the named ones.
     pub whole: bool,
     pub tools: String,
+    /// A Composio app's tools, read-only first: the owner picks from them instead of typing.
+    pub picker: Option<Vec<ConnectorToolInfo>>,
+    pub picked: BTreeSet<String>,
+    pub filter: String,
+    pub pick_index: usize,
     pub focus: GrantFocus,
     pub error: Option<String>,
     pub submitting: bool,
@@ -504,6 +637,86 @@ impl WritesOnPress for GrantFocus {
 }
 
 impl GrantForm {
+    /// A Composio app's grant starts on the tools the owner names, as in the app, even while
+    /// its tools load (then they are typed): it never starts on every tool.
+    pub(crate) fn new(
+        connector_id: ConnectorId,
+        is_composio: bool,
+        picker: Option<Vec<ConnectorToolInfo>>,
+    ) -> Self {
+        Self {
+            connector_id,
+            agent_index: None,
+            whole: !is_composio,
+            tools: String::new(),
+            picker,
+            picked: BTreeSet::new(),
+            filter: String::new(),
+            pick_index: 0,
+            focus: GrantFocus::Agent,
+            error: None,
+            submitting: false,
+            held: false,
+        }
+    }
+
+    /// The picker's tools that match what is typed, by name or description.
+    pub fn shown_tools(&self) -> Vec<&ConnectorToolInfo> {
+        let q = self.filter.trim().to_lowercase();
+        self.picker
+            .iter()
+            .flatten()
+            .filter(|t| {
+                q.is_empty()
+                    || t.name.to_lowercase().contains(&q)
+                    || t.description.to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    /// Up and Down move in the list, Space picks, Ctrl-A takes the read-only tools, Ctrl-X
+    /// clears, any other character filters. `false` leaves the key to the form.
+    fn picker_key(&mut self, key: KeyEvent) -> bool {
+        if self.focus != GrantFocus::Tools || self.picker.is_none() {
+            return false;
+        }
+        let count = self.shown_tools().len();
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Up => self.pick_index = self.pick_index.saturating_sub(1),
+            KeyCode::Down => self.pick_index = (self.pick_index + 1).min(count.saturating_sub(1)),
+            KeyCode::Char(' ') => {
+                if let Some(name) = self
+                    .shown_tools()
+                    .get(self.pick_index)
+                    .map(|t| t.name.clone())
+                    && !self.picked.remove(&name)
+                {
+                    self.picked.insert(name);
+                }
+            }
+            KeyCode::Char('a') if ctrl => {
+                self.picked = self
+                    .picker
+                    .iter()
+                    .flatten()
+                    .filter(|t| t.read_only)
+                    .map(|t| t.name.clone())
+                    .collect();
+            }
+            KeyCode::Char('x') if ctrl => self.picked.clear(),
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Enter | KeyCode::Esc => return false,
+            _ => {
+                if !edit_text(&mut self.filter, key, 64) {
+                    return false;
+                }
+                self.pick_index = 0;
+            }
+        }
+        self.error = None;
+        true
+    }
+
     fn ring(&self) -> Vec<GrantFocus> {
         let mut ring = vec![GrantFocus::Agent, GrantFocus::Scope];
         if !self.whole {
@@ -551,9 +764,17 @@ impl GrantForm {
         let scope = if self.whole {
             ConnectorGrantScope::Connector
         } else {
-            let tools = parse_tool_names(&self.tools);
+            let tools = if self.picker.is_some() {
+                self.picked.clone()
+            } else {
+                parse_tool_names(&self.tools)
+            };
             if tools.is_empty() {
-                self.error = Some("Name at least one tool, or grant the whole connector.".into());
+                self.error = Some(if self.picker.is_some() {
+                    "Pick at least one tool, or grant the whole connector.".into()
+                } else {
+                    "Name at least one tool, or grant the whole connector.".into()
+                });
                 return None;
             }
             ConnectorGrantScope::Tools(tools)
@@ -678,14 +899,23 @@ pub enum ConnConfirm {
         connector_id: ConnectorId,
         tool: String,
     },
+    /// A Composio app's account (`composio.disconnect`).
+    Disconnect {
+        connector_id: ConnectorId,
+    },
+    DeleteTrigger {
+        trigger_id: TriggerId,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub enum ConnOverlay {
     Add(Box<AddFlow>),
-    Grant(GrantForm),
+    Grant(Box<GrantForm>),
     Replace(Box<ReplaceForm>),
     Confirm(Confirm<ConnConfirm>),
+    TriggerTypes(TypePick),
+    Trigger(Box<TriggerForm>),
 }
 
 #[derive(Debug, Clone)]
@@ -709,6 +939,7 @@ pub struct CallLog {
 pub enum DetailRow {
     Tool(String),
     Grant(AgentId),
+    Trigger(TriggerId),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -728,6 +959,8 @@ pub struct Connectors {
     pub overlay: Option<ConnOverlay>,
     /// The key that sent the last call. The same key is ignored until another one arrives.
     pub latch: Option<KeyCode>,
+    /// Composio's apps, their pages and triggers (`composio_app.rs`).
+    pub app: AppState,
 }
 
 impl Connectors {
@@ -763,14 +996,57 @@ impl Connectors {
             return Vec::new();
         };
         let mut rows = Vec::new();
-        if let Some(TestState::Done(result)) = self.tests.get(id) {
+        if self.open_connector().is_some_and(is_composio) {
+            // A Composio app's tools come from Composio, read-only first; there is no test.
+            if let Some(Load::Done(found)) = self.app.tools.get(id) {
+                rows.extend(found.tools.iter().map(|t| DetailRow::Tool(t.name.clone())));
+            }
+        } else if let Some(TestState::Done(result)) = self.tests.get(id) {
             rows.extend(result.tools.iter().map(|t| DetailRow::Tool(t.name.clone())));
         }
         rows.extend(
             self.grants_of(id)
                 .map(|g| DetailRow::Grant(g.agent_id.clone())),
         );
+        rows.extend(
+            self.app
+                .triggers_of(id)
+                .iter()
+                .map(|t| DetailRow::Trigger(t.id.clone())),
+        );
         rows
+    }
+
+    /// What one connector's page asks for when it opens: its call log, and an app's tools,
+    /// the month's calls and its triggers.
+    pub fn open_calls(&mut self, page: &PageView<'_>, id: &ConnectorId) -> Vec<ConnCall> {
+        let mut calls = self.ensure_calls(page.company_id, id);
+        if let Some(connector) = self.list.iter().flatten().find(|k| &k.id == id).cloned() {
+            calls.extend(crate::composio_app::page_calls(self, page, &connector));
+        }
+        calls
+    }
+
+    /// Opens one connector's page from elsewhere (Home). `connector` is what the caller knows
+    /// of it while the list is not loaded yet; the page's own reads go at once.
+    pub fn open_page(
+        &mut self,
+        page: &PageView<'_>,
+        id: &ConnectorId,
+        connector: Option<&Connector>,
+    ) -> Vec<ConnCall> {
+        self.overlay = None;
+        self.app.forget_link();
+        self.open = Some(id.clone());
+        self.detail_index = 0;
+        if let Some(i) = self.list.iter().flatten().position(|k| &k.id == id) {
+            self.index = i;
+        }
+        let mut calls = self.ensure_calls(page.company_id, id);
+        if let Some(connector) = connector {
+            calls.extend(crate::composio_app::page_calls(self, page, connector));
+        }
+        calls
     }
 
     /// What the screen needs when it opens: the list, the grants and the presets, once each.
@@ -807,22 +1083,31 @@ impl Connectors {
     }
 
     /// `r`: ask again for what the page shows.
-    pub fn reload(&mut self, company_id: &CompanyId) -> Vec<ConnCall> {
+    pub fn reload(&mut self, page: &PageView<'_>) -> Vec<ConnCall> {
+        let company_id = page.company_id;
+        let open = self.open_connector().cloned();
         self.list = None;
         self.list_loading = false;
         self.grants = None;
         self.presets = None;
         self.presets_loading = false;
+        crate::composio_app::forget_loaded(self);
         let mut calls = self.ensure_loaded(company_id);
-        if let Some(id) = self.open.clone() {
-            self.calls.remove(&id);
-            calls.extend(self.ensure_calls(company_id, &id));
+        if let Some(connector) = open {
+            self.calls.remove(&connector.id);
+            calls.extend(self.ensure_calls(company_id, &connector.id));
+            calls.extend(crate::composio_app::page_calls(self, page, &connector));
+        }
+        calls.extend(crate::composio_app::ensure_accounts(self, page));
+        if matches!(self.overlay, Some(ConnOverlay::Add(_))) {
+            calls.extend(crate::composio_app::ensure_toolkits(self, page));
         }
         calls
     }
 
     /// Keeps what is on screen honest from the server's events, without asking again.
     pub fn note_event(&mut self, event: &Event) {
+        self.app.note_event(event);
         match event {
             Event::ConnectorCreated { connector } | Event::ConnectorUpdated { connector } => {
                 if let Some(list) = self.list.as_mut() {
@@ -882,11 +1167,18 @@ impl Connectors {
         self.open = None;
         self.detail_index = 0;
         self.overlay = None;
+        // A sign-in link is only on its app's page.
+        self.app.forget_link();
+        self.app.events_open = None;
     }
 
     pub fn leave(&mut self) {
         self.close_detail();
         self.latch = None;
+    }
+
+    pub(crate) fn clamp_rows(&mut self) {
+        self.clamp();
     }
 
     fn clamp(&mut self) {
@@ -939,6 +1231,21 @@ pub enum ConnCall {
     Grant(ConnectorsGrantParams),
     Revoke(ConnectorsRevokeParams),
     Delete(ConnectorsDeleteParams),
+    /// `composio.*` and `triggers.*` for a company (`composio_app.rs`).
+    App(AppCall),
+}
+
+impl ConnCall {
+    /// A call that changes something, which a held key must not send twice.
+    pub fn writes(&self) -> bool {
+        match self {
+            ConnCall::List(_) | ConnCall::Presets | ConnCall::Grants(_) | ConnCall::Calls(_) => {
+                false
+            }
+            ConnCall::App(call) => call.writes(),
+            _ => true,
+        }
+    }
 }
 
 type Coded = (Option<ErrorCode>, String);
@@ -976,11 +1283,13 @@ pub enum ConnResult {
         connector_id: ConnectorId,
         result: Result<(), Coded>,
     },
+    App(AppResult),
 }
 
 pub async fn execute(client: &RpcClient, call: ConnCall) -> ConnResult {
     use crate::{format_tui_error as fe, rpc_code_and_message as coded};
     match call {
+        ConnCall::App(call) => ConnResult::App(crate::composio_app::execute(client, call).await),
         ConnCall::List(p) => ConnResult::List(
             client
                 .call::<_, ConnectorsListResult>("connectors.list", &p)
@@ -1085,13 +1394,22 @@ fn message_or(message: &str, fallback: &str) -> String {
     }
 }
 
-pub fn apply(c: &mut Connectors, company_id: &CompanyId, result: ConnResult) -> Applied {
+pub fn apply(c: &mut Connectors, page: &PageView<'_>, result: ConnResult) -> Applied {
+    let company_id = page.company_id;
     let mut applied = Applied::default();
     match result {
+        ConnResult::App(result) => return crate::composio_app::apply(c, page, result),
         ConnResult::List(result) => {
             c.list_loading = false;
             match result {
                 Ok(list) => {
+                    if let Some(i) = c
+                        .open
+                        .as_ref()
+                        .and_then(|id| list.iter().position(|k| &k.id == id))
+                    {
+                        c.index = i;
+                    }
                     c.list = Some(list);
                     c.list_error = None;
                     c.clamp();
@@ -1332,6 +1650,19 @@ pub struct ConnView<'a> {
     pub agents: &'a [Agent],
     /// Every agent a record may name (an archived agent's grant stays, inert).
     pub known: &'a [Agent],
+    pub api_level: u32,
+    /// `composio.status`, once it has come (Settings keeps it).
+    pub composio: Option<&'a ComposioStatus>,
+}
+
+impl ConnView<'_> {
+    pub fn page(&self) -> PageView<'_> {
+        PageView {
+            company_id: self.company_id,
+            api_level: self.api_level,
+            composio: self.composio,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1341,6 +1672,10 @@ pub enum ConnEffect {
     Calls(Vec<ConnCall>),
     /// `r`: reload the company snapshot and these.
     Reload(Vec<ConnCall>),
+    /// No Composio key yet: open Settings → Composio.
+    OpenComposioSettings,
+    /// `composio.status` failed: ask for it once more.
+    RetryComposioStatus,
 }
 
 pub fn on_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<ConnEffect> {
@@ -1355,7 +1690,7 @@ pub fn on_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
     }
     if c.overlay.is_some() {
         let effect = overlay_key(c, key, view);
-        if matches!(effect, ConnEffect::Calls(_))
+        if matches!(&effect, ConnEffect::Calls(calls) if calls.iter().any(ConnCall::writes))
             && matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
         {
             c.latch = Some(key.code);
@@ -1369,26 +1704,31 @@ pub fn on_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
     }
 }
 
-fn send(c: &mut Connectors, key: KeyEvent, calls: Vec<ConnCall>) -> ConnEffect {
+pub(crate) fn send(c: &mut Connectors, key: KeyEvent, calls: Vec<ConnCall>) -> ConnEffect {
     c.latch = Some(key.code);
     ConnEffect::Calls(calls)
 }
 
-fn open_add(c: &mut Connectors) -> ConnEffect {
+fn open_add(c: &mut Connectors, view: &ConnView<'_>) -> ConnEffect {
     if c.presets.is_none() {
         return ConnEffect::Notice(match c.presets_error.as_deref() {
             Some(error) => format!("{error} Press r to try again."),
             None => "The presets are still loading.".into(),
         });
     }
-    c.overlay = Some(ConnOverlay::Add(Box::new(AddFlow::new())));
-    ConnEffect::Handled
+    c.overlay = Some(ConnOverlay::Add(Box::default()));
+    let calls = crate::composio_app::ensure_toolkits(c, &view.page());
+    if calls.is_empty() {
+        ConnEffect::Handled
+    } else {
+        ConnEffect::Calls(calls)
+    }
 }
 
 fn list_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<ConnEffect> {
     let count = c.list.as_ref().map_or(0, Vec::len);
     match key.code {
-        KeyCode::Char('r') => Some(ConnEffect::Reload(c.reload(view.company_id))),
+        KeyCode::Char('r') => Some(ConnEffect::Reload(c.reload(&view.page()))),
         KeyCode::Char('j') | KeyCode::Down => {
             c.index = (c.index + 1).min(count.saturating_sub(1));
             Some(ConnEffect::Handled)
@@ -1397,12 +1737,12 @@ fn list_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<Co
             c.index = c.index.saturating_sub(1);
             Some(ConnEffect::Handled)
         }
-        KeyCode::Char('n') => Some(open_add(c)),
+        KeyCode::Char('n') => Some(open_add(c, view)),
         KeyCode::Enter => {
             let connector = c.list.as_ref()?.get(c.index)?.clone();
             c.open = Some(connector.id.clone());
             c.detail_index = 0;
-            let calls = c.ensure_calls(view.company_id, &connector.id);
+            let calls = c.open_calls(&view.page(), &connector.id);
             Some(if calls.is_empty() {
                 ConnEffect::Handled
             } else {
@@ -1436,13 +1776,19 @@ fn delete_confirm(connector: &Connector) -> Confirm<ConnConfirm> {
 
 fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<ConnEffect> {
     let id = c.open.clone()?;
+    if let Some(connector) = c.open_connector().filter(|k| is_composio(k)).cloned()
+        && view.api_level >= crate::composio::COMPOSIO_API_LEVEL
+        && let Some(effect) = crate::composio_app::page_key(c, key, view, &connector)
+    {
+        return Some(effect);
+    }
     let rows = c.detail_rows();
     match key.code {
         KeyCode::Esc | KeyCode::Backspace => {
             c.close_detail();
             Some(ConnEffect::Handled)
         }
-        KeyCode::Char('r') => Some(ConnEffect::Reload(c.reload(view.company_id))),
+        KeyCode::Char('r') => Some(ConnEffect::Reload(c.reload(&view.page()))),
         KeyCode::Char('j') | KeyCode::Down => {
             c.detail_index = (c.detail_index + 1).min(rows.len().saturating_sub(1));
             Some(ConnEffect::Handled)
@@ -1543,16 +1889,17 @@ fn detail_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> Option<
                     "There is no agent to give access to yet.".into(),
                 ));
             }
-            c.overlay = Some(ConnOverlay::Grant(GrantForm {
-                connector_id: id,
-                agent_index: None,
-                whole: true,
-                tools: String::new(),
-                focus: GrantFocus::Agent,
-                error: None,
-                submitting: false,
-                held: false,
-            }));
+            // A Composio app's tools, once loaded, are picked from a list.
+            let composio = c.open_connector().is_some_and(is_composio);
+            let picker = composio
+                .then(|| c.app.tools.get(&id))
+                .flatten()
+                .and_then(Load::done)
+                .map(|found| found.tools.clone())
+                .filter(|tools| !tools.is_empty());
+            c.overlay = Some(ConnOverlay::Grant(Box::new(GrantForm::new(
+                id, composio, picker,
+            ))));
             Some(ConnEffect::Handled)
         }
         KeyCode::Char('x') => {
@@ -1643,7 +1990,19 @@ fn overlay_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> ConnEf
             }
             ConfirmKey::Close => ConnEffect::Handled,
             ConfirmKey::Send => {
+                if let Some(call) =
+                    crate::composio_app::confirmed_call(&confirm.kind, view.company_id)
+                {
+                    if matches!(confirm.kind, ConnConfirm::Disconnect { .. }) {
+                        c.app.busy = true;
+                    }
+                    c.overlay = Some(ConnOverlay::Confirm(confirm));
+                    return ConnEffect::Calls(vec![call]);
+                }
                 let call = match &confirm.kind {
+                    ConnConfirm::Disconnect { .. } | ConnConfirm::DeleteTrigger { .. } => {
+                        return ConnEffect::Handled;
+                    }
                     ConnConfirm::Delete { connector_id, .. } => {
                         ConnCall::Delete(ConnectorsDeleteParams {
                             company_id: view.company_id.clone(),
@@ -1667,8 +2026,10 @@ fn overlay_key(c: &mut Connectors, key: KeyEvent, view: &ConnView<'_>) -> ConnEf
             }
         },
         ConnOverlay::Add(flow) => add_key(c, *flow, key, view),
-        ConnOverlay::Grant(form) => grant_key(c, form, key, view),
+        ConnOverlay::Grant(form) => grant_key(c, *form, key, view),
         ConnOverlay::Replace(form) => replace_key(c, *form, key, view),
+        ConnOverlay::TriggerTypes(pick) => crate::composio_app::types_key(c, pick, key, view),
+        ConnOverlay::Trigger(form) => crate::composio_app::form_key(c, *form, key, view),
     }
 }
 
@@ -1740,27 +2101,99 @@ fn add_key(
         }
         flow.held = false;
     }
-    let presets: &[ConnectorPreset] = c.presets.as_deref().unwrap_or(&[]);
+    let page = view.page();
     let mut effect = ConnEffect::Handled;
     match flow.step {
-        AddStep::Choose => match key.code {
-            KeyCode::Esc => return ConnEffect::Handled,
-            KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
-                flow.choose_index = cycle(flow.choose_index, presets.len() + 1, true);
+        AddStep::Choose if flow.searching => match key.code {
+            KeyCode::Esc => flow.searching = false,
+            KeyCode::Enter => {
+                flow.searching = false;
+                let search = flow.search.trim().to_owned();
+                c.app.toolkits = Some(Load::Loading);
+                effect = ConnEffect::Calls(vec![ConnCall::App(AppCall::Toolkits(
+                    zerohead_core::composio::ComposioToolkitsParams {
+                        search: (!search.is_empty()).then_some(search),
+                    },
+                ))]);
             }
-            KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => {
-                flow.choose_index = cycle(flow.choose_index, presets.len() + 1, false);
+            _ => {
+                edit_text(&mut flow.search, key, 64);
             }
-            KeyCode::Enter => match presets.get(flow.choose_index) {
-                Some(preset) if preset.status == ConnectorPresetStatus::Ready => {
-                    flow.open_fields(Some(preset.clone()));
+        },
+        AddStep::Choose => {
+            let rows = choose_rows(c, &page);
+            match key.code {
+                KeyCode::Esc => return ConnEffect::Handled,
+                KeyCode::Char('j') | KeyCode::Down | KeyCode::Tab => {
+                    flow.choose_index = cycle(flow.choose_index, rows.len(), true);
                 }
-                Some(_) => {
-                    flow.error = Some("This one cannot be added yet.".into());
+                KeyCode::Char('k') | KeyCode::Up | KeyCode::BackTab => {
+                    flow.choose_index = cycle(flow.choose_index, rows.len(), false);
                 }
-                None => flow.open_fields(None),
+                KeyCode::Char('/') if page.key_set() => flow.searching = true,
+                // `composio.status` has not come: r asks again (Settings says whether it failed).
+                KeyCode::Char('r') if page.has_composio() && page.composio.is_none() => {
+                    effect = ConnEffect::RetryComposioStatus;
+                }
+                KeyCode::Enter => match rows.get(flow.choose_index).cloned() {
+                    Some(ChooseRow::Settings) => return ConnEffect::OpenComposioSettings,
+                    Some(ChooseRow::Toolkit(toolkit)) => flow.open_app(toolkit),
+                    Some(ChooseRow::Preset(preset))
+                        if preset.status == ConnectorPresetStatus::Ready =>
+                    {
+                        flow.open_fields(Some(preset));
+                    }
+                    Some(ChooseRow::Preset(_)) => {
+                        flow.error = Some("This one cannot be added yet.".into());
+                    }
+                    Some(ChooseRow::Custom) | None => flow.open_fields(None),
+                },
+                _ => {}
+            }
+            // The key may have become known since the form opened: ask for the apps once.
+            let calls = crate::composio_app::ensure_toolkits(c, &page);
+            if !calls.is_empty() {
+                effect = ConnEffect::Calls(calls);
+            }
+        }
+        AddStep::App => match key.code {
+            KeyCode::Esc => flow.back(),
+            KeyCode::Tab | KeyCode::Down => flow.move_focus(true),
+            KeyCode::BackTab | KeyCode::Up => flow.move_focus(false),
+            // Connect and Back sit side by side: ←/→ move between them, never from the key.
+            KeyCode::Left | KeyCode::Right
+                if matches!(flow.focus, AddFocus::Connect | AddFocus::Back) =>
+            {
+                flow.focus = if flow.focus == AddFocus::Connect {
+                    AddFocus::Back
+                } else {
+                    AddFocus::Connect
+                };
+            }
+            _ => match flow.focus {
+                AddFocus::AppKey => {
+                    if key.code == KeyCode::Enter {
+                        flow.enter_next();
+                    } else if flow.app_key.type_key(key) {
+                        flow.app_key_sent = false;
+                        flow.error = None;
+                    }
+                }
+                AddFocus::Connect => {
+                    if matches!(key.code, KeyCode::Enter | KeyCode::Char(' '))
+                        && let Some(params) = flow.submit_app(view.company_id)
+                    {
+                        effect = ConnEffect::Calls(vec![ConnCall::App(AppCall::Connect(
+                            Box::new(params),
+                        ))]);
+                    }
+                }
+                _ => {
+                    if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
+                        flow.back();
+                    }
+                }
             },
-            _ => {}
         },
         AddStep::Fields => match key.code {
             KeyCode::Esc => flow.back(),
@@ -1828,6 +2261,7 @@ fn add_key(
                         flow.back();
                     }
                 }
+                AddFocus::AppKey | AddFocus::Connect => {}
             },
         },
     }
@@ -1842,15 +2276,19 @@ fn grant_key(
     view: &ConnView<'_>,
 ) -> ConnEffect {
     if form.submitting {
-        c.overlay = Some(ConnOverlay::Grant(form));
+        c.overlay = Some(ConnOverlay::Grant(Box::new(form)));
         return ConnEffect::Handled;
     }
     if form.held {
         if matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
-            c.overlay = Some(ConnOverlay::Grant(form));
+            c.overlay = Some(ConnOverlay::Grant(Box::new(form)));
             return ConnEffect::Handled;
         }
         form.held = false;
+    }
+    if form.picker_key(key) {
+        c.overlay = Some(ConnOverlay::Grant(Box::new(form)));
+        return ConnEffect::Handled;
     }
     let mut effect = ConnEffect::Handled;
     match key.code {
@@ -1893,16 +2331,24 @@ fn grant_key(
             }
         },
     }
-    c.overlay = Some(ConnOverlay::Grant(form));
+    c.overlay = Some(ConnOverlay::Grant(Box::new(form)));
     effect
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use zerohead_core::connectors::ConnectorPresetServer;
     use zerohead_core::{AdapterKind, AgentStatus, AgentTrust};
+
+    fn page(company: &CompanyId) -> PageView<'_> {
+        PageView {
+            company_id: company,
+            api_level: 13,
+            composio: None,
+        }
+    }
 
     fn press(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -1914,7 +2360,7 @@ mod tests {
         }
     }
 
-    fn agent(id: &str, name: &str) -> Agent {
+    pub(crate) fn agent(id: &str, name: &str) -> Agent {
         Agent {
             id: AgentId::from(id),
             name: name.into(),
@@ -2044,6 +2490,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         assert_eq!(
@@ -2093,7 +2541,7 @@ mod tests {
         // A failure keeps the form, says to type the credential again, and sends nothing itself.
         let applied = apply(
             &mut c,
-            &company,
+            &page(&company),
             ConnResult::Created(Err("The address was refused.".into())),
         );
         assert_eq!(applied, Applied::default());
@@ -2117,6 +2565,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         c.presets = Some(vec![preset("github", ConnectorPresetStatus::Ready)]);
@@ -2156,6 +2606,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         c.presets = Some(vec![preset("slack", ConnectorPresetStatus::WaitingOnOauth)]);
@@ -2176,6 +2628,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         on_key(&mut c, press(KeyCode::Enter), &view); // open
@@ -2203,7 +2657,7 @@ mod tests {
         );
         apply(
             &mut c,
-            &company,
+            &page(&company),
             ConnResult::Tested {
                 connector_id: ConnectorId::from("k1"),
                 result: Ok(tested(&["alpha"])),
@@ -2229,6 +2683,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         on_key(&mut c, press(KeyCode::Enter), &view);
@@ -2282,7 +2738,7 @@ mod tests {
         updated.updated_at = 2;
         apply(
             &mut c,
-            &company,
+            &page(&company),
             ConnResult::ApprovalSet {
                 tool: "alpha".into(),
                 result: Ok(updated),
@@ -2319,6 +2775,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         on_key(&mut c, press(KeyCode::Enter), &view);
@@ -2374,7 +2832,7 @@ mod tests {
             scope: ConnectorGrantScope::Connector,
             created_at: 1,
         };
-        apply(&mut c, &company, ConnResult::Granted(Ok(grant)));
+        apply(&mut c, &page(&company), ConnResult::Granted(Ok(grant)));
         assert!(c.overlay.is_none());
         assert_eq!(c.grant_count(&ConnectorId::from("k1")), 1);
 
@@ -2412,6 +2870,8 @@ mod tests {
             company_id: &company,
             agents: &team,
             known: &known,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         on_key(&mut c, press(KeyCode::Enter), &view);
@@ -2424,7 +2884,7 @@ mod tests {
         );
         apply(
             &mut c,
-            &company,
+            &page(&company),
             ConnResult::Granted(Ok(ConnectorGrant {
                 agent_id: AgentId::from("a3"),
                 connector_id: ConnectorId::from("k1"),
@@ -2450,6 +2910,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         assert_eq!(
@@ -2482,7 +2944,7 @@ mod tests {
         }
         apply(
             &mut c,
-            &company,
+            &page(&company),
             ConnResult::Deleted {
                 connector_id: ConnectorId::from("k1"),
                 result: Ok(()),
@@ -2575,6 +3037,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &[]);
@@ -2603,6 +3067,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         on_key(&mut c, press(KeyCode::Char('n')), &view);
@@ -2627,6 +3093,8 @@ mod tests {
                 company_id: &company,
                 agents: &agents,
                 known: &agents,
+                api_level: 13,
+                composio: None,
             };
             let mut c = loaded(ConnectorApproval::Always);
             open_detail(&mut c, &view, &["alpha", "beta"]);
@@ -2640,7 +3108,7 @@ mod tests {
             );
             apply(
                 &mut c,
-                &company,
+                &page(&company),
                 ConnResult::ApprovalSet {
                     tool: "alpha".into(),
                     result: Ok(updated),
@@ -2667,6 +3135,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         // Every tool is switched off already, so a stray Enter on the tool row would write.
         let mut c = loaded(ConnectorApproval::Never);
@@ -2682,7 +3152,7 @@ mod tests {
             scope: ConnectorGrantScope::Connector,
             created_at: 1,
         };
-        apply(&mut c, &company, ConnResult::Granted(Ok(grant)));
+        apply(&mut c, &page(&company), ConnResult::Granted(Ok(grant)));
         for repeat in 0..40 {
             let effect = on_key(&mut c, press(KeyCode::Enter), &view);
             assert!(!writes(&effect), "repeat {repeat} sent {effect:?}");
@@ -2694,7 +3164,7 @@ mod tests {
         assert!(writes(&on_key(&mut c, press(KeyCode::Enter), &view)));
         apply(
             &mut c,
-            &company,
+            &page(&company),
             ConnResult::Revoked {
                 connector_id: ConnectorId::from("k1"),
                 agent_id: AgentId::from("a1"),
@@ -2715,6 +3185,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         c.list
@@ -2726,7 +3198,7 @@ mod tests {
         assert!(writes(&on_key(&mut c, press(KeyCode::Enter), &view)));
         apply(
             &mut c,
-            &company,
+            &page(&company),
             ConnResult::Deleted {
                 connector_id: ConnectorId::from("k1"),
                 result: Ok(()),
@@ -2747,6 +3219,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &["alpha"]);
@@ -2756,7 +3230,7 @@ mod tests {
         // It fails; the owner closes the box with Esc, then presses Enter on the tool again.
         apply(
             &mut c,
-            &company,
+            &page(&company),
             ConnResult::ApprovalSet {
                 tool: "alpha".into(),
                 result: Err("no".into()),
@@ -2792,6 +3266,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &[]);
@@ -2815,7 +3291,7 @@ mod tests {
         updated.enabled = false;
         let applied = apply(
             &mut c,
-            &company,
+            &page(&company),
             ConnResult::Updated {
                 result: Ok(updated),
             },
@@ -2844,6 +3320,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &[]);
@@ -2869,7 +3347,7 @@ mod tests {
         );
         apply(
             &mut c,
-            &company,
+            &page(&company),
             ConnResult::Updated {
                 result: Ok(connector("k1", "Demo", ConnectorApproval::Always)),
             },
@@ -2889,6 +3367,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         open_detail(&mut c, &view, &[]);
@@ -2924,7 +3404,7 @@ mod tests {
         // A failure keeps the form, says to type it again, and holds none of it.
         apply(
             &mut c,
-            &company,
+            &page(&company),
             ConnResult::CredentialSet(Err("The server refused it.".into())),
         );
         let Some(ConnOverlay::Replace(form)) = c.overlay.as_ref() else {
@@ -2943,7 +3423,7 @@ mod tests {
         // Success closes it and says approvals given before no longer work.
         let applied = apply(
             &mut c,
-            &company,
+            &page(&company),
             ConnResult::CredentialSet(Ok(connector("k1", "Demo", ConnectorApproval::Always))),
         );
         assert!(c.overlay.is_none());
@@ -2958,6 +3438,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let mut c = loaded(ConnectorApproval::Always);
         c.list.as_mut().unwrap()[0].auth = ConnectorAuth::None;

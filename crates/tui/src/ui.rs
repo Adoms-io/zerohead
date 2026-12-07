@@ -919,6 +919,37 @@ fn push_need_card(
                 Span::styled(crate::state::openrouter_waiting_words(agents, runs), meta),
             ]));
         }
+        NeedItem::ComposioExpired { connector } => {
+            action_hint = "[Enter] Reconnect";
+            lines.push(Line::from(vec![
+                lead_first,
+                Span::styled(crate::memory_ui::clean(&connector.name), strong),
+                Span::styled(" needs you to sign in again.", body),
+            ]));
+            lines.push(Line::from(vec![
+                lead.clone(),
+                Span::styled(
+                    "Calls to this app fail until you reconnect your account.",
+                    meta,
+                ),
+            ]));
+        }
+        NeedItem::TriggerHeld { trigger, app_name } => {
+            action_hint = "[Enter] Look";
+            lines.push(Line::from(vec![
+                lead_first,
+                Span::styled(
+                    crate::memory_ui::clean(&crate::triggers::held_trigger_sentence(
+                        trigger, app_name,
+                    )),
+                    strong,
+                ),
+            ]));
+            lines.push(Line::from(vec![
+                lead.clone(),
+                Span::styled(crate::triggers::held_trigger_meta(trigger), meta),
+            ]));
+        }
         NeedItem::Approval { approval } => {
             action_hint = "[a] Approve";
             let where_text = if let Some(ext) = &approval.external {
@@ -4917,6 +4948,8 @@ mod tests {
             company_id: &company,
             agents: &agents,
             known: &agents,
+            api_level: 13,
+            composio: None,
         };
         let press = |c: &mut crate::connectors::Connectors, code: KeyCode| {
             crate::connectors::on_key(c, KeyEvent::new(code, KeyModifiers::NONE), &view)
@@ -4951,7 +4984,7 @@ mod tests {
         assert!(!format!("{:?}", app.connectors).contains(&secret));
         crate::connectors::apply(
             &mut app.connectors,
-            &company,
+            &view.page(),
             crate::connectors::ConnResult::Created(Err("That address was refused.".into())),
         );
         m7_shot(
@@ -5160,6 +5193,372 @@ mod tests {
             &home,
             "home-openrouter",
             &["OpenRouter key is not set", "Add key"],
+            &[],
+        );
+    }
+
+    #[test]
+    fn renders_home_lines_for_an_expired_composio_app_and_a_held_trigger() {
+        use crate::composio_app::tests::app_connector;
+        use zerohead_core::composio::ComposioAccountStatus;
+        let mut home = sample_app();
+        home.api_level = crate::composio::TRIGGERS_API_LEVEL;
+        home.screen = Screen::Home;
+        home.company_data.approvals.clear();
+        home.company_data.unseen_failed.clear();
+        home.company_data.proposals.clear();
+        home.company_data.connectors =
+            vec![app_connector("k1", "Gmail", ComposioAccountStatus::Expired)];
+        home.company_data.triggers = vec![crate::triggers::sample::trigger("t1", "k1")];
+        m7_shot(
+            &home,
+            "home-composio",
+            &[
+                "Gmail needs you to sign in again.",
+                "Calls to this app fail until you reconnect your",
+                "[Enter] Reconnect",
+                "Gmail: new email reached its limit of 30 tasks today",
+                "It keeps recording events and creates no task until",
+                "[Enter] Look",
+                "Two things need you.",
+            ],
+            &[],
+        );
+    }
+
+    /// The cells of the first place `needle` is drawn, on a line that also holds `on_line`.
+    fn cells_of(app: &AppState, on_line: &str, needle: &str) -> Vec<ratatui::buffer::Cell> {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| render(frame, app, NOW_2026, ColorMode::TrueColor))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        for y in 0..buf.area.height {
+            let row: Vec<&ratatui::buffer::Cell> =
+                (0..buf.area.width).map(|x| &buf[(x, y)]).collect();
+            let text: String = row.iter().map(|c| c.symbol()).collect();
+            if !text.contains(on_line) {
+                continue;
+            }
+            if let Some(at) = text.find(needle) {
+                let start = text[..at].chars().count();
+                return row[start..start + needle.chars().count()]
+                    .iter()
+                    .map(|c| (*c).clone())
+                    .collect();
+            }
+        }
+        panic!("{needle:?} on a line with {on_line:?} is not drawn");
+    }
+
+    /// The Connectors list shows a Composio app as the app does (`ConnectorsPage.tsx`):
+    /// "Composio", the account's state (amber only when expired), the toolkit and pinned
+    /// version, who may use it, and the month's calls above the list.
+    #[test]
+    fn renders_composio_apps_on_the_connectors_list() {
+        use crate::composio_app::Load;
+        use crate::composio_app::tests::app_connector;
+        use zerohead_core::composio::{ComposioAccountStatus, ComposioAccountsResult};
+        let mut app = sample_app();
+        app.api_level = crate::composio::COMPOSIO_API_LEVEL;
+        app.screen = Screen::Connectors;
+        let mut status = zerohead_core::ComposioStatus::default();
+        status.key.set = true;
+        app.settings.note_composio_status(&status);
+        app.connectors.list = Some(vec![
+            app_connector("k1", "Gmail", ComposioAccountStatus::Expired),
+            app_connector("k2", "Notion", ComposioAccountStatus::Active),
+        ]);
+        app.connectors.grants = Some(vec![]);
+        app.connectors.presets = Some(vec![]);
+        app.connectors.app.accounts = Some(Load::Done(ComposioAccountsResult {
+            accounts: vec![],
+            month: "2026-12".into(),
+            calls_this_month: 1234,
+        }));
+        m7_shot(
+            &app,
+            "connectors-composio-list",
+            &[
+                "Composio  ·  Sign-in expired",
+                "Composio  ·  Connected",
+                "Toolkit gmail · pinned 20250101_00",
+                "no agent may use it",
+                "1,234 Composio calls this month",
+            ],
+            &["credential saved", "127.0.0.1:9"],
+        );
+        let light = ratatui::style::Color::Rgb(0xe9, 0xa4, 0x3e);
+        let expired = cells_of(&app, "Composio  ·", "Sign-in expired");
+        assert!(expired.iter().all(|c| c.fg == light), "{expired:?}");
+        let connected = cells_of(&app, "Composio  ·  Connected", "Connected");
+        assert!(connected.iter().all(|c| c.fg != light), "{connected:?}");
+        // Below level 11 the list asks nothing of Composio and draws no count.
+        app.api_level = crate::composio::COMPOSIO_API_LEVEL - 1;
+        m7_shot(
+            &app,
+            "connectors-composio-list-old",
+            &["Gmail"],
+            &["Composio calls this month"],
+        );
+    }
+
+    /// New connector before or after a failed `composio.status`, the MCP presets' heading, and
+    /// an app's expired banner in plain text (the app's `InlineAlert`).
+    #[test]
+    fn renders_a_failed_composio_status_in_new_connector() {
+        use crate::composio_app::tests::app_connector;
+        use crate::connectors::ConnOverlay;
+        use zerohead_core::ConnectorId;
+        use zerohead_core::composio::ComposioAccountStatus;
+        let mut app = sample_app();
+        app.api_level = crate::composio::COMPOSIO_API_LEVEL;
+        app.screen = Screen::Connectors;
+        app.connectors.list = Some(vec![]);
+        app.connectors.grants = Some(vec![]);
+        app.connectors.presets = Some(vec![m7_preset("github", "GitHub", true)]);
+        app.connectors.overlay = Some(ConnOverlay::Add(Box::default()));
+        app.settings.composio.error = Some("Composio could not be reached.".into());
+        m7_shot(
+            &app,
+            "composio-add-status-failed",
+            &[
+                "Composio could not be reached.",
+                "Press r to try again.",
+                "MCP presets",
+                "GitHub",
+            ],
+            &["Checking Composio key"],
+        );
+        // No presets: no heading over "Any other MCP server".
+        app.connectors.presets = Some(vec![]);
+        m7_shot(
+            &app,
+            "composio-add-no-presets",
+            &["Any other MCP server"],
+            &["MCP presets"],
+        );
+
+        app.connectors.overlay = None;
+        app.connectors.list = Some(vec![app_connector(
+            "k1",
+            "Gmail",
+            ComposioAccountStatus::Expired,
+        )]);
+        app.connectors.open = Some(ConnectorId::from("k1"));
+        let light = ratatui::style::Color::Rgb(0xe9, 0xa4, 0x3e);
+        let banner = cells_of(&app, "Your sign-in for Gmail", "Your sign-in");
+        assert!(banner.iter().all(|c| c.fg != light), "{banner:?}");
+    }
+
+    #[test]
+    fn renders_composio_in_settings_with_its_triggers() {
+        use crate::settings::Section;
+        let mut app = m8_app();
+        app.api_level = crate::composio::TRIGGERS_API_LEVEL;
+        app.settings.section = Section::Composio;
+        let status = |set: bool, on: bool, linked: bool| zerohead_core::ComposioStatus {
+            key: zerohead_core::ComposioKeyState { set },
+            verified_at: set.then_some(NOW_2026 - 60_000),
+            error: None,
+            triggers: zerohead_core::TriggersStatus {
+                on,
+                linked,
+                since: None,
+            },
+        };
+        app.settings
+            .note_composio_status(&status(false, false, false));
+        m7_shot(
+            &app,
+            "settings-composio",
+            &["Composio", "Not set", "s  Add your Composio API key"],
+            &["x  Remove", "Triggers"],
+        );
+        app.settings
+            .note_composio_status(&status(true, false, true));
+        m7_shot(
+            &app,
+            "settings-composio-set",
+            &[
+                "Set",
+                "Last verified",
+                "x  Remove key",
+                "Triggers are off.",
+                "g  Turn on triggers",
+            ],
+            &[],
+        );
+        app.settings.note_composio_status(&status(true, true, true));
+        m7_shot(
+            &app,
+            "settings-composio-triggers-on",
+            &["Triggers are on.", "g  Turn off triggers"],
+            &[],
+        );
+        // A remembered computer: the state, and no control.
+        app.computers.active = Some(zerohead_core::RemoteId::from("rem1"));
+        m7_shot(
+            &app,
+            "settings-composio-remote",
+            &["Set", "Do this on the computer itself."],
+            &["x  Remove key", "g  Turn"],
+        );
+    }
+
+    #[test]
+    fn renders_a_composio_app_its_link_whole_and_its_triggers() {
+        use crate::composio::SignInLink;
+        use crate::composio_app::Load;
+        use crate::connectors::{ConnOverlay, GrantForm};
+        use zerohead_core::composio::{
+            ComposioAccountStatus, ComposioToolkit, ComposioToolkitToolsResult, ConnectorComposio,
+        };
+        use zerohead_core::connectors::ConnectorToolInfo;
+        use zerohead_core::{ConnectorId, ConnectorKind};
+
+        let mut app = sample_app();
+        app.api_level = crate::composio::TRIGGERS_API_LEVEL;
+        app.screen = Screen::Connectors;
+        let mut status = zerohead_core::ComposioStatus::default();
+        app.settings.note_composio_status(&status);
+        app.connectors.list = Some(vec![]);
+        app.connectors.grants = Some(vec![]);
+        app.connectors.presets = Some(vec![m7_preset("github", "GitHub", true)]);
+
+        // New connector without a key: Settings first.
+        app.connectors.overlay = Some(ConnOverlay::Add(Box::default()));
+        m7_shot(
+            &app,
+            "composio-add-no-key",
+            &["Composio apps", "Settings first.", "Open Settings"],
+            &[],
+        );
+        // With a key: the featured apps.
+        status.key.set = true;
+        status.triggers.on = true;
+        status.triggers.linked = true;
+        app.settings.note_composio_status(&status);
+        app.connectors.app.toolkits = Some(Load::Done(vec![ComposioToolkit {
+            slug: "gmail".into(),
+            name: "Gmail".into(),
+            description: "Email.".into(),
+            auth_schemes: vec!["OAUTH2".into()],
+            managed_auth_schemes: vec!["OAUTH2".into()],
+            latest_version: None,
+            featured: true,
+        }]));
+        m7_shot(
+            &app,
+            "composio-add",
+            &[
+                "Search",
+                "Connect Gmail",
+                "MCP presets",
+                "Any other MCP server",
+            ],
+            &[],
+        );
+        app.connectors.overlay = None;
+
+        // The app's page, waiting for its sign-in: the link whole.
+        let mut gmail = m7_connector("k1", "Gmail");
+        gmail.kind = ConnectorKind::Composio;
+        gmail.composio = Some(ConnectorComposio {
+            toolkit: "gmail".into(),
+            version: "20250101_00".into(),
+            account_id: None,
+            account_status: ComposioAccountStatus::Pending,
+        });
+        app.connectors.list = Some(vec![gmail.clone()]);
+        app.connectors.open = Some(ConnectorId::from("k1"));
+        let link = [
+            "https://",
+            "connect.example.test/",
+            "link/abcdefghijklmnopqrstuvwxyz0123456789",
+        ]
+        .concat();
+        app.connectors.app.link = Some((ConnectorId::from("k1"), SignInLink::new(link.clone())));
+        let tool = |name: &str, read_only: bool| ConnectorToolInfo {
+            name: name.into(),
+            exposed_name: format!("x_gmail_{name}"),
+            description: "Does a thing.".into(),
+            needs_approval: false,
+            read_only,
+        };
+        app.connectors.app.tools.insert(
+            ConnectorId::from("k1"),
+            Load::Done(ComposioToolkitToolsResult {
+                tools: vec![tool("list_emails", true), tool("send_email", false)],
+                skipped: vec![],
+                skipped_total: 0,
+                pinned_version: "20250101_00".into(),
+                latest_version: Some("20250601_00".into()),
+            }),
+        );
+        app.connectors.app.triggers.insert(
+            ConnectorId::from("k1"),
+            Load::Done(vec![crate::triggers::sample::trigger("g1", "k1")]),
+        );
+        m7_shot(
+            &app,
+            "composio-app-pending",
+            &[
+                "Waiting for sign-in",
+                "Composio",
+                "Pinned version",
+                "u Update to",
+            ],
+            &[],
+        );
+        // The link is drawn whole, even on a narrow terminal: its lines joined are the link.
+        for width in [40u16, 80, 120] {
+            let text = render_text_at(&app, width, 60, NOW_2026);
+            // The working area only: the part of each line after the sidebar's rule.
+            let flat: String = text
+                .lines()
+                .map(|l| l.rsplit(['│', '┃']).next().unwrap_or(l).trim())
+                .collect();
+            assert!(flat.contains(&link), "{width}: the link is cut\n{text}");
+        }
+        assert!(!format!("{:?}", app.connectors).contains(&link));
+
+        // Expired, with its tools and a held trigger further down.
+        let mut expired = gmail;
+        expired.composio.as_mut().unwrap().account_status = ComposioAccountStatus::Expired;
+        app.connectors.list = Some(vec![expired]);
+        app.connectors.app.link = None;
+        let text = render_text_at(&app, 120, 60, NOW_2026);
+        for needle in [
+            "Sign-in expired",
+            "Your sign-in for Gmail expired.",
+            "i Reconnect",
+            "list_emails  Read-only",
+            "Triggers",
+            "New email",
+            "Reached its limit of 30 tasks today.",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?}\n{text}");
+        }
+
+        // The grant picker.
+        let mut form = GrantForm::new(
+            ConnectorId::from("k1"),
+            true,
+            Some(vec![tool("list_emails", true), tool("send_email", false)]),
+        );
+        form.picked.insert("list_emails".into());
+        form.focus = crate::connectors::GrantFocus::Tools;
+        app.connectors.overlay = Some(ConnOverlay::Grant(Box::new(form)));
+        m7_shot(
+            &app,
+            "composio-grant-picker",
+            &[
+                "Only the tools I pick",
+                "Pick tools (1 selected)",
+                "[x] list_emails",
+                "[ ] send_email",
+            ],
             &[],
         );
     }
