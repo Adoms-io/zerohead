@@ -16,6 +16,15 @@ use crate::config::{ConfigError, Limits};
 use crate::secret::{MIN_SECRET_LEN, Redactor, Secret, Shape};
 use crate::upstream::{Failure, FailureKind, Stage};
 
+mod triggers;
+#[cfg(feature = "test-support")]
+pub use triggers::sign_composio_webhook;
+pub use triggers::{
+    COMPOSIO_ACCOUNT_EXPIRED_EVENT, COMPOSIO_TRIGGER_EVENT, ComposioEvent, ComposioTriggerType,
+    ComposioWebhookSubscription, WEBHOOK_MAX_AGE_MS, WEBHOOK_TOLERANCE_MS, parse_composio_event,
+    verify_composio_webhook, webhook_timestamp_fits,
+};
+
 /// The fixed Composio API origin in all production and release builds.
 pub const COMPOSIO_BASE_URL: &str = "https://backend.composio.dev";
 

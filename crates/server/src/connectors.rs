@@ -1151,6 +1151,24 @@ async fn run_call(
         })
         .await;
     }
+    // The triggers' loop check: what this call made (the email sent, the message posted) must
+    // not come back as a trigger event that makes a task (`plan/11` §6).
+    if composio_connector_id.is_some()
+        && let zc::CallOutcome::Completed(output) = &outcome
+        && !output.is_error
+        && let Some(value) =
+            output
+                .text
+                .find('{')
+                .zip(output.text.rfind('}'))
+                .and_then(|(start, end)| {
+                    serde_json::from_str::<Value>(output.text.get(start..=end)?).ok()
+                })
+    {
+        state
+            .engine
+            .note_own_action(&context.company_id, &value, zerohead_core::now_ms());
+    }
     if let (
         Some(comp_id),
         zc::CallOutcome::Failed(zc::Failure {

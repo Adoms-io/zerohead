@@ -271,6 +271,30 @@ impl Connect {
         closed
     }
 
+    /// The link is running (the computer is linked to a service), whether or not its socket is
+    /// up at this moment: hook deliveries wait in the service's queue meanwhile.
+    pub(crate) fn is_linked(&self) -> bool {
+        self.lock().active.is_some()
+    }
+
+    /// Asks the service for this computer's hook address (`connect/PROTOCOL.md` §12). It replaces
+    /// any earlier one.
+    pub(crate) async fn create_hook(&self) -> Result<String, String> {
+        let active = self.lock().active.clone().ok_or("not linked")?;
+        let hook = zerohead_link::create_hook(&active.cfg, &active.computer)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(hook.url().to_owned())
+    }
+
+    /// Removes this computer's hook address and every event still queued for it.
+    pub(crate) async fn delete_hook(&self) -> Result<bool, String> {
+        let active = self.lock().active.clone().ok_or("not linked")?;
+        zerohead_link::delete_hook(&active.cfg, &active.computer)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
     fn set_relay(&self, relay: RelayState, detail: Option<String>, retry_at: Option<i64>) -> bool {
         let mut inner = self.lock();
         let changed = inner.relay != relay || inner.detail != detail || inner.retry_at != retry_at;
@@ -323,12 +347,14 @@ impl DevicePins for Pins {
 struct Running {
     link: Link,
     accept: tokio::task::JoinHandle<()>,
+    hooks: tokio::task::JoinHandle<()>,
 }
 
 impl Running {
     /// Stops the link. Every session it carried ends with it.
     async fn stop(self) {
         self.accept.abort();
+        self.hooks.abort();
         self.link.shutdown().await;
     }
 }
@@ -578,8 +604,8 @@ async fn start(state: &AppState, link: stored::StoredLink) -> Result<Running, St
         refused: connect.refused.clone(),
         writes,
     });
-    let (handle, mut sessions) =
-        Link::start(cfg.clone(), link.computer.clone(), link.keys.clone(), pins);
+    let (handle, mut sessions, mut hooks) =
+        Link::start_with_hooks(cfg.clone(), link.computer.clone(), link.keys.clone(), pins);
     let active = Arc::new(Active {
         cfg,
         computer: link.computer.clone(),
@@ -596,6 +622,25 @@ async fn start(state: &AppState, link: stored::StoredLink) -> Result<Running, St
         });
     }
     connect.set_relay(RelayState::Connecting, None, None);
+    let hook_state = state.clone();
+    // Trigger events, one at a time in the order they came; each acknowledged only when it was
+    // handled for good (`crate::triggers`).
+    let hooks = tokio::spawn(async move {
+        while let Some(delivery) = hooks.recv().await {
+            let input = crate::triggers::HookInput {
+                received_at_ms: delivery.received_at_ms,
+                webhook_id: delivery.webhook_id.clone(),
+                webhook_timestamp: delivery.webhook_timestamp.clone(),
+                webhook_signature: delivery.webhook_signature.clone(),
+                body: delivery.body.clone(),
+            };
+            if crate::triggers::handle_hook(&hook_state, input).await
+                == crate::triggers::HookDone::Ack
+            {
+                delivery.ack();
+            }
+        }
+    });
     let state = state.clone();
     let accept = tokio::spawn(async move {
         // Never waits on anything but the next session: each one is served on its own task.
@@ -606,6 +651,7 @@ async fn start(state: &AppState, link: stored::StoredLink) -> Result<Running, St
     Ok(Running {
         link: handle,
         accept,
+        hooks,
     })
 }
 

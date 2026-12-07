@@ -650,3 +650,90 @@ async fn composio_failure_modes_never_retry_never_leak_and_use_plain_words() {
         "local not-signed-in refusal must not report Stage::Call"
     );
 }
+
+#[tokio::test]
+async fn composio_client_manages_triggers_and_the_webhook_subscription() {
+    let key = made_up_key();
+    let standin = ComposioStandin::start(&key).await;
+    let client = ComposioClient::for_test(standin.url.clone(), Limits::default()).unwrap();
+    let cancel = CancellationToken::new();
+    let secret = Secret::new(&key);
+
+    let types = client
+        .list_trigger_types(&secret, "gmail", &cancel)
+        .await
+        .unwrap();
+    assert_eq!(types.len(), 1);
+    assert_eq!(types[0].slug, "GMAIL_NEW_GMAIL_MESSAGE");
+    assert_eq!(types[0].config["required"], json!(["labelIds"]));
+
+    let ac = client
+        .ensure_managed_auth_config(&secret, "gmail", &cancel)
+        .await
+        .unwrap();
+    let link = client
+        .create_connect_link(&secret, &ac, "zh-cmp_1", &cancel)
+        .await
+        .unwrap();
+    standin.set_account_status(&link.connected_account_id, "ACTIVE");
+
+    let trigger_id = client
+        .create_trigger_instance(
+            &secret,
+            "GMAIL_NEW_GMAIL_MESSAGE",
+            &link.connected_account_id,
+            &json!({"labelIds": "INBOX"}),
+            &cancel,
+        )
+        .await
+        .unwrap();
+    let instances = standin.trigger_instances();
+    assert_eq!(instances.len(), 1);
+    assert_eq!(instances[0].config, json!({"labelIds": "INBOX"}));
+    client
+        .set_trigger_instance_enabled(&secret, &trigger_id, false, &cancel)
+        .await
+        .unwrap();
+    assert!(!standin.trigger_instances()[0].enabled);
+
+    let subscription = client
+        .create_webhook_subscription(&secret, "http://127.0.0.1:9/hooks/a/b", &cancel)
+        .await
+        .unwrap();
+    let stored = standin.subscription().unwrap();
+    assert_eq!(stored.events.len(), 2);
+    // An event the stand-in signs verifies with the secret the client was given.
+    let (headers, body) = standin.signed_trigger_event(
+        &trigger_id,
+        "msg_1",
+        1_700_000_000,
+        json!({"subject": "Hi"}),
+    );
+    let header = |name: &str| headers.iter().find(|(n, _)| n == name).unwrap().1.clone();
+    assert!(zerohead_connectors::verify_composio_webhook(
+        &subscription.secret,
+        &header("webhook-id"),
+        &header("webhook-timestamp"),
+        &header("webhook-signature"),
+        &body,
+    ));
+    let event = zerohead_connectors::parse_composio_event(&body).unwrap();
+    assert_eq!(event.trigger_id.as_deref(), Some(trigger_id.as_str()));
+    assert_eq!(event.user_id.as_deref(), Some("zh-cmp_1"));
+
+    client
+        .delete_webhook_subscription(&secret, &subscription.id, &cancel)
+        .await
+        .unwrap();
+    assert!(standin.subscription().is_none());
+    client
+        .delete_trigger_instance(&secret, &trigger_id, &cancel)
+        .await
+        .unwrap();
+    // Gone already is fine.
+    client
+        .delete_trigger_instance(&secret, &trigger_id, &cancel)
+        .await
+        .unwrap();
+    assert!(standin.trigger_instances().is_empty());
+}
