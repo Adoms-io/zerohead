@@ -3697,7 +3697,18 @@ impl AppState {
                 }
                 EventSideEffect::None
             }
-            Event::MemoryProposalCreated { proposal } => {
+            // An agent's own memory (`plan/14`) is read in the app; these screens are the
+            // company's, so its events leave them alone.
+            Event::MemoryProposalCreated {
+                agent_id: Some(_), ..
+            }
+            | Event::MemoryProposalResolved {
+                agent_id: Some(_), ..
+            }
+            | Event::MemoryChanged {
+                agent_id: Some(_), ..
+            } => EventSideEffect::None,
+            Event::MemoryProposalCreated { proposal, .. } => {
                 upsert_by_id(
                     &mut self.company_data.proposals,
                     proposal.clone(),
@@ -3710,7 +3721,7 @@ impl AppState {
                 self.company_data.proposals.retain(|p| p.id != *proposal_id);
                 EventSideEffect::None
             }
-            Event::MemoryChanged { change } => {
+            Event::MemoryChanged { change, .. } => {
                 self.memory.note_changed(change);
                 EventSideEffect::RefreshCompanySummary
             }
@@ -3936,6 +3947,7 @@ mod tests {
             instructions: String::new(),
             instructions_author: None,
             instructions_updated_at: None,
+            independent: false,
             archived_at: None,
             deleted_at: None,
             created_at: 1_000,
@@ -5839,6 +5851,7 @@ mod tests {
                     }],
                     changed: true,
                 },
+                agent_id: None,
             },
         });
         assert_eq!(effect, EventSideEffect::RefreshCompanySummary);

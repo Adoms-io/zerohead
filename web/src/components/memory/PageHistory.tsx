@@ -4,6 +4,7 @@ import { isApiError, type Agent, type AgentId, type CompanyId, type MemoryChange
 import { agoWords } from "../../lib/agentsState";
 import { formatErrorMessage } from "../../lib/errors";
 import { changeToPageWords, formatMemoryAuthor } from "../../lib/memory";
+import { scopeParams, useMemoryScope } from "../../lib/memoryScope";
 import { AgentFace } from "../AgentFace";
 import { ErrorState, InlineAlert } from "../ui";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -12,8 +13,16 @@ import { DiffView } from "./DiffView";
 /** Changes shown before "Show all". */
 export const HISTORY_SHOWN = 5;
 
-function Diff({ companyId, change }: { companyId: CompanyId; change: MemoryChange }) {
-  const diff = useMemoryChangeDiff(companyId, change.id);
+function Diff({
+  companyId,
+  agentId,
+  change,
+}: {
+  companyId: CompanyId;
+  agentId: AgentId | null;
+  change: MemoryChange;
+}) {
+  const diff = useMemoryChangeDiff(companyId, change.id, agentId);
   return (
     <div className="diff-box">
       {diff.isLoading ? (
@@ -38,19 +47,23 @@ function Diff({ companyId, change }: { companyId: CompanyId; change: MemoryChang
  */
 export function PageHistory({
   companyId,
+  agentId = null,
   path,
   now,
   onPageRemoved,
 }: {
   companyId: CompanyId;
+  /** The agent whose own memory the page is in; `null` for company memory. */
+  agentId?: AgentId | null;
   path: string;
   now: number;
   /** Called after an undo of the change that wrote this page: the undo has removed it. */
   onPageRemoved?: () => void;
 }) {
-  const changes = useMemoryChanges(companyId, { path });
+  const changes = useMemoryChanges(companyId, { path, agentId });
   const agentsQuery = useKnownAgents(companyId);
   const undo = useUndoMemoryChange();
+  const { readOnly } = useMemoryScope();
   const [showAll, setShowAll] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
   const [target, setTarget] = useState<MemoryChange | null>(null);
@@ -80,7 +93,7 @@ export function PageHistory({
     setUndoError(null);
     setNotice(null);
     try {
-      await undo.mutateAsync({ company_id: companyId, change_id: target.id });
+      await undo.mutateAsync({ company_id: companyId, ...scopeParams(agentId), change_id: target.id });
       const removesPage = target.paths.find((p) => p.path === path)?.action === "added";
       setTarget(null);
       setNotice("Change undone. A new undo entry has been added to the history.");
@@ -139,19 +152,21 @@ export function PageHistory({
                     >
                       {open ? "Hide changes" : "Show changes"}
                     </button>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => {
-                        setUndoError(null);
-                        setTarget(change);
-                      }}
-                    >
-                      Undo
-                    </button>
+                    {readOnly ? null : (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => {
+                          setUndoError(null);
+                          setTarget(change);
+                        }}
+                      >
+                        Undo
+                      </button>
+                    )}
                   </span>
                 </div>
-                {open ? <Diff companyId={companyId} change={change} /> : null}
+                {open ? <Diff companyId={companyId} agentId={agentId} change={change} /> : null}
               </li>
             );
           })}

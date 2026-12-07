@@ -610,3 +610,64 @@ describe("AgentForm", () => {
     expect(onCreate).toHaveBeenCalledTimes(1);
   });
 });
+
+describe("Works on its own (plan/14)", () => {
+  it("is offered only when the computer knows it and the agent reports to the owner", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<AgentForm companyId="comp-1" agents={[BOSS]} onCreate={vi.fn()} />);
+    expect(screen.queryByLabelText("Works on its own")).toBeNull();
+
+    rerender(<AgentForm companyId="comp-1" agents={[BOSS]} onCreate={vi.fn()} canWorkOnItsOwn />);
+    expect(screen.getByLabelText("Works on its own")).not.toBeChecked();
+    await user.selectOptions(screen.getByLabelText("Reports to"), "a-boss");
+    expect(screen.queryByLabelText("Works on its own")).toBeNull();
+  });
+
+  it("creates an agent that works on its own", async () => {
+    const user = userEvent.setup();
+    const onCreate = vi.fn().mockResolvedValue(undefined);
+    render(<AgentForm companyId="comp-1" agents={[BOSS]} onCreate={onCreate} canWorkOnItsOwn />);
+    await user.type(screen.getByLabelText("Name"), "Sol");
+    await user.type(screen.getByLabelText("Title"), "Assistant");
+    await user.click(screen.getByLabelText("Works on its own"));
+    expect(screen.getByText(/with a memory of its own/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Create agent" }));
+    const sent = onCreate.mock.calls[0]![0];
+    expect(sent.independent).toBe(true);
+    expect("reports_to" in sent).toBe(false);
+  });
+
+  it("switches it off on save, and offers nobody on its own as a manager", async () => {
+    const user = userEvent.setup();
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    const sol: Agent = { ...BOSS, id: "a-sol", name: "Sol", independent: true };
+    render(
+      <AgentForm companyId="comp-1" agents={[sol, WORKER]} agent={sol} onUpdate={onUpdate} canWorkOnItsOwn />,
+    );
+    const options = Array.from(screen.getByLabelText("Reports to").querySelectorAll("option")).map(
+      (o) => o.value,
+    );
+    expect(options).toEqual(["", "a-worker"]);
+    expect(screen.getByLabelText("Works on its own")).toBeChecked();
+    await user.click(screen.getByLabelText("Works on its own"));
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    expect(onUpdate.mock.calls[0]![0].independent).toBe(false);
+  });
+
+  it("a team agent's form never offers an agent on its own as a manager", () => {
+    const sol: Agent = { ...BOSS, id: "a-sol", name: "Sol", independent: true };
+    render(<AgentForm companyId="comp-1" agents={[sol, BOSS]} agent={WORKER} onUpdate={vi.fn()} />);
+    const options = Array.from(screen.getByLabelText("Reports to").querySelectorAll("option")).map(
+      (o) => o.value,
+    );
+    expect(options).toEqual(["", "a-boss"]);
+  });
+
+  it("an older computer is never sent the field", async () => {
+    const user = userEvent.setup();
+    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    render(<AgentForm companyId="comp-1" agents={[]} agent={BOSS} onUpdate={onUpdate} />);
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    expect("independent" in onUpdate.mock.calls[0]![0]).toBe(false);
+  });
+});

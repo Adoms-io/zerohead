@@ -226,6 +226,8 @@ export function HomePage() {
       }
       case "proposal": {
         const { proposal } = item;
+        const ownerId = state.proposalAgent(proposal.id);
+        const readers = ownerId ? (agentsById.get(ownerId)?.name ?? "its agent") : "agents";
         return (
           <Slip
             say={
@@ -234,9 +236,9 @@ export function HomePage() {
                 {proposalTitle(proposal)}.
               </>
             }
-            meta="It waits for your review before agents can read it."
+            meta={`It waits for your review before ${readers} can read it.`}
           >
-            <Link to="/memory/proposals" className={main}>
+            <Link to={state.proposalHref(proposal.id)} className={main}>
               Read it
             </Link>
           </Slip>

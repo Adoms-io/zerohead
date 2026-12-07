@@ -496,6 +496,14 @@ fn render_agent_detail(
         palette,
     ));
     lines.push(meta_pair("Reports to", manager_name, palette));
+    if agent.independent {
+        // Its memory is read in the app (`plan/14`).
+        lines.push(meta_pair(
+            "Works",
+            "Works on its own, with its own memory (read it in the app)",
+            palette,
+        ));
+    }
     if !direct_reports.is_empty() {
         lines.push(meta_pair(
             "Direct reports",
@@ -1068,6 +1076,20 @@ fn render_agent_form(frame: &mut Frame, app: &AppState, form: &AgentFormDialog, 
         &mut body,
         &mut focus_row,
     );
+    if form.fields().contains(&AgentFormField::Independent) {
+        let word = if form.independent {
+            "Yes: outside the team, with its own memory"
+        } else {
+            "No: on the team, with company memory"
+        };
+        push_field(
+            focused == AgentFormField::Independent,
+            "Works on its own",
+            picker_value(word, focused == AgentFormField::Independent, palette),
+            &mut body,
+            &mut focus_row,
+        );
+    }
     push_field(
         focused == AgentFormField::Adapter,
         "Adapter",

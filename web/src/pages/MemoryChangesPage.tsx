@@ -39,6 +39,7 @@ import {
 import { formatErrorMessage } from "../lib/errors";
 import { formatRelativeTime, formatTimestamp } from "../lib/format";
 import { formatMemoryAuthor, memoryPageHref } from "../lib/memory";
+import { memoryName, scopeParams, useMemoryScope } from "../lib/memoryScope";
 
 const ACTION_BADGE: Record<
   MemoryPathAction,
@@ -67,7 +68,8 @@ function ChangeDiffPanel({
   change: MemoryChange;
   onRequestUndo: (change: MemoryChange) => void;
 }) {
-  const diffQuery = useMemoryChangeDiff(companyId, change.id);
+  const { agentId, readOnly } = useMemoryScope();
+  const diffQuery = useMemoryChangeDiff(companyId, change.id, agentId);
 
   return (
     <div className="space-y-3 border-t border-[var(--border)] bg-[var(--bg)] px-4 py-3.5">
@@ -75,14 +77,16 @@ function ChangeDiffPanel({
         <span className="font-mono text-xs text-[var(--text-muted)]">
           Commit {change.id.slice(0, 8)}
         </span>
-        <Button
-          size="sm"
-          variant="secondary"
-          onClick={() => onRequestUndo(change)}
-        >
-          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-          Undo change
-        </Button>
+        {readOnly ? null : (
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => onRequestUndo(change)}
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            Undo change
+          </Button>
+        )}
       </div>
 
       {diffQuery.isLoading ? (
@@ -122,6 +126,7 @@ function ChangeRow({
   );
   const isAgent = change.author_id.startsWith("agent:");
   const isSystem = change.author_id === "system";
+  const { base } = useMemoryScope();
 
   return (
     <li className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
@@ -172,7 +177,7 @@ function ChangeRow({
                         </span>
                       ) : (
                         <Link
-                          to={memoryPageHref(item.path)}
+                          to={memoryPageHref(item.path, base)}
                           className="truncate font-mono text-[var(--accent-text)] hover:underline"
                         >
                           {item.path}
@@ -219,7 +224,8 @@ export function MemoryChangesPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const pathFilter = searchParams.get("path")?.trim() || null;
 
-  const changesQuery = useMemoryChanges(activeCompanyId, { path: pathFilter });
+  const scope = useMemoryScope();
+  const changesQuery = useMemoryChanges(activeCompanyId, { path: pathFilter, agentId: scope.agentId });
   const agentsQuery = useKnownAgents(activeCompanyId);
   const undoChange = useUndoMemoryChange();
 
@@ -260,6 +266,7 @@ export function MemoryChangesPage() {
     try {
       await undoChange.mutateAsync({
         company_id: activeCompanyId,
+        ...scopeParams(scope.agentId),
         change_id: undoTarget.id,
       });
       setUndoTarget(null);
@@ -279,7 +286,7 @@ export function MemoryChangesPage() {
     <div className="space-y-4">
       <PageHeader
         title="Changes"
-        subtitle="Every commit to company memory, newest first."
+        subtitle={`Every commit to ${memoryName(scope)}, newest first.`}
       />
 
       {pathFilter ? (
@@ -344,8 +351,8 @@ export function MemoryChangesPage() {
               >
                 Show all changes
               </Button>
-            ) : (
-              <Link to="/memory/new">
+            ) : scope.readOnly ? undefined : (
+              <Link to={`${scope.base}/new`}>
                 <Button variant="primary">Write a page</Button>
               </Link>
             )

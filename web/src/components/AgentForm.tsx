@@ -133,6 +133,8 @@ export interface AgentFormProps {
   onCancel?: () => void;
   /** Loads the agent again from the server, for when its settings changed on another device. */
   onReload?: () => Promise<Agent | undefined | void> | Agent | undefined | void;
+  /** The computer knows agents that work on their own (`INDEPENDENT_API_LEVEL`): show the switch. */
+  canWorkOnItsOwn?: boolean;
 }
 
 /** What the settings of the form amount to, to tell whether they were changed. */
@@ -153,6 +155,7 @@ export function AgentForm({
   onUpdate,
   onCancel,
   onReload,
+  canWorkOnItsOwn = false,
 }: AgentFormProps) {
   const existingConfig = getAdapterConfigRecord(agent?.adapter_config);
   const { setUnsavedGuard, confirmLeave } = useUnsavedGuard();
@@ -185,6 +188,9 @@ export function AgentForm({
   );
   const [status, setStatus] = useState<AgentStatus>(agent?.status ?? "active");
   const [trust, setTrust] = useState<AgentTrust>(agent?.trust ?? "trusted");
+  const [independent, setIndependent] = useState(Boolean(agent?.independent));
+  // Only an agent that reports to the owner can work on its own (plan/14 §2).
+  const onItsOwn = independent && reportsTo === "";
   const [error, setError] = useState<string | null>(null);
 
   const spec = specFor(adapter);
@@ -196,12 +202,12 @@ export function AgentForm({
     if (!agent) return agents;
     const forbidden = getAgentSubtreeIds(agents, agent.id);
     return agents.filter((other) => !forbidden.has(other.id));
-  }, [agents, agent]);
+  }, [agents, agent]).filter((other) => !other.independent || other.id === reportsTo);
 
   // Unsaved changes: everything except the row ids, compared with how the form started.
   const settingsChanged = settingsSignature(adapter, values, rows) !== settingsBaseline;
   const fieldsSignature = JSON.stringify([
-    name, title, reportsTo, instructions, heartbeatSeconds, status, trust,
+    name, title, reportsTo, instructions, heartbeatSeconds, status, trust, onItsOwn,
   ]);
   const [fieldsBaseline] = useState(fieldsSignature);
   const dirty = fieldsSignature !== fieldsBaseline || settingsChanged;
@@ -341,6 +347,7 @@ export function AgentForm({
           trust,
           heartbeat_interval_s: parsedHeartbeat,
           instructions,
+          ...(canWorkOnItsOwn ? { independent: onItsOwn } : {}),
         });
       } else if (onCreate) {
         await onCreate({
@@ -355,6 +362,7 @@ export function AgentForm({
             ? { heartbeat_interval_s: parsedHeartbeat }
             : {}),
           instructions,
+          ...(canWorkOnItsOwn && onItsOwn ? { independent: true } : {}),
         });
       }
     } catch (err) {
@@ -405,6 +413,30 @@ export function AgentForm({
           ))}
         </Select>
       </Field>
+
+      {canWorkOnItsOwn && reportsTo === "" ? (
+        <div className="space-y-1">
+          <label
+            htmlFor="agent-independent"
+            className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm font-medium text-[var(--text)]"
+          >
+            <input
+              id="agent-independent"
+              type="checkbox"
+              className="h-4 w-4 shrink-0"
+              checked={independent}
+              onChange={(e) => setIndependent(e.target.checked)}
+              disabled={submitting}
+            />
+            <span>Works on its own</span>
+          </label>
+          <p className="-mt-2 pl-[26px] text-xs text-[var(--text-muted)]">
+            {independent
+              ? "It works for you outside the team, with a memory of its own. Its memory tools do not reach company memory; it is not sandboxed."
+              : "Off: it is on the team and uses company memory."}
+          </p>
+        </div>
+      ) : null}
 
       <section
         className="space-y-4 rounded-xl border border-[var(--border)] p-3.5"

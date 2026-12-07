@@ -2328,6 +2328,7 @@ mod tests {
             instructions: String::new(),
             instructions_author: None,
             instructions_updated_at: None,
+            independent: false,
             archived_at: None,
             deleted_at: None,
             created_at: 1_000,
@@ -3571,6 +3572,7 @@ mod tests {
             instructions: String::new(),
             instructions_author: None,
             instructions_updated_at: None,
+            independent: false,
             archived_at: None,
             deleted_at: None,
             created_at: 2,
@@ -3678,6 +3680,27 @@ mod tests {
                 );
                 assert!(text.contains("Monthly limit $25.00"), "{w}x{h}:\n{text}");
             }
+        }
+
+        // An agent that works on its own says so on its page (plan/14).
+        assert!(!render_text(&app, 120, 40, ColorMode::TrueColor).contains("Works on its own"));
+        if let Some(ada) = app
+            .company_data
+            .agents
+            .iter_mut()
+            .find(|a| a.id.as_str() == "a1")
+        {
+            ada.independent = true;
+        }
+        let text = render_text(&app, 120, 40, ColorMode::TrueColor);
+        assert!(text.contains("Works on its own"), "{text}");
+        if let Some(ada) = app
+            .company_data
+            .agents
+            .iter_mut()
+            .find(|a| a.id.as_str() == "a1")
+        {
+            ada.independent = false;
         }
 
         // 3. New agent onboarding dialog (API level 6)

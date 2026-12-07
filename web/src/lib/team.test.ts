@@ -9,6 +9,7 @@ import {
   deleteQuestion,
   knownAgents,
   leadsWords,
+  onTheirOwn,
   reportsToWords,
   roleWords,
   runDurationWords,
@@ -40,6 +41,23 @@ function agent(id: string, name: string, extra: Partial<Agent> = {}): Agent {
     ...extra,
   };
 }
+
+describe("agents on their own", () => {
+  it("leaves them out of the tree and lists them apart, oldest first", () => {
+    const agents = [
+      agent("ada", "Ada", { created_at: 1 }),
+      agent("zed", "Zed", { created_at: 3, independent: true }),
+      agent("bo", "Bo", { created_at: 2, reports_to: "ada" }),
+      agent("al", "Al", { created_at: 2, independent: true }),
+    ];
+    expect(teamRows(agents).map((r) => r.agent.name)).toEqual(["Ada", "Bo"]);
+    expect(onTheirOwn(agents).map((a) => a.name)).toEqual(["Al", "Zed"]);
+  });
+
+  it("is empty when every agent is on the team", () => {
+    expect(onTheirOwn([agent("ada", "Ada")])).toEqual([]);
+  });
+});
 
 describe("teamRows", () => {
   it("puts each manager above its reports, oldest first", () => {

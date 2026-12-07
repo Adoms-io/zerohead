@@ -41,6 +41,7 @@ import { SetupSheet, useSetupSteps } from "./SetupSteps";
 import { UnsavedGuardProvider } from "./UnsavedGuard";
 import { UpdateNotice } from "./UpdateNotice";
 import { Button } from "./ui";
+import { memoryScreenPath } from "../lib/memoryScope";
 
 /** The mark: two peaks holding a dot. The dot is water while any agent runs. */
 export function Mark({ running }: { running: boolean }) {
@@ -204,14 +205,16 @@ export function AppShell({ companies }: { companies: Company[] }) {
   // The screens drawn after the mockup (Home, Tasks, one task) fill the working area themselves,
   // with their box docked at its bottom; the others still sit in a padded container.
   const isHome = location.pathname === "/";
+  // An agent's own memory (`/agents/:id/memory/...`) is drawn like company memory's screens.
+  const memoryScreen = memoryScreenPath(location.pathname);
   const drawn =
     isHome ||
     location.pathname === "/tasks" ||
     location.pathname.startsWith("/tasks/") ||
     location.pathname === "/settings/agent-tools" ||
     location.pathname === "/agents" ||
-    location.pathname.startsWith("/agents/") ||
-    isDrawnMemory(location.pathname);
+    (location.pathname.startsWith("/agents/") && memoryScreen === null) ||
+    (memoryScreen !== null && isDrawnMemory(memoryScreen));
   const openTasks = tasks ? tasks.filter((t) => OPEN_TASK(t.status)).length : null;
 
   const navItems = [

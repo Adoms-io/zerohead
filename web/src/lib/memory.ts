@@ -47,12 +47,13 @@ export function isHandoffPath(path: string): boolean {
   return path.startsWith("handoffs/");
 }
 
-export function memoryPageHref(path: string): string {
+/** One page's address, in company memory or under `base` (an agent's own memory). */
+export function memoryPageHref(path: string, base = "/memory"): string {
   const encoded = path
     .split("/")
     .map((segment) => encodeURIComponent(segment))
     .join("/");
-  return `/memory/page/${encoded}`;
+  return `${base}/page/${encoded}`;
 }
 
 export function decodeMemoryPageSplat(splat: string | undefined): string | null {
@@ -188,8 +189,13 @@ function cap(text: string): string {
  * The title says the state of memory; counts are words up to twelve, then digits. A page that
  * waits for review comes first, because it needs the owner.
  */
-export function memorySentence(pages: number, proposals: number): MemorySentence {
+/**
+ * The memory list's title sentence. `owner` is the name of the agent whose own memory it is
+ * (an agent that works on its own, `plan/14`); without it, it is company memory.
+ */
+export function memorySentence(pages: number, proposals: number, owner?: string | null): MemorySentence {
   const pageWords = `${countWord(pages)} ${pages === 1 ? "page" : "pages"}`;
+  const readers = owner ? `${owner} cannot read` : "Agents cannot read";
   if (proposals > 0) {
     return {
       before: "",
@@ -197,8 +203,8 @@ export function memorySentence(pages: number, proposals: number): MemorySentence
       after: " for your review.",
       sub:
         pages === 0
-          ? "Agents cannot read it until you approve it."
-          : `${cap(pageWords)} in memory besides. Agents cannot read what waits until you approve it.`,
+          ? `${readers} it until you approve it.`
+          : `${cap(pageWords)} in memory besides. ${readers} what waits until you approve it.`,
     };
   }
   if (pages === 0) {
@@ -206,14 +212,18 @@ export function memorySentence(pages: number, proposals: number): MemorySentence
       before: "Memory is empty.",
       underlined: "",
       after: "",
-      sub: "Write a page, or let an agent write one as it works.",
+      sub: owner
+        ? `Write a page, or let ${owner} write one as it works.`
+        : "Write a page, or let an agent write one as it works.",
     };
   }
   return {
     before: `${cap(pageWords)} in memory.`,
     underlined: "",
     after: "",
-    sub: "Your agents read them before they work.",
+    sub: owner
+      ? `Only ${owner} reads them, before it works.`
+      : "Your agents read them before they work.",
   };
 }
 

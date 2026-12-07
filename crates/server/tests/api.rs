@@ -1511,6 +1511,7 @@ async fn a_starting_server_fails_the_runs_the_last_one_left_behind() {
                 trust: AgentTrust::Trusted,
                 heartbeat_interval_s: None,
                 instructions: String::new(),
+                independent: false,
             })
             .unwrap();
         let new_task = |title: &str| NewTask {
@@ -1996,7 +1997,7 @@ async fn ws_memory_git_failure_redacts_paths_and_internal_detail() {
     let _ = std::fs::remove_file(&lock_file);
 
     assert_eq!(err.code, zerohead_core::ErrorCode::Internal);
-    assert_eq!(err.message, "company memory is unavailable right now");
+    assert_eq!(err.message, "memory is unavailable right now");
     let data_dir = server.dir.path().to_string_lossy();
     assert!(
         !err.message.contains(data_dir.as_ref()),

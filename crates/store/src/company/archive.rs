@@ -312,7 +312,8 @@ impl CompanyDb {
     }
 
     /// Takes the agent out of the archive, paused. Its tasks and reports are not given back, and
-    /// nothing is woken. It keeps its manager only when that manager is active or paused.
+    /// nothing is woken. It keeps its manager only when that manager is active or paused and does
+    /// not work on its own (`plan/14`: nobody reports to one that does).
     pub fn restore_agent(&self, id: &AgentId) -> Result<Agent> {
         let now = now_ms();
         let mut conn = self.conn();
@@ -328,7 +329,8 @@ impl CompanyDb {
             "UPDATE agents SET archived_at = NULL, status = 'paused', updated_at = ?2,
                  reports_to = (SELECT boss.id FROM agents AS boss
                                WHERE boss.id = agents.reports_to
-                                 AND boss.archived_at IS NULL AND boss.deleted_at IS NULL)
+                                 AND boss.archived_at IS NULL AND boss.deleted_at IS NULL
+                                 AND boss.independent = 0)
              WHERE id = ?1",
             params![id.as_str(), now],
         )?;
@@ -628,6 +630,34 @@ mod tests {
             db.restore_agent(&bo.id),
             Err(StoreError::Conflict(_))
         ));
+    }
+
+    #[test]
+    fn archive_and_restore_never_give_an_agent_on_its_own_a_report_or_a_manager() {
+        let (_dir, db) = company_db();
+        // Archiving one on its own moves nobody: nobody reports to it and it has no manager.
+        let mut solo = new_agent("Sol", None);
+        solo.independent = true;
+        let sol = db.create_agent(solo).unwrap();
+        let archived = db.archive_agent(&sol.id).unwrap();
+        assert!(archived.moved.is_empty());
+        let restored = db.restore_agent(&sol.id).unwrap();
+        assert!(restored.independent);
+        assert_eq!(restored.reports_to, None);
+
+        // Bo is archived while reporting to Ada; Ada then works on its own (the owner's check
+        // sees only agents that are not archived). Restored, Bo reports to the owner, not to Ada.
+        let ada = db.create_agent(new_agent("Ada", None)).unwrap();
+        let bo = db.create_agent(new_agent("Bo", Some(&ada.id))).unwrap();
+        db.archive_agent(&bo.id).unwrap();
+        let mut on_its_own = db.get_agent(&ada.id).unwrap();
+        on_its_own.independent = true;
+        db.save_agent(&on_its_own).unwrap();
+        let restored = db.restore_agent(&bo.id).unwrap();
+        assert_eq!(
+            restored.reports_to, None,
+            "nobody reports to an agent that works on its own"
+        );
     }
 
     #[test]

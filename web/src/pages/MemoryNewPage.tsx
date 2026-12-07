@@ -23,10 +23,12 @@ import {
   memoryPageHref,
   normalizeNewMemoryPath,
 } from "../lib/memory";
+import { scopeParams, useMemoryScope } from "../lib/memoryScope";
 
 export function MemoryNewPage() {
   const navigate = useNavigate();
   const { activeCompanyId } = useApi();
+  const scope = useMemoryScope();
   const { setUnsavedGuard } = useUnsavedGuard();
   const writePage = useWriteMemoryPage();
 
@@ -68,13 +70,14 @@ export function MemoryNewPage() {
     try {
       await writePage.mutateAsync({
         company_id: activeCompanyId,
+        ...scopeParams(scope.agentId),
         path: check.path,
         content,
         base_revision: "absent",
         ...(note.trim() ? { message: note.trim() } : {}),
       });
       setUnsavedGuard(false);
-      void navigate(memoryPageHref(check.path));
+      void navigate(memoryPageHref(check.path, scope.base));
     } catch (err) {
       if (isApiError(err) && err.code === "conflict") {
         setConflictPath(check.path);
@@ -87,11 +90,14 @@ export function MemoryNewPage() {
     }
   }
 
+  // An archived agent's memory (`plan/12`): the layout above says so; there is nothing to write.
+  if (scope.readOnly) return null;
+
   return (
     <div className="space-y-4">
       <div>
         <Link
-          to="/memory"
+          to={scope.base}
           className="inline-flex min-h-11 items-center gap-1.5 rounded-lg px-1 text-sm font-medium text-[var(--text-muted)] hover:text-[var(--text)]"
         >
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
@@ -232,7 +238,7 @@ export function MemoryNewPage() {
                 <p>{error}</p>
                 {conflictPath ? (
                   <Link
-                    to={memoryPageHref(conflictPath)}
+                    to={memoryPageHref(conflictPath, scope.base)}
                     className="inline-block font-medium underline underline-offset-2"
                   >
                     Open {conflictPath}
@@ -246,7 +252,7 @@ export function MemoryNewPage() {
             <Button
               variant="ghost"
               disabled={writePage.isPending}
-              onClick={() => void navigate("/memory")}
+              onClick={() => void navigate(scope.base)}
             >
               Cancel
             </Button>

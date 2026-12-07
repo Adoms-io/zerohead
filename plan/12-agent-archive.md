@@ -70,7 +70,8 @@ Store and engine: archive in one transaction (tasks unassigned, reports moved up
 
 - **Retired approvals** are rejected, decided by `system`, with the reason "Bo was archived.", and announced with `approval.decided`. They send no push. A task one of them blocked goes back to `todo`. If the agent is restored and given that task again, it may read that rejection in the task's history.
 - **Reports** that are themselves archived move up with the live ones, so a restored report has a live manager or none.
-- **Restore** keeps the agent's manager only if that manager is live (not archived or deleted); otherwise it reports to the owner.
+- **Restore** keeps the agent's manager only if that manager is live (not archived or deleted) and does not work on its own (`plan/14`); otherwise it reports to the owner.
+- **An agent's own memory** (`plan/14`): kept while the agent is archived, readable by the owner and changed by nothing; deleted with its folder (`plan/14` §7, "With the archive").
 - **Archive wakes nothing**, and neither does restore. Archiving drops the agent's pending wakeups; it makes none for the manager or anyone else.
 - **One guard for wakeups.** Every insert of a wakeup goes through one statement that inserts only when the agent is live, and a wakeup is claimed only while it is still `pending`, so a wakeup dropped by an archive between planning and claiming never runs. The scheduler also drops a planned wakeup of an archived agent.
 - **Refusals** go through one read (`get_working_agent`): a deleted agent is `not_found`, an archived one `conflict` "Bo is archived. Restore it first." It covers `agents.update`, `agents.run_now`, task assignment, choosing a manager, an agent budget and a connector grant.

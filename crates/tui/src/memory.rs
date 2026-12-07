@@ -640,6 +640,7 @@ pub fn ensure_changes_loaded(mem: &mut Memory, company_id: &CompanyId) -> Vec<Ca
         limit: Some(50),
         before: None,
         path: mem.changes_path_filter.clone(),
+        agent_id: None,
     })]
 }
 
@@ -652,6 +653,7 @@ pub fn reload_active(mem: &mut Memory, company_id: &CompanyId) -> Vec<Call> {
         calls.push(Call::ReadMemoryPage(MemoryReadParams {
             company_id: company_id.clone(),
             path,
+            agent_id: None,
         }));
     }
     if mem.tab == MemoryTab::Changes && !mem.changes_loading {
@@ -662,6 +664,7 @@ pub fn reload_active(mem: &mut Memory, company_id: &CompanyId) -> Vec<Call> {
             limit: Some(50),
             before: None,
             path: mem.changes_path_filter.clone(),
+            agent_id: None,
         }));
     }
     calls
@@ -681,6 +684,7 @@ fn open_page(
     MemoryEffect::Calls(vec![Call::ReadMemoryPage(MemoryReadParams {
         company_id: company_id.clone(),
         path,
+        agent_id: None,
     })])
 }
 
@@ -771,6 +775,7 @@ fn page_view_key(mem: &mut Memory, key: KeyEvent, view: &MemoryView<'_>) -> Opti
                     limit: Some(50),
                     before: None,
                     path: Some(path),
+                    agent_id: None,
                 },
             )]))
         }
@@ -801,6 +806,7 @@ fn search_input_key(mem: &mut Memory, key: KeyEvent, view: &MemoryView<'_>) -> M
                 company_id: view.company_id.clone(),
                 query,
                 limit: Some(50),
+                agent_id: None,
             })])
         }
         _ => {
@@ -885,6 +891,7 @@ fn changes_list_key(
                     MemoryChangeDiffParams {
                         company_id: view.company_id.clone(),
                         change_id: id,
+                        agent_id: None,
                     },
                 )]))
             }
@@ -913,6 +920,7 @@ fn changes_list_key(
                         limit: Some(50),
                         before: Some(before),
                         path: mem.changes_path_filter.clone(),
+                        agent_id: None,
                     },
                 )]));
             }
@@ -931,6 +939,7 @@ fn changes_list_key(
                     limit: Some(50),
                     before: None,
                     path: None,
+                    agent_id: None,
                 },
             )]))
         }
@@ -1226,6 +1235,7 @@ fn submit_write(mem: &mut Memory, mut ed: MemoryEditor, base_revision: String) -
         content: ed.content.clone(),
         message: (!note.is_empty()).then(|| note.to_owned()),
         base_revision: Some(base_revision),
+        agent_id: None,
     };
     mem.overlay = Some(MemoryOverlay::Editor(Box::new(ed)));
     MemoryEffect::Calls(vec![Call::WriteMemoryPage(params)])
@@ -1275,6 +1285,7 @@ fn delete_key(
                 path: confirm.path.clone(),
                 message: None,
                 base_revision: confirm.base_revision.clone(),
+                agent_id: None,
             };
             mem.overlay = Some(MemoryOverlay::Delete(confirm));
             MemoryEffect::Calls(vec![Call::DeleteMemoryPage(params)])
@@ -1313,6 +1324,7 @@ fn undo_key(
             let params = MemoryUndoParams {
                 company_id: view.company_id.clone(),
                 change_id: confirm.change_id.clone(),
+                agent_id: None,
             };
             mem.overlay = Some(MemoryOverlay::Undo(confirm));
             MemoryEffect::Calls(vec![Call::UndoMemoryChange(params)])
@@ -1356,12 +1368,14 @@ fn proposal_decision_key(
                 Call::ApproveMemoryProposal(MemoryApproveParams {
                     company_id: view.company_id.clone(),
                     proposal_id: confirm.proposal_id.clone(),
+                    agent_id: None,
                 })
             } else {
                 Call::RejectMemoryProposal(MemoryRejectParams {
                     company_id: view.company_id.clone(),
                     proposal_id: confirm.proposal_id.clone(),
                     reason: None,
+                    agent_id: None,
                 })
             };
             mem.overlay = Some(MemoryOverlay::ProposalDecision(confirm));
@@ -1458,6 +1472,7 @@ pub fn page_written_finished(
                 calls.push(Call::ReadMemoryPage(MemoryReadParams {
                     company_id: ed.company_id.clone(),
                     path: path.to_owned(),
+                    agent_id: None,
                 }));
                 mem.pages_cache.insert(
                     path.to_owned(),
@@ -1514,6 +1529,7 @@ pub fn page_written_finished(
                     calls.push(Call::ReadMemoryPage(MemoryReadParams {
                         company_id: ed.company_id.clone(),
                         path: path.to_owned(),
+                        agent_id: None,
                     }));
                 } else {
                     ed.error = Some(if msg.trim().is_empty() {
@@ -1670,6 +1686,7 @@ pub fn undo_finished(
                 limit: Some(50),
                 before: None,
                 path: mem.changes_path_filter.clone(),
+                agent_id: None,
             });
             Some((
                 "Change undone. A new undo entry has been added to the feed.".into(),

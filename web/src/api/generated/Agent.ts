@@ -42,6 +42,12 @@ instructions_author?: Actor,
  */
 instructions_updated_at?: number, 
 /**
+ * The agent works on its own: it has no manager, nobody reports to it, and its memory
+ * tools, prompt and handoffs use its own memory instead of the company's (`plan/14`).
+ * Left out when false.
+ */
+independent?: boolean, 
+/**
  * When the owner archived the agent (Unix ms). An archived agent starts nothing and is
  * deleted for good 30 days later unless restored (`plan/12`). Omitted when unset.
  */

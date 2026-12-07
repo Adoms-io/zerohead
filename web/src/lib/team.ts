@@ -25,12 +25,19 @@ export interface TeamRow {
  * The org tree flattened in outline order: a manager, then each of its reports below it. At each
  * level the older agent comes first (then by name), so the order does not change while agents
  * work. An agent whose manager is missing, or whose chain of managers loops back on itself,
- * is shown at the top rather than lost.
+ * is shown at the top rather than lost. Agents that work on their own are not in it.
  */
-export function teamRows(agents: readonly Agent[]): TeamRow[] {
+const order = (a: Agent, b: Agent) =>
+  a.created_at - b.created_at || a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+
+/** Agents that work on their own (plan/14): outside the tree, in a group after it, oldest first. */
+export function onTheirOwn(agents: readonly Agent[]): Agent[] {
+  return agents.filter((a) => a.independent).sort(order);
+}
+
+export function teamRows(all: readonly Agent[]): TeamRow[] {
+  const agents = all.filter((a) => !a.independent);
   const byId = new Map(agents.map((a) => [a.id, a]));
-  const order = (a: Agent, b: Agent) =>
-    a.created_at - b.created_at || a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
   const childrenOf = new Map<string, Agent[]>();
   const roots: Agent[] = [];
   for (const agent of [...agents].sort(order)) {

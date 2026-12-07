@@ -66,6 +66,8 @@ impl Engine {
     ) -> Result<()> {
         let db = self.inner.store.company(company_id)?;
         let deleted = db.delete_agent_as(agent_id, actor)?;
+        // Its own memory (`plan/14`) is in that folder: forgotten first, then removed with it.
+        self.forget_agent_memory(company_id, &deleted.agent.id);
         remove_agent_folder(&self.inner.store.company_dir(company_id), &deleted.agent.id);
         for connector_id in deleted.grants {
             self.publish(

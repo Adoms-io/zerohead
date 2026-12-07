@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from "react-router";
 import { AlertTriangle, CornerDownLeft } from "lucide-react";
 import {
   useAgent,
+  useAgentMemoryPages,
   useAgents,
   useApprovals,
   useArchiveAgent,
@@ -11,6 +12,7 @@ import {
   useCostsSummary,
   useCreateTask,
   useKnownAgents,
+  useMemoryProposals,
   useProjects,
   useRunAgentNow,
   useRuns,
@@ -18,7 +20,7 @@ import {
   useUpdateAgent,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasArchive, hasSeenMark } from "../api/serverInfo";
+import { hasArchive, hasIndependentAgents, hasSeenMark } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { AgentForm } from "../components/AgentForm";
 import { AgentSettingsView } from "../components/agent/AgentSettingsView";
@@ -47,6 +49,7 @@ import {
 } from "../lib/team";
 import { useAgentLines } from "../lib/useAgentRows";
 import { useThisMonth } from "../lib/useNow";
+import { agentMemoryBase } from "../lib/memoryScope";
 
 /**
  * One agent: who it is and what it does now, what needs the owner (a hold, an approval), its
@@ -70,6 +73,18 @@ export function AgentDetailPage() {
   const month = useThisMonth();
   const costsQuery = useCostsSummary(activeCompanyId, month, "agent");
   const { state, rows, now } = useAgentLines(activeCompanyId);
+  // Its own memory (`plan/14`): kept when it stops working on its own, so asked for either way;
+  // never for a deleted agent, whose memory went with its folder (`plan/12` §5).
+  const ownMemoryLevel =
+    hasIndependentAgents(connection.server) &&
+    agentQuery.data !== undefined &&
+    agentQuery.data.deleted_at == null;
+  const ownPagesQuery = useAgentMemoryPages(activeCompanyId, agentId ?? null, ownMemoryLevel);
+  const hasOwnMemory = ownMemoryLevel && Array.isArray(ownPagesQuery.data);
+  const ownProposalsQuery = useMemoryProposals(
+    hasOwnMemory ? activeCompanyId : null,
+    agentId ?? null,
+  );
 
   const updateAgent = useUpdateAgent();
   const { confirmLeave } = useUnsavedGuard();
@@ -250,6 +265,8 @@ export function AgentDetailPage() {
                     <>
                       Reports to <Link to={`/agents/${manager.id}`}>{manager.name}</Link>
                     </>
+                  ) : agent.independent ? (
+                    "Works on its own, for you"
                   ) : (
                     "Reports to you"
                   )}
@@ -373,8 +390,8 @@ export function AgentDetailPage() {
                 <p>{agent.instructions}</p>
               ) : (
                 <p>
-                  No instructions yet. {agent.name} works from the task and from company memory
-                  alone.
+                  No instructions yet. {agent.name} works from the task and from{" "}
+                  {agent.independent ? "its own memory" : "company memory"} alone.
                 </p>
               )}
               {writtenByAgent ? (
@@ -409,12 +426,25 @@ export function AgentDetailPage() {
                   {trust.main} <span>{trust.note}</span>
                 </dd>
               </div>
+              {agent.independent ? (
+                <div className="fact">
+                  <dt>Works</dt>
+                  <dd>
+                    On its own <span>outside the team, with its own memory and its own folder</span>
+                  </dd>
+                </div>
+              ) : null}
               <div className="fact">
                 <dt>Budget</dt>
                 <dd>
                   {budget ? (
                     <>
                       {spend ?? ""} <span>{budget.hard_stop ? "stops runs at the limit" : "warns at the limit"}</span>
+                    </>
+                  ) : agent.independent ? (
+                    <>
+                      None of its own yet, so only the company's budget caps it{" "}
+                      <Link to="/budgets">Give it a budget</Link>
                     </>
                   ) : (
                     <>
@@ -426,6 +456,23 @@ export function AgentDetailPage() {
             </dl>
             <AgentSettingsView agent={agent} />
           </section>
+
+          {!deleted && (agent.independent || hasOwnMemory) ? (
+            <section aria-labelledby="agent-memory-title" data-testid="agent-memory">
+              <h2 className="label" id="agent-memory-title">
+                Memory
+              </h2>
+              <OwnMemory
+                agentName={agent.name}
+                independent={Boolean(agent.independent)}
+                archived={archived}
+                base={agentMemoryBase(agent.id)}
+                pages={ownPagesQuery.data ?? null}
+                waiting={archived ? 0 : (ownProposalsQuery.data?.length ?? 0)}
+                loading={ownPagesQuery.isLoading}
+              />
+            </section>
+          ) : null}
 
           <section aria-labelledby="agent-runs-title">
             <h2 className="label" id="agent-runs-title">
@@ -582,6 +629,7 @@ export function AgentDetailPage() {
           }}
           onCancel={() => setEditOpen(false)}
           onReload={async () => (await agentQuery.refetch()).data}
+          canWorkOnItsOwn={hasIndependentAgents(connection.server)}
         />
       </Sheet>
 
@@ -608,6 +656,55 @@ export function AgentDetailPage() {
           onCancel={() => setTaskTitle(null)}
         />
       </Sheet>
+    </div>
+  );
+}
+
+/**
+ * The Memory section of an agent with a memory of its own (`plan/14`): how many pages, who reads
+ * them, and the way into the same screens as company memory. What waits for review is the only
+ * part in amber.
+ */
+function OwnMemory({
+  agentName,
+  independent,
+  archived,
+  base,
+  pages,
+  waiting,
+  loading,
+}: {
+  agentName: string;
+  independent: boolean;
+  /** Archived (`plan/12`): kept for the owner to read, and nothing writes to it. */
+  archived: boolean;
+  base: string;
+  pages: { path: string }[] | null;
+  waiting: number;
+  loading: boolean;
+}) {
+  if (loading) return <p className="home-note">Loading its memory.</p>;
+  const count = pages?.length ?? 0;
+  const pageWords = count === 0 ? "no pages yet" : `${count} ${count === 1 ? "page" : "pages"}`;
+  return (
+    <div className="prose-box">
+      <p>
+        {archived
+          ? `${agentName} is archived. Its memory is kept, with ${pageWords}, for you to read; nothing writes to it until you restore ${agentName}.`
+          : independent
+          ? `${agentName} has a memory of its own, with ${pageWords}. Through zerohead's memory tools, only ${agentName} reads it, and it does not read company memory.`
+          : `${agentName} uses company memory again. Its own memory is kept, with ${pageWords}; nothing was copied.`}
+      </p>
+      <p className="own-memory-links">
+        <Link to={base} className="inline-link">
+          Open its memory
+        </Link>
+        {waiting > 0 ? (
+          <Link to={`${base}/proposals`} className="own-memory-waiting">
+            {waiting} {waiting === 1 ? "page waits" : "pages wait"} for your review
+          </Link>
+        ) : null}
+      </p>
     </div>
   );
 }

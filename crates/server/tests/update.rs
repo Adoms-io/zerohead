@@ -260,7 +260,7 @@ async fn runs(client: &mut Client, company: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn the_api_level_is_eight_and_a_source_build_says_it_cannot_update() {
+async fn the_api_level_is_ten_and_a_source_build_says_it_cannot_update() {
     let server = TestServer::start().await;
     let mut client = server.client().await;
     let status = status(&mut client).await;

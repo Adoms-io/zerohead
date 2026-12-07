@@ -24,14 +24,16 @@ use crate::ids::{DeviceId, RemoteId};
 /// 9: archiving and deleting an agent (`agents.archive`, `agents.restore`, `agents.delete`,
 /// `archived` on `agents.list`, `archived_at` and `deleted_at` on `Agent`, the `agent.deleted`
 /// event).
-pub const API_LEVEL: u32 = 9;
+/// 10: agents that work on their own (`independent` on `Agent`, `agents.create` and
+/// `agents.update`; `agent_id` on every `memory.*` method and on the `memory.*` events).
+pub const API_LEVEL: u32 = 10;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
 pub const MIN_APP_LEVEL: u32 = 1;
 
 /// What a client learns about the server it talks to, in `auth.login` and `connect.status`:
-/// `{"version": "0.1.0", "api_level": 8, "min_app_level": 1}`.
+/// `{"version": "0.1.0", "api_level": 10, "min_app_level": 1}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ServerInfo {

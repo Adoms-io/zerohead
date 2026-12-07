@@ -46,14 +46,29 @@ pub enum Event {
     RunEvent { run_id: RunId, entry: RunLogEntry },
     #[serde(rename = "run.finished")]
     RunFinished { run: Run },
+    /// `agent_id` is set when the change is in that agent's own memory (an agent that works on
+    /// its own), and left out for company memory. The same holds for the two events below.
     #[serde(rename = "memory.changed")]
-    MemoryChanged { change: MemoryChange },
+    MemoryChanged {
+        change: MemoryChange,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        agent_id: Option<AgentId>,
+    },
     #[serde(rename = "memory.proposal_created")]
-    MemoryProposalCreated { proposal: MemoryProposal },
+    MemoryProposalCreated {
+        proposal: MemoryProposal,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        agent_id: Option<AgentId>,
+    },
     #[serde(rename = "memory.proposal_resolved")]
     MemoryProposalResolved {
         proposal_id: String,
         resolution: MemoryProposalResolution,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        agent_id: Option<AgentId>,
     },
     #[serde(rename = "budget.incident")]
     BudgetIncident { incident: BudgetIncident },

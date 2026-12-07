@@ -41,6 +41,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/company/0008_run_seen.sql"),
     include_str!("../../migrations/company/0009_agent_onboarding.sql"),
     include_str!("../../migrations/company/0010_agent_archive.sql"),
+    include_str!("../../migrations/company/0011_agent_independent.sql"),
 ];
 
 pub struct CompanyDb {
@@ -58,6 +59,7 @@ pub struct NewAgent {
     pub trust: AgentTrust,
     pub heartbeat_interval_s: Option<i64>,
     pub instructions: String,
+    pub independent: bool,
 }
 
 impl CompanyDb {
@@ -131,8 +133,8 @@ impl CompanyDb {
         self.conn().execute(
             "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
                  heartbeat_interval_s, instructions, instructions_author, instructions_updated_at,
-                 created_at, updated_at, heartbeat_set_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?12)",
+                 independent, created_at, updated_at, heartbeat_set_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12)",
             params![
                 id.as_str(),
                 new.name,
@@ -146,6 +148,7 @@ impl CompanyDb {
                 author,
                 updated_at,
                 now,
+                new.independent,
             ],
         )?;
         self.get_agent(&id)
@@ -172,8 +175,8 @@ impl CompanyDb {
         tx.execute(
             "INSERT INTO agents (id, name, title, reports_to, adapter, adapter_config, trust,
                  heartbeat_interval_s, instructions, instructions_author, instructions_updated_at,
-                 created_at, updated_at, heartbeat_set_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?12)",
+                 independent, created_at, updated_at, heartbeat_set_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?13, ?12, ?12, ?12)",
             params![
                 agent_id.as_str(),
                 new.name,
@@ -187,6 +190,7 @@ impl CompanyDb {
                 author,
                 instr_updated_at,
                 now,
+                new.independent,
             ],
         )?;
         tasks::insert_activity(
@@ -349,7 +353,7 @@ impl CompanyDb {
             "UPDATE agents SET name = ?2, title = ?3, reports_to = ?4, adapter = ?5,
                  adapter_config = ?6, status = ?7, trust = ?8, heartbeat_interval_s = ?9,
                  instructions = ?10, instructions_author = ?11, instructions_updated_at = ?12,
-                 updated_at = ?13,
+                 updated_at = ?13, independent = ?14,
                  heartbeat_set_at = CASE WHEN heartbeat_interval_s IS NOT ?9 THEN ?13 ELSE heartbeat_set_at END
              WHERE id = ?1",
             params![
@@ -366,6 +370,7 @@ impl CompanyDb {
                 agent.instructions_author.as_ref().map(ToString::to_string),
                 agent.instructions_updated_at,
                 now_ms(),
+                agent.independent,
             ],
         )?;
         self.get_agent(&agent.id)
@@ -514,6 +519,7 @@ pub(super) fn agent_from_row(row: &Row<'_>) -> rusqlite::Result<Agent> {
         instructions: row.get("instructions")?,
         instructions_author: get_opt_actor(row, "instructions_author")?,
         instructions_updated_at: row.get("instructions_updated_at")?,
+        independent: row.get::<_, i64>("independent")? != 0,
         archived_at: row.get("archived_at")?,
         deleted_at: row.get("deleted_at")?,
         created_at: row.get("created_at")?,
@@ -554,6 +560,7 @@ pub(crate) mod tests {
             trust: AgentTrust::Trusted,
             heartbeat_interval_s: None,
             instructions: String::new(),
+            independent: false,
         }
     }
 
