@@ -9,6 +9,7 @@ mod connect;
 mod db;
 mod harness;
 mod instance;
+mod openrouter;
 mod push;
 mod secret;
 mod update;
@@ -27,6 +28,7 @@ pub use company::{
 pub use composio::StoredComposioConfig;
 pub use connect::{StoredConnectDevice, UNNAMED_CONNECT_DEVICE};
 pub use instance::Store;
+pub use openrouter::StoredOpenRouterConfig;
 pub use push::{StoredSubscription, VAPID_PRIVATE_SETTING};
 pub use secret::new_token;
 pub use update::{

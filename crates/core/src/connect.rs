@@ -32,7 +32,9 @@ use crate::ids::{DeviceId, RemoteId};
 /// 12: Composio triggers (`composio.set_triggers`, `triggers` on `ComposioStatus`,
 /// `triggers.list`, `types`, `create`, `update`, `delete`, `events`, and the `trigger.event`,
 /// `trigger.updated` and `trigger.deleted` events).
-pub const API_LEVEL: u32 = 12;
+/// 13: OpenRouter (`openrouter.status`, `set_key`, `remove_key`, `test_key`, `waiting` and the
+/// `openrouter.changed` event; an agent on OpenRouter with no key waits).
+pub const API_LEVEL: u32 = 13;
 
 /// The lowest app level this server still supports. Raise it only when the server stops
 /// supporting what older apps use, so those apps say they must be reloaded.
@@ -212,6 +214,12 @@ pub enum InstallEvent {
     #[serde(rename = "composio.changed")]
     ComposioChanged {
         status: Box<crate::composio::ComposioStatus>,
+    },
+    /// The install's OpenRouter key was set, checked or removed. Sent to every signed-in
+    /// connection, remote ones included (they may see the state, not change it).
+    #[serde(rename = "openrouter.changed")]
+    OpenRouterChanged {
+        status: Box<crate::openrouter::OpenRouterStatus>,
     },
 }
 

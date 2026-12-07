@@ -2250,7 +2250,8 @@ impl AppState {
             }
             InstallEvent::ConnectChanged { .. }
             | InstallEvent::UpdateChanged { .. }
-            | InstallEvent::ComposioChanged { .. } => false,
+            | InstallEvent::ComposioChanged { .. }
+            | InstallEvent::OpenRouterChanged { .. } => false,
         }
     }
 
@@ -3768,6 +3769,8 @@ impl AppState {
             InstallEvent::UpdateChanged { status } => self.settings.note_update_status(status),
             // Terminal UI screens for Composio are milestone 7 (plan/11 §8).
             InstallEvent::ComposioChanged { .. } => {}
+            // Settings → OpenRouter reads it in milestone 5 (plan/15).
+            InstallEvent::OpenRouterChanged { .. } => {}
         }
     }
 }

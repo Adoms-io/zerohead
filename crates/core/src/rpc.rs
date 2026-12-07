@@ -11,6 +11,7 @@ use crate::governance::*;
 use crate::harness::HarnessInfo;
 use crate::ids::*;
 use crate::model::*;
+use crate::openrouter::*;
 use crate::run_event::RunLogEntry;
 use crate::update::{UpdateSetModeParams, UpdateStatus};
 
@@ -1350,6 +1351,16 @@ pub struct Methods {
     #[ts(rename = "triggers.events")]
     pub triggers_events:
         MethodDef<crate::triggers::TriggersEventsParams, crate::triggers::TriggersEventsResult>,
+    #[ts(rename = "openrouter.status")]
+    pub openrouter_status: MethodDef<Empty, OpenRouterStatus>,
+    #[ts(rename = "openrouter.set_key")]
+    pub openrouter_set_key: MethodDef<OpenRouterSetKeyParams, OpenRouterSetKeyResult>,
+    #[ts(rename = "openrouter.remove_key")]
+    pub openrouter_remove_key: MethodDef<Empty, OpenRouterStatus>,
+    #[ts(rename = "openrouter.test_key")]
+    pub openrouter_test_key: MethodDef<Empty, OpenRouterTestKeyResult>,
+    #[ts(rename = "openrouter.waiting")]
+    pub openrouter_waiting: MethodDef<OpenRouterWaitingParams, OpenRouterWaitingResult>,
 }
 
 #[cfg(test)]

@@ -19,6 +19,7 @@ mod catalog;
 mod composio;
 mod config;
 mod gateway;
+mod openrouter;
 mod presets;
 mod secret;
 mod upstream;
@@ -43,6 +44,10 @@ pub use config::{
 pub use gateway::{
     ApprovalRequest, CallOutcome, CallRecord, CallReport, CallRequest, CallStatus, Denial, Gateway,
     GatewayError, Listing, Problem,
+};
+pub use openrouter::{
+    KeyCheck, OpenRouterClient, open_openrouter_key, open_openrouter_secret,
+    openrouter_key_problem, seal_openrouter_key,
 };
 pub use presets::{Preset, PresetServer, PresetStatus, presets};
 pub use secret::{MIN_SECRET_LEN, Secret};

@@ -633,6 +633,25 @@ async fn a_task_on_the_other_computer_streams_here_and_stays_off_this_computer()
             ErrorCode::Conflict,
             ON_THE_COMPUTER,
         ),
+        // The OpenRouter key: the same rule (`plan/15` §4).
+        (
+            "openrouter.set_key",
+            json!({"api_key": (["made", "up", "remote", "key"].join("-"))}),
+            ErrorCode::Conflict,
+            ON_THE_COMPUTER,
+        ),
+        (
+            "openrouter.remove_key",
+            json!({}),
+            ErrorCode::Conflict,
+            ON_THE_COMPUTER,
+        ),
+        (
+            "openrouter.test_key",
+            json!({}),
+            ErrorCode::Conflict,
+            ON_THE_COMPUTER,
+        ),
     ];
     for (method, params, code, message) in blocked {
         let error = proxy.call(method, params).await.unwrap_err();
@@ -644,6 +663,8 @@ async fn a_task_on_the_other_computer_streams_here_and_stays_off_this_computer()
     assert_eq!(seen["running"], env!("CARGO_PKG_VERSION"));
     let composio_seen = proxy.ok("composio.status", json!({})).await;
     assert_eq!(composio_seen["key"], json!({"set": false}));
+    let openrouter_seen = proxy.ok("openrouter.status", json!({})).await;
+    assert_eq!(openrouter_seen["key"], json!({"set": false}));
     assert_eq!(
         pair.home.server.store().update_state().unwrap().mode,
         None,

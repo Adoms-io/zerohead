@@ -425,6 +425,19 @@ fn main() -> Result<()> {
 }
 
 async fn start_server(config: Config) -> Result<Server> {
+    let server = start_server_for_composio(config).await?;
+    #[cfg(feature = "test-openrouter")]
+    if let Ok(url) = std::env::var("ZEROHEAD_TEST_OPENROUTER_URL")
+        && !url.trim().is_empty()
+    {
+        server
+            .point_openrouter_at(url.trim())
+            .map_err(anyhow::Error::msg)?;
+    }
+    Ok(server)
+}
+
+async fn start_server_for_composio(config: Config) -> Result<Server> {
     #[cfg(feature = "test-composio")]
     if let Ok(url) = std::env::var("ZEROHEAD_TEST_COMPOSIO_URL")
         && !url.trim().is_empty()
