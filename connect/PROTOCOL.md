@@ -207,6 +207,8 @@ Allowed `client_id` values: `"zerohead-cli"`, `"zerohead-server"`.
   }
   ```
 
+**Plans:** `free` (1 computer, 1 account device; every account starts on it) and `unlimited` (1,000,000 of each, `migrations/0004_unlimited_plan.sql`). An account's plan is its row in `account_plans`, set by hand in the database; no route changes it. A device paired to a computer by code (§10) counts toward neither.
+
 **Plan limit error (`403`):** Exceeding `max_computers` on `POST /v1/computers` or `max_devices` on `POST /v1/devices` returns:
 ```json
 {

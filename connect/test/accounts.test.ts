@@ -702,6 +702,39 @@ describe("Accounts, Device-Code Flow, Computers, Devices & Plan Limits", () => {
     expect(listedDevices.devices).toHaveLength(1);
   });
 
+  it("lets an account on the unlimited plan link many computers and devices (migration 0004)", async () => {
+    const owner = await signUpUser(`unlimited-${crypto.randomUUID()}@example.com`);
+    // Which account is on the plan is data in the live database, set by hand; only the plan
+    // itself comes from a migration.
+    const plan = await env.DB.prepare(
+      `SELECT max_computers, max_devices FROM plans WHERE id = 'unlimited'`,
+    ).first<{ max_computers: number; max_devices: number }>();
+    expect(plan).toEqual({ max_computers: 1_000_000, max_devices: 1_000_000 });
+    await env.DB.prepare(
+      `INSERT INTO account_plans (user_id, plan_id, updated_at) VALUES (?, 'unlimited', ?)
+       ON CONFLICT (user_id) DO UPDATE SET plan_id = 'unlimited', updated_at = excluded.updated_at`,
+    )
+      .bind(owner.user.id, Date.now())
+      .run();
+
+    for (let i = 0; i < 3; i++) {
+      const computer = await generateP256PublicKey();
+      const linked = await apiFetch("/v1/computers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: owner.cookie },
+        body: JSON.stringify({ name: `Computer ${i}`, public_key: computer.base64url }),
+      });
+      expect(linked.status).toBe(201);
+      const device = await generateP256PublicKey();
+      const registered = await apiFetch("/v1/devices", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Cookie: owner.cookie },
+        body: JSON.stringify({ name: `Device ${i}`, public_key: device.base64url }),
+      });
+      expect(registered.status).toBe(201);
+    }
+  });
+
   it("enforces the free-tier one-device limit, supports list/remove, and isolates accounts", async () => {
     const alice = await signUpUser(`dev-alice-${crypto.randomUUID()}@example.com`);
     const bob = await signUpUser(`dev-bob-${crypto.randomUUID()}@example.com`);
