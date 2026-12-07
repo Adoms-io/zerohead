@@ -1,0 +1,122 @@
+# 11: Composio: tools, sign-in and triggers
+
+How zerohead uses Composio to reach many outside apps: the owner signs in to an app once, agents get that app's tools under the same grants and approvals as today's connectors, and events from those apps (a new email, a new issue) reach zerohead as triggers that can start work under limits the owner sets.
+
+> **Status (2026-12-07): a plan, waiting on the owner's answers (§9).** The owner asked for it on 2026-12-04 ("use Composio for extensive access… and Composio triggers for events") and asked for this plan on 2026-12-07, triggers included. Nothing is built. What Composio offers was read from its documentation on 2026-12-07 (§2); none of it has been run.
+
+## 1. What exists today
+
+- **Connectors** (`crates/connectors`, `crates/connectors/DESIGN.md`): a generic MCP gateway. The owner registers an outside MCP server (Streamable HTTP) with a static credential, sealed in `company.sqlite` under `<data dir>/connector.key`. Agents see its tools as `x_<slug>_<tool>`, only where the owner granted them. A tool can need the owner's approval for each call (`external_action` approvals, run once with `approval_run`). Every call leaves a record. Presets: GitHub works; Slack and Google Workspace wait on an OAuth sign-in zerohead does not have.
+- **Left out on purpose** (DESIGN.md §11): OAuth sign-in, and "webhooks and events from services", because they would start runs.
+- **Spending safety** (AGENTS.md): nothing that only reports may wake an agent; only an approval decision does, once. Wakeups come from an assignment, a comment by someone else, a heartbeat, a manual run, an approval decision or a reopened task (`plan/05`, "Wakeups"). Every wakeup goes through the scheduler, which checks budgets, usage windows, spend faults, the hourly limit and the connected harness.
+- **Connect** (`connect/`, `crates/link`): each linked computer keeps one outbound WebSocket to the relay on Cloudflare (a Durable Object per computer). It is the only public address a computer at home has.
+
+## 2. What Composio offers (from its documentation, 2026-12-07)
+
+| Piece | What it is |
+|---|---|
+| Project and API key | An isolated project scopes API keys, connected accounts, auth configs and webhook settings. Calls carry the project key in `x-api-key`. Keys can be limited by permission area. |
+| Auth config | How one toolkit (app) signs in: `OAUTH2`, `API_KEY`, `BEARER_TOKEN` or `BASIC`. "Composio managed auth" uses Composio's own OAuth apps, so nobody registers a Slack or Google app. |
+| Connected account | One user's stored tokens for one toolkit, linked to a `user_id` we choose. Composio refreshes OAuth tokens. A **Connect Link** (`redirect_url`) is a page where the person signs in to the app. |
+| Tools | Tools for "2,000+ apps" (its home page), each with a slug (`GITHUB_LIST_STARGAZERS`) and a JSON schema. `POST /api/v3.1/tools/execute/{slug}` runs one for a `user_id`. Toolkit versions can be pinned; `latest` needs an explicit opt-in. Direct execution has **no** Composio-side policy: the caller decides what may run. |
+| Tool Router (sessions) | A session for one user gives an MCP address (`https://…/tool_router/v3/<session>/mcp`) with meta-tools: search tools, manage connections, execute several tools. Sessions can enable or restrict tools. |
+| Triggers | A trigger instance watches one event type (`GITHUB_COMMIT_EVENT`, `GMAIL_NEW_GMAIL_MESSAGE`) on one connected account, with a config the type declares. Some poll (default every 2 minutes), some use the app's webhook. |
+| Event delivery | One webhook address per project; Composio POSTs every event there, signed (`webhook-id`, `webhook-timestamp`, `webhook-signature`: HMAC-SHA256 over `id.timestamp.body`, 300 s tolerance in its SDKs), with retries. The address must be public. `subscribe()` streams over a WebSocket (Pusher) with no public address, but Composio calls it "only for basic prototyping". Its CLI can forward events to a local address. |
+| Lifecycle events | `composio.connected_account.expired` arrives at the same webhook, so zerohead can ask the owner to sign in again. |
+| Price | Free "Hobby" plan: 100,000 tool calls a month (up to 20,000 through Composio-managed apps), 3 members; a third-party comparison adds 50,000 trigger events a month. Pro is $29 a month, then $0.0003 a call. Meta-tools such as tool search are free. To check again before building. |
+
+## 3. Shape of the work
+
+Three parts, built in this order: **sign-in and tools** (useful by themselves, no rule changes), then **triggers that only record**, then **triggers that start work** (the one rule change, §6).
+
+## 4. Composio account and sign-in
+
+- **Whose Composio account.** The owner's own (recommended, §9 Q1). The owner makes a free Composio project and pastes its API key into Settings → Composio. The key is sealed like a connector credential (`connector.key`), read apart from other fields, never sent to a client, log, event or error; the app sees `{"set": true}`. Composio then holds the owner's app tokens in the owner's own Composio account, not in zerohead's.
+- **One Composio user per company.** `user_id` is `zh-<company id>`: no name, no email. Each company's connected accounts are its own.
+- **Signing in to an app.** The owner picks a toolkit (Gmail, Slack, GitHub, Linear, Notion…). The server asks Composio for a Connect Link with the managed auth config and answers the link to the app, which opens it in a new tab. The owner signs in at the app's own page. The server polls the connected account (every few seconds, for at most 10 minutes) and says "Gmail is connected". Apps that take an API key instead get a masked field, sent once.
+- **Expiry.** `connected_account.expired` (by webhook, §6) or a failed call marks the account expired. Home shows it as needing the owner ("Gmail needs you to sign in again"), with Reconnect.
+- **What replaces what.** Slack and Google Workspace become Composio toolkits, and their two waiting presets go (recommended, §9 Q3). GitHub keeps its preset (GitHub's own MCP server with a token) and is also offered through Composio. The generic MCP gateway stays for any MCP server.
+
+## 5. Tools through Composio
+
+**Recommended: direct execution behind zerohead's own rules** (§9 Q2). The gateway gets a second kind of connector, `composio`, beside `mcp`:
+
+- A Composio connector is one toolkit of one company (slug from the toolkit, `x_gmail_send_email`), with its pinned toolkit version and the tools the owner enabled.
+- **Listing** asks Composio for the toolkit's tools at the pinned version, through the same cleaning, prefix and size caps as MCP tools (DESIGN.md §5–6). A toolkit can have hundreds of tools, so the owner picks tools when granting (the grant already names tools); nothing is offered until picked. Read tools can be suggested where Composio marks them.
+- **Calling** is `POST /api/v3.1/tools/execute/{slug}` with `user_id` and the agent's arguments, through the same order as today: grant, approval rule, `external_action` approval, `approval_run`, call record, redaction, time limit, no retry. The key goes only on that request.
+- **Why not the Tool Router's MCP address**, though it is less code (the gateway already speaks MCP): its meta-tools run other tools by name inside one call, so a grant and a per-tool approval would see "execute" and not "send an email", and its manage-connections tool lets an agent start a sign-in. zerohead's grants and approvals would stop meaning what they say.
+- **Versions.** A toolkit's version is pinned when it is added. A newer version is shown on its page and taken only when the owner presses Update, so a tool's schema never changes under a grant.
+- **Cost.** Composio calls are counted per company and month and shown beside connectors. They are not dollars on a budget (the free plan covers them); a spend in Composio's paid plan is the owner's to watch at Composio.
+
+## 6. Triggers
+
+### What a trigger is in zerohead
+
+A **trigger** is a Composio trigger instance (type, config, connected account) plus the owner's rule for what an event does:
+
+| Rule | What an event does |
+|---|---|
+| **Record** (the default) | It appears in the trigger's event list and in Activity. Nothing wakes. |
+| **Create a task** | It creates one task, assigned to the agent the owner chose, from a template the owner wrote ("New email from {from}: {subject}"). The event's data goes into the task's description quoted as data from outside, capped in size, never as instructions. The task wakes its agent the usual way (an `assignment` wakeup), so every budget, usage window, spend fault, hourly limit and connected-harness check applies unchanged. |
+
+The trigger's config form is drawn from the JSON schema Composio declares for its type.
+
+### The rule change, and its limits
+
+Today nothing that only reports may wake an agent. A trigger set to **Create a task** is an outside event that starts a run; it needs the owner's yes (§9 Q4) and these limits, all in the engine, not the app:
+
+- **One open task per trigger.** While a task the trigger created is open, new events are added to it as notes that wake nobody, and the agent sees them on its next run. A burst of 200 emails is one task, not 200 runs.
+- **A cap per trigger:** at most 6 tasks an hour and 30 a day (owner can lower or raise, never past 60 a day). At the cap, the trigger stops creating tasks, keeps recording, and Home shows it as needing the owner ("Gmail: new email reached its limit of 30 tasks today"). It resumes only when the owner says so or the next day starts, as the owner chose.
+- **No loops from an agent's own actions.** An agent that posts to Slack can fire a "new Slack message" trigger. The open-task rule and the cap bound this whatever happens; on top, an event whose Composio log points to a call zerohead made in the last minutes is recorded and not turned into a task (to check: whether the payload or log ID makes this possible).
+- **Duplicates.** Each event is handled once, by its `webhook-id` (kept 7 days).
+- **Paused agent, paused trigger.** A paused agent keeps its pending wakeup as today; a trigger the owner pauses records nothing.
+- **When a check cannot be made, nothing starts.** A database error, an unknown company or agent, or a cap that cannot be read: the event is recorded as not handled.
+
+### How events reach a computer at home
+
+Composio POSTs to one public address per project; a computer at home has none. **Recommended: through Connect** (§9 Q5):
+
+1. When the owner turns triggers on, the server (which must be linked to Connect) asks the service for a hook address, `https://connect.zerohead.app/hooks/<computer id>/<random 32-byte token>`, and sets it as the project's webhook subscription at Composio. The signing secret Composio returns stays on the computer.
+2. The Worker accepts a POST only on a live token, caps the body (1 MiB), and does not read it: it **encrypts the raw body and the three signature headers to the computer's public key at once** (the HPKE keys Connect already uses), records when it arrived, and stores only the ciphertext in the computer's Durable Object (at most 1,000 events, 72 hours). It answers Composio 200.
+3. When the computer is online (now or later), the relay hands the events over the existing socket. The computer decrypts, checks the signature with its secret, and checks the timestamp against the arrival time the Worker recorded (so an event queued while the computer was asleep is not refused as old), then removes it from the queue.
+
+The service never keeps an event in the clear and cannot forge one (it has no signing secret). It does see that events arrive, how big they are and when. A computer not linked to Connect cannot use triggers; it says so.
+
+**The other way:** the server opens Composio's WebSocket (`subscribe()`, Pusher) itself, with no Connect. Nothing passes through zerohead's service, but Composio calls it prototyping only, its protocol is not documented for clients outside its SDKs, and events while the computer is off are lost.
+
+### Trigger events in the app
+
+Settings → Connectors → a Composio toolkit → **Triggers**: list (type, account, rule, today's count against the cap, last event), Add (type, config form, rule, agent, template, caps), Pause, Remove, and each trigger's event list (time, a one-line summary, the raw event one click away, what it did: recorded, added to task #12, created task #13, held by its cap, not handled and why).
+
+## 7. Protocol and screens
+
+- New methods (`API_LEVEL` 9): `composio.status`, `composio.set_key`, `composio.remove_key`, `composio.toolkits`, `composio.connect {toolkit}` (answers the link), `composio.accounts`, `composio.disconnect`, `triggers.list`, `triggers.types {toolkit}`, `triggers.create`, `triggers.update`, `triggers.delete`, `triggers.events`; events `composio.changed`, `trigger.event`. Composio connectors reuse `connectors.*` for grants, approvals and the call log. A remote session sees them and cannot set the key (as with updates).
+- Tables in `company.sqlite`: Composio connectors and their enabled tools beside `connectors`; `triggers`; `trigger_events` (status, the task it touched, the webhook ID); `instance.sqlite`: the sealed key, the webhook secret, the hook token.
+- Connect: the hook route and the encrypted queue in the computer's Durable Object, one migration, `connect/PROTOCOL.md` section for hook delivery.
+- Screens: web app first (Settings → Composio, the toolkit page with Connect and tool picker, Triggers); the terminal UI after, with the same words; site docs page "Composio".
+
+## 8. Milestones
+
+| # | What | Proves |
+|---|---|---|
+| 1 | Composio key in Settings, sealed; test it; list toolkits | The key never reaches a client |
+| 2 | Sign in to a toolkit by Connect Link; accounts, expiry, Reconnect | Gmail or Slack signs in with no app of our own |
+| 3 | Composio tools in the gateway: listing, grants with a tool picker, approvals, call records, pinned versions | An agent sends an email only after the owner approves it |
+| 4 | Web screens for 1–3, site docs, Slack and Google presets retired | — |
+| 5 | Hook address on Connect, encrypted queue, delivery to the computer, signature check, triggers that **record** | Events arrive while the computer sleeps and nothing wakes |
+| 6 | Triggers that **create a task**: open-task rule, caps, Home's line at the cap, loop check | A burst of events makes one task and one run |
+| 7 | Terminal UI screens | — |
+
+Tests use a stand-in Composio server on loopback (tools, execute, connect links, accounts, trigger types, signed webhook posts), like the stand-in MCP server, and keys made at run time. No test contacts Composio. A real smoke test (one toolkit, one call, one trigger) runs only when the owner asks, with the owner's own key.
+
+## 9. Questions for the owner
+
+Each has a recommendation; "go with recommendations" takes all of them.
+
+1. **Whose Composio account?** Recommended: the owner's own free project and key, pasted into Settings. Other: zerohead runs one Composio project for everyone (no key to paste, but zerohead would hold every user's app tokens and pay for their calls).
+2. **How agents call Composio tools?** Recommended: direct execution behind zerohead's grants and approvals (§5). Other: the Tool Router's MCP address through today's gateway (less code, but per-tool grants and approvals stop working).
+3. **Slack and Google presets?** Recommended: replace both with Composio toolkits; keep the GitHub preset.
+4. **May a trigger start work?** Recommended: yes, only when the owner sets a trigger to "Create a task", with the limits of §6 (one open task per trigger, 6 an hour and 30 a day by default, held at the cap until the owner says so). This changes the rule "nothing that only reports may wake an agent", which AGENTS.md and `plan/05` would then say.
+5. **How events reach the computer?** Recommended: through Connect, encrypted to the computer on arrival (§6), so triggers need a linked computer. Other: Composio's WebSocket from the computer itself.
+6. **First toolkits to show by name?** Recommended: Gmail, Google Calendar, Slack, GitHub, Linear, Notion; every other toolkit by search.
+7. **Pricing words.** Recommended: the docs say the free Composio plan is the owner's own and what it covers, and link to Composio's pricing; zerohead shows the month's call count, not a price.
