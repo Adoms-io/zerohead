@@ -394,18 +394,9 @@ async fn presets_say_honestly_what_works_and_a_waiting_one_cannot_be_added() {
             .clone()
     };
     assert_eq!(by_id("github")["status"], "ready");
-    assert_eq!(by_id("slack")["status"], "waiting_on_oauth");
-    assert_eq!(by_id("google_workspace")["status"], "waiting_on_oauth");
-    assert!(!by_id("slack")["status_note"].as_str().unwrap().is_empty());
-    assert_eq!(
-        by_id("google_workspace")["servers"]
-            .as_array()
-            .unwrap()
-            .len(),
-        8
-    );
+    assert_eq!(presets.as_array().unwrap().len(), 1);
 
-    // A waiting preset is seen but not added as if it worked, whatever the credential.
+    // Retired presets (Slack and Google Workspace moved to Composio toolkits) cannot be added as MCP presets.
     for id in ["slack", "google_workspace"] {
         let params = json!({"company_id": rig.company_id, "preset_id": id, "credential": SECRET});
         assert_eq!(

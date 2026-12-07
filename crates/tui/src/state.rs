@@ -2248,7 +2248,9 @@ impl AppState {
                 }
                 gone
             }
-            InstallEvent::ConnectChanged { .. } | InstallEvent::UpdateChanged { .. } => false,
+            InstallEvent::ConnectChanged { .. }
+            | InstallEvent::UpdateChanged { .. }
+            | InstallEvent::ComposioChanged { .. } => false,
         }
     }
 
@@ -3764,6 +3766,8 @@ impl AppState {
             // shown computer's own socket never needs them.
             InstallEvent::RemotesChanged { .. } => {}
             InstallEvent::UpdateChanged { status } => self.settings.note_update_status(status),
+            // Terminal UI screens for Composio are milestone 7 (plan/11 §8).
+            InstallEvent::ComposioChanged { .. } => {}
         }
     }
 }
@@ -5963,6 +5967,7 @@ mod tests {
         };
         let connector = Connector {
             id: ConnectorId::from("k1"),
+            kind: zerohead_core::ConnectorKind::Mcp,
             slug: "demo".into(),
             name: "Demo".into(),
             url: "https://example.test/".into(),
@@ -5972,6 +5977,7 @@ mod tests {
             approval: ConnectorApproval::Always,
             preset: None,
             credential_set: false,
+            composio: None,
             created_at: 1,
             updated_at: 1,
         };
@@ -6174,6 +6180,7 @@ mod tests {
         let _ = BudgetScope::Company;
         let connector = |id: &str, name: &str| Connector {
             id: ConnectorId::from(id),
+            kind: zerohead_core::ConnectorKind::Mcp,
             slug: name.to_lowercase(),
             name: name.into(),
             url: "https://example.test/mcp".into(),
@@ -6183,6 +6190,7 @@ mod tests {
             approval: ConnectorApproval::Always,
             preset: None,
             credential_set: true,
+            composio: None,
             created_at: 1,
             updated_at: 1,
         };
@@ -6221,6 +6229,7 @@ mod tests {
                     exposed_name: "x_demo_alpha".into(),
                     description: "does a thing".into(),
                     needs_approval: true,
+                    read_only: false,
                 }],
                 skipped: vec![],
                 skipped_total: 0,

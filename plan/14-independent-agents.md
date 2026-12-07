@@ -2,7 +2,7 @@
 
 An agent that reports to the owner directly can be set to work on its own: it gets its own memory and stays outside the team.
 
-> **Status (2026-12-07): built** (API level 10, company migration `0011`, after the archive's level 9 and migration `0010`; merged with the archive, `plan/12`, on the branch `feature/94-independent-agents-merged`): the server, the engine, the four memory tools, the `memory.*` methods with `agent_id`, the app's screens and the terminal UI's line and switch. What was decided while building is in §7. The owner, on 2026-12-07, after asking how to have several assistants that report to them directly: "if an agent is independent there should be an option where it should have independent memories and settings as well." The owner left every decision below to the build.
+> **Status (2026-12-07): built** (API level 10, company migration `0011`, after the archive's level 9 and migration `0010`; merged with the archive, `plan/12`, on the branch `feature/94-independent-agents-merged`): the server, the engine, the four memory tools, the `memory.*` methods with `agent_id`, the app's screens and the terminal UI's line and switch. What was decided while building is in §7. Its tool grants include Composio toolkits (`plan/11`, API level 11), granted like any other agent's. The owner, on 2026-12-07, after asking how to have several assistants that report to them directly: "if an agent is independent there should be an option where it should have independent memories and settings as well." The owner left every decision below to the build.
 
 ## 1. What exists today
 

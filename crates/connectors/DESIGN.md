@@ -12,8 +12,11 @@ listed again in the task report.
 **The gateway is the foundation, and the named services ride on it.** An owner registers an
 outside MCP server with a company. zerohead connects to it as a client, holds its
 credential, and offers its tools to the company's agents through zerohead's own tool
-endpoint (`/mcp`), under zerohead's rules. GitHub, Slack and Google Workspace are presets:
-known servers with known credentials and rules to start from. A preset adds no code path.
+endpoint (`/mcp`), under zerohead's rules. GitHub is a preset: a known server with a known
+credential and rules to start from. A preset adds no code path. Slack, Google Workspace and
+other apps that need an OAuth sign-in come through Composio instead (`plan/11`): a second
+connector kind, `composio`, beside `mcp`, whose tools run by Composio's direct execution under
+the same grants, approvals, call records, redaction and limits (`src/composio.rs`).
 
 Five properties decide everything below.
 
@@ -132,10 +135,10 @@ same gateway: the SDK already has it, including a cap on line length.
 
 **OAuth: not in this version.** OAuth needs an app registration (a client ID and usually a
 secret) that zerohead does not have, a sign-in screen, and token refresh. A server that only
-accepts OAuth tokens (Slack, Google) cannot be used properly yet. An owner can paste an
+accepts OAuth tokens cannot be used properly as an `mcp` connector. An owner can paste an
 access token they obtained some other way, and it works until it expires; the crate then
-reports the failure as "the server refused the credential". Presets that depend on OAuth say
-so in their status.
+reports the failure as "the server refused the credential". Apps that need OAuth (Slack,
+Google Workspace and the rest) are reached through Composio, which holds the sign-in.
 
 **Rules of the connection**
 
@@ -471,44 +474,18 @@ each tool needs; which protocol revision it speaks (the client handles both). Th
 own permissions on GitHub are the outer limit of what any agent can do, so a fine-grained
 token limited to the company's repositories is the right start.
 
-### Slack: defined, waiting on OAuth sign-in
+### Slack and Google Workspace: retired as presets
 
-| | |
-|---|---|
-| Server | `https://mcp.slack.com/mcp`, Slack's hosted server, Streamable HTTP. Confirmed in Slack's developer documentation |
-| Credential | A user token from an OAuth sign-in through a Slack app with a client ID and secret. Slack's server does not offer dynamic client registration, and the app must be internal to the workspace or published in the Slack Marketplace. Confirmed in the same documentation |
-| Tools | Slack documents what the tools do (search, read channels and threads, send and schedule messages, canvases, lists, reactions, files) but not their names. The preset names none, so every call needs approval |
-
-**Waiting on:** OAuth sign-in in zerohead. **Unconfirmed, and worth one live check by the
-owner:** whether a user token copied from the settings page of the owner's own internal
-Slack app is accepted as a bearer token. If it is, this preset works today as it stands.
-
-### Google Workspace: defined, waiting on OAuth sign-in
-
-| | |
-|---|---|
-| Servers | One per product, all confirmed in Google's "Configure the Google Workspace MCP servers": `https://gmailmcp.googleapis.com/mcp/v1`, `https://drivemcp.googleapis.com/mcp/v1`, `https://docsmcp.googleapis.com/mcp/v1`, `https://sheetsmcp.googleapis.com/mcp/v1`, `https://slidesmcp.googleapis.com/mcp/v1`, `https://calendarmcp.googleapis.com/mcp/v1`, `https://chatmcp.googleapis.com/mcp/v1`, `https://people.googleapis.com/mcp/v1` |
-| Credential | An OAuth 2.0 access token from an OAuth client the owner creates in Google Cloud. Google's servers accept nothing else |
-| Tools | Not read for this preset. It names none, so every call needs approval |
-
-The preset is eight connectors, with slugs `gmail`, `gdrive`, `gdocs`, `gsheets`, `gslides`,
-`gcalendar`, `gchat` and `gpeople`.
-
-**Waiting on two things.** First, OAuth sign-in with token refresh: Google access tokens
-expire quickly (one hour is Google's usual lifetime; the page read does not say), so a
-pasted token is only good for a test. Second, Google's servers ask a person to confirm
-sensitive actions through MCP form elicitation, which this client declines. zerohead's own
-approval would have to stand in for it, or answer it, and that is not designed.
-**Unconfirmed:** whether a client that declines elicitation can use the sensitive tools at
-all. Google's documentation also lists `/mcp/v1self` endpoints for clients that do not
-support form elicitation, which leave out the tools that need a confirmation instead of
-failing on a declined one. Not read in full and not used; worth a look when OAuth is built.
+Both were defined here as `mcp` presets that waited on an OAuth sign-in zerohead does not
+have. They were removed from `src/presets.json` when Composio came in (`plan/11`): the owner
+signs in to Slack, Gmail, Google Drive, Google Calendar and the rest through a Composio
+Connect Link, and their tools reach agents as a `composio` connector.
 
 ## 11. Left out of this version
 
 | What | Why, in one line |
 |---|---|
-| OAuth sign-in and token refresh | Needs app registrations, a sign-in screen and refresh; Slack and Google wait on it |
+| OAuth sign-in and token refresh for `mcp` connectors | Needs app registrations, a sign-in screen and refresh; apps that need OAuth come through Composio instead |
 | Local `stdio` servers | Process management belongs in the runner, and the credential would sit in a process environment (section 4) |
 | Talking to agents from Slack or other chat | A channel is a way into zerohead, not a tool for agents; it would start runs, which a connector must never do |
 | Webhooks and events from services | Same: they would start runs |

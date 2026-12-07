@@ -10,6 +10,13 @@ description = "Outside MCP servers re-exposed to a company's agents under zerohe
 [lints]
 workspace = true
 
+[features]
+# Switched on only for tests and test builds: allows pointing Composio calls at a stand-in
+# server on loopback (`Gateway::with_composio_base_url`, `ComposioClient::for_test`).
+# A release build never has it, reads no environment variable, and always talks only to
+# https://backend.composio.dev (`tests/no_composio_override.rs`).
+test-support = []
+
 [dependencies]
 base64 = "0.23"
 chacha20poly1305 = "0.11"
@@ -36,3 +43,4 @@ zeroize = "1"
 axum.workspace = true
 log = "0.4"
 tracing-subscriber.workspace = true
+zerohead-connectors = { path = ".", features = ["test-support"] }

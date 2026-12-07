@@ -2,7 +2,7 @@
 
 How zerohead uses Composio to reach many outside apps: the owner signs in to an app once, agents get that app's tools under the same grants and approvals as today's connectors, and events from those apps (a new email, a new issue) reach zerohead as triggers that can start work under limits the owner sets.
 
-> **Status (2026-12-07): approved, being built.** The owner asked for it on 2026-12-04 ("use Composio for extensive access… and Composio triggers for events"), asked for this plan on 2026-12-07, triggers included, and the same day said to implement it and release without further approval; every recommendation of §9 is taken. Milestones 1–6 are built first; the terminal UI's screens (milestone 7) come after. What Composio offers was read from its documentation on 2026-12-07 (§2); none of it has been run.
+> **Status (2026-12-07): milestones 1–4 built; milestones 5–7 remaining.** The owner asked for it on 2026-12-04 ("use Composio for extensive access… and Composio triggers for events"), asked for this plan on 2026-12-07, triggers included, and the same day said to implement it and release without further approval; every recommendation of §9 is taken. Milestones 1–4 (owner's Composio project key in Settings, Connect Link and API-key sign-in with background polling, direct Composio tool execution in the gateway with pinned versions and monthly call counts, web screens, retired Slack/Google MCP presets, and site docs page) are built at `API_LEVEL` 11 and verified against a loopback stand-in Composio server (nothing has been run against real Composio yet). Milestones 5–6 (triggers, `API_LEVEL` 12) and milestone 7 (terminal UI screens) come next. What Composio offers was read from its documentation on 2026-12-07 (§2). Merged with the archive (`plan/12`, API level 9, company migration 0010) and agents on their own (`plan/14`, API level 10, company migration 0011), so Composio's migrations are company 0012 and instance 0010: a Composio connector is a connector, so an archived or deleted agent gets no Composio grant (`get_working_agent`) and no run to see or call its tools, its pending Composio approvals are retired with its others on archive (and `approval_run` refuses them), deleting it removes its Composio grants with its other grants, and an agent on its own is granted Composio tools like any other (`crates/server/tests/composio.rs`).
 
 ## 1. What exists today
 
@@ -33,8 +33,8 @@ Three parts, built in this order: **sign-in and tools** (useful by themselves, n
 
 - **Whose Composio account.** The owner's own (recommended, §9 Q1). The owner makes a free Composio project and pastes its API key into Settings → Composio. The key is sealed like a connector credential (`connector.key`), read apart from other fields, never sent to a client, log, event or error; the app sees `{"set": true}`. Composio then holds the owner's app tokens in the owner's own Composio account, not in zerohead's.
 - **One Composio user per company.** `user_id` is `zh-<company id>`: no name, no email. Each company's connected accounts are its own.
-- **Signing in to an app.** The owner picks a toolkit (Gmail, Slack, GitHub, Linear, Notion…). The server asks Composio for a Connect Link with the managed auth config and answers the link to the app, which opens it in a new tab. The owner signs in at the app's own page. The server polls the connected account (every few seconds, for at most 10 minutes) and says "Gmail is connected". Apps that take an API key instead get a masked field, sent once.
-- **Expiry.** `connected_account.expired` (by webhook, §6) or a failed call marks the account expired. Home shows it as needing the owner ("Gmail needs you to sign in again"), with Reconnect.
+- **Signing in to an app.** The owner picks a toolkit (Gmail, Slack, GitHub, Linear, Notion…). The server asks Composio for a Connect Link with the managed auth config and answers the link to the app, which opens it in a new tab. The owner signs in at the app's own page. The server polls the connected account (every 2 seconds, for at most 10 minutes, with one last check at the end) and says "Gmail is connected". A sign-in still not finished then ends `failed`, shown as "Sign-in not finished" with Start sign-in again, never `expired`, and never on Home. Apps that take an API key instead get a masked field, sent once.
+- **Expiry.** `connected_account.expired` (by webhook, §6) or a failed call that Composio confirms marks the account expired. Home shows it as needing the owner ("Gmail needs you to sign in again"), with Reconnect.
 - **What replaces what.** Slack and Google Workspace become Composio toolkits, and their two waiting presets go (recommended, §9 Q3). GitHub keeps its preset (GitHub's own MCP server with a token) and is also offered through Composio. The generic MCP gateway stays for any MCP server.
 
 ## 5. Tools through Composio
@@ -97,15 +97,24 @@ Settings → Connectors → a Composio toolkit → **Triggers**: list (type, acc
 
 ## 8. Milestones
 
-| # | What | Proves |
-|---|---|---|
-| 1 | Composio key in Settings, sealed; test it; list toolkits | The key never reaches a client |
-| 2 | Sign in to a toolkit by Connect Link; accounts, expiry, Reconnect | Gmail or Slack signs in with no app of our own |
-| 3 | Composio tools in the gateway: listing, grants with a tool picker, approvals, call records, pinned versions | An agent sends an email only after the owner approves it |
-| 4 | Web screens for 1–3, site docs, Slack and Google presets retired | — |
-| 5 | Hook address on Connect, encrypted queue, delivery to the computer, signature check, triggers that **record** | Events arrive while the computer sleeps and nothing wakes |
-| 6 | Triggers that **create a task**: open-task rule, caps, Home's line at the cap, loop check | A burst of events makes one task and one run |
-| 7 | Terminal UI screens | — |
+| # | What | Proves | Status |
+|---|---|---|---|
+| 1 | Composio key in Settings, sealed; test it; list toolkits | The key never reaches a client | Built (2026-12-07) |
+| 2 | Sign in to a toolkit by Connect Link; accounts, expiry, Reconnect | Gmail or Slack signs in with no app of our own | Built (2026-12-07) |
+| 3 | Composio tools in the gateway: listing, grants with a tool picker, approvals, call records, pinned versions | An agent sends an email only after the owner approves it | Built (2026-12-07) |
+| 4 | Web screens for 1–3, site docs, Slack and Google presets retired | — | Built (2026-12-07) |
+| 5 | Hook address on Connect, encrypted queue, delivery to the computer, signature check, triggers that **record** | Events arrive while the computer sleeps and nothing wakes | Remaining |
+| 6 | Triggers that **create a task**: open-task rule, caps, Home's line at the cap, loop check | A burst of events makes one task and one run | Remaining |
+| 7 | Terminal UI screens | — | Remaining |
+
+### Implementation decisions (milestones 1–4, 2026-12-07)
+
+- **Composio v3/v3.1 endpoints relied on** (checked against `docs.composio.dev` on 2026-12-07): `GET /api/v3/toolkits` (`sort_by=usage`, `include_deprecated=false`, `limit`, `search`), `GET /api/v3/toolkits/{slug}`, `GET/POST /api/v3/auth_configs` (`use_composio_managed_auth` for OAuth toolkits, `use_custom_auth` with `API_KEY` for API-key toolkits), `POST /api/v3/connected_accounts/link` (`{auth_config_id, user_id}`), `POST /api/v3/connected_accounts` (API-key connection), `GET/DELETE /api/v3/connected_accounts/{id}`, `GET /api/v3/connected_accounts?user_ids=...`, `GET /api/v3/tools` (`toolkit_slug`, `toolkit_versions`, `tool_slugs`, `search`, `limit`, `cursor`), and `POST /api/v3.1/tools/execute/{tool_slug}` (`{user_id, connected_account_id, version, arguments}`).
+- **Fixed base URL in release builds:** `https://backend.composio.dev` is hardcoded in `crates/connectors/src/composio.rs`; overriding it is compiled only behind `zerohead-connectors/test-support` (for Rust tests) and `zerohead-server/test-composio` + `zerohead/test-composio` (loopback-only `ZEROHEAD_TEST_COMPOSIO_URL` for Playwright E2E), all guarded by `scripts/check-release-features.sh`.
+- **Single `connectors` table:** `company/0012_composio.sql` extends `connectors` with `kind` (`mcp` | `composio`) and `composio_*` columns (unique index on `(composio_toolkit)` for Composio rows) plus `composio_usage (month, call_count)`, so grants, approvals, call records and unique slugs work uniformly across both kinds. `instance/0010_composio.sql` stores the sealed Composio project key in `composio_config`.
+- **Tool names and large toolkits:** Composio tool slugs are preserved unchanged (`x_<slug>_<tool_slug>`, obeying `DESIGN.md` §5); `googlecalendar` (14 chars > `MAX_SLUG = 12`) maps to `gcalendar`. To support toolkits with more than 128 tools without raising `Limits::max_tools`, `Gateway::tools_for` passes `tool_slugs` for `GrantScope::Tools` grants and `Gateway::call` verifies the single tool via `tool_slugs={tool}`.
+- **Key verification and remote sessions:** `composio.set_key` verifies the key against Composio before sealing; `composio.test_key` re-verifies the stored key. `composio.set_key`, `composio.remove_key`, and `composio.test_key` refuse remote sessions (`Conflict`, `"Do this on the computer itself."`), matching `update.*`.
+- **Expiry detection and approval retirement:** On an HTTP 401/403 during tool execution, the server checks `GET /api/v3/connected_accounts/{id}` to confirm the account itself expired before marking it `expired` (decided in the fix round: confirmation is a readable status `EXPIRED`, `INACTIVE` or `REVOKED`, or a 404/410 with Composio's own JSON error; a 401 there, a 429, a 5xx, a timeout or an unreadable answer leaves the account as it was, and the call is a tool error, "Composio could not be reached. Try again later."; only calls that reached Composio's execute are counted; a toolkit for which Composio reports no version is refused rather than pinned to a made-up one) and emitting `connector.updated` (which surfaces `"<Name> needs you to sign in again."` on Home). Reconnecting, disconnecting, or updating the pinned version retires unused approvals for that connector.
 
 Tests use a stand-in Composio server on loopback (tools, execute, connect links, accounts, trigger types, signed webhook posts), like the stand-in MCP server, and keys made at run time. No test contacts Composio. A real smoke test (one toolkit, one call, one trigger) runs only when the owner asks, with the owner's own key.
 

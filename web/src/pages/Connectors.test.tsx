@@ -21,6 +21,7 @@ const SECRET = "tok_Zq81Vw7LmNx40Pk2";
 function connector(partial: Partial<Connector> = {}): Connector {
   return {
     id: "conn-1",
+    kind: "mcp",
     slug: "stand",
     name: "Stand-in",
     url: "http://127.0.0.1:9/mcp",
@@ -78,12 +79,14 @@ const TESTED: ConnectorTestResult = {
       exposed_name: "x_stand_task_create",
       description: HOSTILE,
       needs_approval: true,
+      read_only: false,
     },
     {
       name: "echo",
       exposed_name: "x_stand_echo",
       description: "y".repeat(600),
       needs_approval: true,
+      read_only: false,
     },
   ],
   skipped: [{ name: "bad.name", reason: "bad_name" }],

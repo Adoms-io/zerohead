@@ -3,6 +3,7 @@ import type {
   Approval,
   Budget,
   BudgetsListResult,
+  Connector,
   HarnessInfo,
   HarnessWaiting,
   MemoryProposal,
@@ -33,6 +34,7 @@ export type NeedItem =
       runs: Record<string, number>;
     }
   | { kind: "approval"; key: string; approval: Approval }
+  | { kind: "composio_expired"; key: string; connector: Connector }
   | { kind: "held_agent"; key: string; agent: Agent }
   | { kind: "proposal"; key: string; proposal: MemoryProposal }
   | { kind: "failed_run"; key: string; run: Run };
@@ -52,6 +54,8 @@ export interface AgentsStateInput {
   harnesses?: readonly HarnessInfo[] | undefined;
   /** How many wake-ups wait for each agent whose tool is not connected. */
   harnessWaiting?: readonly HarnessWaiting[] | undefined;
+  /** The company's connectors, used to surface expired Composio sign-ins. */
+  connectors?: readonly Connector[] | undefined;
 }
 
 export interface AgentsStateResult {
@@ -126,6 +130,17 @@ export function computeAgentsState(input: AgentsStateInput): AgentsStateResult {
     .sort((a, b) => a.created_at - b.created_at);
   for (const approval of approvals) {
     needs.push({ kind: "approval", key: `approval:${approval.id}`, approval });
+  }
+  const expiredComposio = (input.connectors ?? [])
+    .filter(
+      (c) =>
+        c.kind === "composio" &&
+        c.enabled &&
+        c.composio?.account_status === "expired",
+    )
+    .sort((a, b) => a.name.localeCompare(b.name));
+  for (const connector of expiredComposio) {
+    needs.push({ kind: "composio_expired", key: `composio:${connector.id}`, connector });
   }
   for (const agent of agents) {
     if (heldByOwnBudget(agent)) needs.push({ kind: "held_agent", key: `held:${agent.id}`, agent });

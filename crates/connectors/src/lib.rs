@@ -12,9 +12,11 @@
 //!   owner approved, at most once: the caller marks the approval used before the call.
 //! - [`Gateway::inspect`] shows the owner what a connector's server offers.
 //! - [`seal`] and [`open`] keep credentials encrypted at rest.
-//! - [`presets`] are GitHub, Slack and Google Workspace as data.
+//! - [`presets`] are GitHub as data; Slack, Google Workspace and other OAuth apps come
+//!   through Composio, a second connector kind ([`ComposioClient`]).
 
 mod catalog;
+mod composio;
 mod config;
 mod gateway;
 mod presets;
@@ -24,6 +26,10 @@ mod vault;
 
 pub use catalog::{
     Catalog, CatalogTool, ExposedTool, SkipReason, SkippedTool, ToolOutput, arguments_digest,
+};
+pub use composio::{
+    COMPOSIO_BASE_URL, ComposioAccountInfo, ComposioClient, ComposioConnectLink, ComposioTarget,
+    ComposioToolkitInfo, FEATURED_TOOLKITS, suggest_composio_slug, validate_composio_key,
 };
 pub use config::{
     Access, ApprovalRule, AuthScheme, ConfigError, Connector, ConnectorConfig, Grant, GrantScope,

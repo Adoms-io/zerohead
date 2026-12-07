@@ -32,6 +32,9 @@ pub struct CatalogTool {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    /// Hint from Composio that this tool only reads. Omitted when false (always false for MCP).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// Why a tool the server offered is not in the catalog.
@@ -71,10 +74,37 @@ pub struct Catalog {
 }
 
 pub(crate) fn catalog(slug: &str, raw: &[Value], limits: &Limits, redactor: &Redactor) -> Catalog {
+    build_catalog(slug, raw, limits, redactor, false)
+}
+
+pub(crate) fn catalog_composio(
+    slug: &str,
+    raw: &[Value],
+    limits: &Limits,
+    redactor: &Redactor,
+) -> Catalog {
+    build_catalog(slug, raw, limits, redactor, true)
+}
+
+fn build_catalog(
+    slug: &str,
+    raw: &[Value],
+    limits: &Limits,
+    redactor: &Redactor,
+    keep_read_only: bool,
+) -> Catalog {
     let mut out = Catalog::default();
     let mut seen = HashSet::new();
     for tool in raw {
-        match sanitise(slug, tool, &seen, out.tools.len(), limits, redactor) {
+        match sanitise(
+            slug,
+            tool,
+            &seen,
+            out.tools.len(),
+            limits,
+            redactor,
+            keep_read_only,
+        ) {
             Ok(tool) => {
                 seen.insert(tool.name.clone());
                 out.tools.push(tool);
@@ -104,6 +134,7 @@ fn sanitise(
     kept: usize,
     limits: &Limits,
     redactor: &Redactor,
+    keep_read_only: bool,
 ) -> Result<CatalogTool, SkipReason> {
     let name = raw["name"].as_str().unwrap_or("");
     // A name is passed on as it is, so one that repeats a credential cannot be passed on.
@@ -148,6 +179,7 @@ fn sanitise(
         name: name.to_owned(),
         description,
         input_schema,
+        read_only: keep_read_only && raw["readOnlyHint"].as_bool().unwrap_or(false),
     })
 }
 

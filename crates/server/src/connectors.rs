@@ -18,17 +18,19 @@ use zerohead_connectors as zc;
 use zerohead_core::rpc::Empty;
 use zerohead_core::{
     Actor, ApprovalId, CompanyId, Connector, ConnectorApproval, ConnectorAuth, ConnectorCall,
-    ConnectorCallStatus, ConnectorGrantResult, ConnectorGrantScope, ConnectorId, ConnectorPreset,
-    ConnectorPresetServer, ConnectorPresetStatus, ConnectorResult, ConnectorSkippedTool,
-    ConnectorTestError, ConnectorTestResult, ConnectorToolInfo, ConnectorsCallsParams,
-    ConnectorsCallsResult, ConnectorsCreateParams, ConnectorsDeleteParams, ConnectorsGrantParams,
-    ConnectorsGrantsParams, ConnectorsGrantsResult, ConnectorsListParams, ConnectorsListResult,
-    ConnectorsPresetsResult, ConnectorsRevokeParams, ConnectorsSetToolApprovalParams,
-    ConnectorsTestParams, ConnectorsUpdateParams, Credential, Event, RpcError, enum_str,
+    ConnectorCallStatus, ConnectorGrantResult, ConnectorGrantScope, ConnectorId, ConnectorKind,
+    ConnectorPreset, ConnectorPresetServer, ConnectorPresetStatus, ConnectorResult,
+    ConnectorSkippedTool, ConnectorTestError, ConnectorTestResult, ConnectorToolInfo,
+    ConnectorsCallsParams, ConnectorsCallsResult, ConnectorsCreateParams, ConnectorsDeleteParams,
+    ConnectorsGrantParams, ConnectorsGrantsParams, ConnectorsGrantsResult, ConnectorsListParams,
+    ConnectorsListResult, ConnectorsPresetsResult, ConnectorsRevokeParams,
+    ConnectorsSetToolApprovalParams, ConnectorsTestParams, ConnectorsUpdateParams, Credential,
+    Event, RpcError, enum_str,
 };
 use zerohead_engine::{ApprovalAsk, EngineError, RunContext};
 use zerohead_store::{
-    CompanyDb, ConnectorPatch, ExternalRequest, NewConnector, NewConnectorCall, StoredConnector,
+    CompanyDb, ConnectorPatch, ExternalRequest, NewConnector, NewConnectorCall, Store,
+    StoredConnector,
 };
 
 use crate::AppState;
@@ -65,9 +67,24 @@ impl ConnectorRuntime {
         })
     }
 
+    #[cfg(feature = "test-composio")]
+    pub(crate) fn with_composio_base_url(
+        home: &Path,
+        limits: zc::Limits,
+        composio_base_url: String,
+    ) -> Result<Self, String> {
+        let gateway = zc::Gateway::with_composio_base_url(limits, composio_base_url)
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            gateway,
+            key_path: home.join(KEY_FILE),
+            key: Mutex::new(None),
+        })
+    }
+
     /// The sealing key, created private to the user the first time it is needed. A damaged
     /// file is an error, never a reason to make a new key.
-    fn key(&self) -> Result<Arc<zc::SecretKey>, RpcError> {
+    pub(crate) fn key(&self) -> Result<Arc<zc::SecretKey>, RpcError> {
         let mut slot = self.key.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(key) = slot.as_ref() {
             return Ok(key.clone());
@@ -89,12 +106,30 @@ impl ConnectorRuntime {
     }
 
     /// The connector as the gateway uses it, with its credential opened.
-    fn open(
+    pub(crate) fn open(
         &self,
+        store: &Store,
         company_id: &CompanyId,
         stored: &StoredConnector,
     ) -> Result<zc::Connector, String> {
         let connector = &stored.connector;
+        if connector.kind == ConnectorKind::Composio {
+            let comp = connector
+                .composio
+                .as_ref()
+                .ok_or_else(|| "missing Composio toolkit details".to_owned())?;
+            let api_key = crate::composio::open_api_key(store, self)
+                .map_err(|e| e.message)?
+                .ok_or_else(|| "no Composio API key is set".to_owned())?;
+            let target = zc::ComposioTarget {
+                toolkit: comp.toolkit.clone(),
+                version: comp.version.clone(),
+                user_id: crate::composio::user_id_for_company(company_id),
+                connected_account_id: comp.account_id.clone(),
+            };
+            return zc::Connector::new_composio(crate_config(connector), target, api_key)
+                .map_err(|error| error.to_string());
+        }
         let credential = match &stored.sealed {
             Some(sealed) => {
                 let key = self.key().map_err(|error| error.message)?;
@@ -114,13 +149,18 @@ impl ConnectorRuntime {
     /// by nobody until the owner fixes it. Always the whole company, even for an agent with
     /// no grant: the credentials of every connector are what a record's summary is redacted
     /// against.
-    fn access(&self, company_id: &CompanyId, db: &CompanyDb) -> Result<zc::Access, String> {
+    fn access(
+        &self,
+        store: &Store,
+        company_id: &CompanyId,
+        db: &CompanyDb,
+    ) -> Result<zc::Access, String> {
         let mut connectors = Vec::new();
         for stored in db
             .list_stored_connectors()
             .map_err(|error| error.to_string())?
         {
-            match self.open(company_id, &stored) {
+            match self.open(store, company_id, &stored) {
                 Ok(connector) => connectors.push(connector),
                 Err(error) => tracing::warn!(
                     connector = %stored.connector.id,
@@ -431,6 +471,33 @@ pub(crate) fn update(
     let db = require_company(state, &p.company_id)?;
     let stored = db.get_stored_connector(&p.connector_id)?;
     let current = &stored.connector;
+    if current.kind == ConnectorKind::Composio {
+        if p.url.is_some() || p.auth.is_some() || p.headers.is_some() || credential.is_some() {
+            return Err(invalid(
+                "a Composio connector's address and authentication are managed through Composio",
+            ));
+        }
+        let patch = ConnectorPatch {
+            name: p.name.as_ref().map(|name| name.trim().to_owned()),
+            enabled: p.enabled,
+            approval: p.approval.clone(),
+            ..ConnectorPatch::default()
+        };
+        let connector = db.update_connector(&p.connector_id, patch)?;
+        log_activity(
+            &db,
+            "connector.updated",
+            &connector.id,
+            json!({"slug": connector.slug, "retired_approvals": false}),
+        );
+        state.engine.publish(
+            &p.company_id,
+            Event::ConnectorUpdated {
+                connector: connector.clone(),
+            },
+        );
+        return Ok(ConnectorResult { connector });
+    }
     if current.preset.is_some() && (p.url.is_some() || p.auth.is_some()) {
         return Err(invalid(
             "a preset connector's address and authentication cannot be changed; add a custom \
@@ -485,10 +552,11 @@ pub(crate) fn update(
             let probe = StoredConnector {
                 connector: next.clone(),
                 sealed: stored.sealed.clone(),
+                composio_auth_config_id: stored.composio_auth_config_id.clone(),
             };
             state
                 .connectors
-                .open(&p.company_id, &probe)
+                .open(&state.store, &p.company_id, &probe)
                 .map_err(invalid)?;
             None
         }
@@ -533,6 +601,11 @@ pub(crate) fn set_credential(
 ) -> Outcome<ConnectorResult> {
     let db = require_company(state, &p.company_id)?;
     let stored = db.get_stored_connector(&p.connector_id)?;
+    if stored.connector.kind == ConnectorKind::Composio {
+        return Err(invalid(
+            "a Composio connector uses your Composio account; reconnect it instead",
+        ));
+    }
     if stored.connector.auth == ConnectorAuth::None {
         return Err(invalid(
             "this connector takes no credential; change its authentication first",
@@ -570,13 +643,74 @@ pub(crate) fn set_credential(
 pub(crate) fn delete(state: &AppState, p: ConnectorsDeleteParams) -> Outcome<Empty> {
     let db = require_company(state, &p.company_id)?;
     let connector = db.get_connector(&p.connector_id)?;
+    let mut remote_delete_skipped: Option<&'static str> = None;
+    if connector.kind == ConnectorKind::Composio {
+        state.composio.cancel_poll(&p.company_id, &p.connector_id);
+        if let Some(account_id) = connector
+            .composio
+            .as_ref()
+            .and_then(|c| c.account_id.clone())
+        {
+            match crate::composio::open_api_key(&state.store, &state.connectors) {
+                Ok(Some(api_key)) => {
+                    let client = state.connectors.gateway.composio_client();
+                    let cancel = state.shutdown.child_token();
+                    let store = state.store.clone();
+                    let company_id = p.company_id.clone();
+                    let connector_id = p.connector_id.clone();
+                    let slug = connector.slug.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = client
+                            .delete_connected_account(&api_key, &account_id, &cancel)
+                            .await
+                        {
+                            tracing::warn!(
+                                connector = %connector_id,
+                                kind = %enum_str(&err.kind),
+                                detail = %err.detail,
+                                "could not delete connected account at Composio when removing connector"
+                            );
+                            let detail = err.detail;
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Ok(db) = store.company(&company_id) {
+                                    let _ = db.add_activity(
+                                        &Actor::System,
+                                        "composio.remote_delete_failed",
+                                        "connector",
+                                        connector_id.as_str(),
+                                        json!({"slug": slug, "error": detail}),
+                                    );
+                                }
+                            })
+                            .await;
+                        }
+                    });
+                }
+                Ok(None) => {
+                    tracing::warn!(
+                        connector = %p.connector_id,
+                        "no Composio API key set; skipped deleting connected account at Composio when removing connector"
+                    );
+                    remote_delete_skipped = Some("no Composio API key is set");
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        connector = %p.connector_id,
+                        detail = %err.message,
+                        "could not open Composio API key; skipped deleting connected account at Composio when removing connector"
+                    );
+                    remote_delete_skipped = Some("Composio API key could not be opened");
+                }
+            }
+        }
+    }
     db.delete_connector(&p.connector_id)?;
-    log_activity(
-        &db,
-        "connector.deleted",
-        &p.connector_id,
-        json!({"slug": connector.slug}),
-    );
+    let mut details = json!({"slug": connector.slug});
+    if let Some(reason) = remote_delete_skipped {
+        details["remote_deleted"] = Value::Bool(false);
+        details["remote_error"] = Value::String(reason.to_owned());
+    }
+    log_activity(&db, "connector.deleted", &p.connector_id, details);
     state.engine.publish(
         &p.company_id,
         Event::ConnectorDeleted {
@@ -713,7 +847,7 @@ pub(crate) async fn test(
             let stored = db.get_stored_connector(&connector_id)?;
             state
                 .connectors
-                .open(&company_id, &stored)
+                .open(&state.store, &company_id, &stored)
                 .map_err(|error| invalid(format!("this connector cannot be used: {error}")))
         })
         .await
@@ -738,6 +872,7 @@ pub(crate) async fn test(
                         needs_approval: config.approval.needs_approval(&tool.name),
                         name: tool.name,
                         description: tool.description,
+                        read_only: tool.read_only,
                     })
                     .collect(),
                 skipped: catalog
@@ -789,7 +924,10 @@ pub(crate) async fn agent_tools(state: &AppState, context: &RunContext) -> Vec<V
             if granted.is_empty() {
                 return Ok(None);
             }
-            state.connectors.access(&context.company_id, &db).map(Some)
+            state
+                .connectors
+                .access(&state.store, &context.company_id, &db)
+                .map(Some)
         })
         .await
     };
@@ -984,6 +1122,47 @@ async fn run_call(
     };
 
     let zc::CallReport { outcome, record } = report;
+    // Check if this call targeted a Composio connector (for monthly call counting and expiry).
+    let composio_connector_id: Option<ConnectorId> =
+        record.connector_id.as_deref().and_then(|id| {
+            access
+                .connectors()
+                .iter()
+                .find(|c| c.config().id == id && c.composio().is_some())
+                .map(|_| ConnectorId::from(id.to_owned()))
+        });
+    if composio_connector_id.is_some()
+        && matches!(
+            &outcome,
+            zc::CallOutcome::Completed(_)
+                | zc::CallOutcome::Failed(zc::Failure {
+                    stage: zc::Stage::Call,
+                    ..
+                })
+        )
+    {
+        let store = state.store.clone();
+        let company_id = context.company_id.clone();
+        let month = crate::composio::current_utc_month();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(db) = store.company(&company_id) {
+                let _ = db.increment_composio_usage(&month);
+            }
+        })
+        .await;
+    }
+    if let (
+        Some(comp_id),
+        zc::CallOutcome::Failed(zc::Failure {
+            kind: zc::FailureKind::Unauthorized,
+            stage: zc::Stage::Call,
+            ..
+        }),
+    ) = (&composio_connector_id, &outcome)
+    {
+        crate::composio::check_and_mark_expired(state, &context.company_id, comp_id).await;
+    }
+
     let (text, is_error, approval_id) = match &outcome {
         zc::CallOutcome::NeedsApproval(request) => {
             match raise_approval(state, context, request).await {
@@ -1074,7 +1253,9 @@ fn prepare(state: &AppState, context: &RunContext, source: &Source) -> Result<Pr
         .store
         .company(&context.company_id)
         .map_err(|error| error.to_string())?;
-    let access = state.connectors.access(&context.company_id, &db)?;
+    let access = state
+        .connectors
+        .access(&state.store, &context.company_id, &db)?;
     let (name, arguments) = match source {
         Source::Direct { name, arguments } => (name, arguments),
         Source::Approval(id) => {

@@ -13,6 +13,8 @@ workspace = true
 # Puts the built web app (web/dist, or ZEROHEAD_EMBED_WEB_DIR) inside the program. Only release
 # builds turn it on (scripts/release-linux.sh); tests and `cargo run` serve a folder.
 embedded-web = []
+# Test-only override for the Composio base URL (E2E browser tests). Never enabled in releases.
+test-composio = ["zerohead-connectors/test-support"]
 
 [dependencies]
 zerohead-connectors.workspace = true
@@ -42,6 +44,8 @@ semver = "1"
 zeroize = "1"
 
 [dev-dependencies]
+zerohead-server = { path = ".", features = ["test-composio"] }
+zerohead-connectors = { workspace = true, features = ["test-support"] }
 zerohead-link = { workspace = true, features = ["test-support"] }
 tracing-subscriber.workspace = true
 zerohead-fake-agent.workspace = true

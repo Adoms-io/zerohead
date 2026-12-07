@@ -1,0 +1,246 @@
+//! Composio: install-level project key status, toolkits, connected accounts, and tool
+//! management (`plan/11-composio.md`, milestones 1–4).
+//!
+//! No type returned to a client carries a Composio API key or a provider API key. Clients see
+//! only `{"set": true}` or `{"set": false}` in [`ComposioStatus`].
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::connectors::{Connector, ConnectorSkippedTool, ConnectorToolInfo, Credential};
+use crate::ids::{CompanyId, ConnectorId};
+
+/// Whether a secret is stored on the server (`{"set": true}` or `{"set": false}`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComposioKeyState {
+    pub set: bool,
+}
+
+/// Install-level Composio configuration as clients see it. Never carries the key itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ComposioStatus {
+    pub key: ComposioKeyState,
+    /// When the stored key was last verified against Composio (Unix ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<i64>,
+    /// Last verification error in plain words, if the last check failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Lifecycle state of one Composio connected account inside a company.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComposioAccountStatus {
+    /// Connect Link issued; waiting for the owner to finish signing in.
+    Pending,
+    /// Signed in and ready for tool calls.
+    Active,
+    /// Sign-in expired or was revoked; Home shows it as needing the owner.
+    Expired,
+    /// Sign-in failed.
+    Failed,
+    /// Disconnected by the owner.
+    #[default]
+    Disconnected,
+}
+
+/// Composio-specific details on a [`Connector`] whose `kind` is `composio`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ConnectorComposio {
+    /// Composio toolkit slug (e.g. `gmail`, `slack`, `googlecalendar`).
+    pub toolkit: String,
+    /// Pinned toolkit version.
+    pub version: String,
+    /// Composio connected account ID when connected or pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    pub account_status: ComposioAccountStatus,
+}
+
+/// One Composio toolkit offered to connect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ComposioToolkit {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub auth_schemes: Vec<String>,
+    pub managed_auth_schemes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    /// One of the six toolkits shown by name before searching (`plan/11` §9 Q6).
+    pub featured: bool,
+}
+
+/// Summary of one Composio toolkit connector and its account for a company.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ComposioAccount {
+    pub connector_id: ConnectorId,
+    pub slug: String,
+    pub name: String,
+    pub toolkit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_account_id: Option<String>,
+    pub status: ComposioAccountStatus,
+    pub pinned_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+    pub enabled: bool,
+}
+
+// Method params & results
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComposioSetKeyParams {
+    /// Typed once. Stripped before parsing params, sealed with `connector.key`, never returned.
+    pub api_key: Credential,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComposioSetKeyResult {
+    pub status: ComposioStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ComposioTestKeyResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub status: ComposioStatus,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ComposioToolkitsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComposioToolkitsResult {
+    pub toolkits: Vec<ComposioToolkit>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ComposioConnectParams {
+    pub company_id: CompanyId,
+    /// Composio toolkit slug (e.g. `gmail`).
+    pub toolkit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slug: Option<String>,
+    /// For API-key toolkits only. Sent once to Composio, never stored in zerohead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<Credential>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ComposioConnectResult {
+    pub connector: Connector,
+    /// Hosted sign-in page to open in a new tab (for OAuth / Connect Link toolkits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_account_id: Option<String>,
+    pub status: ComposioAccountStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ComposioAccountsParams {
+    pub company_id: CompanyId,
+    /// When true, also asks Composio for current account statuses and latest toolkit versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComposioAccountsResult {
+    pub accounts: Vec<ComposioAccount>,
+    /// UTC month (`YYYY-MM`) of `calls_this_month`.
+    pub month: String,
+    /// Number of Composio tool executions sent by this company in `month`.
+    pub calls_this_month: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComposioDisconnectParams {
+    pub company_id: CompanyId,
+    pub connector_id: ConnectorId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ComposioToolkitToolsParams {
+    pub company_id: CompanyId,
+    pub connector_id: ConnectorId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ComposioToolkitToolsResult {
+    pub tools: Vec<ConnectorToolInfo>,
+    pub skipped: Vec<ConnectorSkippedTool>,
+    pub skipped_total: i64,
+    pub pinned_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export, optional_fields)]
+pub struct ComposioUpdateVersionParams {
+    pub company_id: CompanyId,
+    pub connector_id: ConnectorId,
+    /// Explicit version to pin, or omit to take the toolkit's latest version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composio_status_shows_set_boolean_and_never_carries_a_key() {
+        let status = ComposioStatus {
+            key: ComposioKeyState { set: true },
+            verified_at: Some(1234),
+            error: None,
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(value["key"], serde_json::json!({"set": true}));
+        assert_eq!(value["verified_at"], 1234);
+        assert!(value.get("error").is_none());
+        assert_eq!(
+            serde_json::from_value::<ComposioStatus>(value).unwrap(),
+            status
+        );
+    }
+
+    #[test]
+    fn composio_key_params_never_print_secret_in_debug() {
+        let secret = ["made", "up", "composio", "key", "debug"].join("-");
+        let params = ComposioSetKeyParams {
+            api_key: Credential::new(secret.clone()),
+        };
+        assert!(!format!("{params:?}").contains(&secret));
+    }
+}

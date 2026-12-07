@@ -4604,6 +4604,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "zerohead-connectors",
  "zeroize",
 ]
 
@@ -4747,6 +4748,7 @@ dependencies = [
  "zerohead-link",
  "zerohead-memory",
  "zerohead-runner",
+ "zerohead-server",
  "zerohead-store",
  "zerohead-update",
  "zeroize",

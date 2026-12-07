@@ -64,6 +64,12 @@ export const MUTATING_METHODS: ReadonlySet<string> = new Set([
   // sent again by itself.
   "update.apply",
   "update.set_mode",
+  // Composio mutations: setting/removing the key, connecting/disconnecting, or bumping a pinned version.
+  "composio.set_key",
+  "composio.remove_key",
+  "composio.connect",
+  "composio.disconnect",
+  "composio.update_version",
 ]);
 
 export const READING_METHODS: ReadonlySet<string> = new Set([
@@ -110,6 +116,12 @@ export const READING_METHODS: ReadonlySet<string> = new Set([
   "update.check",
   // Runs the program's --version and its sign-in status; changes nothing.
   "harness.check",
+  // Composio read / check methods: safe to ask again.
+  "composio.status",
+  "composio.test_key",
+  "composio.toolkits",
+  "composio.accounts",
+  "composio.toolkit_tools",
 ]);
 
 export function isMutatingMethod(method: string): boolean {
