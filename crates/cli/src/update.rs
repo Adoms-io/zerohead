@@ -14,7 +14,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, anyhow, bail};
 use semver::Version;
 use zerohead_core::now_ms;
 use zerohead_store::{Store, UpdateCheck, UpdateMode, UpdateState};
@@ -55,22 +55,32 @@ pub struct SystemHost {
 
 impl Host for SystemHost {
     fn service(&self) -> ServiceFacts {
-        use zerohead_runner::platform::service::ServiceState;
         match self.service.state() {
-            Ok(ServiceState::NotInstalled | ServiceState::NoManager { .. }) => ServiceFacts::None,
-            Ok(ServiceState::Installed { active, .. }) => {
-                if matches!(active.as_str(), "active" | "activating" | "reloading") {
-                    ServiceFacts::Running
-                } else {
-                    ServiceFacts::Stopped
-                }
-            }
+            Ok(state) => service_facts(state),
             Err(error) => ServiceFacts::Unknown(error.to_string()),
         }
     }
 
     fn serve_answers(&self) -> bool {
         super::health(self.address).is_some()
+    }
+}
+
+/// What the service manager's answer means for an update.
+fn service_facts(state: zerohead_runner::platform::service::ServiceState) -> ServiceFacts {
+    use zerohead_runner::platform::service::ServiceState;
+    match state {
+        ServiceState::NotInstalled | ServiceState::NoManager { .. } => ServiceFacts::None,
+        // The manager's own words (`systemctl is-active`). Only a unit that is plainly down may
+        // be swapped; one on its way up or down still holds the program, and a word nobody
+        // knows (`unknown` is what it says when it cannot be asked) is not an answer.
+        ServiceState::Installed { active, .. } => match active.as_str() {
+            "inactive" | "failed" => ServiceFacts::Stopped,
+            "active" | "activating" | "reloading" | "deactivating" => ServiceFacts::Running,
+            other => {
+                ServiceFacts::Unknown(format!("the service manager said `{other}` about the unit"))
+            }
+        },
     }
 }
 
@@ -82,14 +92,17 @@ pub fn system_env(
     service_name: &str,
     runtime: bool,
 ) -> Result<Env> {
-    let program = std::env::current_exe().context("could not find the zerohead program's file")?;
+    let program = std::env::current_exe()
+        // The file behind a symlink, wherever the system says the program is.
+        .and_then(std::fs::canonicalize)
+        .map_err(|error| format!("could not find the zerohead program's file ({error})"));
     let updater = Updater::new(env!("CARGO_PKG_VERSION"))?;
     let service = zerohead_runner::platform::service::Service::new(service_name, runtime)?;
     Ok(Env {
         home: home.to_owned(),
         current: env!("CARGO_PKG_VERSION").to_owned(),
         program,
-        uid: own_uid()?,
+        uid: own_uid().map_err(|error| error.to_string()),
         service_name: service_name.to_owned(),
         updater,
         host: Box::new(SystemHost { service, address }),
@@ -101,10 +114,11 @@ pub struct Env {
     pub home: PathBuf,
     /// The running version.
     pub current: String,
-    /// The program's own file (`std::env::current_exe()`).
-    pub program: PathBuf,
-    /// This user's id.
-    pub uid: u32,
+    /// The program's own file (`std::env::current_exe()`), or why it could not be found. Only
+    /// an update needs it; `--check` does not.
+    pub program: Result<PathBuf, String>,
+    /// This user's id, or why it could not be told. Only an update needs it.
+    pub uid: Result<u32, String>,
     /// The service's unit name.
     pub service_name: String,
     pub updater: Updater,
@@ -205,6 +219,7 @@ fn owned_and_writable(_: &Path, _: u32) -> bool {
 /// This process's user id: who owns `/proc/self`.
 #[cfg(unix)]
 pub fn own_uid() -> Result<u32> {
+    use anyhow::Context;
     use std::os::unix::fs::MetadataExt;
     Ok(std::fs::metadata("/proc/self")
         .context("could not tell which user this is")?
@@ -271,7 +286,12 @@ fn check(env: &Env, out: &mut dyn Write) -> Result<()> {
     let found = ask(env, &store)?;
     writeln!(out, "Running: {}", env.current)?;
     match &found.outcome {
-        Outcome::UpToDate => writeln!(out, "Up to date.")?,
+        Outcome::UpToDate => {
+            // The site never moves `latest/` back, so a release no later than this program is
+            // this program's own version.
+            writeln!(out, "Latest: {}", env.current)?;
+            writeln!(out, "Up to date.")?;
+        }
         Outcome::Available(release) => {
             writeln!(out, "Latest: {}", release.version())?;
             if found.skipped {
@@ -296,6 +316,9 @@ fn check(env: &Env, out: &mut dyn Write) -> Result<()> {
 }
 
 fn apply(env: &Env, out: &mut dyn Write) -> Result<()> {
+    // Only an update needs these; say so before asking the network anything.
+    let program = env.program.as_deref().map_err(|why| anyhow!("{why}"))?;
+    let uid = *env.uid.as_ref().map_err(|why| anyhow!("{why}"))?;
     let store = Store::open(&env.home)?;
     let found = ask(env, &store)?;
     let release = match found.outcome {
@@ -321,13 +344,12 @@ fn apply(env: &Env, out: &mut dyn Write) -> Result<()> {
         ),
         ServiceFacts::None | ServiceFacts::Stopped => {}
     }
-    if !can_replace(&env.program, env.uid) {
+    if !can_replace(program, uid) {
         bail!(
             "zerohead is in a folder this user cannot change. Update it the way it was installed."
         );
     }
-    let dir = env
-        .program
+    let dir = program
         .parent()
         .expect("a program with a folder: can_replace said so");
     let fetched = match env.updater.download(&release, dir) {
@@ -347,9 +369,9 @@ fn apply(env: &Env, out: &mut dyn Write) -> Result<()> {
             bail!("{failure}");
         }
     };
-    if let Err(error) = swap(&env.program, &fetched.program) {
+    if let Err(error) = swap(program, &fetched.program) {
         let _ = std::fs::remove_file(&fetched.program);
-        bail!("Could not put the new program in place ({error}), so nothing was changed.");
+        bail!("{error}");
     }
     store.record_update_check(&UpdateCheck {
         at: now_ms(),
@@ -371,16 +393,53 @@ fn apply(env: &Env, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+/// A swap that did not finish: the program itself is whole, and this says what else changed.
+#[derive(Debug)]
+struct SwapError {
+    error: std::io::Error,
+    /// The older `.zerohead.previous` was removed before the failure.
+    previous_removed: bool,
+}
+
+impl std::fmt::Display for SwapError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Could not put the new program in place ({}). ",
+            self.error
+        )?;
+        if self.previous_removed {
+            write!(
+                f,
+                "The program is unchanged, but the older copy kept as {PREVIOUS_FILE} was removed."
+            )
+        } else {
+            write!(f, "Nothing was changed.")
+        }
+    }
+}
+
 /// Keeps the program as `.zerohead.previous` (a hard link, replacing an older one), then renames
 /// the checked new program over it. The rename is atomic: at every moment `program` is whole.
-fn swap(program: &Path, new: &Path) -> std::io::Result<()> {
+fn swap(program: &Path, new: &Path) -> Result<(), SwapError> {
     let previous = program.with_file_name(PREVIOUS_FILE);
+    let mut previous_removed = false;
     match std::fs::remove_file(&previous) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-        _ => {}
+        Ok(()) => previous_removed = true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(SwapError {
+                error,
+                previous_removed,
+            });
+        }
     }
-    std::fs::hard_link(program, &previous)?;
-    std::fs::rename(new, program)
+    std::fs::hard_link(program, &previous)
+        .and_then(|()| std::fs::rename(new, program))
+        .map_err(|error| SwapError {
+            error,
+            previous_removed,
+        })
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -450,8 +509,8 @@ mod tests {
             Env {
                 home: self.home.path().to_owned(),
                 current: "0.1.4".into(),
-                program: self.program(),
-                uid,
+                program: Ok(self.program()),
+                uid: Ok(uid),
                 service_name: SERVICE.into(),
                 updater: self
                     .server
@@ -798,6 +857,155 @@ mod tests {
         result.unwrap();
         assert!(said.contains("is not signed by zerohead"), "{said}");
         assert_eq!(fixture.state().skip.as_deref(), Some("0.2.0"));
+    }
+
+    #[test]
+    fn up_to_date_check_names_the_running_and_the_latest_version() {
+        let fixture = Fixture::new(Some(Release::good("0.1.4")));
+        let (result, said) = fixture.go(Action::Check, fixture.env(ServiceFacts::None, false));
+        result.unwrap();
+        assert!(said.contains("Running: 0.1.4"), "{said}");
+        assert!(said.contains("Latest: 0.1.4"), "{said}");
+        assert!(said.contains("Up to date."), "{said}");
+    }
+
+    #[test]
+    fn check_needs_neither_the_programs_file_nor_the_user() {
+        let fixture = Fixture::new(Some(Release::good("0.2.0")));
+        let mut env = fixture.env(ServiceFacts::None, false);
+        env.program = Err("could not find the zerohead program's file (gone)".into());
+        env.uid = Err("could not tell which user this is".into());
+        let (result, said) = fixture.go(Action::Check, env);
+        result.unwrap();
+        assert!(said.contains("0.2.0 is available."), "{said}");
+
+        // An update does, and says so before it asks the network for anything.
+        let mut env = fixture.env(ServiceFacts::None, false);
+        env.program = Err("could not find the zerohead program's file (gone)".into());
+        let before = fixture.server.requests().len();
+        let said = err(fixture.go(Action::Apply, env).0);
+        assert!(
+            said.contains("could not find the zerohead program's file"),
+            "{said}"
+        );
+        let mut env = fixture.env(ServiceFacts::None, false);
+        env.uid = Err("could not tell which user this is".into());
+        let said = err(fixture.go(Action::Apply, env).0);
+        assert!(said.contains("could not tell which user this is"), "{said}");
+        assert_eq!(fixture.server.requests().len(), before, "nothing was asked");
+        assert_eq!(fixture.says(&fixture.program()), "zerohead 0.1.4");
+    }
+
+    #[test]
+    fn every_state_of_the_unit_is_running_stopped_or_cannot_be_asked() {
+        use zerohead_runner::platform::service::ServiceState;
+        let installed = |active: &str| ServiceState::Installed {
+            unit: PathBuf::from("/unit"),
+            active: active.to_owned(),
+            enabled: "enabled".to_owned(),
+        };
+        for state in ["active", "activating", "reloading", "deactivating"] {
+            assert_eq!(
+                service_facts(installed(state)),
+                ServiceFacts::Running,
+                "{state}"
+            );
+        }
+        for state in ["inactive", "failed"] {
+            assert_eq!(
+                service_facts(installed(state)),
+                ServiceFacts::Stopped,
+                "{state}"
+            );
+        }
+        // `systemctl is-active` cannot be run, prints nothing, or says a word nobody knows.
+        for state in ["unknown", "", "maintenance", "Active"] {
+            assert!(
+                matches!(service_facts(installed(state)), ServiceFacts::Unknown(_)),
+                "`{state}` is not a state to swap on"
+            );
+        }
+        assert_eq!(
+            service_facts(ServiceState::NotInstalled),
+            ServiceFacts::None
+        );
+        assert_eq!(
+            service_facts(ServiceState::NoManager {
+                unit: PathBuf::from("/unit"),
+                reason: "no user manager".into()
+            }),
+            ServiceFacts::None
+        );
+    }
+
+    #[test]
+    fn a_swap_that_fails_says_exactly_what_it_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join(".zerohead.new");
+        std::fs::write(&new, "new").unwrap();
+        let previous = dir.path().join(PREVIOUS_FILE);
+
+        // The older copy is removed, then the link fails (there is no program to link).
+        std::fs::write(&previous, "old").unwrap();
+        let lost = swap(&dir.path().join("zerohead"), &new).unwrap_err();
+        let said = lost.to_string();
+        assert!(said.contains("removed"), "{said}");
+        assert!(!said.contains("Nothing was changed."), "{said}");
+        assert!(!previous.exists());
+
+        // The older copy cannot be removed (a folder is in its place): nothing was touched.
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::write(previous.join("keeps it"), "x").unwrap();
+        let program = dir.path().join("zerohead");
+        std::fs::write(&program, "program").unwrap();
+        let kept = swap(&program, &new).unwrap_err().to_string();
+        assert!(kept.contains("Nothing was changed."), "{kept}");
+        assert!(previous.join("keeps it").exists());
+        assert_eq!(std::fs::read_to_string(&program).unwrap(), "program");
+    }
+
+    #[test]
+    fn a_symlinked_program_keeps_its_link_and_the_file_behind_it_is_replaced() {
+        let fixture = Fixture::new(Some(Release::good("0.2.0")));
+        // `~/bin/zerohead` -> `<programs>/zerohead`, as an install by hand may be.
+        let bin = tempfile::tempdir().unwrap();
+        let link = bin.path().join("zerohead");
+        std::os::unix::fs::symlink(fixture.program(), &link).unwrap();
+        // What `std::env::current_exe()` answers: the file behind the link.
+        let mut env = fixture.env(ServiceFacts::None, false);
+        env.program = Ok(std::fs::canonicalize(&link).unwrap());
+        let (result, _) = fixture.go(Action::Apply, env);
+        result.unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_link(&link).unwrap(), fixture.program());
+        assert_eq!(fixture.says(&link), "zerohead 0.2.0");
+        assert_eq!(fixture.says(&fixture.program()), "zerohead 0.2.0");
+        assert_eq!(
+            fixture.says(&fixture.programs.path().join(PREVIOUS_FILE)),
+            "zerohead 0.1.4"
+        );
+        assert_eq!(listing(bin.path()), ["zerohead"], "nothing beside the link");
+    }
+
+    #[test]
+    fn a_stale_new_or_download_file_beside_the_program_does_not_get_in_the_way() {
+        let fixture = Fixture::new(Some(Release::good("0.2.0")));
+        // What a crashed update leaves behind.
+        std::fs::write(fixture.programs.path().join(".zerohead.new"), "half").unwrap();
+        std::fs::write(fixture.programs.path().join(".zerohead.download"), "half").unwrap();
+        let (result, _) = fixture.go(Action::Apply, fixture.env(ServiceFacts::None, false));
+        result.unwrap();
+        assert_eq!(fixture.says(&fixture.program()), "zerohead 0.2.0");
+        assert_eq!(
+            listing(fixture.programs.path()),
+            [".zerohead.previous", "zerohead"],
+            "the stale files are gone, not left or renamed in"
+        );
     }
 
     #[test]

@@ -40,25 +40,11 @@ pnpm --dir web build
 
 # The release program updates itself (`updater`) and must be built the way a user gets it:
 # `zerohead-update`'s `test-support` feature adds a way to give another public key and another
-# download address, and only tests may have it (plan/10 §8). Look at the features this very
-# command line builds, before building. `--edges normal,build` leaves out the dev-dependencies
-# that turn `test-support` on for tests.
+# download address, and only tests may have it (plan/10 §8). The check reads the features this
+# very command line builds, before building (tested by scripts/test-release-features.sh).
 features="embedded-web,updater"
 echo "== the features of the release program"
-tree="$(cargo tree --locked -p zerohead --features "$features" --target "$target" \
-  --edges normal,build --prefix none --format '{p} {f}')"
-update_line="$(grep -m1 '^zerohead-update ' <<<"$tree" || true)"
-cli_line="$(grep -m1 '^zerohead v' <<<"$tree" || true)"
-[ -n "$update_line" ] || { echo "the release program does not depend on zerohead-update" >&2; exit 1; }
-case ",${cli_line#* }," in
-  *,updater,*) ;;
-  *) echo "the release program is not built with the updater feature: $cli_line" >&2; exit 1 ;;
-esac
-case ",${update_line#* }," in
-  *,test-support,*) echo "the release program would be built with zerohead-update's test-support: $update_line" >&2; exit 1 ;;
-esac
-echo "$cli_line"
-echo "$update_line"
+scripts/check-release-features.sh "$features" "$target"
 
 echo "== zerohead $version for $target, with the web app inside and the updater on"
 CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols \

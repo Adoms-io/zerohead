@@ -91,6 +91,9 @@ jobs:
       - name: The release signature
         run: scripts/test-release-sign.sh
 
+      - name: The release features check
+        run: scripts/test-release-features.sh
+
       - name: Build zerohead
         run: cargo build -p zerohead
 

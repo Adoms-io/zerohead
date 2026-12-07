@@ -255,7 +255,8 @@ pub fn status(home: &Path, server: SocketAddr) -> Result<()> {
         println!("Server: not running at http://{server}");
         return Ok(());
     }
-    let store = Store::open(home)?;
+    // Only looking: never migrates or writes the data folder.
+    let store = Store::open_read_only(home)?;
     if running {
         println!("Server: running at http://{server}");
         let status = store

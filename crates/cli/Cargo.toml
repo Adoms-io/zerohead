@@ -40,6 +40,7 @@ ureq.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+rusqlite.workspace = true
 # The stand-in download server and release key of `crates/update/tests/common`, used by the
 # update command's tests (`src/main.rs`, `update_common`).
 base64 = "0.22"

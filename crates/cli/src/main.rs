@@ -426,7 +426,15 @@ fn status(home: &std::path::Path, address: SocketAddr) -> Result<()> {
         println!("{}", update_line(None)?);
         return Ok(());
     }
-    let store = Store::open(home)?;
+    // Only looking: an older or newer database is said so in words, never migrated.
+    let store = match Store::open_read_only(home) {
+        Ok(store) => store,
+        Err(zerohead_store::StoreError::Conflict(why)) => {
+            println!("{why}");
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
     println!("Companies: {}", store.list_companies()?.len());
     println!("Paired devices: {}", store.list_devices()?.len());
     println!("{}", update_line(Some(&store))?);

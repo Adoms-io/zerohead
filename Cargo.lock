@@ -4561,6 +4561,7 @@ dependencies = [
  "etcetera",
  "flate2",
  "ring",
+ "rusqlite",
  "semver",
  "serde_json",
  "sha2 0.11.2",
