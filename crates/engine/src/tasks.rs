@@ -182,6 +182,9 @@ impl Engine {
         if let Some(words) = self.harness_block(agent.adapter)? {
             return Err(EngineError::Conflict(words));
         }
+        if let Some(words) = self.openrouter_block(&agent)? {
+            return Err(EngineError::Conflict(words));
+        }
         if let Some(task_id) = task_id
             && db.get_task(task_id)?.assignee_agent_id.as_ref() != Some(agent_id)
         {

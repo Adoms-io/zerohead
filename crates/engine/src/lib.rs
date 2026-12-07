@@ -39,6 +39,12 @@ use zerohead_core::{
 use zerohead_runner::{AdapterKind, AgentAdapter, CancelHandle, RunnerError};
 use zerohead_store::{Store, StoreError};
 
+/// Gives the engine the install's OpenRouter key (`plan/15`): `Ok(None)` when none is set, an
+/// error when it cannot be read (then no run that needs it starts). The server opens the sealed
+/// key; the engine never stores it.
+pub type OpenRouterKeySource =
+    Arc<dyn Fn() -> std::result::Result<Option<zeroize::Zeroizing<String>>, String> + Send + Sync>;
+
 /// Gives the engine the adapter for a kind of agent. Tests swap in their own.
 pub type AdapterSource = Arc<
     dyn Fn(AdapterKind) -> std::result::Result<Arc<dyn AgentAdapter>, RunnerError> + Send + Sync,
@@ -61,6 +67,8 @@ pub struct EngineConfig {
     /// no harness). On unless a test of the engine itself swaps in its own adapters.
     pub require_connected_harness: bool,
     pub adapters: AdapterSource,
+    /// The install's OpenRouter key. The default has none, so an agent that needs it waits.
+    pub openrouter_key: OpenRouterKeySource,
 }
 
 impl Default for EngineConfig {
@@ -73,6 +81,7 @@ impl Default for EngineConfig {
             mcp_url: None,
             require_connected_harness: true,
             adapters: Arc::new(zerohead_runner::adapter),
+            openrouter_key: Arc::new(|| Ok(None)),
         }
     }
 }

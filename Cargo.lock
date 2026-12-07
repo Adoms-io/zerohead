@@ -4638,6 +4638,7 @@ dependencies = [
  "zerohead-memory",
  "zerohead-runner",
  "zerohead-store",
+ "zeroize",
 ]
 
 [[package]]

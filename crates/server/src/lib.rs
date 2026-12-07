@@ -252,6 +252,7 @@ impl Server {
 
         let engine_config = EngineConfig {
             mcp_url: Some(format!("http://{}/mcp", local_address(address))),
+            openrouter_key: openrouter::key_source(store.clone(), connectors.clone()),
             ..config.engine
         };
         let engine = Engine::new(store.clone(), engine_config);
@@ -353,6 +354,12 @@ impl Server {
             return Err("the OpenRouter stand-in must be a loopback http:// address".into());
         }
         self.state.openrouter.point_at(base_url.to_owned())
+    }
+
+    /// Drops wake-ups that waited more than a week for the OpenRouter key, as saving a key does
+    /// with the time it is saved. Returns how many.
+    pub fn drop_stale_openrouter_wakeups(&self, now: i64) -> Result<usize, StoreError> {
+        openrouter::drop_stale_wakeups(&self.state.store, now)
     }
 
     pub fn address(&self) -> SocketAddr {

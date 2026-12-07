@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use common::{Client, TestServer};
 use openrouter_standin::{Fault, OpenRouterStandin};
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn made_up_key(tag: &str) -> String {
     let nanos = std::time::SystemTime::now()
@@ -188,6 +188,356 @@ async fn the_stand_in_must_be_on_loopback() {
         server
             .server
             .point_openrouter_at("http://example.test:80")
+            .is_err()
+    );
+}
+
+/// FNV-1a of the key, as the fake agent prints it: proves which key a run got without the key
+/// itself in its output.
+fn fingerprint(key: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+struct Company {
+    id: String,
+    home: std::path::PathBuf,
+}
+
+impl Rig {
+    async fn company(&mut self) -> Company {
+        let id = self
+            .client
+            .ok("companies.create", json!({"name": "Acme"}))
+            .await["company"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // The agents' home folder for these runs, never the real one.
+        let home = self.server.dir.path().join("agent-home");
+        for sub in [".pi", ".config/opencode", ".local/share/opencode"] {
+            std::fs::create_dir_all(home.join(sub)).unwrap();
+        }
+        Company { id, home }
+    }
+
+    async fn agent(
+        &mut self,
+        company: &Company,
+        name: &str,
+        adapter: &str,
+        extra: Value,
+    ) -> String {
+        let mut config = match adapter {
+            "pi" => json!({"provider": "openrouter", "model": "anthropic/claude-sonnet-4-5"}),
+            _ => json!({"model": "openrouter/anthropic/claude-sonnet-4-5"}),
+        };
+        config["env"] = json!({
+            "ZEROHEAD_FAKE_SCENARIO": "openrouter_key",
+            "HOME": company.home,
+        });
+        if let Some(env) = extra.as_object() {
+            for (name, value) in env {
+                config["env"][name] = value.clone();
+            }
+        }
+        self.client
+            .ok(
+                "agents.create",
+                json!({
+                    "company_id": company.id,
+                    "name": name,
+                    "title": "Engineer",
+                    "adapter": adapter,
+                    "adapter_config": config,
+                }),
+            )
+            .await["agent"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    async fn give_task(&mut self, company: &Company, agent_id: &str) {
+        self.client
+            .ok(
+                "tasks.create",
+                json!({"company_id": company.id, "title": "Say hello", "assignee_agent_id": agent_id}),
+            )
+            .await;
+    }
+
+    async fn runs_of(&mut self, company: &Company, agent_id: &str) -> Vec<Value> {
+        let runs = self
+            .client
+            .ok("runs.list", json!({"company_id": company.id}))
+            .await["runs"]
+            .clone();
+        runs.as_array()
+            .unwrap()
+            .iter()
+            .filter(|run| run["agent_id"] == agent_id)
+            .cloned()
+            .collect()
+    }
+
+    /// The finished run's whole log as one text.
+    async fn finished_log(&mut self, company: &Company, agent_id: &str) -> String {
+        let deadline = std::time::Instant::now() + common::PATIENCE;
+        loop {
+            let runs = self.runs_of(company, agent_id).await;
+            if let Some(run) = runs
+                .iter()
+                .find(|run| run["status"] == "succeeded" || run["status"] == "failed")
+            {
+                assert_eq!(run["status"], "succeeded", "{run}");
+                let log = self
+                    .client
+                    .ok(
+                        "runs.log",
+                        json!({"company_id": company.id, "run_id": run["id"]}),
+                    )
+                    .await;
+                return format!("{log} {run}");
+            }
+            assert!(std::time::Instant::now() < deadline, "no run finished");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_run_gets_the_key_only_in_its_environment_and_waits_without_one() {
+    let mut rig = Rig::new().await;
+    let company = rig.company().await;
+    let pi = rig.agent(&company, "Ada", "pi", json!({})).await;
+    let opencode = rig.agent(&company, "Cy", "opencode", json!({})).await;
+
+    // No key: "Run now" says why, and work waits with no run made.
+    let error = rig
+        .client
+        .call(
+            "agents.run_now",
+            json!({"company_id": company.id, "agent_id": pi}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.message,
+        "Add your OpenRouter key first. Open Settings, then OpenRouter, and paste your key."
+    );
+    rig.give_task(&company, &pi).await;
+    rig.give_task(&company, &opencode).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(rig.runs_of(&company, &pi).await.is_empty());
+    assert!(rig.runs_of(&company, &opencode).await.is_empty());
+    let waiting = rig
+        .client
+        .ok("openrouter.waiting", json!({"company_id": company.id}))
+        .await;
+    let mut agents = waiting["agents"].as_array().unwrap().clone();
+    agents.sort_by_key(|a| a["agent_id"].as_str().unwrap().to_owned());
+    let mut want = vec![
+        json!({"agent_id": pi, "runs": 1}),
+        json!({"agent_id": opencode, "runs": 1}),
+    ];
+    want.sort_by_key(|a| a["agent_id"].as_str().unwrap().to_owned());
+    assert_eq!(agents, want);
+
+    // The key is saved: the waiting work starts on the scheduler's next pass.
+    rig.client
+        .ok("openrouter.set_key", json!({"api_key": rig.key}))
+        .await;
+    for agent in [&pi, &opencode] {
+        let log = rig.finished_log(&company, agent).await;
+        assert!(
+            log.contains(&format!(
+                "openrouter env=true args=false files=false fingerprint={}",
+                fingerprint(&rig.key)
+            )),
+            "{log}"
+        );
+        assert!(
+            !log.contains(&rig.key),
+            "the key reached the run's log: {log}"
+        );
+        assert!(log.contains("[redacted]"), "{log}");
+    }
+    assert_eq!(
+        rig.client
+            .ok("openrouter.waiting", json!({"company_id": company.id}))
+            .await["agents"],
+        json!([])
+    );
+
+    // Removed again: new work waits, and nothing is charged for it.
+    rig.client.ok("openrouter.remove_key", json!({})).await;
+    rig.give_task(&company, &pi).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(rig.runs_of(&company, &pi).await.len(), 1);
+    let waiting = rig
+        .client
+        .ok("openrouter.waiting", json!({"company_id": company.id}))
+        .await;
+    assert!(
+        waiting["agents"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"agent_id": pi, "runs": 1}))
+    );
+}
+
+#[tokio::test]
+async fn an_agents_own_key_wins_over_the_install_key() {
+    let mut rig = Rig::new().await;
+    let company = rig.company().await;
+    rig.client
+        .ok("openrouter.set_key", json!({"api_key": rig.key}))
+        .await;
+    let own = made_up_key("own");
+    let agent = rig
+        .agent(&company, "Ada", "pi", json!({"OPENROUTER_API_KEY": own}))
+        .await;
+    rig.give_task(&company, &agent).await;
+    let log = rig.finished_log(&company, &agent).await;
+    assert!(
+        log.contains(&format!("fingerprint={}", fingerprint(&own))),
+        "{log}"
+    );
+    assert!(!log.contains(&own) && !log.contains(&rig.key));
+
+    // With its own key it never waits for the install's.
+    rig.client.ok("openrouter.remove_key", json!({})).await;
+    rig.client
+        .ok(
+            "agents.run_now",
+            json!({"company_id": company.id, "agent_id": agent}),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn saving_the_key_drops_work_older_than_a_week_and_runs_the_rest() {
+    let mut rig = Rig::new().await;
+    let company = rig.company().await;
+    let old = rig.agent(&company, "Ada", "opencode", json!({})).await;
+    let fresh = rig.agent(&company, "Bo", "pi", json!({})).await;
+    rig.give_task(&company, &old).await;
+    rig.give_task(&company, &fresh).await;
+    // Ada's work has waited eight days.
+    let db = rusqlite::Connection::open(
+        rig.server
+            .dir
+            .path()
+            .join("data/companies")
+            .join(&company.id)
+            .join("company.sqlite"),
+    )
+    .unwrap();
+    let eight_days = 8 * 24 * 60 * 60 * 1000;
+    db.execute(
+        "UPDATE wakeups SET created_at = created_at - ?1 WHERE agent_id = ?2",
+        rusqlite::params![eight_days, old],
+    )
+    .unwrap();
+    drop(db);
+
+    rig.client
+        .ok("openrouter.set_key", json!({"api_key": rig.key}))
+        .await;
+    // Bo's newer work runs; Ada's is dropped, never started, and the activity log says so.
+    rig.finished_log(&company, &fresh).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        rig.runs_of(&company, &old).await.is_empty(),
+        "a week-old wake-up ran"
+    );
+    let activity = rig
+        .client
+        .ok("activity.list", json!({"company_id": company.id}))
+        .await;
+    assert!(
+        activity
+            .to_string()
+            .contains("It waited more than 7 days for an OpenRouter key.")
+    );
+    let now = zerohead_core::now_ms();
+    assert_eq!(
+        rig.server
+            .server
+            .drop_stale_openrouter_wakeups(now)
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_refused_key_fails_the_run_with_the_key_redacted() {
+    let mut rig = Rig::new().await;
+    let company = rig.company().await;
+    rig.client
+        .ok("openrouter.set_key", json!({"api_key": rig.key}))
+        .await;
+    for adapter in ["pi", "opencode"] {
+        let agent = rig
+            .agent(
+                &company,
+                adapter,
+                adapter,
+                json!({"ZEROHEAD_FAKE_SCENARIO": "openrouter_key_fail"}),
+            )
+            .await;
+        rig.give_task(&company, &agent).await;
+        let deadline = std::time::Instant::now() + common::PATIENCE;
+        let run = loop {
+            let runs = rig.runs_of(&company, &agent).await;
+            if let Some(run) = runs.into_iter().find(|run| run["status"] == "failed") {
+                break run;
+            }
+            assert!(std::time::Instant::now() < deadline, "no run failed");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let log = rig
+            .client
+            .ok(
+                "runs.log",
+                json!({"company_id": company.id, "run_id": run["id"]}),
+            )
+            .await;
+        let error = run["error"].as_str().unwrap_or_default();
+        assert!(error.contains("[redacted]"), "{adapter}: {run}");
+        assert!(!run.to_string().contains(&rig.key), "{adapter}: {run}");
+        assert!(!log.to_string().contains(&rig.key), "{adapter}: {log}");
+        // Only one run: a refused key is not retried.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(rig.runs_of(&company, &agent).await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_key_that_cannot_be_opened_starts_nothing() {
+    let mut rig = Rig::new().await;
+    let company = rig.company().await;
+    let agent = rig.agent(&company, "Ada", "pi", json!({})).await;
+    // A sealed value that does not open under this computer's connector key.
+    rig.server
+        .server
+        .store()
+        .set_openrouter_key("v1.not-a-sealed-key", zerohead_core::now_ms())
+        .unwrap();
+    rig.give_task(&company, &agent).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(rig.runs_of(&company, &agent).await.is_empty());
+    assert!(
+        rig.client
+            .call(
+                "agents.run_now",
+                json!({"company_id": company.id, "agent_id": agent})
+            )
+            .await
             .is_err()
     );
 }

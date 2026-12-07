@@ -5,7 +5,14 @@
 //! and the terminal UI (`crates/tui/src/openrouter.rs`) mirror these rules.
 
 use serde_json::Value;
+use zerohead_core::Agent;
 use zerohead_runner::AdapterKind;
+
+use crate::{Engine, EngineError, Result};
+
+/// What the owner is told when an agent on OpenRouter cannot start for want of a key.
+pub const MISSING_KEY: &str =
+    "Add your OpenRouter key first. Open Settings, then OpenRouter, and paste your key.";
 
 /// The variable Pi and OpenCode read the key from.
 pub const KEY_VAR: &str = "OPENROUTER_API_KEY";
@@ -44,6 +51,40 @@ pub fn has_own_key(config: &Value) -> bool {
 /// its own.
 pub fn needs_install_key(kind: AdapterKind, config: &Value) -> bool {
     uses_openrouter(kind, config) && !has_own_key(config)
+}
+
+impl Engine {
+    /// The words that say why this agent may not start a run for want of the install's
+    /// OpenRouter key, or `None` when it may. When the key cannot be read the answer is an
+    /// error and no run starts. Like the harness check, it may stop a run, never start one.
+    pub fn openrouter_block(&self, agent: &Agent) -> Result<Option<String>> {
+        if !needs_install_key(agent.adapter, &agent.adapter_config) {
+            return Ok(None);
+        }
+        match (self.inner.config.openrouter_key)() {
+            Ok(Some(_)) => Ok(None),
+            Ok(None) => Ok(Some(MISSING_KEY.to_owned())),
+            Err(error) => Err(EngineError::Internal(format!(
+                "could not read the OpenRouter key: {error}"
+            ))),
+        }
+    }
+
+    /// The install's key for a run of this agent, when it needs it: given to the run only in
+    /// its environment.
+    pub(crate) fn openrouter_key_for(
+        &self,
+        agent: &Agent,
+    ) -> std::result::Result<Option<zeroize::Zeroizing<String>>, String> {
+        if !needs_install_key(agent.adapter, &agent.adapter_config) {
+            return Ok(None);
+        }
+        match (self.inner.config.openrouter_key)() {
+            Ok(Some(key)) => Ok(Some(key)),
+            Ok(None) => Err(MISSING_KEY.to_owned()),
+            Err(_) => Err("could not read the OpenRouter key".to_owned()),
+        }
+    }
 }
 
 /// Why `slug` is not an OpenRouter model name, or `None` when it is one.

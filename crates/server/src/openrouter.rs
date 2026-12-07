@@ -5,6 +5,7 @@
 //! event, an error, a log or the activity log. Setting, testing and removing it is done on the
 //! computer itself; a remote session sees only whether a key is set.
 
+use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 
 use serde_json::Value;
@@ -12,11 +13,16 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use zerohead_connectors as zc;
 use zerohead_core::{
-    OpenRouterSetKeyResult, OpenRouterStatus, OpenRouterTestKeyResult, RpcError, now_ms,
+    Actor, AgentStatus, OpenRouterSetKeyResult, OpenRouterStatus, OpenRouterTestKeyResult,
+    OpenRouterWaiting, OpenRouterWaitingParams, OpenRouterWaitingResult, RpcError, now_ms,
 };
+use zerohead_engine::OpenRouterKeySource;
+use zerohead_engine::openrouter::needs_install_key;
+use zerohead_store::{Store, StoreError};
 
 use crate::AppState;
 use crate::composio::{blocking, take_api_key};
+use crate::connectors::ConnectorRuntime;
 use crate::rpc::{self, Failure, Outcome};
 
 const LOCAL_ONLY: &str = "Do this on the computer itself.";
@@ -82,6 +88,11 @@ pub(crate) async fn dispatch(
         }
         "openrouter.remove_key" => rpc::result(remove_key(state).await?),
         "openrouter.test_key" => rpc::result(test_key(state, cancel).await?),
+        "openrouter.waiting" => {
+            let p: OpenRouterWaitingParams = rpc::params(raw)?;
+            let store = state.store.clone();
+            rpc::result(blocking(move || waiting(&store, &p)).await?)
+        }
         _ => Err(RpcError::invalid(format!("unknown method `{method}`")).into()),
     }
 }
@@ -114,6 +125,12 @@ async fn set_key(
             tracing::error!(%error, "could not seal the OpenRouter key");
             RpcError::internal("could not store the OpenRouter key")
         })?;
+        // A run that waited more than a week for the key is not what the owner means to start
+        // by saving it, so those go before the key is stored and no pass can start one. Saving
+        // wakes nothing: the scheduler starts the rest on its next pass.
+        if let Err(error) = drop_stale_wakeups(&saving.store, now_ms()) {
+            tracing::error!(%error, "could not drop old wake-ups waiting for the OpenRouter key");
+        }
         Ok(saving.store.set_openrouter_key(&sealed, now_ms())?)
     })
     .await?;
@@ -165,4 +182,85 @@ async fn test_key(
         ok: error.is_none(),
         status,
     })
+}
+
+/// The engine's way to the key: opened from `instance.sqlite` with `connector.key` for each run
+/// that needs it. A key that cannot be read is an error, and no such run starts.
+pub(crate) fn key_source(
+    store: Arc<Store>,
+    connectors: Arc<ConnectorRuntime>,
+) -> OpenRouterKeySource {
+    Arc::new(move || {
+        let config = store
+            .get_openrouter_config()
+            .map_err(|error| format!("could not read the OpenRouter settings: {error}"))?;
+        let Some(sealed) = config.api_key_sealed else {
+            return Ok(None);
+        };
+        let vault = connectors.key().map_err(|error| error.message)?;
+        zc::open_openrouter_key(&vault, &sealed)
+            .map(Some)
+            .map_err(|_| "the saved OpenRouter key could not be opened".to_owned())
+    })
+}
+
+/// The active agents of a company that wait for the install's key, with their pending wake-ups.
+/// Empty while a key is set.
+fn waiting(store: &Store, p: &OpenRouterWaitingParams) -> Outcome<OpenRouterWaitingResult> {
+    if store.get_openrouter_config()?.api_key_sealed.is_some() {
+        return Ok(OpenRouterWaitingResult { agents: Vec::new() });
+    }
+    let db = store.company(&p.company_id).map_err(|error| match error {
+        StoreError::NotFound(what) => Failure(RpcError::not_found(what)),
+        other => Failure::from(other),
+    })?;
+    let wakeups = db.pending_wakeups()?;
+    let agents = db
+        .list_agents()?
+        .into_iter()
+        .filter(|agent| {
+            agent.status == AgentStatus::Active
+                && needs_install_key(agent.adapter, &agent.adapter_config)
+        })
+        .map(|agent| OpenRouterWaiting {
+            runs: wakeups.iter().filter(|w| w.agent_id == agent.id).count() as u32,
+            agent_id: agent.id,
+        })
+        .collect();
+    Ok(OpenRouterWaitingResult { agents })
+}
+
+/// Drops the pending wake-ups, in every company, of agents that need the install's key and were
+/// made more than seven days before `now`, and says so in each company's activity log.
+pub(crate) fn drop_stale_wakeups(store: &Store, now: i64) -> Result<usize, StoreError> {
+    const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+    let mut dropped = 0;
+    for company in store.list_companies()? {
+        let db = store.company(&company.id)?;
+        let agents = db.list_agents()?;
+        for wakeup in db.pending_wakeups()? {
+            if now - wakeup.created_at <= WEEK_MS {
+                continue;
+            }
+            let Some(agent) = agents.iter().find(|agent| {
+                agent.id == wakeup.agent_id
+                    && needs_install_key(agent.adapter, &agent.adapter_config)
+            }) else {
+                continue;
+            };
+            db.drop_wakeup(&wakeup.id)?;
+            db.add_activity(
+                &Actor::System,
+                "wakeup.dropped",
+                "agent",
+                agent.id.as_str(),
+                serde_json::json!({
+                    "reason": "It waited more than 7 days for an OpenRouter key.",
+                    "task_id": wakeup.task_id,
+                }),
+            )?;
+            dropped += 1;
+        }
+    }
+    Ok(dropped)
 }

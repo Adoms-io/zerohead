@@ -341,6 +341,21 @@ impl Engine {
                     continue;
                 }
             }
+            // An agent on OpenRouter with no key waits the same way: nothing is made, failed,
+            // retried or charged until the owner adds one. A key that cannot be read starts
+            // nothing either.
+            match self.openrouter_block(&agent) {
+                Ok(None) => {}
+                Ok(Some(_)) => continue,
+                Err(error) => {
+                    tracing::error!(
+                        %error,
+                        agent = %agent.id,
+                        "could not read the OpenRouter key; the run does not start"
+                    );
+                    continue;
+                }
+            }
             // The holds above were computed before any run of this pass was claimed. This check
             // sees them: a run claimed a moment ago still keeps its reservation.
             match self.start_check(db, &agent.id, now) {
@@ -598,6 +613,24 @@ impl Engine {
         let adapter = (config.adapters)(agent.adapter)
             .map_err(|error| agent_config::redact(&error.to_string(), saved))?;
         let mut run_config = agent_config::config_for_run(saved);
+        // The install's OpenRouter key, only in the run's environment and on its list of values
+        // kept out of output (`plan/15` §4). An agent's own `OPENROUTER_API_KEY` wins.
+        let mut env = Vec::new();
+        if let Some(key) = self.openrouter_key_for(agent)? {
+            if !run_config.is_object() {
+                run_config = json!({});
+            }
+            if let Some(object) = run_config.as_object_mut() {
+                let list = object.entry("secrets").or_insert_with(|| json!([]));
+                if !list.is_array() {
+                    *list = json!([]);
+                }
+                if let Some(list) = list.as_array_mut() {
+                    list.push(serde_json::Value::String(key.to_string()));
+                }
+            }
+            env.push((crate::openrouter::KEY_VAR.to_owned(), key.to_string()));
+        }
         // The connected program, unless the agent names its own.
         if let Some(program) = self.connected_program(agent.adapter) {
             if run_config.is_null() {
@@ -609,6 +642,7 @@ impl Engine {
                     .or_insert_with(|| serde_json::Value::String(program));
             }
         }
+        let run_config_for_errors = run_config.clone();
         let spec = RunSpec {
             run_id: run_id.to_string(),
             agent_id: agent.id.to_string(),
@@ -619,14 +653,14 @@ impl Engine {
             prompt,
             system_append: None,
             mcp: config.mcp_url.clone().map(|url| McpEndpoint { url, token }),
-            env: Vec::new(),
+            env,
             resume_session: None,
             timeout: config.run_timeout,
         };
         adapter
             .start(spec)
             .await
-            .map_err(|error| agent_config::redact(&error.to_string(), saved))
+            .map_err(|error| agent_config::redact(&error.to_string(), &run_config_for_errors))
     }
 
     /// Runs on a blocking thread for the life of the run.
@@ -1009,5 +1043,144 @@ mod tests {
             Some(5_000_000),
             "recovery must charge an estimate once adapter.start succeeded"
         );
+    }
+
+    fn openrouter_rig(
+        key: crate::OpenRouterKeySource,
+    ) -> (
+        tempfile::TempDir,
+        Engine,
+        CompanyId,
+        std::sync::Arc<CompanyDb>,
+        Agent,
+        Agent,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(zerohead_store::Store::open(dir.path()).unwrap());
+        let engine = Engine::new(
+            store.clone(),
+            crate::EngineConfig {
+                require_connected_harness: false,
+                openrouter_key: key,
+                ..crate::EngineConfig::default()
+            },
+        );
+        let company = store.create_company("Acme").unwrap();
+        let db = store.company(&company.id).unwrap();
+        let new_agent = |name: &str, config: serde_json::Value| zerohead_store::NewAgent {
+            name: name.into(),
+            title: "Engineer".into(),
+            reports_to: None,
+            adapter: AdapterKind::Pi,
+            adapter_config: config,
+            trust: AgentTrust::Trusted,
+            heartbeat_interval_s: None,
+            instructions: String::new(),
+            independent: false,
+        };
+        let routed = db
+            .create_agent(new_agent(
+                "Ada",
+                json!({"provider": "openrouter", "model": "a/b"}),
+            ))
+            .unwrap();
+        let own_key = db
+            .create_agent(new_agent(
+                "Bo",
+                json!({"model": "openrouter/a/b", "env": {"OPENROUTER_API_KEY": "own-key-12345"}}),
+            ))
+            .unwrap();
+        db.add_wakeup(&routed.id, None, WakeReason::Manual).unwrap();
+        db.add_wakeup(&own_key.id, None, WakeReason::Manual)
+            .unwrap();
+        let company_id = company.id.clone();
+        (dir, engine, company_id, db, routed, own_key)
+    }
+
+    fn plan(
+        engine: &Engine,
+        company_id: &CompanyId,
+        db: &CompanyDb,
+        agents: &[&Agent],
+    ) -> Vec<AgentId> {
+        let listed: HashMap<AgentId, Agent> = agents
+            .iter()
+            .map(|agent| (agent.id.clone(), (*agent).clone()))
+            .collect();
+        let (mut free, mut planned) = (4, Vec::new());
+        engine
+            .plan_wakeups(company_id, db, 0, &mut free, &mut planned, &listed)
+            .unwrap();
+        planned.into_iter().map(|p| p.agent.id).collect()
+    }
+
+    #[test]
+    fn an_agent_on_openrouter_with_no_key_waits_and_run_now_says_why() {
+        let none: crate::OpenRouterKeySource = std::sync::Arc::new(|| Ok(None));
+        let (_dir, engine, company_id, db, routed, own_key) = openrouter_rig(none);
+        // Only the agent with its own key starts; the other's wakeup stays, with no run.
+        assert_eq!(
+            plan(&engine, &company_id, &db, &[&routed, &own_key]),
+            std::slice::from_ref(&own_key.id)
+        );
+        assert!(
+            db.pending_wakeups()
+                .unwrap()
+                .iter()
+                .any(|w| w.agent_id == routed.id)
+        );
+        assert!(!db.has_active_run(&routed.id).unwrap());
+        match engine.run_now(&company_id, &routed.id, None) {
+            Err(EngineError::Conflict(words)) => assert_eq!(
+                words,
+                "Add your OpenRouter key first. Open Settings, then OpenRouter, and paste your key."
+            ),
+            other => panic!("expected a conflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_read_starts_nothing() {
+        let broken: crate::OpenRouterKeySource =
+            std::sync::Arc::new(|| Err("the key file is unreadable".to_owned()));
+        let (_dir, engine, company_id, db, routed, _own_key) = openrouter_rig(broken);
+        assert!(plan(&engine, &company_id, &db, &[&routed]).is_empty());
+        assert!(!db.has_active_run(&routed.id).unwrap());
+        assert!(engine.run_now(&company_id, &routed.id, None).is_err());
+    }
+
+    #[test]
+    fn with_a_key_an_agent_on_openrouter_starts() {
+        let set: crate::OpenRouterKeySource = std::sync::Arc::new(|| {
+            Ok(Some(zeroize::Zeroizing::new(
+                "made-up-openrouter-key".to_owned(),
+            )))
+        });
+        let (_dir, engine, company_id, db, routed, _own_key) = openrouter_rig(set);
+        assert_eq!(
+            plan(&engine, &company_id, &db, &[&routed]),
+            std::slice::from_ref(&routed.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_gone_between_planning_and_launch_fails_the_launch_and_starts_nothing() {
+        let none: crate::OpenRouterKeySource = std::sync::Arc::new(|| Ok(None));
+        let (dir, engine, _company_id, _db, routed, _own_key) = openrouter_rig(none);
+        // The launch never reaches an adapter: it is the "never started" path, which charges
+        // no estimate and is not retried.
+        let error = engine
+            .start_adapter(
+                &RunId::new(),
+                None,
+                &routed,
+                dir.path().to_path_buf(),
+                String::new(),
+                "token-0123456789".to_owned(),
+            )
+            .await
+            .err()
+            .expect("the launch fails");
+        assert_eq!(error, crate::openrouter::MISSING_KEY);
     }
 }

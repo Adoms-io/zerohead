@@ -943,7 +943,7 @@ async fn handle(
             .await?;
             crate::connect::remotes::dispatch(&state, &method, raw, session.remote).await
         }
-        "openrouter.status" | "openrouter.remove_key" => {
+        "openrouter.status" | "openrouter.remove_key" | "openrouter.waiting" => {
             let checked = state.clone();
             blocking(move || {
                 if !checked.store.device_exists(&device)? {
