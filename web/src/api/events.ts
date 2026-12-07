@@ -107,6 +107,13 @@ export const queryKeys = {
   usageWindows: () => ["usage-windows"] as const,
   harnesses: () => ["harnesses"] as const,
   updateStatus: () => ["update-status"] as const,
+  composioStatus: () => ["composio-status"] as const,
+  composioToolkits: (search?: string) => ["composio-toolkits", search ?? ""] as const,
+  composioAccountsAll: (companyId: CompanyId) => ["composio-accounts", companyId] as const,
+  composioAccounts: (companyId: CompanyId, refresh = false) =>
+    ["composio-accounts", companyId, refresh] as const,
+  composioToolkitTools: (companyId: CompanyId, connectorId: string, search?: string) =>
+    ["composio-toolkit-tools", companyId, connectorId, search ?? ""] as const,
   harnessWaiting: (companyId: CompanyId) => ["harness-waiting", companyId] as const,
   connectorPresets: () => ["connector-presets"] as const,
   connectors: (companyId: CompanyId) => ["connectors", companyId] as const,
@@ -472,6 +479,7 @@ export function applyEventToQueryCache(
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
       // A changed address or credential retires approvals.
       void queryClient.invalidateQueries({ queryKey: queryKeys.approvalsAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.composioAccountsAll(companyId) });
       return;
     }
 
@@ -483,6 +491,7 @@ export function applyEventToQueryCache(
       void queryClient.invalidateQueries({ queryKey: queryKeys.connectorGrantsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.approvalsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.composioAccountsAll(companyId) });
       return;
     }
 
@@ -496,6 +505,7 @@ export function applyEventToQueryCache(
     case "connector.call": {
       void queryClient.invalidateQueries({ queryKey: queryKeys.connectorCallsAll(companyId) });
       void queryClient.invalidateQueries({ queryKey: queryKeys.activityAll(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.composioAccountsAll(companyId) });
       return;
     }
 

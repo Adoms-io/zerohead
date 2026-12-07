@@ -1,16 +1,31 @@
 import { useMemo, useState } from "react";
-import { Link, useNavigate, useParams } from "react-router";
-import { ArrowLeft, CheckCircle2, KeyRound, PlugZap, Trash2 } from "lucide-react";
+import { Link, useLocation, useNavigate, useParams } from "react-router";
+import {
+  ArrowLeft,
+  ArrowUpCircle,
+  CheckCircle2,
+  ExternalLink,
+  KeyRound,
+  PlugZap,
+  RefreshCw,
+  Trash2,
+  Unlink,
+} from "lucide-react";
 import {
   useAgents,
+  useComposioAccounts,
+  useComposioToolkitTools,
+  useConnectComposio,
   useConnectorGrants,
   useConnectors,
   useDeleteConnector,
+  useDisconnectComposio,
   useGrantConnector,
   useRevokeConnector,
   useSetConnectorCredential,
   useSetToolApproval,
   useTestConnector,
+  useUpdateComposioVersion,
   useUpdateConnector,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
@@ -20,6 +35,7 @@ import type {
   Connector,
   ConnectorGrantScope,
   ConnectorTestResult,
+  ConnectorToolInfo,
 } from "../api/types";
 import { ConnectorCalls } from "../components/connectors/ConnectorCalls";
 import {
@@ -33,6 +49,12 @@ import {
   OfflineState,
   Select,
 } from "../components/ui";
+import {
+  describeAccountStatus,
+  describeMonthlyCalls,
+  hasNewerVersion,
+  sortToolsReadOnlyFirst,
+} from "../lib/composio";
 import {
   capOutsideText,
   describeApproval,
@@ -57,8 +79,18 @@ export function ConnectorDetailPage() {
 
 function ConnectorDetailView({ connectorId }: { connectorId: string | undefined }) {
   const { activeCompanyId, connection, reconnectNow } = useApi();
+  const location = useLocation();
+  const initialRedirectUrl =
+    (location.state as { redirectUrl?: string } | null)?.redirectUrl ?? null;
   const connectorsQuery = useConnectors(activeCompanyId);
   const connector = connectorsQuery.data?.find((c) => c.id === connectorId);
+  const isComposio = connector?.kind === "composio" && Boolean(connector.composio);
+  const composioToolsQuery = useComposioToolkitTools(
+    activeCompanyId,
+    connector?.id ?? null,
+    "",
+    Boolean(isComposio),
+  );
 
   const back = (
     <Link
@@ -94,12 +126,34 @@ function ConnectorDetailView({ connectorId }: { connectorId: string | undefined 
       </div>
     );
   }
+
   return (
     <div className="space-y-4">
       {back}
-      <Header companyId={activeCompanyId} connector={connector} />
-      <ToolsCard companyId={activeCompanyId} connector={connector} />
-      <AccessCard companyId={activeCompanyId} connector={connector} />
+      {isComposio ? (
+        <ComposioHeader
+          companyId={activeCompanyId}
+          connector={connector}
+          initialRedirectUrl={initialRedirectUrl}
+          latestVersion={composioToolsQuery.data?.latest_version ?? null}
+        />
+      ) : (
+        <Header companyId={activeCompanyId} connector={connector} />
+      )}
+      {isComposio ? (
+        <ComposioToolsCard
+          companyId={activeCompanyId}
+          connector={connector}
+          toolsQuery={composioToolsQuery}
+        />
+      ) : (
+        <ToolsCard companyId={activeCompanyId} connector={connector} />
+      )}
+      <AccessCard
+        companyId={activeCompanyId}
+        connector={connector}
+        availableTools={isComposio ? composioToolsQuery.data?.tools : undefined}
+      />
       <section aria-labelledby="calls-heading" className="space-y-2.5">
         <h2 id="calls-heading" className="text-sm font-semibold text-[var(--text)]">
           Calls
@@ -108,6 +162,431 @@ function ConnectorDetailView({ connectorId }: { connectorId: string | undefined 
       </section>
       <RemoveCard companyId={activeCompanyId} connector={connector} />
     </div>
+  );
+}
+
+function ComposioHeader({
+  companyId,
+  connector,
+  initialRedirectUrl,
+  latestVersion,
+}: {
+  companyId: CompanyId;
+  connector: Connector;
+  initialRedirectUrl: string | null;
+  latestVersion: string | null;
+}) {
+  const composio = connector.composio!;
+  const update = useUpdateConnector();
+  const connect = useConnectComposio();
+  const disconnect = useDisconnectComposio();
+  const updateVersion = useUpdateComposioVersion();
+  const accountsQuery = useComposioAccounts(companyId);
+
+  const [redirectUrl, setRedirectUrl] = useState<string | null>(initialRedirectUrl);
+  const [confirmDisconnect, setConfirmDisconnect] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const newer = hasNewerVersion(composio.version, latestVersion);
+  const canDisconnect =
+    composio.account_status === "active" ||
+    composio.account_status === "pending" ||
+    composio.account_status === "expired";
+
+  async function toggleEnabled() {
+    setError(null);
+    setNotice(null);
+    try {
+      await update.mutateAsync({
+        company_id: companyId,
+        connector_id: connector.id,
+        enabled: !connector.enabled,
+      });
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not change the connector."));
+    }
+  }
+
+  async function reconnect() {
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await connect.mutateAsync({
+        company_id: companyId,
+        toolkit: composio.toolkit,
+        name: connector.name,
+      });
+      if (res.redirect_url) {
+        setRedirectUrl(res.redirect_url);
+        window.open(res.redirect_url, "_blank", "noopener,noreferrer");
+        setNotice("Sign-in page opened. Complete sign-in there; zerohead updates automatically.");
+      } else {
+        setNotice("Account connected.");
+      }
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not start sign-in."));
+    }
+  }
+
+  async function doDisconnect() {
+    setError(null);
+    setNotice(null);
+    try {
+      await disconnect.mutateAsync({
+        company_id: companyId,
+        connector_id: connector.id,
+      });
+      setConfirmDisconnect(false);
+      setRedirectUrl(null);
+      setNotice("Account disconnected. Approvals given before are no longer usable.");
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not disconnect the account."));
+    }
+  }
+
+  async function doUpdateVersion() {
+    if (!latestVersion) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await updateVersion.mutateAsync({
+        company_id: companyId,
+        connector_id: connector.id,
+        version: latestVersion,
+      });
+      setNotice(
+        `Updated to ${latestVersion}. Approvals given before are no longer usable.`,
+      );
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not update the toolkit version."));
+    }
+  }
+
+  return (
+    <Card className="space-y-3 p-4">
+      {error ? <InlineAlert>{error}</InlineAlert> : null}
+      {notice ? <InlineAlert tone="success">{notice}</InlineAlert> : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <h1 className="text-lg font-semibold break-words text-[var(--text)]">
+          {connector.name}
+        </h1>
+        <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-secondary)]">
+          x_{connector.slug}_
+        </span>
+        <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs text-[var(--text-secondary)]">
+          Composio
+        </span>
+        <span
+          data-testid="composio-account-status"
+          className={`rounded px-1.5 py-0.5 text-xs font-semibold ${
+            composio.account_status === "active"
+              ? "bg-[var(--success-soft)] text-[var(--success)]"
+              : composio.account_status === "expired"
+                ? "bg-[var(--warning-soft)] text-[var(--warning)]"
+                : "bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
+          }`}
+        >
+          {describeAccountStatus(composio.account_status)}
+        </span>
+        <span
+          className={`rounded px-1.5 py-0.5 text-xs font-semibold ${
+            connector.enabled
+              ? "bg-[var(--success-soft)] text-[var(--success)]"
+              : "bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
+          }`}
+        >
+          {connector.enabled ? "On" : "Off"}
+        </span>
+      </div>
+
+      <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-3">
+        <div>
+          <dt className="text-xs text-[var(--text-muted)]">Toolkit</dt>
+          <dd className="mt-0.5 font-mono text-xs text-[var(--text)]">{composio.toolkit}</dd>
+        </div>
+        <div>
+          <dt className="text-xs text-[var(--text-muted)]">Pinned version</dt>
+          <dd className="mt-0.5 font-mono text-xs text-[var(--text)]" data-testid="pinned-version">
+            {composio.version}
+          </dd>
+        </div>
+        {accountsQuery.data ? (
+          <div>
+            <dt className="text-xs text-[var(--text-muted)]">Company usage</dt>
+            <dd className="mt-0.5 text-xs text-[var(--text-secondary)] tabular-nums">
+              {describeMonthlyCalls(accountsQuery.data.calls_this_month)}
+            </dd>
+          </div>
+        ) : null}
+      </dl>
+
+      {composio.account_status === "pending" && redirectUrl ? (
+        <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-subtle)] p-3 text-xs text-[var(--text-secondary)]">
+          <p>
+            Waiting for sign-in to finish in the other tab. If it did not open, open it here:
+          </p>
+          <a
+            href={redirectUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="mt-1.5 inline-flex items-center gap-1 font-medium text-[var(--accent-text)] underline underline-offset-2"
+          >
+            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+            Open sign-in page
+          </a>
+        </div>
+      ) : null}
+
+      {composio.account_status === "expired" ? (
+        <InlineAlert>
+          Your sign-in for {connector.name} expired. Reconnect so agents can use it again.
+        </InlineAlert>
+      ) : null}
+
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          size="sm"
+          variant={composio.account_status === "active" ? "secondary" : "primary"}
+          disabled={connect.isPending || disconnect.isPending}
+          onClick={() => void reconnect()}
+        >
+          <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+          {connect.isPending
+            ? "Opening…"
+            : composio.account_status === "disconnected"
+              ? "Connect"
+              : "Reconnect"}
+        </Button>
+
+        {canDisconnect && !confirmDisconnect ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={connect.isPending || disconnect.isPending}
+            onClick={() => setConfirmDisconnect(true)}
+          >
+            <Unlink className="h-3.5 w-3.5" aria-hidden="true" />
+            Disconnect
+          </Button>
+        ) : null}
+
+        {newer && latestVersion ? (
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={updateVersion.isPending}
+            onClick={() => void doUpdateVersion()}
+          >
+            <ArrowUpCircle className="h-3.5 w-3.5" aria-hidden="true" />
+            {updateVersion.isPending ? "Updating…" : `Update to ${latestVersion}`}
+          </Button>
+        ) : null}
+      </div>
+
+      {confirmDisconnect ? (
+        <div
+          role="group"
+          aria-label="Confirm disconnecting account"
+          className="space-y-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-subtle)] p-3"
+        >
+          <p className="text-xs text-[var(--text)]">
+            Disconnect {connector.name}? Agents will no longer be able to call its tools until you
+            sign in again, and approvals given before stop working.
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={disconnect.isPending}
+              onClick={() => setConfirmDisconnect(false)}
+            >
+              Keep connected
+            </Button>
+            <Button
+              size="sm"
+              variant="danger"
+              disabled={disconnect.isPending}
+              onClick={() => void doDisconnect()}
+            >
+              {disconnect.isPending ? "Disconnecting…" : "Confirm disconnect"}
+            </Button>
+          </div>
+        </div>
+      ) : null}
+
+      <div className="border-t border-[var(--border)] pt-3">
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={update.isPending}
+          onClick={() => void toggleEnabled()}
+        >
+          {connector.enabled ? "Turn off" : "Turn on"}
+        </Button>
+        <p className="mt-1.5 text-xs text-[var(--text-muted)]">
+          {connector.enabled
+            ? "Turned off, its tools disappear for every agent and calls are refused."
+            : "Off: no agent sees its tools and calls are refused."}
+        </p>
+      </div>
+    </Card>
+  );
+}
+
+function ComposioToolsCard({
+  companyId,
+  connector,
+  toolsQuery,
+}: {
+  companyId: CompanyId;
+  connector: Connector;
+  toolsQuery: ReturnType<typeof useComposioToolkitTools>;
+}) {
+  const setApproval = useSetToolApproval();
+  const update = useUpdateConnector();
+  const [filter, setFilter] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const sorted = useMemo(
+    () => sortToolsReadOnlyFirst(toolsQuery.data?.tools ?? []),
+    [toolsQuery.data?.tools],
+  );
+  const filtered = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return sorted;
+    return sorted.filter(
+      (t) =>
+        t.name.toLowerCase().includes(q) ||
+        t.description.toLowerCase().includes(q),
+    );
+  }, [sorted, filter]);
+
+  async function toggle(tool: string, next: boolean) {
+    setError(null);
+    try {
+      await setApproval.mutateAsync({
+        company_id: companyId,
+        connector_id: connector.id,
+        tool,
+        needs_approval: next,
+      });
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not change the approval setting."));
+    }
+  }
+
+  async function requireAll() {
+    setError(null);
+    try {
+      await update.mutateAsync({
+        company_id: companyId,
+        connector_id: connector.id,
+        approval: { type: "always" },
+      });
+    } catch (err) {
+      setError(formatErrorMessage(err, "Could not change the approval setting."));
+    }
+  }
+
+  return (
+    <Card className="space-y-3 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-sm font-semibold text-[var(--text)]">Tools</h2>
+        <Button
+          size="sm"
+          variant="secondary"
+          disabled={toolsQuery.isFetching}
+          onClick={() => void toolsQuery.refetch()}
+        >
+          <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+          {toolsQuery.isFetching ? "Loading…" : "Refresh tools"}
+        </Button>
+      </div>
+      {error ? <InlineAlert>{error}</InlineAlert> : null}
+      <p className="text-sm text-[var(--text-secondary)]" data-testid="approval-rule">
+        {describeApproval(connector.approval)}
+      </p>
+      {connector.approval.type !== "always" ? (
+        <Button size="sm" variant="ghost" disabled={update.isPending} onClick={() => void requireAll()}>
+          Require approval for every tool
+        </Button>
+      ) : null}
+
+      {toolsQuery.isLoading ? (
+        <LoadingState label="Loading toolkit tools…" />
+      ) : toolsQuery.isError ? (
+        <InlineAlert>
+          {formatErrorMessage(toolsQuery.error, "Could not load tools from Composio.")}
+        </InlineAlert>
+      ) : toolsQuery.data ? (
+        <div className="space-y-2.5">
+          {sorted.length > 5 ? (
+            <Input
+              aria-label="Filter toolkit tools"
+              placeholder="Filter tools by name or description"
+              value={filter}
+              onChange={(event) => setFilter(event.target.value)}
+            />
+          ) : null}
+          {filtered.length > 0 ? (
+            <ul
+              aria-label="Tools of this connector"
+              className="divide-y divide-[var(--border)] overflow-hidden rounded-xl border border-[var(--border)]"
+            >
+              {filtered.map((tool) => {
+                const needs = needsApproval(connector.approval, tool.name);
+                return (
+                  <li key={tool.name} className="space-y-1 px-3 py-2.5" data-testid="connector-tool">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <span className="font-mono text-sm font-medium break-all text-[var(--text)]">
+                          {tool.name}
+                        </span>
+                        {tool.read_only ? (
+                          <span className="rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-xs font-medium text-[var(--text-secondary)]">
+                            Read-only
+                          </span>
+                        ) : null}
+                      </div>
+                      <label className="inline-flex min-h-11 shrink-0 cursor-pointer items-center gap-2 text-xs text-[var(--text-secondary)]">
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          className="h-5 w-9 cursor-pointer accent-[var(--accent-solid)]"
+                          aria-label={`Needs my approval: ${tool.name}`}
+                          checked={needs}
+                          disabled={setApproval.isPending}
+                          onChange={(event) => void toggle(tool.name, event.target.checked)}
+                        />
+                        Needs my approval
+                      </label>
+                    </div>
+                    <p className="text-xs break-words text-[var(--text-muted)]">
+                      {capOutsideText(tool.description) || "No description."}
+                    </p>
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <p className="text-xs text-[var(--text-muted)]">No matching tools.</p>
+          )}
+          {toolsQuery.data.skipped_total > 0 ? (
+            <p className="text-xs text-[var(--text-muted)]">
+              {toolsQuery.data.skipped_total} tool{toolsQuery.data.skipped_total === 1 ? "" : "s"} not
+              passed on (zerohead only accepts plain names of a sensible size):{" "}
+              {toolsQuery.data.skipped
+                .map((s) => `${s.name} (${s.reason.replace(/_/g, " ")})`)
+                .join(", ")}
+            </p>
+          ) : null}
+          <p className="text-xs text-[var(--text-muted)]">
+            Descriptions are Composio&apos;s own words, shown here as plain text.
+          </p>
+        </div>
+      ) : null}
+    </Card>
   );
 }
 
@@ -385,7 +864,16 @@ function ToolsCard({ companyId, connector }: { companyId: CompanyId; connector: 
   );
 }
 
-function AccessCard({ companyId, connector }: { companyId: CompanyId; connector: Connector }) {
+function AccessCard({
+  companyId,
+  connector,
+  availableTools,
+}: {
+  companyId: CompanyId;
+  connector: Connector;
+  availableTools?: readonly ConnectorToolInfo[] | undefined;
+}) {
+  const isComposio = connector.kind === "composio";
   const agentsQuery = useAgents(companyId);
   const grantsQuery = useConnectorGrants(companyId, { connector_id: connector.id });
   const grant = useGrantConnector();
@@ -393,16 +881,45 @@ function AccessCard({ companyId, connector }: { companyId: CompanyId; connector:
   const agents: Agent[] = agentsQuery.data ?? [];
   const names = useMemo(() => new Map(agents.map((a) => [a.id, a.name])), [agents]);
   const [agentId, setAgentId] = useState("");
-  const [whole, setWhole] = useState(true);
+  const [whole, setWhole] = useState(!isComposio);
   const [toolText, setToolText] = useState("");
+  const [pickedTools, setPickedTools] = useState<string[]>([]);
+  const [pickerFilter, setPickerFilter] = useState("");
   const [error, setError] = useState<string | null>(null);
+
+  const sortedTools = useMemo(
+    () => (availableTools ? sortToolsReadOnlyFirst(availableTools) : []),
+    [availableTools],
+  );
+  const hasPicker = sortedTools.length > 0;
+  const filteredPickerTools = useMemo(() => {
+    const q = pickerFilter.trim().toLowerCase();
+    if (!q) return sortedTools;
+    return sortedTools.filter(
+      (t) => t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q),
+    );
+  }, [sortedTools, pickerFilter]);
+
+  function togglePicked(name: string) {
+    setPickedTools((prev) =>
+      prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name],
+    );
+  }
+
+  function selectReadOnly() {
+    setPickedTools(sortedTools.filter((t) => t.read_only).map((t) => t.name));
+  }
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
     setError(null);
-    const tools = parseToolNames(toolText);
+    const tools = hasPicker ? pickedTools : parseToolNames(toolText);
     if (!whole && tools.length === 0) {
-      setError("Name at least one tool, or grant the whole connector.");
+      setError(
+        hasPicker
+          ? "Pick at least one tool, or grant the whole connector."
+          : "Name at least one tool, or grant the whole connector.",
+      );
       return;
     }
     const scope: ConnectorGrantScope = whole
@@ -416,6 +933,7 @@ function AccessCard({ companyId, connector }: { companyId: CompanyId; connector:
         scope,
       });
       setToolText("");
+      setPickedTools([]);
     } catch (err) {
       setError(formatErrorMessage(err, "Could not grant access."));
     }
@@ -500,23 +1018,85 @@ function AccessCard({ companyId, connector }: { companyId: CompanyId; connector:
             value={whole ? "connector" : "tools"}
             onChange={(event) => setWhole(event.target.value === "connector")}
           >
+            <option value="tools">
+              {hasPicker ? "Only the tools I pick" : "Only the tools I name"}
+            </option>
             <option value="connector">Every tool of this connector</option>
-            <option value="tools">Only the tools I name</option>
           </Select>
         </Field>
         {!whole ? (
-          <Field
-            label="Tool names"
-            htmlFor="grant-tools"
-            hint="Separated by commas. Test the connection to see the names."
-          >
-            <Input
-              id="grant-tools"
-              value={toolText}
-              autoCapitalize="none"
-              onChange={(event) => setToolText(event.target.value)}
-            />
-          </Field>
+          hasPicker ? (
+            <div className="space-y-2" data-testid="grant-tool-picker">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[var(--text-secondary)]">
+                  Pick tools ({pickedTools.length} selected)
+                </span>
+                <div className="flex flex-wrap gap-1.5">
+                  {sortedTools.some((t) => t.read_only) ? (
+                    <Button size="sm" variant="secondary" onClick={selectReadOnly}>
+                      Select read-only
+                    </Button>
+                  ) : null}
+                  {pickedTools.length > 0 ? (
+                    <Button size="sm" variant="ghost" onClick={() => setPickedTools([])}>
+                      Clear
+                    </Button>
+                  ) : null}
+                </div>
+              </div>
+              {sortedTools.length > 5 ? (
+                <Input
+                  aria-label="Filter tools to grant"
+                  placeholder="Filter tools…"
+                  value={pickerFilter}
+                  onChange={(event) => setPickerFilter(event.target.value)}
+                />
+              ) : null}
+              <ul
+                aria-label="Pick tools to grant"
+                className="max-h-56 divide-y divide-[var(--border)] overflow-y-auto rounded-xl border border-[var(--border)]"
+              >
+                {filteredPickerTools.map((tool) => {
+                  const checked = pickedTools.includes(tool.name);
+                  return (
+                    <li key={tool.name} className="px-3">
+                      <label className="flex min-h-11 cursor-pointer items-center justify-between gap-2 py-2 text-xs">
+                        <span className="flex min-w-0 items-center gap-2">
+                          <input
+                            type="checkbox"
+                            className="h-4 w-4 cursor-pointer accent-[var(--accent-solid)]"
+                            checked={checked}
+                            onChange={() => togglePicked(tool.name)}
+                          />
+                          <span className="font-mono font-medium break-all text-[var(--text)]">
+                            {tool.name}
+                          </span>
+                        </span>
+                        {tool.read_only ? (
+                          <span className="shrink-0 rounded bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[var(--text-secondary)]">
+                            Read-only
+                          </span>
+                        ) : null}
+                      </label>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ) : (
+            <Field
+              label="Tool names"
+              htmlFor="grant-tools"
+              hint="Separated by commas. Test the connection to see the names."
+            >
+              <Input
+                id="grant-tools"
+                value={toolText}
+                autoCapitalize="none"
+                onChange={(event) => setToolText(event.target.value)}
+              />
+            </Field>
+          )
         ) : null}
         <Button type="submit" variant="primary" disabled={grant.isPending || !agentId}>
           {grant.isPending ? "Saving…" : "Grant access"}

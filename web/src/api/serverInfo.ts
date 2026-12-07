@@ -58,6 +58,19 @@ export function hasUpdates(server: ServerInfo | null): boolean {
 }
 
 /**
+ * From this level the computer supports Composio (`composio.status`, `set_key`, `remove_key`,
+ * `test_key`, `toolkits`, `connect`, `accounts`, `disconnect`, `toolkit_tools`,
+ * `update_version` and the `composio.changed` event, `plan/11`). Below it the app hides all
+ * Composio controls and calls none of those methods.
+ */
+export const COMPOSIO_API_LEVEL = 11;
+
+/** Whether the computer supports Composio toolkits and sign-in. */
+export function hasComposio(server: ServerInfo | null): boolean {
+  return (server?.apiLevel ?? 0) >= COMPOSIO_API_LEVEL;
+}
+
+/**
  * From this level the computer can link itself to Connect from the app and show a pairing code
  * (`connect.account`, `connect.pair_start`, `connect.pair_cancel`, `connect.remove_device`).
  * Below it the app says to update the computer, and the command line still links it.

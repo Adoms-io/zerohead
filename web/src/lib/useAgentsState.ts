@@ -3,13 +3,14 @@ import {
   useAgents,
   useApprovals,
   useBudgets,
+  useConnectors,
   useHarnesses,
   useHarnessWaiting,
   useMemoryProposals,
   useRuns,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasSeenMark } from "../api/serverInfo";
+import { hasComposio, hasSeenMark } from "../api/serverInfo";
 import type { CompanyId } from "../api/types";
 import { computeAgentsState, type AgentsStateResult } from "./agentsState";
 import { unconnectedTools } from "./harness";
@@ -42,6 +43,8 @@ export function useAgentsState(companyId: CompanyId | null) {
     companyId,
     unconnectedTools(agents.data ?? [], harnesses.data).length > 0,
   );
+  // Used to surface expired Composio accounts (API level 11+); never holds the rest of the state back.
+  const connectors = useConnectors(hasComposio(connection.server) ? companyId : null);
 
   const queries = [agents, approvals, proposals, budgets, ...(seenMark ? [unseenFailed] : []), runs];
   const ready = queries.every((q) => q.data !== undefined || q.isError);
@@ -58,6 +61,7 @@ export function useAgentsState(companyId: CompanyId | null) {
       runs: runs.data ?? [],
       harnesses: harnesses.data,
       harnessWaiting: harnessWaiting.data,
+      connectors: connectors.data,
     });
   }, [
     companyId,
@@ -71,6 +75,7 @@ export function useAgentsState(companyId: CompanyId | null) {
     runs.data,
     harnesses.data,
     harnessWaiting.data,
+    connectors.data,
   ]);
 
   return {

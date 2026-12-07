@@ -10,7 +10,7 @@ import { useEffect, useRef, useState } from "react";
 import { mergeRunLogEntries, queryKeys } from "./events";
 import { fetchHealth } from "./http";
 import { useApi } from "./provider";
-import { hasHarnesses, hasSeenMark, hasTaskCosts, hasUpdates } from "./serverInfo";
+import { hasComposio, hasHarnesses, hasSeenMark, hasTaskCosts, hasUpdates } from "./serverInfo";
 import { isApiError } from "./types";
 import type {
   Agent,
@@ -29,6 +29,17 @@ import type {
   CompaniesUpdateParams,
   Company,
   CompanyId,
+  ComposioAccountsResult,
+  ComposioConnectParams,
+  ComposioConnectResult,
+  ComposioDisconnectParams,
+  ComposioSetKeyParams,
+  ComposioSetKeyResult,
+  ComposioStatus,
+  ComposioTestKeyResult,
+  ComposioToolkit,
+  ComposioToolkitToolsResult,
+  ComposioUpdateVersionParams,
   ConnectStatus,
   Connector,
   ConnectorCall,
@@ -1558,5 +1569,161 @@ export function useRevokeConnector() {
     mutationFn: async (params: ConnectorsRevokeParams) =>
       client.rpc("connectors.revoke", params),
     onSuccess: (_res, params) => invalidateConnectors(queryClient, params.company_id),
+  });
+}
+
+// Composio (`plan/11`)
+
+export function useComposioStatus() {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<ComposioStatus>({
+    queryKey: queryKeys.composioStatus(),
+    queryFn: async () => await client.rpc("composio.status"),
+    enabled: connected && hasComposio(connection.server),
+  });
+}
+
+export function useSetComposioKey() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<ComposioSetKeyResult, unknown, ComposioSetKeyParams>({
+    mutationFn: async (params) => await client.rpc("composio.set_key", params),
+    onSuccess: (res) => {
+      queryClient.setQueryData<ComposioStatus>(queryKeys.composioStatus(), res.status);
+      void queryClient.invalidateQueries({ queryKey: ["composio-toolkits"] });
+    },
+  });
+}
+
+export function useRemoveComposioKey() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<ComposioStatus, unknown, void>({
+    mutationFn: async () => await client.rpc("composio.remove_key"),
+    onSuccess: (status) => {
+      queryClient.setQueryData<ComposioStatus>(queryKeys.composioStatus(), status);
+      void queryClient.invalidateQueries({ queryKey: ["composio-toolkits"] });
+    },
+  });
+}
+
+export function useTestComposioKey() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<ComposioTestKeyResult, unknown, void>({
+    mutationFn: async () => await client.rpc("composio.test_key"),
+    onSuccess: (res) => {
+      queryClient.setQueryData<ComposioStatus>(queryKeys.composioStatus(), res.status);
+    },
+  });
+}
+
+export function useComposioToolkits(search: string, enabled = true) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  const trimmed = search.trim();
+  return useQuery<ComposioToolkit[]>({
+    queryKey: queryKeys.composioToolkits(trimmed),
+    queryFn: async () =>
+      (
+        await client.rpc("composio.toolkits", {
+          ...(trimmed ? { search: trimmed } : {}),
+        })
+      ).toolkits,
+    enabled: connected && hasComposio(connection.server) && enabled,
+    staleTime: 60_000,
+  });
+}
+
+export function useComposioAccounts(companyId: CompanyId | null, refresh = false) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<ComposioAccountsResult>({
+    queryKey: companyId
+      ? queryKeys.composioAccounts(companyId, refresh)
+      : ["composio-accounts", "none"],
+    queryFn: async () =>
+      await client.rpc("composio.accounts", {
+        company_id: companyId!,
+        ...(refresh ? { refresh: true } : {}),
+      }),
+    enabled: connected && hasComposio(connection.server) && Boolean(companyId),
+  });
+}
+
+export function useConnectComposio() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation<ComposioConnectResult, unknown, ComposioConnectParams>({
+    mutationFn: async (params) => await client.rpc("composio.connect", params),
+    onSuccess: (_res, params) => {
+      invalidateConnectors(queryClient, params.company_id);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.composioAccountsAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useDisconnectComposio() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ComposioDisconnectParams) =>
+      (await client.rpc("composio.disconnect", params)).connector,
+    onSuccess: (_connector, params) => {
+      invalidateConnectors(queryClient, params.company_id);
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.composioAccountsAll(params.company_id),
+      });
+    },
+  });
+}
+
+export function useComposioToolkitTools(
+  companyId: CompanyId | null,
+  connectorId: ConnectorId | null,
+  search = "",
+  enabled = true,
+) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  const trimmed = search.trim();
+  return useQuery<ComposioToolkitToolsResult>({
+    queryKey:
+      companyId && connectorId
+        ? queryKeys.composioToolkitTools(companyId, connectorId, trimmed)
+        : ["composio-toolkit-tools", "none"],
+    queryFn: async () =>
+      await client.rpc("composio.toolkit_tools", {
+        company_id: companyId!,
+        connector_id: connectorId!,
+        ...(trimmed ? { search: trimmed } : {}),
+      }),
+    enabled:
+      connected &&
+      hasComposio(connection.server) &&
+      Boolean(companyId) &&
+      Boolean(connectorId) &&
+      enabled,
+  });
+}
+
+export function useUpdateComposioVersion() {
+  const { client } = useApi();
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (params: ComposioUpdateVersionParams) =>
+      (await client.rpc("composio.update_version", params)).connector,
+    onSuccess: (_connector, params) => {
+      invalidateConnectors(queryClient, params.company_id);
+      void queryClient.invalidateQueries({
+        queryKey: ["composio-toolkit-tools", params.company_id, params.connector_id],
+      });
+      void queryClient.invalidateQueries({
+        queryKey: queryKeys.composioAccountsAll(params.company_id),
+      });
+    },
   });
 }

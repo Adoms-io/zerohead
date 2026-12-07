@@ -1,0 +1,259 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { COMPOSIO_API_LEVEL } from "../api/serverInfo";
+import type {
+  ComposioToolkit,
+  ComposioToolkitToolsResult,
+  Connector,
+  ConnectorGrant,
+} from "../api/types";
+import { ADA, renderInShell, type RpcHandlers } from "../test/harness";
+import { ConnectorDetailPage } from "./ConnectorDetailPage";
+import { ConnectorsPage } from "./ConnectorsPage";
+
+const ROUTES = [
+  { path: "connectors", element: <ConnectorsPage /> },
+  { path: "connectors/:connectorId", element: <ConnectorDetailPage /> },
+  { path: "settings", element: <div>Settings page</div> },
+  { path: "agents/:agentId", element: <div>Agent page</div> },
+];
+
+const FEATURED: ComposioToolkit[] = [
+  {
+    slug: "gmail",
+    name: "Gmail",
+    description: "Read and send Gmail messages.",
+    auth_schemes: ["OAUTH2"],
+    managed_auth_schemes: ["OAUTH2"],
+    latest_version: "20260101_00",
+    featured: true,
+  },
+  {
+    slug: "serpapi",
+    name: "SerpApi",
+    description: "Search engine results.",
+    auth_schemes: ["API_KEY"],
+    managed_auth_schemes: [],
+    latest_version: "20260101_00",
+    featured: false,
+  },
+];
+
+function gmailConnector(partial: Partial<Connector> = {}): Connector {
+  return {
+    id: "conn-gmail",
+    kind: "composio",
+    slug: "gmail",
+    name: "Gmail",
+    url: "",
+    auth: { type: "none" },
+    headers: {},
+    enabled: true,
+    approval: { type: "always" },
+    preset: null,
+    credential_set: false,
+    composio: {
+      toolkit: "gmail",
+      version: "20260101_00",
+      account_id: "ca-1",
+      account_status: "active",
+    },
+    created_at: 1,
+    updated_at: 1,
+    ...partial,
+  };
+}
+
+const GMAIL_TOOLS: ComposioToolkitToolsResult = {
+  tools: [
+    {
+      name: "GMAIL_SEND_EMAIL",
+      exposed_name: "x_gmail_GMAIL_SEND_EMAIL",
+      description: "Send an email.",
+      needs_approval: true,
+      read_only: false,
+    },
+    {
+      name: "GMAIL_FETCH_EMAILS",
+      exposed_name: "x_gmail_GMAIL_FETCH_EMAILS",
+      description: "Read recent messages.",
+      needs_approval: true,
+      read_only: true,
+    },
+  ],
+  skipped: [],
+  skipped_total: 0,
+  pinned_version: "20260101_00",
+  latest_version: "20260201_00",
+};
+
+afterEach(() => {
+  window.localStorage.clear();
+  vi.restoreAllMocks();
+});
+
+describe("Composio connectors UI", () => {
+  it("shows monthly Composio call count and toolkit status on the Connectors page", async () => {
+    const handlers: RpcHandlers = {
+      "agents.list": () => ({ agents: [ADA] }),
+      "connectors.list": () => ({
+        connectors: [
+          gmailConnector(),
+          gmailConnector({
+            id: "conn-slack",
+            slug: "slack",
+            name: "Slack",
+            composio: {
+              toolkit: "slack",
+              version: "20260101_00",
+              account_id: "ca-2",
+              account_status: "expired",
+            },
+          }),
+        ],
+      }),
+      "composio.status": () => ({ key: { set: true } }),
+      "composio.accounts": () => ({ accounts: [], month: "2026-12", calls_this_month: 17 }),
+    };
+
+    await renderInShell({
+      entry: "/connectors",
+      routes: ROUTES,
+      handlers,
+      serverApiLevel: COMPOSIO_API_LEVEL,
+    });
+
+    expect(await screen.findByText("17 Composio calls this month")).toBeInTheDocument();
+    const main = screen.getByRole("main");
+    expect(within(main).getByText("Connected")).toBeInTheDocument();
+    expect(within(main).getByText("Sign-in expired")).toBeInTheDocument();
+  });
+
+  it("connects a featured Composio toolkit via Connect Link from Add connector", async () => {
+    const user = userEvent.setup();
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    const created = gmailConnector({
+      composio: {
+        toolkit: "gmail",
+        version: "20260101_00",
+        account_id: "ca-pending",
+        account_status: "pending",
+      },
+    });
+    const list: Connector[] = [];
+
+    const handlers: RpcHandlers = {
+      "agents.list": () => ({ agents: [ADA] }),
+      "connectors.list": () => ({ connectors: list }),
+      "composio.status": () => ({ key: { set: true } }),
+      "composio.toolkits": () => ({ toolkits: FEATURED }),
+      "composio.connect": (params) => {
+        expect(params.toolkit).toBe("gmail");
+        list.push(created);
+        return {
+          connector: created,
+          redirect_url: "https://connect.composio.dev/link/abc",
+          connected_account_id: "ca-pending",
+          status: "pending",
+        };
+      },
+      "composio.toolkit_tools": () => GMAIL_TOOLS,
+    };
+
+    await renderInShell({
+      entry: "/connectors",
+      routes: ROUTES,
+      handlers,
+      serverApiLevel: COMPOSIO_API_LEVEL,
+    });
+
+    await user.click((await screen.findAllByRole("button", { name: "Add connector" }))[0]!);
+    await user.click(await screen.findByRole("button", { name: "Connect Gmail" }));
+
+    await waitFor(() => {
+      expect(openSpy).toHaveBeenCalledWith(
+        "https://connect.composio.dev/link/abc",
+        "_blank",
+        "noopener,noreferrer",
+      );
+    });
+    expect(await screen.findByText("Waiting for sign-in")).toBeInTheDocument();
+  });
+
+  it("shows read-only-first tools, interactive tool picker, version update, and disconnect on a Composio toolkit page", async () => {
+    const user = userEvent.setup();
+    let current = gmailConnector();
+    const grants: ConnectorGrant[] = [];
+
+    const { calls } = await renderInShell({
+      entry: "/connectors/conn-gmail",
+      routes: ROUTES,
+      serverApiLevel: COMPOSIO_API_LEVEL,
+      handlers: {
+        "agents.list": () => ({ agents: [ADA] }),
+        "connectors.list": () => ({ connectors: [current] }),
+        "connectors.grants": () => ({ grants }),
+        "composio.status": () => ({ key: { set: true } }),
+        "composio.accounts": () => ({ accounts: [], month: "2026-12", calls_this_month: 5 }),
+        "composio.toolkit_tools": () => GMAIL_TOOLS,
+        "connectors.grant": (params) => {
+          const g: ConnectorGrant = {
+            agent_id: params.agent_id as string,
+            connector_id: params.connector_id as string,
+            scope: params.scope as ConnectorGrant["scope"],
+            created_at: 1,
+          };
+          grants.push(g);
+          return { grant: g };
+        },
+        "composio.update_version": () => {
+          current = {
+            ...current,
+            composio: { ...current.composio!, version: "20260201_00" },
+          };
+          return { connector: current };
+        },
+        "composio.disconnect": () => {
+          current = {
+            ...current,
+            composio: { ...current.composio!, account_id: undefined, account_status: "disconnected" },
+          };
+          return { connector: current };
+        },
+      },
+    });
+
+    // Tools are sorted read-only first with a Read-only badge.
+    const toolItems = await screen.findAllByTestId("connector-tool");
+    expect(toolItems[0]).toHaveTextContent("GMAIL_FETCH_EMAILS");
+    expect(toolItems[0]).toHaveTextContent("Read-only");
+    expect(toolItems[1]).toHaveTextContent("GMAIL_SEND_EMAIL");
+
+    // Interactive tool picker defaults to "Only the tools I pick" and supports "Select read-only".
+    await user.selectOptions(screen.getByLabelText("Agent"), ADA.id);
+    await user.click(screen.getByRole("button", { name: "Select read-only" }));
+    await user.click(screen.getByRole("button", { name: "Grant access" }));
+
+    await waitFor(() => {
+      const grantCall = calls.find((c) => c.method === "connectors.grant");
+      expect(grantCall?.params.scope).toEqual({
+        type: "tools",
+        tools: ["GMAIL_FETCH_EMAILS"],
+      });
+    });
+
+    // Version update button appears when a newer version is reported.
+    await user.click(screen.getByRole("button", { name: /Update to 20260201_00/i }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === "composio.update_version")).toBe(true);
+    });
+
+    // Disconnect requires confirmation.
+    await user.click(screen.getByRole("button", { name: "Disconnect" }));
+    await user.click(screen.getByRole("button", { name: "Confirm disconnect" }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.method === "composio.disconnect")).toBe(true);
+    });
+  });
+});

@@ -178,13 +178,12 @@ for (const vp of VIEWPORTS) {
       await assertScreenLayout(page, `${vp.name}-connectors-empty`, vp);
       await saveScreenshot(page, `${vp.name}-connectors-empty-light.png`);
 
-      // 2. Presets say honestly what works; Slack waits on a sign-in and cannot be added.
+      // 2. Presets offer GitHub ("Works now"); retired Slack and Google Workspace presets are gone.
       await page.getByRole("button", { name: "Add connector" }).first().click();
       const sheet = page.getByRole("dialog");
       const presets = sheet.getByRole("list", { name: "Presets" });
       await expect(presets).toContainText("Works now");
-      await expect(presets).toContainText("Waiting on sign-in");
-      await expect(presets.getByRole("button", { name: "Cannot be added yet" }).first()).toBeDisabled();
+      await expect(presets).toContainText("GitHub");
       await expect(presets.getByRole("button", { name: /^Add Slack/ })).toHaveCount(0);
       await assertScreenLayout(page, `${vp.name}-connectors-presets`, vp);
       await saveScreenshot(page, `${vp.name}-connectors-presets-light.png`);

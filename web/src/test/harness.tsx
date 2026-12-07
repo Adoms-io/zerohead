@@ -63,6 +63,9 @@ const DEFAULT_RESULTS: Record<string, unknown> = {
   "devices.list": { devices: [SAMPLE_DEVICE] },
   "harness.list": { harnesses: [] },
   "remotes.list": { remotes: [], local_name: "This computer" },
+  "composio.status": { key: { set: false } },
+  "composio.toolkits": { toolkits: [] },
+  "composio.accounts": { accounts: [], month: "2026-12", calls_this_month: 0 },
 };
 
 /** A computer that updates itself (API level 8): the answer of `update.status` unless a test changes it. */
