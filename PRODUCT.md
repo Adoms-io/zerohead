@@ -26,14 +26,14 @@ Success means the owner hands real work to agents and trusts the result. They de
 
 ## Operating Context
 
-- The owner works on a desktop browser at the computer that runs the server, and from a phone, today on the same network and later through zerohead Connect.
+- The owner works on a desktop browser at the computer that runs the server, and from a phone, on the same network or, through zerohead Connect, from anywhere.
 - Agents are driven through their own command-line tools (Claude Code, Codex, OpenCode, Cursor, Pi) or as a script or an HTTP service. Each run spends the owner's subscription or API budget.
 - What reaches the owner: approvals (a risky step, an outside tool call), memory proposals waiting for review, agents held by a budget, failed runs, and a company stopped because spend could not be recorded or its budget is used up. A full usage window pauses agents until it resets; the owner is told, but there is nothing to decide.
 
 ## Capabilities and Constraints
 
-- Built: the server, seven agent adapters, company memory, budgets and usage windows, approvals, Web Push, connectors to outside MCP servers, and zerohead Connect (not deployed). `plan/06-build-log.md` lists what is verified and what is not.
-- Users install, never build: on Linux x86_64 one command (`curl -fsSL https://zerohead.app/install.sh | sh`) installs a single static program for the user, runs it as a `systemd --user` service and prints a pairing link. It is built and tested on one machine; no release is published yet, so the website shows the command only once its installer switch is on. macOS and Windows come later. Building from source is for contributors only.
+- Built: the server, seven agent adapters, company memory, budgets and usage windows, approvals, Web Push, connectors to outside MCP servers, and zerohead Connect (hosted at `connect.zerohead.app`). `plan/06-build-log.md` lists what is verified and what is not.
+- Users install, never build: on Linux x86_64 one command (`curl -fsSL https://zerohead.app/install.sh | sh`) installs a single static program for the user, runs it as a `systemd --user` service and prints a pairing link. Releases are published since 0.1.0 (2026-12-01), and the website shows the command. The installer has run on one machine; a clean machine is untried. macOS and Windows come later. Building from source is for contributors only.
 - The hosted build of the app runs under a strict Content-Security-Policy: no inline script or style, nothing from another address, no `data:` images. Fonts, icons and images ship as files from the same address.
 - Secrets never reach a client: an agent's `env` and `headers` values show as "set".
 - Terminology: company, agent, task, run, company memory (pages), approval, budget, usage window, connector, the owner.

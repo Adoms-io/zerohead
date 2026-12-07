@@ -37,4 +37,4 @@ sections:
       - title: One server, one web app
         text: A single Rust program. Each company lives in its own SQLite file and git repository in your data folder.
       - title: From your phone
-        text: zerohead Connect reaches your computer through a relay that cannot read your traffic. It is in development and not hosted yet.
+        text: zerohead Connect reaches your computer through a relay that cannot read your traffic. It runs at connect.zerohead.app, and is early.

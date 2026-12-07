@@ -13,7 +13,7 @@ Agents work as employees in an org tree. Each one has a role, a manager and inst
 - **Company memory.** Markdown pages in a git repository for each company. Agents read and write them through tools. Every change is a commit you can undo, and the changes of an agent you trust less wait for your approval.
 - **Budgets and approvals.** Monthly dollar budgets and subscription usage windows hold agents when they are reached. Agents ask for approval before risky steps, you decide in the app, and the app can notify your phone.
 - **Connectors.** Agents can use the tools of outside MCP servers, such as GitHub, but only the ones you grant. A tool can need your approval for every call, and every call leaves a record.
-- **Remote access.** zerohead Connect lets you reach your computer from a phone through a relay that cannot read your traffic. A device can pair with a short code your computer shows, with no account on that device. It is built and tested on one machine, and not deployed anywhere yet.
+- **Remote access.** zerohead Connect lets you reach your computer from a phone through a relay that cannot read your traffic. A device can pair with a short code your computer shows, with no account on that device. It runs at `https://connect.zerohead.app`, where anyone can sign up. It is early: see below.
 - **Your computer, your data.** One Rust server with a web app. Everything lives in SQLite files and git repositories in your data folder.
 
 ## Agents it can drive
@@ -56,12 +56,12 @@ Every run spends your subscription or your API budget, so these rules hold every
 
 ## What is and isn't verified
 
-- **Tests:** the Rust tests run on Linux, Windows and macOS in CI. The web app and the Connect service have their own tests. A browser test drives the app at phone and desktop sizes.
+- **Tests:** the Rust tests run on Linux, Windows and macOS in a GitHub workflow started by hand (`tests.yml`); CI on each pull request checks formatting, lints, types and builds. The web app and the Connect service have their own tests. A browser test drives the app at phone and desktop sizes.
 - **Real agents:** Claude Code has had two real runs, the second on 2026-12-01. Codex, OpenCode, Cursor and Pi have not yet finished a real task.
 - **Connectors:** nothing has contacted GitHub or any other real outside service.
 - **Connect:** deployed at `https://connect.zerohead.app` since 2026-12-01. It has not run on a real phone, and its encryption has not had a security review by a person.
 - **Updating:** every part has run against stand-ins on one machine: the signed statement and its check, the daily check, the hold that keeps runs from being cut, the swap through a test `systemd --user` unit, the rollback of a broken release, and the app and the terminal's screens. 0.2.0, the first release with the updater, is published and signed (its signature verifies with the release key), but no real release has updated a real computer yet: that happens with the release after 0.2.0.
-- **Install:** the Linux installer has run end to end on one machine (Ubuntu under WSL 2), against a release built there and served locally. No release is published yet, and it has not run on other distributions, on ARM, or on a machine without systemd.
+- **Install:** releases are published at `zerohead.app` since 0.1.0 (2026-12-01); the latest is 0.2.0 (2026-12-07). The installer has run end to end on one machine (Ubuntu under WSL 2), in tests against a local release and for real against the live site. It has not run on a clean machine, other distributions, ARM, or a machine without systemd.
 
 The full account, with every decision made during the build and the questions still open, is in [`plan/06-build-log.md`](plan/06-build-log.md).
 
