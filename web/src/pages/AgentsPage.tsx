@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { useArchivedAgents, useCostsSummary, useCreateAgent, useHarnesses } from "../api/hooks";
+import { useArchivedAgents, useCostsSummary, useCreateAgent, useHarnesses, useOpenRouterStatus } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasAgentOnboarding, hasIndependentAgents } from "../api/serverInfo";
+import { hasAgentOnboarding, hasIndependentAgents, hasOpenRouter } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { AgentForm } from "../components/AgentForm";
 import { NewAgentDialog } from "../components/NewAgentDialog";
@@ -41,6 +41,7 @@ export function AgentsPage() {
   const { confirmLeave } = useUnsavedGuard();
   const createAgent = useCreateAgent();
   const tools = useHarnesses();
+  const openRouter = useOpenRouterStatus();
   const { state, rows } = useAgentLines(companyId);
   const month = useThisMonth();
   const costs = useCostsSummary(companyId, month, "agent");
@@ -184,6 +185,7 @@ export function AgentsPage() {
         onCreate={(params) => createAgent.mutateAsync(params)}
         onMoreSettings={() => setCreateMode("sheet")}
         canWorkOnItsOwn={hasIndependentAgents(connection.server)}
+        openRouter={openRouter.data ? { keySet: openRouter.data.key.set } : undefined}
       />
       <Sheet
         open={createMode === "sheet"}
@@ -203,6 +205,7 @@ export function AgentsPage() {
           }}
           onCancel={() => setCreateMode("closed")}
           canWorkOnItsOwn={hasIndependentAgents(connection.server)}
+          openRouter={hasOpenRouter(connection.server) ? { keySet: openRouter.data?.key.set } : undefined}
         />
       </Sheet>
     </div>

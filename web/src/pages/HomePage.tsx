@@ -45,6 +45,7 @@ import {
 import { formatErrorMessage } from "../lib/errors";
 import { utcMonthStart } from "../lib/governance";
 import { AGENT_TOOLS_PATH, waitingWords } from "../lib/harness";
+import { OPENROUTER_SETTINGS_PATH } from "../lib/openrouter";
 import { formatProposalAuthor } from "../lib/memory";
 import { holdSentence } from "../lib/updates";
 import { latestStep } from "../lib/whatHappened";
@@ -172,6 +173,16 @@ export function HomePage() {
           >
             <Link to={AGENT_TOOLS_PATH} className={main}>
               Open Agent tools
+            </Link>
+          </Slip>
+        );
+      }
+      case "openrouter_key_missing": {
+        const { agents, runs } = item;
+        return (
+          <Slip say={<b>OpenRouter key is not set</b>} meta={waitingWords("OpenRouter", agents, runs, "add a key")}>
+            <Link to={OPENROUTER_SETTINGS_PATH} className={main}>
+              Add key
             </Link>
           </Slip>
         );

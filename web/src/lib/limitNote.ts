@@ -6,7 +6,13 @@ import type { AdapterKind } from "../api/types";
  * page of the docs: only a reported price counts toward a dollar budget, and a run that ends
  * with no usage report is charged an estimate. Scripts and HTTP get no line.
  */
-export function limitNote(adapter: AdapterKind): string | null {
+export function limitNote(
+  adapter: AdapterKind,
+  options: { openrouter?: boolean } = {},
+): string | null {
+  // On OpenRouter (plan/15 §3): a price of 0 with tokens is unpriced, never $0.
+  const unpriced =
+    " Usage with no price stays unpriced (never $0), and a run with no usage report is charged an estimate.";
   switch (adapter) {
     case "claude_code":
       return "Its price counts toward your budgets. Claude Code's five-hour and seven-day windows also apply.";
@@ -15,9 +21,9 @@ export function limitNote(adapter: AdapterKind): string | null {
     case "cursor":
       return "Cursor reports no usage, so each run is charged an estimate against your budgets.";
     case "pi":
-      return "Counts toward your budgets when Pi reports a price.";
+      return `Counts toward your budgets when Pi reports a price.${options.openrouter ? unpriced : ""}`;
     case "opencode":
-      return "Counts toward your budgets when OpenCode reports a price.";
+      return `Counts toward your budgets when OpenCode reports a price.${options.openrouter ? unpriced : ""}`;
     case "http":
     case "process":
       return null;

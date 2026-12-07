@@ -13,6 +13,7 @@ import {
   useCreateTask,
   useKnownAgents,
   useMemoryProposals,
+  useOpenRouterStatus,
   useProjects,
   useRunAgentNow,
   useRuns,
@@ -20,7 +21,7 @@ import {
   useUpdateAgent,
 } from "../api/hooks";
 import { useApi } from "../api/provider";
-import { hasArchive, hasIndependentAgents, hasSeenMark } from "../api/serverInfo";
+import { hasArchive, hasIndependentAgents, hasOpenRouter, hasSeenMark } from "../api/serverInfo";
 import { AgentFace } from "../components/AgentFace";
 import { AgentForm } from "../components/AgentForm";
 import { AgentSettingsView } from "../components/agent/AgentSettingsView";
@@ -34,6 +35,7 @@ import { useUnsavedGuard } from "../components/UnsavedGuard";
 import { ErrorState, InlineAlert, OfflineState } from "../components/ui";
 import { formatErrorMessage } from "../lib/errors";
 import { ADAPTER_LABELS, formatHeartbeat, formatCostE7 } from "../lib/format";
+import { OPENROUTER_SETTINGS_PATH, modelSlug, needsInstallKey, openRouterLine } from "../lib/openrouter";
 import { agentHolds, pendingByAgent, runNowErrorMessage } from "../lib/governance";
 import {
   agentBudget,
@@ -90,6 +92,7 @@ export function AgentDetailPage() {
   const updateAgent = useUpdateAgent();
   const { confirmLeave } = useUnsavedGuard();
   const runAgentNow = useRunAgentNow();
+  const openRouterStatus = useOpenRouterStatus();
   const toolWaiting = useToolWaiting(agentQuery.data?.adapter);
   const createTask = useCreateTask();
   const archiveAgent = useArchiveAgent();
@@ -209,6 +212,17 @@ export function AgentDetailPage() {
     const value = (agent.adapter_config as Record<string, unknown> | null)?.model;
     return typeof value === "string" && value ? value : null;
   })();
+  // "Pi · OpenRouter · anthropic/claude-sonnet-4-5" (plan/15), and whether it waits for the key.
+  const slug = modelSlug(agent.adapter, agent.adapter_config);
+  const runsWith =
+    slug !== null
+      ? openRouterLine(ADAPTER_LABELS[agent.adapter], slug)
+      : `${ADAPTER_LABELS[agent.adapter]}${model ? `, ${model}` : ""}`;
+  const waitsForKey =
+    hasOpenRouter(connection.server) &&
+    openRouterStatus.data?.key.set === false &&
+    agent.status === "active" &&
+    needsInstallKey(agent.adapter, agent.adapter_config);
   const trust = trustWords(agent.trust);
   const archived = agent.archived_at != null && agent.deleted_at == null;
   const deleted = agent.deleted_at != null;
@@ -263,10 +277,7 @@ export function AgentDetailPage() {
                     {line.text}
                   </span>
                 ) : null}
-                <span>
-                  {ADAPTER_LABELS[agent.adapter]}
-                  {model ? `, ${model}` : ""}
-                </span>
+                <span>{runsWith}</span>
                 <span>
                   {manager ? (
                     <>
@@ -352,6 +363,15 @@ export function AgentDetailPage() {
           {retired ? null : (
             <ToolNotice adapter={agent.adapter} who={agent.name} className="home-note" />
           )}
+          {!retired && waitsForKey ? (
+            <p className="home-note text-xs text-[var(--text-secondary)]" role="status">
+              <b className="font-semibold text-[var(--text)]">Waiting for an OpenRouter key.</b>{" "}
+              {agent.name} starts no run until you add one.{" "}
+              <Link to={OPENROUTER_SETTINGS_PATH} className="underline">
+                Add your OpenRouter key in Settings
+              </Link>
+            </p>
+          ) : null}
           {actionError ? <InlineAlert className="mt-4">{actionError}</InlineAlert> : null}
 
           {/* A retired agent's holds are inert: nothing to say and nothing to act on. */}
@@ -426,7 +446,7 @@ export function AgentDetailPage() {
             <dl className="facts">
               <div className="fact">
                 <dt>Runs with</dt>
-                <dd>{ADAPTER_LABELS[agent.adapter]}</dd>
+                <dd>{slug !== null ? openRouterLine(ADAPTER_LABELS[agent.adapter], slug) : ADAPTER_LABELS[agent.adapter]}</dd>
               </div>
               <div className="fact">
                 <dt>Wakes</dt>
@@ -642,6 +662,9 @@ export function AgentDetailPage() {
           onCancel={() => setEditOpen(false)}
           onReload={async () => (await agentQuery.refetch()).data}
           canWorkOnItsOwn={hasIndependentAgents(connection.server)}
+          openRouter={
+            hasOpenRouter(connection.server) ? { keySet: openRouterStatus.data?.key.set } : undefined
+          }
         />
       </Sheet>
 

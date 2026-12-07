@@ -1,6 +1,6 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { Check, ChevronDown, X } from "lucide-react";
+import { Check, ChevronDown, Route, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate } from "react-router";
 import type {
@@ -14,6 +14,12 @@ import type {
 import { formatErrorMessage } from "../lib/errors";
 import { AGENT_TOOLS_PATH, isHarnessAdapter } from "../lib/harness";
 import { limitNote } from "../lib/limitNote";
+import {
+  OPENROUTER_ADAPTERS,
+  OPENROUTER_SETTINGS_PATH,
+  configForOpenRouter,
+  slugProblem,
+} from "../lib/openrouter";
 import { ToolIcon } from "./agent/toolIcons";
 import { AgentFace } from "./AgentFace";
 import { ConfirmDialog } from "./memory/ConfirmDialog";
@@ -22,6 +28,8 @@ import { useUnsavedGuard } from "./UnsavedGuard";
 const MAX_TITLE_CHARS = 200;
 /** What an agent sends with no tool connected: it waits for the tool, as the full form's default. */
 const FALLBACK_ADAPTER: AdapterKind = "claude_code";
+/** The OpenRouter chip's value among the tools' (`plan/15`). */
+const OPENROUTER = "openrouter";
 
 /** Orders agents in org-tree order (roots first, then their reports). */
 function orderAgentsTree(agents: readonly Agent[]): Agent[] {
@@ -60,6 +68,9 @@ export interface NewAgentDialogProps {
   onMoreSettings: () => void;
   /** The computer is at `INDEPENDENT_API_LEVEL`: the "Works on its own" switch shows. */
   canWorkOnItsOwn?: boolean;
+  /** The computer is at `OPENROUTER_API_LEVEL`: whether its OpenRouter key is set. Left out
+   * below it, and then there is no OpenRouter chip. */
+  openRouter?: { keySet: boolean } | undefined;
 }
 
 /**
@@ -84,6 +95,7 @@ function NewAgentSheet({
   onCreate,
   onMoreSettings,
   canWorkOnItsOwn = false,
+  openRouter,
 }: NewAgentDialogProps) {
   const navigate = useNavigate();
   const { setUnsavedGuard } = useUnsavedGuard();
@@ -100,7 +112,9 @@ function NewAgentSheet({
 
   const [name, setName] = useState("");
   const [line, setLine] = useState("");
-  const [picked, setPicked] = useState<AdapterKind | null>(null);
+  const [picked, setPicked] = useState<string | null>(null);
+  const [model, setModel] = useState("");
+  const [through, setThrough] = useState<AdapterKind | null>(null);
   const [reportsTo, setReportsTo] = useState<AgentId | "">("");
   const [onItsOwn, setOnItsOwn] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -112,18 +126,35 @@ function NewAgentSheet({
   const handedOver = useRef(false);
   const chipsRef = useRef<HTMLDivElement>(null);
 
+  // OpenRouter is a chip of its own when Pi or OpenCode is connected; it runs through one of them.
+  const routers = tools.filter((t) => OPENROUTER_ADAPTERS.includes(t.harness));
+  const options = [
+    ...tools.map((t) => ({ value: t.harness as string, label: t.label, harness: t.harness })),
+    ...(openRouter && routers.length > 0
+      ? [{ value: OPENROUTER, label: "OpenRouter", harness: null }]
+      : []),
+  ];
+  const onOpenRouter = picked === OPENROUTER && options.some((o) => o.value === OPENROUTER);
+  const router = routers.find((t) => t.harness === through) ?? routers.find((t) => t.harness === "pi") ?? routers[0];
   const adapter: AdapterKind =
-    tools.find((t) => t.harness === picked)?.harness ?? tools[0]?.harness ?? FALLBACK_ADAPTER;
+    onOpenRouter && router
+      ? router.harness
+      : (tools.find((t) => t.harness === picked)?.harness ?? tools[0]?.harness ?? FALLBACK_ADAPTER);
+  const chosen = onOpenRouter ? OPENROUTER : adapter;
   const manager = managers.find((a) => a.id === reportsTo) ?? null;
   const independent = canWorkOnItsOwn && manager === null && onItsOwn;
-  const note = tools.length > 0 ? limitNote(adapter) : null;
+  const note = tools.length > 0 ? limitNote(adapter, { openrouter: onOpenRouter }) : null;
+  const modelProblem = onOpenRouter ? slugProblem(model.trim()) : null;
 
-  const dirty = name.trim() !== "" || line.trim() !== "";
+  const dirty = name.trim() !== "" || line.trim() !== "" || model.trim() !== "";
   // Not known yet: Create waits. Could not be checked: Create sends the fallback, which waits for
   // its tool when it is not connected (the engine leaves the wake-up pending).
   const toolsUnknown = harnesses === undefined && harnessesFailed;
   const ready =
-    name.trim() !== "" && line.trim() !== "" && (harnesses !== undefined || toolsUnknown);
+    name.trim() !== "" &&
+    line.trim() !== "" &&
+    (harnesses !== undefined || toolsUnknown) &&
+    modelProblem === null;
 
   useEffect(() => {
     setUnsavedGuard(dirty);
@@ -142,14 +173,14 @@ function NewAgentSheet({
   }
 
   function pickTool(index: number) {
-    const tool = tools[index];
-    if (!tool) return;
-    setPicked(tool.harness);
+    const option = options[index];
+    if (!option) return;
+    setPicked(option.value);
     chipsRef.current?.querySelectorAll<HTMLButtonElement>('[role="radio"]')[index]?.focus();
   }
 
   function chipKey(e: KeyboardEvent<HTMLButtonElement>, index: number) {
-    const n = tools.length;
+    const n = options.length;
     const next =
       e.key === "ArrowRight" || e.key === "ArrowDown"
         ? (index + 1) % n
@@ -177,6 +208,7 @@ function NewAgentSheet({
         title: line.trim(),
         ...(manager ? { reports_to: manager.id } : {}),
         adapter,
+        ...(onOpenRouter ? { adapter_config: configForOpenRouter(adapter, model) } : {}),
         trust: "trusted",
         ...(independent ? { independent: true } : {}),
         introduce: true,
@@ -282,7 +314,7 @@ function NewAgentSheet({
                   >
                     Connect a tool first
                   </Link>
-                ) : tools.length === 1 ? (
+                ) : options.length === 1 ? (
                   <p className="new-agent-quiet">Runs on {tools[0]!.label}</p>
                 ) : (
                   <>
@@ -295,22 +327,26 @@ function NewAgentSheet({
                       aria-labelledby="new-agent-runs-on"
                       className="new-agent-chips"
                     >
-                      {tools.map((tool, index) => {
-                        const chosen = tool.harness === adapter;
+                      {options.map((option, index) => {
+                        const on = option.value === chosen;
                         return (
                           <button
-                            key={tool.harness}
+                            key={option.value}
                             type="button"
                             role="radio"
-                            aria-checked={chosen}
-                            tabIndex={chosen ? 0 : -1}
+                            aria-checked={on}
+                            tabIndex={on ? 0 : -1}
                             className="new-agent-chip"
                             onClick={() => pickTool(index)}
                             onKeyDown={(e) => chipKey(e, index)}
                             disabled={busy}
                           >
-                            <ToolIcon harness={tool.harness} />
-                            {tool.label}
+                            {option.harness ? (
+                              <ToolIcon harness={option.harness} />
+                            ) : (
+                              <Route aria-hidden="true" />
+                            )}
+                            {option.label}
                           </button>
                         );
                       })}
@@ -318,6 +354,69 @@ function NewAgentSheet({
                   </>
                 )}
               </div>
+              {onOpenRouter && router ? (
+                <div className="new-agent-row new-agent-openrouter">
+                  <input
+                    className="new-agent-line"
+                    aria-label="Model"
+                    placeholder="anthropic/claude-sonnet-4-5"
+                    autoComplete="off"
+                    spellCheck={false}
+                    value={model}
+                    onChange={(e) => {
+                      setModel(e.target.value);
+                      setError(null);
+                    }}
+                    aria-invalid={model.trim() !== "" && modelProblem !== null}
+                    aria-describedby={model.trim() !== "" && modelProblem ? "new-agent-model-problem" : undefined}
+                    disabled={busy}
+                  />
+                  {routers.length > 1 ? (
+                    <DropdownMenu.Root>
+                      <DropdownMenu.Trigger asChild disabled={busy}>
+                        <button type="button" className="new-agent-reports">
+                          <span className="new-agent-label">Through</span>{" "}
+                          <strong>{router.label}</strong>
+                          <ChevronDown aria-hidden="true" />
+                        </button>
+                      </DropdownMenu.Trigger>
+                      <DropdownMenu.Portal>
+                        <DropdownMenu.Content className="menu new-agent-menu" align="start" sideOffset={4}>
+                          <DropdownMenu.RadioGroup
+                            value={router.harness}
+                            onValueChange={(v) => setThrough(v as AdapterKind)}
+                          >
+                            {routers.map((tool) => (
+                              <DropdownMenu.RadioItem key={tool.harness} className="menu-item" value={tool.harness}>
+                                {tool.label}
+                                <DropdownMenu.ItemIndicator className="menu-check">
+                                  <Check aria-hidden="true" />
+                                </DropdownMenu.ItemIndicator>
+                              </DropdownMenu.RadioItem>
+                            ))}
+                          </DropdownMenu.RadioGroup>
+                        </DropdownMenu.Content>
+                      </DropdownMenu.Portal>
+                    </DropdownMenu.Root>
+                  ) : (
+                    <p className="new-agent-label">Through {router.label}</p>
+                  )}
+                </div>
+              ) : null}
+              {onOpenRouter && model.trim() !== "" && modelProblem ? (
+                <p className="new-agent-note" id="new-agent-model-problem">
+                  {modelProblem}
+                </p>
+              ) : null}
+              {onOpenRouter && openRouter && !openRouter.keySet ? (
+                <Link
+                  to={OPENROUTER_SETTINGS_PATH}
+                  className="new-agent-link new-agent-key-link"
+                  onClick={() => setUnsavedGuard(false)}
+                >
+                  Add your OpenRouter key in Settings
+                </Link>
+              ) : null}
               {note ? (
                 <p className="new-agent-note" data-testid="limit-note">
                   {note}

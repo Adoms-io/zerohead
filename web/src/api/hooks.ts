@@ -15,6 +15,7 @@ import {
   hasArchive,
   hasComposio,
   hasHarnesses,
+  hasOpenRouter,
   hasSeenMark,
   hasTaskCosts,
   hasTriggers,
@@ -31,6 +32,11 @@ import type {
   TriggersCreateParams,
   TriggersDeleteParams,
   TriggersUpdateParams,
+  OpenRouterSetKeyParams,
+  OpenRouterSetKeyResult,
+  OpenRouterStatus,
+  OpenRouterTestKeyResult,
+  OpenRouterWaiting,
 } from "./types";
 import type {
   Agent,
@@ -2036,5 +2042,73 @@ export function useDeleteTrigger() {
         prev?.filter((t) => t.id !== params.trigger_id),
       );
     },
+  });
+}
+
+// OpenRouter (`plan/15`)
+
+/** Whether the install has an OpenRouter key. Asked only of a computer at OPENROUTER_API_LEVEL;
+ * `openrouter.changed` keeps it current. */
+export function useOpenRouterStatus() {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<OpenRouterStatus>({
+    queryKey: queryKeys.openRouterStatus(),
+    queryFn: async () => await client.rpc("openrouter.status"),
+    enabled: connected && hasOpenRouter(connection.server),
+  });
+}
+
+function useOpenRouterMutation<R, P>(
+  call: (params: P) => Promise<R>,
+  statusOf: (result: R) => OpenRouterStatus,
+) {
+  const queryClient = useQueryClient();
+  return useMutation<R, unknown, P>({
+    mutationFn: call,
+    onSuccess: (result) => {
+      queryClient.setQueryData<OpenRouterStatus>(queryKeys.openRouterStatus(), statusOf(result));
+      void queryClient.invalidateQueries({ queryKey: ["openrouter-waiting"] });
+    },
+  });
+}
+
+export function useSetOpenRouterKey() {
+  const { client } = useApi();
+  return useOpenRouterMutation<OpenRouterSetKeyResult, OpenRouterSetKeyParams>(
+    async (params) => await client.rpc("openrouter.set_key", params),
+    (result) => result.status,
+  );
+}
+
+export function useRemoveOpenRouterKey() {
+  const { client } = useApi();
+  return useOpenRouterMutation<OpenRouterStatus, void>(
+    async () => await client.rpc("openrouter.remove_key"),
+    (status) => status,
+  );
+}
+
+export function useTestOpenRouterKey() {
+  const { client } = useApi();
+  return useOpenRouterMutation<OpenRouterTestKeyResult, void>(
+    async () => await client.rpc("openrouter.test_key"),
+    (result) => result.status,
+  );
+}
+
+/**
+ * The agents of a company that wait for the install's OpenRouter key, with their waiting runs
+ * (Home's need). Empty while a key is set; asked again every 15 seconds while enabled.
+ */
+export function useOpenRouterWaiting(companyId: CompanyId | null, enabled: boolean) {
+  const { client, connection } = useApi();
+  const connected = useIsConnected();
+  return useQuery<OpenRouterWaiting[]>({
+    queryKey: companyId ? queryKeys.openRouterWaiting(companyId) : ["openrouter-waiting", "none"],
+    queryFn: async () =>
+      (await client.rpc("openrouter.waiting", { company_id: companyId! })).agents,
+    enabled: Boolean(companyId) && connected && enabled && hasOpenRouter(connection.server),
+    refetchInterval: 15_000,
   });
 }

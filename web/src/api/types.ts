@@ -304,3 +304,12 @@ export type { TriggersStatus } from "./generated/TriggersStatus";
 export type { TriggersTypesParams } from "./generated/TriggersTypesParams";
 export type { TriggersTypesResult } from "./generated/TriggersTypesResult";
 export type { TriggersUpdateParams } from "./generated/TriggersUpdateParams";
+
+export type { OpenRouterKeyState } from "./generated/OpenRouterKeyState";
+export type { OpenRouterSetKeyParams } from "./generated/OpenRouterSetKeyParams";
+export type { OpenRouterSetKeyResult } from "./generated/OpenRouterSetKeyResult";
+export type { OpenRouterStatus } from "./generated/OpenRouterStatus";
+export type { OpenRouterTestKeyResult } from "./generated/OpenRouterTestKeyResult";
+export type { OpenRouterWaiting } from "./generated/OpenRouterWaiting";
+export type { OpenRouterWaitingParams } from "./generated/OpenRouterWaitingParams";
+export type { OpenRouterWaitingResult } from "./generated/OpenRouterWaitingResult";

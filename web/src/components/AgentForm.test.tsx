@@ -1,5 +1,6 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router";
 import { describe, expect, it, vi } from "vitest";
 import type { Agent } from "../api/types";
 import { withoutAdapter } from "../test/noAdapter";
@@ -131,6 +132,71 @@ describe("AgentForm", () => {
       const form = screen.getByLabelText("Adapter").closest("section")!;
       expect(form.textContent, kind).not.toContain("`");
     }
+  });
+
+  describe("Use OpenRouter (plan/15)", () => {
+    it("sets Pi's provider and model, and OpenCode's prefix, with its limit line and the way to the key", async () => {
+      const user = userEvent.setup();
+      const onCreate = vi.fn().mockResolvedValue(undefined);
+      render(
+        <MemoryRouter>
+          <AgentForm companyId="comp-1" agents={[]} onCreate={onCreate} openRouter={{ keySet: false }} />
+        </MemoryRouter>,
+      );
+      // Claude Code has no switch.
+      expect(screen.queryByLabelText("Use OpenRouter")).toBeNull();
+      await pickKind("pi");
+      await user.type(screen.getByLabelText("Model"), "openrouter/anthropic/claude-sonnet-4-5");
+      // A Pi model named with the prefix already runs on OpenRouter.
+      expect(screen.getByLabelText("Use OpenRouter")).toBeChecked();
+      expect(screen.getByTestId("limit-note")).toHaveTextContent(/stays unpriced \(never \$0\)/);
+      expect(screen.getByRole("link", { name: "Add your OpenRouter key in Settings" })).toHaveAttribute(
+        "href",
+        "/settings#openrouter",
+      );
+      await user.click(screen.getByLabelText("Use OpenRouter"));
+      expect(screen.getByLabelText("Use OpenRouter")).not.toBeChecked();
+      expect(screen.getByLabelText("Model")).toHaveValue("anthropic/claude-sonnet-4-5");
+      expect(screen.getByTestId("limit-note")).not.toHaveTextContent(/unpriced/);
+      await user.click(screen.getByLabelText("Use OpenRouter"));
+      expect(screen.getByLabelText("Provider")).toHaveValue("openrouter");
+
+      await user.type(screen.getByLabelText("Name"), "Ada");
+      await user.type(screen.getByLabelText("Title"), "Engineer");
+      await user.click(screen.getByRole("button", { name: "Create agent" }));
+      expect(onCreate).toHaveBeenCalledWith(
+        expect.objectContaining({
+          adapter: "pi",
+          adapter_config: { provider: "openrouter", model: "anthropic/claude-sonnet-4-5" },
+        }),
+      );
+    });
+
+    it("puts OpenCode's model behind openrouter/, and an agent's own key needs no notice", async () => {
+      const user = userEvent.setup();
+      const saved: Agent = {
+        ...WORKER,
+        adapter: "opencode",
+        adapter_config: { model: "openrouter/a/b", env: { OPENROUTER_API_KEY: { set: true } } },
+      };
+      render(
+        <MemoryRouter>
+          <AgentForm companyId="comp-1" agents={[]} agent={saved} onUpdate={vi.fn()} openRouter={{ keySet: false }} />
+        </MemoryRouter>,
+      );
+      expect(screen.getByLabelText("Use OpenRouter")).toBeChecked();
+      expect(screen.queryByTestId("openrouter-key-notice")).toBeNull();
+      await user.click(screen.getByLabelText("Use OpenRouter"));
+      expect(screen.getByLabelText("Model")).toHaveValue("a/b");
+      await user.click(screen.getByLabelText("Use OpenRouter"));
+      expect(screen.getByLabelText("Model")).toHaveValue("openrouter/a/b");
+    });
+
+    it("is not offered on a computer below level 13", async () => {
+      render(<AgentForm companyId="comp-1" agents={[]} onCreate={vi.fn()} />);
+      await pickKind("pi");
+      expect(screen.queryByLabelText("Use OpenRouter")).toBeNull();
+    });
   });
 
   it("creates an agent with the settings of the chosen kind", async () => {

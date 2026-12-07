@@ -88,6 +88,8 @@ export function waitingWords(
   label: string,
   agents: readonly Pick<Agent, "id" | "name">[],
   runs: Readonly<Record<string, number>>,
+  /** What starts them: "connect it" for a tool, "add a key" for OpenRouter. */
+  when = "connect it",
 ): string {
   const counted = agents.filter((agent) => (runs[agent.id] ?? 0) > 0);
   if (counted.length === 0) {
@@ -97,7 +99,7 @@ export function waitingWords(
     const n = runs[agent.id] ?? 0;
     return `${agent.name} has ${n} ${n === 1 ? "run" : "runs"}`;
   });
-  return `${parts.length === 1 ? parts[0] : nameList(parts)} waiting for ${label}. They start when you connect it; runs older than 7 days are dropped then.`;
+  return `${parts.length === 1 ? parts[0] : nameList(parts)} waiting for ${label}. They start when you ${when}; runs older than 7 days are dropped then.`;
 }
 
 /**
