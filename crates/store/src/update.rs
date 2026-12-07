@@ -205,6 +205,16 @@ impl Store {
         Ok(taken == 1)
     }
 
+    /// Forgets a request written before `before` (ms since the epoch): nobody waits for it.
+    pub fn drop_update_request_older_than(&self, before: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE update_state SET requested_at = NULL
+             WHERE id = 1 AND requested_at IS NOT NULL AND requested_at < ?1",
+            [before],
+        )?;
+        Ok(())
+    }
+
     /// The version not to try again until a later one appears; `None` forgets it.
     pub fn set_update_skip(&self, version: Option<&str>) -> Result<()> {
         self.conn().execute(

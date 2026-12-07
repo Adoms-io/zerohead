@@ -35,6 +35,13 @@ pub const SOURCE_BUILD: &str =
 /// asks to change anything about updates.
 pub const ON_THE_COMPUTER: &str = "Do this on the computer itself.";
 
+/// How long a request from `zerohead update` stays worth acting on: its command stops waiting for
+/// the server after 30 seconds and removes it.
+const REQUEST_FRESH_MS: i64 = 30 * 1000;
+
+/// What a refused update says during the trial.
+const ON_TRIAL: &str = "zerohead is finishing an update; try again in a few minutes.";
+
 /// Said by `update.status` after a good check this long ago is the last one (`plan/10` §2): a
 /// failed check is quiet until then.
 const A_WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -51,6 +58,11 @@ pub struct UpdateOptions {
     pub program: Option<PathBuf>,
     /// Why an update cannot be applied here, when it cannot (a folder this user cannot change).
     pub why_not: Option<String>,
+    /// Whether automatic mode goes on from a check that found a release to downloading it and
+    /// waiting for a gap. **Off until milestone 5**: with no swap, doing it would download, hold
+    /// and delete the release every day for nothing, so automatic mode stops after the check
+    /// and records the version as available. `update.apply` by the owner is not affected.
+    pub auto_applies: bool,
     pub timing: UpdateTiming,
 }
 
@@ -210,6 +222,10 @@ impl Updates {
     /// starts on trial starts no run until the trial ends (`plan/10` §4); anything else an
     /// earlier server was in the middle of is over, since this one is not doing it.
     pub(crate) fn on_start(&self) -> Result<bool, StoreError> {
+        // A request nobody is waiting for any more (`zerohead update` gives up after
+        // `REQUEST_FRESH_MS`) is not acted on by a server started later.
+        self.store
+            .drop_update_request_older_than(now_ms() - REQUEST_FRESH_MS)?;
         let state = self.store.update_state()?;
         match state.phase {
             UpdatePhase::Trial { .. } => {
@@ -235,7 +251,14 @@ impl Updates {
     /// Why this server cannot apply an update, or `None`.
     fn why_not(&self) -> Option<String> {
         if self.options.updater.is_none() {
-            return Some(SOURCE_BUILD.to_owned());
+            // A release program that could not set up its updater says why; a build from source
+            // says so.
+            return Some(
+                self.options
+                    .why_not
+                    .clone()
+                    .unwrap_or_else(|| SOURCE_BUILD.to_owned()),
+            );
         }
         if self.options.program.is_none() && self.options.why_not.is_none() {
             return Some("zerohead could not find its own program file.".to_owned());
@@ -283,7 +306,9 @@ impl Updates {
     /// Asks the site now and records the answer.
     pub(crate) async fn check_now(&self) -> Result<Outcome, RpcError> {
         let Some(updater) = self.options.updater.clone() else {
-            return Err(RpcError::conflict(SOURCE_BUILD));
+            return Err(RpcError::conflict(
+                self.why_not().unwrap_or_else(|| SOURCE_BUILD.to_owned()),
+            ));
         };
         if self.applying.load(Ordering::Acquire) {
             return Err(RpcError::conflict(
@@ -309,6 +334,15 @@ impl Updates {
     pub(crate) async fn begin(self: &Arc<Self>, hold_at_once: bool) -> Result<(), RpcError> {
         if let Some(why) = self.why_not() {
             return Err(RpcError::conflict(why));
+        }
+        // On trial nothing may change the phase: it is the record that no run starts yet, and the
+        // only thing that ends it is `done` or the cap (`supervise`).
+        let store = self.store.clone();
+        let phase = blocking(move || store.update_state().map(|state| state.phase))
+            .await
+            .map_err(internal)?;
+        if self.engine.on_trial() || matches!(phase, UpdatePhase::Trial { .. }) {
+            return Err(RpcError::conflict(ON_TRIAL));
         }
         if self.applying.swap(true, Ordering::AcqRel) {
             return Err(RpcError::conflict("An update is going already."));
@@ -347,7 +381,7 @@ impl Updates {
             .options
             .updater
             .clone()
-            .ok_or_else(|| SOURCE_BUILD.to_owned())?;
+            .ok_or_else(|| self.why_not().unwrap_or_else(|| SOURCE_BUILD.to_owned()))?;
         let dir = self
             .options
             .program
@@ -400,17 +434,21 @@ impl Updates {
             }
         };
         // The downloaded program is deleted on every way out of here: this milestone never swaps.
-        let _downloaded = RemoveOnDrop(fetched.program);
+        let downloaded = RemoveOnDrop(fetched.program);
 
+        // The phase stays `downloading` while automatic mode looks for a gap: nothing is held
+        // yet, and `waiting` says runs are held.
+        if !hold_at_once {
+            self.wait_for_a_gap().await;
+        }
+        // From here nothing new starts, runs or agent tool installs. The runs going are never
+        // cancelled.
+        let hold = self.engine.hold_for_update().await;
+        let installs = self.harnesses.hold_installs();
         self.set_phase(UpdatePhase::Waiting {
             version: version.clone(),
         })
         .await;
-        if !hold_at_once {
-            self.wait_for_a_gap().await;
-        }
-        // From here nothing new starts. The runs going are never cancelled.
-        let hold = self.engine.hold_for_update().await;
         loop {
             let busy = self.busy();
             let before = self.waiting_on.swap(busy, Ordering::Relaxed);
@@ -429,23 +467,21 @@ impl Updates {
             }
         }
         self.waiting_on.store(0, Ordering::Relaxed);
-        // Milestone 5 swaps the program here, still holding. For now: lift the hold at once.
+        // Milestone 5 swaps the program here, still holding. For now: the download is deleted and
+        // the hold lifted before `ready` is said, so whoever reads `ready` finds both done.
+        drop(downloaded);
+        drop(installs);
         drop(hold);
         self.set_phase(UpdatePhase::Ready { version }).await;
         Ok(())
     }
 
     /// In automatic mode: waits up to the time in `UpdateTiming::auto_wait` for a moment with no
-    /// run going, checking each poll.
+    /// run going, checking each poll. Holds nothing.
     async fn wait_for_a_gap(&self) {
         let deadline = tokio::time::Instant::now() + self.options.timing.auto_wait;
         loop {
-            let busy = self.busy();
-            let before = self.waiting_on.swap(busy, Ordering::Relaxed);
-            if busy != before {
-                self.announce().await;
-            }
-            if busy == 0 || tokio::time::Instant::now() >= deadline {
+            if self.busy() == 0 || tokio::time::Instant::now() >= deadline {
                 return;
             }
             tokio::select! {
@@ -614,9 +650,11 @@ pub(crate) async fn supervise(updates: Arc<Updates>, on_trial: bool) {
                         false
                     }
                 }
-                // The helper wrote `done`, or the update was undone: the trial is over.
-                Ok(_) => true,
-                Err(_) => tokio::time::Instant::now() >= deadline,
+                // The helper wrote `done`: the trial is over.
+                Ok(UpdatePhase::Done { .. }) => true,
+                // Nothing else ends it before the cap: not a request, not a check, not a phase
+                // some other step wrote.
+                Ok(_) | Err(_) => tokio::time::Instant::now() >= deadline,
             };
             if over {
                 updates.engine.set_on_trial(false);
@@ -631,20 +669,22 @@ pub(crate) async fn supervise(updates: Arc<Updates>, on_trial: bool) {
             Ok(true)
         ) {
             if let Err(error) = updates.begin(true).await {
-                // The request is answered in words. Taking it moved the phase to `checking`; if
-                // no update is going the phase goes back, after the words are written, so
-                // whoever follows the request reads them.
-                let store = updates.store.clone();
-                let words = error.message;
-                let going = updates.applying.load(Ordering::Acquire);
-                let _ = blocking(move || {
-                    store.set_update_result(&words, Some(&words))?;
-                    if !going {
-                        store.set_update_phase(&UpdatePhase::Idle)?;
-                    }
-                    Ok::<(), StoreError>(())
-                })
-                .await;
+                // The request is answered in words, unless an update is going: then the request
+                // only follows it, and its words stay. Taking the request moved an idle phase to
+                // `checking`; that goes back to `idle` (after the words are written, so whoever
+                // follows the request reads them), and any other phase, the trial's above all, is
+                // left alone.
+                if !updates.applying.load(Ordering::Acquire) {
+                    let store = updates.store.clone();
+                    let words = error.message;
+                    let _ = blocking(move || {
+                        store.set_update_result(&words, Some(&words))?;
+                        store
+                            .change_update_phase(&UpdatePhase::Checking, &UpdatePhase::Idle)
+                            .map(drop)
+                    })
+                    .await;
+                }
                 updates.announce().await;
             }
             continue;
@@ -653,27 +693,36 @@ pub(crate) async fn supervise(updates: Arc<Updates>, on_trial: bool) {
             continue;
         }
         next_check = tokio::time::Instant::now() + timing.interval + jitter(timing.jitter);
-        let store = updates.store.clone();
-        let mode = blocking(move || store.update_state().map(|state| state.effective_mode())).await;
-        // Only a release program asks by itself, and never in the mode off.
-        if updates.options.updater.is_none()
-            || !matches!(mode, Ok(UpdateMode::Notify | UpdateMode::Auto))
+        // On a task of its own: a slow site must not delay taking a request.
+        tokio::spawn(daily_check(updates.clone()));
+    }
+}
+
+/// The daily check (`plan/10` §2): in the mode off nothing is asked, and only a release program
+/// asks at all.
+async fn daily_check(updates: Arc<Updates>) {
+    let store = updates.store.clone();
+    let mode = blocking(move || store.update_state().map(|state| state.effective_mode())).await;
+    if updates.options.updater.is_none()
+        || !matches!(mode, Ok(UpdateMode::Notify | UpdateMode::Auto))
+    {
+        return;
+    }
+    match updates.check_now().await {
+        // Until milestone 5 has a swap, automatic mode stops at the check (`auto_applies`).
+        Ok(Outcome::Available(_))
+            if matches!(mode, Ok(UpdateMode::Auto)) && updates.options.auto_applies =>
         {
-            continue;
-        }
-        match updates.check_now().await {
-            Ok(Outcome::Available(_)) if matches!(mode, Ok(UpdateMode::Auto)) => {
-                // The status says whether it is skipped; a skipped release is not downloaded.
-                let available = updates.status().map(|status| status.available.is_some());
-                if available.unwrap_or(false)
-                    && let Err(error) = updates.begin(false).await
-                {
-                    tracing::info!(why = %error.message, "no automatic update");
-                }
+            // The status says whether it is skipped; a skipped release is not downloaded.
+            let available = updates.status().map(|status| status.available.is_some());
+            if available.unwrap_or(false)
+                && let Err(error) = updates.begin(false).await
+            {
+                tracing::info!(why = %error.message, "no automatic update");
             }
-            Ok(_) => {}
-            Err(error) => tracing::info!(why = %error.message, "the daily check did not run"),
         }
+        Ok(_) => {}
+        Err(error) => tracing::info!(why = %error.message, "the daily check did not run"),
     }
 }
 
@@ -685,4 +734,24 @@ fn jitter(most: Duration) -> Duration {
     }
     let fraction = u64::from_le_bytes(bytes) as f64 / u64::MAX as f64;
     most.mul_f64(fraction)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_timings_are_the_ones_in_the_plan() {
+        let timing = UpdateTiming::default();
+        assert_eq!(timing.first_check, Duration::from_secs(10 * 60));
+        assert_eq!(timing.interval, Duration::from_secs(24 * 60 * 60));
+        assert_eq!(timing.jitter, Duration::from_secs(60 * 60));
+        assert_eq!(timing.auto_wait, Duration::from_secs(60 * 60));
+        assert_eq!(timing.poll, Duration::from_secs(1));
+        assert_eq!(timing.trial_cap, Duration::from_secs(3 * 60));
+        assert!(
+            !UpdateOptions::default().auto_applies,
+            "automatic mode stops at the check until milestone 5"
+        );
+    }
 }

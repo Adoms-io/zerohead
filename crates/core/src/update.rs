@@ -45,10 +45,10 @@ pub enum UpdatePhase {
     Idle,
     /// Asking the site for a release.
     Checking,
-    /// Downloading and checking this version.
+    /// Downloading and checking this version. In automatic mode it stays here while it looks for
+    /// a moment with no run going: nothing is held yet.
     Downloading { version: String },
-    /// Downloaded; new runs are held (or about to be) and the update waits for the runs going to
-    /// end.
+    /// Downloaded; new runs are held, and the update waits for the runs going to end.
     Waiting { version: String },
     /// Downloaded and checked and no run was going. Until the swap exists (`plan/10` §9, M5) this
     /// is where an update stops.
@@ -119,7 +119,7 @@ pub struct UpdateStatus {
     pub available: Option<String>,
     pub phase: UpdatePhase,
     /// How many runs (and agent tool installs) are still going while an update waits for them.
-    /// New runs are held for as long as the phase is `waiting`.
+    /// New runs and installs are held for as long as the phase is `waiting`, and only then.
     pub runs_going: u32,
     /// When the last check ended (ms since the epoch).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use zerohead_core::rpc::HarnessWaiting;
@@ -35,6 +36,17 @@ pub struct Harnesses {
     options: HarnessOptions,
     checks: Mutex<HashMap<AdapterKind, HarnessCheck>>,
     installs: Mutex<HashMap<AdapterKind, HarnessInstallRun>>,
+    /// How many [`InstallHold`]s exist: an update holds installs as it holds runs.
+    held: AtomicUsize,
+}
+
+/// While this exists no agent tool install starts (`plan/10` §5). Dropping it lifts the hold.
+pub struct InstallHold(Arc<Harnesses>);
+
+impl Drop for InstallHold {
+    fn drop(&mut self) {
+        self.0.held.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -55,7 +67,17 @@ impl Harnesses {
             options,
             checks: Mutex::default(),
             installs: Mutex::default(),
+            held: AtomicUsize::new(0),
         }
+    }
+
+    /// Refuses every install from now on, until the hold is dropped. An install that was
+    /// recorded before this returns is counted by [`installs_running`](Self::installs_running):
+    /// `start_install` checks the hold and records the install under one lock, the same lock the
+    /// count is read under, so no install can start after a count that read zero.
+    pub fn hold_installs(self: &Arc<Self>) -> InstallHold {
+        self.held.fetch_add(1, Ordering::AcqRel);
+        InstallHold(self.clone())
     }
 
     fn home(&self) -> Option<PathBuf> {
@@ -423,6 +445,12 @@ impl Harnesses {
         {
             // Checked and recorded under one lock, so two starts cannot both run.
             let mut runs = lock(&self.installs);
+            if self.held.load(Ordering::Acquire) > 0 {
+                return Err(RpcError::conflict(format!(
+                    "zerohead is updating; install {} when it is done.",
+                    Self::spec(kind)?.label
+                )));
+            }
             if runs
                 .get(&kind)
                 .is_some_and(|run| run.state == InstallState::Running)

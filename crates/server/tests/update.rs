@@ -79,6 +79,7 @@ impl Site {
             )),
             program: Some(self.programs.path().join("zerohead")),
             why_not: None,
+            auto_applies: false,
             timing,
         }
     }
@@ -313,7 +314,7 @@ async fn failed_checks_are_quiet_until_a_week_without_a_good_answer() {
 }
 
 #[tokio::test]
-async fn the_daily_check_runs_by_mode_and_downloads_only_in_automatic() {
+async fn the_daily_check_runs_by_mode_and_downloads_nothing_by_itself_until_the_swap_exists() {
     // Off: nothing is asked.
     let site = Site::good();
     let server = TestServer::start_with(|config| {
@@ -377,7 +378,8 @@ async fn the_daily_check_runs_by_mode_and_downloads_only_in_automatic() {
     );
     server.stop().await;
 
-    // Automatic: the daily check downloads by itself.
+    // Automatic, until milestone 5 has a swap: the daily check finds the release and says so, and
+    // stops there. It downloads nothing and holds nothing, every day, for nothing.
     let site = Site::good();
     let server = TestServer::start_with({
         let timing = UpdateTiming {
@@ -388,8 +390,24 @@ async fn the_daily_check_runs_by_mode_and_downloads_only_in_automatic() {
     })
     .await;
     let mut client = server.client().await;
-    until_phase(&mut client, "ready").await;
-    assert_eq!(site.archive_requests(), 1);
+    eventually("the daily check found the release", async || {
+        status(&mut client).await["available"] == NEXT
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        site.archive_requests(),
+        0,
+        "automatic mode downloads nothing yet"
+    );
+    assert_eq!(status(&mut client).await["phase"], json!({"state": "idle"}));
+    // A run still starts: nothing is held.
+    let (company, ada) = company_with_agent(&mut client, "text_only").await;
+    task_for(&mut client, &company, &ada, "Not held").await;
+    eventually("a run started", async || {
+        !runs(&mut client, &company).await.is_empty()
+    })
+    .await;
     server.stop().await;
 }
 
@@ -473,12 +491,14 @@ async fn an_update_waits_for_a_run_that_is_going_and_never_cancels_it() {
 
 #[tokio::test]
 async fn automatic_mode_waits_for_a_moment_with_no_run_before_it_holds() {
+    // Milestone 5 turns `auto_applies` on; until then only this test does.
     let site = Site::good();
     let server = TestServer::start_with(|config| {
         config.update = site.options(UpdateTiming {
             first_check: Duration::from_millis(300),
             ..quick()
         });
+        config.update.auto_applies = true;
         config.engine.run_timeout = Duration::from_secs(3);
     })
     .await;
@@ -491,14 +511,19 @@ async fn automatic_mode_waits_for_a_moment_with_no_run_before_it_holds() {
     .await;
     // The daily check finds the release; the update waits for a gap and does not hold: a second
     // agent's run still starts meanwhile.
-    let waiting = until_phase(&mut client, "waiting").await;
-    assert_eq!(waiting["runs_going"], 1);
+    let looking = until_phase(&mut client, "downloading").await;
+    assert_eq!(looking["phase"]["version"], NEXT);
     let bo = agent(&mut client, &company, "Bo", "hang").await;
     task_for(&mut client, &company, &bo, "Not held yet").await;
     eventually("a second run started: nothing was held", async || {
         runs(&mut client, &company).await.len() == 2
     })
     .await;
+    assert_eq!(
+        status(&mut client).await["phase"]["state"],
+        "downloading",
+        "`waiting` means runs are held: it is not said while they are not"
+    );
     // Both end by their own limit, a moment with no run comes, and the update reaches ready.
     until_phase(&mut client, "ready").await;
     let all = runs(&mut client, &company).await;
@@ -719,5 +744,245 @@ async fn a_folder_the_user_cannot_change_is_said_in_words() {
     // Checking is still allowed.
     let checked = client.ok("update.check", json!({})).await;
     assert_eq!(checked["available"], NEXT);
+    server.stop().await;
+}
+
+/// A server that starts on trial (`plan/10` §4), with a company, an agent and one pending wakeup.
+async fn on_trial(site: &Site) -> (TestServer, Client, String, Value) {
+    let server = TestServer::start_with(|config| {
+        let store = Store::open(&config.home).unwrap();
+        store
+            .set_update_phase(&UpdatePhase::Trial {
+                version: NEXT.into(),
+            })
+            .unwrap();
+        config.update = site.options(quick());
+    })
+    .await;
+    let mut client = server.client().await;
+    let (company, ada) = company_with_agent(&mut client, "text_only").await;
+    task_for(&mut client, &company, &ada, "Waits for the trial").await;
+    (server, client, company, ada)
+}
+
+#[tokio::test]
+async fn an_update_asked_for_during_the_trial_neither_ends_it_nor_starts_a_run() {
+    let site = Site::good();
+    let (server, mut client, company, _ada) = on_trial(&site).await;
+    // The owner presses Update: refused in words, and the trial goes on.
+    let error = client.call("update.apply", json!({})).await.unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains("finishing an update"), "{error:?}");
+    // `zerohead update` writes a request: it is taken and answered in the same words.
+    server
+        .server
+        .store()
+        .request_update(zerohead_core::now_ms())
+        .unwrap();
+    eventually("the request was taken", async || {
+        server
+            .server
+            .store()
+            .update_state()
+            .unwrap()
+            .requested_at
+            .is_none()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        server.server.store().update_state().unwrap().phase,
+        UpdatePhase::Trial {
+            version: NEXT.into()
+        },
+        "the trial record is kept"
+    );
+    assert_eq!(status(&mut client).await["phase"]["state"], "trial");
+    assert!(
+        runs(&mut client, &company).await.is_empty(),
+        "no run starts before done"
+    );
+    assert_eq!(site.archive_requests(), 0, "nothing was downloaded");
+    // The helper writes done: the wakeup runs, once.
+    server
+        .server
+        .store()
+        .set_update_phase(&UpdatePhase::Done {
+            version: NEXT.into(),
+        })
+        .unwrap();
+    eventually("the wakeup ran", async || {
+        !runs(&mut client, &company).await.is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(runs(&mut client, &company).await.len(), 1);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_check_during_the_trial_is_answered_and_the_trial_goes_on() {
+    let site = Site::good();
+    let (server, mut client, company, _ada) = on_trial(&site).await;
+    client.ok("update.check", json!({})).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(status(&mut client).await["phase"]["state"], "trial");
+    assert!(runs(&mut client, &company).await.is_empty());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_agent_tool_install_is_refused_while_an_update_holds_runs() {
+    let site = Site::good();
+    let command = "true".to_owned();
+    let options = site.options(quick());
+    let server = TestServer::start_unconnected_with({
+        let command = command.clone();
+        move |config| {
+            config.update = options;
+            config.engine.run_timeout = Duration::from_secs(3);
+            config.harness = HarnessOptions {
+                home: config.harness.home.clone(),
+                search: Some(Vec::new()),
+                installs: vec![(
+                    AdapterKind::Codex,
+                    InstallPlan {
+                        shown: command.clone(),
+                        argv: vec!["true".to_owned()],
+                        env: Vec::new(),
+                    },
+                )],
+            };
+        }
+    })
+    .await;
+    let mut client = server.client().await;
+    // A run going keeps the update waiting, with new work held.
+    let company = client.ok("companies.create", json!({"name": "Acme"})).await["company"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ada = agent(&mut client, &company, "Ada", "hang").await;
+    server
+        .server
+        .harnesses()
+        .connect(
+            AdapterKind::ClaudeCode,
+            zerohead_fake_agent::binary_path().to_str(),
+        )
+        .await
+        .unwrap();
+    task_for(&mut client, &company, &ada, "Never ends").await;
+    eventually("the run started", async || {
+        !runs(&mut client, &company).await.is_empty()
+    })
+    .await;
+    client.ok("update.apply", json!({})).await;
+    until_phase(&mut client, "waiting").await;
+    let error = client
+        .call(
+            "harness.install",
+            json!({"harness": "codex", "confirm": command}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert!(error.message.contains("zerohead is updating"), "{error:?}");
+    // When the update is over, the install is allowed again.
+    until_phase(&mut client, "ready").await;
+    client
+        .ok(
+            "harness.install",
+            json!({"harness": "codex", "confirm": command}),
+        )
+        .await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_request_that_is_old_when_the_server_starts_is_dropped_not_acted_on() {
+    let site = Site::good();
+    let server = TestServer::start_with(|config| {
+        let store = Store::open(&config.home).unwrap();
+        store
+            .request_update(zerohead_core::now_ms() - 10 * 60 * 1000)
+            .unwrap();
+        config.update = site.options(quick());
+    })
+    .await;
+    let mut client = server.client().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        server.server.store().update_state().unwrap().requested_at,
+        None
+    );
+    assert_eq!(status(&mut client).await["phase"], json!({"state": "idle"}));
+    assert_eq!(site.requests(), 0, "an old request starts nothing");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_request_refused_while_an_update_is_going_leaves_the_running_updates_words() {
+    let site = Site::good();
+    let server = TestServer::start_with(|config| {
+        config.update = site.options(quick());
+        config.engine.run_timeout = Duration::from_secs(3);
+    })
+    .await;
+    let mut client = server.client().await;
+    let (company, ada) = company_with_agent(&mut client, "hang").await;
+    task_for(&mut client, &company, &ada, "Never ends").await;
+    eventually("the run started", async || {
+        !runs(&mut client, &company).await.is_empty()
+    })
+    .await;
+    client.ok("update.apply", json!({})).await;
+    until_phase(&mut client, "waiting").await;
+    let before = status(&mut client).await;
+    server
+        .server
+        .store()
+        .request_update(zerohead_core::now_ms())
+        .unwrap();
+    eventually("the request was taken", async || {
+        server
+            .server
+            .store()
+            .update_state()
+            .unwrap()
+            .requested_at
+            .is_none()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after = status(&mut client).await;
+    assert_eq!(after["phase"], before["phase"]);
+    assert_eq!(after["result"], before["result"], "{after}");
+    assert_eq!(
+        server.server.store().update_state().unwrap().error,
+        None,
+        "a refusal is not the running update's error"
+    );
+    until_phase(&mut client, "ready").await;
+    assert!(
+        !site.new_file().exists(),
+        "the download is gone by the time ready is said"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_program_that_cannot_set_up_checking_says_why_and_not_that_it_is_a_source_build() {
+    let server = TestServer::start_with(|config| {
+        config.update.why_not = Some("zerohead could not set up checking for updates.".into());
+    })
+    .await;
+    let mut client = server.client().await;
+    let said = status(&mut client).await;
+    assert_eq!(said["can_update"], false);
+    assert_eq!(
+        said["why_not"],
+        "zerohead could not set up checking for updates."
+    );
     server.stop().await;
 }

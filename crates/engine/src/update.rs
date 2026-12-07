@@ -11,7 +11,10 @@
 //! paused agent, and runs once afterwards. `agents.run_now` answers a conflict and makes no
 //! wakeup. Nothing here starts, wakes, cancels or retries a run.
 
-use crate::{Engine, EngineError, Result, lock};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use crate::{Engine, EngineError, Inner, Result, lock};
 
 /// What the update says about starting runs.
 #[derive(Default)]
@@ -63,9 +66,17 @@ impl Engine {
         }
     }
 
-    /// How many runs are going, from the moment they are claimed until they finish.
+    /// How many runs are going, from the moment they are claimed until their end is recorded.
     pub fn runs_going(&self) -> usize {
-        lock(&self.inner.active).len()
+        // Read under the lock `finish` moves a run from `active` to `ending` under, so a run is
+        // never in neither.
+        let active = lock(&self.inner.active);
+        active.len() + self.inner.ending.load(Ordering::Acquire)
+    }
+
+    /// Whether the server is on trial after an update.
+    pub fn on_trial(&self) -> bool {
+        lock(&self.inner.gate).trial
     }
 
     /// A server that started on trial after an update starts no run until this is turned off.
@@ -87,5 +98,22 @@ impl Engine {
             return Err(EngineError::Conflict(UPDATING.into()));
         }
         Ok(gate)
+    }
+}
+
+/// A run whose end is being recorded. It counts as going until this is dropped.
+pub(crate) struct Ending(Arc<Inner>);
+
+impl Ending {
+    /// Call with the `active` lock held, in the same step that removes the run from it.
+    pub(crate) fn begin(inner: &Arc<Inner>) -> Ending {
+        inner.ending.fetch_add(1, Ordering::AcqRel);
+        Ending(inner.clone())
+    }
+}
+
+impl Drop for Ending {
+    fn drop(&mut self) {
+        self.0.ending.fetch_sub(1, Ordering::AcqRel);
     }
 }

@@ -432,20 +432,24 @@ pub fn server_options(built_for_updates: bool) -> zerohead_server::update::Updat
         return UpdateOptions::default();
     }
     let program = std::env::current_exe().and_then(std::fs::canonicalize).ok();
-    let why_not = match (&program, own_uid()) {
-        (Some(program), Ok(uid)) if can_replace(program, uid) => None,
-        (Some(_), Ok(_)) => Some(
+    let updater = Updater::new(env!("CARGO_PKG_VERSION"));
+    let why_not = match (&program, own_uid(), &updater) {
+        // A release program that cannot set up its updater says so; it is not a source build.
+        (_, _, Err(error)) => Some(format!(
+            "zerohead could not set up checking for updates: {error}"
+        )),
+        (Some(program), Ok(uid), _) if can_replace(program, uid) => None,
+        (Some(_), Ok(_), _) => Some(
             "zerohead is in a folder this user cannot change. Update it the way it was installed."
                 .to_owned(),
         ),
         _ => Some("zerohead could not find its own program file.".to_owned()),
     };
     UpdateOptions {
-        updater: Updater::new(env!("CARGO_PKG_VERSION"))
-            .ok()
-            .map(std::sync::Arc::new),
+        updater: updater.ok().map(std::sync::Arc::new),
         program,
         why_not,
+        auto_applies: false,
         timing: Default::default(),
     }
 }
@@ -709,6 +713,7 @@ mod tests {
                 )),
                 program: Some(fixture.program()),
                 why_not: None,
+                auto_applies: false,
                 timing: UpdateTiming {
                     first_check: std::time::Duration::from_secs(3600),
                     poll: std::time::Duration::from_millis(30),

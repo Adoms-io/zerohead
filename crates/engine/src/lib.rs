@@ -135,6 +135,9 @@ struct Inner {
     memory: Mutex<HashMap<CompanyId, memory::MemorySlot>>,
     /// Runs from the moment they are claimed until they finish.
     active: Mutex<HashMap<RunId, ActiveRun>>,
+    /// Runs that left `active` and whose end is not yet recorded (`scheduler.rs` `finish`). An
+    /// update counts them as going (`update.rs`).
+    ending: std::sync::atomic::AtomicUsize,
     /// The threads pumping events of active runs.
     pumps: Mutex<Vec<JoinHandle<()>>>,
     /// One scheduler pass at a time. An update's hold is taken under it (`update.rs`).
@@ -168,6 +171,7 @@ impl Engine {
                 events,
                 memory: Mutex::default(),
                 active: Mutex::default(),
+                ending: std::sync::atomic::AtomicUsize::new(0),
                 pumps: Mutex::default(),
                 tick_lock: tokio::sync::Mutex::default(),
                 gate: Mutex::default(),

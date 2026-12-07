@@ -16,7 +16,7 @@ running: string,
 available?: string, phase: UpdatePhase, 
 /**
  * How many runs (and agent tool installs) are still going while an update waits for them.
- * New runs are held for as long as the phase is `waiting`.
+ * New runs and installs are held for as long as the phase is `waiting`, and only then.
  */
 runs_going: number, 
 /**
