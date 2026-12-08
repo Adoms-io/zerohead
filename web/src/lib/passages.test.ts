@@ -410,6 +410,71 @@ describe("a task's history, in passages", () => {
     expect(passages[2]!.did).toEqual([]);
   });
 
+  it("says the title when there is no description", () => {
+    const { passages } = whatHappened({
+      task: { ...TASK, description: "  " },
+      comments: [],
+      runs: [],
+      approvals: [],
+      nameOf: (actor) => actor,
+      context: {},
+      now: BASE,
+    });
+    expect(heads(passages)).toEqual(["You wrote: Fix the login redirect"]);
+  });
+
+  it("does not say twice what the engine's own note on a failed run says", () => {
+    const comments: TaskComment[] = [
+      { id: "s1", task_id: "task-1", author: "system", body: "Run failed: exited with code 1. It will not be retried automatically.", created_at: BASE + 6 * MIN },
+      { id: "s2", task_id: "task-1", author: "system", body: "Moved to review.", created_at: BASE + 7 * MIN },
+    ];
+    const { passages } = history({
+      comments,
+      runs: [input({ ...RUN, status: "failed", cost_e7: null, error: "exited with code 1" }, undefined)],
+    });
+    expect(heads(passages).filter((h) => h.toLowerCase().includes("exited with code 1"))).toHaveLength(1);
+    // Another note from zerohead is said as it was written.
+    expect(heads(passages)).toContain("Moved to review.");
+  });
+
+  it("says the answer of a run that sent no message, when the answer is not the lead", () => {
+    const run = input({ ...RUN, result_text: "Refund sent to Marta." }, [finished("succeeded")]);
+    // The request is the lead: the answer is in the list, before the request.
+    const asked = history({ runs: [run], approvals: [approval("pending")] });
+    expect(heads(asked.passages).slice(-2)).toEqual([
+      "Refund sent to Marta.",
+      "Asked you to approve: Run the database migration. Waiting for you.",
+    ]);
+    // With nothing asked the answer is the lead and the list does not repeat it.
+    const plain = history({ runs: [run] });
+    expect(plain.lead).toEqual({ kind: "answer", text: "Refund sent to Marta." });
+    expect(heads(plain.passages)).not.toContain("Refund sent to Marta.");
+  });
+
+  it("tells nothing of a run that waits to start, and a log still loading adds nothing", () => {
+    const queued = history({ runs: [input({ ...RUN, status: "queued", started_at: null, finished_at: null }, undefined)] });
+    expect(heads(queued.passages)).toHaveLength(1);
+    const loading = history({ runs: [input({ ...RUN, status: "running", finished_at: null }, undefined)] });
+    expect(heads(loading.passages).slice(1)).toEqual(["Ada started working."]);
+  });
+
+  it("puts the passages of two agents' runs in time order", () => {
+    const other: Run = { ...RUN, id: "run-2", agent_id: "agent-2", status: "running", started_at: BASE + 10 * MIN, created_at: BASE + 10 * MIN, finished_at: null };
+    const { passages, lead } = history({
+      runs: [
+        { run: other, agentName: "Bo", adapter: "pi", entries: log([text("Taking over.")], BASE + 11 * MIN) },
+        input({ ...RUN, result_text: "Done." }, [text("First."), ...did("Edit", "a.rs"), finished("succeeded")]),
+      ],
+    });
+    expect(heads(passages).slice(1)).toEqual([
+      "Ada worked for 5 min and finished. Cost $0.3812.",
+      "Bo started working.",
+      "Taking over.",
+    ]);
+    // The lead is the newest run's.
+    expect(lead?.kind).toBe("live");
+  });
+
   it("lists the files changed, the pages read and the pages written, across runs", () => {
     const out = history({
       runs: [
@@ -528,6 +593,10 @@ describe("a failed run's error, in words", () => {
       first: "error: a",
     });
     expect(errorWords("killed by a signal: Killed")).toMatchObject({ sentence: "Killed by a signal.", first: "Killed" });
+    expect(errorWords("the agent exited before it finished: panic at main.rs")).toMatchObject({
+      sentence: "The agent exited before it finished.",
+      lines: ["panic at main.rs"],
+    });
   });
 
   it("says zerohead's own sentence whole", () => {

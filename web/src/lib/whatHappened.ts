@@ -1105,8 +1105,6 @@ export interface WhatHappenedInput {
 }
 
 export interface WhatHappened {
-  /** The history in a row, as the page drew it before plan/17. */
-  steps: Step[];
   /** The history in passages, oldest first: the newest run's story, earlier runs one line each. */
   passages: Passage[];
   /** The one thing that matters now, from the newest run. `null` when there is nothing to lead with. */
@@ -1127,7 +1125,7 @@ function minutes(seconds: number): string {
 /** zerohead never retries a run by itself; a failed run says so, as the engine's own note did. */
 const NOT_RETRIED = "It will not be retried automatically.";
 
-/** The engine's note on a task when a run fails or times out: the ending row says all of it. */
+/** The engine's note on a task when a run fails or times out: the run's ending and the lead say all of it. */
 const RUN_ENDED_NOTE = /^Run (failed|timed out): /;
 
 /** How long something took, in a few letters: "40 s", "5 min", "1 h 5 min". */
@@ -1314,142 +1312,99 @@ export function runLead(
   }
 }
 
-/** How a run ended, as one sentence. `null` while it has not. */
-function endStep(
+/**
+ * One run's story, oldest first: that it started (with what it did before its first word), what
+ * it said with what it did, and how it ended. The task's page and the run's own page both tell
+ * it. The live step is not in it: that is the lead.
+ */
+export function runStory(
   input: RunInput,
   run: RunSteps,
-  said: boolean,
-): { step: Step; message: Step | null } | null {
+  options: { answerIsLead?: boolean; asking?: boolean } = {},
+): Passage[] {
   const { run: r } = input;
-  const key = `${r.id}:end`;
-  const outcome: string | null =
-    run.end?.outcome ??
-    (["succeeded", "failed", "cancelled", "timed_out"].includes(r.status) ? r.status : null);
-  if (!outcome) return null;
-  const at = run.endAt ?? r.finished_at ?? r.updated_at;
-  const error = run.end?.error ?? r.error ?? null;
-  // A run that sent no message of its own still has its answer, said once.
-  const answer = !said && (run.end?.result_text ?? r.result_text) ? (run.end?.result_text ?? r.result_text)! : null;
-  const message = answer
-    ? messageStep({ type: "text", seq: -1, at, text: answer, open: false }, `${r.id}:answer`)
-    : null;
-  const cost = r.cost_e7 != null ? ` Cost ${formatMoneyE7(r.cost_e7)}.` : "";
-  switch (outcome) {
-    case "succeeded":
-      return { step: { key, at, tone: "plain", parts: [t(`Finished.${cost}`)] }, message };
-    case "failed": {
-      // The runner's "exited with code 1: <its last lines of output>" says only the code on the
-      // line; the output is behind "Show all". zerohead's own sentences are said whole.
-      const clean = error ? error.trim() : "";
-      const fromOutput = /^(exited with code -?\d+|killed by a signal|the agent exited before it finished): ([\s\S]+)$/.exec(clean);
-      const cap1 = (text: string) => `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
-      const sentence = (text: string) => cap1(asSentence(text.replace(/\s+/g, " ").trim()));
-      const line = fromOutput ? `Failed. ${cap1(fromOutput[1]!)}.` : clean ? `Failed. ${sentence(clean)}` : "Failed.";
-      const text = `${line} ${NOT_RETRIED}`;
-      const whole = fromOutput ? `Failed. ${cap1(clean.replace(/\s+$/, ""))}. ${NOT_RETRIED}` : null;
-      const shown = shorten(text, 220);
-      return {
-        step: {
-          key,
-          at,
-          tone: "failed",
-          parts: [t(shown)],
-          ...(whole ? { full: whole } : shown !== text ? { full: text } : {}),
-        },
-        message,
-      };
-    }
-    case "cancelled":
-      return { step: { key, at, tone: "plain", parts: [t(`Stopped before it finished.${cost}`)] }, message };
-    default: {
-      const seconds = /timed out after (\d+) s/.exec(error ?? "")?.[1];
-      return {
-        step: {
-          key,
-          at,
-          tone: "failed",
-          parts: [
-            t(`${seconds ? `Timed out after ${minutes(Number(seconds))}.` : "Timed out."} ${NOT_RETRIED}`),
-          ],
-        },
-        message,
-      };
+  const story: Passage[] = [
+    {
+      key: `${r.id}:start`,
+      at: r.started_at ?? r.created_at,
+      tone: "soft",
+      parts: [strong(input.agentName), t(" started working.")],
+      did: run.before,
+    },
+    ...run.passages,
+  ];
+  const live = r.status === "running" || r.status === "queued";
+  const answer = live ? null : (run.end?.result_text ?? r.result_text)?.trim() || null;
+  const same = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
+  if (options.answerIsLead) {
+    // The message that is the answer is not said a second time.
+    const last = story[story.length - 1]!;
+    const lead = answer ?? run.lastWords;
+    if (story.length > 1 && last.did.length === 0 && lead && same(last.full ?? partsText(last.parts), lead)) story.pop();
+  } else if (answer && !run.saidSomething) {
+    // A run that sent no message of its own still has its answer, said once.
+    const at = endedAt(input, run);
+    const message = messageStep({ type: "text", seq: -1, at, text: answer, open: false }, `${r.id}:answer`);
+    if (message) {
+      story.push({ key: message.key, at, tone: "said", parts: message.parts, ...(message.full ? { full: message.full } : {}), did: [] });
     }
   }
+  const end = live || options.asking ? null : endPassage(input, run);
+  if (end) story.push(end);
+  return story;
 }
 
 /**
- * The task's history in order, oldest first, across all its runs: what the owner asked and wrote,
- * what each run did and how it ended, the approvals it asked for, and the live step last.
+ * The task's history in passages, oldest first, across all its runs: what the owner asked and
+ * wrote, what each run said and did and how it ended, and the approvals it asked for. With it,
+ * the lead: the one thing that matters now, from the newest run.
  */
 export function whatHappened(input: WhatHappenedInput): WhatHappened {
-  const rows: { step: Step; order: number }[] = [];
-  let order = 0;
-  const add = (step: Step) => rows.push({ step, order: (order += 1) });
   const told: { passage: Passage; order: number }[] = [];
-  const tell = (passage: Passage) => told.push({ passage, order: (order += 1) });
-  /** A row that is somebody's own words, as a passage with nothing under it. */
-  const words = (step: Step, tone: PassageTone = "said"): Passage => ({
-    key: step.key,
-    at: step.at ?? input.now,
-    tone,
-    parts: step.parts,
-    ...(step.full ? { full: step.full } : {}),
-    did: [],
-  });
+  const tell = (passage: Passage) => told.push({ passage, order: told.length });
+  /** Somebody's words at a time, as a passage with nothing under it. */
+  const words = (key: string, at: number, text: string): Passage | null => {
+    const message = messageStep({ type: "text", seq: -1, at, text, open: false }, key);
+    return message
+      ? { key, at, tone: "said", parts: message.parts, ...(message.full ? { full: message.full } : {}), did: [] }
+      : null;
+  };
 
-  const request = input.task.description.trim() || input.task.title.trim();
-  if (request) {
-    const message = messageStep(
-      { type: "text", seq: -1, at: input.task.created_at, text: request, open: false },
-      "request",
-    );
-    if (message) {
-      const step = { ...message, parts: [strong("You"), t(" wrote: "), ...message.parts] };
-      add(step);
-      tell(words(step));
-    }
-  }
+  const request = words("request", input.task.created_at, input.task.description.trim() || input.task.title.trim());
+  if (request) tell({ ...request, parts: [strong("You"), t(" wrote: "), ...request.parts] });
 
   // The agents' own comments are said here; the call that wrote one is left out.
   for (const comment of input.comments) {
     if (comment.author === "system" && RUN_ENDED_NOTE.test(comment.body)) continue;
+    const said = words(`comment:${comment.id}`, comment.created_at, comment.body);
+    if (!said) continue;
     const own = comment.author === "user";
-    const message = messageStep(
-      { type: "text", seq: -1, at: comment.created_at, text: comment.body, open: false },
-      `comment:${comment.id}`,
-    );
-    if (!message) continue;
     const who = own ? "You" : comment.author === "system" ? null : input.nameOf(comment.author);
-    const step = {
-      ...message,
-      parts: who
-        ? [strong(who), t(own ? " wrote: " : " commented: "), ...message.parts]
-        : message.parts,
-    };
-    add(step);
-    tell(words(step, who ? "said" : "soft"));
+    tell(
+      who
+        ? { ...said, parts: [strong(who), t(own ? " wrote: " : " commented: "), ...said.parts] }
+        : { ...said, tone: "soft" },
+    );
   }
 
   for (const approval of input.approvals) {
-    const waits = approval.status === "pending";
-    const asked: Step = {
+    // A request that still waits is told after its run, below.
+    if (approval.status === "pending") continue;
+    tell({
       key: `approval:${approval.id}`,
       at: approval.created_at,
-      tone: waits ? "you" : "plain",
-      parts: [t(`Asked you to approve: ${approvalTitle(approval)}.`), ...(waits ? [t(" Waiting for you.")] : [])],
-    };
-    add(asked);
-    tell(words(asked, waits ? "you" : "soft"));
-    if (!waits && approval.decided_at !== null) {
-      const decided: Step = {
+      tone: "soft",
+      parts: [t(`Asked you to approve: ${approvalTitle(approval)}.`)],
+      did: [],
+    });
+    if (approval.decided_at !== null) {
+      tell({
         key: `approval:${approval.id}:decided`,
         at: approval.decided_at,
-        tone: "plain",
+        tone: "said",
         parts: [t(approval.status === "approved" ? "You approved it." : `You ${approval.status === "rejected" ? "declined" : "decided"} it.`)],
-      };
-      add(decided);
-      tell(words(decided));
+        did: [],
+      });
     }
   }
   /** The request that still waits for the owner: the newest one. */
@@ -1463,6 +1418,8 @@ export function whatHappened(input: WhatHappenedInput): WhatHappened {
   const runs = [...input.runs].sort((a, b) => a.run.created_at - b.run.created_at);
   const newest = runs[runs.length - 1];
   let lead: Lead | null = null;
+  /** When each run last said something: a request that waits comes after all of it. */
+  const lastWord = new Map<string, number>();
   for (const input_ of runs) {
     const { run } = input_;
     const live = run.status === "running" || run.status === "queued";
@@ -1473,77 +1430,42 @@ export function whatHappened(input: WhatHappenedInput): WhatHappened {
       // records (with their times and their answers), not twice.
       { live, keyPrefix: `${run.id}:`, leaveOut: ["task_comment", "approval_request"] },
     );
-    add(
-      run.status === "queued"
-        ? { key: `${run.id}:start`, at: run.created_at, tone: "plain", parts: [t(`${input_.agentName} is waiting to start.`)] }
-        : {
-            key: `${run.id}:start`,
-            at: run.started_at ?? run.created_at,
-            tone: "plain",
-            parts: [strong(input_.agentName), t(" started working.")],
-          },
-    );
-    // The agent's own comments are in the list already; the call that wrote one adds nothing.
-    for (const step of described.steps) add(step);
-    const ending = live ? null : endStep(input_, described, described.saidSomething);
-    if (ending?.message) add(ending.message);
-    if (ending) add(ending.step);
-    if (run.status === "running") {
-      add(
-        described.pending ?? {
-          key: `${run.id}:working`,
-          at: null,
-          tone: "live",
-          parts: [t("Working.")],
-        },
-      );
-    }
     for (const file of described.changed) if (!changed.includes(file)) changed.push(file);
     for (const page of described.pages) if (!pages.has(page.path)) pages.set(page.path, page);
     for (const page of described.written) if (!written.has(page.path)) written.set(page.path, page);
 
-    // ---- The same run, in passages ----
     const isNewest = input_ === newest;
     if (isNewest) lead = runLead(input_, described, { asked: waiting, page: "task" });
     // A run that waits to start has nothing to tell yet: the lead says it waits.
     if (run.status === "queued") continue;
-    const story: Passage[] = [
-      {
-        key: `${run.id}:start`,
-        at: run.started_at ?? run.created_at,
-        tone: "soft",
-        parts: [strong(input_.agentName), t(" started working.")],
-        did: described.before,
-      },
-      ...described.passages,
-    ];
-    const isLead = isNewest && lead?.kind === "answer";
-    if (isLead) {
-      // The answer is the lead: the message that is the answer is not said a second time.
-      const last = story[story.length - 1]!;
-      const same = (a: string, b: string) => a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
-      if (story.length > 1 && last.did.length === 0 && lead?.kind === "answer" && same(last.full ?? partsText(last.parts), lead.text)) {
-        story.pop();
-      }
-    } else if (ending?.message) {
-      // A run that sent no message of its own still has its answer, said once.
-      story.push(words(ending.message));
-    }
-    // While the request a run ended on waits for the owner, the request is its last word.
-    const asking = input.approvals.some((a) => a.status === "pending" && a.run_id === run.id);
-    const end = live || asking ? null : endPassage(input_, described);
-    if (end) story.push(end);
+    const story = runStory(input_, described, {
+      // The answer is the lead of the task: the list does not say it a second time.
+      answerIsLead: isNewest && lead?.kind === "answer",
+      // While the request a run ended on waits for the owner, the request is its last word.
+      asking: input.approvals.some((a) => a.status === "pending" && a.run_id === run.id),
+    });
+    lastWord.set(run.id, Math.max(...story.map((passage) => passage.at)));
     // The newest run, and any run still going, is told in passages; an earlier one is one line that opens.
     const line = isNewest || live ? null : earlierRun(input_, described, input_.entries ? story : undefined);
     if (line) tell(line);
     else for (const passage of story) tell(passage);
   }
 
-  const key = (row: { step: Step; order: number }) => row.step.at ?? Number.POSITIVE_INFINITY;
-  rows.sort((a, b) => key(a) - key(b) || a.order - b.order);
+  // The request that waits is the last word of the run that asked it, whatever the agent said
+  // after asking: nothing of that run follows it.
+  for (const approval of input.approvals) {
+    if (approval.status !== "pending") continue;
+    tell({
+      key: `approval:${approval.id}`,
+      at: Math.max(approval.created_at, (approval.run_id && lastWord.get(approval.run_id)) || 0),
+      tone: "you",
+      parts: [t(`Asked you to approve: ${approvalTitle(approval)}. Waiting for you.`)],
+      did: [],
+    });
+  }
+
   told.sort((a, b) => a.passage.at - b.passage.at || a.order - b.order);
   return {
-    steps: rows.map((r) => r.step),
     passages: told.map((r) => r.passage),
     lead,
     changedFiles: changed,
@@ -1551,7 +1473,6 @@ export function whatHappened(input: WhatHappenedInput): WhatHappened {
     pagesWritten: [...written.values()],
   };
 }
-
 
 // ---- The raw view (plan/17 §5.5) -------------------------------------------------
 
