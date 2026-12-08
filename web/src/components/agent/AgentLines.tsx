@@ -1,4 +1,5 @@
-import { ChevronDown, CircleAlert, Pencil } from "lucide-react";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import { Check, ChevronDown, CircleAlert, Pencil } from "lucide-react";
 import {
   useEffect,
   useRef,
@@ -12,10 +13,14 @@ import type { AdapterKind, Agent, AgentTrust, AgentsUpdateParams, JsonValue } fr
 import {
   AVAILABLE_KINDS,
   KIND_SPECS,
+  OTHER_CHOICE,
   rowsToConfig,
   specFor,
+  splitTicks,
+  type ChoiceField,
   type SecretRow,
   type SettingField,
+  type TicksField,
 } from "../../lib/agentSettings";
 import { formatErrorMessage } from "../../lib/errors";
 import { ADAPTER_LABELS, formatHeartbeat, getAdapterConfigRecord, getAgentSubtreeIds } from "../../lib/format";
@@ -169,7 +174,7 @@ function OpenLine<T>({
   const { setDirty } = editor;
   useEffect(() => setDirty(dirty), [dirty, setDirty]);
   useEffect(() => {
-    form.current?.querySelector<HTMLElement>("input, select, textarea")?.focus();
+    form.current?.querySelector<HTMLElement>("input, select, textarea, .line-menu")?.focus();
   }, []);
 
   function change(value: T) {
@@ -232,6 +237,9 @@ function OpenLine<T>({
   }
 
   function onKeyDown(e: KeyboardEvent<HTMLFormElement>) {
+    // A menu opened from this line is drawn outside it, but its keys still arrive here: Esc
+    // there closes the menu and Enter ticks an item, and neither is this line's to answer.
+    if (!form.current?.contains(e.target as Node)) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -305,6 +313,190 @@ function Pick(props: React.SelectHTMLAttributes<HTMLSelectElement>) {
       <select className="line-input" {...props} />
       <ChevronDown aria-hidden="true" />
     </span>
+  );
+}
+
+/**
+ * What a picker holds while its line is open: the value as it is stored, and what is typed in the
+ * text field its last item opens (null while that field is closed).
+ */
+interface Picked {
+  value: string;
+  other: string | null;
+}
+
+interface PickerProps<F> {
+  field: F;
+  draft: Picked;
+  set: (value: Picked) => void;
+  id: string;
+  busy: boolean;
+}
+
+/**
+ * One choice from a known list: the default first, a saved value that is not on the list as
+ * itself, and a last item that opens a text field for anything else.
+ */
+function ChoicePick({ field, draft, set, id, busy }: PickerProps<ChoiceField>) {
+  const own = draft.value !== "" && !field.options.includes(draft.value);
+  return (
+    <>
+      <Pick
+        id={id}
+        value={draft.other !== null ? OTHER_CHOICE : draft.value}
+        onChange={(e) =>
+          set(
+            e.target.value === OTHER_CHOICE
+              ? // The field starts from a saved value of the owner's own, to change a part of it.
+                { value: draft.value, other: own ? draft.value : "" }
+              : { value: e.target.value, other: null },
+          )
+        }
+        disabled={busy}
+      >
+        <option value="">{field.defaultLabel}</option>
+        {field.options.map((option) => (
+          <option key={option} value={option}>
+            {option}
+          </option>
+        ))}
+        {own ? <option value={draft.value}>{draft.value}</option> : null}
+        <option value={OTHER_CHOICE}>{field.other}</option>
+      </Pick>
+      {draft.other !== null ? (
+        <>
+          <label className="line-sub" htmlFor={`${id}-other`}>
+            {field.otherLabel}
+          </label>
+          <input
+            id={`${id}-other`}
+            className={field.number ? "line-input" : "line-input line-mono"}
+            type="text"
+            inputMode={field.number ? "numeric" : undefined}
+            placeholder={field.placeholder}
+            autoComplete="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            // Chosen a moment ago: the field is what the owner types in next.
+            autoFocus
+            value={draft.other}
+            onChange={(e) => set({ ...draft, other: e.target.value })}
+            disabled={busy}
+          />
+        </>
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * Names to tick: a menu in the app's own style, the known ones with a few words each, then the
+ * owner's own rules, each a ticked item, then the item that opens a field to add one.
+ */
+function TickMenu({ field, draft, set, id, busy }: PickerProps<TicksField>) {
+  const items = splitTicks(draft.value);
+  const own = items.filter((item) => !field.options.some((option) => option.name === item));
+  const rule = useRef<HTMLInputElement>(null);
+  // "Add a rule…" was just chosen: the focus goes to its field, not back to the button.
+  const toRule = useRef(false);
+  const write = (next: string[], other = draft.other) => set({ value: next.join(field.separator), other });
+  const tick = (name: string, on: boolean) =>
+    write(on ? [...items, name] : items.filter((item) => item !== name));
+  const typed = splitTicks(draft.other ?? "");
+  const add = () => {
+    if (typed.length > 0) write([...new Set([...items, ...typed])], "");
+    rule.current?.focus();
+  };
+  const summary = items.length > 0 ? items.join(", ") : "None";
+  const item = (name: string, words?: string) => (
+    <DropdownMenu.CheckboxItem
+      key={name}
+      className="menu-item tick-item"
+      checked={items.includes(name)}
+      onCheckedChange={(on) => tick(name, on)}
+      // A tick keeps the menu open for the next one.
+      onSelect={(e) => e.preventDefault()}
+    >
+      <span className="tick-box" aria-hidden="true">
+        <DropdownMenu.ItemIndicator>
+          <Check />
+        </DropdownMenu.ItemIndicator>
+      </span>
+      <span className="tick-name">{name}</span>
+      {words ? <> <span className="tick-words">{words}</span></> : null}
+    </DropdownMenu.CheckboxItem>
+  );
+  return (
+    <>
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger asChild disabled={busy}>
+          <button type="button" id={id} className="line-input line-menu" aria-label={`${field.label}: ${summary}`}>
+            <span className={items.length > 0 ? "line-menu-text line-mono" : "line-menu-text line-quiet"}>
+              {summary}
+            </span>
+            <ChevronDown aria-hidden="true" />
+          </button>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content
+            className="menu tick-menu"
+            align="start"
+            sideOffset={4}
+            onCloseAutoFocus={(e) => {
+              if (!toRule.current) return;
+              toRule.current = false;
+              e.preventDefault();
+              rule.current?.focus();
+            }}
+          >
+            {field.options.map((option) => item(option.name, option.words))}
+            {own.map((name) => item(name))}
+            <DropdownMenu.Separator className="menu-sep" />
+            <DropdownMenu.Item
+              className="menu-item"
+              onSelect={() => {
+                toRule.current = true;
+                set({ value: draft.value, other: draft.other ?? "" });
+              }}
+            >
+              {field.add}
+            </DropdownMenu.Item>
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
+      {draft.other !== null ? (
+        <>
+          <label className="line-sub" htmlFor={`${id}-rule`}>
+            {field.addLabel}
+          </label>
+          <div className="line-rule">
+            <input
+              ref={rule}
+              id={`${id}-rule`}
+              className="line-input line-mono"
+              type="text"
+              placeholder={field.placeholder}
+              autoComplete="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              value={draft.other}
+              onChange={(e) => set({ ...draft, other: e.target.value })}
+              onKeyDown={(e) => {
+                // Enter adds what is typed and keeps the line open; on an empty field it saves.
+                if (e.key !== "Enter" || typed.length === 0) return;
+                e.preventDefault();
+                e.stopPropagation();
+                add();
+              }}
+              disabled={busy}
+            />
+            <button type="button" className="btn" onClick={add} disabled={busy || typed.length === 0}>
+              Add
+            </button>
+          </div>
+        </>
+      ) : null}
+    </>
   );
 }
 
@@ -546,6 +738,62 @@ export function AgentLines({
       );
     }
     const saved = typeof stored === "string" || typeof stored === "number" ? String(stored) : "";
+    if (field.input === "choice" || field.input === "ticks") {
+      const ticks = field.input === "ticks" ? field : null;
+      return (
+        <Line<Picked>
+          key={field.key}
+          {...line}
+          id={`setting-${field.key}`}
+          label={field.label}
+          // A tick menu is a button named by what is ticked, not a field the name labels.
+          group={ticks !== null}
+          shown={
+            saved !== "" ? (
+              <span className={field.input === "choice" && field.number ? undefined : "path"}>{saved}</span>
+            ) : (
+              quiet(field.input === "ticks" ? "None" : field.defaultLabel)
+            )
+          }
+          saved={{ value: saved, other: null }}
+          // As it would be saved: what is typed in the text field counts, added or not.
+          clean={(draft) => {
+            if (!ticks) return { value: draft.other !== null ? draft.other.trim() : draft.value, other: null };
+            const typed = splitTicks(draft.other ?? "");
+            const value =
+              typed.length > 0
+                ? [...new Set([...splitTicks(draft.value), ...typed])].join(ticks.separator)
+                : draft.value;
+            return { value, other: null };
+          }}
+          check={(draft) => {
+            if (field.input !== "choice") return null;
+            const text = draft.other !== null ? draft.other.trim() : draft.value;
+            if (draft.other !== null && text === "") return field.otherEmpty;
+            return field.number && text !== "" && !(Number.isInteger(Number(text)) && Number(text) > 0)
+              ? `${field.label} must be a whole number above 0.`
+              : null;
+          }}
+          field={(p) =>
+            field.input === "choice" ? <ChoicePick field={field} {...p} /> : <TickMenu field={field} {...p} />
+          }
+          hint={(draft) => (
+            <>
+              <p>
+                <Ticked text={field.hint} />
+              </p>
+              {ticks && splitTicks(draft.value).length === 0 ? <p>{ticks.none}</p> : null}
+            </>
+          )}
+          save={({ value }) =>
+            settingsWith((settings) => {
+              if (value === "") delete settings[field.key];
+              else settings[field.key] = field.input === "choice" && field.number ? Number(value) : value;
+            })
+          }
+        />
+      );
+    }
     const required = "required" in field && field.required === true;
     const mono = "mono" in field && field.mono === true;
     return (
@@ -565,11 +813,7 @@ export function AgentLines({
         clean={(draft) => draft.trim()}
         check={(draft) => {
           const text = draft.trim();
-          if (text === "") return required ? `${field.label} is required.` : null;
-          if (field.input === "number" && !(Number.isInteger(Number(text)) && Number(text) > 0)) {
-            return `${field.label} must be a positive whole number.`;
-          }
-          return null;
+          return text === "" && required ? `${field.label} is required.` : null;
         }}
         field={({ draft, set, id, busy }) =>
           field.input === "select" ? (
@@ -586,7 +830,6 @@ export function AgentLines({
               id={id}
               className={mono ? "line-input line-mono" : "line-input"}
               type="text"
-              inputMode={field.input === "number" ? "numeric" : undefined}
               placeholder={field.placeholder}
               autoComplete="off"
               autoCapitalize="off"
@@ -601,7 +844,7 @@ export function AgentLines({
         save={(value) =>
           settingsWith((settings) => {
             if (value === "") delete settings[field.key];
-            else settings[field.key] = field.input === "number" ? Number(value) : value;
+            else settings[field.key] = value;
           })
         }
       />

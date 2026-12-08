@@ -106,15 +106,18 @@ for (const vp of VIEWPORTS) {
       await dialog.getByLabel("What it does").fill("Builds and tests backend services");
       await shoot(page, vp, "onboard-step-1");
 
-      // Step 2: Which tool runs it? The five connected tools as square icon cards, OpenRouter
-      // (Pi and OpenCode are connected, `plan/15`), then A program and A web service
-      // (`plan/16`), with the chosen tool's limit.
+      // Step 2: Which tool runs it? The five connected tools as square icon cards and OpenRouter
+      // (Pi and OpenCode are connected, `plan/15`), with the chosen tool's limit. Nothing else:
+      // no program and no web service (the owner, 2026-12-08).
       await dialog.getByRole("button", { name: "Next" }).click();
       await expect(dialog.getByRole("heading", { name: "Which tool runs it?" })).toBeVisible();
       await expect(dialog.getByText("2 of 3")).toBeVisible();
       await expect(dialog.getByTestId("onboard-progress")).toHaveAttribute("data-progress", "2/3");
       const toolGroup = dialog.getByRole("radiogroup", { name: "Which tool runs it?" });
-      await expect(toolGroup.getByRole("radio")).toHaveCount(8);
+      await expect(toolGroup.getByRole("radio")).toHaveCount(6);
+      await expect(toolGroup.getByRole("radio", { name: "A program" })).toHaveCount(0);
+      await expect(toolGroup.getByRole("radio", { name: "A web service" })).toHaveCount(0);
+      await expect(dialog.getByText("An agent tool you connected on this computer.")).toBeVisible();
       await expect(toolGroup.getByRole("radio", { name: "OpenRouter" })).toBeVisible();
       const claudeCard = toolGroup.getByRole("radio", { name: "Claude Code" });
       await expect(claudeCard).toHaveAttribute("aria-checked", "true");
@@ -125,22 +128,6 @@ for (const vp of VIEWPORTS) {
       await expect(dialog.getByTestId("limit-note")).toContainText("five-hour and seven-day");
       await shoot(page, vp, "onboard-step-2-five");
 
-      // A program asks for its one line, the command, and says it is not sandboxed; a web
-      // service asks for its address. Neither has a limit line.
-      await toolGroup.getByRole("radio", { name: "A program" }).click();
-      await expect(dialog.getByLabel("Command")).toBeVisible();
-      await expect(dialog.getByText(/it is not sandboxed/)).toBeVisible();
-      await expect(dialog.getByTestId("limit-note")).toHaveCount(0);
-      await expect(dialog.getByRole("button", { name: "Next" })).toBeDisabled();
-      await dialog.getByLabel("Command").fill("./agents/reviewer.sh");
-      await expect(dialog.getByRole("button", { name: "Next" })).toBeEnabled();
-      await shoot(page, vp, "onboard-step-2-program");
-      await toolGroup.getByRole("radio", { name: "A web service" }).click();
-      await expect(dialog.getByLabel("Address")).toBeVisible();
-      await expect(dialog.getByText(/is not a secret/)).toBeVisible();
-      await dialog.getByLabel("Address").fill("https://agents.example.com/run");
-      await shoot(page, vp, "onboard-step-2-web-service");
-      await claudeCard.click();
 
       // Step 3: Who does it report to?
       await dialog.getByRole("button", { name: "Next" }).click();
@@ -332,8 +319,7 @@ for (const vp of VIEWPORTS) {
         .click();
       await expect(oneDialog).toBeHidden();
 
-      // No tool connected: the tool step says so, and waits for one, or for a program or a web
-      // service, which need none.
+      // No tool connected: the tool step says so and waits for one. It has no card.
       await rpc(page, "harness.disconnect", { harness: "claude_code" });
       await page.reload();
       await page.getByRole("main").getByRole("button", { name: "New agent" }).click();
@@ -345,20 +331,9 @@ for (const vp of VIEWPORTS) {
       await expect(noneDialog.getByRole("link", { name: "Open Agent tools" })).toBeVisible();
       await expect(noneDialog.getByRole("button", { name: "Next" })).toBeDisabled();
       await shoot(page, vp, "onboard-none");
-      // The keyboard reaches the cards although none is chosen: Tab from the link above them.
-      const program = noneDialog.getByRole("radio", { name: "A program" });
-      await noneDialog.getByRole("link", { name: "Open Agent tools" }).focus();
-      await page.keyboard.press("Tab");
-      await expect(program).toBeFocused();
-      await page.keyboard.press("Space");
-      await expect(program).toBeChecked();
-      await page.keyboard.press("ArrowRight");
-      await expect(noneDialog.getByRole("radio", { name: "A web service" })).toBeChecked();
-      await expect(noneDialog.getByLabel("Address")).toBeVisible();
-      await page.keyboard.press("ArrowLeft");
-      await expect(program).toBeChecked();
-      await noneDialog.getByLabel("Command").fill("./agents/reviewer.sh");
-      await expect(noneDialog.getByRole("button", { name: "Next" })).toBeEnabled();
+      await expect(noneDialog.getByRole("radio")).toHaveCount(0);
+      await expect(noneDialog.getByLabel("Command")).toHaveCount(0);
+      await expect(noneDialog.getByLabel("Address")).toHaveCount(0);
       await noneDialog.getByRole("button", { name: "Cancel" }).click();
       await page
         .getByRole("dialog", { name: "Discard unsaved changes?" })

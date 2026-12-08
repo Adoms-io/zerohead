@@ -56,7 +56,7 @@ for (const size of SIZES) {
 
       // An agent whose tool is not connected.
       await openSection(page, size.isPhone, "Team");
-      // The steps say so on the tool step, and still offer a program and a web service.
+      // The steps say so on the tool step, and offer nothing to choose.
       await page.getByRole("button", { name: "New agent" }).click();
       const steps = page.getByRole("dialog");
       await steps.getByLabel("Name").fill("Ada");
@@ -66,8 +66,7 @@ for (const size of SIZES) {
         steps.getByText("No agent tool is connected yet. Connect one first so this agent can run."),
       ).toBeVisible();
       await expect(steps.getByRole("link", { name: /Agent tools/ })).toBeVisible();
-      await expect(steps.getByRole("radio", { name: "A program" })).toBeVisible();
-      await expect(steps.getByRole("radio", { name: "A web service" })).toBeVisible();
+      await expect(steps.getByRole("radio")).toHaveCount(0);
       await expect(steps.getByRole("button", { name: "Create" })).toBeDisabled();
       await steps.getByRole("button", { name: "Cancel" }).click();
       await page

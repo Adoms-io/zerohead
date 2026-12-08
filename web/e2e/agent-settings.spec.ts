@@ -9,7 +9,6 @@ import {
   VIEWPORTS,
   assertScreenLayout,
   assertToolNamesWhole,
-  createAgent,
   ensureScreenshotDirs,
   saveScreenshot,
   watchPage,
@@ -20,8 +19,9 @@ import {
 } from "./helpers";
 
 // An agent's page, changed line by line (`plan/16`), in a real browser against the real server
-// and the fake agent. A program made by the steps with "Wait before its first run" gets its
-// environment value on its page before it is resumed; a `cursor` agent (the Cursor adapter, which
+// and the fake agent. A program made paused, with its introduction waiting, gets its
+// environment value on its page before it is resumed (the steps no longer make a program or a
+// web service, so the protocol does); a `cursor` agent (the Cursor adapter, which
 // runs the fake agent) gets an API key and an `http` agent a header, each on its own line. All
 // run to success, and afterwards no secret is anywhere the browser has been: not in the page, not
 // in a field, not in storage, and not in any message the server sent.
@@ -132,21 +132,20 @@ for (const vp of VIEWPORTS) {
       await page.getByRole("button", { name: "Create project" }).click();
       await expect(page.getByText("Core Platform")).toBeVisible();
 
-      // 1. A program, made by the steps: its one line is its command, and it waits before its
-      //    first run so its environment can be set on its page first.
-      await openSection(page, vp.isPhone, "Agents");
-      await main.getByRole("button", { name: "New agent" }).click();
-      const steps = page.getByRole("dialog");
-      await expect(steps.getByRole("button", { name: "More settings" })).toHaveCount(0);
-      await steps.getByLabel("Name").fill("Proc");
-      await steps.getByLabel("What it does").fill("Script runner");
-      await steps.getByRole("button", { name: "Next" }).click();
-      await steps.getByRole("radio", { name: "A program" }).click();
-      await steps.getByLabel("Command").fill(FAKE_AGENT_BIN);
-      await steps.getByRole("switch", { name: "Wait before its first run" }).click();
-      await shoot(page, vp, "agent-steps-program-wait");
-      await steps.getByRole("button", { name: "Create" }).click();
-      await expect(steps).toBeHidden();
+      // 1. A program. The steps offer only connected tools (the owner, 2026-12-08), so it is
+      //    made through the protocol, as the terminal does: paused, its introduction waiting, so
+      //    its environment can be set on its page before its first run.
+      await rpc(page, "agents.create", {
+        company_id: companyId,
+        name: "Proc",
+        title: "Script runner",
+        adapter: "process",
+        adapter_config: { command: FAKE_AGENT_BIN },
+        trust: "trusted",
+        introduce: true,
+        paused: true,
+      });
+      await openAgent("Proc");
 
       // Its page opens, paused, and says what Resume starts. Nothing has run.
       await expect(main.getByRole("heading", { level: 1, name: "Proc" })).toBeVisible();
@@ -266,9 +265,128 @@ for (const vp of VIEWPORTS) {
       await expect(line("Headers")).toContainText("Authorization");
 
       // A setting that is on or off is a switch, off unless the owner turned it on.
-      await createAgent(page, { name: "Ada", title: "Engineer", command: FAKE_AGENT_BIN });
+      // Ada is saved with a rule and a number of turns that are on no list: each shows as itself.
+      const ada = await rpc<{ agent: { id: string } }>(page, "agents.create", {
+        company_id: companyId,
+        name: "Ada",
+        title: "Engineer",
+        adapter: "claude_code",
+        adapter_config: { command: FAKE_AGENT_BIN, allowed_tools: "Read Bash(git:*)", max_turns: 40 },
+        trust: "trusted",
+      });
       await openAgent("Ada");
       await expect(line("Load my personal Claude Code settings")).toContainText("Off");
+
+      // The tool's settings with a known short list are menus (2026-12-08). At rest each line
+      // says its saved value, or the default's name.
+      const tools = "Tools allowed without asking";
+      await expect(line("Model")).toContainText("Default");
+      await expect(line(tools)).toContainText("Read Bash(git:*)");
+      await expect(line("Maximum turns")).toContainText("40");
+      await expect(line("Allowed tools")).toHaveCount(0);
+      await shoot(page, vp, "pickers-closed");
+
+      // Model: the tool's default first, its models, and Other model… last, which opens a field
+      // for any id. A saved id that is on no list is in the menu as itself, chosen.
+      await line("Model").click();
+      const model = main.getByLabel("Model", { exact: true });
+      const models = await model.locator("option").allTextContents();
+      expect(models[0]).toBe("Default");
+      expect(models).toContain("sonnet");
+      expect(models.at(-1)).toBe("Other model…");
+      await shoot(page, vp, "picker-model-field");
+      await model.selectOption("opus");
+      await save().click();
+      await expect(line("Model")).toContainText("opus");
+      await line("Model").click();
+      await model.selectOption({ label: "Other model…" });
+      const otherModel = main.getByLabel("Other model", { exact: true });
+      await expect(otherModel).toBeFocused();
+      await otherModel.fill("claude-own-model-1");
+      await shoot(page, vp, "picker-model-other");
+      await otherModel.press("Enter");
+      await expect(line("Model")).toContainText("claude-own-model-1");
+      await line("Model").click();
+      await expect(model).toHaveValue("claude-own-model-1");
+      await page.keyboard.press("Escape");
+      await expect(line("Model")).toBeFocused();
+
+      // Tools allowed without asking: a menu to tick names in. The saved rule is its own ticked
+      // item, a tick keeps the menu open, and Add a rule… opens a field for another.
+      await line(tools).click();
+      const ticks = main.getByRole("button", { name: /^Tools allowed without asking: / });
+      await expect(ticks).toHaveAccessibleName("Tools allowed without asking: Read, Bash(git:*)");
+      await expect(main.getByText(/This does not limit which tools it has/)).toBeVisible();
+      await shoot(page, vp, "picker-tools-field");
+      await ticks.click();
+      const menu = page.getByRole("menu");
+      await expect(menu.getByRole("menuitemcheckbox", { name: /^Read / })).toBeChecked();
+      await expect(menu.getByRole("menuitemcheckbox", { name: "Bash(git:*)", exact: true })).toBeChecked();
+      await expect(menu.getByRole("menuitemcheckbox", { name: /^Edit / })).not.toBeChecked();
+      await shoot(page, vp, "picker-tools-open");
+      // The picture scrolled the page to its top under the open menu, which holds the page
+      // still. Esc closes the menu alone (the line stays open); it opens again in view.
+      await page.keyboard.press("Escape");
+      await expect(menu).toBeHidden();
+      await expect(ticks).toBeFocused();
+      await ticks.click();
+      await menu.getByRole("menuitemcheckbox", { name: /^Edit / }).click();
+      await expect(menu.getByRole("menuitemcheckbox", { name: /^Edit / })).toBeChecked();
+      await menu.getByRole("menuitem", { name: "Add a rule…" }).click();
+      await expect(menu).toBeHidden();
+      const rule = main.getByLabel("Rule", { exact: true });
+      await expect(rule).toBeFocused();
+      await rule.fill("Bash(git log *)");
+      await shoot(page, vp, "picker-tools-rule");
+      await main.getByRole("button", { name: "Add", exact: true }).click();
+      await save().click();
+      await expect(line(tools)).toContainText("Read Bash(git:*) Edit Bash(git log *)");
+
+      // Maximum turns: No limit, a ladder, the saved 40 as itself, and Other… for any number.
+      await line("Maximum turns").click();
+      const turns = main.getByLabel("Maximum turns", { exact: true });
+      await expect(turns).toHaveValue("40");
+      expect(await turns.locator("option").allTextContents()).toEqual([
+        "No limit",
+        "5",
+        "10",
+        "25",
+        "50",
+        "100",
+        "200",
+        "40",
+        "Other…",
+      ]);
+      await shoot(page, vp, "picker-turns-field");
+      await turns.selectOption({ label: "Other…" });
+      await main.getByLabel("Other number of turns", { exact: true }).fill("0");
+      await save().click();
+      await expect(main.getByRole("alert")).toContainText("Maximum turns must be a whole number above 0.");
+      await main.getByLabel("Other number of turns", { exact: true }).fill("75");
+      await shoot(page, vp, "picker-turns-other");
+      await save().click();
+      await expect(line("Maximum turns")).toContainText("75");
+
+      // What the computer holds is what the menus said: the list with spaces, a number, and,
+      // after No limit, no turns at all.
+      const held = async () =>
+        (
+          await rpc<{ agent: { adapter_config: Record<string, unknown> } }>(page, "agents.get", {
+            company_id: companyId,
+            agent_id: ada.agent.id,
+          })
+        ).agent.adapter_config;
+      expect(await held()).toEqual({
+        command: FAKE_AGENT_BIN,
+        model: "claude-own-model-1",
+        allowed_tools: "Read Bash(git:*) Edit Bash(git log *)",
+        max_turns: 75,
+      });
+      await line("Maximum turns").click();
+      await turns.selectOption({ label: "No limit" });
+      await save().click();
+      await expect(line("Maximum turns")).toContainText("No limit");
+      expect(await held()).not.toHaveProperty("max_turns");
 
       // 4. Every agent runs its task to success.
       for (const [agent, title] of [
