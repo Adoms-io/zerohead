@@ -2,7 +2,7 @@
 
 A Connect account can ask for news about zerohead by email. Nobody is emailed who did not ask, and asking needs a confirmation from the address itself.
 
-> **Status: Decided by the owner 2026-12-08; being built.** API level 15 (`marketing_opt_in` on `connect.account`); Connect migration `0006_marketing.sql`.
+> **Status: Decided by the owner 2026-12-08 and built the same day** (milestones 1–8; §10 has what was decided while building). API level 15 (`marketing_opt_in` on `connect.account`); Connect migration `0006_marketing.sql`; `connect/PROTOCOL.md` §13 (revision 4). It is dormant until the owner sets the four Resend settings (`connect/README.md`, "Turning it on"). Only a stand-in has answered as Resend.
 
 ## 1. What the owner decided (2026-12-08)
 
@@ -48,7 +48,7 @@ From `https://resend.com/docs` (the pages named below, fetched as Markdown) and 
 
 ## 5. Resend
 
-- **Settings** (all four, or the feature is dormant): `RESEND_API_KEY`, `RESEND_WEBHOOK_SECRET` (secrets, set with `wrangler secret put`), `RESEND_FROM` (the sender, such as `zerohead <news@zerohead.app>`, on a domain verified in Resend) and `RESEND_SEGMENT_ID` (the segment broadcasts are sent to). All or nothing, so email can never go out while unsubscribes cannot come back.
+- **Settings** (all four, or the feature is dormant): `RESEND_API_KEY` (a key with full access: a sending-only key cannot manage contacts, `api-reference/api-keys/create-api-key`), `RESEND_WEBHOOK_SECRET`, `RESEND_FROM` (the sender, such as `zerohead <news@zerohead.app>`, on a domain verified in Resend) and `RESEND_SEGMENT_ID` (the segment broadcasts are sent to). All four are set with `wrangler secret put`: secrets are kept across deploys, while a plain variable set in the dashboard is dropped by the next one. All or nothing, so email can never go out while unsubscribes cannot come back.
 - **Dormant:** choices are stored, a tick stays `pending`, no email is sent, the outbox waits, the webhook route answers 404, and Settings says the email can't be sent yet. When the four are set, the waiting outbox is sent by the next cron run.
 - **The outbox is the wanted state, not a log.** A row says only "this address needs syncing". When it runs, it reads the record: an account with that address whose choice is `on` → the contact is created (`POST /contacts` with the first name and the segment); when Resend refuses that (the address is already a contact), it is updated (`PATCH`, `unsubscribed: false`) and added to the segment. Anything else, a deleted account included → `DELETE /contacts/<email>`, where 404 is success. So a retry of an old opt-in can never undo a later opt-out.
 - **Opt-out removes the contact** instead of marking it unsubscribed: Resend then holds nothing about someone who said no, which is what the privacy policy promises and what Resend's own docs advise. The record in D1 decides who is added, so nobody comes back without a new confirmation.
@@ -80,3 +80,18 @@ From `https://resend.com/docs` (the pages named below, fetched as Markdown) and 
 ## 9. Milestones
 
 1. Connect: the migration, the record, the routes. 2. Resend, the outbox, the confirmation email, the webhook. 3. `crates/core`, `crates/link`. 4. The server. 5. The hosted app. 6. The local app. 7. The terminal UI. 8. The docs and the privacy policy.
+
+## 10. Decided while building
+
+- **A replayed webhook message is answered `200` with `duplicate: true`**, not refused. Resend tries a message that is not answered 2xx again for about 28 hours and switches an endpoint that keeps failing off, so a refusal would cost the endpoint. The message still does nothing the second time.
+- **The webhook queues the removal it causes.** When an unsubscribe at Resend turns a choice off, the address goes to the outbox like any other opt-out, so the contact is deleted there too. It cannot loop: the deletion's own `contact.deleted` finds a choice that is already `off` and does nothing.
+- **An event older than the choice is ignored** (its `created_at` against `changed_at`), so a late unsubscribe cannot undo a confirmation made after it. An event with no readable time counts as new, since it can only turn a choice off.
+- **Ticking twice sends one email.** A tick on a choice that is already `pending` or `on` changes nothing and sends nothing; **Send it again** is the only way to ask for another.
+- **The confirmation email's idempotency key** is taken from the link's hash, so the same link is never sent twice whatever is tried again below.
+- **What `POST /contacts` answers for an existing contact is not in Resend's docs**, so any refusal below 500 is followed by an update and an add to the segment, and those decide. A refused key or a rate limit fails there as well, and the row waits.
+- **`/webhooks/*` other than Resend's route is `404`** from the service, never the app's page.
+- **The box is one component** (`web/src/components/NewsByEmailBox.tsx`) on both web sign-up forms and in Settings, with the same words. The Settings card and the confirmation screen (`web/src/hosted/marketing.tsx`) are part of the hosted build only.
+- **The confirmation screen is drawn before anything about a session is asked**: `/confirm-email` renders by itself, reads `#t=` once and takes it out of the address.
+- **The local line names the service the computer is linked to**, not always `connect.zerohead.app`: "News by email is set in Settings at <address>."
+- **The terminal UI's field says its own limits in its hint** ("only for a new account · you confirm by email first"); Yes on a sign-in is not sent.
+- **Not built:** nothing shows the date of the choice on screen (it is stored and returned as `changed_at`); nothing emails on a bounce or a complaint; no account-deletion route was added.
