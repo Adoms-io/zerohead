@@ -190,12 +190,12 @@ pub fn install(service: &Service, wanted: &Wanted, no_pairing_link: bool) -> Res
             println!();
             println!("  {} serve", program.display());
             println!();
-            println!(
-                "It prints its address and a link to pair your browser. To keep it running after you"
-            );
-            println!(
-                "close the terminal, start it inside `tmux` or `screen`, or with `nohup zerohead serve &`."
-            );
+            println!("It prints its address and a link to pair your browser.");
+            if System::THIS != System::Windows {
+                println!(
+                    "To keep it running after you close the terminal, start it inside `tmux` or `screen`, or with `nohup zerohead serve &`."
+                );
+            }
             println!("Docs: https://zerohead.app/docs/get-started/install");
             return Ok(());
         }

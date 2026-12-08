@@ -72,8 +72,9 @@ refuse when something else answers on the port, wait for health, print the pairi
 - **The swap** moves into the runner's platform module. Windows cannot overwrite a running program
   but can rename it: the running `zerohead.exe` becomes `.zerohead.previous.exe` and the new one
   takes its name.
-- **The helper** outside the service: a one-off launchd job on macOS, a detached process
-  (`DETACHED_PROCESS`, its own Job Object) on Windows. Same steps as `finish.rs`: stop, copy the
+- **The helper** outside the service: a one-off launchd job on macOS, and on Windows a scheduled
+  task of its own (`\zerohead\<name>-update`; first planned as a detached process, which a task's
+  job does not let go, §10). Same steps as `finish.rs`: stop, copy the
   databases, swap, start, wait for the new version, or go back and skip it.
 - The hold, the trial and every spending rule are the engine's and do not change.
 
