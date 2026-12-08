@@ -113,6 +113,9 @@ struct AccountTarget {
     email: String,
     #[serde(default)]
     name: Option<String>,
+    /// "Email me news about zerohead" on a sign-up. An app that does not know it sends nothing.
+    #[serde(default)]
+    marketing_opt_in: Option<bool>,
 }
 
 /// `connect.account`: signs in or up at the service this computer offers, links itself, and
@@ -178,7 +181,9 @@ pub(crate) async fn account(state: &AppState, mut raw: Value) -> Outcome<Connect
                     .filter(|name| !name.is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| email.split('@').next().unwrap_or("Owner").to_owned());
-                sign_up_with_password(&cfg, &name, &email, &password, false).await
+                // Only a ticked box is said; the service asks the address to confirm it.
+                let wants_email = target.marketing_opt_in == Some(true);
+                sign_up_with_password(&cfg, &name, &email, &password, wants_email).await
             }
         }
     })

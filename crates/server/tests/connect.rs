@@ -1790,6 +1790,55 @@ async fn until_status(
 }
 
 #[tokio::test]
+async fn a_sign_up_carries_the_choice_about_email_only_when_it_was_ticked() {
+    for (choice, sent) in [
+        (None, None),
+        (Some(json!(false)), None),
+        (Some(json!(true)), Some(true)),
+    ] {
+        let (service, server, mut client) = unlinked_server().await;
+        let mut params = json!({
+            "mode": "sign_up",
+            "email": "owner@example.test",
+            "password": made_up_password(),
+            "name": "Owner",
+        });
+        if let Some(choice) = choice {
+            params["marketing_opt_in"] = choice;
+        }
+        client.ok("connect.account", params).await;
+        let said = service.sign_ups();
+        assert_eq!(said.len(), 1);
+        assert_eq!(
+            said[0].get("marketing_opt_in").and_then(Value::as_bool),
+            sent,
+            "{}",
+            said[0]
+        );
+        server.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_choice_about_email_that_is_not_true_or_false_is_refused_before_anything_is_sent() {
+    let (service, server, mut client) = unlinked_server().await;
+    let refused = client
+        .call(
+            "connect.account",
+            json!({
+                "mode": "sign_up",
+                "email": "owner@example.test",
+                "password": made_up_password(),
+                "marketing_opt_in": "yes",
+            }),
+        )
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(service.sign_ins(), 0);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn the_app_signs_the_server_up_links_it_and_never_keeps_the_password() {
     let (service, server, mut client) = unlinked_server().await;
     let offered = client.ok("connect.status", json!({})).await;
