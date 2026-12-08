@@ -46,6 +46,9 @@ use crate::updates::{UPDATE_API_LEVEL, UpdateCall};
 /// it has agent tools (`HARNESS_API_LEVEL`).
 pub const PAIR_API_LEVEL: u32 = 5;
 pub const HARNESS_API_LEVEL: u32 = 4;
+/// From this level `connect.account` passes "Email me news about zerohead" on (`plan/18`). Below
+/// it the sign-up form has no such field and the request says nothing of it.
+pub const MARKETING_API_LEVEL: u32 = 15;
 
 /// What the server says for a remote session that asks to pair (`plan/08` §4.4).
 pub const ON_THE_COMPUTER: &str = "Do this on the computer itself.";
@@ -340,6 +343,8 @@ pub enum SettingsCall {
         email: String,
         name: Option<String>,
         password: Credential,
+        /// "Email me news about zerohead" was set to Yes on a new account.
+        news: bool,
     },
     PairStart,
     PairCancel,
@@ -494,19 +499,9 @@ pub async fn execute(client: &RpcClient, call: SettingsCall) -> SettingsResult {
             email,
             name,
             password,
+            news,
         } => {
-            // The password is in this request and nowhere else; the server reads it apart.
-            let mut params = json!({
-                "mode": match mode {
-                    ConnectAccountMode::SignIn => "sign_in",
-                    ConnectAccountMode::SignUp => "sign_up",
-                },
-                "email": email,
-                "password": password.expose(),
-            });
-            if let Some(name) = name {
-                params["name"] = Value::String(name);
-            }
+            let params = account_params(mode, &email, name.as_deref(), &password, news);
             SettingsResult::Account(
                 client
                     .call::<_, ConnectStatusResult>("connect.account", &params)
@@ -1643,7 +1638,9 @@ impl Settings {
                 if view.api_level < PAIR_API_LEVEL {
                     return Some(SettingsEffect::Handled);
                 }
-                self.overlay = Some(Overlay::Form(Box::new(account_form())));
+                self.overlay = Some(Overlay::Form(Box::new(account_form(
+                    view.api_level >= MARKETING_API_LEVEL,
+                ))));
                 Some(SettingsEffect::Handled)
             }
             KeyCode::Char('g') if linked && view.api_level >= PAIR_API_LEVEL => {
@@ -2166,6 +2163,11 @@ impl Settings {
                             matches!(&form.fields[0].kind, FieldKind::Pick { index: 1, .. });
                         let email = form.fields[1].text_value().trim().to_owned();
                         let name = form.fields[2].text_value().trim().to_owned();
+                        // Only a new account can ask, and only Yes asks.
+                        let news = sign_up
+                            && form.fields.get(4).is_some_and(|field| {
+                                matches!(&field.kind, FieldKind::Pick { index: 1, .. })
+                            });
                         let empty_password = form.secret_mut(3).is_none_or(|s| s.is_empty());
                         if email.is_empty() || empty_password {
                             form.reject("Type the email and the password.");
@@ -2185,6 +2187,7 @@ impl Settings {
                                         email,
                                         name: sign_up.then_some(name),
                                         password,
+                                        news,
                                     }])
                                 }
                                 None => SettingsEffect::Handled,
@@ -2228,24 +2231,64 @@ pub struct SettingsApplied {
     pub agents_changed: bool,
 }
 
-pub fn account_form() -> Form<AddKind> {
+/// The `connect.account` request. The password is in this request and nowhere else; the server
+/// reads it apart. News by email is named only when it was asked for, so a computer that does
+/// not know the field is never sent it.
+fn account_params(
+    mode: ConnectAccountMode,
+    email: &str,
+    name: Option<&str>,
+    password: &Credential,
+    news: bool,
+) -> Value {
+    let mut params = json!({
+        "mode": match mode {
+            ConnectAccountMode::SignIn => "sign_in",
+            ConnectAccountMode::SignUp => "sign_up",
+        },
+        "email": email,
+        "password": password.expose(),
+    });
+    if let Some(name) = name {
+        params["name"] = Value::String(name.to_owned());
+    }
+    if news {
+        params["marketing_opt_in"] = Value::Bool(true);
+    }
+    params
+}
+
+/// The sign-in form. `news` adds "Email me news about zerohead" as the last field, for a computer
+/// that passes it on ([`MARKETING_API_LEVEL`]); the fields before it keep their places.
+pub fn account_form(news: bool) -> Form<AddKind> {
+    let mut fields = vec![
+        FormField {
+            label: "Account",
+            hint: Some("Left or Right to change"),
+            kind: FieldKind::Pick {
+                options: vec!["Sign in", "Create account"],
+                index: 0,
+            },
+        },
+        FormField::text("Email", None, "", 254),
+        FormField::text("Name", Some("only for a new account"), "", 80),
+        FormField::secret("Password", None, false),
+    ];
+    if news {
+        fields.push(FormField {
+            label: "Email me news about zerohead",
+            hint: Some("only for a new account · you confirm by email first"),
+            kind: FieldKind::Pick {
+                options: vec!["No", "Yes"],
+                index: 0,
+            },
+        });
+    }
     Form::new(
         AddKind::Account,
         "Sign in to Connect",
         "This links this computer to your Connect account, so another device can reach it. The password goes to the service once and is not kept.",
-        vec![
-            FormField {
-                label: "Account",
-                hint: Some("Left or Right to change"),
-                kind: FieldKind::Pick {
-                    options: vec!["Sign in", "Create account"],
-                    index: 0,
-                },
-            },
-            FormField::text("Email", None, "", 254),
-            FormField::text("Name", Some("only for a new account"), "", 80),
-            FormField::secret("Password", None, false),
-        ],
+        fields,
         "Sign in and link",
         "Signing in…",
     )
@@ -2679,7 +2722,9 @@ mod tests {
                 email,
                 name,
                 password: got,
+                news,
             } => {
+                assert!(!*news);
                 assert_eq!(*mode, ConnectAccountMode::SignIn);
                 assert_eq!(email, "me@example.com");
                 assert_eq!(name, &None);
@@ -2687,6 +2732,117 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    fn unlinked() -> Settings {
+        let mut s = Settings::default();
+        s.connect.data = Some(ConnectData {
+            status: ConnectStatus {
+                linked: false,
+                service_url: None,
+                computer_id: None,
+                account: None,
+                relay: zerohead_core::connect::RelayState::NotLinked,
+                detail: None,
+                retry_at: None,
+                devices: vec![],
+                pairing: None,
+            },
+            default_service_url: None,
+        });
+        s.section = Section::Pair;
+        s
+    }
+
+    #[test]
+    fn news_by_email_is_offered_only_from_api_level_15_and_starts_on_no() {
+        let mut older = unlinked();
+        older.on_key(press(KeyCode::Char('l')), &view_at(14, false));
+        let Some(Overlay::Form(form)) = older.overlay.as_ref() else {
+            panic!("no form");
+        };
+        assert_eq!(form.fields.len(), 4);
+        assert!(form.fields.iter().all(|f| !f.label.contains("news")));
+
+        let mut newer = unlinked();
+        newer.on_key(
+            press(KeyCode::Char('l')),
+            &view_at(MARKETING_API_LEVEL, false),
+        );
+        let Some(Overlay::Form(form)) = newer.overlay.as_ref() else {
+            panic!("no form");
+        };
+        assert_eq!(form.fields.len(), 5);
+        let last = form.fields.last().unwrap();
+        assert_eq!(last.label, "Email me news about zerohead");
+        // Never chosen for anyone: No comes first.
+        assert!(matches!(
+            &last.kind,
+            FieldKind::Pick { options, index: 0 } if options == &["No", "Yes"]
+        ));
+    }
+
+    /// Fills the account form in and sends it; `news` picks Yes.
+    fn send_account(level: u32, sign_up: bool, news: bool) -> SettingsCall {
+        let v = view_at(level, false);
+        let mut s = unlinked();
+        s.on_key(press(KeyCode::Char('l')), &v);
+        if sign_up {
+            s.on_key(press(KeyCode::Right), &v);
+        }
+        s.on_key(press(KeyCode::Tab), &v);
+        type_text(&mut s, "me@example.com", &v);
+        s.on_key(press(KeyCode::Tab), &v);
+        type_text(&mut s, "Me", &v);
+        s.on_key(press(KeyCode::Tab), &v);
+        type_text(&mut s, &["made", "-up-", "password"].join(""), &v);
+        if level >= MARKETING_API_LEVEL {
+            s.on_key(press(KeyCode::Tab), &v);
+            if news {
+                s.on_key(press(KeyCode::Right), &v);
+            }
+        }
+        s.on_key(press(KeyCode::Tab), &v);
+        let mut sent = calls_of(s.on_key(press(KeyCode::Enter), &v));
+        assert_eq!(sent.len(), 1);
+        sent.remove(0)
+    }
+
+    #[test]
+    fn a_new_account_asks_for_news_only_when_yes_was_picked() {
+        let wants = |call: SettingsCall| match call {
+            SettingsCall::Account { news, .. } => news,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(wants(send_account(MARKETING_API_LEVEL, true, true)));
+        assert!(!wants(send_account(MARKETING_API_LEVEL, true, false)));
+        // Signing in changes nobody's choice, whatever the field says.
+        assert!(!wants(send_account(MARKETING_API_LEVEL, false, true)));
+        // An older computer is never told.
+        assert!(!wants(send_account(MARKETING_API_LEVEL - 1, true, false)));
+    }
+
+    #[test]
+    fn the_request_names_news_only_when_it_was_asked_for() {
+        let password = Credential::new(["made", "-up-", "password"].join(""));
+        let quiet = account_params(
+            ConnectAccountMode::SignUp,
+            "me@example.com",
+            Some("Me"),
+            &password,
+            false,
+        );
+        assert!(quiet.get("marketing_opt_in").is_none(), "{}", quiet["mode"]);
+        let asked = account_params(
+            ConnectAccountMode::SignUp,
+            "me@example.com",
+            Some("Me"),
+            &password,
+            true,
+        );
+        assert_eq!(asked["marketing_opt_in"], true);
+        assert_eq!(asked["mode"], "sign_up");
+        assert_eq!(asked["name"], "Me");
     }
 
     fn waiting(expires_at: i64) -> ConnectStatus {

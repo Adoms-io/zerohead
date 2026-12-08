@@ -5685,7 +5685,7 @@ mod tests {
             &[],
         );
         let password = ["hunter", "2", "-secret"].join("");
-        app.settings.overlay = Some(Overlay::Form(Box::new(crate::settings::account_form())));
+        app.settings.overlay = Some(Overlay::Form(Box::new(crate::settings::account_form(true))));
         if let Some(Overlay::Form(form)) = app.settings.overlay.as_mut()
             && let Some(secret) = form.secret_mut(3)
         {
@@ -5696,7 +5696,12 @@ mod tests {
         m7_shot(
             &app,
             "settings-account",
-            &["Sign in to Connect", "Password", "••••"],
+            &[
+                "Sign in to Connect",
+                "Password",
+                "••••",
+                "Email me news about zerohead",
+            ],
             &[password.as_str()],
         );
     }
