@@ -268,8 +268,7 @@ for (const vp of VIEWPORTS) {
       await expect(page.getByTestId("tool-claude_code").locator("svg")).toBeVisible();
       await shoot(page, vp, "onboard-agent-tools");
 
-      // Disconnect OpenCode and Pi -> 3 tools connected on Step 2 (and the two that are always
-      // there), and no OpenRouter card.
+      // Disconnect OpenCode and Pi -> 3 tools connected on Step 2, and no OpenRouter card.
       await rpc(page, "harness.disconnect", { harness: "opencode" });
       await rpc(page, "harness.disconnect", { harness: "pi" });
       await page.goto(`${server.baseUrl}/agents`);
@@ -282,7 +281,7 @@ for (const vp of VIEWPORTS) {
       await expect(threeDialog.getByRole("heading", { name: "Which tool runs it?" })).toBeVisible();
       await expect(
         threeDialog.getByRole("radiogroup", { name: "Which tool runs it?" }).getByRole("radio"),
-      ).toHaveCount(5);
+      ).toHaveCount(3);
       await shoot(page, vp, "onboard-step-2-three");
       await threeDialog.getByRole("button", { name: "Cancel" }).click();
       await page
